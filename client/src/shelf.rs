@@ -3,7 +3,7 @@
 
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -101,7 +101,7 @@ pub fn shelve_files(
 ) -> Result<ShelfEntry, String> {
     let checkout = Checkout::read(target)?;
     let snapshot = staging::changes(target)?;
-    let mut candidates: Vec<(PathBuf, String, bool)> = Vec::new();
+    let mut candidates: Vec<(PathBuf, Option<PathBuf>, String, bool)> = Vec::new();
 
     let requested: Vec<PathBuf> = if paths.is_empty() {
         let mut all = Vec::new();
@@ -138,6 +138,9 @@ pub fn shelve_files(
         }
         let is_untracked =
             staged.is_none() && unstaged.is_some_and(|f| matches!(f.kind, ChangeKind::Untracked));
+        let prev_path = staged
+            .and_then(|f| f.previous_path.clone())
+            .or_else(|| unstaged.and_then(|f| f.previous_path.clone()));
         let status = if is_untracked {
             "?".to_owned()
         } else {
@@ -151,7 +154,7 @@ pub fn shelve_files(
             }
             .to_owned()
         };
-        candidates.push((path.clone(), status, is_untracked));
+        candidates.push((path.clone(), prev_path, status, is_untracked));
     }
 
     let now = SystemTime::now()
@@ -164,8 +167,9 @@ pub fn shelve_files(
     let mut combined_patch = Vec::new();
     let mut files = Vec::new();
 
-    for (index, (path, status, is_untracked)) in candidates.iter().enumerate() {
-        let patch = checkout.build_file_patch(&snapshot.head, path, *is_untracked)?;
+    for (index, (path, prev_path, status, is_untracked)) in candidates.iter().enumerate() {
+        let patch =
+            checkout.build_file_patch(&snapshot.head, path, prev_path.as_deref(), *is_untracked)?;
         if patch.is_empty() {
             let _ = fs::remove_dir_all(&shelf_dir);
             return Err(format!("文件 {} 未产生可保存的补丁差异", path.display()));
@@ -217,8 +221,13 @@ pub fn shelve_files(
     }
 
     if !keep_local {
-        for (path, _, is_untracked) in &candidates {
-            if let Err(err) = checkout.revert_shelved_path(&snapshot.head, path, *is_untracked) {
+        for (path, prev_path, _, is_untracked) in &candidates {
+            if let Err(err) = checkout.revert_shelved_path(
+                &snapshot.head,
+                path,
+                prev_path.as_deref(),
+                *is_untracked,
+            ) {
                 return Err(format!(
                     "补丁已保存到 Shelf（{}），但清理本地文件 {} 失败：{err}",
                     entry.name,
@@ -237,6 +246,8 @@ pub fn file_diff(
     entry: &ShelfEntry,
     file: &ShelfFile,
 ) -> Result<String, String> {
+    verify_single_component(&entry.id, "Shelf ID")?;
+    verify_single_component(&file.patch_file, "补丁文件名")?;
     let checkout = Checkout::read(target)?;
     let patch_path = checkout.shelf_root().join(&entry.id).join(&file.patch_file);
     let data = fs::read(&patch_path).map_err(|e| format!("无法读取 Shelf 补丁（{e}）"))?;
@@ -256,11 +267,15 @@ pub fn unshelve(
     entry: &ShelfEntry,
     keep_entry: bool,
 ) -> Result<UnshelveOutcome, String> {
+    verify_single_component(&entry.id, "Shelf ID")?;
     let checkout = Checkout::read(&snapshot.worktree)?;
     if checkout.identity != snapshot.identity || checkout.common_dir != snapshot.common_dir {
         return Err("工作树状态已变化，请刷新 Shelf 列表".into());
     }
     let dir = checkout.shelf_root().join(&entry.id);
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("无效的 Shelf 目录（不允许符号链接）".into());
+    }
     let patch_path = dir.join(PATCH_FILE);
     let patch = fs::read(&patch_path).map_err(|e| format!("无法读取 Shelf 补丁（{e}）"))?;
     let output = run_input(
@@ -284,13 +299,16 @@ pub fn unshelve(
 
 /// Delete a stored Shelf entry.
 pub fn delete_shelf(snapshot: &ShelfSnapshot, entry: &ShelfEntry) -> Result<(), String> {
+    verify_single_component(&entry.id, "Shelf ID")?;
     let checkout = Checkout::read(&snapshot.worktree)?;
     if checkout.identity != snapshot.identity || checkout.common_dir != snapshot.common_dir {
         return Err("工作树状态已变化，请刷新 Shelf 列表".into());
     }
     let dir = checkout.shelf_root().join(&entry.id);
-    if !dir.is_dir() {
-        return Err("所选 Shelf 条目已不存在，请刷新列表".into());
+    let meta =
+        fs::symlink_metadata(&dir).map_err(|_| "所选 Shelf 条目已不存在，请刷新列表".to_owned())?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("所选 Shelf 条目无效或已不存在，请刷新列表".into());
     }
     fs::remove_dir_all(&dir).map_err(|e| format!("无法删除 Shelf 条目（{e}）"))
 }
@@ -335,17 +353,22 @@ impl Checkout {
         &self,
         head: &ChangesHead,
         path: &Path,
+        previous_path: Option<&Path>,
         is_untracked: bool,
     ) -> Result<Vec<u8>, String> {
         if is_untracked {
             let output = run(self
                 .command()
                 .args([
+                    "-c",
+                    "diff.suppressBlankEmpty=false",
                     "diff",
                     "--no-index",
                     "--binary",
                     "--no-color",
                     "--no-ext-diff",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
                     "--",
                     "/dev/null",
                 ])
@@ -359,11 +382,15 @@ impl Checkout {
 
         let mut cmd = self.command();
         cmd.args([
+            "-c",
+            "diff.suppressBlankEmpty=false",
             "diff",
             "--binary",
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
         ]);
         if let Some(oid) = &head.oid {
             cmd.arg(oid);
@@ -371,6 +398,9 @@ impl Checkout {
             cmd.arg("--cached");
         }
         cmd.arg("--").arg(path);
+        if let Some(prev) = previous_path {
+            cmd.arg(prev);
+        }
         let output = checked(&mut cmd, "无法生成 Shelf 补丁")?;
         if !output.is_empty() {
             return Ok(output);
@@ -379,14 +409,21 @@ impl Checkout {
         let mut fallback = self.command();
         fallback
             .args([
+                "-c",
+                "diff.suppressBlankEmpty=false",
                 "diff",
                 "--cached",
                 "--binary",
                 "--no-color",
                 "--no-ext-diff",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
                 "--",
             ])
             .arg(path);
+        if let Some(prev) = previous_path {
+            fallback.arg(prev);
+        }
         checked(&mut fallback, "无法生成 Shelf 补丁")
     }
 
@@ -405,13 +442,20 @@ impl Checkout {
         &self,
         head: &ChangesHead,
         path: &Path,
+        previous_path: Option<&Path>,
         is_untracked: bool,
     ) -> Result<(), String> {
         if is_untracked {
             let full = self.worktree.root.join(path);
             let meta = fs::symlink_metadata(&full)
                 .map_err(|e| format!("无法访问未跟踪文件 {}（{e}）", path.display()))?;
-            if meta.is_dir() {
+            if meta.file_type().is_symlink() {
+                fs::remove_file(&full)
+                    .map_err(|e| format!("无法移除未跟踪符号链接 {}（{e}）", path.display()))?;
+            } else if meta.is_dir() {
+                if contains_nested_git(&full) {
+                    return Err("未跟踪目录包含嵌套 Git 仓库，为安全起见拒绝自动清理".into());
+                }
                 fs::remove_dir_all(&full)
                     .map_err(|e| format!("无法移除未跟踪目录 {}（{e}）", path.display()))?;
             } else {
@@ -439,8 +483,54 @@ impl Checkout {
                 "无法移除已搁置的新文件",
             )?;
         }
+        if let Some(prev) = previous_path
+            && self.path_exists_in_head(head, prev)?
+            && let Some(oid) = head.oid.as_deref()
+        {
+            checked(
+                self.write_command()
+                    .args(["restore", "--staged", "--worktree"])
+                    .arg(format!("--source={oid}"))
+                    .arg("--")
+                    .arg(prev),
+                "无法还原重命名前的原文件",
+            )?;
+        }
         Ok(())
     }
+}
+
+fn contains_nested_git(root: &Path) -> bool {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 64 || visited > 50_000 {
+            return true;
+        }
+        if fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 50_000 {
+                return true;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            if entry.file_name() == ".git" {
+                return true;
+            }
+            stack.push((entry.path(), depth + 1));
+        }
+    }
+    false
 }
 
 fn write_entry_files(dir: &Path, entry: &ShelfEntry, combined_patch: &[u8]) -> Result<(), String> {
@@ -467,9 +557,18 @@ fn write_entry_files(dir: &Path, entry: &ShelfEntry, combined_patch: &[u8]) -> R
 }
 
 fn read_entry(dir: &Path) -> Result<ShelfEntry, String> {
+    let expected_id = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("无效的 Shelf 目录名")?;
+    verify_single_component(expected_id, "Shelf ID")?;
     let meta = fs::read_to_string(dir.join(META_FILE)).map_err(|e| e.to_string())?;
     let mut lines = meta.lines();
     let id = lines.next().ok_or("缺少 ID")?.to_owned();
+    verify_single_component(&id, "Shelf ID")?;
+    if id != expected_id {
+        return Err("Shelf 元数据 ID 与目录名不匹配".into());
+    }
     let created_at_secs: u64 = lines
         .next()
         .ok_or("缺少时间戳")?
@@ -489,9 +588,11 @@ fn read_entry(dir: &Path) -> Result<ShelfEntry, String> {
         while let Some(status) = iter.next() {
             let patch_file = iter.next().ok_or("缺少补丁名")?;
             let path = iter.next().ok_or("缺少文件路径")?;
+            let patch_name = String::from_utf8_lossy(patch_file).into_owned();
+            verify_single_component(&patch_name, "补丁文件名")?;
             files.push(ShelfFile {
                 status: String::from_utf8_lossy(status).into_owned(),
-                patch_file: String::from_utf8_lossy(patch_file).into_owned(),
+                patch_file: patch_name,
                 path: PathBuf::from(os_string(path)?),
             });
         }
@@ -504,6 +605,23 @@ fn read_entry(dir: &Path) -> Result<ShelfEntry, String> {
         base_oid,
         files,
     })
+}
+
+fn verify_single_component(name: &str, label: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(format!("无效的 {label}"));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!("无效的 {label}")),
+    }
 }
 
 fn verify_relative_path(path: &Path) -> Result<(), String> {
@@ -525,14 +643,38 @@ fn run_input(command: &mut Command, input: &[u8]) -> Result<Output, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("无法启动 Git（{e}）"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(input)
-            .map_err(|e| format!("无法向 Git 写入补丁（{e}）"))?;
-    }
-    child
-        .wait_with_output()
-        .map_err(|e| format!("等待 Git 执行失败（{e}）"))
+    let mut stdin = child.stdin.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(input);
+            }
+        });
+        let err_reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut e) = stderr_pipe.take() {
+                let _ = e.read_to_end(&mut buf);
+            }
+            buf
+        });
+        if let Some(mut out) = stdout_pipe.take() {
+            let _ = out.read_to_end(&mut stdout);
+        }
+        let _ = writer.join();
+        stderr = err_reader.join().unwrap_or_default();
+    });
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待 Git 执行失败（{e}）"))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn operation_details(output: &Output) -> String {

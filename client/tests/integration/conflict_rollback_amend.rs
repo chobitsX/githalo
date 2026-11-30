@@ -322,3 +322,59 @@ fn rollback_files_batch_handles_staged_added_modified_unstaged_and_untracked() {
     );
     assert!(git(&root, &["status", "--porcelain"]).is_empty());
 }
+
+#[test]
+fn keep_both_merges_only_conflict_hunks_without_duplicating_shared_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    let base = "header-1\nheader-2\nmiddle-base\nfooter-1\nfooter-2\n";
+    commit_file(&root, "app.txt", base, "base");
+
+    git(&root, &["switch", "-c", "feature"]);
+    commit_file(
+        &root,
+        "app.txt",
+        "header-1\nheader-2\nmiddle-feature\nfooter-1\nfooter-2\n",
+        "feature edit",
+    );
+
+    git(&root, &["switch", "main"]);
+    commit_file(
+        &root,
+        "app.txt",
+        "header-1\nheader-2\nmiddle-main\nfooter-1\nfooter-2\n",
+        "main edit",
+    );
+
+    let preview = merge_ops::preview(&target, OsStr::new("refs/heads/feature")).unwrap();
+    let outcome = merge_ops::execute(&preview, MergeMode::Default).unwrap();
+    assert!(matches!(outcome, MergeOutcome::Stopped { .. }));
+
+    // 1. KeepBothYoursFirst 仅保留冲突块双方内容，共享头尾上下文只出现一次。
+    let conflict = conflict_ops::read_conflict(&target, Path::new("app.txt")).unwrap();
+    conflict_ops::resolve_conflict(&conflict, &ConflictStrategy::KeepBothYoursFirst).unwrap();
+    let resolved_yours_first = fs::read_to_string(root.join("app.txt")).unwrap();
+    assert_eq!(
+        resolved_yours_first,
+        "header-1\nheader-2\nmiddle-main\nmiddle-feature\nfooter-1\nfooter-2\n"
+    );
+    assert_eq!(resolved_yours_first.matches("header-1").count(), 1);
+    assert_eq!(resolved_yours_first.matches("footer-2").count(), 1);
+
+    // 2. 重建冲突，验证 KeepBothTheirsFirst 同样不翻倍全文且顺序为对方在前。
+    let status = merge_ops::read_state(&target).unwrap().unwrap();
+    merge_ops::abort_merge(&status).unwrap();
+    let preview2 = merge_ops::preview(&target, OsStr::new("refs/heads/feature")).unwrap();
+    let outcome2 = merge_ops::execute(&preview2, MergeMode::Default).unwrap();
+    assert!(matches!(outcome2, MergeOutcome::Stopped { .. }));
+
+    let conflict2 = conflict_ops::read_conflict(&target, Path::new("app.txt")).unwrap();
+    conflict_ops::resolve_conflict(&conflict2, &ConflictStrategy::KeepBothTheirsFirst).unwrap();
+    let resolved_theirs_first = fs::read_to_string(root.join("app.txt")).unwrap();
+    assert_eq!(
+        resolved_theirs_first,
+        "header-1\nheader-2\nmiddle-feature\nmiddle-main\nfooter-1\nfooter-2\n"
+    );
+    assert_eq!(resolved_theirs_first.matches("header-1").count(), 1);
+    assert_eq!(resolved_theirs_first.matches("footer-2").count(), 1);
+}

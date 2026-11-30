@@ -1,5 +1,5 @@
-use std::cell::{OnceCell, RefCell};
-use std::collections::{BTreeMap, HashSet};
+use std::cell::{Cell, Ref, RefCell};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -104,371 +104,411 @@ impl DesktopView {
                     .border_b_1()
                     .border_color(rgb(theme().border))
                     .child(
-                        workspace_tab("log-tab", log_tab_title.clone(), log_active)
-                            .child(icon(
-                                Icon::Branch,
-                                if log_active {
-                                    theme().brand_text
-                                } else {
-                                    theme().muted
-                                },
-                            ))
-                            .child(elide(log_tab_title).max_w(px(240.)))
-                            .when(!log_active, |tab| {
-                                tab.on_click(cx.listener(|view, _, _, cx| {
-                                    view.commit_diff_expanded = false;
-                                    view.custom_tabs.active_id = None;
-                                    if view.workspace.active_project_file.is_some() {
-                                        view.dispatch(Action::ActivateProjectFile(None), cx);
-                                    }
-                                    if view.stash_patch_open() {
-                                        view.show_stash_patch(false, cx);
-                                    } else if view.shelf_patch_open() {
-                                        view.show_shelf_patch(false, cx);
-                                    } else if view.working_patch_open() {
-                                        view.show_working_patch(false, cx);
+                        div()
+                            .id("main-tab-strip")
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                workspace_tab("log-tab", log_tab_title.clone(), log_active)
+                                    .child(icon(
+                                        Icon::Branch,
+                                        if log_active {
+                                            theme().brand_text
+                                        } else {
+                                            theme().muted
+                                        },
+                                    ))
+                                    .child(elide(log_tab_title).max_w(px(240.)))
+                                    .when(!log_active, |tab| {
+                                        tab.on_click(cx.listener(|view, _, _, cx| {
+                                            view.commit_diff_expanded = false;
+                                            view.custom_tabs.active_id = None;
+                                            if view.workspace.active_project_file.is_some() {
+                                                view.dispatch(
+                                                    Action::ActivateProjectFile(None),
+                                                    cx,
+                                                );
+                                            }
+                                            if view.stash_patch_open() {
+                                                view.show_stash_patch(false, cx);
+                                            } else if view.shelf_patch_open() {
+                                                view.show_shelf_patch(false, cx);
+                                            } else if view.working_patch_open() {
+                                                view.show_working_patch(false, cx);
+                                            } else {
+                                                cx.notify();
+                                            }
+                                        }))
+                                    }),
+                            )
+                            .children(self.workspace.open_project_files.iter().enumerate().map(
+                                |(idx, open)| {
+                                    let is_active = project_file_active
+                                        && self.workspace.active_project_file.as_ref()
+                                            == Some(&open.path);
+                                    let name = file_name(&open.path);
+                                    let dirty = self.file_viewer_ui.is_dirty(&open.path, cx);
+                                    let label = if dirty {
+                                        format!("● {name}")
                                     } else {
-                                        cx.notify();
-                                    }
-                                }))
-                            }),
-                    )
-                    .children(self.workspace.open_project_files.iter().enumerate().map(
-                        |(idx, open)| {
-                            let is_active = project_file_active
-                                && self.workspace.active_project_file.as_ref() == Some(&open.path);
-                            let name = file_name(&open.path);
-                            let dirty = self.file_viewer_ui.is_dirty(&open.path, cx);
-                            let label = if dirty {
-                                format!("● {name}")
-                            } else {
-                                name.clone()
-                            };
-                            let tip = open.path.display().to_string();
-                            let p_open = open.path.clone();
-                            let p_close = open.path.clone();
-                            div()
-                                .flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap(px(2.))
-                                .child(
+                                        name.clone()
+                                    };
+                                    let tip = open.path.display().to_string();
+                                    let p_open = open.path.clone();
+                                    let p_close = open.path.clone();
                                     div()
-                                        .id(("project-file-tab", idx))
-                                        .role(Role::Tab)
-                                        .aria_label(tip)
-                                        .aria_selected(is_active)
-                                        .tab_index(0)
                                         .flex()
                                         .flex_shrink_0()
                                         .items_center()
-                                        .gap(px(5.))
-                                        .h(rems(1.5625))
-                                        .pl(px(8.))
-                                        .pr(px(4.))
-                                        .rounded(px(5.))
-                                        .border_1()
-                                        .border_color(rgb(if is_active {
-                                            theme().border_strong
-                                        } else {
-                                            theme().sidebar_bg
-                                        }))
-                                        .bg(rgb(if is_active {
-                                            theme().panel
-                                        } else {
-                                            theme().sidebar_bg
-                                        }))
-                                        .hover(move |tab| {
-                                            tab.bg(rgb(if is_active {
-                                                theme().panel
-                                            } else {
-                                                theme().hover
-                                            }))
-                                        })
-                                        .child(file_type_icon(&open.path))
-                                        .child(
-                                            elide(label)
-                                                .max_w(px(150.))
-                                                .when(is_active, |t| {
-                                                    t.font_weight(FontWeight::MEDIUM)
-                                                })
-                                                .text_color(rgb(if dirty {
-                                                    theme().warning
-                                                } else if is_active {
-                                                    theme().text
-                                                } else {
-                                                    theme().muted
-                                                })),
-                                        )
+                                        .gap(px(2.))
                                         .child(
                                             div()
-                                                .id(("close-project-file-tab", idx))
-                                                .role(Role::Button)
-                                                .aria_label(tr("关闭文件标签", "Close file tab"))
-                                                .size(px(16.))
-                                                .rounded(px(3.))
+                                                .id(("project-file-tab", idx))
+                                                .role(Role::Tab)
+                                                .aria_label(tip)
+                                                .aria_selected(is_active)
+                                                .tab_index(0)
                                                 .flex()
+                                                .flex_shrink_0()
                                                 .items_center()
-                                                .justify_center()
-                                                .text_size(px(11.))
-                                                .text_color(rgb(theme().subtle))
-                                                .hover(|s| {
-                                                    s.bg(rgb(theme().hover))
-                                                        .text_color(rgb(theme().text))
+                                                .gap(px(5.))
+                                                .h(rems(1.5625))
+                                                .pl(px(8.))
+                                                .pr(px(4.))
+                                                .rounded(px(5.))
+                                                .border_1()
+                                                .border_color(rgb(if is_active {
+                                                    theme().border_strong
+                                                } else {
+                                                    theme().sidebar_bg
+                                                }))
+                                                .bg(rgb(if is_active {
+                                                    theme().panel
+                                                } else {
+                                                    theme().sidebar_bg
+                                                }))
+                                                .hover(move |tab| {
+                                                    tab.bg(rgb(if is_active {
+                                                        theme().panel
+                                                    } else {
+                                                        theme().hover
+                                                    }))
                                                 })
-                                                .child("×")
-                                                .on_click(cx.listener(move |view, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    view.dispatch(
-                                                        Action::CloseProjectFile(p_close.clone()),
-                                                        cx,
-                                                    );
-                                                })),
+                                                .child(file_type_icon(&open.path))
+                                                .child(
+                                                    elide(label)
+                                                        .max_w(px(150.))
+                                                        .when(is_active, |t| {
+                                                            t.font_weight(FontWeight::MEDIUM)
+                                                        })
+                                                        .text_color(rgb(if dirty {
+                                                            theme().warning
+                                                        } else if is_active {
+                                                            theme().text
+                                                        } else {
+                                                            theme().muted
+                                                        })),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("close-project-file-tab", idx))
+                                                        .role(Role::Button)
+                                                        .aria_label(tr(
+                                                            "关闭文件标签",
+                                                            "Close file tab",
+                                                        ))
+                                                        .size(px(16.))
+                                                        .rounded(px(3.))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(theme().subtle))
+                                                        .hover(|s| {
+                                                            s.bg(rgb(theme().hover))
+                                                                .text_color(rgb(theme().text))
+                                                        })
+                                                        .child("×")
+                                                        .on_click(cx.listener(
+                                                            move |view, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                view.request_close_project_file(
+                                                                    p_close.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.open_project_file_tab(
+                                                            p_open.clone(),
+                                                            true,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                         )
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.open_project_file_tab(
-                                                p_open.clone(),
-                                                true,
-                                                window,
-                                                cx,
-                                            );
-                                        })),
+                                },
+                            ))
+                            .when(has_commit_file, |tabs| {
+                                let tab_label = self
+                                    .workspace
+                                    .selected_file
+                                    .as_deref()
+                                    .map(file_name)
+                                    .unwrap_or_else(|| tr("提交 Diff", "Commit Diff").to_owned());
+                                tabs.child(
+                                    workspace_tab(
+                                        "commit-diff-tab",
+                                        tr("提交 Diff", "Commit Diff"),
+                                        commit_diff,
+                                    )
+                                    .child(icon(
+                                        Icon::File,
+                                        if commit_diff {
+                                            theme().brand_text
+                                        } else {
+                                            theme().muted
+                                        },
+                                    ))
+                                    .child(elide(tab_label).max_w(px(180.)))
+                                    .when(
+                                        !commit_diff,
+                                        |tab| {
+                                            tab.on_click(cx.listener(|view, _, _, cx| {
+                                                view.custom_tabs.active_id = None;
+                                                if view.stash_patch_open() {
+                                                    view.show_stash_patch(false, cx);
+                                                }
+                                                if view.shelf_patch_open() {
+                                                    view.show_shelf_patch(false, cx);
+                                                }
+                                                if view.working_patch_open() {
+                                                    view.show_working_patch(false, cx);
+                                                }
+                                                view.commit_diff_expanded = true;
+                                                cx.notify();
+                                            }))
+                                        },
+                                    ),
                                 )
-                        },
-                    ))
-                    .when(has_commit_file, |tabs| {
-                        let tab_label = self
-                            .workspace
-                            .selected_file
-                            .as_deref()
-                            .map(file_name)
-                            .unwrap_or_else(|| tr("提交 Diff", "Commit Diff").to_owned());
-                        tabs.child(
-                            workspace_tab(
-                                "commit-diff-tab",
-                                tr("提交 Diff", "Commit Diff"),
-                                commit_diff,
-                            )
-                            .child(icon(
-                                Icon::File,
-                                if commit_diff {
-                                    theme().brand_text
-                                } else {
-                                    theme().muted
-                                },
-                            ))
-                            .child(elide(tab_label).max_w(px(180.)))
-                            .when(!commit_diff, |tab| {
-                                tab.on_click(cx.listener(|view, _, _, cx| {
-                                    view.custom_tabs.active_id = None;
-                                    if view.stash_patch_open() {
-                                        view.show_stash_patch(false, cx);
-                                    }
-                                    if view.shelf_patch_open() {
-                                        view.show_shelf_patch(false, cx);
-                                    }
-                                    if view.working_patch_open() {
-                                        view.show_working_patch(false, cx);
-                                    }
-                                    view.commit_diff_expanded = true;
-                                    cx.notify();
-                                }))
-                            }),
-                        )
-                        .child(
-                            icon_button(
-                                "close-commit-diff-tab",
-                                Icon::Close,
-                                tr("关闭提交 Diff", "Close Commit Diff"),
-                            )
-                            .size(px(22.))
-                            .on_click(cx.listener(|view, _, _, cx| view.close_diff(cx))),
-                        )
-                    })
-                    .when(self.working_patch_available(), |tabs| {
-                        tabs.child(
-                            workspace_tab(
-                                "working-diff-tab",
-                                tr("工作区 Diff", "Working Diff"),
-                                working_diff,
-                            )
-                            .child(icon(
-                                Icon::File,
-                                if working_diff {
-                                    theme().brand_text
-                                } else {
-                                    theme().muted
-                                },
-                            ))
-                            .child(tr("工作区 Diff", "Working Diff"))
-                            .when(!working_diff, |tab| {
-                                tab.on_click(cx.listener(|view, _, _, cx| {
-                                    view.show_working_patch(true, cx);
-                                }))
-                            }),
-                        )
-                        .child(
-                            icon_button(
-                                "close-working-diff",
-                                Icon::Close,
-                                tr("关闭工作区 Diff", "Close Working Diff"),
-                            )
-                            .size(px(22.))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.dispatch_daily(DailyAction::CloseChange, cx)
-                            })),
-                        )
-                    })
-                    .when(self.stash_patch_available(), |tabs| {
-                        tabs.child(
-                            workspace_tab("stash-diff-tab", "Stash Diff", stash_diff)
-                                .child(icon(
-                                    Icon::File,
-                                    if stash_diff {
-                                        theme().brand_text
-                                    } else {
-                                        theme().muted
-                                    },
-                                ))
-                                .child("Stash Diff")
-                                .when(!stash_diff, |tab| {
-                                    tab.on_click(cx.listener(|view, _, _, cx| {
-                                        view.show_stash_patch(true, cx);
-                                    }))
-                                }),
-                        )
-                        .child(
-                            icon_button(
-                                "close-stash-diff",
-                                Icon::Close,
-                                tr("关闭 Stash Diff", "Close Stash Diff"),
-                            )
-                            .size(px(22.))
-                            .on_click(cx.listener(|view, _, _, cx| view.close_stash_patch(cx))),
-                        )
-                    })
-                    .when(self.shelf_patch_available(), |tabs| {
-                        tabs.child(
-                            workspace_tab("shelf-diff-tab", "Shelf Diff", shelf_diff)
-                                .child(icon(
-                                    Icon::File,
-                                    if shelf_diff {
-                                        theme().brand_text
-                                    } else {
-                                        theme().muted
-                                    },
-                                ))
-                                .child("Shelf Diff")
-                                .when(!shelf_diff, |tab| {
-                                    tab.on_click(cx.listener(|view, _, _, cx| {
-                                        view.show_shelf_patch(true, cx);
-                                    }))
-                                }),
-                        )
-                        .child(
-                            icon_button(
-                                "close-shelf-diff",
-                                Icon::Close,
-                                tr("关闭 Shelf Diff", "Close Shelf Diff"),
-                            )
-                            .size(px(22.))
-                            .on_click(cx.listener(|view, _, _, cx| view.close_shelf_patch(cx))),
-                        )
-                    })
-                    .children(self.render_custom_main_tab_strip(cx))
-                    .child(div().flex_1())
+                                .child(
+                                    icon_button(
+                                        "close-commit-diff-tab",
+                                        Icon::Close,
+                                        tr("关闭提交 Diff", "Close Commit Diff"),
+                                    )
+                                    .size(px(22.))
+                                    .on_click(cx.listener(|view, _, _, cx| view.close_diff(cx))),
+                                )
+                            })
+                            .when(self.working_patch_available(), |tabs| {
+                                tabs.child(
+                                    workspace_tab(
+                                        "working-diff-tab",
+                                        tr("工作区 Diff", "Working Diff"),
+                                        working_diff,
+                                    )
+                                    .child(icon(
+                                        Icon::File,
+                                        if working_diff {
+                                            theme().brand_text
+                                        } else {
+                                            theme().muted
+                                        },
+                                    ))
+                                    .child(tr("工作区 Diff", "Working Diff"))
+                                    .when(
+                                        !working_diff,
+                                        |tab| {
+                                            tab.on_click(cx.listener(|view, _, _, cx| {
+                                                view.show_working_patch(true, cx);
+                                            }))
+                                        },
+                                    ),
+                                )
+                                .child(
+                                    icon_button(
+                                        "close-working-diff",
+                                        Icon::Close,
+                                        tr("关闭工作区 Diff", "Close Working Diff"),
+                                    )
+                                    .size(px(22.))
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            view.dispatch_daily(DailyAction::CloseChange, cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .when(self.stash_patch_available(), |tabs| {
+                                tabs.child(
+                                    workspace_tab("stash-diff-tab", "Stash Diff", stash_diff)
+                                        .child(icon(
+                                            Icon::File,
+                                            if stash_diff {
+                                                theme().brand_text
+                                            } else {
+                                                theme().muted
+                                            },
+                                        ))
+                                        .child("Stash Diff")
+                                        .when(!stash_diff, |tab| {
+                                            tab.on_click(cx.listener(|view, _, _, cx| {
+                                                view.show_stash_patch(true, cx);
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    icon_button(
+                                        "close-stash-diff",
+                                        Icon::Close,
+                                        tr("关闭 Stash Diff", "Close Stash Diff"),
+                                    )
+                                    .size(px(22.))
+                                    .on_click(
+                                        cx.listener(|view, _, _, cx| view.close_stash_patch(cx)),
+                                    ),
+                                )
+                            })
+                            .when(self.shelf_patch_available(), |tabs| {
+                                tabs.child(
+                                    workspace_tab("shelf-diff-tab", "Shelf Diff", shelf_diff)
+                                        .child(icon(
+                                            Icon::File,
+                                            if shelf_diff {
+                                                theme().brand_text
+                                            } else {
+                                                theme().muted
+                                            },
+                                        ))
+                                        .child("Shelf Diff")
+                                        .when(!shelf_diff, |tab| {
+                                            tab.on_click(cx.listener(|view, _, _, cx| {
+                                                view.show_shelf_patch(true, cx);
+                                            }))
+                                        }),
+                                )
+                                .child(
+                                    icon_button(
+                                        "close-shelf-diff",
+                                        Icon::Close,
+                                        tr("关闭 Shelf Diff", "Close Shelf Diff"),
+                                    )
+                                    .size(px(22.))
+                                    .on_click(
+                                        cx.listener(|view, _, _, cx| view.close_shelf_patch(cx)),
+                                    ),
+                                )
+                            })
+                            .children(self.render_custom_main_tab_strip(cx)),
+                    )
                     .when(log_active, |tabs| {
                         let bcol = self.show_branches_panel;
                         let details_shown = self.show_commit_details;
                         tabs.child(
                             div()
-                                .id("toggle-branches-col")
-                                .role(Role::Button)
-                                .aria_label(tr(
-                                    "显示 / 隐藏独立分支分栏 (⌘B)",
-                                    "Toggle Standalone Branches Column (⌘B)",
-                                ))
-                                .aria_expanded(bcol)
-                                .tab_index(0)
-                                .tooltip(tooltip(
-                                    tr(
-                                        "显示 / 隐藏独立分支分栏 (⌘B)",
-                                        "Toggle Standalone Branches Column (⌘B)",
-                                    )
-                                    .to_owned(),
-                                ))
-                                .size(px(24.))
-                                .rounded(px(5.))
                                 .flex()
+                                .flex_shrink_0()
                                 .items_center()
-                                .justify_center()
-                                .when(bcol, |b| b.bg(rgb(theme().select_soft)))
-                                .hover(move |s| {
-                                    s.bg(rgb(if bcol {
-                                        theme().select_soft
-                                    } else {
-                                        theme().hover
-                                    }))
-                                })
-                                .child(icon(
-                                    Icon::PanelLeft,
-                                    if bcol {
-                                        theme().brand_text
-                                    } else {
-                                        theme().muted
-                                    },
-                                ))
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.toggle_branches_panel(cx);
-                                    view.refresh_app_menus(cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .id("toggle-commit-details")
-                                .role(Role::Button)
-                                .aria_label(if details_shown {
-                                    tr("隐藏提交详情面板", "Hide Commit Details")
-                                } else {
-                                    tr("显示提交详情面板", "Show Commit Details")
-                                })
-                                .aria_expanded(details_shown)
-                                .tab_index(0)
-                                .tooltip(tooltip(
-                                    if details_shown {
-                                        tr("隐藏提交详情面板", "Hide Commit Details")
-                                    } else {
-                                        tr("显示提交详情面板", "Show Commit Details")
-                                    }
-                                    .to_owned(),
-                                ))
-                                .size(px(24.))
-                                .rounded(px(5.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(details_shown, |b| b.bg(rgb(theme().select_soft)))
-                                .hover(move |s| {
-                                    s.bg(rgb(if details_shown {
-                                        theme().select_soft
-                                    } else {
-                                        theme().hover
-                                    }))
-                                })
-                                .child(icon(
-                                    Icon::PanelRight,
-                                    if details_shown {
-                                        theme().brand_text
-                                    } else {
-                                        theme().muted
-                                    },
-                                ))
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.show_commit_details = !view.show_commit_details;
-                                    view.save_preferences();
-                                    view.refresh_app_menus(cx);
-                                    cx.notify();
-                                })),
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .id("toggle-branches-col")
+                                        .role(Role::Button)
+                                        .aria_label(tr(
+                                            "显示 / 隐藏独立分支分栏 (⌘B)",
+                                            "Toggle Standalone Branches Column (⌘B)",
+                                        ))
+                                        .aria_expanded(bcol)
+                                        .tab_index(0)
+                                        .tooltip(tooltip(
+                                            tr(
+                                                "显示 / 隐藏独立分支分栏 (⌘B)",
+                                                "Toggle Standalone Branches Column (⌘B)",
+                                            )
+                                            .to_owned(),
+                                        ))
+                                        .size(px(24.))
+                                        .rounded(px(5.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(bcol, |b| b.bg(rgb(theme().select_soft)))
+                                        .hover(move |s| {
+                                            s.bg(rgb(if bcol {
+                                                theme().select_soft
+                                            } else {
+                                                theme().hover
+                                            }))
+                                        })
+                                        .child(icon(
+                                            Icon::PanelLeft,
+                                            if bcol {
+                                                theme().brand_text
+                                            } else {
+                                                theme().muted
+                                            },
+                                        ))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.toggle_branches_panel(cx);
+                                            view.refresh_app_menus(cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("toggle-commit-details")
+                                        .role(Role::Button)
+                                        .aria_label(if details_shown {
+                                            tr("隐藏提交详情面板", "Hide Commit Details")
+                                        } else {
+                                            tr("显示提交详情面板", "Show Commit Details")
+                                        })
+                                        .aria_expanded(details_shown)
+                                        .tab_index(0)
+                                        .tooltip(tooltip(
+                                            if details_shown {
+                                                tr("隐藏提交详情面板", "Hide Commit Details")
+                                            } else {
+                                                tr("显示提交详情面板", "Show Commit Details")
+                                            }
+                                            .to_owned(),
+                                        ))
+                                        .size(px(24.))
+                                        .rounded(px(5.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(details_shown, |b| b.bg(rgb(theme().select_soft)))
+                                        .hover(move |s| {
+                                            s.bg(rgb(if details_shown {
+                                                theme().select_soft
+                                            } else {
+                                                theme().hover
+                                            }))
+                                        })
+                                        .child(icon(
+                                            Icon::PanelRight,
+                                            if details_shown {
+                                                theme().brand_text
+                                            } else {
+                                                theme().muted
+                                            },
+                                        ))
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.show_commit_details = !view.show_commit_details;
+                                            view.save_preferences();
+                                            view.refresh_app_menus(cx);
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                     }),
             )
@@ -498,11 +538,24 @@ impl DesktopView {
             })
     }
 
-    fn visible_commit_indices(&self, cx: &App) -> Vec<usize> {
+    fn visible_commit_indices(&self, cx: &App) -> Rc<Vec<usize>> {
         let query = self.search.read(cx).text().trim().to_lowercase();
+        let commits = &self.workspace.commits;
+        let first_oid = commits.first().map(|c| c.oid.as_str()).unwrap_or("");
+        let last_oid = commits.last().map(|c| c.oid.as_str()).unwrap_or("");
+        {
+            let cache = self.history_details.log_cache.borrow();
+            if cache.commits_len == commits.len()
+                && cache.first_oid == first_oid
+                && cache.last_oid == last_oid
+                && cache.query == query
+                && let Some(indices) = &cache.visible_indices
+            {
+                return indices.clone();
+            }
+        }
         let query_parts = query.split_whitespace().collect::<Vec<_>>();
-        self.workspace
-            .commits
+        let indices: Vec<usize> = commits
             .iter()
             .enumerate()
             .filter_map(|(index, commit)| {
@@ -533,7 +586,53 @@ impl DesktopView {
                     })
                     .then_some(index)
             })
-            .collect()
+            .collect();
+        let indices = Rc::new(indices);
+        let mut cache = self.history_details.log_cache.borrow_mut();
+        if cache.commits_len != commits.len()
+            || cache.first_oid != first_oid
+            || cache.last_oid != last_oid
+        {
+            cache.commits_len = commits.len();
+            cache.first_oid = first_oid.to_owned();
+            cache.last_oid = last_oid.to_owned();
+            cache.graph = None;
+        }
+        cache.query = query;
+        cache.visible_indices = Some(indices.clone());
+        indices
+    }
+
+    fn cached_commit_graph(&self) -> Option<Rc<graph::Graph>> {
+        let commits = &self.workspace.commits;
+        if commits.is_empty() {
+            return None;
+        }
+        let first_oid = commits.first().map(|c| c.oid.as_str()).unwrap_or("");
+        let last_oid = commits.last().map(|c| c.oid.as_str()).unwrap_or("");
+        {
+            let cache = self.history_details.log_cache.borrow();
+            if cache.commits_len == commits.len()
+                && cache.first_oid == first_oid
+                && cache.last_oid == last_oid
+                && let Some(g) = &cache.graph
+            {
+                return Some(g.clone());
+            }
+        }
+        let built = Rc::new(graph::Graph::from_commits(commits));
+        let mut cache = self.history_details.log_cache.borrow_mut();
+        if cache.commits_len != commits.len()
+            || cache.first_oid != first_oid
+            || cache.last_oid != last_oid
+        {
+            cache.commits_len = commits.len();
+            cache.first_oid = first_oid.to_owned();
+            cache.last_oid = last_oid.to_owned();
+            cache.visible_indices = None;
+        }
+        cache.graph = Some(built.clone());
+        Some(built)
     }
 
     fn handle_commit_click(
@@ -1046,7 +1145,9 @@ impl DesktopView {
                 ))
             });
 
-        let graph = (!filtered && count > 0).then(|| graph::Graph::from_commits(commits));
+        let graph = (!filtered && count > 0)
+            .then(|| self.cached_commit_graph())
+            .flatten();
         let natural_width = graph.as_ref().map_or(18., |g| g.width);
         let graph_width = natural_width.min(f32::from(width) / 3.2).max(38.);
 
@@ -1246,7 +1347,19 @@ impl DesktopView {
     }
 
     fn details(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
-        let selected_commits: Vec<&Commit> = if !self.workspace.selected_commits.is_empty() {
+        let selected_commits: Vec<&Commit> = if self.workspace.selected_commits.len() > 4 {
+            let by_oid: HashMap<&str, &Commit> = self
+                .workspace
+                .commits
+                .iter()
+                .map(|c| (c.oid.as_str(), c))
+                .collect();
+            self.workspace
+                .selected_commits
+                .iter()
+                .filter_map(|oid| by_oid.get(oid.as_str()).copied())
+                .collect()
+        } else if !self.workspace.selected_commits.is_empty() {
             self.workspace
                 .selected_commits
                 .iter()
@@ -1583,6 +1696,9 @@ impl DesktopView {
                 }),
             );
 
+        let owned_commits: Rc<Vec<Commit>> =
+            Rc::new(commits.iter().map(|c| (*c).clone()).collect());
+        let weak_view = cx.weak_entity();
         div()
             .flex_shrink_0()
             .h(self.multi_commit_details_height)
@@ -1592,150 +1708,169 @@ impl DesktopView {
             .child(resize_handle)
             .child(header)
             .child(
-                div()
-                    .id("multi-commit-details-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .children(commits.iter().enumerate().map(|(idx, commit)| {
-                        let oid = commit.oid.clone();
-                        let copy_oid = commit.oid.clone();
-                        let focus_oid = commit.oid.clone();
-                        let short = short_oid(&oid).to_owned();
-                        let rel = format_relative_date(&commit.date, today_days);
-                        let date_display = if rel != commit.date {
-                            format!("{} · {rel}", commit.date)
-                        } else {
-                            commit.date.clone()
+                uniform_list(
+                    "multi-commit-details-scroll",
+                    count,
+                    move |range, window, _cx| {
+                        let Some(entity) = weak_view.upgrade() else {
+                            return Vec::new();
                         };
-                        let body = self
-                            .workspace
-                            .selected_commit_bodies
-                            .get(&commit.oid)
-                            .cloned();
-
-                        div()
-                            .id(("multi-commit-card", idx))
-                            .px(px(12.))
-                            .py(px(9.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .when(idx > 0, |c| {
-                                c.border_t_1().border_color(rgb(theme().border))
-                            })
-                            .when(!commit.refs.is_empty(), |card| {
-                                card.child(
+                        range
+                            .filter_map(|idx| {
+                                let commit = owned_commits.get(idx)?;
+                                let oid = commit.oid.clone();
+                                let copy_oid = commit.oid.clone();
+                                let focus_oid = commit.oid.clone();
+                                let short = short_oid(&oid).to_owned();
+                                let rel = format_relative_date(&commit.date, today_days);
+                                let date_display = if rel != commit.date {
+                                    format!("{} · {rel}", commit.date)
+                                } else {
+                                    commit.date.clone()
+                                };
+                                Some(
                                     div()
+                                        .id(("multi-commit-card", idx))
+                                        .h(px(54.))
+                                        .px(px(12.))
+                                        .py(px(6.))
                                         .flex()
-                                        .flex_wrap()
-                                        .items_center()
+                                        .flex_col()
+                                        .justify_center()
                                         .gap(px(4.))
-                                        .children(commit.refs.iter().map(ref_pill_full)),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_size(rems(0.82))
-                                    .line_height(rems(1.25))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme().text))
-                                    .child(subject(commit).to_owned()),
-                            )
-                            .when_some(body, |card, body_text| {
-                                card.child(
-                                    div()
-                                        .text_size(rems(0.75))
-                                        .line_height(rems(1.32))
-                                        .text_color(rgb(theme().muted))
-                                        .child(body_text),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .min_w_0()
-                                    .text_size(rems(0.71))
-                                    .child(author_avatar(&commit.author, 16.))
-                                    .child(
-                                        elide(commit.author.clone())
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(theme().text)),
-                                    )
-                                    .child(
-                                        elide(date_display)
-                                            .flex_1()
-                                            .text_color(rgb(theme().subtle)),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("multi-copy-oid", idx))
-                                            .role(Role::Button)
-                                            .aria_label(tr("复制提交 ID", "Copy commit hash"))
-                                            .tab_index(0)
-                                            .tooltip(tooltip(format!(
-                                                "{}\n{copy_oid}",
-                                                tr(
-                                                    "点击复制完整提交 ID",
-                                                    "Click to copy full commit hash"
+                                        .when(idx > 0, |c| {
+                                            c.border_t_1().border_color(rgb(theme().border))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .min_w_0()
+                                                .children(
+                                                    commit
+                                                        .refs
+                                                        .iter()
+                                                        .take(2)
+                                                        .map(ref_pill_compact),
                                                 )
-                                            )))
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(rgb(theme().accent_bg))
-                                            .font_family(mono_font())
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(theme().link))
-                                            .hover(|s| s.bg(rgb(theme().hover)))
-                                            .child(short)
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    copy_oid.clone(),
-                                                ));
-                                                view.notice = Some(
-                                                    tr("已复制提交 ID", "Copied commit hash")
-                                                        .to_owned(),
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("multi-focus-single", idx))
-                                            .role(Role::Button)
-                                            .aria_label(tr(
-                                                "仅查看此提交",
-                                                "Inspect this commit only",
-                                            ))
-                                            .tab_index(0)
-                                            .tooltip(tooltip(
-                                                tr("仅查看此单条提交", "Focus only this commit")
-                                                    .to_owned(),
-                                            ))
-                                            .px(px(4.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(theme().subtle))
-                                            .hover(|s| {
-                                                s.bg(rgb(theme().hover))
-                                                    .text_color(rgb(theme().text))
-                                            })
-                                            .child(tr("单看", "Only"))
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                view.dispatch(
-                                                    Action::SelectCommit(focus_oid.clone()),
-                                                    cx,
-                                                );
-                                            })),
-                                    ),
-                            )
-                    })),
+                                                .child(
+                                                    elide(subject(commit).to_owned())
+                                                        .flex_1()
+                                                        .text_size(rems(0.8))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(rgb(theme().text)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .min_w_0()
+                                                .text_size(rems(0.71))
+                                                .child(author_avatar(&commit.author, 15.))
+                                                .child(
+                                                    elide(commit.author.clone())
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(theme().text)),
+                                                )
+                                                .child(
+                                                    elide(date_display)
+                                                        .flex_1()
+                                                        .text_color(rgb(theme().subtle)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("multi-copy-oid", idx))
+                                                        .role(Role::Button)
+                                                        .aria_label(tr(
+                                                            "复制提交 ID",
+                                                            "Copy commit hash",
+                                                        ))
+                                                        .tab_index(0)
+                                                        .tooltip(tooltip(format!(
+                                                            "{}\n{copy_oid}",
+                                                            tr(
+                                                                "点击复制完整提交 ID",
+                                                                "Click to copy full commit hash"
+                                                            )
+                                                        )))
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgb(theme().accent_bg))
+                                                        .font_family(mono_font())
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(theme().link))
+                                                        .hover(|s| s.bg(rgb(theme().hover)))
+                                                        .child(short)
+                                                        .on_click(window.listener_for(
+                                                            &entity,
+                                                            move |view, _, _, cx| {
+                                                                cx.write_to_clipboard(
+                                                                    ClipboardItem::new_string(
+                                                                        copy_oid.clone(),
+                                                                    ),
+                                                                );
+                                                                view.notice = Some(
+                                                                    tr(
+                                                                        "已复制提交 ID",
+                                                                        "Copied commit hash",
+                                                                    )
+                                                                    .to_owned(),
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id(("multi-focus-single", idx))
+                                                        .role(Role::Button)
+                                                        .aria_label(tr(
+                                                            "仅查看此提交",
+                                                            "Inspect this commit only",
+                                                        ))
+                                                        .tab_index(0)
+                                                        .tooltip(tooltip(
+                                                            tr(
+                                                                "仅查看此单条提交",
+                                                                "Focus only this commit",
+                                                            )
+                                                            .to_owned(),
+                                                        ))
+                                                        .px(px(4.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .text_size(px(10.5))
+                                                        .text_color(rgb(theme().subtle))
+                                                        .hover(|s| {
+                                                            s.bg(rgb(theme().hover))
+                                                                .text_color(rgb(theme().text))
+                                                        })
+                                                        .child(tr("单看", "Only"))
+                                                        .on_click(window.listener_for(
+                                                            &entity,
+                                                            move |view, _, _, cx| {
+                                                                view.dispatch(
+                                                                    Action::SelectCommit(
+                                                                        focus_oid.clone(),
+                                                                    ),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                            })
+                            .collect()
+                    },
+                )
+                .track_scroll(&self.history_details.multi_commit_scroll)
+                .flex_1()
+                .min_h_0(),
             )
     }
 
@@ -2531,7 +2666,11 @@ impl DesktopView {
         let Some(patch) = self.history_details.patch.as_ref() else {
             return;
         };
-        let count = patch.diff_blocks.len();
+        let count = if self.diff_side_by_side {
+            patch.diff_blocks.len()
+        } else {
+            patch.unified_block_rows.len()
+        };
         if count == 0 {
             return;
         }
@@ -2539,23 +2678,27 @@ impl DesktopView {
             if self.commit_diff_block_idx == 0 {
                 count - 1
             } else {
-                self.commit_diff_block_idx - 1
+                (self.commit_diff_block_idx - 1).min(count - 1)
             }
         } else {
             (self.commit_diff_block_idx + 1) % count
         };
         self.commit_diff_block_idx = next;
-        let visible_row = patch
-            .visible_diff_blocks
-            .get(next)
-            .map(|b| b.start_row)
-            .unwrap_or_else(|| {
-                let raw_row = patch.diff_blocks[next].start_row;
-                patch
-                    .visible_split_rows
-                    .binary_search(&raw_row)
-                    .unwrap_or(raw_row)
-            });
+        let visible_row = if self.diff_side_by_side {
+            patch
+                .visible_diff_blocks
+                .get(next)
+                .map(|b| b.start_row)
+                .unwrap_or_else(|| {
+                    let raw_row = patch.diff_blocks[next].start_row;
+                    patch
+                        .visible_split_rows
+                        .binary_search(&raw_row)
+                        .unwrap_or(raw_row)
+                })
+        } else {
+            patch.unified_block_rows[next]
+        };
         self.diff_scroll
             .scroll_to_item(visible_row, ScrollStrategy::Center);
         cx.notify();
@@ -2586,7 +2729,17 @@ impl DesktopView {
 
     fn expanded_commit_patch(&self, path: &Path, cx: &mut Context<Self>) -> Div {
         let path_label = path.to_string_lossy().into_owned();
-        let files = &self.workspace.changes;
+        let selected_parent = self.workspace.selected_file_parent.clone();
+        let files: &[ChangedFile] = selected_parent
+            .as_deref()
+            .and_then(|parent_oid| {
+                self.workspace
+                    .parent_changes
+                    .iter()
+                    .find(|g| g.parent_oid == parent_oid)
+                    .map(|g| g.files.as_slice())
+            })
+            .unwrap_or(&self.workspace.changes);
         let current_idx = files.iter().position(|f| f.path == path);
         let prev_path = current_idx
             .filter(|&i| i > 0)
@@ -2599,6 +2752,8 @@ impl DesktopView {
             .and_then(|i| files.get(i))
             .map(|f| f.status.clone());
         let counter = current_idx.map(|i| format!("{} / {}", i + 1, files.len()));
+        let prev_parent = selected_parent.clone();
+        let next_parent = selected_parent.clone();
         let inspect_path = path.to_path_buf();
         let inspect_rev = self
             .workspace
@@ -2620,11 +2775,13 @@ impl DesktopView {
             }
         });
 
-        let diff_count = self
-            .history_details
-            .patch
-            .as_ref()
-            .map_or(0, |p| p.diff_blocks.len());
+        let diff_count = self.history_details.patch.as_ref().map_or(0, |p| {
+            if self.diff_side_by_side {
+                p.diff_blocks.len()
+            } else {
+                p.unified_block_rows.len()
+            }
+        });
         let diff_count_label = (diff_count > 0).then(|| {
             if is_zh() {
                 format!("{diff_count} 处差异")
@@ -2652,42 +2809,26 @@ impl DesktopView {
                     .border_b_1()
                     .border_color(rgb(theme().border))
                     .child(
-                        command_button(
-                            "expanded-prev-diff",
-                            "↑",
-                            false,
-                            diff_count > 0 && self.diff_side_by_side,
-                        )
-                        .h(px(23.))
-                        .px(px(6.))
-                        .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
-                        .when(
-                            diff_count > 0 && self.diff_side_by_side,
-                            |btn| {
+                        command_button("expanded-prev-diff", "↑", false, diff_count > 0)
+                            .h(px(23.))
+                            .px(px(6.))
+                            .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                            .when(diff_count > 0, |btn| {
                                 btn.on_click(cx.listener(|view, _, _, cx| {
                                     view.jump_commit_diff_block(-1, cx);
                                 }))
-                            },
-                        ),
+                            }),
                     )
                     .child(
-                        command_button(
-                            "expanded-next-diff",
-                            "↓",
-                            false,
-                            diff_count > 0 && self.diff_side_by_side,
-                        )
-                        .h(px(23.))
-                        .px(px(6.))
-                        .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
-                        .when(
-                            diff_count > 0 && self.diff_side_by_side,
-                            |btn| {
+                        command_button("expanded-next-diff", "↓", false, diff_count > 0)
+                            .h(px(23.))
+                            .px(px(6.))
+                            .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                            .when(diff_count > 0, |btn| {
                                 btn.on_click(cx.listener(|view, _, _, cx| {
                                     view.jump_commit_diff_block(1, cx);
                                 }))
-                            },
-                        ),
+                            }),
                     )
                     .child(
                         div()
@@ -2705,7 +2846,17 @@ impl DesktopView {
                             ))
                             .when_some(prev_path, |btn, prev| {
                                 btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    view.dispatch(Action::SelectFile(prev.clone()), cx);
+                                    if let Some(parent_oid) = prev_parent.clone() {
+                                        view.dispatch(
+                                            Action::SelectParentFile {
+                                                parent_oid,
+                                                path: prev.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    } else {
+                                        view.dispatch(Action::SelectFile(prev.clone()), cx);
+                                    }
                                 }))
                             }),
                     )
@@ -2727,7 +2878,17 @@ impl DesktopView {
                             ))
                             .when_some(next_path, |btn, next| {
                                 btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    view.dispatch(Action::SelectFile(next.clone()), cx);
+                                    if let Some(parent_oid) = next_parent.clone() {
+                                        view.dispatch(
+                                            Action::SelectParentFile {
+                                                parent_oid,
+                                                path: next.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    } else {
+                                        view.dispatch(Action::SelectFile(next.clone()), cx);
+                                    }
                                 }))
                             }),
                     )
@@ -3381,10 +3542,22 @@ fn file_row(depth: usize) -> Div {
 }
 
 #[derive(Default)]
+struct LogViewCache {
+    commits_len: usize,
+    first_oid: String,
+    last_oid: String,
+    query: String,
+    visible_indices: Option<Rc<Vec<usize>>>,
+    graph: Option<Rc<graph::Graph>>,
+}
+
+#[derive(Default)]
 pub(super) struct HistoryDetails {
     selection: DetailSelection,
     changes: ChangeTree,
     patch: Option<Rc<ParsedPatch>>,
+    log_cache: RefCell<LogViewCache>,
+    multi_commit_scroll: gpui::UniformListScrollHandle,
 }
 
 #[derive(Default)]
@@ -3406,7 +3579,7 @@ pub(super) struct HistoryScrollReset {
 
 impl DesktopView {
     /// Run `syntect` diff highlighting on GPUI's background thread pool and attach the spans to
-    /// `patch` once finished. Holding a `Weak<OnceCell<PatchSyntax>>` automatically discards stale
+    /// `patch` once finished. Holding a `Weak` + generation automatically discards stale
     /// jobs if the user switches files, commits, repositories, or themes before completion.
     pub(super) fn schedule_patch_highlight(
         &self,
@@ -3417,13 +3590,17 @@ impl DesktopView {
         let Some(job) = job else {
             return;
         };
+        let expected_gen = job.generation;
         let target = Rc::downgrade(&patch.syntax);
+        let gen_cell = Rc::downgrade(&patch.syntax_gen);
         let bg = cx.background_executor().spawn(async move { job.run() });
         cx.spawn(async move |view, cx| {
             let result = bg.await;
             let _ = view.update(cx, |_, cx| {
-                if let Some(cell) = target.upgrade() {
-                    let _ = cell.set(result);
+                if let (Some(cell), Some(gen_ref)) = (target.upgrade(), gen_cell.upgrade())
+                    && gen_ref.get() == expected_gen
+                {
+                    *cell.borrow_mut() = Some(result);
                     cx.notify();
                 }
             });
@@ -3433,9 +3610,10 @@ impl DesktopView {
 }
 
 impl HistoryDetails {
-    pub(super) fn invalidate_patch(&mut self) {
-        self.patch = None;
-        self.selection.file = None;
+    pub(super) fn rehighlight_patch(&self) -> Option<(Rc<ParsedPatch>, DiffSyntaxJob)> {
+        let patch = self.patch.clone()?;
+        let job = patch.prepare_rehighlight()?;
+        Some((patch, job))
     }
 
     pub(super) fn patch_ref(&self) -> Option<&ParsedPatch> {
@@ -3515,7 +3693,7 @@ impl HistoryDetails {
                 if async_highlight {
                     pending_job = job;
                 } else if let Some(job) = job {
-                    let _ = patch.syntax.set(job.run());
+                    *patch.syntax.borrow_mut() = Some(job.run());
                 }
                 Rc::new(patch)
             });
@@ -3961,13 +4139,37 @@ pub(super) struct PatchSyntax {
     split_right: Vec<Vec<SyntaxSpan>>,
 }
 
-/// Self-contained `Send + 'static` job for computing `syntect` diff highlights off the UI thread.
-pub(super) struct DiffSyntaxJob {
-    light: bool,
+impl PatchSyntax {
+    pub(super) fn unified_at(&self, index: usize) -> &[SyntaxSpan] {
+        self.unified.get(index).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub(super) fn split_at(&self, row_idx: usize) -> (&[SyntaxSpan], &[SyntaxSpan]) {
+        (
+            self.split_left
+                .get(row_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            self.split_right
+                .get(row_idx)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        )
+    }
+}
+
+struct DiffSyntaxTemplate {
     unified_len: usize,
     split_len: usize,
     unified_line_info: Vec<(usize, bool)>,
     batches: Vec<DiffSyntaxBatch>,
+}
+
+/// Self-contained `Send + 'static` job for computing `syntect` diff highlights off the UI thread.
+pub(super) struct DiffSyntaxJob {
+    light: bool,
+    generation: u64,
+    template: Arc<DiffSyntaxTemplate>,
 }
 
 struct DiffSyntaxBatch {
@@ -3979,16 +4181,12 @@ struct DiffSyntaxBatch {
 }
 
 impl DiffSyntaxJob {
-    fn is_empty(&self) -> bool {
-        self.batches.is_empty()
-    }
-
     pub(super) fn run(self) -> PatchSyntax {
-        let mut unified = vec![Vec::new(); self.unified_len];
-        let mut split_left = vec![Vec::new(); self.split_len];
-        let mut split_right = vec![Vec::new(); self.split_len];
+        let mut unified = vec![Vec::new(); self.template.unified_len];
+        let mut split_left = vec![Vec::new(); self.template.split_len];
+        let mut split_right = vec![Vec::new(); self.template.split_len];
 
-        for batch in self.batches {
+        for batch in &self.template.batches {
             if !batch.left_entries.is_empty() {
                 let segments: Vec<(&str, bool)> = batch
                     .left_entries
@@ -3997,11 +4195,10 @@ impl DiffSyntaxJob {
                     .collect();
                 let spans_list =
                     syntax::highlight_code_segments_for_theme(&batch.path, &segments, self.light);
-                for ((row_idx, unified_idx), spans) in
-                    batch.left_targets.into_iter().zip(spans_list)
-                {
+                for (&(row_idx, unified_idx), spans) in batch.left_targets.iter().zip(spans_list) {
                     if let Some(u_idx) = unified_idx
-                        && let Some(&(line_len, has_prefix)) = self.unified_line_info.get(u_idx)
+                        && let Some(&(line_len, has_prefix)) =
+                            self.template.unified_line_info.get(u_idx)
                         && let Some(slot) = unified.get_mut(u_idx)
                         && slot.is_empty()
                     {
@@ -4021,11 +4218,10 @@ impl DiffSyntaxJob {
                     .collect();
                 let spans_list =
                     syntax::highlight_code_segments_for_theme(&batch.path, &segments, self.light);
-                for ((row_idx, unified_idx), spans) in
-                    batch.right_targets.into_iter().zip(spans_list)
-                {
+                for (&(row_idx, unified_idx), spans) in batch.right_targets.iter().zip(spans_list) {
                     if let Some(u_idx) = unified_idx
-                        && let Some(&(line_len, has_prefix)) = self.unified_line_info.get(u_idx)
+                        && let Some(&(line_len, has_prefix)) =
+                            self.template.unified_line_info.get(u_idx)
                         && let Some(slot) = unified.get_mut(u_idx)
                         && slot.is_empty()
                     {
@@ -4052,6 +4248,8 @@ pub(super) struct ParsedPatch {
     /// For Unified view: maps unified line index -> `Some((block_index, kind))` on the first line
     /// of each contiguous diff block (`O(1)` lookup during virtualized rendering).
     pub(super) unified_block_starts: Vec<Option<(usize, DiffBlockKind)>>,
+    /// Precomputed unified line indices of every contiguous diff block for O(1) ↑/↓ navigation.
+    pub(super) unified_block_rows: Vec<usize>,
     pub(super) split_rows: Vec<SplitDiffRow>,
     pub(super) split_meta: Vec<SplitRowMeta>,
     /// Indices into `split_rows` for read-only split view (omits redundant `@@ -1,... @@` top banner).
@@ -4060,27 +4258,49 @@ pub(super) struct ParsedPatch {
     /// Precomputed block ranges mapped into `visible_split_rows` indices.
     pub(super) visible_diff_blocks: Vec<DiffBlockMark>,
     pub(super) h_scroll: SplitHScroll,
-    /// Populated asynchronously by a background `DiffSyntaxJob` (or eagerly in sync tests).
-    pub(super) syntax: Rc<OnceCell<PatchSyntax>>,
+    /// Populated asynchronously by a background `DiffSyntaxJob` (supports in-place re-highlighting on theme switch).
+    pub(super) syntax: Rc<RefCell<Option<PatchSyntax>>>,
+    syntax_gen: Rc<Cell<u64>>,
+    syntax_template: Option<Arc<DiffSyntaxTemplate>>,
 }
 
 impl ParsedPatch {
-    pub(super) fn unified_syntax(&self, index: usize) -> &[SyntaxSpan] {
-        self.syntax
-            .get()
-            .and_then(|s| s.unified.get(index))
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    pub(super) fn borrow_syntax(&self) -> Ref<'_, Option<PatchSyntax>> {
+        self.syntax.borrow()
     }
 
-    pub(super) fn split_syntax(&self, row_idx: usize) -> (&[SyntaxSpan], &[SyntaxSpan]) {
-        match self.syntax.get() {
-            Some(s) => (
-                s.split_left.get(row_idx).map(Vec::as_slice).unwrap_or(&[]),
-                s.split_right.get(row_idx).map(Vec::as_slice).unwrap_or(&[]),
-            ),
-            None => (&[], &[]),
-        }
+    /// Build a fresh background [`DiffSyntaxJob`] for the current theme without rebuilding the patch
+    /// or losing scroll offset / hunk selections.
+    pub(super) fn prepare_rehighlight(&self) -> Option<DiffSyntaxJob> {
+        let template = self.syntax_template.clone()?;
+        let next_gen = self.syntax_gen.get().wrapping_add(1);
+        self.syntax_gen.set(next_gen);
+        Some(DiffSyntaxJob {
+            light: githalo::theme::is_light(),
+            generation: next_gen,
+            template,
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn unified_syntax_cloned(&self, index: usize) -> Vec<SyntaxSpan> {
+        self.syntax
+            .borrow()
+            .as_ref()
+            .map(|s| s.unified_at(index).to_vec())
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn split_syntax_cloned(&self, row_idx: usize) -> (Vec<SyntaxSpan>, Vec<SyntaxSpan>) {
+        self.syntax
+            .borrow()
+            .as_ref()
+            .map(|s| {
+                let (l, r) = s.split_at(row_idx);
+                (l.to_vec(), r.to_vec())
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -5029,12 +5249,15 @@ pub(super) fn render_patch_view_with_actions(
                     .child(
                         uniform_list(list_id, count, move |range, _, _| {
                             let scroll_x = list_h_scroll.offset();
+                            let syntax_guard = patch.borrow_syntax();
                             range
                                 .filter_map(|visible_idx| {
                                     let raw_idx = *patch.visible_split_rows.get(visible_idx)?;
                                     let row = patch.split_rows.get(raw_idx)?;
                                     let meta = patch.split_meta.get(raw_idx);
-                                    let (left_syntax, right_syntax) = patch.split_syntax(raw_idx);
+                                    let (left_syntax, right_syntax) = syntax_guard
+                                        .as_ref()
+                                        .map_or((&[][..], &[][..]), |s| s.split_at(raw_idx));
                                     Some(row.render_modern_with_actions(
                                         meta,
                                         scroll_x,
@@ -5058,15 +5281,15 @@ pub(super) fn render_patch_view_with_actions(
         let count = patch.lines.len();
         let longest = patch.longest;
         uniform_list(list_id, count, move |range, _, _| {
+            let syntax_guard = patch.borrow_syntax();
             range
                 .filter_map(|index| {
                     let line = patch.lines.get(index)?;
                     let block_start = patch.unified_block_starts.get(index).copied().flatten();
-                    Some(line.row_with_actions(
-                        patch.unified_syntax(index),
-                        block_start,
-                        actions.as_ref(),
-                    ))
+                    let spans = syntax_guard
+                        .as_ref()
+                        .map_or(&[][..], |s| s.unified_at(index));
+                    Some(line.row_with_actions(spans, block_start, actions.as_ref()))
                 })
                 .collect::<Vec<_>>()
         })
@@ -5198,17 +5421,31 @@ const MAX_DIFF_DISPLAY_BYTES: usize = 4_096;
 const MAX_INLINE_DIFF_BYTES: usize = 2_048;
 
 fn format_diff_display_line(line: &str) -> String {
-    let expanded = line.replace('\t', "    ");
-    if expanded.len() <= MAX_DIFF_DISPLAY_BYTES {
+    let truncated_input = line.len() > MAX_DIFF_DISPLAY_BYTES;
+    let slice = if truncated_input {
+        let mut end = MAX_DIFF_DISPLAY_BYTES;
+        while end > 0 && !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        &line[..end]
+    } else {
+        line
+    };
+    let expanded = if slice.contains('\t') {
+        slice.replace('\t', "    ")
+    } else {
+        slice.to_owned()
+    };
+    if !truncated_input && expanded.len() <= MAX_DIFF_DISPLAY_BYTES {
         return expanded;
     }
-    let mut end = MAX_DIFF_DISPLAY_BYTES;
+    let mut end = expanded.len().min(MAX_DIFF_DISPLAY_BYTES);
     while end > 0 && !expanded.is_char_boundary(end) {
         end -= 1;
     }
-    let mut truncated = expanded[..end].to_owned();
-    truncated.push_str(" …");
-    truncated
+    let mut out = expanded[..end].to_owned();
+    out.push_str(" …");
+    out
 }
 
 struct SplitSyntaxRowMeta {
@@ -5232,7 +5469,7 @@ impl ParsedPatch {
     pub(super) fn for_path(diff: &str, initial_path: Option<&Path>) -> Self {
         let (patch, job) = Self::for_path_async(diff, initial_path);
         if let Some(job) = job {
-            let _ = patch.syntax.set(job.run());
+            *patch.syntax.borrow_mut() = Some(job.run());
         }
         patch
     }
@@ -5484,26 +5721,39 @@ impl ParsedPatch {
             current_hunk_id,
         );
 
-        let job = build_diff_syntax_job(&lines, &split_rows, &split_syntax_meta);
+        let template = build_diff_syntax_template(&lines, &split_rows, &split_syntax_meta);
         let (split_meta, visible_split_rows, diff_blocks, visible_diff_blocks) =
             compute_split_diff_meta(&split_rows);
         let unified_block_starts = compute_unified_block_starts(&lines);
+        let unified_block_rows: Vec<usize> = unified_block_starts
+            .iter()
+            .enumerate()
+            .filter_map(|(row, entry)| entry.map(|_| row))
+            .collect();
         let max_cols = max_split_visual_cols(&split_rows);
         let max_content_px = max_cols as f32 * 8.2 + 36.0;
 
+        let syntax_template = (!template.batches.is_empty()).then(|| Arc::new(template));
+        let pending_job = syntax_template.as_ref().map(|tpl| DiffSyntaxJob {
+            light: githalo::theme::is_light(),
+            generation: 0,
+            template: tpl.clone(),
+        });
         let patch = Self {
             lines,
             longest,
             unified_block_starts,
+            unified_block_rows,
             split_rows,
             split_meta,
             visible_split_rows,
             diff_blocks,
             visible_diff_blocks,
             h_scroll: SplitHScroll::new(max_content_px),
-            syntax: Rc::new(OnceCell::new()),
+            syntax: Rc::new(RefCell::new(None)),
+            syntax_gen: Rc::new(Cell::new(0)),
+            syntax_template,
         };
-        let pending_job = (!job.is_empty()).then_some(job);
         (patch, pending_job)
     }
 }
@@ -5761,12 +6011,12 @@ fn shift_spans_for_unified_meta(
 }
 
 /// Collect old-file (left) and new-file (right) code segments per file with fresh parser state
-/// flags at every hunk boundary into a `Send + 'static` [`DiffSyntaxJob`] for background execution.
-fn build_diff_syntax_job(
+/// flags at every hunk boundary into a reusable [`DiffSyntaxTemplate`] for background execution.
+fn build_diff_syntax_template(
     lines: &[DiffLine],
     split_rows: &[SplitDiffRow],
     split_meta: &[SplitSyntaxRowMeta],
-) -> DiffSyntaxJob {
+) -> DiffSyntaxTemplate {
     let unified_line_info = lines
         .iter()
         .map(|l| {
@@ -5818,8 +6068,7 @@ fn build_diff_syntax_job(
         }
     }
 
-    DiffSyntaxJob {
-        light: githalo::theme::is_light(),
+    DiffSyntaxTemplate {
         unified_len: lines.len(),
         split_len: split_rows.len(),
         unified_line_info,
@@ -6219,11 +6468,11 @@ mod tests {
                 assert_eq!(right.kind, SplitCellKind::Added);
                 assert_eq!(right.line_no, Some(12));
                 assert_eq!(right.prefix.as_ref(), "const extra = '中文新增';");
-                let (_, right_syntax) = patch.split_syntax(3);
+                let (_, right_syntax) = patch.split_syntax_cloned(3);
                 assert!(!right_syntax.is_empty());
                 let merged = merge_diff_highlights(
                     &right.full_code(),
-                    right_syntax,
+                    &right_syntax,
                     None,
                     theme().diff_added_word_bg,
                     theme().diff_added_fg,
@@ -6300,9 +6549,9 @@ mod tests {
         assert_eq!(patch.diff_blocks.len(), 41);
         assert_eq!(patch.visible_diff_blocks.len(), patch.diff_blocks.len());
         // Unified and split rows both receive syntax spans without cross-hunk corruption.
-        assert!((0..patch.lines.len()).any(|i| !patch.unified_syntax(i).is_empty()));
+        assert!((0..patch.lines.len()).any(|i| !patch.unified_syntax_cloned(i).is_empty()));
         assert!((0..patch.split_rows.len()).any(|i| {
-            let (l, r) = patch.split_syntax(i);
+            let (l, r) = patch.split_syntax_cloned(i);
             !l.is_empty() && !r.is_empty()
         }));
     }
@@ -6313,19 +6562,26 @@ mod tests {
         let (patch, job) = ParsedPatch::for_path_async(diff, Some(Path::new("demo.rs")));
         // Immediately after sync parse, structure is ready and syntax is not yet populated.
         assert_eq!(patch.diff_blocks.len(), 1);
-        assert!(patch.syntax.get().is_none());
-        assert!(patch.unified_syntax(4).is_empty());
+        assert_eq!(patch.unified_block_rows.len(), 1);
+        assert!(patch.syntax.borrow().is_none());
+        assert!(patch.unified_syntax_cloned(4).is_empty());
 
         let job = job.expect("expected background syntax job");
         let syntax_result = std::thread::spawn(move || job.run())
             .join()
             .expect("background highlight thread panicked");
-        let _ = patch.syntax.set(syntax_result);
+        *patch.syntax.borrow_mut() = Some(syntax_result);
 
-        assert!(!patch.unified_syntax(4).is_empty());
-        let (left_spans, right_spans) = patch.split_syntax(1);
+        assert!(!patch.unified_syntax_cloned(4).is_empty());
+        let (left_spans, right_spans) = patch.split_syntax_cloned(1);
         assert!(!left_spans.is_empty());
         assert!(!right_spans.is_empty());
+
+        // Rehighlight keeps ParsedPatch intact and regenerates syntax spans for theme changes.
+        let rejob = patch.prepare_rehighlight().expect("rehighlight job");
+        let refreshed = rejob.run();
+        *patch.syntax.borrow_mut() = Some(refreshed);
+        assert!(!patch.unified_syntax_cloned(4).is_empty());
     }
 
     #[test]

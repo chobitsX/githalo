@@ -8,12 +8,27 @@ impl Workspace {
         }
         self.selected = id;
         self.history_request = self.next_id();
+        self.latest_history_request
+            .store(self.history_request, Ordering::Relaxed);
         self.changes_request = self.next_id();
         self.latest_changes_request
             .store(self.changes_request, Ordering::Relaxed);
         self.commit_refs_request = self.next_id();
         self.latest_commit_refs_request
             .store(self.commit_refs_request, Ordering::Relaxed);
+        let cancel_bg = self.next_id();
+        self.latest_branches_request
+            .store(cancel_bg, Ordering::Relaxed);
+        self.latest_working_changes_request
+            .store(cancel_bg, Ordering::Relaxed);
+        self.latest_stashes_request
+            .store(cancel_bg, Ordering::Relaxed);
+        self.latest_shelves_request
+            .store(cancel_bg, Ordering::Relaxed);
+        self.latest_cherry_pick_state_request
+            .store(cancel_bg, Ordering::Relaxed);
+        self.latest_repo_op_states_request
+            .store(cancel_bg, Ordering::Relaxed);
         self.close_diff();
         self.selected_commit = None;
         self.selected_commits.clear();
@@ -38,6 +53,7 @@ impl Workspace {
         self.project_gutter_requests.clear();
         self.dirs.clear();
         self.tree.clear();
+        self.tree_version = self.tree_version.wrapping_add(1);
         self.project_git_status.clear();
         self.open_project_files.clear();
         self.active_project_file = None;
@@ -46,7 +62,7 @@ impl Workspace {
         self.reset_daily();
         self.stashes = StashState::default();
         self.cherry_pick = CherryPickState::default();
-        self.repo_ops = RepoOpsState::default();
+        self.repo_ops.reset_for_worktree_switch();
         self.shelves = ShelfState::default();
         if id.is_some() {
             self.load_history();
@@ -71,8 +87,13 @@ impl Workspace {
         let limit = self.history_limit;
         let filter = self.branch_filter.clone();
         self.history_request = tag;
+        self.latest_history_request.store(tag, Ordering::Relaxed);
         self.history_loading = true;
+        let latest = self.latest_history_request.clone();
         self.runtime.detail.run(move || {
+            if latest.load(Ordering::Relaxed) != tag {
+                return Event::History(tag, Ok(Vec::new()));
+            }
             Event::History(
                 tag,
                 history::recent_for_branch(&target.root, limit, filter.as_deref()),
@@ -213,7 +234,7 @@ impl Workspace {
             self.commit_refs_loading = !same_selection || self.selected_commit_refs.is_empty();
             let single_oid = ordered[0].clone();
             let latest_refs = self.latest_commit_refs_request.clone();
-            self.runtime.detail.run(move || {
+            self.runtime.prefetch.run(move || {
                 if latest_refs.load(Ordering::Relaxed) != refs_tag {
                     return Event::CommitRefs(refs_tag, Ok(Vec::new()));
                 }
@@ -371,6 +392,7 @@ impl Workspace {
         self.dir_requests.clear();
         self.dirs.clear();
         self.tree.clear();
+        self.tree_version = self.tree_version.wrapping_add(1);
         self.tree_loading = false;
         self.load_dir(PathBuf::new());
         self.load_project_git_status();
@@ -399,7 +421,7 @@ impl Workspace {
         let tag = self.next_id();
         self.project_status_request = tag;
         self.runtime
-            .detail
+            .prefetch
             .run(move || Event::ProjectGitStatus(tag, project_files::git_status_map(&target.root)));
     }
 
@@ -443,7 +465,20 @@ impl Workspace {
         self.project_file_requests.insert(path.clone(), request);
         self.runtime.detail.run(move || {
             let result = project_files::read_file(&target.root, &path);
-            let gutter = project_files::line_diff_markers(&target.root, &path).unwrap_or_default();
+            let skip_gutter = matches!(
+                result,
+                Ok(ProjectFileContent::Binary { .. })
+                    | Ok(ProjectFileContent::Text {
+                        truncated: true,
+                        ..
+                    })
+                    | Err(_)
+            );
+            let gutter = if skip_gutter {
+                GutterDiffMap::default()
+            } else {
+                project_files::line_diff_markers(&target.root, &path).unwrap_or_default()
+            };
             Event::ProjectFileLoaded {
                 request,
                 path,
@@ -451,6 +486,47 @@ impl Workspace {
                 gutter,
             }
         });
+    }
+
+    /// Re-reads all currently open project files silently after a Git operation mutates the
+    /// working tree (branch switch, pull, reset, rollback, stash pop, etc.).
+    pub(super) fn reload_open_project_files_silently(&mut self) {
+        let Some(target) = self.current_target() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = self
+            .open_project_files
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        for path in paths {
+            let request = self.next_id();
+            self.project_file_requests.insert(path.clone(), request);
+            let root = target.root.clone();
+            self.runtime.prefetch.run(move || {
+                let result = project_files::read_file(&root, &path);
+                let skip_gutter = matches!(
+                    result,
+                    Ok(ProjectFileContent::Binary { .. })
+                        | Ok(ProjectFileContent::Text {
+                            truncated: true,
+                            ..
+                        })
+                        | Err(_)
+                );
+                let gutter = if skip_gutter {
+                    GutterDiffMap::default()
+                } else {
+                    project_files::line_diff_markers(&root, &path).unwrap_or_default()
+                };
+                Event::ProjectFileLoaded {
+                    request,
+                    path,
+                    result,
+                    gutter,
+                }
+            });
+        }
     }
 
     pub(super) fn load_project_file_blame(&mut self, path: PathBuf) {
@@ -478,7 +554,7 @@ impl Workspace {
         };
         let request = self.next_id();
         self.project_gutter_requests.insert(path.clone(), request);
-        self.runtime.detail.run(move || {
+        self.runtime.prefetch.run(move || {
             let gutter = project_files::line_diff_markers(&target.root, &path).unwrap_or_default();
             Event::ProjectFileGutterLoaded {
                 request,
@@ -522,8 +598,18 @@ impl Workspace {
         let Some(target) = self.current_target() else {
             return;
         };
+        if self.writing(target.id) {
+            self.message = Some(
+                crate::i18n::tr(
+                    "当前仓库正在执行 Git 操作，请完成后再保存文件",
+                    "A Git operation is running on this repository; save once it completes",
+                )
+                .to_owned(),
+            );
+            return;
+        }
         let target_clone = target.clone();
-        self.runtime.write.run(move || {
+        self.runtime.file_io.run(move || {
             let result = project_files::write_file(&target_clone.root, &path, &content)
                 .map(|()| ProjectFileMutation::Saved { path, content });
             Event::ProjectFileMutated {
@@ -537,8 +623,18 @@ impl Workspace {
         let Some(target) = self.current_target() else {
             return;
         };
+        if self.writing(target.id) {
+            self.message = Some(
+                crate::i18n::tr(
+                    "当前仓库正在执行 Git 操作，请完成后再新建文件",
+                    "A Git operation is running on this repository; try again once it completes",
+                )
+                .to_owned(),
+            );
+            return;
+        }
         let target_clone = target.clone();
-        self.runtime.write.run(move || {
+        self.runtime.file_io.run(move || {
             let result = project_files::create_file(&target_clone.root, &path)
                 .map(|()| ProjectFileMutation::CreatedFile(path));
             Event::ProjectFileMutated {
@@ -552,8 +648,18 @@ impl Workspace {
         let Some(target) = self.current_target() else {
             return;
         };
+        if self.writing(target.id) {
+            self.message = Some(
+                crate::i18n::tr(
+                    "当前仓库正在执行 Git 操作，请完成后再新建文件夹",
+                    "A Git operation is running on this repository; try again once it completes",
+                )
+                .to_owned(),
+            );
+            return;
+        }
         let target_clone = target.clone();
-        self.runtime.write.run(move || {
+        self.runtime.file_io.run(move || {
             let result = project_files::create_dir(&target_clone.root, &path)
                 .map(|()| ProjectFileMutation::CreatedDir(path));
             Event::ProjectFileMutated {
@@ -567,8 +673,18 @@ impl Workspace {
         let Some(target) = self.current_target() else {
             return;
         };
+        if self.writing(target.id) {
+            self.message = Some(
+                crate::i18n::tr(
+                    "当前仓库正在执行 Git 操作，请完成后再重命名",
+                    "A Git operation is running on this repository; try again once it completes",
+                )
+                .to_owned(),
+            );
+            return;
+        }
         let target_clone = target.clone();
-        self.runtime.write.run(move || {
+        self.runtime.file_io.run(move || {
             let result = project_files::rename_entry(&target_clone.root, &from, &to)
                 .map(|()| ProjectFileMutation::Renamed { from, to });
             Event::ProjectFileMutated {
@@ -582,8 +698,18 @@ impl Workspace {
         let Some(target) = self.current_target() else {
             return;
         };
+        if self.writing(target.id) {
+            self.message = Some(
+                crate::i18n::tr(
+                    "当前仓库正在执行 Git 操作，请完成后再删除",
+                    "A Git operation is running on this repository; try again once it completes",
+                )
+                .to_owned(),
+            );
+            return;
+        }
         let target_clone = target.clone();
-        self.runtime.write.run(move || {
+        self.runtime.file_io.run(move || {
             let result = project_files::delete_entry(&target_clone.root, &path)
                 .map(|()| ProjectFileMutation::Deleted(path));
             Event::ProjectFileMutated {
@@ -646,6 +772,11 @@ impl Workspace {
         result: Result<ProjectFileMutation, String>,
     ) {
         if self.current_target().as_ref() != Some(&target) {
+            if let Err(err) = result {
+                self.message = Some(err);
+            } else {
+                self.start_dirty_check(target.id);
+            }
             return;
         }
         match result {
@@ -798,6 +929,7 @@ impl Workspace {
 
     fn rebuild_tree(&mut self) {
         self.tree.clear();
+        self.tree_version = self.tree_version.wrapping_add(1);
         let Some(roots) = self.dirs.get(Path::new("")) else {
             return;
         };

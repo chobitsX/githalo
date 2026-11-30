@@ -76,26 +76,27 @@ pub fn scan_nested_repos(root: &Path, max_depth: usize, max_dirs: usize) -> Nest
             continue;
         };
 
-        let mut children: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
-            .collect();
-        children.sort();
-
-        for path in children {
-            let Ok(meta) = fs::symlink_metadata(&path) else {
+        // Filter to non-symlink directories using `DirEntry::file_type()` (from readdir d_type
+        // on macOS/Linux) before sorting so directories containing tens of thousands of regular
+        // files do not incur an `lstat` syscall and sort entry for every file.
+        let mut children: Vec<(PathBuf, String)> = Vec::new();
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            if meta.file_type().is_symlink() || !meta.is_dir() {
+            if ft.is_symlink() || !ft.is_dir() {
                 continue;
             }
-            let Some(name_os) = path.file_name() else {
-                continue;
-            };
+            let name_os = entry.file_name();
             let name = name_os.to_string_lossy();
             if should_skip_dir(&name) {
                 continue;
             }
+            children.push((entry.path(), name.into_owned()));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
 
+        for (path, name) in children {
             visited_dirs += 1;
             if visited_dirs > max_dirs {
                 truncated = true;
@@ -118,7 +119,7 @@ pub fn scan_nested_repos(root: &Path, max_depth: usize, max_dirs: usize) -> Nest
                 let display_name = canonical
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| name.into_owned());
+                    .unwrap_or(name);
                 repos.push(DiscoveredNestedRepo {
                     root: canonical,
                     name: display_name,

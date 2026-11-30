@@ -1,11 +1,9 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
-    fs,
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::git::{is_oid, os_string, read_command};
@@ -399,6 +397,8 @@ fn split_nul(data: &[u8]) -> Option<(&[u8], &[u8])> {
 pub(crate) fn diff_tree(root: &Path) -> Command {
     let mut cmd = read_command(root);
     cmd.args([
+        "-c",
+        "diff.suppressBlankEmpty=false",
         "diff-tree",
         "--root",
         "--no-commit-id",
@@ -406,6 +406,8 @@ pub(crate) fn diff_tree(root: &Path) -> Command {
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "--ignore-submodules=none",
         "--find-renames",
     ]);
@@ -450,8 +452,9 @@ struct CommitMetaBatch {
     bodies: BTreeMap<String, String>,
 }
 
-/// Read first-parent OIDs (for all `oids`) and commit bodies (for the first 40 commits) in a
-/// single `git show --stdin` process, avoiding per-commit `cat-file` spawn storms.
+/// Read first-parent OIDs (for all `oids`) and commit bodies (only for the first 40 commits) in
+/// at most two `git log --stdin` processes, avoiding per-commit `cat-file` spawn storms and
+/// unnecessary body allocation for large multi-commit selections.
 fn read_commit_meta_batch(
     root: &Path,
     oids: &[String],
@@ -459,66 +462,77 @@ fn read_commit_meta_batch(
 ) -> Result<CommitMetaBatch, String> {
     let mut first_parents = HashMap::with_capacity(oids.len());
     let mut bodies = BTreeMap::new();
-    let mut stdin_buf = String::with_capacity(oids.len() * 42);
     for oid in oids {
         if !is_oid(oid.as_bytes()) {
             return Err("无效的提交 ID".into());
         }
-        stdin_buf.push_str(oid);
-        stdin_buf.push('\n');
     }
-    if stdin_buf.is_empty() {
+    if oids.is_empty() {
         return Ok(CommitMetaBatch {
             first_parents,
             bodies,
         });
     }
-    let body_targets: HashSet<&str> = if include_bodies {
-        oids.iter().take(40).map(String::as_str).collect()
-    } else {
-        HashSet::new()
-    };
-    let mut cmd = read_command(root);
-    let format = if include_bodies {
-        "--format=%H%x00%P%x00%b"
-    } else {
-        "--format=%H%x00%P"
-    };
-    cmd.args([
-        "log",
-        "--no-walk=unsorted",
-        "--no-show-signature",
-        "--no-color",
-        "-z",
-        format,
-        "--stdin",
-    ]);
-    let data = run_with_stdin(&mut cmd, stdin_buf.as_bytes())?;
-    let mut iter = fields(&data);
-    while let Some(oid_bytes) = iter.next() {
-        let Some(parents_bytes) = iter.next() else {
-            break;
-        };
-        let body_bytes = if include_bodies { iter.next() } else { None };
-        let oid = String::from_utf8_lossy(oid_bytes).trim().to_owned();
-        if oid.is_empty() {
-            continue;
+
+    let mut run_chunk = |slice: &[String], with_body: bool| -> Result<(), String> {
+        if slice.is_empty() {
+            return Ok(());
         }
-        let first_parent = std::str::from_utf8(parents_bytes)
-            .ok()
-            .and_then(|s| s.split_whitespace().next())
-            .filter(|p| is_oid(p.as_bytes()))
-            .map(str::to_owned);
-        first_parents.insert(oid.clone(), first_parent);
-        if let Some(raw_body) = body_bytes
-            && body_targets.contains(oid.as_str())
-        {
-            let body = String::from_utf8_lossy(raw_body).trim().to_owned();
-            if !body.is_empty() {
-                bodies.insert(oid, body);
+        let mut stdin_buf = String::with_capacity(slice.len() * 42);
+        for oid in slice {
+            stdin_buf.push_str(oid);
+            stdin_buf.push('\n');
+        }
+        let mut cmd = read_command(root);
+        let format = if with_body {
+            "--format=%H%x00%P%x00%b"
+        } else {
+            "--format=%H%x00%P"
+        };
+        cmd.args([
+            "log",
+            "--no-walk=unsorted",
+            "--no-show-signature",
+            "--no-color",
+            "-z",
+            format,
+            "--stdin",
+        ]);
+        let data = run_with_stdin(&mut cmd, stdin_buf.as_bytes())?;
+        let mut iter = fields(&data);
+        while let Some(oid_bytes) = iter.next() {
+            let Some(parents_bytes) = iter.next() else {
+                break;
+            };
+            let body_bytes = if with_body { iter.next() } else { None };
+            let oid = String::from_utf8_lossy(oid_bytes).trim().to_owned();
+            if oid.is_empty() {
+                continue;
+            }
+            let first_parent = std::str::from_utf8(parents_bytes)
+                .ok()
+                .and_then(|s| s.split_whitespace().next())
+                .filter(|p| is_oid(p.as_bytes()))
+                .map(str::to_owned);
+            first_parents.insert(oid.clone(), first_parent);
+            if let Some(raw_body) = body_bytes {
+                let body = String::from_utf8_lossy(raw_body).trim().to_owned();
+                if !body.is_empty() {
+                    bodies.insert(oid, body);
+                }
             }
         }
+        Ok(())
+    };
+
+    if include_bodies {
+        let split_at = oids.len().min(40);
+        run_chunk(&oids[..split_at], true)?;
+        run_chunk(&oids[split_at..], false)?;
+    } else {
+        run_chunk(oids, false)?;
     }
+
     Ok(CommitMetaBatch {
         first_parents,
         bodies,
@@ -526,19 +540,30 @@ fn read_commit_meta_batch(
 }
 
 /// Build `<oid> <first_parent>\n` (or `<oid>\n` for root commits) input for `git diff-tree --stdin`
-/// in oldest -> newest order so merge commits compare strictly against their first parent.
+/// so merge commits compare strictly against their first parent.
+/// `reverse_order = false` emits oldest -> newest; `true` emits newest -> oldest (for reverse apply).
 fn build_diff_tree_stdin(
     oids: &[String],
     first_parents: &HashMap<String, Option<String>>,
+    reverse_order: bool,
 ) -> Vec<u8> {
     let mut input = String::with_capacity(oids.len() * 84);
-    for oid in oids.iter().rev() {
+    let mut push_oid = |oid: &String| {
         input.push_str(oid);
         if let Some(Some(parent)) = first_parents.get(oid) {
             input.push(' ');
             input.push_str(parent);
         }
         input.push('\n');
+    };
+    if reverse_order {
+        for oid in oids {
+            push_oid(oid);
+        }
+    } else {
+        for oid in oids.iter().rev() {
+            push_oid(oid);
+        }
     }
     input.into_bytes()
 }
@@ -685,7 +710,7 @@ pub fn changed_files_for_commits(
         });
     }
     // Single-process batch diff-tree across all non-contiguous commits in oldest -> newest order.
-    let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents);
+    let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents, false);
     let mut cmd = diff_tree(root);
     cmd.args(["--name-status", "-z", "--stdin"]);
     let raw = run_with_stdin(&mut cmd, &stdin_data).map_err(|err| {
@@ -725,15 +750,19 @@ pub fn file_diff_for_commits(
         return file_diff_from(&mut cmd, file);
     }
     // Single-process batch patch for the selected file across all non-contiguous commits.
-    let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents);
+    let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents, false);
     let mut cmd = read_command(root);
     cmd.args([
+        "-c",
+        "diff.suppressBlankEmpty=false",
         "diff-tree",
         "--root",
         "-r",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "--ignore-submodules=none",
         "--find-renames",
         "--format=commit %h",
@@ -940,63 +969,121 @@ pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<C
 }
 
 /// Annotate (blame) a file at `revision` (e.g. a commit OID or `"HEAD"`).
-/// Uses `--porcelain` (not `--line-porcelain`) so commit headers are emitted once per unique OID,
-/// reducing output size by ~80% and dramatically speeding up large multi-thousand-line files.
+/// Uses `--porcelain` (not `--line-porcelain`) and streams stdout with hard row/byte caps
+/// (15,000 lines / 16 MiB) so giant or minified files cannot exhaust memory.
 pub fn file_blame(root: &Path, revision: &str, path: &Path) -> Result<Vec<BlameLine>, String> {
+    const MAX_BLAME_LINES: usize = 15_000;
+    const MAX_BLAME_BYTES: usize = 16 * 1024 * 1024;
     if revision != "HEAD" && !is_oid(revision.as_bytes()) {
         return Err("无效的提交修订".into());
     }
     verify_worktree_path(path)?;
     let mut cmd = read_command(root);
-    cmd.args(["blame", "--porcelain", revision, "--"]).arg(path);
-    let data = run(&mut cmd)?;
-    let text = String::from_utf8_lossy(&data);
+    cmd.args(["blame", "--porcelain", revision, "--"])
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take().expect("piped Git stdout");
+    let stderr = child.stderr.take().expect("piped Git stderr");
 
     // Cache commit metadata (`oid -> (author, date, summary)`) emitted on first occurrence.
     let mut commit_meta: HashMap<String, (String, String, String)> = HashMap::new();
-    let mut lines = Vec::with_capacity(text.len() / 64);
+    let mut lines: Vec<BlameLine> = Vec::new();
     let mut cur_oid = String::new();
     let mut cur_line: usize = 0;
 
-    for raw in text.lines() {
-        if let Some(content) = raw.strip_prefix('\t') {
-            let (author, date, summary) = commit_meta
-                .get(&cur_oid)
-                .cloned()
-                .unwrap_or_else(|| (String::new(), String::new(), String::new()));
-            lines.push(BlameLine {
-                oid: cur_oid.clone(),
-                author,
-                date,
-                summary,
-                line_number: cur_line,
-                content: content.to_owned(),
-            });
-            continue;
-        }
-        if let Some(author) = raw.strip_prefix("author ") {
-            commit_meta.entry(cur_oid.clone()).or_default().0 = author.to_owned();
-        } else if let Some(ts) = raw.strip_prefix("author-time ") {
-            if let Ok(secs) = ts.trim().parse::<i64>() {
-                let date = chrono::DateTime::from_timestamp(secs, 0)
-                    .map(|dt| dt.format("%Y-%m-%d").to_string())
-                    .unwrap_or_default();
-                commit_meta.entry(cur_oid.clone()).or_default().1 = date;
-            }
-        } else if let Some(summary) = raw.strip_prefix("summary ") {
-            commit_meta.entry(cur_oid.clone()).or_default().2 = summary.to_owned();
-        } else {
-            let mut parts = raw.split_whitespace();
-            if let Some(first) = parts.next()
-                && is_oid(first.as_bytes())
-            {
-                cur_oid = first.to_owned();
-                let _orig = parts.next();
-                if let Some(final_line) = parts.next().and_then(|s| s.parse::<usize>().ok()) {
-                    cur_line = final_line;
+    let (status_res, truncated, err_bytes) = std::thread::scope(|scope| {
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        });
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut raw_buf = Vec::new();
+        let mut total_bytes = 0usize;
+        let mut truncated = false;
+        let mut io_err: Option<std::io::Error> = None;
+
+        loop {
+            raw_buf.clear();
+            match std::io::BufRead::read_until(&mut reader, b'\n', &mut raw_buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total_bytes = total_bytes.saturating_add(n);
+                    if total_bytes > MAX_BLAME_BYTES {
+                        truncated = true;
+                        break;
+                    }
+                    let line_bytes = raw_buf
+                        .strip_suffix(b"\n")
+                        .unwrap_or(&raw_buf)
+                        .strip_suffix(b"\r")
+                        .unwrap_or_else(|| raw_buf.strip_suffix(b"\n").unwrap_or(&raw_buf));
+                    let raw = String::from_utf8_lossy(line_bytes);
+                    if let Some(content) = raw.strip_prefix('\t') {
+                        let (author, date, summary) = commit_meta
+                            .get(&cur_oid)
+                            .cloned()
+                            .unwrap_or_else(|| (String::new(), String::new(), String::new()));
+                        lines.push(BlameLine {
+                            oid: cur_oid.clone(),
+                            author,
+                            date,
+                            summary,
+                            line_number: cur_line,
+                            content: content.to_owned(),
+                        });
+                        if lines.len() >= MAX_BLAME_LINES {
+                            truncated = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if let Some(author) = raw.strip_prefix("author ") {
+                        commit_meta.entry(cur_oid.clone()).or_default().0 = author.to_owned();
+                    } else if let Some(ts) = raw.strip_prefix("author-time ") {
+                        if let Ok(secs) = ts.trim().parse::<i64>() {
+                            let date = chrono::DateTime::from_timestamp(secs, 0)
+                                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                                .unwrap_or_default();
+                            commit_meta.entry(cur_oid.clone()).or_default().1 = date;
+                        }
+                    } else if let Some(summary) = raw.strip_prefix("summary ") {
+                        commit_meta.entry(cur_oid.clone()).or_default().2 = summary.to_owned();
+                    } else {
+                        let mut parts = raw.split_whitespace();
+                        if let Some(first) = parts.next()
+                            && is_oid(first.as_bytes())
+                        {
+                            cur_oid = first.to_owned();
+                            let _orig = parts.next();
+                            if let Some(final_line) =
+                                parts.next().and_then(|s| s.parse::<usize>().ok())
+                            {
+                                cur_line = final_line;
+                            }
+                        }
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    io_err = Some(err);
+                    break;
                 }
             }
         }
+        if truncated || io_err.is_some() {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let err = err_handle.join().unwrap_or_default();
+        (io_err.map(Err).unwrap_or(status), truncated, err)
+    });
+
+    let status = status_res.map_err(|e| e.to_string())?;
+    if !truncated && !status.success() {
+        return Err(String::from_utf8_lossy(&err_bytes).trim().to_owned());
     }
     Ok(lines)
 }
@@ -1036,10 +1123,14 @@ fn diff_working_tree_cmd(root: &Path, from_oid: &str) -> Result<Command, String>
     }
     let mut cmd = read_command(root);
     cmd.args([
+        "-c",
+        "diff.suppressBlankEmpty=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "--ignore-submodules=none",
         "--find-renames",
         from_oid,
@@ -1234,14 +1325,40 @@ pub fn file_content_at_revision(
     })
 }
 
-static TEMP_DIFF_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempFileGuard(PathBuf);
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+fn read_blob_bounded(root: &Path, spec: &OsString, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let mut cmd = read_command(root);
+    cmd.args(["cat-file", "blob"])
+        .arg(spec)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take().expect("piped Git stdout");
+    let stderr = child.stderr.take().expect("piped Git stderr");
+    let (res, err_bytes) = std::thread::scope(|scope| {
+        let err_handle = scope.spawn(move || {
+            let mut err = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut err);
+            err
+        });
+        let mut buf = Vec::new();
+        let cap = (max_bytes as u64).saturating_add(1);
+        let read_res = stdout.take(cap).read_to_end(&mut buf);
+        let truncated = buf.len() > max_bytes;
+        if truncated || read_res.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let err = err_handle.join().unwrap_or_default();
+        (read_res.and(status).map(|s| (s, truncated, buf)), err)
+    });
+    let (status, truncated, mut buf) = res.map_err(|e| e.to_string())?;
+    if !truncated && !status.success() {
+        return Err(String::from_utf8_lossy(&err_bytes).trim().to_owned());
     }
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok(buf)
 }
 
 fn run_no_index_diff(
@@ -1253,11 +1370,15 @@ fn run_no_index_diff(
 ) -> Result<String, String> {
     let mut cmd = read_command(root);
     cmd.args([
+        "-c",
+        "diff.suppressBlankEmpty=false",
         "diff",
         "--no-index",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "--",
     ])
     .arg(left)
@@ -1295,19 +1416,24 @@ fn run_no_index_diff(
     if raw.trim().is_empty() {
         return Ok(String::new());
     }
-    // Normalize temporary file paths in header lines (`diff --git`, `---`, `+++`) for clean display.
+    // 仅在 diff 文件头阶段（进入 `@@ ` Hunk 正文之前）归一化临时路径，避免误篡改 Markdown/YAML 正文里的 `--- `/`+++ ` 行。
     let mut normalized = String::with_capacity(raw.len());
+    let mut in_header = true;
     for line in raw.split_inclusive('\n') {
         if line.starts_with("diff --git ") {
+            in_header = true;
             normalized.push_str(&format!("diff --git a/{display_left} b/{display_right}\n"));
-        } else if line.starts_with("--- ") {
+        } else if in_header && line.starts_with("@@ ") {
+            in_header = false;
+            normalized.push_str(line);
+        } else if in_header && line.starts_with("--- ") {
             let target = if left == Path::new("/dev/null") {
                 "/dev/null".to_owned()
             } else {
                 format!("a/{display_left}")
             };
             normalized.push_str(&format!("--- {target}\n"));
-        } else if line.starts_with("+++ ") {
+        } else if in_header && line.starts_with("+++ ") {
             let target = if right == Path::new("/dev/null") {
                 "/dev/null".to_owned()
             } else {
@@ -1429,17 +1555,16 @@ pub fn diff_commit_file_with_local(
             &local_path.display().to_string(),
         )?
     } else {
-        // Rename where disk only has the other path: materialize the blob to a temporary file.
+        // Rename where disk only has the other path: materialize the blob to a secure temp file with 2 MiB cap.
         let oid = left_oid.as_deref().expect("left exists");
         let spec = git_path_spec_arg(oid, &left_path)?;
-        let blob = run(read_command(root).args(["cat-file", "blob"]).arg(&spec))?;
-        let seq = TEMP_DIFF_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = std::env::temp_dir().join(format!(
-            "githalo-local-cmp-{}-{seq}.tmp",
-            std::process::id()
-        ));
-        fs::write(&tmp_path, &blob).map_err(|e| format!("无法写入临时比较文件（{e}）"))?;
-        let _guard = TempFileGuard(tmp_path.clone());
+        let blob = read_blob_bounded(root, &spec, MAX_PREVIEW_BYTES)?;
+        let mut tmp_file =
+            tempfile::NamedTempFile::new().map_err(|e| format!("无法创建临时比较文件（{e}）"))?;
+        tmp_file
+            .write_all(&blob)
+            .and_then(|_| tmp_file.flush())
+            .map_err(|e| format!("无法写入临时比较文件（{e}）"))?;
         let right_arg = if right_exists {
             abs_local.as_path()
         } else {
@@ -1447,7 +1572,7 @@ pub fn diff_commit_file_with_local(
         };
         run_no_index_diff(
             root,
-            &tmp_path,
+            tmp_file.path(),
             right_arg,
             &left_path.display().to_string(),
             &local_path.display().to_string(),
@@ -1473,6 +1598,19 @@ pub fn build_files_patch(
     files: &[ChangedFile],
     binary: bool,
     explicit_parent: Option<&str>,
+) -> Result<String, String> {
+    build_files_patch_ordered(root, oids, files, binary, explicit_parent, false)
+}
+
+/// 与 `build_files_patch` 相同，但当选中多个非连续提交时可通过 `reverse_non_contiguous`
+/// 控制补丁拼接顺序（反向应用 `git apply --reverse` 时须按 newest -> oldest 逆序生成）。
+pub(crate) fn build_files_patch_ordered(
+    root: &Path,
+    oids: &[String],
+    files: &[ChangedFile],
+    binary: bool,
+    explicit_parent: Option<&str>,
+    reverse_non_contiguous: bool,
 ) -> Result<String, String> {
     if oids.is_empty() || files.is_empty() {
         return Err("未选择提交或文件".into());
@@ -1526,10 +1664,12 @@ pub fn build_files_patch(
         return run_patch(&mut cmd);
     }
 
-    // Non-contiguous commits: emit patches oldest -> newest in one `diff-tree --stdin` process.
-    let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents);
+    // Non-contiguous commits: emit patches oldest -> newest (or newest -> oldest for reverse apply).
+    let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents, reverse_non_contiguous);
     let mut cmd = read_command(root);
     cmd.args([
+        "-c",
+        "diff.suppressBlankEmpty=false",
         "diff-tree",
         "--root",
         "--no-commit-id",
@@ -1537,6 +1677,8 @@ pub fn build_files_patch(
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
         "--ignore-submodules=none",
         "--find-renames",
         "--patch",

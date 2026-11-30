@@ -63,6 +63,7 @@ pub(super) struct WorktreesDialog {
     pub(super) new_branch_input: Entity<TextField>,
     pub(super) start_ref_input: Entity<TextField>,
     pub(super) register_in_board: bool,
+    pub(super) scroll: UniformListScrollHandle,
     pub(super) error: Option<SharedString>,
 }
 
@@ -89,8 +90,8 @@ pub(super) struct BlameCommitSummary {
 #[derive(Default)]
 struct FileInspectFilterCache {
     query: String,
-    blame_indices: Vec<usize>,
-    history_indices: Vec<usize>,
+    blame_indices: Rc<Vec<usize>>,
+    history_indices: Rc<Vec<usize>>,
     jumped_line: Option<usize>,
 }
 
@@ -106,17 +107,30 @@ pub(super) struct FileInspectViewCache {
 const MAX_BLAME_DISPLAY_BYTES: usize = 4_096;
 
 fn format_blame_display_line(raw: &str) -> String {
-    let expanded = raw.replace('\t', "    ");
-    if expanded.len() <= MAX_BLAME_DISPLAY_BYTES {
-        return expanded;
-    }
-    let mut end = MAX_BLAME_DISPLAY_BYTES;
-    while end > 0 && !expanded.is_char_boundary(end) {
+    let mut end = raw.len().min(MAX_BLAME_DISPLAY_BYTES);
+    let truncated = raw.len() > MAX_BLAME_DISPLAY_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = expanded[..end].to_owned();
-    out.push_str(" …");
-    out
+    let slice = &raw[..end];
+    let mut expanded = if slice.contains('\t') {
+        slice.replace('\t', "    ")
+    } else {
+        slice.to_owned()
+    };
+    if expanded.len() > MAX_BLAME_DISPLAY_BYTES {
+        let mut cap = MAX_BLAME_DISPLAY_BYTES;
+        while cap > 0 && !expanded.is_char_boundary(cap) {
+            cap -= 1;
+        }
+        expanded.truncate(cap);
+        expanded.push_str(" …");
+        return expanded;
+    }
+    if truncated {
+        expanded.push_str(" …");
+    }
+    expanded
 }
 
 fn blame_author_initials(name: &str) -> String {
@@ -145,6 +159,12 @@ fn blame_avatar_color(name: &str) -> u32 {
     });
     palette[hash % palette.len()]
 }
+
+type InspectFilterResult = (
+    Option<usize>,
+    Option<Rc<Vec<usize>>>,
+    Option<Rc<Vec<usize>>>,
+);
 
 impl FileInspectViewCache {
     fn build(data: &Arc<FileInspectData>, light: bool) -> (Self, Vec<String>) {
@@ -241,7 +261,7 @@ impl FileInspectViewCache {
         raw_query: &str,
         data: &FileInspectData,
         blame_scroll: &UniformListScrollHandle,
-    ) -> (Option<usize>, Option<Vec<usize>>, Option<Vec<usize>>) {
+    ) -> InspectFilterResult {
         let trimmed = raw_query.trim();
         if trimmed.is_empty() {
             return (None, None, None);
@@ -257,8 +277,8 @@ impl FileInspectViewCache {
             let mut fc = self.filter_cache.borrow_mut();
             if fc.query != trimmed || fc.jumped_line != Some(target_idx) {
                 fc.query = trimmed.to_owned();
-                fc.blame_indices.clear();
-                fc.history_indices.clear();
+                fc.blame_indices = Rc::new(Vec::new());
+                fc.history_indices = Rc::new(Vec::new());
                 fc.jumped_line = Some(target_idx);
                 if !self.rows.is_empty() {
                     blame_scroll.scroll_to_item(target_idx, ScrollStrategy::Center);
@@ -295,14 +315,14 @@ impl FileInspectViewCache {
                 .map(|(i, _)| i)
                 .collect();
             fc.query = trimmed.to_owned();
-            fc.blame_indices = blame_indices;
-            fc.history_indices = history_indices;
+            fc.blame_indices = Rc::new(blame_indices);
+            fc.history_indices = Rc::new(history_indices);
             fc.jumped_line = None;
         }
         (
             None,
-            Some(fc.blame_indices.clone()),
-            Some(fc.history_indices.clone()),
+            Some(Rc::clone(&fc.blame_indices)),
+            Some(Rc::clone(&fc.history_indices)),
         )
     }
 }
@@ -319,6 +339,27 @@ pub(super) struct FileInspectDialog {
     pub(super) cache: Rc<RefCell<Option<Rc<FileInspectViewCache>>>>,
 }
 
+#[derive(Clone, Copy)]
+enum CompareDiffLineKind {
+    Hunk,
+    Add,
+    Del,
+    Meta,
+    Context,
+}
+
+struct CompareDiffLine {
+    kind: CompareDiffLineKind,
+    text: SharedString,
+}
+
+#[derive(Default)]
+struct CompareDiffLinesCache {
+    diff_ptr: usize,
+    diff_len: usize,
+    lines: Rc<Vec<CompareDiffLine>>,
+}
+
 pub(super) struct CompareRevisionsDialog {
     pub(super) target: WorktreeTarget,
     pub(super) from_oid: String,
@@ -326,12 +367,16 @@ pub(super) struct CompareRevisionsDialog {
     pub(super) from_label: Option<String>,
     pub(super) to_label: Option<String>,
     pub(super) to_working_tree: bool,
+    pub(super) files_scroll: UniformListScrollHandle,
+    pub(super) diff_scroll: UniformListScrollHandle,
+    diff_cache: RefCell<CompareDiffLinesCache>,
 }
 
 pub(super) struct TagsDialog {
     pub(super) target: WorktreeTarget,
     pub(super) highlight_tag: Option<String>,
     pub(super) selected_remote: Option<String>,
+    pub(super) scroll: UniformListScrollHandle,
 }
 
 impl DesktopView {
@@ -429,17 +474,32 @@ impl DesktopView {
     ) {
         let url_input = cx.new(|cx| {
             TextField::new(
-                "仓库地址（HTTPS / SSH / 本地路径）",
+                tr(
+                    "仓库地址（HTTPS / SSH / 本地路径）",
+                    "Repository URL (HTTPS / SSH / local path)",
+                ),
                 String::new(),
                 false,
                 cx,
             )
         });
-        let dest_input =
-            cx.new(|cx| TextField::new("目标空目录路径（绝对路径）", String::new(), false, cx));
+        let dest_input = cx.new(|cx| {
+            TextField::new(
+                tr(
+                    "目标空目录路径（绝对路径）",
+                    "Empty destination directory (absolute path)",
+                ),
+                String::new(),
+                false,
+                cx,
+            )
+        });
         let branch_input = cx.new(|cx| {
             TextField::new(
-                "可选：指定检出分支（留空使用默认分支）",
+                tr(
+                    "可选：指定检出分支（留空使用默认分支）",
+                    "Optional: branch to checkout (default if empty)",
+                ),
                 String::new(),
                 false,
                 cx,
@@ -465,9 +525,25 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let dir_input =
-            cx.new(|cx| TextField::new("新仓库目录路径（绝对路径）", String::new(), false, cx));
-        let branch_input = cx.new(|cx| TextField::new("初始分支名", "main".to_owned(), false, cx));
+        let dir_input = cx.new(|cx| {
+            TextField::new(
+                tr(
+                    "新仓库目录路径（绝对路径）",
+                    "New repository directory (absolute path)",
+                ),
+                String::new(),
+                false,
+                cx,
+            )
+        });
+        let branch_input = cx.new(|cx| {
+            TextField::new(
+                tr("初始分支名", "Initial branch"),
+                "main".to_owned(),
+                false,
+                cx,
+            )
+        });
         self.open_confirmation(
             Dialog::InitRepo(InitRepoForm {
                 group,
@@ -487,10 +563,25 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name_input = cx
-            .new(|cx| TextField::new("远端名称（如 origin / upstream）", String::new(), false, cx));
-        let url_input =
-            cx.new(|cx| TextField::new("远端地址（URL 或本地路径）", String::new(), false, cx));
+        let name_input = cx.new(|cx| {
+            TextField::new(
+                tr(
+                    "远端名称（如 origin / upstream）",
+                    "Remote name (e.g. origin / upstream)",
+                ),
+                String::new(),
+                false,
+                cx,
+            )
+        });
+        let url_input = cx.new(|cx| {
+            TextField::new(
+                tr("远端地址（URL 或本地路径）", "Remote URL or local path"),
+                String::new(),
+                false,
+                cx,
+            )
+        });
         self.open_confirmation(
             Dialog::Remotes(RemotesDialog {
                 target: target.clone(),
@@ -521,12 +612,33 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         let initial_ref = start_ref.unwrap_or_else(|| "HEAD".to_owned());
-        let path_input = cx
-            .new(|cx| TextField::new("新关联工作树目录路径（绝对路径）", String::new(), false, cx));
-        let new_branch_input =
-            cx.new(|cx| TextField::new("可选：新建分支名（-b）", String::new(), false, cx));
-        let start_ref_input =
-            cx.new(|cx| TextField::new("检出分支或起点引用", initial_ref, false, cx));
+        let path_input = cx.new(|cx| {
+            TextField::new(
+                tr(
+                    "新关联工作树目录路径（绝对路径）",
+                    "New linked worktree directory (absolute path)",
+                ),
+                String::new(),
+                false,
+                cx,
+            )
+        });
+        let new_branch_input = cx.new(|cx| {
+            TextField::new(
+                tr("可选：新建分支名（-b）", "Optional: new branch (-b)"),
+                String::new(),
+                false,
+                cx,
+            )
+        });
+        let start_ref_input = cx.new(|cx| {
+            TextField::new(
+                tr("检出分支或起点引用", "Branch or start ref"),
+                initial_ref,
+                false,
+                cx,
+            )
+        });
         self.open_confirmation(
             Dialog::Worktrees(WorktreesDialog {
                 target: target.clone(),
@@ -534,6 +646,7 @@ impl DesktopView {
                 new_branch_input,
                 start_ref_input,
                 register_in_board: true,
+                scroll: UniformListScrollHandle::new(),
                 error: None,
             }),
             window,
@@ -550,7 +663,10 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .on_action(cx.listener(|view, _: &Confirm, window, cx| view.submit_clone(window, cx)))
-            .child(dialog_heading("克隆远程仓库（Clone）"))
+            .child(dialog_heading(tr(
+                "克隆远程仓库（Clone）",
+                "Clone Repository",
+            )))
             .child(form.url_input.clone())
             .child(form.dest_input.clone())
             .child(form.branch_input.clone())
@@ -561,7 +677,7 @@ impl DesktopView {
             )
             .child(self.review_buttons(
                 "confirm-clone-repo",
-                "开始克隆",
+                tr("开始克隆", "Clone"),
                 enabled,
                 Self::submit_clone,
                 cx,
@@ -569,19 +685,28 @@ impl DesktopView {
     }
 
     fn submit_clone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.repo_ops.admin_busy {
+            return;
+        }
         let Some(Overlay::Dialog(Dialog::CloneRepo(form))) = &mut self.overlay else {
             return;
         };
+        if form.url_input.read(cx).is_composing()
+            || form.dest_input.read(cx).is_composing()
+            || form.branch_input.read(cx).is_composing()
+        {
+            return;
+        }
         let url = form.url_input.read(cx).text().trim().to_owned();
         let dest = form.dest_input.read(cx).text().trim().to_owned();
         let branch = form.branch_input.read(cx).text().trim().to_owned();
         if url.is_empty() {
-            form.error = Some("请输入仓库地址".into());
+            form.error = Some(tr("请输入仓库地址", "Enter a repository URL").into());
             cx.notify();
             return;
         }
         if dest.is_empty() {
-            form.error = Some("请输入目标目录路径".into());
+            form.error = Some(tr("请输入目标目录路径", "Enter a destination directory").into());
             cx.notify();
             return;
         }
@@ -603,7 +728,10 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .on_action(cx.listener(|view, _: &Confirm, window, cx| view.submit_init(window, cx)))
-            .child(dialog_heading("初始化新 Git 仓库（Init）"))
+            .child(dialog_heading(tr(
+                "初始化新 Git 仓库（Init）",
+                "Initialize New Git Repository",
+            )))
             .child(form.dir_input.clone())
             .child(form.branch_input.clone())
             .children(
@@ -613,7 +741,7 @@ impl DesktopView {
             )
             .child(self.review_buttons(
                 "confirm-init-repo",
-                "初始化并添加",
+                tr("初始化并添加", "Initialize & Add"),
                 enabled,
                 Self::submit_init,
                 cx,
@@ -621,13 +749,19 @@ impl DesktopView {
     }
 
     fn submit_init(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.repo_ops.admin_busy {
+            return;
+        }
         let Some(Overlay::Dialog(Dialog::InitRepo(form))) = &mut self.overlay else {
             return;
         };
+        if form.dir_input.read(cx).is_composing() || form.branch_input.read(cx).is_composing() {
+            return;
+        }
         let dir = form.dir_input.read(cx).text().trim().to_owned();
         let branch = form.branch_input.read(cx).text().trim().to_owned();
         if dir.is_empty() {
-            form.error = Some("请输入目标目录路径".into());
+            form.error = Some(tr("请输入目标目录路径", "Enter a directory path").into());
             cx.notify();
             return;
         }
@@ -703,7 +837,7 @@ impl DesktopView {
                                 }),
                         )
                         .child(
-                            danger_button(("remove-remote", idx), "删除", writable)
+                            danger_button(("remove-remote", idx), tr("删除", "Remove"), writable)
                                 .h(px(23.))
                                 .text_size(px(11.5))
                                 .when(writable, |btn| {
@@ -720,16 +854,23 @@ impl DesktopView {
                         )
                 }))
                 .into_any_element(),
-            Some(_) => empty("当前仓库未配置任何远端").into_any_element(),
-            None if state.remotes_loading => empty("正在读取远端配置…").into_any_element(),
-            None => empty("无法读取远端配置").into_any_element(),
+            Some(_) => {
+                empty(tr("当前仓库未配置任何远端", "No remotes configured")).into_any_element()
+            }
+            None if state.remotes_loading => {
+                empty(tr("正在读取远端配置…", "Loading remotes…")).into_any_element()
+            }
+            None => empty(tr("无法读取远端配置", "Unable to load remotes")).into_any_element(),
         };
 
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading("管理远端仓库（Remotes）"))
+            .child(dialog_heading(tr(
+                "管理远端仓库（Remotes）",
+                "Manage Remotes",
+            )))
             .child(review_detail(
                 tr("仓库", "Repository"),
                 form.target.root.display().to_string(),
@@ -750,7 +891,7 @@ impl DesktopView {
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme().muted))
-                            .child("添加或更新远端"),
+                            .child(tr("添加或更新远端", "Add or Update Remote")),
                     )
                     .child(form.name_input.clone())
                     .child(form.url_input.clone())
@@ -765,19 +906,22 @@ impl DesktopView {
                             .justify_end()
                             .gap(px(6.))
                             .child(
-                                command_button("add-remote-btn", "添加远端", true, writable).when(
+                                command_button(
+                                    "add-remote-btn",
+                                    tr("添加远端", "Add Remote"),
+                                    true,
                                     writable,
-                                    |btn| {
-                                        btn.on_click(cx.listener(|view, _, _, cx| {
-                                            view.submit_remote_upsert(false, cx);
-                                        }))
-                                    },
-                                ),
+                                )
+                                .when(writable, |btn| {
+                                    btn.on_click(cx.listener(|view, _, _, cx| {
+                                        view.submit_remote_upsert(false, cx);
+                                    }))
+                                }),
                             )
                             .child(
                                 command_button(
                                     "update-remote-btn",
-                                    "更新已有地址",
+                                    tr("更新已有地址", "Update URL"),
                                     false,
                                     writable,
                                 )
@@ -791,7 +935,7 @@ impl DesktopView {
             )
             .child(
                 div().flex().justify_end().child(
-                    text_button("close-remotes", "完成", false).on_click(
+                    text_button("close-remotes", tr("完成", "Done"), false).on_click(
                         cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                     ),
                 ),
@@ -799,13 +943,23 @@ impl DesktopView {
     }
 
     fn submit_remote_upsert(&mut self, update_existing: bool, cx: &mut Context<Self>) {
+        if !self.daily_can_write() {
+            return;
+        }
+        let active_target = self.active_worktree().cloned();
         let Some(Overlay::Dialog(Dialog::Remotes(form))) = &mut self.overlay else {
             return;
         };
+        if active_target.as_ref() != Some(&form.target) {
+            return;
+        }
+        if form.name_input.read(cx).is_composing() || form.url_input.read(cx).is_composing() {
+            return;
+        }
         let name = form.name_input.read(cx).text().trim().to_owned();
         let url = form.url_input.read(cx).text().trim().to_owned();
         if name.is_empty() || url.is_empty() {
-            form.error = Some("请填写远端名称与地址".into());
+            form.error = Some(tr("请填写远端名称与地址", "Enter both remote name and URL").into());
             cx.notify();
             return;
         }
@@ -843,165 +997,221 @@ impl DesktopView {
             .map(|(_, list)| list.as_slice());
 
         let list_view = match worktrees {
-            Some(list) if !list.is_empty() => div()
-                .id("worktrees-list")
-                .max_h((viewport_height * 0.30).clamp(px(100.), px(230.)))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .children(list.iter().enumerate().map(|(idx, wt)| {
-                    let target = form.target.clone();
-                    let wt_path = wt.path.clone();
-                    let is_locked = wt.locked.is_some();
-                    let is_prunable = wt.prunable.is_some();
-                    let already_registered = self
+            Some(list) if !list.is_empty() => {
+                let count = list.len();
+                let list_h = (px(54.) * count as f32)
+                    .min((viewport_height * 0.30).clamp(px(108.), px(230.)));
+                let target_wt = form.target.clone();
+                let weak_view = cx.weak_entity();
+                uniform_list("worktrees-list", count, move |range, window, cx| {
+                    let Some(entity) = weak_view.upgrade() else {
+                        return Vec::new();
+                    };
+                    let view = entity.read(cx);
+                    let Some((_, items)) = view
                         .workspace
-                        .repos
-                        .iter()
-                        .any(|r| r.target.root == wt.path);
-                    div()
-                        .p(px(8.))
-                        .rounded(px(6.))
-                        .bg(rgb(theme().panel))
-                        .border_1()
-                        .border_color(rgb(theme().border))
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .when(wt.is_main, |r| {
-                                            r.child(pill(
-                                                "主工作树",
-                                                theme().accent_bg,
-                                                theme().accent_border,
-                                                theme().link,
-                                            ))
-                                        })
-                                        .when_some(wt.branch.clone(), |r, b| {
-                                            r.child(pill(
-                                                b,
-                                                theme().success_bg,
-                                                theme().success_border,
-                                                theme().success,
-                                            ))
-                                        })
-                                        .when(wt.detached, |r| {
-                                            r.child(pill(
-                                                "分离 HEAD",
-                                                theme().warn_bg,
-                                                theme().warn_border,
-                                                theme().warning,
-                                            ))
-                                        })
-                                        .when(is_locked, |r| {
-                                            r.child(pill(
-                                                "已锁定",
-                                                theme().remote_bg,
-                                                theme().remote_border,
-                                                theme().remote_text,
-                                            ))
-                                        })
-                                        .when(is_prunable, |r| {
-                                            r.child(pill(
-                                                "已失效",
-                                                theme().danger_bg,
-                                                theme().danger_border,
-                                                theme().error,
-                                            ))
-                                        }),
-                                )
-                                .child(
-                                    elide(wt.path.display().to_string())
-                                        .text_size(px(11.5))
-                                        .text_color(rgb(theme().muted)),
-                                ),
-                        )
-                        .when(!already_registered && !is_prunable, |row| {
-                            let add_path = wt_path.clone();
-                            row.child(
-                                command_button(("wt-register", idx), "添加到列表", false, writable)
-                                    .h(px(23.))
-                                    .text_size(px(11.5))
-                                    .when(writable, |btn| {
-                                        btn.on_click(cx.listener(move |view, _, _, cx| {
-                                            view.dispatch(
-                                                Action::AddRepo {
-                                                    path: add_path.clone(),
-                                                    group: None,
-                                                },
-                                                cx,
-                                            );
-                                        }))
-                                    }),
+                        .repo_ops
+                        .worktrees
+                        .as_ref()
+                        .filter(|(t, _)| t == &target_wt)
+                    else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|idx| {
+                            let wt = items.get(idx)?;
+                            let wt_path = wt.path.clone();
+                            let is_locked = wt.locked.is_some();
+                            let is_prunable = wt.prunable.is_some();
+                            let already_registered = view
+                                .workspace
+                                .repos
+                                .iter()
+                                .any(|r| r.target.root == wt.path);
+                            let row_target = target_wt.clone();
+                            Some(
+                                div()
+                                    .h(px(54.))
+                                    .pb(px(4.))
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .h(px(50.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(theme().panel))
+                                            .border_1()
+                                            .border_color(rgb(theme().border))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .justify_center()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.))
+                                                            .when(wt.is_main, |r| {
+                                                                r.child(pill(
+                                                                    tr("主工作树", "Main"),
+                                                                    theme().accent_bg,
+                                                                    theme().accent_border,
+                                                                    theme().link,
+                                                                ))
+                                                            })
+                                                            .when_some(wt.branch.clone(), |r, b| {
+                                                                r.child(pill(
+                                                                    b,
+                                                                    theme().success_bg,
+                                                                    theme().success_border,
+                                                                    theme().success,
+                                                                ))
+                                                            })
+                                                            .when(wt.detached, |r| {
+                                                                r.child(pill(
+                                                                    tr("分离 HEAD", "Detached HEAD"),
+                                                                    theme().warn_bg,
+                                                                    theme().warn_border,
+                                                                    theme().warning,
+                                                                ))
+                                                            })
+                                                            .when(is_locked, |r| {
+                                                                r.child(pill(
+                                                                    tr("已锁定", "Locked"),
+                                                                    theme().remote_bg,
+                                                                    theme().remote_border,
+                                                                    theme().remote_text,
+                                                                ))
+                                                            })
+                                                            .when(is_prunable, |r| {
+                                                                r.child(pill(
+                                                                    tr("已失效", "Prunable"),
+                                                                    theme().danger_bg,
+                                                                    theme().danger_border,
+                                                                    theme().error,
+                                                                ))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        elide(wt.path.display().to_string())
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(theme().muted)),
+                                                    ),
+                                            )
+                                            .when(!already_registered && !is_prunable, |row| {
+                                                let add_path = wt_path.clone();
+                                                row.child(
+                                                    command_button(
+                                                        ("wt-register", idx),
+                                                        tr("添加到列表", "Add to Board"),
+                                                        false,
+                                                        writable,
+                                                    )
+                                                    .h(px(23.))
+                                                    .text_size(px(11.5))
+                                                    .when(writable, |btn| {
+                                                        btn.on_click(window.listener_for(
+                                                            &entity,
+                                                            move |view, _, _, cx| {
+                                                                view.dispatch(
+                                                                    Action::AddRepo {
+                                                                        path: add_path.clone(),
+                                                                        group: None,
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                    }),
+                                                )
+                                            })
+                                            .when(!wt.is_main && !is_prunable, |row| {
+                                                let lock_target = row_target.clone();
+                                                let lock_path = wt_path.clone();
+                                                let rem_target = row_target.clone();
+                                                let rem_path = wt_path.clone();
+                                                row.child(
+                                                    command_button(
+                                                        ("wt-lock", idx),
+                                                        if is_locked {
+                                                            tr("解锁", "Unlock")
+                                                        } else {
+                                                            tr("锁定", "Lock")
+                                                        },
+                                                        false,
+                                                        writable,
+                                                    )
+                                                    .h(px(23.))
+                                                    .text_size(px(11.5))
+                                                    .when(writable, |btn| {
+                                                        btn.on_click(window.listener_for(
+                                                            &entity,
+                                                            move |view, _, _, cx| {
+                                                                let action = if is_locked {
+                                                                    RepoOpAction::UnlockLinkedWorktree {
+                                                                        target: lock_target.clone(),
+                                                                        path: lock_path.clone(),
+                                                                    }
+                                                                } else {
+                                                                    RepoOpAction::LockLinkedWorktree {
+                                                                        target: lock_target.clone(),
+                                                                        path: lock_path.clone(),
+                                                                        reason: None,
+                                                                    }
+                                                                };
+                                                                view.dispatch_repo_op(action, cx);
+                                                            },
+                                                        ))
+                                                    }),
+                                                )
+                                                .child(
+                                                    danger_button(
+                                                        ("wt-remove", idx),
+                                                        tr("移除", "Remove"),
+                                                        writable && !is_locked,
+                                                    )
+                                                    .h(px(23.))
+                                                    .text_size(px(11.5))
+                                                    .when(writable && !is_locked, |btn| {
+                                                        btn.on_click(window.listener_for(
+                                                            &entity,
+                                                            move |view, _, _, cx| {
+                                                                view.dispatch_repo_op(
+                                                                    RepoOpAction::RemoveLinkedWorktree {
+                                                                        target: rem_target.clone(),
+                                                                        path: rem_path.clone(),
+                                                                        force: false,
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                    }),
+                                                )
+                                            }),
+                                    )
+                                    .into_any_element(),
                             )
                         })
-                        .when(!wt.is_main && !is_prunable, |row| {
-                            let lock_target = target.clone();
-                            let lock_path = wt_path.clone();
-                            let rem_target = target.clone();
-                            let rem_path = wt_path.clone();
-                            row.child(
-                                command_button(
-                                    ("wt-lock", idx),
-                                    if is_locked { "解锁" } else { "锁定" },
-                                    false,
-                                    writable,
-                                )
-                                .h(px(23.))
-                                .text_size(px(11.5))
-                                .when(writable, |btn| {
-                                    btn.on_click(cx.listener(move |view, _, _, cx| {
-                                        let action = if is_locked {
-                                            RepoOpAction::UnlockLinkedWorktree {
-                                                target: lock_target.clone(),
-                                                path: lock_path.clone(),
-                                            }
-                                        } else {
-                                            RepoOpAction::LockLinkedWorktree {
-                                                target: lock_target.clone(),
-                                                path: lock_path.clone(),
-                                                reason: None,
-                                            }
-                                        };
-                                        view.dispatch_repo_op(action, cx);
-                                    }))
-                                }),
-                            )
-                            .child(
-                                danger_button(("wt-remove", idx), "移除", writable && !is_locked)
-                                    .h(px(23.))
-                                    .text_size(px(11.5))
-                                    .when(writable && !is_locked, |btn| {
-                                        btn.on_click(cx.listener(move |view, _, _, cx| {
-                                            view.dispatch_repo_op(
-                                                RepoOpAction::RemoveLinkedWorktree {
-                                                    target: rem_target.clone(),
-                                                    path: rem_path.clone(),
-                                                    force: false,
-                                                },
-                                                cx,
-                                            );
-                                        }))
-                                    }),
-                            )
-                        })
-                }))
-                .into_any_element(),
-            Some(_) => empty("暂无工作树记录").into_any_element(),
-            None if state.worktrees_loading => empty("正在读取关联工作树…").into_any_element(),
-            None => empty("无法读取关联工作树").into_any_element(),
+                        .collect()
+                })
+                .track_scroll(&form.scroll)
+                .h(list_h)
+                .w_full()
+                .into_any_element()
+            }
+            Some(_) => empty(tr("暂无工作树记录", "No worktrees found")).into_any_element(),
+            None if state.worktrees_loading => {
+                empty(tr("正在读取关联工作树…", "Loading linked worktrees…")).into_any_element()
+            }
+            None => empty(tr("无法读取关联工作树", "Unable to load worktrees")).into_any_element(),
         };
 
         let prune_target = form.target.clone();
@@ -1014,22 +1224,30 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(dialog_heading("管理关联工作树（Git Worktrees）"))
+                    .child(dialog_heading(tr(
+                        "管理关联工作树（Git Worktrees）",
+                        "Manage Git Worktrees",
+                    )))
                     .child(div().flex_1())
                     .child(
-                        command_button("prune-worktrees", "清理失效记录", false, writable)
-                            .h(px(24.))
-                            .text_size(px(11.5))
-                            .when(writable, |btn| {
-                                btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    view.dispatch_repo_op(
-                                        RepoOpAction::PruneLinkedWorktrees {
-                                            target: prune_target.clone(),
-                                        },
-                                        cx,
-                                    );
-                                }))
-                            }),
+                        command_button(
+                            "prune-worktrees",
+                            tr("清理失效记录", "Prune Stale"),
+                            false,
+                            writable,
+                        )
+                        .h(px(24.))
+                        .text_size(px(11.5))
+                        .when(writable, |btn| {
+                            btn.on_click(cx.listener(move |view, _, _, cx| {
+                                view.dispatch_repo_op(
+                                    RepoOpAction::PruneLinkedWorktrees {
+                                        target: prune_target.clone(),
+                                    },
+                                    cx,
+                                );
+                            }))
+                        }),
                     ),
             )
             .child(list_view)
@@ -1048,7 +1266,7 @@ impl DesktopView {
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme().muted))
-                            .child("创建新的关联工作树"),
+                            .child(tr("创建新的关联工作树", "Create New Linked Worktree")),
                     )
                     .child(form.path_input.clone())
                     .child(form.new_branch_input.clone())
@@ -1057,7 +1275,7 @@ impl DesktopView {
                         div()
                             .id("wt-register-toggle")
                             .role(Role::CheckBox)
-                            .aria_label("创建后添加到仓库列表")
+                            .aria_label(tr("创建后添加到仓库列表", "Add to board after creation"))
                             .aria_toggled(if form.register_in_board {
                                 Toggled::True
                             } else {
@@ -1068,7 +1286,10 @@ impl DesktopView {
                             .items_center()
                             .gap(px(6.))
                             .child(check_indicator(form.register_in_board))
-                            .child("创建后自动添加到仓库列表")
+                            .child(tr(
+                                "创建后自动添加到仓库列表",
+                                "Add new worktree to repository board automatically",
+                            ))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(Overlay::Dialog(Dialog::Worktrees(form))) =
                                     &mut view.overlay
@@ -1085,18 +1306,23 @@ impl DesktopView {
                     )
                     .child(
                         div().flex().justify_end().child(
-                            command_button("create-worktree-btn", "创建关联工作树", true, writable)
-                                .when(writable, |btn| {
-                                    btn.on_click(cx.listener(|view, _, _, cx| {
-                                        view.submit_add_worktree(cx);
-                                    }))
-                                }),
+                            command_button(
+                                "create-worktree-btn",
+                                tr("创建关联工作树", "Create Worktree"),
+                                true,
+                                writable,
+                            )
+                            .when(writable, |btn| {
+                                btn.on_click(cx.listener(|view, _, _, cx| {
+                                    view.submit_add_worktree(cx);
+                                }))
+                            }),
                         ),
                     ),
             )
             .child(
                 div().flex().justify_end().child(
-                    text_button("close-worktrees", "完成", false).on_click(
+                    text_button("close-worktrees", tr("完成", "Done"), false).on_click(
                         cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                     ),
                 ),
@@ -1104,14 +1330,33 @@ impl DesktopView {
     }
 
     fn submit_add_worktree(&mut self, cx: &mut Context<Self>) {
+        if !self.daily_can_write() || self.workspace.repo_ops.admin_busy {
+            return;
+        }
+        let active_target = self.active_worktree().cloned();
         let Some(Overlay::Dialog(Dialog::Worktrees(form))) = &mut self.overlay else {
             return;
         };
+        if active_target.as_ref() != Some(&form.target) {
+            return;
+        }
+        if form.path_input.read(cx).is_composing()
+            || form.new_branch_input.read(cx).is_composing()
+            || form.start_ref_input.read(cx).is_composing()
+        {
+            return;
+        }
         let path = form.path_input.read(cx).text().trim().to_owned();
         let new_branch = form.new_branch_input.read(cx).text().trim().to_owned();
         let start_ref = form.start_ref_input.read(cx).text().trim().to_owned();
         if path.is_empty() || start_ref.is_empty() {
-            form.error = Some("请填写新工作树路径和目标分支/提交".into());
+            form.error = Some(
+                tr(
+                    "请填写新工作树路径和目标分支/提交",
+                    "Enter a worktree path and target branch/commit",
+                )
+                .into(),
+            );
             cx.notify();
             return;
         }
@@ -1223,6 +1468,9 @@ impl DesktopView {
                 from_label,
                 to_label,
                 to_working_tree: false,
+                files_scroll: UniformListScrollHandle::new(),
+                diff_scroll: UniformListScrollHandle::new(),
+                diff_cache: RefCell::new(CompareDiffLinesCache::default()),
             }),
             window,
             cx,
@@ -1255,6 +1503,9 @@ impl DesktopView {
                 from_label: Some(from_label),
                 to_label: Some(tr("当前工作树", "Working Tree").to_owned()),
                 to_working_tree: true,
+                files_scroll: UniformListScrollHandle::new(),
+                diff_scroll: UniformListScrollHandle::new(),
+                diff_cache: RefCell::new(CompareDiffLinesCache::default()),
             }),
             window,
             cx,
@@ -1371,9 +1622,9 @@ impl DesktopView {
         let is_filtering_history = filtered_history.is_some();
 
         let blame_total = cached.as_ref().map_or(0, |c| c.rows.len());
-        let blame_visible = filtered_blame.as_ref().map_or(blame_total, Vec::len);
+        let blame_visible = filtered_blame.as_ref().map_or(blame_total, |v| v.len());
         let history_total = data.map_or(0, |d| d.commits.len());
-        let history_visible = filtered_history.as_ref().map_or(history_total, Vec::len);
+        let history_visible = filtered_history.as_ref().map_or(history_total, |v| v.len());
 
         let selected_oid = dialog.selected_oid.clone();
         let selected_summary = selected_oid
@@ -1403,7 +1654,7 @@ impl DesktopView {
                         .into_any_element()
                 } else {
                     let list_cache = view_cache.clone();
-                    let list_filtered = filtered_blame.map(Rc::new);
+                    let list_filtered = filtered_blame;
                     let list_selected = selected_oid.clone();
                     let blame_target = dialog.target.clone();
                     let blame_file_path = dialog.path.clone();
@@ -1822,7 +2073,7 @@ impl DesktopView {
                         .into_any_element()
                 } else {
                     let commits_arc = inspect.clone();
-                    let list_filtered = filtered_history.map(Rc::new);
+                    let list_filtered = filtered_history;
                     let list_selected = selected_oid.clone();
                     let file_path = dialog.path.clone();
                     let target_wt = dialog.target.clone();
@@ -2390,100 +2641,216 @@ impl DesktopView {
 
         let body: AnyElement = match data {
             Some(data) => {
+                let left_content: AnyElement = if data.files.is_empty() {
+                    empty(if to_wt {
+                        tr(
+                            "与当前工作树没有文件差异",
+                            "No differences with Working Tree",
+                        )
+                    } else {
+                        tr(
+                            "两次修订之间没有文件差异",
+                            "No file differences between revisions",
+                        )
+                    })
+                    .into_any_element()
+                } else {
+                    let file_count = data.files.len();
+                    let weak_view = cx.weak_entity();
+                    let target = dialog.target.clone();
+                    let from_oid = dialog.from_oid.clone();
+                    let to_oid = dialog.to_oid.clone();
+                    uniform_list("compare-file-list", file_count, move |range, window, cx| {
+                        let Some(entity) = weak_view.upgrade() else {
+                            return Vec::new();
+                        };
+                        let view = entity.read(cx);
+                        let Some(cmp) = view.workspace.repo_ops.compare.as_ref().filter(|c| {
+                            c.target == target
+                                && c.from_oid == from_oid
+                                && c.to_oid == to_oid
+                                && c.to_working_tree == to_wt
+                        }) else {
+                            return Vec::new();
+                        };
+                        range
+                            .filter_map(|idx| {
+                                let file = cmp.files.get(idx)?;
+                                let selected = cmp.selected_file.as_ref() == Some(file);
+                                let color = match file.status.as_bytes().first() {
+                                    Some(b'A') => theme().success,
+                                    Some(b'D') => theme().error,
+                                    Some(b'R' | b'C') => theme().warning,
+                                    _ => theme().link,
+                                };
+                                let click_target = target.clone();
+                                let click_from = from_oid.clone();
+                                let click_to = to_oid.clone();
+                                let click_file = file.clone();
+                                Some(
+                                    div()
+                                        .id(("compare-file", idx))
+                                        .h(px(26.))
+                                        .px(px(6.))
+                                        .rounded(px(4.))
+                                        .when(selected, |r| r.bg(rgb(theme().active)))
+                                        .hover(move |s| {
+                                            s.bg(rgb(if selected {
+                                                theme().active
+                                            } else {
+                                                theme().hover
+                                            }))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .w(px(18.))
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(color))
+                                                .child(file.status.clone()),
+                                        )
+                                        .child(elide(file.path.display().to_string()).flex_1())
+                                        .on_click(window.listener_for(
+                                            &entity,
+                                            move |view, _, _, cx| {
+                                                if to_wt {
+                                                    view.dispatch_repo_op(
+                                                        RepoOpAction::LoadCompareWorkingTreeDiff {
+                                                            target: click_target.clone(),
+                                                            from_oid: click_from.clone(),
+                                                            file: click_file.clone(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                } else {
+                                                    view.dispatch_repo_op(
+                                                        RepoOpAction::LoadCompareDiff {
+                                                            target: click_target.clone(),
+                                                            from_oid: click_from.clone(),
+                                                            to_oid: click_to.clone(),
+                                                            file: click_file.clone(),
+                                                        },
+                                                        cx,
+                                                    );
+                                                }
+                                            },
+                                        ))
+                                        .into_any_element(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .track_scroll(&dialog.files_scroll)
+                    .size_full()
+                    .into_any_element()
+                };
+
                 let left = div()
-                    .id("compare-file-list")
                     .w(px(240.))
                     .h(body_h)
                     .flex_shrink_0()
-                    .overflow_y_scroll()
                     .rounded(px(6.))
                     .bg(rgb(theme().panel))
                     .border_1()
                     .border_color(rgb(theme().border))
                     .p(px(5.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .children(data.files.iter().enumerate().map(|(idx, file)| {
-                        let selected = data.selected_file.as_ref() == Some(file);
-                        let color = match file.status.as_bytes().first() {
-                            Some(b'A') => theme().success,
-                            Some(b'D') => theme().error,
-                            Some(b'R' | b'C') => theme().warning,
-                            _ => theme().link,
-                        };
-                        let target = dialog.target.clone();
-                        let from = dialog.from_oid.clone();
-                        let to = dialog.to_oid.clone();
-                        let f = file.clone();
-                        div()
-                            .id(("compare-file", idx))
-                            .h(px(24.))
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .when(selected, |r| r.bg(rgb(theme().active)))
-                            .hover(move |s| {
-                                s.bg(rgb(if selected {
-                                    theme().active
-                                } else {
-                                    theme().hover
-                                }))
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .w(px(18.))
-                                    .flex_shrink_0()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(color))
-                                    .child(file.status.clone()),
-                            )
-                            .child(elide(file.path.display().to_string()).flex_1())
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                if to_wt {
-                                    view.dispatch_repo_op(
-                                        RepoOpAction::LoadCompareWorkingTreeDiff {
-                                            target: target.clone(),
-                                            from_oid: from.clone(),
-                                            file: f.clone(),
-                                        },
-                                        cx,
-                                    );
-                                } else {
-                                    view.dispatch_repo_op(
-                                        RepoOpAction::LoadCompareDiff {
-                                            target: target.clone(),
-                                            from_oid: from.clone(),
-                                            to_oid: to.clone(),
-                                            file: f.clone(),
-                                        },
-                                        cx,
-                                    );
-                                }
-                            }))
-                    }))
-                    .when(data.files.is_empty(), |box_div| {
-                        box_div.child(empty(if to_wt {
-                            tr(
-                                "与当前工作树没有文件差异",
-                                "No differences with Working Tree",
-                            )
+                    .child(left_content);
+
+                let right_content: AnyElement = if state.compare_diff_loading {
+                    div()
+                        .p(px(4.))
+                        .text_color(rgb(theme().subtle))
+                        .child(tr("正在读取差异…", "Loading diff…"))
+                        .into_any_element()
+                } else if let Some(diff) = &data.diff {
+                    let cached_lines: Rc<Vec<CompareDiffLine>> = {
+                        let ptr = diff.as_ptr() as usize;
+                        let len = diff.len();
+                        let mut cache = dialog.diff_cache.borrow_mut();
+                        if cache.diff_ptr == ptr && cache.diff_len == len {
+                            Rc::clone(&cache.lines)
                         } else {
-                            tr(
-                                "两次修订之间没有文件差异",
-                                "No file differences between revisions",
-                            )
-                        }))
-                    });
+                            let parsed: Vec<CompareDiffLine> = diff
+                                .lines()
+                                .map(|line| {
+                                    let kind = if line.starts_with("@@") {
+                                        CompareDiffLineKind::Hunk
+                                    } else if line.starts_with('+') && !line.starts_with("+++") {
+                                        CompareDiffLineKind::Add
+                                    } else if line.starts_with('-') && !line.starts_with("---") {
+                                        CompareDiffLineKind::Del
+                                    } else if line.starts_with("diff ")
+                                        || line.starts_with("index ")
+                                        || line.starts_with("---")
+                                        || line.starts_with("+++")
+                                    {
+                                        CompareDiffLineKind::Meta
+                                    } else {
+                                        CompareDiffLineKind::Context
+                                    };
+                                    let text = if line.is_empty() {
+                                        SharedString::from(" ")
+                                    } else {
+                                        SharedString::from(format_blame_display_line(line))
+                                    };
+                                    CompareDiffLine { kind, text }
+                                })
+                                .collect();
+                            let rc = Rc::new(parsed);
+                            cache.diff_ptr = ptr;
+                            cache.diff_len = len;
+                            cache.lines = Rc::clone(&rc);
+                            rc
+                        }
+                    };
+                    let line_count = cached_lines.len();
+                    uniform_list("compare-diff-lines", line_count, move |range, _, _| {
+                        let t = theme();
+                        range
+                            .filter_map(|idx| {
+                                let line = cached_lines.get(idx)?;
+                                let (bg, fg) = match line.kind {
+                                    CompareDiffLineKind::Hunk => (Some(t.accent_bg), t.link),
+                                    CompareDiffLineKind::Add => (Some(t.success_bg), t.success),
+                                    CompareDiffLineKind::Del => (Some(t.danger_bg), t.error),
+                                    CompareDiffLineKind::Meta => (None, t.subtle),
+                                    CompareDiffLineKind::Context => (None, t.text),
+                                };
+                                Some(
+                                    div()
+                                        .h(px(18.))
+                                        .px(px(6.))
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .when_some(bg, |row, color| row.bg(rgb(color)))
+                                        .text_color(rgb(fg))
+                                        .child(line.text.clone())
+                                        .into_any_element(),
+                                )
+                            })
+                            .collect()
+                    })
+                    .track_scroll(&dialog.diff_scroll)
+                    .size_full()
+                    .into_any_element()
+                } else {
+                    div()
+                        .p(px(4.))
+                        .text_color(rgb(theme().subtle))
+                        .child(tr(
+                            "点击左侧文件查看差异",
+                            "Select a file on the left to inspect diff",
+                        ))
+                        .into_any_element()
+                };
 
                 let right = div()
-                    .id("compare-diff-view")
                     .flex_1()
                     .min_w_0()
                     .h(body_h)
-                    .overflow_y_scroll()
                     .rounded(px(6.))
                     .bg(rgb(theme().panel))
                     .border_1()
@@ -2491,45 +2858,8 @@ impl DesktopView {
                     .p(px(6.))
                     .font_family("Menlo")
                     .text_size(px(11.5))
-                    .line_height(px(17.))
-                    .child(if state.compare_diff_loading {
-                        div()
-                            .p(px(4.))
-                            .text_color(rgb(theme().subtle))
-                            .child(tr("正在读取差异…", "Loading diff…"))
-                    } else if let Some(diff) = &data.diff {
-                        div().flex().flex_col().children(diff.lines().map(|line| {
-                            let (bg, fg) = if line.starts_with("@@") {
-                                (Some(theme().accent_bg), theme().link)
-                            } else if line.starts_with('+') && !line.starts_with("+++") {
-                                (Some(theme().success_bg), theme().success)
-                            } else if line.starts_with('-') && !line.starts_with("---") {
-                                (Some(theme().danger_bg), theme().error)
-                            } else if line.starts_with("diff ")
-                                || line.starts_with("index ")
-                                || line.starts_with("---")
-                                || line.starts_with("+++")
-                            {
-                                (None, theme().subtle)
-                            } else {
-                                (None, theme().text)
-                            };
-                            div()
-                                .px(px(6.))
-                                .when_some(bg, |row, color| row.bg(rgb(color)))
-                                .text_color(rgb(fg))
-                                .child(if line.is_empty() {
-                                    " ".to_owned()
-                                } else {
-                                    line.to_owned()
-                                })
-                        }))
-                    } else {
-                        div().p(px(4.)).text_color(rgb(theme().subtle)).child(tr(
-                            "点击左侧文件查看差异",
-                            "Select a file on the left to inspect diff",
-                        ))
-                    });
+                    .line_height(px(18.))
+                    .child(right_content);
 
                 div()
                     .flex()
@@ -2605,6 +2935,7 @@ impl DesktopView {
                 target: target.clone(),
                 highlight_tag,
                 selected_remote: None,
+                scroll: UniformListScrollHandle::new(),
             }),
             window,
             cx,
@@ -2657,7 +2988,10 @@ impl DesktopView {
             div()
                 .text_size(px(11.5))
                 .text_color(rgb(theme().subtle))
-                .child("未配置远端，无法推送标签（可在 Remotes 中添加）")
+                .child(tr(
+                    "未配置远端，无法推送标签（可在 Remotes 中添加）",
+                    "No remote configured for pushing tags (add one in Remotes)",
+                ))
         } else {
             div()
                 .flex()
@@ -2668,7 +3002,7 @@ impl DesktopView {
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(theme().muted))
-                        .child("推送目标远端："),
+                        .child(tr("推送目标远端：", "Push remote:")),
                 )
                 .children(remotes.iter().enumerate().map(|(idx, r)| {
                     let selected = active_remote.as_deref() == Some(r.name.as_str());
@@ -2714,117 +3048,169 @@ impl DesktopView {
         let list_view = match tags {
             _ if self.workspace.repo_ops.tags_loading => div()
                 .text_color(rgb(theme().subtle))
-                .child("正在读取标签列表…")
+                .child(tr("正在读取标签列表…", "Loading tags…"))
                 .into_any_element(),
-            Some(list) if !list.is_empty() => div()
-                .id("tags-list")
-                .max_h((viewport_height * 0.45).clamp(px(160.), px(360.)))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .children(list.iter().enumerate().map(|(idx, tag)| {
-                    let highlighted = dialog.highlight_tag.as_deref() == Some(tag.name.as_str());
-                    let push_target = dialog.target.clone();
-                    let push_name = tag.name.clone();
-                    let push_remote = active_remote.clone();
-                    let can_push = writable && push_remote.is_some();
-                    let del_target = dialog.target.clone();
-                    let del_name = tag.name.clone();
-                    let short = tag.oid.get(..8).unwrap_or(&tag.oid).to_owned();
-                    div()
-                        .px(px(10.))
-                        .py(px(7.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(rgb(if highlighted {
-                            theme().warn_border
-                        } else {
-                            theme().border
-                        }))
-                        .bg(rgb(if highlighted {
-                            theme().warn_bg
-                        } else {
-                            theme().card
-                        }))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(pill(
-                                            tag.name.clone(),
-                                            theme().warn_bg,
-                                            theme().warn_border,
-                                            theme().warning,
-                                        ))
-                                        .child(
-                                            div()
+            Some(list) if !list.is_empty() => {
+                let count = list.len();
+                let list_h = (px(54.) * count as f32)
+                    .min((viewport_height * 0.45).clamp(px(160.), px(360.)));
+                let target_wt = dialog.target.clone();
+                let highlight_tag = dialog.highlight_tag.clone();
+                let push_remote_opt = active_remote.clone();
+                let weak_view = cx.weak_entity();
+                uniform_list("tags-list", count, move |range, window, cx| {
+                    let Some(entity) = weak_view.upgrade() else {
+                        return Vec::new();
+                    };
+                    let view = entity.read(cx);
+                    let Some((_, items)) = view
+                        .workspace
+                        .repo_ops
+                        .tags
+                        .as_ref()
+                        .filter(|(t, _)| t == &target_wt)
+                    else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|idx| {
+                            let tag = items.get(idx)?;
+                            let highlighted = highlight_tag.as_deref() == Some(tag.name.as_str());
+                            let push_target = target_wt.clone();
+                            let push_name = tag.name.clone();
+                            let push_remote = push_remote_opt.clone();
+                            let can_push = writable && push_remote.is_some();
+                            let del_target = target_wt.clone();
+                            let del_name = tag.name.clone();
+                            let short = tag.oid.get(..8).unwrap_or(&tag.oid).to_owned();
+                            Some(
+                                div()
+                                    .h(px(54.))
+                                    .pb(px(4.))
+                                    .w_full()
+                                    .child(
+                                        div()
+                                            .h(px(50.))
+                                            .px(px(10.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(if highlighted {
+                                                theme().warn_border
+                                            } else {
+                                                theme().border
+                                            }))
+                                            .bg(rgb(if highlighted {
+                                                theme().warn_bg
+                                            } else {
+                                                theme().card
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .justify_center()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(pill(
+                                                                tag.name.clone(),
+                                                                theme().warn_bg,
+                                                                theme().warn_border,
+                                                                theme().warning,
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .font_family("Menlo")
+                                                                    .text_color(rgb(theme().subtle))
+                                                                    .child(short),
+                                                            ),
+                                                    )
+                                                    .when(!tag.subject.is_empty(), |col| {
+                                                        col.child(
+                                                            elide(tag.subject.clone())
+                                                                .text_size(px(11.5))
+                                                                .text_color(rgb(theme().muted)),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                command_button(
+                                                    ("push-tag-row", idx),
+                                                    tr("推送", "Push"),
+                                                    highlighted,
+                                                    can_push,
+                                                )
+                                                .h(px(24.))
                                                 .text_size(px(11.5))
-                                                .font_family("Menlo")
-                                                .text_color(rgb(theme().subtle))
-                                                .child(short),
-                                        ),
-                                )
-                                .when(!tag.subject.is_empty(), |col| {
-                                    col.child(
-                                        elide(tag.subject.clone())
-                                            .text_size(px(11.5))
-                                            .text_color(rgb(theme().muted)),
+                                                .when(can_push, |btn| {
+                                                    btn.on_click(window.listener_for(
+                                                        &entity,
+                                                        move |view, _, _, cx| {
+                                                            if let Some(remote) =
+                                                                push_remote.clone()
+                                                            {
+                                                                view.dispatch_repo_op(
+                                                                    RepoOpAction::PushTag {
+                                                                        target: push_target.clone(),
+                                                                        remote,
+                                                                        name: push_name.clone(),
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    ))
+                                                }),
+                                            )
+                                            .child(
+                                                danger_button(
+                                                    ("delete-tag-row", idx),
+                                                    tr("删除…", "Delete…"),
+                                                    writable,
+                                                )
+                                                .h(px(24.))
+                                                .text_size(px(11.5))
+                                                .when(writable, |btn| {
+                                                    btn.on_click(window.listener_for(
+                                                        &entity,
+                                                        move |view, _, window, cx| {
+                                                            view.open_delete_tag_dialog(
+                                                                del_target.clone(),
+                                                                del_name.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                }),
+                                            ),
                                     )
-                                }),
-                        )
-                        .child(
-                            command_button(("push-tag-row", idx), "推送", highlighted, can_push)
-                                .h(px(24.))
-                                .text_size(px(11.5))
-                                .when(can_push, |btn| {
-                                    btn.on_click(cx.listener(move |view, _, _, cx| {
-                                        if let Some(remote) = push_remote.clone() {
-                                            view.dispatch_repo_op(
-                                                RepoOpAction::PushTag {
-                                                    target: push_target.clone(),
-                                                    remote,
-                                                    name: push_name.clone(),
-                                                },
-                                                cx,
-                                            );
-                                        }
-                                    }))
-                                }),
-                        )
-                        .child(
-                            danger_button(("delete-tag-row", idx), "删除", writable)
-                                .h(px(24.))
-                                .text_size(px(11.5))
-                                .when(writable, |btn| {
-                                    btn.on_click(cx.listener(move |view, _, _, cx| {
-                                        view.dispatch_repo_op(
-                                            RepoOpAction::DeleteTag {
-                                                target: del_target.clone(),
-                                                name: del_name.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                                }),
-                        )
-                }))
-                .into_any_element(),
+                                    .into_any_element(),
+                            )
+                        })
+                        .collect()
+                })
+                .track_scroll(&dialog.scroll)
+                .h(list_h)
+                .w_full()
+                .into_any_element()
+            }
             _ => div()
                 .py(px(16.))
                 .text_color(rgb(theme().subtle))
-                .child("当前仓库尚无本地标签（可在提交日志右键某条提交新建标签）")
+                .child(tr(
+                    "当前仓库尚无本地标签（可在提交日志右键某条提交新建标签）",
+                    "No local tags yet (right-click a commit in Log to create one)",
+                ))
                 .into_any_element(),
         };
 
@@ -2832,7 +3218,10 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading("标签管理与推送（Tags）"))
+            .child(dialog_heading(tr(
+                "标签管理与推送（Tags）",
+                "Manage & Push Tags",
+            )))
             .child(review_detail(
                 tr("仓库", "Repository"),
                 dialog.target.root.display().to_string(),
@@ -2841,7 +3230,7 @@ impl DesktopView {
             .child(list_view)
             .child(
                 div().flex().justify_end().child(
-                    text_button("close-tags-dialog", "关闭", false).on_click(
+                    text_button("close-tags-dialog", tr("关闭", "Close"), false).on_click(
                         cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                     ),
                 ),

@@ -93,6 +93,9 @@ pub(super) enum DiffTabSource {
     },
 }
 
+const MAX_CUSTOM_TABS: usize = 16;
+const MAX_LOCAL_DIFF_UNDO_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
 pub(super) enum CustomMainTabKind {
     Diff {
         path: PathBuf,
@@ -104,6 +107,8 @@ pub(super) enum CustomMainTabKind {
         error: Option<String>,
         empty_notice: Option<String>,
         raw_diff: Option<String>,
+        diff_applicable: bool,
+        local_file_exists: bool,
         patch: Option<Rc<ParsedPatch>>,
         diff_block_idx: usize,
         scroll: UniformListScrollHandle,
@@ -149,6 +154,17 @@ impl CustomTabsUi {
         self.next_id
     }
 
+    pub(super) fn push_tab(&mut self, tab: CustomMainTab) {
+        self.tabs.push(tab);
+        while self.tabs.len() > MAX_CUSTOM_TABS {
+            if let Some(evict) = self.tabs.iter().position(|t| Some(t.id) != self.active_id) {
+                self.tabs.remove(evict);
+            } else {
+                break;
+            }
+        }
+    }
+
     pub(super) fn active(&self) -> Option<&CustomMainTab> {
         let id = self.active_id?;
         self.tabs.iter().find(|t| t.id == id)
@@ -178,19 +194,11 @@ impl CustomTabsUi {
         let mut jobs = Vec::new();
         for tab in &mut self.tabs {
             match &mut tab.kind {
-                CustomMainTabKind::Diff {
-                    path,
-                    raw_diff,
-                    patch,
-                    ..
-                } => {
-                    if let Some(raw) = raw_diff.as_deref()
-                        && !raw.trim().is_empty()
+                CustomMainTabKind::Diff { patch, .. } => {
+                    if let Some(rc) = patch.clone()
+                        && let Some(job) = rc.prepare_rehighlight()
                     {
-                        let (parsed, job) = ParsedPatch::for_path_async(raw, Some(path.as_path()));
-                        let rc = Rc::new(parsed);
-                        *patch = Some(rc.clone());
-                        jobs.push((rc, job));
+                        jobs.push((rc, Some(job)));
                     }
                 }
                 CustomMainTabKind::RepoVersion { editor, .. } => {
@@ -1237,6 +1245,8 @@ impl DesktopView {
                 error: None,
                 empty_notice: None,
                 raw_diff: None,
+                diff_applicable: false,
+                local_file_exists: false,
                 patch: None,
                 diff_block_idx: 0,
                 scroll: UniformListScrollHandle::new(),
@@ -1249,7 +1259,7 @@ impl DesktopView {
                 }),
             },
         };
-        self.custom_tabs.tabs.push(tab);
+        self.custom_tabs.push_tab(tab);
         self.deactivate_other_main_panes(cx);
         self.custom_tabs.active_id = Some(id);
         cx.notify();
@@ -1404,6 +1414,8 @@ impl DesktopView {
                 error: None,
                 empty_notice: None,
                 raw_diff: None,
+                diff_applicable: false,
+                local_file_exists: false,
                 patch: None,
                 diff_block_idx: 0,
                 scroll: UniformListScrollHandle::new(),
@@ -1419,7 +1431,7 @@ impl DesktopView {
                 }),
             },
         };
-        self.custom_tabs.tabs.push(tab);
+        self.custom_tabs.push_tab(tab);
         self.deactivate_other_main_panes(cx);
         self.custom_tabs.active_id = Some(id);
         cx.notify();
@@ -1465,6 +1477,8 @@ impl DesktopView {
                         error,
                         empty_notice,
                         raw_diff,
+                        diff_applicable,
+                        local_file_exists,
                         patch,
                         diff_block_idx,
                         source,
@@ -1478,6 +1492,7 @@ impl DesktopView {
                         Ok(cmp) => {
                             *left_label = cmp.left_label;
                             *right_label = cmp.right_label;
+                            *local_file_exists = cmp.right_exists;
                             if let DiffTabSource::LocalCompare {
                                 local_path,
                                 left_oid,
@@ -1490,6 +1505,7 @@ impl DesktopView {
                             if !cmp.left_exists && !cmp.right_exists {
                                 *error = None;
                                 *raw_diff = None;
+                                *diff_applicable = false;
                                 *patch = None;
                                 *empty_notice = Some(
                                     tr(
@@ -1501,6 +1517,7 @@ impl DesktopView {
                             } else if cmp.diff.trim().is_empty() {
                                 *error = None;
                                 *raw_diff = None;
+                                *diff_applicable = false;
                                 *patch = None;
                                 *empty_notice = Some(
                                     tr(
@@ -1510,11 +1527,13 @@ impl DesktopView {
                                     .to_owned(),
                                 );
                             } else {
+                                let applicable = diff_apply::is_diff_applicable(&cmp.diff);
                                 let (parsed, job) =
                                     ParsedPatch::for_path_async(&cmp.diff, Some(path.as_path()));
                                 let rc = Rc::new(parsed);
                                 *error = None;
                                 *empty_notice = None;
+                                *diff_applicable = applicable;
                                 *raw_diff = Some(cmp.diff);
                                 *patch = Some(rc.clone());
                                 highlight_job = Some((rc, job));
@@ -1523,6 +1542,8 @@ impl DesktopView {
                         Err(e) => {
                             *error = Some(e);
                             *raw_diff = None;
+                            *diff_applicable = false;
+                            *local_file_exists = false;
                             *patch = None;
                         }
                     }
@@ -1664,7 +1685,14 @@ impl DesktopView {
                                 .is_none_or(|b| b.len() <= MAX_LOCAL_DIFF_UNDO_BYTES);
                             if cacheable {
                                 undo_stack.push(outcome.previous_bytes);
-                                if undo_stack.len() > MAX_LOCAL_DIFF_UNDO_STEPS {
+                                while undo_stack.len() > MAX_LOCAL_DIFF_UNDO_STEPS
+                                    || (undo_stack
+                                        .iter()
+                                        .map(|e| e.as_ref().map_or(0, Vec::len))
+                                        .sum::<usize>()
+                                        > MAX_LOCAL_DIFF_UNDO_TOTAL_BYTES
+                                        && undo_stack.len() > 1)
+                                {
                                     undo_stack.remove(0);
                                 }
                             }
@@ -1831,7 +1859,7 @@ impl DesktopView {
                 editor: None,
             },
         };
-        self.custom_tabs.tabs.push(tab);
+        self.custom_tabs.push_tab(tab);
         self.deactivate_other_main_panes(cx);
         self.custom_tabs.active_id = Some(id);
         cx.notify();
@@ -1974,14 +2002,21 @@ impl DesktopView {
                 applying_block,
                 error,
                 empty_notice,
-                raw_diff,
+                diff_applicable,
+                local_file_exists,
                 patch,
                 scroll,
                 undo_stack,
                 source,
                 ..
             } => {
-                let diff_count = patch.as_ref().map_or(0, |p| p.diff_blocks.len());
+                let diff_count = patch.as_ref().map_or(0, |p| {
+                    if self.diff_side_by_side {
+                        p.diff_blocks.len()
+                    } else {
+                        p.unified_block_rows.len()
+                    }
+                });
                 let diff_count_label = (diff_count > 0).then(|| {
                     if is_zh() {
                         format!("{diff_count} 处差异")
@@ -2003,16 +2038,14 @@ impl DesktopView {
                         target.clone(),
                         local_path.clone(),
                         left_oid.clone(),
-                        target.root.join(local_path).is_file(),
+                        *local_file_exists,
                     )),
                     DiffTabSource::CommitFile { .. } => None,
                 };
-                let can_apply_blocks = local_actions.is_some()
-                    && raw_diff
-                        .as_deref()
-                        .is_some_and(diff_apply::is_diff_applicable);
+                let can_apply_blocks = local_actions.is_some() && *diff_applicable;
                 let writable = self.daily_can_write();
-                let undo_enabled = undo_count > 0 && writable && !*loading && !*applying_block;
+                let refresh_enabled = !*loading && !*applying_block;
+                let undo_enabled = undo_count > 0 && writable && refresh_enabled;
 
                 let toolbar = div()
                     .h(px(38.))
@@ -2024,42 +2057,26 @@ impl DesktopView {
                     .border_b_1()
                     .border_color(rgb(theme().border))
                     .child(
-                        command_button(
-                            "custom-diff-prev",
-                            "↑",
-                            false,
-                            diff_count > 0 && self.diff_side_by_side,
-                        )
-                        .h(px(23.))
-                        .px(px(6.))
-                        .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
-                        .when(
-                            diff_count > 0 && self.diff_side_by_side,
-                            |btn| {
+                        command_button("custom-diff-prev", "↑", false, diff_count > 0)
+                            .h(px(23.))
+                            .px(px(6.))
+                            .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                            .when(diff_count > 0, |btn| {
                                 btn.on_click(cx.listener(move |view, _, _, cx| {
                                     view.jump_custom_diff_block(tab_id, -1, cx);
                                 }))
-                            },
-                        ),
+                            }),
                     )
                     .child(
-                        command_button(
-                            "custom-diff-next",
-                            "↓",
-                            false,
-                            diff_count > 0 && self.diff_side_by_side,
-                        )
-                        .h(px(23.))
-                        .px(px(6.))
-                        .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
-                        .when(
-                            diff_count > 0 && self.diff_side_by_side,
-                            |btn| {
+                        command_button("custom-diff-next", "↓", false, diff_count > 0)
+                            .h(px(23.))
+                            .px(px(6.))
+                            .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                            .when(diff_count > 0, |btn| {
                                 btn.on_click(cx.listener(move |view, _, _, cx| {
                                     view.jump_custom_diff_block(tab_id, 1, cx);
                                 }))
-                            },
-                        ),
+                            }),
                     )
                     .child(pill(
                         badge.clone(),
@@ -2114,12 +2131,14 @@ impl DesktopView {
                             "custom-diff-refresh",
                             tr("刷新", "Refresh"),
                             false,
-                            !*loading && !*applying_block,
+                            refresh_enabled,
                         )
                         .h(px(23.))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.refresh_custom_diff_tab(tab_id, cx);
-                        })),
+                        .when(refresh_enabled, |btn| {
+                            btn.on_click(cx.listener(move |view, _, _, cx| {
+                                view.refresh_custom_diff_tab(tab_id, cx);
+                            }))
+                        }),
                     )
                     .when_some(local_actions, |bar, (target, local_p, left_oid, exists)| {
                         let edit_p = local_p.clone();
@@ -2293,10 +2312,7 @@ impl DesktopView {
                 let get_t = target.clone();
                 let get_oid = oid.clone();
                 let get_file = cmp_file.clone();
-                let copy_text = match content {
-                    Some(ProjectFileContent::Text { content, .. }) => Some(content.clone()),
-                    _ => None,
-                };
+                let has_copy_text = matches!(content, Some(ProjectFileContent::Text { .. }));
                 let truncated_note = match content {
                     Some(ProjectFileContent::Text {
                         truncated: true,
@@ -2383,7 +2399,7 @@ impl DesktopView {
                             }))
                         }),
                     )
-                    .when_some(copy_text, |bar, text| {
+                    .when(has_copy_text, |bar| {
                         bar.child(
                             command_button(
                                 "repo-ver-copy",
@@ -2394,11 +2410,22 @@ impl DesktopView {
                             .h(px(23.))
                             .on_click(cx.listener(
                                 move |view, _, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
-                                    view.notice = Some(
-                                        tr("已复制快照内容", "Copied revision content").to_owned(),
-                                    );
-                                    cx.notify();
+                                    if let Some(tab) =
+                                        view.custom_tabs.tabs.iter().find(|t| t.id == tab_id)
+                                        && let CustomMainTabKind::RepoVersion {
+                                            content: Some(ProjectFileContent::Text { content, .. }),
+                                            ..
+                                        } = &tab.kind
+                                    {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            content.clone(),
+                                        ));
+                                        view.notice = Some(
+                                            tr("已复制快照内容", "Copied revision content")
+                                                .to_owned(),
+                                        );
+                                        cx.notify();
+                                    }
                                 },
                             )),
                         )
@@ -2455,6 +2482,7 @@ impl DesktopView {
     }
 
     fn jump_custom_diff_block(&mut self, tab_id: u64, delta: isize, cx: &mut Context<Self>) {
+        let side_by_side = self.diff_side_by_side;
         if let Some(tab) = self.custom_tabs.find_mut(tab_id)
             && let CustomMainTabKind::Diff {
                 patch: Some(patch),
@@ -2463,7 +2491,11 @@ impl DesktopView {
                 ..
             } = &mut tab.kind
         {
-            let count = patch.diff_blocks.len();
+            let count = if side_by_side {
+                patch.diff_blocks.len()
+            } else {
+                patch.unified_block_rows.len()
+            };
             if count == 0 {
                 return;
             }
@@ -2471,20 +2503,24 @@ impl DesktopView {
                 if *diff_block_idx == 0 {
                     count - 1
                 } else {
-                    *diff_block_idx - 1
+                    (*diff_block_idx - 1).min(count - 1)
                 }
             } else {
                 (*diff_block_idx + 1) % count
             };
             *diff_block_idx = next;
-            let visible_row = patch
-                .visible_diff_blocks
-                .get(next)
-                .map(|b| b.start_row)
-                .unwrap_or_else(|| {
-                    let raw = patch.diff_blocks[next].start_row;
-                    patch.visible_split_rows.binary_search(&raw).unwrap_or(raw)
-                });
+            let visible_row = if side_by_side {
+                patch
+                    .visible_diff_blocks
+                    .get(next)
+                    .map(|b| b.start_row)
+                    .unwrap_or_else(|| {
+                        let raw = patch.diff_blocks[next].start_row;
+                        patch.visible_split_rows.binary_search(&raw).unwrap_or(raw)
+                    })
+            } else {
+                patch.unified_block_rows[next]
+            };
             scroll.scroll_to_item(visible_row, ScrollStrategy::Center);
             cx.notify();
         }
@@ -2618,9 +2654,16 @@ impl DesktopView {
     }
 
     fn submit_extract_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daily_can_write() {
+            return;
+        }
+        let active_wt = self.active_worktree().cloned();
         let Some(Overlay::Dialog(Dialog::ExtractSelectedChanges(form))) = &mut self.overlay else {
             return;
         };
+        if active_wt.as_ref() != Some(&form.target) || form.message_input.read(cx).is_composing() {
+            return;
+        }
         let msg = form.message_input.read(cx).text().trim().to_owned();
         if msg.is_empty() {
             form.error = Some(tr("请输入新提交的说明", "Please enter a commit message").into());
@@ -2756,9 +2799,16 @@ impl DesktopView {
     }
 
     fn submit_drop_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daily_can_write() {
+            return;
+        }
+        let active_wt = self.active_worktree().cloned();
         let Some(Overlay::Dialog(Dialog::DropSelectedChanges(form))) = &self.overlay else {
             return;
         };
+        if active_wt.as_ref() != Some(&form.target) {
+            return;
+        }
         let target = form.target.clone();
         let commit_oid = form.commit_oid.clone();
         let files = form.files.clone();
@@ -2878,9 +2928,16 @@ impl DesktopView {
     }
 
     fn submit_get_from_revision(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daily_can_write() {
+            return;
+        }
+        let active_wt = self.active_worktree().cloned();
         let Some(Overlay::Dialog(Dialog::GetFromRevision(form))) = &self.overlay else {
             return;
         };
+        if active_wt.as_ref() != Some(&form.target) {
+            return;
+        }
         let target = form.target.clone();
         let oid = form.oid.clone();
         let files = form.files.clone();

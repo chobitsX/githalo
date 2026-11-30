@@ -237,3 +237,48 @@ fn rebase_conflict_recovery_supports_continue_skip_and_abort_across_fresh_reads(
     assert_eq!(git(&root3, &["symbolic-ref", "--short", "HEAD"]), "feature");
     assert_eq!(rebase_ops::read_state(&target3).unwrap(), None);
 }
+
+#[test]
+fn interactive_rebase_skip_after_conflict_does_not_overwrite_previous_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "irebase-skip");
+
+    commit_file(&root, "base.txt", "v0\n", "c0: base");
+    let c1 = commit_file(&root, "a.txt", "a1\n", "c1: add a");
+    let c2 = commit_file(&root, "b.txt", "b1\n", "c2: add b");
+    let c3 = commit_file(&root, "b.txt", "b2\n", "c3: modify b");
+
+    let preview = rebase_ops::preview_interactive(&target, &c1).unwrap();
+    // 顺序调整为：保留 c1，丢弃 c2，保留 c3（c3 修改由 c2 新增的 b.txt，必然触发冲突）
+    let items = vec![
+        RebaseTodoItem {
+            oid: c1,
+            action: RebaseTodoAction::Pick,
+        },
+        RebaseTodoItem {
+            oid: c2,
+            action: RebaseTodoAction::Drop,
+        },
+        RebaseTodoItem {
+            oid: c3,
+            action: RebaseTodoAction::Pick,
+        },
+    ];
+    let outcome = rebase_ops::execute_interactive(&preview, &items, false).unwrap();
+    let RebaseOutcome::Stopped { status, .. } = outcome else {
+        panic!("expected interactive rebase conflict on c3 after dropping c2");
+    };
+    let head_at_conflict = git(&root, &["rev-parse", "HEAD"]);
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "c1: add a");
+
+    // 跳过冲突提交 c3，绝不能篡改前一条成功重放的 c1
+    let RebaseOutcome::Completed { new_head_oid, .. } = rebase_ops::skip_rebase(&status).unwrap()
+    else {
+        panic!("expected Completed after skipping conflicting commit");
+    };
+    assert_eq!(new_head_oid, head_at_conflict);
+    assert_eq!(git(&root, &["log", "-1", "--format=%s"]), "c1: add a");
+    assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "a1\n");
+    assert!(!root.join("b.txt").exists());
+    assert_eq!(rebase_ops::read_state(&target).unwrap(), None);
+}

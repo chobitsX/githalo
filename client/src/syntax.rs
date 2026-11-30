@@ -124,7 +124,6 @@ fn find_syntax<'a>(syntaxes: &'a SyntaxSet, path: &Path) -> &'a SyntaxReference 
             "toml" | "conf" | "cfg" | "properties" => Some("ini"),
             "jsonc" | "jsonl" | "geojson" => Some("json"),
             "kt" | "kts" | "gradle" => Some("java"),
-            "swift" => Some("rs"),
             "vue" | "svelte" | "xhtml" => Some("html"),
             "plist" | "svg" => Some("xml"),
             "scss" | "sass" | "less" => Some("css"),
@@ -275,14 +274,22 @@ impl<'a> SafeLineHighlighter<'a> {
         content_len: usize,
         light: bool,
     ) -> Vec<SyntaxSpan> {
-        if content_len == 0 {
-            return Vec::new();
-        }
-        let sample = if raw_line.len() > MAX_LINE_BYTES {
-            truncate_to_char_boundary(raw_line, MAX_LINE_BYTES)
+        let owned_sample: Option<String>;
+        let sample: &str = if raw_line.len() > MAX_LINE_BYTES {
+            let truncated = truncate_to_char_boundary(raw_line, MAX_LINE_BYTES);
+            if raw_line.ends_with('\n') && !truncated.ends_with('\n') {
+                let mut s = String::with_capacity(truncated.len() + 1);
+                s.push_str(truncated);
+                s.push('\n');
+                owned_sample = Some(s);
+                owned_sample.as_deref().unwrap_or(truncated)
+            } else {
+                truncated
+            }
         } else {
             raw_line
         };
+        let effective_len = content_len.min(sample.trim_end_matches(['\r', '\n']).len());
         let line_start = Instant::now();
         let Ok(ops) = self.parse_state.parse_line(sample, syntaxes) else {
             self.reset();
@@ -299,9 +306,9 @@ impl<'a> SafeLineHighlighter<'a> {
         for (style, segment) in iter {
             let seg_len = segment.len();
             let start = offset;
-            let end = (offset + seg_len).min(content_len);
+            let end = (offset + seg_len).min(effective_len);
             offset += seg_len;
-            if start >= content_len || start >= end {
+            if effective_len == 0 || start >= effective_len || start >= end {
                 continue;
             }
             let color = if light {
@@ -359,17 +366,22 @@ pub fn highlight_document_for_theme(path: &Path, text: &str, light: bool) -> Vec
 
     let started = Instant::now();
     let mut budget_exceeded = false;
+    let mut processed = 0usize;
     for (idx, line_with_ending) in LinesWithEndings::from(text).enumerate() {
         let content_len = line_with_ending.trim_end_matches(['\r', '\n']).len();
         if idx >= MAX_HIGHLIGHT_LINES || budget_exceeded {
             result.push(Vec::new());
             continue;
         }
-        if idx > 0 && idx % 64 == 0 && started.elapsed() >= DOCUMENT_HIGHLIGHT_BUDGET {
+        if processed > 0
+            && processed.is_multiple_of(16)
+            && started.elapsed() >= DOCUMENT_HIGHLIGHT_BUDGET
+        {
             budget_exceeded = true;
             result.push(Vec::new());
             continue;
         }
+        processed += 1;
         result.push(highlighter.highlight_line(
             &eng.syntaxes,
             line_with_ending,
@@ -423,22 +435,24 @@ pub fn highlight_code_segments_for_theme(
     let mut buf = String::new();
     let started = Instant::now();
     let mut budget_exceeded = false;
+    let mut processed = 0usize;
     for (idx, &(line, reset_before)) in lines.iter().enumerate() {
-        if idx >= MAX_DIFF_HIGHLIGHT_LINES || budget_exceeded || line.is_empty() {
-            if reset_before && !budget_exceeded && idx < MAX_DIFF_HIGHLIGHT_LINES {
-                highlighter.reset();
-            }
+        if idx >= MAX_DIFF_HIGHLIGHT_LINES || budget_exceeded {
             result.push(Vec::new());
             continue;
         }
         if reset_before {
             highlighter.reset();
         }
-        if idx > 0 && idx % 32 == 0 && started.elapsed() >= DIFF_HIGHLIGHT_BUDGET {
+        if processed > 0
+            && processed.is_multiple_of(16)
+            && started.elapsed() >= DIFF_HIGHLIGHT_BUDGET
+        {
             budget_exceeded = true;
             result.push(Vec::new());
             continue;
         }
+        processed += 1;
         let sample = truncate_to_char_boundary(line, MAX_LINE_BYTES);
         buf.clear();
         buf.push_str(sample);

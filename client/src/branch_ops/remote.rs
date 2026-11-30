@@ -82,6 +82,8 @@ pub struct RemotePreview {
     remote_ref: OsString,
     endpoint: Option<RemoteEndpoint>,
     tracking_ref: Option<OsString>,
+    /// 预览期固化的本地跟踪引用 OID，供 Push `--force-with-lease` 防后台 Fetch 竞态绕过。
+    expected_tracking_oid: Option<String>,
 }
 
 impl RemotePreview {
@@ -195,6 +197,7 @@ pub fn preview_pull(target: &WorktreeTarget) -> Result<RemotePreview, String> {
         remote_ref,
         endpoint,
         tracking_ref,
+        expected_tracking_oid: None,
     })
 }
 
@@ -227,6 +230,11 @@ pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
     // A named push also updates its local tracking ref. Check it before Git
     // can follow a symbolic ref or write into the local branch/tag namespaces.
     let tracking_ref = tracking_ref(&state, &remote, &remote_ref, RemoteOperation::Push)?;
+    let expected_tracking_oid = tracking_ref
+        .as_deref()
+        .map(|reference| optional_tracking_oid(&state, reference))
+        .transpose()?
+        .flatten();
     Ok(RemotePreview {
         kind: RemoteOperation::Push,
         state,
@@ -234,6 +242,7 @@ pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
         remote_ref,
         endpoint: Some(endpoint),
         tracking_ref,
+        expected_tracking_oid,
     })
 }
 
@@ -614,6 +623,13 @@ fn integrate_pull_merge(preview: &RemotePreview, oid: &str) -> Result<PullIntegr
     state.verify()?;
     let mut command = state.command();
     use_stored_history(&mut command);
+    // 清空当前分支可能配置的 `branch.<name>.mergeoptions`，避免意外触发 --squash 或 --ff-only。
+    if let Ok(name) = branch_name(preview.branch_ref()) {
+        let mut clear_opt = OsString::from("branch.");
+        clear_opt.push(&name);
+        clear_opt.push(".mergeoptions=");
+        command.arg("-c").arg(clear_opt);
+    }
     let output = run(command.env("GIT_EDITOR", "true").env("LC_ALL", "C").args([
         "-c",
         "core.editor=true",
@@ -668,6 +684,20 @@ fn integrate_pull_rebase(preview: &RemotePreview, oid: &str) -> Result<PullInteg
         || state.identity.git_dir.join("rebase-apply").exists()
     {
         return Ok(PullIntegration::Conflict);
+    }
+    // 识别 `--autostash` 弹出冲突：Rebase 本体已完成并移除了 rebase-merge，但弹出暂存的本地改动发生冲突。
+    let stderr_text = String::from_utf8_lossy(&output.stderr);
+    let has_unmerged = run(state.command().args(["ls-files", "--unmerged", "-z", "--"]))
+        .ok()
+        .is_some_and(|out| out.status.success() && !out.stdout.is_empty());
+    if has_unmerged
+        || stderr_text.contains("Applying autostash resulted in conflicts")
+        || stderr_text.contains("autostash")
+    {
+        return Err(
+            "变基已完成，但恢复自动暂存（autostash）的本地改动时发生冲突，请在 Commit 面板解决冲突并检查工作区"
+                .into(),
+        );
     }
     Err(operation_failure("无法变基到上游提交", &output))
 }
@@ -785,6 +815,10 @@ fn fetch_for_pull(
     command
         .env("LC_ALL", "C")
         .args([
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=30",
             "fetch",
             "--progress",
             "--porcelain",
@@ -899,28 +933,35 @@ fn run_push(
     let mut refspec = OsString::from(&push_oid);
     refspec.push(":");
     refspec.push(&preview.remote_ref);
-    command
-        .env("LC_ALL", "C")
-        .args(["push", "--progress", "--porcelain", "--no-force"]);
+    command.env("LC_ALL", "C").args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=30",
+        "push",
+        "--progress",
+        "--porcelain",
+        "--no-force",
+    ]);
     if options.force_with_lease {
-        let expected = preview.tracking_ref.as_deref().and_then(|reference| {
-            optional_tracking_oid(&preview.state, reference)
-                .ok()
-                .flatten()
-        });
+        if preview.tracking_ref.is_none() {
+            return Err("当前远端未配置本地跟踪引用，无法安全使用 Force-with-lease".into());
+        }
+        // 使用预览期固化的跟踪引用 OID；若尚无本地跟踪记录则以空期望值要求远端引用不存在，绝不降级为无保护强推。
         let mut lease = OsString::from("--force-with-lease=");
         lease.push(&preview.remote_ref);
-        if let Some(expected_oid) = expected {
-            lease.push(":");
+        lease.push(":");
+        if let Some(expected_oid) = preview.expected_tracking_oid.as_deref() {
             lease.push(expected_oid);
         }
         command.arg(lease);
+        command.arg("--force-if-includes");
     } else {
         command.arg("--no-force-with-lease");
+        command.arg("--no-force-if-includes");
     }
     command
         .args([
-            "--no-force-if-includes",
             "--no-mirror",
             "--no-follow-tags",
             "--no-recurse-submodules",
@@ -1006,7 +1047,12 @@ fn run_streaming_progress(
                 if error_stderr.len() + trimmed.len() + 1 > MAX_ERROR_STDERR_BYTES {
                     let drop_len = (error_stderr.len() + trimmed.len() + 1)
                         .saturating_sub(MAX_ERROR_STDERR_BYTES);
-                    let keep_from = drop_len.min(error_stderr.len());
+                    let mut keep_from = drop_len.min(error_stderr.len());
+                    // 对齐 UTF-8 字符边界（跳过多字节续字节 0x80..0xC0），防止错误文本截断产生乱码。
+                    while keep_from < error_stderr.len() && (error_stderr[keep_from] & 0xC0) == 0x80
+                    {
+                        keep_from += 1;
+                    }
                     error_stderr.drain(..keep_from);
                 }
                 error_stderr.extend_from_slice(trimmed.as_bytes());

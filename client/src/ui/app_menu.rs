@@ -391,20 +391,28 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         root.on_action(cx.listener(|view, _: &OpenAbout, window, cx| {
-            view.open_confirmation(Dialog::About, window, cx);
+            if view.overlay.is_none() {
+                view.open_confirmation(Dialog::About, window, cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &CheckForUpdates, window, cx| {
-            view.open_update_dialog(window, cx);
+            if view.overlay.is_none() {
+                view.open_update_dialog(window, cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &OpenSettings, window, cx| {
-            view.open_settings_dialog(window, cx);
+            if view.overlay.is_none() {
+                view.open_settings_dialog(window, cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &OpenShortcuts, window, cx| {
-            view.open_confirmation(Dialog::Shortcuts, window, cx);
+            if view.overlay.is_none() {
+                view.open_confirmation(Dialog::Shortcuts, window, cx);
+            }
         }))
         // File menu actions
         .on_action(cx.listener(|view, _: &NewFile, window, cx| {
-            if view.active_worktree().is_some() {
+            if view.overlay.is_none() && view.active_worktree().is_some() {
                 view.open_project_entry_form(
                     ProjectEntryFormKind::NewFile,
                     PathBuf::new(),
@@ -415,7 +423,7 @@ impl DesktopView {
             }
         }))
         .on_action(cx.listener(|view, _: &NewFolder, window, cx| {
-            if view.active_worktree().is_some() {
+            if view.overlay.is_none() && view.active_worktree().is_some() {
                 view.open_project_entry_form(
                     ProjectEntryFormKind::NewDir,
                     PathBuf::new(),
@@ -426,22 +434,38 @@ impl DesktopView {
             }
         }))
         .on_action(cx.listener(|view, _: &NewGroup, window, cx| {
-            view.open_group_name(None, window, cx);
+            if view.overlay.is_none() {
+                view.open_group_name(None, window, cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &InitRepo, window, cx| {
-            view.open_init_dialog(None, window, cx);
+            if view.overlay.is_none() {
+                view.open_init_dialog(None, window, cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &CloneRepo, window, cx| {
-            view.open_clone_dialog(None, window, cx);
+            if view.overlay.is_none() {
+                view.open_clone_dialog(None, window, cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &AddLocalRepo, window, cx| {
-            view.select_path(PathOperation::Add(None), window, cx);
+            if view.overlay.is_none() {
+                view.select_path(PathOperation::Add(None), window, cx);
+            }
         }))
-        .on_action(cx.listener(|view, _: &ReloadFromDisk, _, cx| {
+        .on_action(cx.listener(|view, _: &ReloadFromDisk, window, cx| {
+            if view.overlay.is_some() {
+                return;
+            }
+            if let Some(path) = view.workspace.active_project_file.clone()
+                && view.file_viewer_ui.is_dirty(&path, cx)
+            {
+                view.request_reload_project_file(path, window, cx);
+                return;
+            }
             view.dispatch(Action::Reload, cx);
             if let Some(path) = view.workspace.active_project_file.clone() {
-                view.file_viewer_ui.force_reload_paths.insert(path.clone());
-                view.dispatch(Action::ReloadProjectFile(path), cx);
+                view.force_reload_project_file(path, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &CloseActiveTab, window, cx| {
@@ -462,26 +486,31 @@ impl DesktopView {
                 view.commit_diff_expanded = false;
                 cx.notify();
             } else if let Some(path) = view.workspace.active_project_file.clone() {
-                view.dispatch(Action::CloseProjectFile(path), cx);
+                view.request_close_project_file(path, window, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &RevealActiveRepo, _, cx| {
-            if let Some(target) = view.active_worktree()
+            if view.overlay.is_none()
+                && let Some(target) = view.active_worktree()
                 && let Err(err) = reveal_in_file_manager(&target.root)
             {
                 view.notice = Some(err);
                 cx.notify();
             }
         }))
-        // Edit menu routing (smart dispatch between CodeEditor and TextField)
+        // Edit menu routing (smart dispatch between CodeEditor, CommitLog, and TextField)
         .on_action(cx.listener(|view, _: &MenuUndo, window, cx| {
             if view.code_editor_is_focused(window, cx) {
                 window.dispatch_action(Box::new(code_editor::Undo), cx);
+            } else {
+                window.dispatch_action(Box::new(text_field::Undo), cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuRedo, window, cx| {
             if view.code_editor_is_focused(window, cx) {
                 window.dispatch_action(Box::new(code_editor::Redo), cx);
+            } else {
+                window.dispatch_action(Box::new(text_field::Redo), cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuCut, window, cx| {
@@ -508,6 +537,8 @@ impl DesktopView {
         .on_action(cx.listener(|view, _: &MenuSelectAll, window, cx| {
             if view.code_editor_is_focused(window, cx) {
                 window.dispatch_action(Box::new(code_editor::SelectAll), cx);
+            } else if view.log_focus.is_focused(window) {
+                window.dispatch_action(Box::new(super::LogSelectAll), cx);
             } else {
                 window.dispatch_action(Box::new(text_field::SelectAll), cx);
             }
@@ -534,40 +565,54 @@ impl DesktopView {
         }))
         // View menu actions
         .on_action(cx.listener(|view, _: &ToggleSidebar, _, cx| {
-            view.sidebar_visible = !view.sidebar_visible;
-            view.refresh_app_menus(cx);
-            cx.notify();
+            if view.overlay.is_none() {
+                view.sidebar_visible = !view.sidebar_visible;
+                view.refresh_app_menus(cx);
+                cx.notify();
+            }
         }))
         .on_action(cx.listener(|view, _: &ToggleCommitDetails, _, cx| {
-            view.show_commit_details = !view.show_commit_details;
-            view.save_preferences();
-            view.refresh_app_menus(cx);
-            cx.notify();
+            if view.overlay.is_none() {
+                view.show_commit_details = !view.show_commit_details;
+                view.save_preferences();
+                view.refresh_app_menus(cx);
+                cx.notify();
+            }
         }))
         .on_action(cx.listener(|view, _: &ShowPanelRepos, _, cx| {
-            view.sidebar_visible = true;
-            view.dispatch(Action::ShowPanel(Panel::Repositories), cx);
-            view.refresh_app_menus(cx);
+            if view.overlay.is_none() {
+                view.sidebar_visible = true;
+                view.dispatch(Action::ShowPanel(Panel::Repositories), cx);
+                view.refresh_app_menus(cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &ShowPanelFiles, _, cx| {
-            view.sidebar_visible = true;
-            view.dispatch(Action::ShowPanel(Panel::ProjectFiles), cx);
-            view.refresh_app_menus(cx);
+            if view.overlay.is_none() {
+                view.sidebar_visible = true;
+                view.dispatch(Action::ShowPanel(Panel::ProjectFiles), cx);
+                view.refresh_app_menus(cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &ShowPanelCommit, _, cx| {
-            view.sidebar_visible = true;
-            view.dispatch(Action::ShowPanel(Panel::Commit), cx);
-            view.refresh_app_menus(cx);
+            if view.overlay.is_none() {
+                view.sidebar_visible = true;
+                view.dispatch(Action::ShowPanel(Panel::Commit), cx);
+                view.refresh_app_menus(cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &ShowPanelStash, _, cx| {
-            view.sidebar_visible = true;
-            view.dispatch(Action::ShowPanel(Panel::Stash), cx);
-            view.refresh_app_menus(cx);
+            if view.overlay.is_none() {
+                view.sidebar_visible = true;
+                view.dispatch(Action::ShowPanel(Panel::Stash), cx);
+                view.refresh_app_menus(cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &ShowPanelShelf, _, cx| {
-            view.sidebar_visible = true;
-            view.dispatch(Action::ShowPanel(Panel::Shelf), cx);
-            view.refresh_app_menus(cx);
+            if view.overlay.is_none() {
+                view.sidebar_visible = true;
+                view.dispatch(Action::ShowPanel(Panel::Shelf), cx);
+                view.refresh_app_menus(cx);
+            }
         }))
         .on_action(cx.listener(|view, _: &SetDiffSideBySide, _, cx| {
             view.set_diff_side_by_side(true, cx);
@@ -628,51 +673,74 @@ impl DesktopView {
             }
         }))
         .on_action(cx.listener(|view, _: &MenuNewBranch, window, cx| {
+            if view.overlay.is_some() {
+                return;
+            }
             if let Some(snapshot) = view.active_branch_snapshot() {
                 view.open_branch_form(snapshot, window, cx);
-            } else {
+            } else if view.active_worktree().is_some() {
+                view.pending_open_new_branch = true;
                 view.dispatch_daily(DailyAction::LoadBranches, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuCreateTag, window, cx| {
-            if let Some(oid) = view
-                .workspace
-                .selected_commit
-                .clone()
-                .or_else(|| view.workspace.commits.first().map(|c| c.oid.clone()))
+            if view.overlay.is_none()
+                && let Some(oid) = view
+                    .workspace
+                    .selected_commit
+                    .clone()
+                    .or_else(|| view.workspace.commits.first().map(|c| c.oid.clone()))
             {
                 view.open_create_tag_dialog(oid, window, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuManageTags, window, cx| {
-            if let Some(target) = view.active_worktree().cloned() {
+            if view.overlay.is_none()
+                && let Some(target) = view.active_worktree().cloned()
+            {
                 view.open_tags_dialog(target, None, window, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuManageRemotes, window, cx| {
-            if let Some(target) = view.active_worktree().cloned() {
+            if view.overlay.is_none()
+                && let Some(target) = view.active_worktree().cloned()
+            {
                 view.open_remotes_dialog(target, window, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuManageWorktrees, window, cx| {
-            if let Some(target) = view.active_worktree().cloned() {
+            if view.overlay.is_none()
+                && let Some(target) = view.active_worktree().cloned()
+            {
                 view.open_worktrees_dialog(target, window, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuOpenStash, window, cx| {
+            if view.overlay.is_some() {
+                return;
+            }
             view.sidebar_visible = true;
             view.dispatch(Action::ShowPanel(Panel::Stash), cx);
-            view.open_stash_save(window, cx);
+            if view.stash_snapshot().is_some() {
+                view.open_stash_save(window, cx);
+            } else if view.active_worktree().is_some() {
+                view.pending_open_stash_save = true;
+            }
             view.refresh_app_menus(cx);
         }))
         .on_action(cx.listener(|view, _: &MenuOpenShelf, window, cx| {
+            if view.overlay.is_some() {
+                return;
+            }
             view.sidebar_visible = true;
             view.dispatch(Action::ShowPanel(Panel::Shelf), cx);
             view.open_shelve_dialog(Vec::new(), window, cx);
             view.refresh_app_menus(cx);
         }))
         .on_action(cx.listener(|view, _: &MenuScanNested, _, cx| {
-            if let Some(id) = view.workspace.selected {
+            if view.overlay.is_none()
+                && let Some(id) = view.workspace.selected
+            {
                 view.dispatch(Action::ScanNested(id), cx);
             }
         }))

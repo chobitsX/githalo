@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+};
 
 use super::{Event, Panel, Workspace, daily::Effect};
 use crate::{
@@ -74,10 +77,21 @@ impl Workspace {
         };
         let request = self.next_id();
         self.shelves.list_request = request;
+        self.latest_shelves_request
+            .store(request, Ordering::Relaxed);
         self.shelves.loading = true;
-        self.runtime
-            .detail
-            .run(move || event(ShelfEvent::List(request, shelf::list_shelves(&target))));
+        let latest = self.latest_shelves_request.clone();
+        let pool = if self.panel == Panel::Shelf {
+            &self.runtime.detail
+        } else {
+            &self.runtime.prefetch
+        };
+        pool.run(move || {
+            if latest.load(Ordering::Relaxed) != request {
+                return event(ShelfEvent::List(request, Err(String::new())));
+            }
+            event(ShelfEvent::List(request, shelf::list_shelves(&target)))
+        });
     }
 
     fn current_shelf_snapshot(&self, snapshot: &Arc<ShelfSnapshot>) -> bool {

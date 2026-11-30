@@ -309,9 +309,8 @@ fn verify_assumed_paths(identity: &CheckoutIdentity) -> Result<(), String> {
     }
     let unavailable = |error| format!("无法核对 assume-unchanged 路径（{error}）");
 
-    // Keep attribute and index context. Reinserting the selected entries on a
-    // private copy gives them fresh stat data and removes the hidden flag.
-    let scratch = tempfile::tempdir().map_err(unavailable)?;
+    // Keep attribute and index context inside `git_dir` (same filesystem & compatible with `core.splitIndex`).
+    let scratch = tempfile::tempdir_in(&identity.git.git_dir).map_err(unavailable)?;
     let index = scratch.path().join("index");
     fs::copy(identity.git.git_dir.join("index"), &index).map_err(unavailable)?;
     let mut input = tempfile::tempfile().map_err(unavailable)?;

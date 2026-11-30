@@ -48,11 +48,17 @@ pub(super) struct Runtime {
     pub(super) status: Pool,
     /// 低并发独立线程池：专用于后台轻量统计各仓库本地改动数，绝不阻塞主线程或核心状态/详情池。
     pub(super) dirty: Pool,
+    /// 高优先级可视详情线程池（提交图、变更文件、Diff、项目文件读取、弹窗按需加载）。
     pub(super) detail: Pool,
+    /// 低优先级后台预取线程池（分支树、Stash/Shelf 徽章、操作状态、所属分支等），
+    /// 彻底避免预取队列对切仓首屏 History/Changes/Diff 产生队头阻塞。
+    pub(super) prefetch: Pool,
     pub(super) fetch: Pool,
     pub(super) write: Pool,
+    /// 单线程本地文件 I/O 池：保证同一文件连续保存/重命名/删除严格 FIFO 保序，
+    /// 且不被网络 Pull/Push 写池阻塞。
+    pub(super) file_io: Pool,
     pub(super) scan: Pool,
-    pub(super) db_path: PathBuf,
     store_queue: Sender<StoreJob>,
     events: Sender<Update>,
 }
@@ -74,11 +80,26 @@ impl StoreHandle {
                 .try_send(Update(Event::Error("仓库登记不可用".into())));
         }
     }
+
+    /// Runs a fast read-only query on the single dedicated SQLite worker thread so worker pools
+    /// never open competing SQLite connections or contend on WAL locks.
+    pub(super) fn query<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&mut Registry) -> Result<T, String> + Send + 'static,
+    ) -> Result<T, String> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.store_queue
+            .try_send(Box::new(move |db| {
+                let _ = tx.send(op(db));
+                Ok(Event::Noop)
+            }))
+            .map_err(|_| "仓库登记不可用".to_owned())?;
+        rx.recv().map_err(|_| "仓库登记不可用".to_owned())?
+    }
 }
 
 impl Runtime {
     pub(super) fn new(path: PathBuf) -> (Self, Receiver<Update>) {
-        let db_path = path.clone();
         let (events, receiver) = unbounded();
         let (store_queue, queue) = unbounded::<StoreJob>();
         let results = events.clone();
@@ -102,6 +123,9 @@ impl Runtime {
                 };
                 let mut send = |op: StoreJob| {
                     let event = op(&mut db).unwrap_or_else(Event::Error);
+                    if matches!(event, Event::Noop) {
+                        return !results.is_closed();
+                    }
                     results.send_blocking(Update(event)).is_ok()
                 };
                 if !send(Box::new(|db| {
@@ -125,19 +149,21 @@ impl Runtime {
             .unwrap_or(4);
         let status_threads = cpus.clamp(4, 8);
         let dirty_threads = (cpus / 3).clamp(2, 3);
+        let detail_threads = (cpus / 2).clamp(3, 4);
         let fetch_threads = (cpus / 2).clamp(4, 6);
         (
             Self {
                 status: Pool::new("status", status_threads, events.clone()),
                 dirty: Pool::new("dirty", dirty_threads, events.clone()),
-                detail: Pool::new("details", 2, events.clone()),
+                detail: Pool::new("details", detail_threads, events.clone()),
+                prefetch: Pool::new("prefetch", 2, events.clone()),
                 fetch: Pool::new("fetch", fetch_threads, events.clone()),
                 // Allow concurrent writes across distinct repositories (e.g. pulling one sub-repo
                 // while committing or pushing another); same-worktree & shared-common-dir
                 // serialization is enforced in `Workspace::write_with_progress`.
                 write: Pool::new("write", 3, events.clone()),
-                scan: Pool::new("scan", 1, events.clone()),
-                db_path,
+                file_io: Pool::new("file-io", 1, events.clone()),
+                scan: Pool::new("scan", 2, events.clone()),
                 store_queue,
                 events,
             },

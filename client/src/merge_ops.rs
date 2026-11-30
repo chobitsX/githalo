@@ -65,6 +65,7 @@ pub struct MergeStatus {
     merge_head: String,
     merge_message: String,
     conflicts: Vec<PathBuf>,
+    is_squash: bool,
 }
 
 impl MergeStatus {
@@ -90,6 +91,10 @@ impl MergeStatus {
 
     pub fn conflicts(&self) -> &[PathBuf] {
         &self.conflicts
+    }
+
+    pub fn is_squash(&self) -> bool {
+        self.is_squash
     }
 }
 
@@ -160,25 +165,43 @@ pub enum MergeAbortOutcome {
     Aborted { head_oid: String },
 }
 
-/// Inspect whether the worktree currently has an in-progress merge (`MERGE_HEAD`).
+/// Inspect whether the worktree currently has an in-progress merge (`MERGE_HEAD` or conflicted `--squash`).
 pub fn read_state(target: &WorktreeTarget) -> Result<Option<MergeStatus>, String> {
     let checkout = Checkout::read(target)?;
-    let Some(merge_head) = checkout.pseudo_ref_oid("MERGE_HEAD")? else {
-        return Ok(None);
-    };
-    let head = checkout.head()?;
-    let conflicts = checkout.unmerged_paths()?;
-    let merge_message = read_merge_message(&checkout.identity.git_dir)
-        .unwrap_or_else(|| format!("Merge commit {}", &merge_head[..merge_head.len().min(8)]));
-    checkout.verify_head(&head)?;
-    Ok(Some(MergeStatus {
-        worktree: target.clone(),
-        identity: checkout.identity,
-        head,
-        merge_head,
-        merge_message,
-        conflicts,
-    }))
+    if let Some(merge_head) = checkout.pseudo_ref_oid("MERGE_HEAD")? {
+        let head = checkout.head()?;
+        let conflicts = checkout.unmerged_paths()?;
+        let merge_message = read_merge_message(&checkout.identity.git_dir, "MERGE_MSG")
+            .unwrap_or_else(|| format!("Merge commit {}", &merge_head[..merge_head.len().min(8)]));
+        checkout.verify_head(&head)?;
+        return Ok(Some(MergeStatus {
+            worktree: target.clone(),
+            identity: checkout.identity,
+            head,
+            merge_head,
+            merge_message,
+            conflicts,
+            is_squash: false,
+        }));
+    }
+    // 兼容 `git merge --squash`：Git 不创建 MERGE_HEAD，而是写入 SQUASH_MSG（无论仍在冲突中还是冲突已解决待提交/中止，均保留 MergeStatus）。
+    if checkout.identity.git_dir.join("SQUASH_MSG").is_file() {
+        let conflicts = checkout.unmerged_paths()?;
+        let head = checkout.head()?;
+        let merge_message = read_merge_message(&checkout.identity.git_dir, "SQUASH_MSG")
+            .unwrap_or_else(|| "Squash merge".to_owned());
+        checkout.verify_head(&head)?;
+        return Ok(Some(MergeStatus {
+            worktree: target.clone(),
+            identity: checkout.identity,
+            head,
+            merge_head: "SQUASH".to_owned(),
+            merge_message,
+            conflicts,
+            is_squash: true,
+        }));
+    }
+    Ok(None)
 }
 
 /// Build a confirmation preview for merging `source_ref` (full refname like `refs/heads/feat` or `refs/remotes/origin/main`)
@@ -249,7 +272,20 @@ pub fn execute(preview: &MergePreview, mode: MergeMode) -> Result<MergeOutcome, 
         return Ok(MergeOutcome::AlreadyUpToDate);
     }
 
+    if preview.source_ref.as_encoded_bytes().starts_with(b"-") {
+        return Err("待合并引用名无效".into());
+    }
     let mut command = checkout.write_command();
+    // 清空当前分支可能配置的 `branch.<name>.mergeoptions`，避免意外改变用户选择的合并模式。
+    if let Some(branch_ref) = preview.head.branch_ref.as_deref()
+        && let Some(branch_name) = branch_ref.as_encoded_bytes().strip_prefix(b"refs/heads/")
+        && let Ok(name_os) = os_string(branch_name)
+    {
+        let mut clear_opt = OsString::from("branch.");
+        clear_opt.push(&name_os);
+        clear_opt.push(".mergeoptions=");
+        command.arg("-c").arg(clear_opt);
+    }
     command.args(["merge", "--no-edit"]);
     match mode {
         MergeMode::Default => {}
@@ -341,6 +377,13 @@ pub fn commit_merge(status: &MergeStatus, message: Option<&str>) -> Result<Strin
     let mut cmd = checkout.write_command();
     if let Some(msg) = message.map(str::trim).filter(|m| !m.is_empty()) {
         cmd.args(["commit", "-m", msg]);
+    } else if status.is_squash {
+        let squash_msg = checkout.identity.git_dir.join("SQUASH_MSG");
+        if squash_msg.is_file() {
+            cmd.arg("commit").arg("-F").arg(&squash_msg);
+        } else {
+            cmd.args(["commit", "--no-edit"]);
+        }
     } else {
         cmd.args(["commit", "--no-edit"]);
     }
@@ -348,7 +391,9 @@ pub fn commit_merge(status: &MergeStatus, message: Option<&str>) -> Result<Strin
     if !output.status.success() {
         return Err(operation_failure("无法完成合并提交", &output));
     }
-    if checkout.pseudo_ref_oid("MERGE_HEAD")?.is_some() {
+    if status.is_squash {
+        let _ = fs::remove_file(checkout.identity.git_dir.join("SQUASH_MSG"));
+    } else if checkout.pseudo_ref_oid("MERGE_HEAD")?.is_some() {
         return Err("合并提交后仍检测到 MERGE_HEAD，请检查工作树".into());
     }
     let head = checkout.head()?;
@@ -359,6 +404,17 @@ pub fn commit_merge(status: &MergeStatus, message: Option<&str>) -> Result<Strin
 pub fn abort_merge(status: &MergeStatus) -> Result<MergeAbortOutcome, String> {
     let checkout = Checkout::read(&status.worktree)?;
     verify_status(&checkout, status)?;
+    if status.is_squash {
+        // `--squash` 冲突无 MERGE_HEAD，不能用 `git merge --abort`，需用 `git reset --merge` 并清理 SQUASH_MSG。
+        let output = run(checkout.write_command().args(["reset", "--merge"]))?;
+        if !output.status.success() {
+            return Err(operation_failure("无法中止压缩合并", &output));
+        }
+        let _ = fs::remove_file(checkout.identity.git_dir.join("SQUASH_MSG"));
+        let head = checkout.head()?;
+        let head_oid = head.oid.ok_or("中止压缩合并后无法读取当前 HEAD")?;
+        return Ok(MergeAbortOutcome::Aborted { head_oid });
+    }
     let output = run(checkout.write_command().args(["merge", "--abort"]))?;
     if !output.status.success() {
         return Err(operation_failure("无法中止合并", &output));
@@ -400,7 +456,7 @@ impl Checkout {
         let mut cmd = self.command();
         cmd.env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
-            .args(["-c", "core.editor=true"]);
+            .args(["-c", "core.editor=true", "-c", "submodule.recurse=false"]);
         cmd
     }
 
@@ -522,6 +578,12 @@ fn verify_status(checkout: &Checkout, status: &MergeStatus) -> Result<(), String
         return Err(STALE_WORKTREE.into());
     }
     checkout.verify_head(&status.head)?;
+    if status.is_squash {
+        if !checkout.identity.git_dir.join("SQUASH_MSG").is_file() {
+            return Err(STALE_MERGE.into());
+        }
+        return Ok(());
+    }
     let current = checkout.pseudo_ref_oid("MERGE_HEAD")?;
     if current.as_deref() != Some(status.merge_head.as_str()) {
         return Err(STALE_MERGE.into());
@@ -529,8 +591,8 @@ fn verify_status(checkout: &Checkout, status: &MergeStatus) -> Result<(), String
     Ok(())
 }
 
-fn read_merge_message(git_dir: &Path) -> Option<String> {
-    let text = fs::read_to_string(git_dir.join("MERGE_MSG")).ok()?;
+fn read_merge_message(git_dir: &Path, filename: &str) -> Option<String> {
+    let text = fs::read_to_string(git_dir.join(filename)).ok()?;
     let line = text
         .lines()
         .map(str::trim)
@@ -539,21 +601,7 @@ fn read_merge_message(git_dir: &Path) -> Option<String> {
 }
 
 fn has_conflict_markers(path: &Path) -> Result<bool, String> {
-    let bytes = fs::read(path).map_err(|e| format!("无法读取文件 {}（{e}）", path.display()))?;
-    let mut saw_start = false;
-    let mut saw_end = false;
-    for line in bytes.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.starts_with(b"<<<<<<< ") || line == b"<<<<<<<" {
-            saw_start = true;
-        } else if line.starts_with(b">>>>>>> ") || line == b">>>>>>>" {
-            saw_end = true;
-        }
-        if saw_start && saw_end {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    crate::conflict_ops::has_conflict_markers_file(path)
 }
 
 fn join_paths(paths: &[PathBuf]) -> String {

@@ -154,8 +154,10 @@ impl DesktopView {
             menu_rule(),
             menu_label(tr("本地分支", "Local Branches"), None),
         ];
+        const MAX_MENU_BRANCHES: usize = 120;
         let current = snapshot.branch_ref();
-        for (index, branch) in snapshot.branches().iter().enumerate() {
+        let all_branches = snapshot.branches();
+        for (index, branch) in all_branches.iter().take(MAX_MENU_BRANCHES).enumerate() {
             let label = branch.name.to_string_lossy().into_owned();
             let is_current = current == Some(branch.reference.as_os_str());
             let occupied_path = branch
@@ -232,6 +234,24 @@ impl DesktopView {
                 })
                 .into_any_element();
             items.push(row);
+        }
+        if all_branches.len() > MAX_MENU_BRANCHES {
+            let omitted = all_branches.len() - MAX_MENU_BRANCHES;
+            items.push(menu_rule());
+            items.push(menu_label(
+                if is_zh() {
+                    format!("另有 {omitted} 个分支未在菜单展开")
+                } else {
+                    format!("{omitted} more branches hidden")
+                },
+                Some(
+                    tr(
+                        "请使用独立分支面板 (⌘B) 或命令面板 (⇧⌘P) 搜索切换",
+                        "Use the Branches panel (⌘B) or Command Palette (⇧⌘P) to search",
+                    )
+                    .to_owned(),
+                ),
+            ));
         }
         items
     }
@@ -556,12 +576,21 @@ impl DesktopView {
     }
 
     fn confirm_set_upstream(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daily_can_write() {
+            return;
+        }
         let target = self.active_worktree().cloned();
         let Some(Overlay::Dialog(Dialog::SetUpstream(form))) = &mut self.overlay else {
             return;
         };
         if target.as_ref() != Some(form.snapshot.worktree()) {
-            form.error = Some("选中的仓库已变更，请重新打开".into());
+            form.error = Some(
+                tr(
+                    "选中的仓库已变更，请重新打开",
+                    "Selected repository changed; please reopen",
+                )
+                .into(),
+            );
             cx.notify();
             return;
         }
@@ -571,7 +600,13 @@ impl DesktopView {
         }
         let upstream = field.text().trim().to_owned();
         if upstream.is_empty() {
-            form.error = Some("请输入远端分支名，或点击「解除上游」".into());
+            form.error = Some(
+                tr(
+                    "请输入远端分支名，或点击「解除上游」",
+                    "Enter a remote branch name, or click Unset Upstream",
+                )
+                .into(),
+            );
             form.input.focus_handle(cx).focus(window, cx);
             cx.notify();
             return;
@@ -953,10 +988,14 @@ impl DesktopView {
                                         "commit-preview-lines",
                                         count,
                                         move |range, _, _| {
+                                            let syntax_guard = patch.borrow_syntax();
                                             range
                                                 .filter_map(|index| {
                                                     let line = patch.lines.get(index)?;
-                                                    Some(line.row(patch.unified_syntax(index)))
+                                                    let spans = syntax_guard
+                                                        .as_ref()
+                                                        .map_or(&[][..], |s| s.unified_at(index));
+                                                    Some(line.row(spans))
                                                 })
                                                 .collect::<Vec<_>>()
                                         },
@@ -1301,6 +1340,7 @@ impl DesktopView {
 
 fn menu_label(label: impl Into<SharedString>, subtitle: Option<String>) -> AnyElement {
     let label = label.into();
+    super::overlay::record_menu_height(if subtitle.is_some() { 42.0 } else { 27.0 });
     div()
         .flex()
         .flex_col()

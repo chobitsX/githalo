@@ -262,8 +262,10 @@ pub fn apply_diff_block_to_index(
     }
 
     let blocks_count = crate::diff_apply::parse_diff_blocks(&confirmed.text).len();
-    let remove_from_index = confirmed.side == DiffSide::Staged
-        && matches!(confirmed.file.kind, ChangeKind::Added)
+    let remove_from_index = ((confirmed.side == DiffSide::Staged
+        && matches!(confirmed.file.kind, ChangeKind::Added))
+        || (confirmed.side == DiffSide::Unstaged
+            && matches!(confirmed.file.kind, ChangeKind::Deleted)))
         && updated_bytes.is_empty()
         && blocks_count <= 1;
 
@@ -407,14 +409,28 @@ pub fn add_to_gitignore(worktree: &WorktreeTarget, paths: &[PathBuf]) -> Result<
             .replace('\\', "/")
             .trim_start_matches('/')
             .to_owned();
-        if !normalized.is_empty() && !patterns.contains(&normalized) {
-            patterns.push(normalized);
+        if !normalized.is_empty() {
+            let escaped = escape_gitignore_pattern(&normalized);
+            if !patterns.contains(&escaped) {
+                patterns.push(escaped);
+            }
         }
     }
     if patterns.is_empty() {
         return Ok(0);
     }
     let ignore_path = worktree.root.join(".gitignore");
+    if let Ok(meta) = fs::symlink_metadata(&ignore_path)
+        && meta.file_type().is_symlink()
+    {
+        let root_real =
+            fs::canonicalize(&worktree.root).map_err(|e| format!("无法解析工作树根目录（{e}）"))?;
+        let target_real = fs::canonicalize(&ignore_path)
+            .map_err(|_| "不允许写入指向仓库外或悬空的 .gitignore 符号链接".to_owned())?;
+        if !target_real.starts_with(&root_real) {
+            return Err("不允许写入指向仓库外部的 .gitignore 符号链接".into());
+        }
+    }
     let existing = match fs::read_to_string(&ignore_path) {
         Ok(content) => content,
         Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
@@ -439,6 +455,17 @@ pub fn add_to_gitignore(worktree: &WorktreeTarget, paths: &[PathBuf]) -> Result<
     }
     fs::write(&ignore_path, updated).map_err(|e| format!("无法写入 .gitignore（{e}）"))?;
     Ok(new_entries.len())
+}
+
+fn escape_gitignore_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for (idx, ch) in raw.chars().enumerate() {
+        if (idx == 0 && matches!(ch, '#' | '!')) || matches!(ch, '*' | '?' | '[') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 struct Repo<'a> {

@@ -21,30 +21,34 @@ mod stash;
 mod text_field;
 mod updater_ui;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use githalo::branch_ops::{PullStrategy, RemoteOperation};
 use githalo::i18n::{
     self, AppPreferences, BranchClickMode, LanguagePreference, normalize_ui_scale, tr,
 };
+use githalo::project_files;
 use githalo::theme::{self as app_theme, ThemeMode, ThemePreference};
 use githalo::workspace::{
     Action, DailyAction, GroupId, Panel, Workspace, WorktreeId, database_path,
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, App, Context, CursorStyle, Div, Entity, FocusHandle, Focusable, FontWeight,
-    KeyBinding, ListAlignment, ListState, MouseButton, Pixels, Role, UniformListScrollHandle,
-    Window, WindowAppearance, actions, div, prelude::*, px, rems, rgb,
+    AnyElement, App, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle, Focusable,
+    FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, Pixels, Role,
+    UniformListScrollHandle, Window, WindowAppearance, actions, div, prelude::*, px, rems, rgb,
 };
 
 use components::*;
 use daily::DailyUi;
 use file_viewer::{ProjectEntryFormKind, reveal_in_file_manager};
 use history::HistoryDetails;
-use overlay::{Dialog, MenuKind, Overlay, PathOperation};
+use overlay::{Dialog, MenuKind, Overlay, PathOperation, PendingDirtyAction, dialog_heading};
 use shelf::ShelfUi;
 use stash::StashUi;
 use text_field::TextField;
@@ -121,6 +125,90 @@ struct PaletteEntry {
     shortcut: Option<String>,
     icon: Icon,
     cmd: PaletteCommand,
+}
+
+#[derive(Default)]
+struct PaletteCache {
+    query: String,
+    board_version: u64,
+    selected: Option<WorktreeId>,
+    zh: bool,
+    light: bool,
+    entries: Rc<Vec<PaletteEntry>>,
+}
+
+/// 独立状态栏悬停提示实体：鼠标滑过侧栏或工具按钮时仅局部重绘此提示条，不触发主窗口全量重绘。
+struct HoveredHintBar {
+    hint: Option<String>,
+    fallback: Option<String>,
+}
+
+impl HoveredHintBar {
+    fn new() -> Self {
+        Self {
+            hint: None,
+            fallback: None,
+        }
+    }
+
+    fn set_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
+        if self.hint != hint {
+            self.hint = hint;
+            cx.notify();
+        }
+    }
+
+    fn set_fallback(&mut self, fallback: Option<String>, cx: &mut Context<Self>) {
+        if self.fallback != fallback {
+            self.fallback = fallback;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for HoveredHintBar {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(hint) = &self.hint {
+            div()
+                .id("status-hovered-hint")
+                .min_w_0()
+                .flex_1()
+                .text_color(rgb(theme().muted))
+                .child(elide(hint.clone()))
+                .into_any_element()
+        } else if let Some(short) = &self.fallback {
+            div()
+                .id("status-path")
+                .min_w_0()
+                .flex_1()
+                .child(elide(short.clone()))
+                .into_any_element()
+        } else {
+            div().flex_1().into_any_element()
+        }
+    }
+}
+
+/// 串行后台偏好设置持久化通道：避免主线程磁盘阻塞，同时保证连续切换设置按序落盘。
+fn enqueue_save_preferences(prefs: AppPreferences) {
+    static TX: OnceLock<std::sync::mpsc::Sender<AppPreferences>> = OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<AppPreferences>();
+        let _ = std::thread::Builder::new()
+            .name("githalo-prefs-writer".into())
+            .spawn(move || {
+                let path = AppPreferences::default_path();
+                while let Ok(mut latest) = rx.recv() {
+                    // 合并同一时刻连续排队的设置写入，只落盘最新状态。
+                    while let Ok(next) = rx.try_recv() {
+                        latest = next;
+                    }
+                    let _ = latest.save(&path);
+                }
+            });
+        tx
+    });
+    let _ = tx.send(prefs);
 }
 
 pub fn bind_keys(cx: &mut App) {
@@ -202,6 +290,7 @@ pub struct DesktopView {
     sidebar_board_cache: sidebar::SidebarBoardCache,
     sidebar_list_state: ListState,
     palette_scroll: UniformListScrollHandle,
+    palette_cache: RefCell<PaletteCache>,
     adopt_nested_scroll: UniformListScrollHandle,
     overlay: Option<Overlay>,
     main_window: Option<gpui::AnyWindowHandle>,
@@ -258,7 +347,10 @@ pub struct DesktopView {
     pub(super) multi_commit_details_height: Pixels,
     pub(super) multi_commit_details_drag: Option<(Pixels, Pixels)>,
     pub(super) pending_push_commit: Option<WorktreeTarget>,
-    pub(super) hovered_hint: Option<String>,
+    hovered_hint_bar: Entity<HoveredHintBar>,
+    allow_window_close: bool,
+    pub(super) pending_open_new_branch: bool,
+    pub(super) pending_open_stash_save: bool,
     pub(super) auto_check_updates: bool,
     pub(super) last_update_check_epoch: u64,
     pub(super) skipped_update_version: String,
@@ -277,11 +369,13 @@ impl DesktopView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prefs = AppPreferences::load(&AppPreferences::default_path());
         i18n::apply_preference(prefs.language);
+        let appearance_mode = theme_mode_from_appearance(window.appearance());
+        app_theme::set_cached_system_theme(appearance_mode);
         let resolved_theme = match prefs.theme {
             ThemePreference::System => std::env::var("GITHALO_THEME")
                 .ok()
                 .and_then(|raw| app_theme::parse_theme_hint(&raw))
-                .unwrap_or_else(|| theme_mode_from_appearance(window.appearance())),
+                .unwrap_or(appearance_mode),
             ThemePreference::Dark => ThemeMode::Dark,
             ThemePreference::Light => ThemeMode::Light,
         };
@@ -292,7 +386,10 @@ impl DesktopView {
         workspace.show_changes_to_parents = prefs.show_changes_to_parents;
         let search = cx.new(|cx| {
             TextField::new(
-                tr("搜索提交说明、哈希…", "Search message or hash…"),
+                tr(
+                    "搜索说明、哈希，支持过滤语法…",
+                    "Search message/hash, or filter…",
+                ),
                 String::new(),
                 false,
                 cx,
@@ -363,20 +460,33 @@ impl DesktopView {
         })
         .detach();
         let close_view = cx.entity().downgrade();
-        window.on_window_should_close(cx, move |_, cx| {
-            if let Some(view) = close_view.upgrade() {
-                view.update(cx, |view, cx| view.destroy_popup_menu(cx));
-            }
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(view) = close_view.upgrade() else {
+                return true;
+            };
+            view.update(cx, |view, cx| {
+                if !view.allow_window_close && view.file_viewer_ui.has_dirty_editors(cx) {
+                    view.open_confirmation(
+                        Dialog::UnsavedChanges(PendingDirtyAction::CloseWindow),
+                        window,
+                        cx,
+                    );
+                    return false;
+                }
+                view.destroy_popup_menu(cx);
+                true
+            })
         });
         cx.observe_window_appearance(window, |view, window, cx| {
+            let mode = theme_mode_from_appearance(window.appearance());
+            app_theme::set_cached_system_theme(mode);
             if view.theme_pref == ThemePreference::System {
-                let mode = theme_mode_from_appearance(window.appearance());
                 view.apply_effective_theme(mode, cx);
             }
         })
         .detach();
 
+        let hovered_hint_bar = cx.new(|_| HoveredHintBar::new());
         let branches_ui = branches::BranchesPanelUi::new(cx);
         let file_viewer_ui = file_viewer::FileViewerUi::new(window, cx);
         let focus = cx.focus_handle();
@@ -397,6 +507,7 @@ impl DesktopView {
             sidebar_board_cache: sidebar::SidebarBoardCache::default(),
             sidebar_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
             palette_scroll: UniformListScrollHandle::new(),
+            palette_cache: RefCell::new(PaletteCache::default()),
             adopt_nested_scroll: UniformListScrollHandle::new(),
             overlay: None,
             main_window: Some(window.window_handle()),
@@ -453,7 +564,10 @@ impl DesktopView {
             multi_commit_details_height: px(220.),
             multi_commit_details_drag: None,
             pending_push_commit: None,
-            hovered_hint: None,
+            hovered_hint_bar,
+            allow_window_close: false,
+            pending_open_new_branch: false,
+            pending_open_stash_save: false,
             auto_check_updates: prefs.auto_check_updates,
             last_update_check_epoch: prefs.last_update_check_epoch,
             skipped_update_version: prefs.skipped_update_version,
@@ -466,10 +580,8 @@ impl DesktopView {
     }
 
     pub(super) fn set_hovered_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
-        if self.hovered_hint != hint {
-            self.hovered_hint = hint;
-            cx.notify();
-        }
+        self.hovered_hint_bar
+            .update(cx, |bar, cx| bar.set_hint(hint, cx));
     }
 
     pub(super) fn ensure_branches_loaded_if_visible(&mut self, cx: &mut Context<Self>) {
@@ -516,7 +628,7 @@ impl DesktopView {
             group_repo_order: self.group_repo_order.clone(),
             nested_repo_order: self.nested_repo_order.clone(),
         };
-        let _ = prefs.save(&AppPreferences::default_path());
+        enqueue_save_preferences(prefs);
     }
 
     pub(super) fn set_ui_scale(&mut self, scale: u16, window: &mut Window, cx: &mut Context<Self>) {
@@ -661,14 +773,22 @@ impl DesktopView {
         app_theme::set_theme(mode);
         self.file_viewer_ui.rehighlight_all(cx);
         self.rehighlight_custom_tabs(cx);
-        self.history_details.invalidate_patch();
-        self.sync_history_view(cx);
-        self.daily_ui.invalidate_patches();
-        self.sync_daily_view(cx);
-        self.stash_ui.invalidate_patch();
-        self.sync_stash_view(cx);
-        self.shelf_ui.invalidate_patch();
-        self.sync_shelf_view(cx);
+        if let Some((patch, job)) = self.history_details.rehighlight_patch() {
+            self.schedule_patch_highlight(&patch, Some(job), cx);
+        }
+        let (working_job, review_job) = self.daily_ui.rehighlight_patches();
+        if let (Some(patch), Some(job)) = (self.daily_ui.working_patch_ref(), working_job) {
+            self.schedule_patch_highlight(patch, Some(job), cx);
+        }
+        if let Some((patch, job)) = review_job {
+            self.schedule_patch_highlight(&patch, Some(job), cx);
+        }
+        if let Some((patch, job)) = self.stash_ui.rehighlight_patch() {
+            self.schedule_patch_highlight(&patch, Some(job), cx);
+        }
+        if let Some((patch, job)) = self.shelf_ui.rehighlight_patch() {
+            self.schedule_patch_highlight(&patch, Some(job), cx);
+        }
         cx.notify();
     }
 
@@ -734,9 +854,29 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.workspace.selected != Some(id) && self.file_viewer_ui.has_dirty_editors(cx) {
+            self.open_confirmation(
+                Dialog::UnsavedChanges(PendingDirtyAction::SwitchRepo { id, group }),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.force_select_repo(id, group, window, cx);
+    }
+
+    fn force_select_repo(
+        &mut self,
+        id: WorktreeId,
+        group: Option<Option<GroupId>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.preferred_group = group;
         if self.workspace.selected != Some(id) {
             self.commit_diff_expanded = false;
+            self.pending_open_new_branch = false;
+            self.pending_open_stash_save = false;
             self.custom_tabs.clear();
             self.search
                 .update(cx, |search, cx| search.clear(window, cx));
@@ -751,6 +891,366 @@ impl DesktopView {
                 .update(cx, |search, cx| search.clear(window, cx));
         }
         self.dispatch(Action::Select(id), cx);
+    }
+
+    pub(super) fn request_quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.file_viewer_ui.has_dirty_editors(cx) {
+            self.open_confirmation(
+                Dialog::UnsavedChanges(PendingDirtyAction::QuitApp),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.allow_window_close = true;
+        self.destroy_popup_menu(cx);
+        cx.quit();
+    }
+
+    pub(super) fn request_restart_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let needs_guard = matches!(
+            &self.app_update,
+            updater_ui::AppUpdateState::ReadyToRestart { prepared }
+                if prepared.can_in_place_restart()
+        );
+        if needs_guard && self.file_viewer_ui.has_dirty_editors(cx) {
+            self.open_confirmation(
+                Dialog::UnsavedChanges(PendingDirtyAction::RestartUpdate),
+                window,
+                cx,
+            );
+            return;
+        }
+        if needs_guard {
+            self.allow_window_close = true;
+            self.destroy_popup_menu(cx);
+        }
+        self.install_prepared_update(window, cx);
+    }
+
+    fn apply_pending_dirty_action_now(
+        &mut self,
+        action: PendingDirtyAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PendingDirtyAction::CloseFile(path) => {
+                self.force_close_project_file(path, cx);
+            }
+            PendingDirtyAction::ReloadFile(path) => {
+                self.force_reload_project_file(path, cx);
+            }
+            PendingDirtyAction::SwitchRepo { id, group } => {
+                self.force_select_repo(id, group, window, cx);
+            }
+            PendingDirtyAction::CloseWindow => {
+                self.allow_window_close = true;
+                self.destroy_popup_menu(cx);
+                window.remove_window();
+            }
+            PendingDirtyAction::QuitApp => {
+                self.allow_window_close = true;
+                self.destroy_popup_menu(cx);
+                cx.quit();
+            }
+            PendingDirtyAction::RestartUpdate => {
+                self.allow_window_close = true;
+                self.destroy_popup_menu(cx);
+                self.install_prepared_update(window, cx);
+            }
+        }
+    }
+
+    fn execute_pending_dirty_action(
+        &mut self,
+        action: PendingDirtyAction,
+        save_first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_overlay(window, cx);
+        if !save_first {
+            self.apply_pending_dirty_action_now(action, window, cx);
+            return;
+        }
+        let saves: Vec<(PathBuf, String)> = match &action {
+            PendingDirtyAction::CloseFile(path) | PendingDirtyAction::ReloadFile(path) => self
+                .file_viewer_ui
+                .collect_dirty_save_for_path(path, cx)
+                .into_iter()
+                .collect(),
+            _ => self.file_viewer_ui.collect_dirty_saves(cx),
+        };
+        let Some(root) = self.active_worktree().map(|t| t.root.clone()) else {
+            self.apply_pending_dirty_action_now(action, window, cx);
+            return;
+        };
+        if saves.is_empty() {
+            self.apply_pending_dirty_action_now(action, window, cx);
+            return;
+        }
+        let main_handle = window.window_handle();
+        let entity = cx.entity().clone();
+        cx.spawn(async move |_this, cx| {
+            let result: Result<(), String> = cx
+                .background_executor()
+                .spawn(async move {
+                    for (path, content) in saves {
+                        project_files::write_file(&root, &path, &content)?;
+                    }
+                    Ok(())
+                })
+                .await;
+            let _ = main_handle.update(cx, |_, window, cx| {
+                entity.update(cx, |view, cx| match result {
+                    Ok(()) => {
+                        view.apply_pending_dirty_action_now(action, window, cx);
+                    }
+                    Err(err) => {
+                        view.notice = Some(err.clone());
+                        view.open_confirmation(
+                            Dialog::ErrorDetail {
+                                title: tr("保存文件失败", "Failed to Save File").to_owned(),
+                                content: err,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn unsaved_changes_dialog(&self, action: &PendingDirtyAction, cx: &mut Context<Self>) -> Div {
+        let dirty_paths: Vec<PathBuf> = match action {
+            PendingDirtyAction::CloseFile(path) | PendingDirtyAction::ReloadFile(path) => {
+                vec![path.clone()]
+            }
+            _ => self.file_viewer_ui.dirty_editor_paths(cx),
+        };
+        let count = dirty_paths.len().max(1);
+        let desc = match action {
+            PendingDirtyAction::CloseFile(_) => tr(
+                "当前文件有尚未保存的修改。关闭标签页前，是否保存更改？",
+                "This file has unsaved changes. Save before closing the tab?",
+            )
+            .to_owned(),
+            PendingDirtyAction::ReloadFile(_) => tr(
+                "当前文件有尚未保存的修改。从磁盘重新加载将覆盖编辑器内容，是否先保存或直接放弃？",
+                "This file has unsaved changes. Reloading from disk will overwrite your edits.",
+            )
+            .to_owned(),
+            PendingDirtyAction::SwitchRepo { .. } => {
+                if i18n::is_zh() {
+                    format!(
+                        "当前仓库有 {count} 个文件包含未保存的修改。切换仓库前，是否先全部保存？"
+                    )
+                } else {
+                    format!(
+                        "{count} file(s) in the current repository have unsaved changes. Save before switching repositories?"
+                    )
+                }
+            }
+            PendingDirtyAction::CloseWindow => {
+                if i18n::is_zh() {
+                    format!("有 {count} 个文件包含未保存的修改。关闭窗口前，是否先全部保存？")
+                } else {
+                    format!("{count} file(s) have unsaved changes. Save before closing the window?")
+                }
+            }
+            PendingDirtyAction::QuitApp => {
+                if i18n::is_zh() {
+                    format!("有 {count} 个文件包含未保存的修改。退出应用前，是否先全部保存？")
+                } else {
+                    format!("{count} file(s) have unsaved changes. Save before quitting GitHalo?")
+                }
+            }
+            PendingDirtyAction::RestartUpdate => {
+                if i18n::is_zh() {
+                    format!("有 {count} 个文件包含未保存的修改。重启并应用更新前，是否先全部保存？")
+                } else {
+                    format!(
+                        "{count} file(s) have unsaved changes. Save before restarting to apply the update?"
+                    )
+                }
+            }
+        };
+        let is_reload = matches!(action, PendingDirtyAction::ReloadFile(_));
+        let discard_action = action.clone();
+        let save_action = action.clone();
+        let listed = dirty_paths
+            .iter()
+            .take(8)
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>();
+        let extra = dirty_paths.len().saturating_sub(listed.len());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(dialog_heading(tr("未保存的更改", "Unsaved Changes")))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .line_height(px(18.))
+                    .text_color(rgb(theme().text))
+                    .child(desc),
+            )
+            .when(!listed.is_empty(), |dlg| {
+                dlg.child(
+                    div()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(theme().border))
+                        .bg(rgb(theme().panel))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .font_family("Menlo")
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme().muted))
+                        .children(listed.into_iter().map(elide))
+                        .when(extra > 0, |box_div| {
+                            box_div.child(div().text_color(rgb(theme().subtle)).child(
+                                if i18n::is_zh() {
+                                    format!("… 以及另外 {extra} 个文件")
+                                } else {
+                                    format!("… and {extra} more file(s)")
+                                },
+                            ))
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        text_button("unsaved-cancel", tr("取消", "Cancel"), false).on_click(
+                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
+                        ),
+                    )
+                    .child(
+                        danger_button(
+                            "unsaved-discard",
+                            if is_reload {
+                                tr("放弃更改并重载", "Discard & Reload")
+                            } else {
+                                tr("放弃更改并继续", "Discard & Continue")
+                            },
+                            true,
+                        )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.execute_pending_dirty_action(
+                                    discard_action.clone(),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .when(!is_reload, |row| {
+                        row.child(
+                            text_button(
+                                "unsaved-save-continue",
+                                if count > 1 {
+                                    tr("全部保存并继续", "Save All & Continue")
+                                } else {
+                                    tr("保存并继续", "Save & Continue")
+                                },
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.execute_pending_dirty_action(
+                                        save_action.clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                    }),
+            )
+    }
+
+    pub(super) fn error_detail_dialog(
+        &self,
+        title: &str,
+        content: &str,
+        viewport_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let copy_text = content.to_owned();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(dialog_heading(title.to_owned()))
+            .child(
+                div()
+                    .id("error-detail-body")
+                    .max_h((viewport_height * 0.5).clamp(px(140.), px(360.)))
+                    .overflow_y_scroll()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(rgb(theme().border))
+                    .bg(rgb(theme().panel))
+                    .p(px(10.))
+                    .font_family("Menlo")
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .text_color(rgb(theme().text))
+                    .child(content.to_owned()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        text_button("error-detail-copy", tr("复制详情", "Copy Details"), false)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
+                                view.notice =
+                                    Some(tr("已复制到剪贴板", "Copied to clipboard").to_owned());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        text_button("error-detail-close", tr("关闭", "Close"), true).on_click(
+                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
+                        ),
+                    ),
+            )
+    }
+
+    fn sync_pending_dialogs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_open_new_branch && !self.workspace.daily.branches_loading {
+            self.pending_open_new_branch = false;
+            if self.overlay.is_none()
+                && let Some(snapshot) = self.active_branch_snapshot()
+            {
+                self.open_branch_form(snapshot, window, cx);
+            }
+        }
+        if self.pending_open_stash_save && !self.workspace.stashes.loading {
+            self.pending_open_stash_save = false;
+            if self.overlay.is_none() && self.stash_snapshot().is_some() {
+                self.open_stash_save(window, cx);
+            }
+        }
     }
 
     fn toggle_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
@@ -1208,7 +1708,8 @@ impl DesktopView {
             PaletteCommand::NewBranch => {
                 if let Some(snapshot) = self.active_branch_snapshot() {
                     self.open_branch_form(snapshot, window, cx);
-                } else {
+                } else if self.active_worktree().is_some() {
+                    self.pending_open_new_branch = true;
                     self.dispatch_daily(DailyAction::LoadBranches, cx);
                 }
             }
@@ -1240,7 +1741,11 @@ impl DesktopView {
             PaletteCommand::StashSave => {
                 self.sidebar_visible = true;
                 self.dispatch(Action::ShowPanel(Panel::Stash), cx);
-                self.open_stash_save(window, cx);
+                if self.stash_snapshot().is_some() {
+                    self.open_stash_save(window, cx);
+                } else if self.active_worktree().is_some() {
+                    self.pending_open_stash_save = true;
+                }
                 self.refresh_app_menus(cx);
             }
             PaletteCommand::ShelveChanges => {
@@ -1310,6 +1815,30 @@ impl DesktopView {
         }
     }
 
+    fn cached_palette_entries(&self, query: &str) -> Rc<Vec<PaletteEntry>> {
+        let zh = i18n::is_zh();
+        let light = app_theme::is_light();
+        let mut cache = self.palette_cache.borrow_mut();
+        if cache.query == query
+            && cache.board_version == self.workspace.board_version
+            && cache.selected == self.workspace.selected
+            && cache.zh == zh
+            && cache.light == light
+            && !cache.entries.is_empty()
+        {
+            return Rc::clone(&cache.entries);
+        }
+        let built = Rc::new(self.build_palette_entries(query));
+        cache.query.clear();
+        cache.query.push_str(query);
+        cache.board_version = self.workspace.board_version;
+        cache.selected = self.workspace.selected;
+        cache.zh = zh;
+        cache.light = light;
+        cache.entries = Rc::clone(&built);
+        built
+    }
+
     fn command_palette_dialog(
         &self,
         input: &Entity<TextField>,
@@ -1318,7 +1847,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let query = input.read(cx).text().to_owned();
-        let entries = self.build_palette_entries(&query);
+        let entries = self.cached_palette_entries(&query);
         let count = entries.len();
         let clamped_sel = if count == 0 {
             0
@@ -2213,27 +2742,20 @@ impl DesktopView {
             githalo::workspace::WriteKind::Push => theme().success,
             _ => theme().brand_text,
         });
-        let message: Option<(String, u32, bool)> = if let Some(text) = active_msg {
-            Some((text, active_color, false))
+        let message: Option<(String, u32, bool, bool)> = if let Some(text) = active_msg {
+            Some((text, active_color, false, false))
         } else if let Some(error) = &state.error {
-            Some((error.clone(), theme().error, true))
+            Some((error.clone(), theme().error, true, true))
         } else if let Some(notice) = &self.notice {
-            Some((notice.clone(), theme().warning, true))
+            Some((notice.clone(), theme().warning, true, false))
         } else if let Some(notice) = &state.notice {
-            Some((notice.clone(), theme().muted, true))
+            Some((notice.clone(), theme().muted, true, false))
         } else {
             self.workspace
                 .message
                 .clone()
-                .map(|message| (message, theme().warning, true))
+                .map(|message| (message, theme().warning, true, false))
         };
-        let repo_info = self
-            .workspace
-            .selected
-            .and_then(|id| self.workspace.repo(id));
-        let full_path = repo_info.map(|repo| repo.target.root.to_string_lossy().into_owned());
-        let short_path = full_path.as_deref().map(abbreviate_home_path);
-        let hovered_hint = self.hovered_hint.clone();
 
         div()
             .h(rems(1.625))
@@ -2269,26 +2791,15 @@ impl DesktopView {
                         tr("就绪", "Ready")
                     }),
             )
-            .child(if let Some(hint) = hovered_hint {
-                div()
-                    .id("status-hovered-hint")
-                    .min_w_0()
-                    .flex_1()
-                    .text_color(rgb(theme().muted))
-                    .child(elide(hint))
-                    .into_any_element()
-            } else if let Some(short) = short_path {
-                div()
-                    .id("status-path")
-                    .min_w_0()
-                    .flex_1()
-                    .child(elide(short))
-                    .into_any_element()
-            } else {
-                div().flex_1().into_any_element()
-            })
-            .children(message.map(|(message, color, dismissible)| {
+            .child(self.hovered_hint_bar.clone())
+            .children(message.map(|(message, color, dismissible, is_error)| {
                 let first_line = message.lines().next().unwrap_or_default().to_owned();
+                let detail_msg = message.clone();
+                let detail_title = if is_error {
+                    tr("错误详情", "Error Details").to_owned()
+                } else {
+                    tr("状态消息详情", "Message Details").to_owned()
+                };
                 div()
                     .min_w_0()
                     .max_w(px(620.))
@@ -2303,7 +2814,23 @@ impl DesktopView {
                             .aria_label(message.clone())
                             .min_w_0()
                             .flex_1()
-                            .tooltip(tooltip(message))
+                            .cursor_pointer()
+                            .hover(|s| s.underline())
+                            .tooltip(tooltip(if i18n::is_zh() {
+                                format!("{message}\n（点击查看完整详情与复制）")
+                            } else {
+                                format!("{message}\n(Click to view full details & copy)")
+                            }))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_confirmation(
+                                    Dialog::ErrorDetail {
+                                        title: detail_title.clone(),
+                                        content: detail_msg.clone(),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
                             .child(elide(first_line)),
                     )
                     .when(dismissible, |bar| {
@@ -2344,12 +2871,19 @@ pub(super) fn abbreviate_home_path(raw: &str) -> String {
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let scale = self.ui_scale as f32 / 100.;
-        window.set_rem_size(px(16. * scale));
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
+        self.sync_pending_dialogs(window, cx);
         self.ensure_project_file_editors(window, cx);
         self.ensure_custom_tab_editors(cx);
         self.ensure_branches_loaded_if_visible(cx);
+        let fallback_path = self
+            .workspace
+            .selected
+            .and_then(|id| self.workspace.repo(id))
+            .map(|repo| abbreviate_home_path(&repo.target.root.to_string_lossy()));
+        self.hovered_hint_bar
+            .update(cx, |bar, cx| bar.set_fallback(fallback_path, cx));
         let viewport = window.viewport_size().width;
         let sidebar_width = self.sidebar_width_for(viewport);
         let available = viewport
@@ -2424,12 +2958,19 @@ impl Render for DesktopView {
                 }
             }))
             .on_action(cx.listener(|view, _: &OpenCommandPalette, window, cx| {
-                view.open_command_palette(window, cx);
+                if view.overlay.is_none() {
+                    view.open_command_palette(window, cx);
+                }
             }))
             .on_action(cx.listener(|view, _: &OpenCommit, _, cx| {
-                view.sidebar_visible = true;
-                view.dispatch(Action::ShowPanel(Panel::Commit), cx);
-                view.refresh_app_menus(cx);
+                if view.overlay.is_none() {
+                    view.sidebar_visible = true;
+                    view.dispatch(Action::ShowPanel(Panel::Commit), cx);
+                    view.refresh_app_menus(cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &Quit, window, cx| {
+                view.request_quit_app(window, cx);
             }))
             .on_action(cx.listener(|view, _: &TriggerPull, window, cx| {
                 if view.overlay.is_none() {

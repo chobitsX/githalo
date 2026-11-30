@@ -4,7 +4,7 @@ use std::{
     collections::BTreeSet,
     ffi::OsString,
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
 };
@@ -60,7 +60,7 @@ pub enum ConflictStrategy {
 
 /// Read Base (stage 1), Yours (stage 2), Theirs (stage 3), and current working-copy text for a conflicted path.
 pub fn read_conflict(target: &WorktreeTarget, path: &Path) -> Result<ThreeWayConflict, String> {
-    verify_relative_path(path)?;
+    verify_relative_path(&target.root, path)?;
     let checkout = Checkout::read(target)?;
     let stages = checkout.conflict_stages(path)?;
     if stages.is_empty() {
@@ -69,27 +69,32 @@ pub fn read_conflict(target: &WorktreeTarget, path: &Path) -> Result<ThreeWayCon
     let (operation_label, yours_label, theirs_label) = checkout.conflict_labels();
     let base = stages
         .iter()
-        .find(|(s, _)| *s == 1)
-        .map(|(_, oid)| checkout.read_blob_preview(oid))
+        .find(|(s, _, _)| *s == 1)
+        .map(|(_, mode, oid)| checkout.read_blob_preview(mode, oid))
         .transpose()?;
     let yours = stages
         .iter()
-        .find(|(s, _)| *s == 2)
-        .map(|(_, oid)| checkout.read_blob_preview(oid))
+        .find(|(s, _, _)| *s == 2)
+        .map(|(_, mode, oid)| checkout.read_blob_preview(mode, oid))
         .transpose()?;
     let theirs = stages
         .iter()
-        .find(|(s, _)| *s == 3)
-        .map(|(_, oid)| checkout.read_blob_preview(oid))
+        .find(|(s, _, _)| *s == 3)
+        .map(|(_, mode, oid)| checkout.read_blob_preview(mode, oid))
         .transpose()?;
-    let working_copy = fs::read(target.root.join(path)).ok().map(|bytes| {
-        if bytes.contains(&0) {
-            "（二进制文件）".to_owned()
-        } else {
-            let slice = &bytes[..bytes.len().min(MAX_PREVIEW_BYTES)];
-            String::from_utf8_lossy(slice).into_owned()
-        }
-    });
+    let working_copy = read_file_bounded(&target.root.join(path), MAX_PREVIEW_BYTES)
+        .ok()
+        .map(|(bytes, truncated)| {
+            if bytes[..bytes.len().min(8192)].contains(&0) {
+                "（二进制文件）".to_owned()
+            } else {
+                let mut text = String::from_utf8_lossy(&bytes).into_owned();
+                if truncated {
+                    text.push_str("\n… 内容较大，仅预览前 256 KiB …");
+                }
+                text
+            }
+        });
     Ok(ThreeWayConflict {
         worktree: target.clone(),
         identity: checkout.identity,
@@ -109,6 +114,7 @@ pub fn resolve_conflict(
     conflict: &ThreeWayConflict,
     strategy: &ConflictStrategy,
 ) -> Result<(), String> {
+    verify_relative_path(&conflict.worktree.root, &conflict.path)?;
     let checkout = Checkout::read(&conflict.worktree)?;
     if checkout.identity != conflict.identity {
         return Err(STALE_WORKTREE.into());
@@ -117,28 +123,24 @@ pub fn resolve_conflict(
     if stages.is_empty() {
         return Err("该文件的冲突已解决或状态已变化，请刷新".into());
     }
-    let yours_oid = stages
+    let base_entry = stages
         .iter()
-        .find(|(s, _)| *s == 2)
-        .map(|(_, o)| o.as_str());
-    let theirs_oid = stages
+        .find(|(s, _, _)| *s == 1)
+        .map(|(_, m, o)| (m.as_str(), o.as_str()));
+    let yours_entry = stages
         .iter()
-        .find(|(s, _)| *s == 3)
-        .map(|(_, o)| o.as_str());
+        .find(|(s, _, _)| *s == 2)
+        .map(|(_, m, o)| (m.as_str(), o.as_str()));
+    let theirs_entry = stages
+        .iter()
+        .find(|(s, _, _)| *s == 3)
+        .map(|(_, m, o)| (m.as_str(), o.as_str()));
     let full = conflict.worktree.root.join(&conflict.path);
 
     match strategy {
         ConflictStrategy::AcceptYours => {
-            if let Some(oid) = yours_oid {
-                let bytes = checkout.read_blob_raw(oid)?;
-                write_file_bytes(&full, &bytes)?;
-                checked(
-                    checkout
-                        .write_command()
-                        .args(["add", "--"])
-                        .arg(&conflict.path),
-                    "无法暂存本地版本",
-                )?;
+            if let Some((mode, oid)) = yours_entry {
+                checkout.resolve_single_side(&conflict.path, "--ours", mode, oid)?;
             } else {
                 checked(
                     checkout
@@ -150,16 +152,8 @@ pub fn resolve_conflict(
             }
         }
         ConflictStrategy::AcceptTheirs => {
-            if let Some(oid) = theirs_oid {
-                let bytes = checkout.read_blob_raw(oid)?;
-                write_file_bytes(&full, &bytes)?;
-                checked(
-                    checkout
-                        .write_command()
-                        .args(["add", "--"])
-                        .arg(&conflict.path),
-                    "无法暂存传入版本",
-                )?;
+            if let Some((mode, oid)) = theirs_entry {
+                checkout.resolve_single_side(&conflict.path, "--theirs", mode, oid)?;
             } else {
                 checked(
                     checkout
@@ -171,27 +165,46 @@ pub fn resolve_conflict(
             }
         }
         ConflictStrategy::KeepBothYoursFirst | ConflictStrategy::KeepBothTheirsFirst => {
-            let (Some(y_oid), Some(t_oid)) = (yours_oid, theirs_oid) else {
+            let (Some((y_mode, y_oid)), Some((t_mode, t_oid))) = (yours_entry, theirs_entry) else {
                 return Err(
                     "删除/修改冲突缺少其中一侧内容，请选择「采用本地」或「采用传入」".into(),
                 );
             };
+            if y_mode == "160000" || t_mode == "160000" || y_mode == "120000" || t_mode == "120000"
+            {
+                return Err("子模块或符号链接无法合并双方内容，请选择保留单侧".into());
+            }
             let y_bytes = checkout.read_blob_raw(y_oid)?;
             let t_bytes = checkout.read_blob_raw(t_oid)?;
-            if y_bytes.contains(&0) || t_bytes.contains(&0) {
+            if y_bytes[..y_bytes.len().min(8192)].contains(&0)
+                || t_bytes[..t_bytes.len().min(8192)].contains(&0)
+            {
                 return Err("二进制文件无法合并双方内容，请选择保留单侧".into());
             }
-            let (first, second) = match strategy {
-                ConflictStrategy::KeepBothYoursFirst => (y_bytes, t_bytes),
-                ConflictStrategy::KeepBothTheirsFirst => (t_bytes, y_bytes),
-                _ => unreachable!(),
+            let yours_first = matches!(strategy, ConflictStrategy::KeepBothYoursFirst);
+            let combined = if let Some((b_mode, b_oid)) = base_entry
+                && b_mode != "160000"
+                && b_mode != "120000"
+            {
+                let b_bytes = checkout.read_blob_raw(b_oid)?;
+                if b_bytes[..b_bytes.len().min(8192)].contains(&0) {
+                    concat_both_bytes(&y_bytes, &t_bytes, yours_first)
+                } else {
+                    checkout.merge_both_hunks(&b_bytes, &y_bytes, &t_bytes, yours_first)?
+                }
+            } else {
+                concat_both_bytes(&y_bytes, &t_bytes, yours_first)
             };
-            let mut combined = first;
-            if !combined.is_empty() && !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-            combined.extend_from_slice(&second);
             write_file_bytes(&full, &combined)?;
+            #[cfg(unix)]
+            if y_mode == "100755" || t_mode == "100755" {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = fs::metadata(&full) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(perms.mode() | 0o111);
+                    let _ = fs::set_permissions(&full, perms);
+                }
+            }
             checked(
                 checkout
                     .write_command()
@@ -231,9 +244,9 @@ pub fn rollback_file(
     side: DiffSide,
     file: &FileChange,
 ) -> Result<(), String> {
-    verify_relative_path(&file.path)?;
+    verify_relative_path(&target.root, &file.path)?;
     if let Some(prev) = &file.previous_path {
-        verify_relative_path(prev)?;
+        verify_relative_path(&target.root, prev)?;
     }
     if matches!(file.kind, ChangeKind::Conflicted(_)) {
         return Err("冲突文件请使用三方解冲突或中止当前操作，不能直接 Rollback".into());
@@ -316,9 +329,9 @@ pub fn rollback_files(
         return Ok(0);
     }
     for (_, file) in items {
-        verify_relative_path(&file.path)?;
+        verify_relative_path(&target.root, &file.path)?;
         if let Some(prev) = &file.previous_path {
-            verify_relative_path(prev)?;
+            verify_relative_path(&target.root, prev)?;
         }
         if matches!(file.kind, ChangeKind::Conflicted(_)) {
             return Err(format!(
@@ -434,11 +447,15 @@ pub fn rollback_files(
 }
 
 fn remove_untracked_path(root: &Path, path: &Path) -> Result<(), String> {
+    verify_relative_path(root, path)?;
     let full = root.join(path);
     let meta = fs::symlink_metadata(&full)
         .map_err(|e| format!("无法访问未跟踪路径 {}（{e}）", path.display()))?;
-    if meta.is_dir() {
-        if full.join(".git").exists() {
+    if meta.file_type().is_symlink() {
+        fs::remove_file(&full)
+            .map_err(|e| format!("无法删除符号链接 {}（{e}）", path.display()))?;
+    } else if meta.is_dir() {
+        if contains_nested_git(&full) {
             return Err("未跟踪目录包含嵌套 Git 仓库，为安全起见拒绝自动删除".into());
         }
         fs::remove_dir_all(&full)
@@ -448,6 +465,39 @@ fn remove_untracked_path(root: &Path, path: &Path) -> Result<(), String> {
             .map_err(|e| format!("无法删除未跟踪文件 {}（{e}）", path.display()))?;
     }
     Ok(())
+}
+
+fn contains_nested_git(root: &Path) -> bool {
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 64 || visited > 50_000 {
+            return true;
+        }
+        if fs::symlink_metadata(dir.join(".git")).is_ok() {
+            return true;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 50_000 {
+                return true;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            if entry.file_name() == ".git" {
+                return true;
+            }
+            stack.push((entry.path(), depth + 1));
+        }
+    }
+    false
 }
 
 /// Read the full raw commit message of `HEAD` (used to prefill Amend).
@@ -493,21 +543,8 @@ pub fn amend_commit(
     }
 
     let mut cmd = checkout.write_command();
-    cmd.args(["commit", "--amend", "--file=-"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法启动 Git Amend 提交（{e}）"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(message.as_bytes())
-            .map_err(|e| format!("无法写入提交信息（{e}）"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("等待 Git Amend 提交失败（{e}）"))?;
+    cmd.args(["commit", "--amend", "--file=-"]);
+    let output = run_with_stdin(&mut cmd, message.as_bytes(), "Git Amend 提交")?;
     if !output.status.success() {
         return Err(operation_failure("Amend 提交失败", &output));
     }
@@ -546,7 +583,7 @@ impl Checkout {
         let mut cmd = self.command();
         cmd.env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
-            .args(["-c", "core.editor=true"]);
+            .args(["-c", "core.editor=true", "-c", "submodule.recurse=false"]);
         cmd
     }
 
@@ -659,7 +696,7 @@ impl Checkout {
         Ok(set.into_iter().map(PathBuf::from).collect())
     }
 
-    fn conflict_stages(&self, path: &Path) -> Result<Vec<(u8, String)>, String> {
+    fn conflict_stages(&self, path: &Path) -> Result<Vec<(u8, String, String)>, String> {
         let output = checked(
             self.command()
                 .args(["ls-files", "--unmerged", "-z", "--"])
@@ -675,17 +712,166 @@ impl Checkout {
             }
             let meta_str = std::str::from_utf8(meta).map_err(|_| "无效的索引元数据")?;
             let mut parts = meta_str.split_ascii_whitespace();
-            let _mode = parts.next();
+            let mode = parts.next().ok_or("缺失文件模式")?;
             let oid = parts.next().ok_or("缺失对象 ID")?;
             let stage: u8 = parts
                 .next()
                 .and_then(|s| s.parse().ok())
                 .ok_or("无效的索引阶段")?;
             if is_oid(oid.as_bytes()) {
-                stages.push((stage, oid.to_owned()));
+                stages.push((stage, mode.to_owned(), oid.to_owned()));
             }
         }
         Ok(stages)
+    }
+
+    fn resolve_single_side(
+        &self,
+        path: &Path,
+        side_flag: &str,
+        mode: &str,
+        oid: &str,
+    ) -> Result<(), String> {
+        let label = if side_flag == "--ours" {
+            "本地版本"
+        } else {
+            "传入版本"
+        };
+        let checkout_out = run(self
+            .write_command()
+            .args(["checkout", side_flag, "--"])
+            .arg(path))?;
+        if checkout_out.status.success() {
+            let add_out = run(self.write_command().args(["add", "--"]).arg(path))?;
+            if add_out.status.success() && self.conflict_stages(path)?.is_empty() {
+                return Ok(());
+            }
+        }
+        if mode == "160000" {
+            let mut entry = Vec::new();
+            entry.extend_from_slice(format!("160000 {oid}\t").as_bytes());
+            entry.extend_from_slice(path.as_os_str().as_encoded_bytes());
+            entry.push(0);
+            let mut cmd = self.write_command();
+            cmd.args(["update-index", "-z", "--index-info"]);
+            let out = run_with_stdin(&mut cmd, &entry, "更新子模块冲突索引")?;
+            if !out.status.success() {
+                return Err(operation_failure(&format!("无法采用{label}子模块"), &out));
+            }
+            return Ok(());
+        }
+        Err(operation_failure(
+            &format!("无法采用并暂存{label}"),
+            &checkout_out,
+        ))
+    }
+
+    fn merge_both_hunks(
+        &self,
+        base: &[u8],
+        yours: &[u8],
+        theirs: &[u8],
+        yours_first: bool,
+    ) -> Result<Vec<u8>, String> {
+        let tmp = tempfile::tempdir().map_err(|e| format!("无法创建合并临时目录（{e}）"))?;
+        let base_p = tmp.path().join("base");
+        let yours_p = tmp.path().join("yours");
+        let theirs_p = tmp.path().join("theirs");
+        fs::write(&base_p, base).map_err(|e| format!("无法写入合并基准文件（{e}）"))?;
+        fs::write(&yours_p, yours).map_err(|e| format!("无法写入合并本地文件（{e}）"))?;
+        fs::write(&theirs_p, theirs).map_err(|e| format!("无法写入合并传入文件（{e}）"))?;
+
+        const OURS_MARK: &[u8] = b"<<<<<<< __GITHALO_CONFLICT_OURS__";
+        const BASE_MARK: &[u8] = b"||||||| __GITHALO_CONFLICT_BASE__";
+        const SEP_MARK: &[u8] = b"=======";
+        const THEIRS_MARK: &[u8] = b">>>>>>> __GITHALO_CONFLICT_THEIRS__";
+
+        let out = run(self
+            .command()
+            .args([
+                "-c",
+                "merge.conflictStyle=merge",
+                "merge-file",
+                "-p",
+                "-L",
+                "__GITHALO_CONFLICT_OURS__",
+                "-L",
+                "__GITHALO_CONFLICT_BASE__",
+                "-L",
+                "__GITHALO_CONFLICT_THEIRS__",
+            ])
+            .arg(&yours_p)
+            .arg(&base_p)
+            .arg(&theirs_p))?;
+        // `git merge-file` exits 0 on clean merge and 1..=127 on conflict count; >127 or negative is error.
+        let code = out.status.code().unwrap_or(-1);
+        if !(0..=127).contains(&code) {
+            return Err(operation_failure("无法执行三方冲突块合并", &out));
+        }
+
+        let mut merged = Vec::with_capacity(out.stdout.len());
+        let mut ours_buf = Vec::new();
+        let mut theirs_buf = Vec::new();
+        #[derive(Clone, Copy)]
+        enum State {
+            Normal,
+            InOurs,
+            InBase,
+            InTheirs,
+        }
+        let mut state = State::Normal;
+        for raw_line in out.stdout.split_inclusive(|&b| b == b'\n') {
+            let trimmed = raw_line
+                .strip_suffix(b"\n")
+                .unwrap_or(raw_line)
+                .strip_suffix(b"\r")
+                .unwrap_or(raw_line.strip_suffix(b"\n").unwrap_or(raw_line));
+            match state {
+                State::Normal => {
+                    if trimmed == OURS_MARK {
+                        ours_buf.clear();
+                        theirs_buf.clear();
+                        state = State::InOurs;
+                    } else {
+                        merged.extend_from_slice(raw_line);
+                    }
+                }
+                State::InOurs => {
+                    if trimmed == BASE_MARK {
+                        state = State::InBase;
+                    } else if trimmed == SEP_MARK {
+                        state = State::InTheirs;
+                    } else {
+                        ours_buf.extend_from_slice(raw_line);
+                    }
+                }
+                State::InBase => {
+                    if trimmed == SEP_MARK {
+                        state = State::InTheirs;
+                    }
+                }
+                State::InTheirs => {
+                    if trimmed == THEIRS_MARK {
+                        let (first, second) = if yours_first {
+                            (&ours_buf, &theirs_buf)
+                        } else {
+                            (&theirs_buf, &ours_buf)
+                        };
+                        merged.extend_from_slice(first);
+                        if !first.is_empty() && !first.ends_with(b"\n") && !second.is_empty() {
+                            merged.push(b'\n');
+                        }
+                        merged.extend_from_slice(second);
+                        ours_buf.clear();
+                        theirs_buf.clear();
+                        state = State::Normal;
+                    } else {
+                        theirs_buf.extend_from_slice(raw_line);
+                    }
+                }
+            }
+        }
+        Ok(merged)
     }
 
     fn read_blob_raw(&self, oid: &str) -> Result<Vec<u8>, String> {
@@ -695,9 +881,47 @@ impl Checkout {
         )
     }
 
-    fn read_blob_preview(&self, oid: &str) -> Result<ConflictSide, String> {
-        let raw = self.read_blob_raw(oid)?;
-        let binary = raw.contains(&0);
+    fn read_blob_preview(&self, mode: &str, oid: &str) -> Result<ConflictSide, String> {
+        if mode == "160000" {
+            return Ok(ConflictSide {
+                oid: oid.to_owned(),
+                content: format!("（子模块提交：{oid}）"),
+                binary: false,
+                truncated: false,
+            });
+        }
+        let mut child = self
+            .command()
+            .args(["cat-file", "blob", oid])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("无法读取 Git 对象内容（{e}）"))?;
+        let mut buf = Vec::new();
+        let cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
+        if let Some(stdout) = child.stdout.take() {
+            stdout
+                .take(cap)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("无法读取 Git 对象内容（{e}）"))?;
+        }
+        let truncated = buf.len() > MAX_PREVIEW_BYTES;
+        if truncated {
+            buf.truncate(MAX_PREVIEW_BYTES);
+            let _ = child.kill();
+        }
+        let mut stderr = Vec::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_end(&mut stderr);
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("等待读取 Git 对象失败（{e}）"))?;
+        if !truncated && !status.success() {
+            let msg = String::from_utf8_lossy(&stderr);
+            return Err(format!("无法读取 Git 对象内容（{}）", msg.trim()));
+        }
+        let binary = buf[..buf.len().min(8192)].contains(&0);
         if binary {
             return Ok(ConflictSide {
                 oid: oid.to_owned(),
@@ -706,9 +930,7 @@ impl Checkout {
                 truncated: false,
             });
         }
-        let truncated = raw.len() > MAX_PREVIEW_BYTES;
-        let slice = &raw[..raw.len().min(MAX_PREVIEW_BYTES)];
-        let mut content = String::from_utf8_lossy(slice).into_owned();
+        let mut content = String::from_utf8_lossy(&buf).into_owned();
         if truncated {
             content.push_str("\n… 内容较大，仅预览前 256 KiB …");
         }
@@ -731,19 +953,111 @@ impl Checkout {
     }
 }
 
-fn verify_relative_path(path: &Path) -> Result<(), String> {
+fn concat_both_bytes(yours: &[u8], theirs: &[u8], yours_first: bool) -> Vec<u8> {
+    let (first, second) = if yours_first {
+        (yours, theirs)
+    } else {
+        (theirs, yours)
+    };
+    let mut combined = first.to_vec();
+    if !combined.is_empty() && !combined.ends_with(b"\n") && !second.is_empty() {
+        combined.push(b'\n');
+    }
+    combined.extend_from_slice(second);
+    combined
+}
+
+fn read_file_bounded(path: &Path, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)> {
+    let file = fs::File::open(path)?;
+    let mut buf = Vec::new();
+    let cap = (max_bytes as u64).saturating_add(1);
+    file.take(cap).read_to_end(&mut buf)?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok((buf, truncated))
+}
+
+fn run_with_stdin(cmd: &mut Command, input: &[u8], label: &str) -> Result<Output, String> {
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("无法启动 {label}（{e}）"))?;
+    let mut stdin = child.stdin.take();
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Some(mut s) = stdin.take() {
+                let _ = s.write_all(input);
+            }
+        });
+        let err_reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut e) = stderr_pipe.take() {
+                let _ = e.read_to_end(&mut buf);
+            }
+            buf
+        });
+        if let Some(mut out) = stdout_pipe.take() {
+            let _ = out.read_to_end(&mut stdout);
+        }
+        let _ = writer.join();
+        stderr = err_reader.join().unwrap_or_default();
+    });
+    let status = child
+        .wait()
+        .map_err(|e| format!("等待 {label} 失败（{e}）"))?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn verify_relative_path(root: &Path, path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("文件路径为空".into());
     }
     for component in path.components() {
-        if !matches!(component, Component::Normal(_)) {
-            return Err("文件路径必须位于工作树内".into());
+        match component {
+            Component::Normal(part) => {
+                if part.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err("不允许操作 .git 目录下的文件".into());
+                }
+            }
+            _ => return Err("文件路径必须位于工作树内".into()),
+        }
+    }
+    if let Ok(root_real) = fs::canonicalize(root) {
+        let full = root_real.join(path);
+        let mut probe = full.parent().unwrap_or(root_real.as_path());
+        while !probe.exists() {
+            let Some(parent) = probe.parent() else {
+                break;
+            };
+            probe = parent;
+        }
+        if let Ok(ancestor_real) = fs::canonicalize(probe)
+            && !ancestor_real.starts_with(&root_real)
+        {
+            return Err("文件路径通过符号链接超出了工作树范围".into());
         }
     }
     Ok(())
 }
 
 fn write_file_bytes(full: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(full)
+        && meta.file_type().is_symlink()
+    {
+        return Err("不允许直接覆写符号链接目标文件".into());
+    }
     if let Some(parent) = full.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("无法创建目录 {}（{e}）", parent.display()))?;
@@ -751,17 +1065,28 @@ fn write_file_bytes(full: &Path, bytes: &[u8]) -> Result<(), String> {
     fs::write(full, bytes).map_err(|e| format!("无法写入文件 {}（{e}）", full.display()))
 }
 
+/// 有界读取文件并有序检测标准三方冲突标记（最大扫描 4 MiB，跳过二进制文件）。
+pub(crate) fn has_conflict_markers_file(path: &Path) -> Result<bool, String> {
+    const MAX_SCAN: usize = 4 * 1024 * 1024;
+    let (bytes, _) = read_file_bounded(path, MAX_SCAN)
+        .map_err(|e| format!("无法读取文件 {}（{e}）", path.display()))?;
+    Ok(has_conflict_markers_bytes(&bytes))
+}
+
 fn has_conflict_markers_bytes(bytes: &[u8]) -> bool {
-    let mut saw_start = false;
-    let mut saw_end = false;
-    for line in bytes.split(|&b| b == b'\n') {
+    const MAX_SCAN: usize = 4 * 1024 * 1024;
+    let slice = &bytes[..bytes.len().min(MAX_SCAN)];
+    if slice[..slice.len().min(8192)].contains(&0) {
+        return false;
+    }
+    let mut stage = 0u8;
+    for line in slice.split(|&b| b == b'\n') {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         if line.starts_with(b"<<<<<<< ") || line == b"<<<<<<<" {
-            saw_start = true;
-        } else if line.starts_with(b">>>>>>> ") || line == b">>>>>>>" {
-            saw_end = true;
-        }
-        if saw_start && saw_end {
+            stage = 1;
+        } else if stage == 1 && line == b"=======" {
+            stage = 2;
+        } else if stage == 2 && (line.starts_with(b">>>>>>> ") || line == b">>>>>>>") {
             return true;
         }
     }

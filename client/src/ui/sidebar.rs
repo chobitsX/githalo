@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use githalo::i18n::{is_zh, tr};
 use githalo::staging::ChangeKind;
@@ -77,6 +79,13 @@ struct SidebarCacheKey {
 }
 
 #[derive(Default)]
+struct ProjectTreeFilterCache {
+    tree_version: u64,
+    query: String,
+    indices: Rc<Vec<usize>>,
+}
+
+#[derive(Default)]
 pub(super) struct SidebarBoardCache {
     key: Option<SidebarCacheKey>,
     pub(super) rows: Vec<SidebarRow>,
@@ -87,6 +96,7 @@ pub(super) struct SidebarBoardCache {
     pub(super) matched_repo_count: usize,
     pub(super) filtered_empty: bool,
     pub(super) has_query: bool,
+    project_tree_cache: RefCell<ProjectTreeFilterCache>,
 }
 
 struct RepoFilter {
@@ -140,7 +150,10 @@ fn repo_has_blocking_issue(repo: &RepoRow) -> bool {
     let Some(issue) = repo.issue.as_deref() else {
         return false;
     };
-    !matches!(issue, "未设置上游" | "分离 HEAD" | "尚无提交")
+    !matches!(
+        issue,
+        "未设置上游" | "分离 HEAD" | "尚无提交" | "No upstream" | "Detached HEAD" | "No commits"
+    )
 }
 
 fn repo_matches_tokens(repo: &RepoRow, tokens: &[String]) -> bool {
@@ -154,6 +167,13 @@ fn repo_matches_tokens(repo: &RepoRow, tokens: &[String]) -> bool {
 
 fn group_order_key(group: Option<GroupId>) -> i64 {
     group.map_or(0, GroupId::get)
+}
+
+/// 为同一仓库在不同分组/嵌套层级中生成无冲突的稳定元素键，避免 GPUI ElementId 冲突。
+fn scoped_repo_element_key(group: Option<GroupId>, id: WorktreeId, nested: bool) -> usize {
+    let g = (group_order_key(group) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let r = (id.get() as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    ((g ^ r.rotate_left(17)) ^ u64::from(nested)) as usize
 }
 
 /// Applies user custom order to a top-level group's repository list.
@@ -907,6 +927,7 @@ impl DesktopView {
                 })
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.dispatch(Action::ShowPanel(target), cx);
+                    view.refresh_app_menus(cx);
                 }))
         };
 
@@ -1570,7 +1591,10 @@ impl DesktopView {
                 )
             }
             SidebarRow::ScanningNested { parent_id, group } => div()
-                .id(("scanning-nested", parent_id.get() as usize))
+                .id((
+                    "scanning-nested",
+                    scoped_repo_element_key(group, parent_id, false),
+                ))
                 .ml(px(17.))
                 .pl(px(12.))
                 .border_l_1()
@@ -1823,8 +1847,9 @@ impl DesktopView {
         } else {
             format!("{count} nested repos found")
         };
+        let parent_key = scoped_repo_element_key(group, parent_id, false);
         div()
-            .id(("nested-banner", parent_id.get() as usize))
+            .id(("nested-banner", parent_key))
             .ml(px(29.))
             .mr(px(3.))
             .my(px(2.))
@@ -1885,7 +1910,7 @@ impl DesktopView {
             )
             .child(
                 div()
-                    .id(("nested-adopt-btn", parent_id.get() as usize))
+                    .id(("nested-adopt-btn", parent_key))
                     .role(Role::Button)
                     .tab_index(0)
                     .flex_shrink_0()
@@ -1909,7 +1934,7 @@ impl DesktopView {
             )
             .child(
                 div()
-                    .id(("nested-dismiss-btn", parent_id.get() as usize))
+                    .id(("nested-dismiss-btn", parent_key))
                     .role(Role::Button)
                     .aria_label(tr("忽略子仓库提示", "Dismiss nested repos"))
                     .tab_index(0)
@@ -1955,7 +1980,7 @@ impl DesktopView {
         entity: &gpui::Entity<Self>,
         window: &mut Window,
     ) -> AnyElement {
-        let parent_key = parent_id.get() as usize;
+        let parent_key = scoped_repo_element_key(group, parent_id, false);
         let step_target = current_limit
             .saturating_add(NESTED_EXPAND_STEP)
             .min(total_children);
@@ -2410,6 +2435,7 @@ impl DesktopView {
         window: &mut Window,
     ) -> AnyElement {
         let id = repo.target.id;
+        let row_key = scoped_repo_element_key(group, id, nested_parent.is_some());
         let active_write = self.workspace.active_write(id);
         let active_remote_pill: Option<(String, u32, u32, u32)> = if let Some(active) = active_write
         {
@@ -2498,10 +2524,7 @@ impl DesktopView {
                 format!("{} local change(s) · click to open Commit", changes.files)
             };
             div()
-                .id((
-                    "repo-dirty-pill",
-                    (id.get() as usize) * 4 + usize::from(nested_parent.is_some()),
-                ))
+                .id(("repo-dirty-pill", row_key))
                 .flex_shrink_0()
                 .px(px(4.5))
                 .py(px(0.5))
@@ -2627,10 +2650,7 @@ impl DesktopView {
         };
 
         let more_btn = icon_button(
-            (
-                "repo-options",
-                (id.get() as usize) * 4 + usize::from(nested_parent.is_some()),
-            ),
+            ("repo-options", row_key),
             Icon::More,
             tr("仓库操作", "Repository actions"),
         )
@@ -2660,10 +2680,7 @@ impl DesktopView {
         let single_line = nested_parent.is_some() || (nested_summary.is_none() && !repo.historical);
 
         let base_row = div()
-            .id((
-                "repository",
-                (id.get() as usize) * 4 + usize::from(nested_parent.is_some()),
-            ))
+            .id(("repository", row_key))
             .group("repo-row")
             .role(Role::TreeItem)
             .aria_label(repo.name.clone())
@@ -2888,7 +2905,7 @@ impl DesktopView {
             };
             name = name.child(
                 div()
-                    .id(("toggle-nested", id.get() as usize))
+                    .id(("toggle-nested", row_key))
                     .role(Role::Button)
                     .aria_label(tr("展开或折叠子仓库", "Toggle nested repositories"))
                     .tab_index(0)
@@ -2948,7 +2965,7 @@ impl DesktopView {
                             (theme().card, theme().border_strong, theme().muted)
                         };
                         div()
-                            .id(("nested-pill", id.get() as usize))
+                            .id(("nested-pill", row_key))
                             .flex_shrink_0()
                             .px(px(5.5))
                             .py(px(0.5))
@@ -3193,20 +3210,35 @@ impl DesktopView {
             .trim()
             .to_lowercase();
         let filtering = !query.is_empty();
-        let visible_indices: Vec<usize> = self
-            .workspace
-            .tree
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, entry)| {
-                if !filtering {
-                    return Some(idx);
-                }
-                let matches = entry.name.to_lowercase().contains(&query)
-                    || entry.path.to_string_lossy().to_lowercase().contains(&query);
-                matches.then_some(idx)
-            })
-            .collect();
+        let visible_indices: Rc<Vec<usize>> = {
+            let mut cache = self.sidebar_board_cache.project_tree_cache.borrow_mut();
+            if cache.tree_version == self.workspace.tree_version
+                && cache.query == query
+                && (!cache.indices.is_empty() || self.workspace.tree.is_empty() || filtering)
+            {
+                Rc::clone(&cache.indices)
+            } else {
+                let computed: Vec<usize> = self
+                    .workspace
+                    .tree
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, entry)| {
+                        if !filtering {
+                            return Some(idx);
+                        }
+                        let matches = entry.name.to_lowercase().contains(&query)
+                            || entry.path.to_string_lossy().to_lowercase().contains(&query);
+                        matches.then_some(idx)
+                    })
+                    .collect();
+                let rc = Rc::new(computed);
+                cache.tree_version = self.workspace.tree_version;
+                cache.query = query.clone();
+                cache.indices = Rc::clone(&rc);
+                rc
+            }
+        };
         let visible_empty = visible_indices.is_empty();
         let selected_tree_path = self.file_viewer_ui.selected_tree_path.clone();
         let weak_view = cx.weak_entity();

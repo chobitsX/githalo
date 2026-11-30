@@ -99,19 +99,12 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.overlay.is_some() {
+            return;
+        }
         let Some(discovery) = self.workspace.container_discovery.clone() else {
             return;
         };
-        // Avoid replacing an already open AdoptNested dialog for the same container.
-        if let Some(Overlay::Dialog(Dialog::AdoptNested(existing))) = &self.overlay
-            && matches!(
-                &existing.source,
-                NestedDialogSource::Container { container_root, .. }
-                    if *container_root == discovery.container
-            )
-        {
-            return;
-        }
         self.open_container_import_dialog(discovery, window, cx);
     }
 
@@ -683,6 +676,11 @@ impl DesktopView {
         let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &mut self.overlay else {
             return;
         };
+        if form.placement == NestedPlacementChoice::NewGroup
+            && form.group_name.read(cx).is_composing()
+        {
+            return;
+        }
         if form.selected.is_empty() {
             form.error = Some(tr("请至少选择一个仓库", "Select at least one repository").into());
             cx.notify();

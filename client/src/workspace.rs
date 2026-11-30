@@ -359,6 +359,7 @@ pub struct Workspace {
     pub selected_file_parent: Option<String>,
     pub diff: Option<String>,
     pub tree: Vec<ProjectEntry>,
+    pub tree_version: u64,
     pub project_git_status: BTreeMap<PathBuf, FileGitStatus>,
     pub open_project_files: Vec<OpenProjectFile>,
     pub active_project_file: Option<PathBuf>,
@@ -372,9 +373,16 @@ pub struct Workspace {
     changes_request: u64,
     commit_refs_request: u64,
     patch_request: u64,
+    latest_history_request: Arc<AtomicU64>,
     latest_changes_request: Arc<AtomicU64>,
     latest_commit_refs_request: Arc<AtomicU64>,
     latest_patch_request: Arc<AtomicU64>,
+    latest_branches_request: Arc<AtomicU64>,
+    latest_working_changes_request: Arc<AtomicU64>,
+    latest_stashes_request: Arc<AtomicU64>,
+    latest_shelves_request: Arc<AtomicU64>,
+    latest_cherry_pick_state_request: Arc<AtomicU64>,
+    latest_repo_op_states_request: Arc<AtomicU64>,
     dir_requests: BTreeMap<PathBuf, u64>,
     project_status_request: u64,
     project_file_requests: BTreeMap<PathBuf, u64>,
@@ -445,6 +453,7 @@ impl Workspace {
                 selected_file_parent: None,
                 diff: None,
                 tree: vec![],
+                tree_version: 0,
                 project_git_status: BTreeMap::new(),
                 open_project_files: vec![],
                 active_project_file: None,
@@ -458,9 +467,16 @@ impl Workspace {
                 changes_request: 0,
                 commit_refs_request: 0,
                 patch_request: 0,
+                latest_history_request: Arc::new(AtomicU64::new(0)),
                 latest_changes_request: Arc::new(AtomicU64::new(0)),
                 latest_commit_refs_request: Arc::new(AtomicU64::new(0)),
                 latest_patch_request: Arc::new(AtomicU64::new(0)),
+                latest_branches_request: Arc::new(AtomicU64::new(0)),
+                latest_working_changes_request: Arc::new(AtomicU64::new(0)),
+                latest_stashes_request: Arc::new(AtomicU64::new(0)),
+                latest_shelves_request: Arc::new(AtomicU64::new(0)),
+                latest_cherry_pick_state_request: Arc::new(AtomicU64::new(0)),
+                latest_repo_op_states_request: Arc::new(AtomicU64::new(0)),
                 dir_requests: BTreeMap::new(),
                 project_status_request: 0,
                 project_file_requests: BTreeMap::new(),
@@ -802,6 +818,31 @@ impl Workspace {
                             self.start_dirty_check(repo_id);
                         }
                     }
+                    // Trigger deferred automatic nested-repo scan for newly visible top-level members.
+                    if expanded {
+                        let nested_children: BTreeSet<WorktreeId> = self
+                            .nested
+                            .values()
+                            .flat_map(|v| v.children.iter().copied())
+                            .collect();
+                        let candidates: Vec<WorktreeTarget> = self
+                            .groups
+                            .iter()
+                            .find(|g| g.id == id)
+                            .into_iter()
+                            .flat_map(|g| g.members.iter().copied())
+                            .filter(|member| !nested_children.contains(member))
+                            .filter_map(|member| self.repo(member).map(|r| r.target.clone()))
+                            .collect();
+                        for target in candidates {
+                            if self
+                                .scanned_nested
+                                .insert((target.id, target.path_revision))
+                            {
+                                self.start_nested_scan(target, false);
+                            }
+                        }
+                    }
                 } else {
                     self.edit_catalog(move |db| db.toggle_group_expanded(id));
                 }
@@ -869,11 +910,24 @@ impl Workspace {
                 }
                 self.edit_catalog(move |db| db.clear_group(group).map(|_| ()));
             }
-            Action::AddRepo { path, group } => self.mutate(move |db| {
-                db.register(&git::discover(&path)?, group)
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }),
+            Action::AddRepo { path, group } => {
+                // Run `git::discover` on the status worker pool rather than blocking the single
+                // SQLite registry thread on filesystem/git subprocess I/O.
+                let store = self.runtime.store_handle();
+                self.runtime
+                    .status
+                    .execute(move || match git::discover(&path) {
+                        Ok(root) => store.run(move |db| {
+                            db.register(&root, group).map_err(|e| e.to_string())?;
+                            Ok(Event::Board {
+                                board: db.board().map_err(|e| e.to_string())?,
+                                reload: false,
+                                notice: None,
+                            })
+                        }),
+                        Err(err) => store.run(move |_| Err(err)),
+                    });
+            }
             Action::AddRepos { paths, group } => {
                 if paths.is_empty() {
                     return;
@@ -974,11 +1028,22 @@ impl Workspace {
             Action::RepairRepo { id, .. } | Action::RemoveRepo(id) if self.writing(id) => {
                 self.message = Some("此工作树正在执行 Git 操作，完成后可修改登记".into());
             }
-            Action::RepairRepo { id, path } => self.mutate(move |db| {
-                db.repair_path(id, &git::discover(&path)?)
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            }),
+            Action::RepairRepo { id, path } => {
+                let store = self.runtime.store_handle();
+                self.runtime
+                    .status
+                    .execute(move || match git::discover(&path) {
+                        Ok(root) => store.run(move |db| {
+                            db.repair_path(id, &root).map_err(|e| e.to_string())?;
+                            Ok(Event::Board {
+                                board: db.board().map_err(|e| e.to_string())?,
+                                reload: false,
+                                notice: None,
+                            })
+                        }),
+                        Err(err) => store.run(move |_| Err(err)),
+                    });
+            }
             Action::RemoveRepo(id) => self.edit_catalog(move |db| db.unregister(id)),
             Action::RemoveRepoWithNested { id, remove_nested } => {
                 let (_, affected) = self.removal_impact_for_repo(id, remove_nested);
@@ -1455,19 +1520,25 @@ impl Workspace {
         for id in &reads {
             self.start_status(*id);
         }
-        // 低并发独立后台池按「展开可见优先、折叠滞后」渐进扫描本地改动数；
-        // 当前选中仓由 `load_working_changes` 直接喂数，跳过重复执行。
+        // 低并发独立后台池仅立即扫描展开可见仓库的本地改动数；折叠组内的仓库标为 `dirty_stale`，
+        // 待用户展开分组/父仓时按需补扫，避免百级仓库冷启动风暴；当前选中仓由 `load_working_changes` 喂数。
         for id in reads {
-            if Some(id) != selected {
+            if Some(id) == selected {
+                continue;
+            }
+            if visible.contains(&id) {
                 self.start_dirty_check(id);
+            } else if let Some(row) = self.repo_mut(id) {
+                row.dirty_stale = true;
             }
         }
         self.bump_board_version();
-        // Trigger low-priority async nested scan once per top-level worktree revision.
+        // Trigger low-priority async nested scan once per visible top-level worktree revision so
+        // collapsed groups never saturate the scan pool ahead of interactive drops or scans.
         let targets_to_scan: Vec<WorktreeTarget> = self
             .repos
             .iter()
-            .filter(|r| !nested_children.contains(&r.target.id))
+            .filter(|r| !nested_children.contains(&r.target.id) && visible.contains(&r.target.id))
             .filter(|r| {
                 self.scanned_nested
                     .insert((r.target.id, r.target.path_revision))

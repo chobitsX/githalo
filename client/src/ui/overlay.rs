@@ -15,9 +15,9 @@ use githalo::workspace::{
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, Bounds, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, PathPromptOptions, Pixels, Point, Role, SharedString, Size, WeakEntity, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions, anchored, div, point,
-    prelude::*, px, rems, rgb, rgba, size,
+    MouseButton, PathPromptOptions, Pixels, Point, Role, ScrollHandle, SharedString, Size,
+    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    anchored, div, point, prelude::*, px, rems, rgb, rgba, size,
 };
 
 use super::admin::{
@@ -43,8 +43,8 @@ use super::nested::AdoptNestedDialog;
 use super::operations::{BranchForm, ReviewDialog, SetUpstreamForm};
 use super::rebase::{InteractiveRebaseDialog, RebaseDialog};
 use super::repo_ops::{
-    AmendDialog, BranchAtForm, DeleteBranchForm, MergeDialog, RenameBranchForm, ResetDialog,
-    ResolveConflictDialog, RevertDialog, RollbackDialog, TagForm, UndoCommitDialog,
+    AmendDialog, BranchAtForm, DeleteBranchForm, DeleteTagDialog, MergeDialog, RenameBranchForm,
+    ResetDialog, ResolveConflictDialog, RevertDialog, RollbackDialog, TagForm, UndoCommitDialog,
 };
 use super::shelf::{DeleteShelfDialog, ShelveForm, UnshelveDialog};
 use super::stash::{StashReview, StashSaveForm};
@@ -101,6 +101,19 @@ pub(super) enum PathOperation {
     Repair(WorktreeId),
 }
 
+#[derive(Clone, Debug)]
+pub(super) enum PendingDirtyAction {
+    CloseFile(PathBuf),
+    ReloadFile(PathBuf),
+    SwitchRepo {
+        id: WorktreeId,
+        group: Option<Option<GroupId>>,
+    },
+    CloseWindow,
+    QuitApp,
+    RestartUpdate,
+}
+
 pub(super) enum Overlay {
     Menu {
         kind: MenuKind,
@@ -143,6 +156,7 @@ pub(super) enum Dialog {
     AbortMerge(Arc<MergeStatus>),
     AbortRevert(Arc<RevertStatus>),
     CreateTag(TagForm),
+    DeleteTag(DeleteTagDialog),
     CreateBranchAt(BranchAtForm),
     RenameBranch(RenameBranchForm),
     DeleteBranch(DeleteBranchForm),
@@ -181,6 +195,11 @@ pub(super) enum Dialog {
     About,
     Shortcuts,
     AppUpdate,
+    UnsavedChanges(PendingDirtyAction),
+    ErrorDetail {
+        title: String,
+        content: String,
+    },
 }
 
 thread_local! {
@@ -476,6 +495,7 @@ pub(super) struct PopupMenuWindow {
     parent: WeakEntity<DesktopView>,
     kind: MenuKind,
     focus: FocusHandle,
+    scroll: ScrollHandle,
     ui_scale: u16,
     visible: bool,
     seen_active: bool,
@@ -509,6 +529,7 @@ impl PopupMenuWindow {
             parent,
             kind,
             focus,
+            scroll: ScrollHandle::new(),
             ui_scale,
             visible: true,
             seen_active,
@@ -599,6 +620,7 @@ impl Render for PopupMenuWindow {
             .border_color(rgb(theme().border_strong))
             .rounded(px(8.))
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .p(px(4.))
             .children(items)
             .into_any_element()
@@ -767,6 +789,7 @@ impl DesktopView {
                     popup.visible = true;
                     popup.seen_active = false;
                     popup.show_seq = seq;
+                    popup.scroll.set_offset(point(px(0.), px(0.)));
                     popup.focus.focus(popup_window, cx);
                     cx.notify();
                 });
@@ -871,6 +894,7 @@ impl DesktopView {
                 let mut resized_bounds: Option<Bounds<Pixels>> = None;
                 let _ = handle.update(cx, |popup, window, cx| {
                     popup.kind = next_kind;
+                    popup.scroll.set_offset(point(px(0.), px(0.)));
                     let cur = window.bounds();
                     let display_visible = window
                         .display(cx)
@@ -878,8 +902,17 @@ impl DesktopView {
                         .unwrap_or_else(|| {
                             Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)))
                         });
+                    let max_w = (display_visible.size.width - px(16.)).max(px(160.));
                     let max_h = (display_visible.size.height - px(24.)).max(px(120.));
+                    let next_w = next_size.width.min(max_w);
                     let next_h = next_size.height.min(max_h);
+                    let clamped_x = cur
+                        .origin
+                        .x
+                        .min(
+                            display_visible.origin.x + display_visible.size.width - px(8.) - next_w,
+                        )
+                        .max(display_visible.origin.x + px(8.));
                     let clamped_y = cur
                         .origin
                         .y
@@ -890,11 +923,11 @@ impl DesktopView {
                         )
                         .max(display_visible.origin.y + px(8.));
                     resized_bounds = Some(Bounds::new(
-                        point(cur.origin.x, clamped_y),
-                        size(next_size.width, next_h),
+                        point(clamped_x, clamped_y),
+                        size(next_w, next_h),
                     ));
                     #[cfg(not(target_os = "macos"))]
-                    window.resize(size(next_size.width, next_h));
+                    window.resize(size(next_w, next_h));
                     cx.notify();
                 });
                 #[cfg(target_os = "macos")]
@@ -1668,6 +1701,7 @@ impl DesktopView {
             .tab_group()
             .occlude()
             .w(px(364.))
+            .max_h((viewport_height - px(32.)).max(px(180.)))
             .bg(rgb(theme().popup))
             .border_1()
             .border_color(rgb(theme().border))
@@ -2229,25 +2263,25 @@ impl DesktopView {
             }
             Dialog::NewBranch(form) => {
                 container = container
-                    .aria_label("新建分支")
+                    .aria_label(tr("新建分支", "New Branch"))
                     .w(px(460.))
                     .child(self.new_branch_dialog(form, cx));
             }
             Dialog::SetUpstream(form) => {
                 container = container
-                    .aria_label("设置分支上游跟踪")
+                    .aria_label(tr("设置分支上游跟踪", "Set Upstream Branch"))
                     .w(px(480.))
                     .child(self.set_upstream_dialog(form, viewport_height, cx));
             }
             Dialog::GitReview { kind, target } => {
                 container = container
-                    .aria_label("确认 Git 操作")
-                    .w(px(640.))
+                    .aria_label(tr("确认 Git 操作", "Confirm Git Operation"))
+                    .w((viewport_width - px(48.)).min(px(640.)))
                     .child(self.git_review_dialog(kind, target, viewport_height, cx));
             }
             Dialog::SaveStash(form) => {
                 container = container
-                    .aria_label("保存 Stash")
+                    .aria_label(tr("保存 Stash", "Save Stash"))
                     .w(px(500.))
                     .max_h(viewport_height - px(24.))
                     .overflow_y_scroll()
@@ -2263,7 +2297,7 @@ impl DesktopView {
             }
             Dialog::CherryPick(form) => {
                 container = container
-                    .aria_label("确认 Cherry-pick")
+                    .aria_label(tr("确认 Cherry-pick", "Confirm Cherry-pick"))
                     .w(px(580.))
                     .child(self.cherry_pick_dialog(form, viewport_height, cx));
             }
@@ -2281,67 +2315,73 @@ impl DesktopView {
             }
             Dialog::AbortCherryPick(dialog) => {
                 container = container
-                    .aria_label("中止 Cherry-pick")
+                    .aria_label(tr("中止 Cherry-pick", "Abort Cherry-pick"))
                     .w(px(460.))
                     .child(self.abort_cherry_pick_dialog(dialog, cx));
             }
             Dialog::UndoCommit(dialog) => {
                 container = container
-                    .aria_label("撤销最近提交")
+                    .aria_label(tr("撤销最近提交", "Undo Last Commit"))
                     .w(px(460.))
                     .child(self.undo_commit_dialog(dialog, cx));
             }
             Dialog::Reset(form) => {
                 container = container
-                    .aria_label("重置当前分支")
+                    .aria_label(tr("重置当前分支", "Reset Branch"))
                     .w(px(540.))
                     .child(self.reset_dialog(form, viewport_height, cx));
             }
             Dialog::Revert(form) => {
                 container = container
-                    .aria_label("确认 Revert")
+                    .aria_label(tr("确认 Revert", "Confirm Revert"))
                     .w(px(540.))
                     .child(self.revert_dialog(form, viewport_height, cx));
             }
             Dialog::Merge(form) => {
                 container = container
-                    .aria_label("确认合并分支")
+                    .aria_label(tr("确认合并分支", "Confirm Merge"))
                     .w(px(520.))
                     .child(self.merge_dialog(form, viewport_height, cx));
             }
             Dialog::AbortMerge(status) => {
                 container = container
-                    .aria_label("中止合并")
+                    .aria_label(tr("中止合并", "Abort Merge"))
                     .w(px(460.))
                     .child(self.abort_merge_dialog(status, cx));
             }
             Dialog::AbortRevert(status) => {
                 container = container
-                    .aria_label("中止 Revert")
+                    .aria_label(tr("中止 Revert", "Abort Revert"))
                     .w(px(460.))
                     .child(self.abort_revert_dialog(status, cx));
             }
             Dialog::CreateTag(form) => {
                 container = container
-                    .aria_label("新建标签")
+                    .aria_label(tr("新建标签", "Create Tag"))
                     .w(px(440.))
                     .child(self.create_tag_dialog(form, cx));
             }
+            Dialog::DeleteTag(dialog) => {
+                container = container
+                    .aria_label(tr("删除本地标签", "Delete Local Tag"))
+                    .w(px(440.))
+                    .child(self.delete_tag_dialog(dialog, cx));
+            }
             Dialog::CreateBranchAt(form) => {
                 container = container
-                    .aria_label("从此提交新建分支")
+                    .aria_label(tr("从此提交新建分支", "Create Branch from Commit"))
                     .w(px(460.))
                     .child(self.create_branch_at_dialog(form, cx));
             }
             Dialog::RenameBranch(form) => {
                 container = container
-                    .aria_label("重命名分支")
+                    .aria_label(tr("重命名分支", "Rename Branch"))
                     .w(px(440.))
                     .child(self.rename_branch_dialog(form, cx));
             }
             Dialog::DeleteBranch(form) => {
                 container = container
-                    .aria_label("删除分支")
+                    .aria_label(tr("删除分支", "Delete Branch"))
                     .w(px(440.))
                     .child(self.delete_branch_dialog(form, cx));
             }
@@ -2378,108 +2418,109 @@ impl DesktopView {
             Dialog::GutterHunkPreview(dialog) => {
                 container = container
                     .aria_label(tr("行级变更对比", "Line Change Diff"))
-                    .w(px(640.))
+                    .w((viewport_width - px(48.)).min(px(640.)))
                     .child(self.gutter_hunk_preview_dialog(dialog, cx));
             }
             Dialog::ResolveConflict(dialog) => {
                 container = container
-                    .aria_label("三方冲突解决")
-                    .w(px(880.))
+                    .aria_label(tr("三方冲突解决", "3-Way Conflict Resolution"))
+                    .w((viewport_width - px(48.)).min(px(880.)))
                     .child(self.resolve_conflict_dialog(dialog, viewport_height, cx));
             }
             Dialog::RollbackFile(dialog) => {
                 container = container
-                    .aria_label("回滚本地改动")
+                    .aria_label(tr("回滚本地改动", "Rollback Local Changes"))
                     .w(px(480.))
                     .child(self.rollback_dialog(dialog, cx));
             }
             Dialog::AmendCommit(dialog) => {
                 container = container
-                    .aria_label("确认 Amend 提交")
+                    .aria_label(tr("确认 Amend 提交", "Confirm Amend Commit"))
                     .w(px(500.))
                     .child(self.amend_dialog(dialog, cx));
             }
             Dialog::Rebase(form) => {
                 container = container
-                    .aria_label("确认 Rebase 分支")
+                    .aria_label(tr("确认 Rebase 分支", "Confirm Rebase"))
                     .w(px(540.))
                     .child(self.rebase_dialog(form, viewport_height, cx));
             }
             Dialog::InteractiveRebase(form) => {
                 container = container
-                    .aria_label("交互式 Rebase")
-                    .w(px(780.))
+                    .aria_label(tr("交互式 Rebase", "Interactive Rebase"))
+                    .w((viewport_width - px(48.)).min(px(780.)))
                     .child(self.interactive_rebase_dialog(form, viewport_height, cx));
             }
             Dialog::AbortRebase(status) => {
                 container = container
-                    .aria_label("中止 Rebase")
+                    .aria_label(tr("中止 Rebase", "Abort Rebase"))
                     .w(px(460.))
                     .child(self.abort_rebase_dialog(status, cx));
             }
             Dialog::Shelve(form) => {
                 container = container
-                    .aria_label("搁置改动到 Shelf")
+                    .aria_label(tr("搁置改动到 Shelf", "Shelve Changes"))
                     .w(px(480.))
                     .child(self.shelve_dialog(form, cx));
             }
             Dialog::Unshelve(dialog) => {
                 container = container
-                    .aria_label("从 Shelf 恢复改动")
+                    .aria_label(tr("从 Shelf 恢复改动", "Unshelve Changes"))
                     .w(px(480.))
                     .child(self.unshelve_dialog(dialog, cx));
             }
             Dialog::DeleteShelf(dialog) => {
                 container = container
-                    .aria_label("删除 Shelf 条目")
+                    .aria_label(tr("删除 Shelf 条目", "Delete Shelf Entry"))
                     .w(px(440.))
                     .child(self.delete_shelf_dialog(dialog, cx));
             }
             Dialog::CloneRepo(form) => {
                 container = container
-                    .aria_label("克隆远程仓库")
+                    .aria_label(tr("克隆远程仓库", "Clone Repository"))
                     .w(px(500.))
                     .child(self.clone_repo_dialog(form, cx));
             }
             Dialog::InitRepo(form) => {
                 container = container
-                    .aria_label("初始化新仓库")
+                    .aria_label(tr("初始化新仓库", "Initialize Repository"))
                     .w(px(480.))
                     .child(self.init_repo_dialog(form, cx));
             }
             Dialog::Remotes(form) => {
                 container = container
-                    .aria_label("管理远端仓库")
+                    .aria_label(tr("管理远端仓库", "Manage Remotes"))
                     .w(px(560.))
                     .child(self.remotes_dialog(form, viewport_height, cx));
             }
             Dialog::Worktrees(form) => {
                 container = container
-                    .aria_label("管理关联工作树")
-                    .w(px(620.))
+                    .aria_label(tr("管理关联工作树", "Manage Worktrees"))
+                    .w((viewport_width - px(48.)).min(px(620.)))
                     .child(self.worktrees_dialog(form, viewport_height, cx));
             }
             Dialog::FileInspect(dialog) => {
                 container = container
                     .aria_label(tr("文件历史与 Blame 归属", "File History & Blame"))
-                    .w(px(1080.))
+                    .w((viewport_width - px(48.)).min(px(1080.)))
                     .max_w(px(1280.))
                     .child(self.file_inspect_dialog(dialog, viewport_height, cx));
             }
             Dialog::CompareRevisions(dialog) => {
                 container = container
-                    .aria_label("修订比较")
-                    .w(px(860.))
+                    .aria_label(tr("修订比较", "Compare Revisions"))
+                    .w((viewport_width - px(48.)).min(px(860.)))
                     .child(self.compare_revisions_dialog(dialog, viewport_height, cx));
             }
             Dialog::Tags(dialog) => {
                 container = container
-                    .aria_label("标签管理与推送")
+                    .aria_label(tr("标签管理与推送", "Manage & Push Tags"))
                     .w(px(560.))
                     .child(self.tags_dialog(dialog, viewport_height, cx));
             }
             Dialog::AdoptNested(form) => {
                 container = container
+                    .key_context("GroupNameDialog")
                     .aria_label(tr("纳管子仓库", "Adopt Nested Repositories"))
                     .w(px(580.))
                     .on_action(cx.listener(|view, _: &Confirm, window, cx| {
@@ -2553,6 +2594,18 @@ impl DesktopView {
                     .aria_label(tr("软件更新", "Software Update"))
                     .w(px(500.))
                     .child(self.app_update_dialog(cx));
+            }
+            Dialog::UnsavedChanges(action) => {
+                container = container
+                    .aria_label(tr("未保存的更改", "Unsaved Changes"))
+                    .w(px(480.))
+                    .child(self.unsaved_changes_dialog(action, cx));
+            }
+            Dialog::ErrorDetail { title, content } => {
+                container = container
+                    .aria_label(title.clone())
+                    .w((viewport_width - px(48.)).min(px(580.)))
+                    .child(self.error_detail_dialog(title, content, viewport_height, cx));
             }
         }
         container

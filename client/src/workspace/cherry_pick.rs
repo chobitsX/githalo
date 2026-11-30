@@ -1,4 +1,7 @@
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+};
 
 use super::{Event, Workspace, daily::Effect};
 use crate::{
@@ -69,8 +72,14 @@ impl Workspace {
         };
         let request = self.next_id();
         self.cherry_pick.state_request = request;
+        self.latest_cherry_pick_state_request
+            .store(request, Ordering::Relaxed);
         self.cherry_pick.loading = true;
-        self.runtime.detail.run(move || {
+        let latest = self.latest_cherry_pick_state_request.clone();
+        self.runtime.prefetch.run(move || {
+            if latest.load(Ordering::Relaxed) != request {
+                return event(CherryPickEvent::State(request, Ok(None)));
+            }
             event(CherryPickEvent::State(
                 request,
                 cherry_pick::read_state(&target),

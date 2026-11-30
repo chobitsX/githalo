@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 use super::{Event, Panel, Workspace, daily::Effect};
 use crate::stash::{
@@ -74,8 +74,19 @@ impl Workspace {
         };
         let request = self.next_id();
         self.stashes.list_request = request;
+        self.latest_stashes_request
+            .store(request, Ordering::Relaxed);
         self.stashes.loading = true;
-        self.runtime.detail.run(move || {
+        let latest = self.latest_stashes_request.clone();
+        let pool = if self.panel == Panel::Stash {
+            &self.runtime.detail
+        } else {
+            &self.runtime.prefetch
+        };
+        pool.run(move || {
+            if latest.load(Ordering::Relaxed) != request {
+                return Event::Stash(Box::new(StashEvent::List(request, Err(String::new()))));
+            }
             Event::Stash(Box::new(StashEvent::List(
                 request,
                 stash::read_stashes(&target),

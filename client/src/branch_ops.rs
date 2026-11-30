@@ -152,6 +152,7 @@ impl BranchSnapshot {
 
 pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> {
     let state = WorktreeState::read(target)?;
+    let remotes = configured_remotes(&state);
     let output = checked(
         state.command().args([
             "for-each-ref",
@@ -201,13 +202,11 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
             });
         } else if let Some(remote_tail) = reference.strip_prefix(REMOTES) {
             let full_short = String::from_utf8_lossy(remote_tail).into_owned();
-            if full_short.ends_with("/HEAD") {
-                continue;
-            }
-            let Some((remote, short_name)) = full_short.split_once('/') else {
+            let Some((remote, short_name)) = split_remote_branch(&full_short, &remotes) else {
                 continue;
             };
-            if short_name.is_empty() {
+            // 仅排除 `<remote>/HEAD` 指针，不误伤名为 `feature/HEAD` 的真实分支。
+            if short_name.is_empty() || short_name == "HEAD" {
                 continue;
             }
             remote_branches.push(RemoteBranch {
@@ -247,6 +246,9 @@ pub fn create_branch(
     start_oid: Option<&str>,
     checkout: bool,
 ) -> Result<(), String> {
+    if name.is_empty() || name.starts_with('-') || name == "@" {
+        return Err("请输入有效的新分支名".into());
+    }
     let state = &snapshot.state;
     state.verify()?;
     let checked_name = checked(
@@ -426,14 +428,15 @@ pub fn delete_branch(
     Ok(())
 }
 
-/// List remote-tracking branches (excluding symbolic `*/HEAD`) as short names like `origin/main`.
+/// List remote-tracking branches (excluding symbolic `<remote>/HEAD`) as short names like `origin/main`.
 pub fn list_remote_branches(target: &WorktreeTarget) -> Result<Vec<String>, String> {
     let state = WorktreeState::read(target)?;
+    let remotes = configured_remotes(&state);
     let output = checked(
         state.command().args([
             "for-each-ref",
             "--sort=refname",
-            "--format=%(refname:short)%00%(symref)%00",
+            "--format=%(refname)%00%(symref)%00",
             "--",
             "refs/remotes/",
         ]),
@@ -451,12 +454,45 @@ pub fn list_remote_branches(target: &WorktreeTarget) -> Result<Vec<String>, Stri
         if !symref.is_empty() || name.is_empty() {
             continue;
         }
-        let short = String::from_utf8_lossy(name).into_owned();
-        if !short.ends_with("/HEAD") {
+        let Some(remote_tail) = name.strip_prefix(REMOTES) else {
+            continue;
+        };
+        let short = String::from_utf8_lossy(remote_tail).into_owned();
+        if let Some((_, branch_name)) = split_remote_branch(&short, &remotes)
+            && !branch_name.is_empty()
+            && branch_name != "HEAD"
+        {
             branches.push(short);
         }
     }
     Ok(branches)
+}
+
+/// 读取已配置的远端名称列表，按字节长度降序排列以支持含 `/` 远端名的最长前缀匹配。
+fn configured_remotes(state: &WorktreeState) -> Vec<String> {
+    let Ok(raw) = checked(state.command().arg("remote"), "无法读取远端列表") else {
+        return Vec::new();
+    };
+    let mut remotes: Vec<String> = String::from_utf8_lossy(&raw)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_owned)
+        .collect();
+    remotes.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    remotes.dedup();
+    remotes
+}
+
+fn split_remote_branch<'a>(full_short: &'a str, remotes: &[String]) -> Option<(&'a str, &'a str)> {
+    for remote in remotes {
+        if let Some(rest) = full_short.strip_prefix(remote.as_str())
+            && let Some(branch) = rest.strip_prefix('/')
+        {
+            return Some((&full_short[..remote.len()], branch));
+        }
+    }
+    full_short.split_once('/')
 }
 
 /// Set or unset the upstream tracking branch for a local branch.
@@ -557,12 +593,21 @@ pub fn delete_remote_branch(
         return Err("远端名称与分支名称不能为空".into());
     }
     let state = WorktreeState::read(target)?;
-    let output =
-        run(state
-            .command()
-            .args(["push", "--", remote, &format!(":refs/heads/{branch}")]))?;
+    let output = run(state.command().args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=30",
+        "push",
+        "--",
+        remote,
+        &format!(":refs/heads/{branch}"),
+    ]))?;
     if !output.status.success() {
-        return Err(operation_failure("无法删除远端分支", &output));
+        return Err(crate::git::redact_urls_in_text(&operation_failure(
+            "无法删除远端分支",
+            &output,
+        )));
     }
     Ok(())
 }

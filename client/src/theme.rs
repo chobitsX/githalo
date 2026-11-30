@@ -6,7 +6,21 @@
 
 #[cfg(target_os = "macos")]
 use std::process::Command;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
+
+/// Cached OS appearance (0 = unset, 1 = Dark, 2 = Light) to avoid spawning `defaults` on every frame.
+static CACHED_SYSTEM_THEME: AtomicU8 = AtomicU8::new(0);
+static SYSTEM_THEME_ENV_ONCE: OnceLock<()> = OnceLock::new();
+
+/// Updates the cached OS appearance (called when GPUI observes an OS appearance change).
+pub fn set_cached_system_theme(mode: ThemeMode) {
+    let encoded = match mode {
+        ThemeMode::Dark => 1,
+        ThemeMode::Light => 2,
+    };
+    CACHED_SYSTEM_THEME.store(encoded, Ordering::Relaxed);
+}
 
 /// Active resolved appearance mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -81,10 +95,12 @@ pub fn apply_preference(preference: ThemePreference) -> ThemeMode {
     mode
 }
 
-/// Detect the operating system appearance as a synchronous baseline.
+/// Detect the operating system appearance using a cached baseline so UI rendering never spawns
+/// a subprocess per frame.
 ///
 /// Honors `GITHALO_THEME=dark|light` when set (useful for testing and screenshots).
-/// On macOS, queries `defaults read -g AppleInterfaceStyle` (`Dark` -> dark, absent -> light).
+/// On macOS, queries `defaults read -g AppleInterfaceStyle` once and caches the result,
+/// which can also be updated live via [`set_cached_system_theme`].
 pub fn detect_system_theme() -> ThemeMode {
     if let Ok(explicit) = std::env::var("GITHALO_THEME")
         && let Some(mode) = parse_theme_hint(&explicit)
@@ -92,14 +108,24 @@ pub fn detect_system_theme() -> ThemeMode {
         return mode;
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        detect_macos_interface_style()
+    match CACHED_SYSTEM_THEME.load(Ordering::Relaxed) {
+        1 => return ThemeMode::Dark,
+        2 => return ThemeMode::Light,
+        _ => {}
     }
 
-    #[cfg(not(target_os = "macos"))]
-    {
-        ThemeMode::Dark
+    let mut detected = ThemeMode::Dark;
+    SYSTEM_THEME_ENV_ONCE.get_or_init(|| {
+        #[cfg(target_os = "macos")]
+        {
+            detected = detect_macos_interface_style();
+        }
+        set_cached_system_theme(detected);
+    });
+    match CACHED_SYSTEM_THEME.load(Ordering::Relaxed) {
+        1 => ThemeMode::Dark,
+        2 => ThemeMode::Light,
+        _ => detected,
     }
 }
 

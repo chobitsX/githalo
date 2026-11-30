@@ -153,7 +153,18 @@ fn workspace_cherry_pick_success_and_conflict_continue_abort_flow() {
     let main_base = commit_file(&root, "shared.txt", "from main\n", "main: edit shared");
 
     h.workspace.dispatch(Action::Reload);
-    h.wait("reload commits", |w| {
+    h.wait("reload current HEAD commits", |w| {
+        !w.history_loading && w.commits.iter().any(|c| c.oid == main_base)
+    });
+    // Default log scope focuses on the current branch (`HEAD`), so commits only on `feat`
+    // appear once the user clears the branch filter to view all branches.
+    assert_eq!(h.workspace.branch_filter.as_deref(), Some("HEAD"));
+    assert!(
+        !h.workspace.commits.iter().any(|c| c.oid == conflict_oid),
+        "default HEAD filter should not list commits only on other branches"
+    );
+    h.workspace.dispatch(Action::SetBranchFilter(None));
+    h.wait("reload all-branch commits", |w| {
         !w.history_loading && w.commits.iter().any(|c| c.oid == conflict_oid)
     });
 

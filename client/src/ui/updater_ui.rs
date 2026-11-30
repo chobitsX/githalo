@@ -882,7 +882,7 @@ impl DesktopView {
                             .child(
                                 text_button("update-install-now", primary_label, true).on_click(
                                     cx.listener(|view, _, window, cx| {
-                                        view.install_prepared_update(window, cx);
+                                        view.request_restart_update(window, cx);
                                     }),
                                 ),
                             ),

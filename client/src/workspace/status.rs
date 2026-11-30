@@ -363,6 +363,9 @@ impl Workspace {
         };
         row.loading = false;
         row.stale = false;
+        if common.is_some() {
+            row.common = common.clone();
+        }
         if std::mem::take(&mut row.read_again) {
             self.start_status(target.id);
             return;
@@ -464,6 +467,8 @@ impl Workspace {
             && row.snapshot.as_ref().and_then(|s| tracking(&s.status))
                 == Some((&config, reference.as_os_str()))
         {
+            let prev_fetch = row.last_fetch;
+            let prev_confirmed = row.confirmed;
             row.last_fetch = row.last_fetch.max(at);
             if let Some((branch, sample)) = comparison
                 && row
@@ -475,8 +480,10 @@ impl Workspace {
             {
                 row.confirmed = Some(sample);
             }
-            row.publish();
-            self.bump_board_version();
+            if row.last_fetch != prev_fetch || row.confirmed != prev_confirmed {
+                row.publish();
+                self.bump_board_version();
+            }
         }
     }
 
@@ -500,10 +507,20 @@ impl Workspace {
             }
         }
 
-        let reuse_active = self
-            .batch_fetch
-            .as_ref()
-            .is_some_and(|tracker| !tracker.cancelling);
+        if let Some(tracker) = self.batch_fetch.as_ref()
+            && tracker.cancelling
+        {
+            self.message = Some(
+                crate::i18n::tr(
+                    "正在取消上一批刷新，请稍候完成后再启动新批次",
+                    "Previous batch fetch is still cancelling; wait for it to settle",
+                )
+                .to_owned(),
+            );
+            return;
+        }
+
+        let reuse_active = self.batch_fetch.is_some();
         let cancel = if reuse_active {
             self.batch_fetch.as_ref().unwrap().cancel.clone()
         } else {
@@ -634,15 +651,27 @@ impl Workspace {
 
     /// 对单个仓库执行全量远端获取（拉取所有远端分支与标签，并清理远端已删除分支）。
     pub(super) fn start_fetch_all(&mut self, id: WorktreeId) {
-        let common = self.repo(id).and_then(|row| row.common.as_ref());
+        let common = self.repo(id).and_then(|row| row.common.as_ref()).cloned();
         if self.writes.iter().any(|(other, write)| {
             write.running()
                 && (*other == id
                     || common.is_some()
-                        && self.repo(*other).and_then(|r| r.common.as_ref()) == common)
+                        && self.repo(*other).and_then(|r| r.common.as_ref()) == common.as_ref())
         }) {
             if self.selected == Some(id) {
                 self.message = Some("当前仓库的写操作结束后可再次获取".into());
+            }
+            return;
+        }
+        // Prevent concurrent `git fetch --prune` across linked worktrees sharing a common Git dir.
+        if let Some(ref common_dir) = common
+            && self
+                .repos
+                .iter()
+                .any(|r| r.target.id != id && r.fetching && r.common.as_ref() == Some(common_dir))
+        {
+            if self.selected == Some(id) {
+                self.message = Some("同仓库的关联工作树正在获取远端引用，请稍候".into());
             }
             return;
         }
@@ -673,16 +702,37 @@ impl Workspace {
     }
 
     fn start_fetch_inner(&mut self, id: WorktreeId, cancel: Option<Arc<AtomicBool>>) -> bool {
-        let common = self.repo(id).and_then(|row| row.common.as_ref());
+        let common = self.repo(id).and_then(|row| row.common.as_ref()).cloned();
+        let target_tracking = self
+            .repo(id)
+            .and_then(|row| row.snapshot.as_ref())
+            .and_then(|s| tracking(&s.status))
+            .map(|(c, r)| (c.clone(), r.to_owned()));
         if self.writes.iter().any(|(other, write)| {
             write.running()
                 && (*other == id
                     || common.is_some()
-                        && self.repo(*other).and_then(|r| r.common.as_ref()) == common)
+                        && self.repo(*other).and_then(|r| r.common.as_ref()) == common.as_ref())
         }) {
             if self.selected == Some(id) {
                 self.message = Some("当前仓库的写操作结束后可再次刷新".into());
             }
+            return false;
+        }
+        // Avoid concurrent fetches writing the exact same remote-tracking ref in a shared common_dir.
+        if let Some(ref common_dir) = common
+            && self.repos.iter().any(|r| {
+                r.target.id != id
+                    && r.fetching
+                    && r.common.as_ref() == Some(common_dir)
+                    && (target_tracking.is_none()
+                        || r.snapshot
+                            .as_ref()
+                            .and_then(|s| tracking(&s.status))
+                            .map(|(c, rf)| (c.clone(), rf.to_owned()))
+                            == target_tracking)
+            })
+        {
             return false;
         }
         let Some(row) = self.repo_mut(id) else {

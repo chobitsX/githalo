@@ -467,3 +467,66 @@ fn workspace_merge_conflict_and_tag_flow() {
         "resolved\n"
     );
 }
+
+#[test]
+fn squash_merge_conflict_detect_commit_and_abort() {
+    let setup = |dir: &tempfile::TempDir, name: &str| {
+        let (target, root) = init_repo(dir, name);
+        commit_file(&root, "shared.txt", "base\n", "base");
+        git(&root, &["switch", "-c", "feat"]);
+        commit_file(&root, "shared.txt", "feat-1\n", "feat step 1");
+        commit_file(&root, "extra.txt", "extra\n", "feat step 2");
+        git(&root, &["switch", "main"]);
+        commit_file(&root, "shared.txt", "main-1\n", "main edit");
+        let main_before = git(&root, &["rev-parse", "HEAD"]);
+        (target, root, main_before)
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Squash merge 冲突 -> 被 read_state 识别 -> 解决后完成单父提交
+    let (target1, root1, _) = setup(&dir, "squash-commit");
+    let preview1 = merge_ops::preview(&target1, OsStr::new("refs/heads/feat")).unwrap();
+    let outcome1 = merge_ops::execute(&preview1, MergeMode::Squash).unwrap();
+    assert!(
+        matches!(outcome1, MergeOutcome::Stopped { .. }),
+        "expected Stopped on squash conflict, got {outcome1:?}"
+    );
+    let status1 = merge_ops::read_state(&target1)
+        .unwrap()
+        .expect("squash conflict must be detected by read_state");
+    assert!(status1.is_squash());
+    assert_eq!(status1.conflicts(), &[PathBuf::from("shared.txt")]);
+
+    fs::write(root1.join("shared.txt"), "main-1\nfeat-1\n").unwrap();
+    merge_ops::mark_resolved(&status1, Path::new("shared.txt")).unwrap();
+    let ready1 = merge_ops::read_state(&target1).unwrap().unwrap();
+    assert!(ready1.conflicts().is_empty());
+    let oid1 = merge_ops::commit_merge(&ready1, Some("squash: combine feat")).unwrap();
+    assert_eq!(merge_ops::read_state(&target1).unwrap(), None);
+    // Squash 提交必须是单父提交（不是双父 merge commit）
+    let parents = git(&root1, &["rev-list", "--parents", "-n", "1", &oid1]);
+    assert_eq!(parents.split_whitespace().count(), 2, "parents={parents}");
+    assert_eq!(
+        git(&root1, &["log", "-1", "--format=%s"]),
+        "squash: combine feat"
+    );
+
+    // 2. Squash merge 冲突 -> Abort 清理工作树与 SQUASH_MSG 状态
+    let (target2, root2, main_before) = setup(&dir, "squash-abort");
+    let preview2 = merge_ops::preview(&target2, OsStr::new("refs/heads/feat")).unwrap();
+    let outcome2 = merge_ops::execute(&preview2, MergeMode::Squash).unwrap();
+    assert!(matches!(outcome2, MergeOutcome::Stopped { .. }));
+    let status2 = merge_ops::read_state(&target2).unwrap().unwrap();
+    let MergeAbortOutcome::Aborted {
+        head_oid: aborted_head,
+    } = merge_ops::abort_merge(&status2).unwrap();
+    assert_eq!(aborted_head, main_before);
+    assert_eq!(merge_ops::read_state(&target2).unwrap(), None);
+    assert!(!root2.join(".git/SQUASH_MSG").exists());
+    assert_eq!(
+        fs::read_to_string(root2.join("shared.txt")).unwrap(),
+        "main-1\n"
+    );
+    assert!(git(&root2, &["status", "--porcelain"]).is_empty());
+}

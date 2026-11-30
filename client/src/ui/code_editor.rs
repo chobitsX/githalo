@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use githalo::project_files::{
     GutterDiffHunk, GutterDiffKind, GutterDiffMap, rollback_hunk_in_text,
@@ -179,7 +179,11 @@ const CODE_RIGHT_PADDING: f32 = 28.0;
 const BLAME_COL_WIDTH: f32 = 196.0;
 const MARKER_COL_WIDTH: f32 = 9.0;
 const MAX_UNDO_STEPS: usize = 200;
+const MAX_UNDO_BYTES: usize = 24 * 1024 * 1024;
+const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(450);
 const MAX_EXACT_WRAP_LINES: usize = 2_500;
+/// 传给 CoreText / text_system 塑形的单行字节上限，防止超长压缩单行（如 500 KiB JSON）阻塞主线程。
+const MAX_SHAPED_LINE_BYTES: usize = 8 * 1024;
 
 #[derive(Clone)]
 struct UndoSnapshot {
@@ -233,6 +237,7 @@ struct EditorLayout {
 struct WrapHeightCache {
     version: u64,
     wrap_width_px: i32,
+    font_size_tenths: i32,
     line_tops: Vec<Pixels>,
     line_heights: Vec<Pixels>,
     total_height: Pixels,
@@ -246,6 +251,7 @@ pub(super) struct CodeEditor {
     indent_spaces: usize,
     text: String,
     original_text: String,
+    dirty: bool,
     base_revision: u64,
     text_version: u64,
     line_starts: Vec<usize>,
@@ -257,7 +263,10 @@ pub(super) struct CodeEditor {
     marked: Option<Range<usize>>,
     preferred_x: Option<Pixels>,
     undo_stack: Vec<UndoSnapshot>,
+    undo_bytes: usize,
     redo_stack: Vec<UndoSnapshot>,
+    redo_bytes: usize,
+    last_typing_undo: Option<(Instant, usize)>,
     gutter_diff: GutterDiffMap,
     inline_blame: Option<Vec<BlameLine>>,
     inline_blame_loading: bool,
@@ -300,6 +309,7 @@ impl CodeEditor {
             indent_spaces,
             original_text: normalized.clone(),
             text: normalized,
+            dirty: false,
             base_revision: revision,
             text_version: 1,
             line_starts,
@@ -311,7 +321,10 @@ impl CodeEditor {
             marked: None,
             preferred_x: None,
             undo_stack: Vec::new(),
+            undo_bytes: 0,
             redo_stack: Vec::new(),
+            redo_bytes: 0,
+            last_typing_undo: None,
             gutter_diff: GutterDiffMap::default(),
             inline_blame: None,
             inline_blame_loading: false,
@@ -349,10 +362,12 @@ impl CodeEditor {
     ) {
         let uses_crlf = raw_content.contains("\r\n");
         let normalized = normalize_newlines(raw_content);
+        // 必须在更新 `original_text` 之前判定原缓冲是否已有未保存改动，防止外部刷新误判为脏。
+        let replace_text = should_replace_on_external_sync(self.is_dirty(), force_replace);
         self.base_revision = revision;
         self.uses_crlf = uses_crlf;
         self.original_text = normalized.clone();
-        if force_replace || !self.is_dirty() {
+        if replace_text {
             if self.text != normalized {
                 self.text = normalized;
                 self.anchor = self.anchor.min(self.text.len());
@@ -363,15 +378,20 @@ impl CodeEditor {
             }
             if force_replace {
                 self.undo_stack.clear();
+                self.undo_bytes = 0;
                 self.redo_stack.clear();
+                self.redo_bytes = 0;
+                self.last_typing_undo = None;
             }
         }
+        self.refresh_dirty();
         cx.notify();
     }
 
     pub(super) fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
         if self.read_only != read_only {
             self.read_only = read_only;
+            self.refresh_dirty();
             cx.notify();
         }
     }
@@ -381,7 +401,11 @@ impl CodeEditor {
     }
 
     pub(super) fn is_dirty(&self) -> bool {
-        !self.read_only && self.text != self.original_text
+        !self.read_only && self.dirty
+    }
+
+    fn refresh_dirty(&mut self) {
+        self.dirty = !self.read_only && self.text != self.original_text;
     }
 
     pub(super) fn text_for_save(&self) -> String {
@@ -446,9 +470,11 @@ impl CodeEditor {
         loading: bool,
         cx: &mut Context<Self>,
     ) {
-        self.inline_blame = lines;
-        self.inline_blame_loading = loading;
-        cx.notify();
+        if self.inline_blame != lines || self.inline_blame_loading != loading {
+            self.inline_blame = lines;
+            self.inline_blame_loading = loading;
+            cx.notify();
+        }
     }
 
     pub(super) fn soft_wrap(&self) -> bool {
@@ -730,19 +756,28 @@ impl CodeEditor {
     }
 
     /// Run `syntect` full-document highlighting off the UI thread with optional debounce during
-    /// rapid typing. Stale jobs are discarded by generation/version check when applying back.
+    /// rapid typing. Delays cloning the document buffer until after the debounce timer so rapid
+    /// keystrokes never allocate repeated megabyte copies on the UI thread.
     fn schedule_highlight(&mut self, debounce: bool, cx: &mut Context<Self>) {
         self.highlight_generation = self.highlight_generation.wrapping_add(1);
         let generation = self.highlight_generation;
         let version = self.text_version;
-        let path = self.path.clone();
-        let text = self.text.clone();
         let light = githalo::theme::is_light();
         let executor = cx.background_executor().clone();
         self.highlight_task = Some(cx.spawn(async move |entity, cx| {
             if debounce {
                 executor.timer(Duration::from_millis(40)).await;
             }
+            let payload = entity
+                .read_with(cx, |editor, _| {
+                    (editor.highlight_generation == generation && editor.text_version == version)
+                        .then(|| (editor.path.clone(), editor.text.clone()))
+                })
+                .ok()
+                .flatten();
+            let Some((path, text)) = payload else {
+                return;
+            };
             let spans = executor
                 .spawn(async move { syntax::highlight_document_for_theme(&path, &text, light) })
                 .await;
@@ -758,6 +793,7 @@ impl CodeEditor {
     fn rebuild_text_caches(&mut self, debounce_highlight: bool, cx: &mut Context<Self>) {
         let prev_line_count = self.line_starts.len();
         self.text_version = self.text_version.wrapping_add(1);
+        self.refresh_dirty();
         self.line_starts = compute_line_starts(&self.text);
         if !self.highlights.is_empty() {
             let caret_line = self.line_index_at(self.caret.min(self.text.len()));
@@ -784,16 +820,41 @@ impl CodeEditor {
     }
 
     fn push_undo(&mut self) {
+        self.push_undo_maybe_coalesce(None);
+    }
+
+    fn push_undo_maybe_coalesce(&mut self, coalesce_caret: Option<usize>) {
+        let now = Instant::now();
+        if let Some(pos) = coalesce_caret
+            && let Some((last_time, last_pos)) = self.last_typing_undo
+            && now.duration_since(last_time) <= UNDO_COALESCE_WINDOW
+            && !self.undo_stack.is_empty()
+            && (pos == last_pos
+                || pos == last_pos.saturating_add(1)
+                || pos.saturating_add(1) == last_pos)
+        {
+            self.last_typing_undo = Some((now, pos));
+            self.redo_stack.clear();
+            self.redo_bytes = 0;
+            return;
+        }
         let snap = UndoSnapshot {
             text: self.text.clone(),
             anchor: self.anchor,
             caret: self.caret,
         };
-        if self.undo_stack.len() >= MAX_UNDO_STEPS {
-            self.undo_stack.remove(0);
-        }
+        let bytes = snap.text.len();
+        self.undo_bytes = self.undo_bytes.saturating_add(bytes);
         self.undo_stack.push(snap);
+        while self.undo_stack.len() > 1
+            && (self.undo_stack.len() > MAX_UNDO_STEPS || self.undo_bytes > MAX_UNDO_BYTES)
+        {
+            let removed = self.undo_stack.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(removed.text.len());
+        }
         self.redo_stack.clear();
+        self.redo_bytes = 0;
+        self.last_typing_undo = coalesce_caret.map(|pos| (now, pos));
     }
 
     fn undo(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -803,11 +864,21 @@ impl CodeEditor {
         let Some(prev) = self.undo_stack.pop() else {
             return;
         };
-        self.redo_stack.push(UndoSnapshot {
+        self.undo_bytes = self.undo_bytes.saturating_sub(prev.text.len());
+        self.last_typing_undo = None;
+        let redo_snap = UndoSnapshot {
             text: self.text.clone(),
             anchor: self.anchor,
             caret: self.caret,
-        });
+        };
+        self.redo_bytes = self.redo_bytes.saturating_add(redo_snap.text.len());
+        self.redo_stack.push(redo_snap);
+        while self.redo_stack.len() > 1
+            && (self.redo_stack.len() > MAX_UNDO_STEPS || self.redo_bytes > MAX_UNDO_BYTES)
+        {
+            let removed = self.redo_stack.remove(0);
+            self.redo_bytes = self.redo_bytes.saturating_sub(removed.text.len());
+        }
         self.text = prev.text;
         self.anchor = prev.anchor.min(self.text.len());
         self.caret = prev.caret.min(self.text.len());
@@ -825,11 +896,21 @@ impl CodeEditor {
         let Some(next) = self.redo_stack.pop() else {
             return;
         };
-        self.undo_stack.push(UndoSnapshot {
+        self.redo_bytes = self.redo_bytes.saturating_sub(next.text.len());
+        self.last_typing_undo = None;
+        let undo_snap = UndoSnapshot {
             text: self.text.clone(),
             anchor: self.anchor,
             caret: self.caret,
-        });
+        };
+        self.undo_bytes = self.undo_bytes.saturating_add(undo_snap.text.len());
+        self.undo_stack.push(undo_snap);
+        while self.undo_stack.len() > 1
+            && (self.undo_stack.len() > MAX_UNDO_STEPS || self.undo_bytes > MAX_UNDO_BYTES)
+        {
+            let removed = self.undo_stack.remove(0);
+            self.undo_bytes = self.undo_bytes.saturating_sub(removed.text.len());
+        }
         self.text = next.text;
         self.anchor = next.anchor.min(self.text.len());
         self.caret = next.caret.min(self.text.len());
@@ -1065,12 +1146,27 @@ impl CodeEditor {
             .clamp(0, self.line_starts.len().saturating_sub(1) as isize)
             as usize;
         let target_range = self.line_byte_range(target_line);
-        let target_text = &self.text[target_range.clone()];
-        let target_byte = target_range.start
-            + target_text
-                .char_indices()
-                .nth(col_chars)
-                .map_or(target_text.len(), |(i, _)| i);
+        let target_byte = desired_x
+            .and_then(|x| {
+                let layout = self.layout.as_ref()?;
+                let rl = layout
+                    .visible_lines
+                    .iter()
+                    .find(|l| l.line_idx == target_line)?;
+                let idx = rl
+                    .shaped
+                    .closest_index_for_position(point(x, px(0.)), px(LINE_HEIGHT))
+                    .unwrap_or_else(|i| i);
+                Some((rl.byte_start + idx).min(target_range.end))
+            })
+            .unwrap_or_else(|| {
+                let target_text = &self.text[target_range.clone()];
+                target_range.start
+                    + target_text
+                        .char_indices()
+                        .nth(col_chars)
+                        .map_or(target_text.len(), |(i, _)| i)
+            });
         self.move_caret(target_byte, extend, false, window, cx);
     }
 
@@ -1273,10 +1369,15 @@ impl CodeEditor {
         if !self.soft_wrap {
             return;
         }
+        let style = window.text_style();
+        let font = style.font();
+        let font_size = style.font_size.to_pixels(window.rem_size());
+        let font_size_tenths = (f32::from(font_size) * 10.0).round() as i32;
         let width_px = f32::from(wrap_width).round() as i32;
         if let Some(cache) = &self.wrap_cache
             && cache.version == self.text_version
             && cache.wrap_width_px == width_px
+            && cache.font_size_tenths == font_size_tenths
         {
             return;
         }
@@ -1285,16 +1386,13 @@ impl CodeEditor {
         let mut line_heights = Vec::with_capacity(self.line_starts.len());
         let mut top = px(TOP_PADDING);
 
-        let style = window.text_style();
-        let font = style.font();
-        let font_size = style.font_size.to_pixels(window.rem_size());
         let exact = self.line_starts.len() <= MAX_EXACT_WRAP_LINES;
         let chars_per_row = ((f32::from(wrap_width) / 7.3).floor() as usize).max(16);
 
         for line_idx in 0..self.line_starts.len() {
             line_tops.push(top);
             let range = self.line_byte_range(line_idx);
-            let line_str = &self.text[range];
+            let line_str = clamp_shaped_line(&self.text[range]);
             let h = if line_str.is_empty() {
                 line_h
             } else if exact {
@@ -1329,6 +1427,7 @@ impl CodeEditor {
         self.wrap_cache = Some(WrapHeightCache {
             version: self.text_version,
             wrap_width_px: width_px,
+            font_size_tenths,
             line_tops,
             line_heights,
             total_height: top + px(LINE_HEIGHT * 2.0),
@@ -1421,6 +1520,7 @@ impl CodeEditor {
 
         let mut runs = Vec::with_capacity(cuts.len().saturating_sub(1));
         let mut span_cursor = 0usize;
+        let mut match_cursor = 0usize;
         for win in cuts.windows(2) {
             let (a, b) = (win[0], win[1]);
             if a >= b {
@@ -1440,12 +1540,15 @@ impl CodeEditor {
                 bold = span.bold;
                 italic = span.italic;
             }
+            while match_cursor < line_matches.len() && line_matches[match_cursor].0.end <= a {
+                match_cursor += 1;
+            }
             let in_sel = sel_local
                 .as_ref()
                 .is_some_and(|r| r.start <= a && b <= r.end);
             let match_hit = line_matches
-                .iter()
-                .find(|(r, _)| r.start <= a && b <= r.end)
+                .get(match_cursor)
+                .filter(|(r, _)| r.start <= a && b <= r.end)
                 .map(|(_, active)| *active);
             let in_mark = mark_local
                 .as_ref()
@@ -1591,7 +1694,7 @@ impl CodeEditor {
         let mut max_line_width = px(0.);
         for line_idx in first_line..last_line {
             let range = self.line_byte_range(line_idx);
-            let line_str = &self.text[range.clone()];
+            let line_str = clamp_shaped_line(&self.text[range.clone()]);
             let top = self.line_top(line_idx);
             let runs = self.build_line_runs(line_idx, line_str, range.start, focused, &base_font);
             if let Ok(mut shaped_vec) = window.text_system().shape_text(
@@ -2078,7 +2181,11 @@ impl EntityInputHandler for CodeEditor {
             .or_else(|| self.marked.take())
             .unwrap_or_else(|| self.selection());
         let normalized = normalize_newlines(text);
-        self.push_undo();
+        let is_single_char_edit =
+            !normalized.contains('\n') && normalized.chars().count() <= 1 && target.len() <= 4;
+        self.push_undo_maybe_coalesce(
+            is_single_char_edit.then_some(target.start + normalized.len()),
+        );
         self.text.replace_range(target.clone(), &normalized);
         self.anchor = target.start + normalized.len();
         self.caret = self.anchor;
@@ -2616,6 +2723,17 @@ impl Render for CodeEditor {
     }
 }
 
+fn clamp_shaped_line(line: &str) -> &str {
+    if line.len() <= MAX_SHAPED_LINE_BYTES {
+        return line;
+    }
+    let mut end = MAX_SHAPED_LINE_BYTES;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
+}
+
 fn normalize_newlines(s: &str) -> String {
     if s.contains('\r') {
         s.replace("\r\n", "\n").replace('\r', "\n")
@@ -2831,6 +2949,10 @@ fn blame_age_color(oid: &str, date: &str) -> u32 {
     palette[hash % palette.len()]
 }
 
+fn should_replace_on_external_sync(was_dirty: bool, force_replace: bool) -> bool {
+    force_replace || !was_dirty
+}
+
 fn truncate_chars(s: &str, max_chars: usize) -> String {
     let count = s.chars().count();
     if count <= max_chars {
@@ -2895,5 +3017,44 @@ mod tests {
         );
         assert_eq!(detect_indent_spaces(Path::new("empty.ts"), ""), 2);
         assert_eq!(detect_indent_spaces(Path::new("empty.rs"), ""), 4);
+    }
+
+    #[test]
+    fn sync_saved_revision_external_refresh_decision_never_false_dirties() {
+        // 模拟：缓冲原本未修改（text == original），磁盘被外部更新为 new_text
+        let mut text = "v1\n".to_owned();
+        let mut original = "v1\n".to_owned();
+        let disk_v2 = "v2\n".to_owned();
+
+        let was_dirty = text != original;
+        assert!(!was_dirty);
+        let replace = should_replace_on_external_sync(was_dirty, false);
+        assert!(replace);
+        original = disk_v2.clone();
+        if replace {
+            text = disk_v2.clone();
+        }
+        assert_eq!(text, "v2\n");
+        assert_eq!(
+            text, original,
+            "external refresh on clean buffer must stay clean"
+        );
+
+        // 模拟：用户已有本地未保存修改，普通外部刷新应保留用户输入且继续标脏
+        text = "user-edit\n".to_owned();
+        let disk_v3 = "v3\n".to_owned();
+        let was_dirty = text != original;
+        assert!(was_dirty);
+        let replace = should_replace_on_external_sync(was_dirty, false);
+        assert!(!replace);
+        original = disk_v3.clone();
+        assert_eq!(text, "user-edit\n");
+        assert_ne!(text, original);
+
+        // 强制重载（force_replace = true）应覆盖为磁盘内容并恢复干净
+        let replace_force = should_replace_on_external_sync(true, true);
+        assert!(replace_force);
+        text = disk_v3;
+        assert_eq!(text, original);
     }
 }

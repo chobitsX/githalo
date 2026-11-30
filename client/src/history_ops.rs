@@ -7,7 +7,6 @@ use std::{
     io::{Read, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use crate::{
@@ -682,11 +681,21 @@ pub fn push_tag(target: &WorktreeTarget, remote: &str, name: &str) -> Result<(),
         "无法读取目标远端",
     )?;
     let refspec = format!("{full_ref}:{full_ref}");
-    let output = run(checkout
-        .write_command()
-        .args(["push", "--", remote, &refspec]))?;
+    let output = run(checkout.write_command().args([
+        "-c",
+        "http.lowSpeedLimit=1000",
+        "-c",
+        "http.lowSpeedTime=30",
+        "push",
+        "--",
+        remote,
+        &refspec,
+    ]))?;
     if !output.status.success() {
-        return Err(operation_failure("推送标签失败", &output));
+        return Err(git::redact_urls_in_text(&operation_failure(
+            "推送标签失败",
+            &output,
+        )));
     }
     Ok(())
 }
@@ -720,7 +729,7 @@ impl Checkout {
         let mut cmd = self.command();
         cmd.env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
-            .args(["-c", "core.editor=true"]);
+            .args(["-c", "core.editor=true", "-c", "submodule.recurse=false"]);
         cmd
     }
 
@@ -812,10 +821,19 @@ impl Checkout {
             ]),
             "无法检查工作区修改",
         )?;
-        Ok(output
-            .split(|&b| b == 0)
-            .filter(|row| !row.is_empty())
-            .count())
+        let mut count = 0usize;
+        let mut iter = output.split(|&b| b == 0);
+        while let Some(row) = iter.next() {
+            if row.is_empty() {
+                continue;
+            }
+            count += 1;
+            // `porcelain=v1 -z` 对重命名/复制条目紧随其后输出源路径作为第二条 NUL 记录，须跳过以免重复计数。
+            if row.len() >= 3 && matches!(row[0], b'R' | b'C') {
+                let _ = iter.next();
+            }
+        }
+        Ok(count)
     }
 
     fn is_cached_empty(&self, head: &ChangesHead) -> Result<bool, String> {
@@ -890,21 +908,7 @@ fn verify_revert_status(checkout: &Checkout, status: &RevertStatus) -> Result<()
 }
 
 fn has_conflict_markers(path: &Path) -> Result<bool, String> {
-    let bytes = fs::read(path).map_err(|e| format!("无法读取文件 {}（{e}）", path.display()))?;
-    let mut saw_start = false;
-    let mut saw_end = false;
-    for line in bytes.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.starts_with(b"<<<<<<< ") || line == b"<<<<<<<" {
-            saw_start = true;
-        } else if line.starts_with(b">>>>>>> ") || line == b">>>>>>>" {
-            saw_end = true;
-        }
-        if saw_start && saw_end {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    crate::conflict_ops::has_conflict_markers_file(path)
 }
 
 fn join_paths(paths: &[PathBuf]) -> String {
@@ -1026,7 +1030,15 @@ pub fn apply_commit_file_changes(
     }
     let checkout = Checkout::read(target)?;
     checkout.ensure_idle()?;
-    let patch = history::build_files_patch(&target.root, oids, files, true, explicit_parent)?;
+    // 反向还原多个非连续提交时须按 newest -> oldest 逆序生成补丁，避免后一条提交修改同一行时 `--reverse` 失败。
+    let patch = history::build_files_patch_ordered(
+        &target.root,
+        oids,
+        files,
+        true,
+        explicit_parent,
+        reverse,
+    )?;
     if patch.trim().is_empty() {
         return Err("所选文件在此次提交中没有可应用的补丁差异".into());
     }
@@ -1150,16 +1162,6 @@ pub fn checkout_files_from_revision(
     Ok(summary)
 }
 
-static TEMP_INDEX_SEQ: AtomicU64 = AtomicU64::new(1);
-
-struct TempIndexGuard(PathBuf);
-
-impl Drop for TempIndexGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
-    }
-}
-
 struct RawCommitMeta {
     tree_oid: String,
     author_name: String,
@@ -1172,10 +1174,12 @@ struct RawCommitMeta {
 }
 
 fn read_raw_commit_meta(checkout: &Checkout, oid: &str) -> Result<RawCommitMeta, String> {
+    // 必须传 `-z` 并去除尾随 `\0`，否则 `git log` 会在 `%B` 后额外追加 `\n`，导致多次历史改写累积空行。
     let data = checked(
         checkout.command().args([
             "log",
             "-1",
+            "-z",
             "--no-show-signature",
             "--no-color",
             "--date=raw",
@@ -1185,7 +1189,8 @@ fn read_raw_commit_meta(checkout: &Checkout, oid: &str) -> Result<RawCommitMeta,
         ]),
         "无法读取提交元数据",
     )?;
-    let mut parts = data.splitn(8, |&b| b == 0);
+    let stripped = data.strip_suffix(b"\0").unwrap_or(&data);
+    let mut parts = stripped.splitn(8, |&b| b == 0);
     let mut next_str = || -> Result<String, String> {
         let bytes = parts.next().ok_or("提交元数据不完整")?;
         Ok(String::from_utf8_lossy(bytes).into_owned())
@@ -1261,54 +1266,57 @@ fn build_tree_without_selected_changes(
     parent_oid: Option<&str>,
     affected_paths: &[PathBuf],
 ) -> Result<String, String> {
-    let seq = TEMP_INDEX_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_index = std::env::temp_dir().join(format!(
-        "githalo-tree-split-{}-{seq}.idx",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&tmp_index);
-    let _guard = TempIndexGuard(tmp_index.clone());
+    // 将临时索引创建在 `git_dir` 内部并关闭 `core.splitIndex`，避免跨文件系统或启用 splitIndex 时异常。
+    let tmp_dir = tempfile::tempdir_in(&checkout.identity.git_dir)
+        .map_err(|e| format!("无法准备临时索引目录（{e}）"))?;
+    let tmp_index = tmp_dir.path().join("split.idx");
 
-    let read_out = run(checkout
-        .write_command()
-        .env("GIT_INDEX_FILE", &tmp_index)
-        .args(["read-tree", commit_oid]))?;
+    let index_cmd = || {
+        let mut cmd = checkout.write_command();
+        cmd.env("GIT_INDEX_FILE", &tmp_index)
+            .args(["-c", "core.splitIndex=false"]);
+        cmd
+    };
+
+    let read_out = run(index_cmd().args(["read-tree", commit_oid]))?;
     if !read_out.status.success() {
         return Err(operation_failure("无法载入提交树到临时索引", &read_out));
     }
 
     let mut index_info_lines = Vec::new();
-    let mut to_remove = Vec::new();
+    let mut to_remove_set: BTreeSet<OsString> = BTreeSet::new();
 
     for path in affected_paths {
-        // Guard against submodule gitlink entries in either commit or parent.
-        for check_rev in [Some(commit_oid), parent_oid].into_iter().flatten() {
-            let ls = checked(
-                checkout
-                    .command()
-                    .args(["ls-tree", "--full-tree", "-z", check_rev, "--"])
-                    .arg(path),
-                "无法读取提交树条目",
-            )?;
-            if !ls.is_empty() && ls.starts_with(b"160000 ") {
+        // 使用 `-r -z` 递归读取条目，既拦截深层 submodule，又完整支持文件/目录（D/F）互换替换。
+        let commit_ls = checked(
+            checkout
+                .command()
+                .args(["ls-tree", "--full-tree", "-r", "-z", commit_oid, "--"])
+                .arg(path),
+            "无法读取提交树条目",
+        )?;
+        for entry in commit_ls.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+            if entry.starts_with(b"160000 ") {
                 return Err("暂不支持拆分或丢弃子模块（submodule）条目的变更".into());
             }
+            let (_, entry_path) = git::split_at_byte(entry, b'\t').ok_or("提交树条目格式无效")?;
+            to_remove_set.insert(os_string(entry_path)?);
         }
 
         if let Some(parent) = parent_oid {
-            let ls = checked(
+            let parent_ls = checked(
                 checkout
                     .command()
-                    .args(["ls-tree", "--full-tree", "-z", parent, "--"])
+                    .args(["ls-tree", "--full-tree", "-r", "-z", parent, "--"])
                     .arg(path),
                 "无法读取父提交树条目",
             )?;
-            let entry = ls.strip_suffix(b"\0").unwrap_or(&ls);
-            if entry.is_empty() {
-                to_remove.push(path.clone());
-            } else {
+            for entry in parent_ls.split(|&b| b == 0).filter(|e| !e.is_empty()) {
+                if entry.starts_with(b"160000 ") {
+                    return Err("暂不支持拆分或丢弃子模块（submodule）条目的变更".into());
+                }
                 // `ls-tree` outputs `<mode> <type> <object>\t<path>`.
-                // `update-index --index-info` accepts `<mode> <object>\t<path>\n` (or `-z`).
+                // `update-index -z --index-info` accepts `<mode> <object>\t<path>\0`.
                 let (header, entry_path) =
                     git::split_at_byte(entry, b'\t').ok_or("父提交树条目格式无效")?;
                 let mut fields = header.split(|&b| b == b' ');
@@ -1322,16 +1330,14 @@ fn build_tree_without_selected_changes(
                 index_info_lines.extend_from_slice(entry_path);
                 index_info_lines.push(0);
             }
-        } else {
-            to_remove.push(path.clone());
         }
     }
 
-    if !to_remove.is_empty() {
-        let mut cmd = checkout.write_command();
-        cmd.env("GIT_INDEX_FILE", &tmp_index)
-            .args(["update-index", "--force-remove", "--"]);
-        for path in &to_remove {
+    // 先移除 commit_oid 下的全部受影响路径（解决 D/F 冲突），再按 parent_oid 写回原条目。
+    if !to_remove_set.is_empty() {
+        let mut cmd = index_cmd();
+        cmd.args(["update-index", "--force-remove", "--"]);
+        for path in &to_remove_set {
             cmd.arg(path);
         }
         let out = run(&mut cmd)?;
@@ -1341,9 +1347,8 @@ fn build_tree_without_selected_changes(
     }
 
     if !index_info_lines.is_empty() {
-        let mut cmd = checkout.write_command();
-        cmd.env("GIT_INDEX_FILE", &tmp_index)
-            .args(["update-index", "-z", "--index-info"]);
+        let mut cmd = index_cmd();
+        cmd.args(["update-index", "-z", "--index-info"]);
         let out = run_piped(&mut cmd, &index_info_lines)?;
         if !out.status.success() {
             return Err(operation_failure(
@@ -1353,10 +1358,7 @@ fn build_tree_without_selected_changes(
         }
     }
 
-    let write_out = run(checkout
-        .write_command()
-        .env("GIT_INDEX_FILE", &tmp_index)
-        .arg("write-tree"))?;
+    let write_out = run(index_cmd().arg("write-tree"))?;
     if !write_out.status.success() {
         return Err(operation_failure("无法写出拆分后的提交树", &write_out));
     }

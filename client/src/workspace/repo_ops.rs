@@ -1,4 +1,8 @@
-use std::{ffi::OsString, path::PathBuf, sync::Arc};
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+};
 
 use super::{Event, Workspace, daily::Effect};
 use crate::{
@@ -368,6 +372,18 @@ pub struct RepoOpsState {
     compare_diff_request: u64,
 }
 
+impl RepoOpsState {
+    /// Resets per-worktree operation state when switching repositories while preserving any
+    /// global `Clone` / `Init` / `AddLinkedWorktree` admin operation still running in flight.
+    pub(super) fn reset_for_worktree_switch(&mut self) {
+        let admin_busy = self.admin_busy;
+        let admin_request = self.admin_request;
+        *self = Self::default();
+        self.admin_busy = admin_busy;
+        self.admin_request = admin_request;
+    }
+}
+
 pub(super) struct RepoOpStates {
     merge: Result<Option<MergeStatus>, String>,
     revert: Result<Option<RevertStatus>, String>,
@@ -386,6 +402,7 @@ pub(super) enum RepoOpEvent {
     AdminCreated {
         serial: u64,
         group: Option<super::GroupId>,
+        register: bool,
         result: Result<(PathBuf, String), String>,
     },
     FileInspect(u64, Result<Box<FileInspectData>, String>),
@@ -407,8 +424,21 @@ impl Workspace {
         };
         let request = self.next_id();
         self.repo_ops.state_request = request;
+        self.latest_repo_op_states_request
+            .store(request, Ordering::Relaxed);
         self.repo_ops.loading = true;
-        self.runtime.detail.run(move || {
+        let latest = self.latest_repo_op_states_request.clone();
+        self.runtime.prefetch.run(move || {
+            if latest.load(Ordering::Relaxed) != request {
+                return event(RepoOpEvent::States(
+                    request,
+                    Box::new(RepoOpStates {
+                        merge: Ok(None),
+                        revert: Ok(None),
+                        rebase: Ok(None),
+                    }),
+                ));
+            }
             let merge = merge_ops::read_state(&target);
             let revert = history_ops::read_revert_state(&target);
             let rebase = rebase_ops::read_state(&target);
@@ -1179,6 +1209,7 @@ impl Workspace {
                     event(RepoOpEvent::AdminCreated {
                         serial,
                         group,
+                        register: true,
                         result,
                     })
                 });
@@ -1201,6 +1232,7 @@ impl Workspace {
                     event(RepoOpEvent::AdminCreated {
                         serial,
                         group,
+                        register: true,
                         result,
                     })
                 });
@@ -1276,23 +1308,12 @@ impl Workspace {
                         let msg = format!("已创建关联工作树 {}", root.display());
                         (root, msg)
                     });
-                    if register {
-                        event(RepoOpEvent::AdminCreated {
-                            serial,
-                            group: None,
-                            result,
-                        })
-                    } else {
-                        let list = repo_admin::list_worktrees(&target);
-                        match result {
-                            Ok(_) => event(RepoOpEvent::Worktrees(serial, target, list)),
-                            Err(err) => event(RepoOpEvent::AdminCreated {
-                                serial,
-                                group: None,
-                                result: Err(err),
-                            }),
-                        }
-                    }
+                    event(RepoOpEvent::AdminCreated {
+                        serial,
+                        group: None,
+                        register,
+                        result,
+                    })
                 });
             }
             RepoOpAction::LockLinkedWorktree {
@@ -1376,6 +1397,9 @@ impl Workspace {
                 }
                 let request = self.next_id();
                 self.repo_ops.compare_request = request;
+                // Invalidate any in-flight diff read belonging to the previous comparison context.
+                self.repo_ops.compare_diff_request = self.next_id();
+                self.repo_ops.compare_diff_loading = false;
                 self.repo_ops.compare_loading = true;
                 self.repo_ops.compare = None;
                 self.runtime.detail.run(move || {
@@ -1418,6 +1442,9 @@ impl Workspace {
                 }
                 let request = self.next_id();
                 self.repo_ops.compare_request = request;
+                // Invalidate any in-flight diff read belonging to the previous comparison context.
+                self.repo_ops.compare_diff_request = self.next_id();
+                self.repo_ops.compare_diff_loading = false;
                 self.repo_ops.compare_loading = true;
                 self.repo_ops.compare = None;
                 self.runtime.detail.run(move || {
@@ -1749,6 +1776,7 @@ impl Workspace {
             RepoOpEvent::AdminCreated {
                 serial,
                 group,
+                register,
                 result,
             } if serial == self.repo_ops.admin_request => {
                 self.repo_ops.admin_busy = false;
@@ -1756,7 +1784,9 @@ impl Workspace {
                     Ok((root, message)) => {
                         self.daily.notice = Some(message.clone());
                         self.message = Some(message);
-                        self.dispatch(super::Action::AddRepo { path: root, group });
+                        if register {
+                            self.dispatch(super::Action::AddRepo { path: root, group });
+                        }
                         if let Some(target) = self.current_target() {
                             self.dispatch_repo_op(RepoOpAction::LoadWorktrees { target });
                         }

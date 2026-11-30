@@ -495,15 +495,32 @@ impl Repo<'_> {
         head: &ChangesHead,
         plan: &CommitPlan,
     ) -> Result<CommitGuard, String> {
-        let original_hooks = checked(
-            self.command(None)
-                .args(["rev-parse", "--git-path", "hooks"]),
-            "无法读取 Git hooks 路径",
-        )?;
-        let original_hooks = self
-            .worktree
-            .root
-            .join(PathBuf::from(os_bytes(line(&original_hooks)?)?));
+        // Respect repository/global `core.hooksPath` (e.g. Husky `.husky`, Lefthook, `.githooks`)
+        // before falling back to the default `<git-dir>/hooks` directory.
+        let original_hooks =
+            match run(self
+                .command(None)
+                .args(["config", "--path", "--get", "core.hooksPath"]))
+            {
+                Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+                    let raw = PathBuf::from(os_bytes(line(&out.stdout)?)?);
+                    if raw.is_absolute() {
+                        raw
+                    } else {
+                        self.worktree.root.join(raw)
+                    }
+                }
+                _ => {
+                    let default_hooks = checked(
+                        self.command(None)
+                            .args(["rev-parse", "--git-path", "hooks"]),
+                        "无法读取 Git hooks 路径",
+                    )?;
+                    self.worktree
+                        .root
+                        .join(PathBuf::from(os_bytes(line(&default_hooks)?)?))
+                }
+            };
         let hooks = scratch.join("hooks");
         fs::create_dir(&hooks).map_err(io_error)?;
         let guard = CommitGuard {

@@ -8,12 +8,12 @@ use githalo::workspace::{Action, Panel, ShelfAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, Context, Div, Entity, Focusable, FontWeight, Pixels, Role, Toggled,
-    UniformListScrollHandle, Window, div, prelude::*, px, rgb,
+    UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
 use super::components::*;
 use super::daily::check_indicator;
-use super::history::{ParsedPatch, render_patch_view};
+use super::history::{DiffSyntaxJob, ParsedPatch, render_patch_view};
 use super::operations::review_detail;
 use super::overlay::{Dialog, Overlay, dialog_heading};
 use super::{Confirm, DesktopView, TextField};
@@ -24,13 +24,17 @@ pub(super) struct ShelfUi {
     selected: Option<String>,
     editor_open: bool,
     editor_active: bool,
+    entries_scroll: UniformListScrollHandle,
+    files_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     patch: Option<(Arc<str>, Rc<ParsedPatch>)>,
 }
 
 impl ShelfUi {
-    pub(super) fn invalidate_patch(&mut self) {
-        self.patch = None;
+    pub(super) fn rehighlight_patch(&self) -> Option<(Rc<ParsedPatch>, DiffSyntaxJob)> {
+        let (_, patch) = self.patch.as_ref()?;
+        let job = patch.prepare_rehighlight()?;
+        Some((patch.clone(), job))
     }
 }
 
@@ -57,6 +61,8 @@ impl DesktopView {
         let worktree = self.active_worktree();
         if self.shelf_ui.worktree.as_ref() != worktree {
             self.shelf_ui.worktree = worktree.cloned();
+            self.shelf_ui.entries_scroll = UniformListScrollHandle::new();
+            self.shelf_ui.files_scroll = UniformListScrollHandle::new();
             self.shelf_ui.editor_open = false;
             self.shelf_ui.editor_active = false;
         }
@@ -68,6 +74,7 @@ impl DesktopView {
             .map(|e| e.id.clone());
         if self.shelf_ui.selected != selected_id {
             self.shelf_ui.selected = selected_id;
+            self.shelf_ui.files_scroll = UniformListScrollHandle::new();
         }
         if self.workspace.shelves.selected_file.is_none() {
             self.shelf_ui.editor_open = false;
@@ -129,12 +136,25 @@ impl DesktopView {
             return;
         };
         let default_name = if paths.len() == 1 {
-            format!("搁置 {}", paths[0].display())
+            if is_zh() {
+                format!("搁置 {}", paths[0].display())
+            } else {
+                format!("Shelve {}", paths[0].display())
+            }
         } else {
             String::new()
         };
-        let name_input = cx
-            .new(|cx| TextField::new("可选：Shelf 说明（留空自动命名）", default_name, false, cx));
+        let name_input = cx.new(|cx| {
+            TextField::new(
+                tr(
+                    "可选：Shelf 说明（留空自动命名）",
+                    "Optional: Shelf name (auto-named if empty)",
+                ),
+                default_name,
+                false,
+                cx,
+            )
+        });
         self.open_confirmation(
             Dialog::Shelve(ShelveForm {
                 target,
@@ -169,87 +189,108 @@ impl DesktopView {
         let selected = state.selected.clone();
 
         let entries_view: AnyElement = match &snapshot {
-            Some(snap) if !snap.entries().is_empty() => div()
-                .id("shelf-entries")
+            Some(snap) if !snap.entries().is_empty() => {
+                let snap = snap.clone();
+                let selected_id = selected.as_ref().map(|s| s.id.clone());
+                let count = snap.entries().len();
+                uniform_list(
+                    "shelf-entries",
+                    count,
+                    cx.processor(move |_view, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .filter_map(|idx| {
+                                let entry = snap.entries().get(idx)?;
+                                let is_selected = selected_id.as_deref() == Some(entry.id.as_str());
+                                let click_snap = snap.clone();
+                                let click_entry = entry.clone();
+                                Some(
+                                    div().pb(px(4.)).child(
+                                        div()
+                                            .id(("shelf-entry", idx))
+                                            .role(Role::ListItem)
+                                            .aria_selected(is_selected)
+                                            .tab_index(0)
+                                            .h(px(50.))
+                                            .px(px(8.))
+                                            .py(px(5.))
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(rgb(if is_selected {
+                                                theme().active_border
+                                            } else {
+                                                theme().border
+                                            }))
+                                            .bg(rgb(if is_selected {
+                                                theme().active
+                                            } else {
+                                                theme().card
+                                            }))
+                                            .hover(move |s| {
+                                                s.bg(rgb(if is_selected {
+                                                    theme().active
+                                                } else {
+                                                    theme().hover
+                                                }))
+                                            })
+                                            .flex()
+                                            .flex_col()
+                                            .justify_center()
+                                            .gap(px(3.))
+                                            .child(
+                                                elide(entry.name.clone())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme().text)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .child(pill(
+                                                        entry.branch.clone(),
+                                                        theme().accent_bg,
+                                                        theme().accent_border,
+                                                        theme().link,
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(theme().subtle))
+                                                            .child(if is_zh() {
+                                                                format!(
+                                                                    "{} 个文件",
+                                                                    entry.files.len()
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "{} files",
+                                                                    entry.files.len()
+                                                                )
+                                                            }),
+                                                    ),
+                                            )
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.dispatch_shelf(
+                                                    ShelfAction::SelectEntry {
+                                                        snapshot: click_snap.clone(),
+                                                        entry: click_entry.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.shelf_ui.entries_scroll)
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
                 .px(px(6.))
                 .py(px(4.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .children(snap.entries().iter().enumerate().map(|(idx, entry)| {
-                    let is_selected = selected.as_ref().is_some_and(|s| s.id == entry.id);
-                    let click_snap = snap.clone();
-                    let click_entry = entry.clone();
-                    div()
-                        .id(("shelf-entry", idx))
-                        .role(Role::ListItem)
-                        .aria_selected(is_selected)
-                        .tab_index(0)
-                        .px(px(8.))
-                        .py(px(6.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(rgb(if is_selected {
-                            theme().active_border
-                        } else {
-                            theme().border
-                        }))
-                        .bg(rgb(if is_selected {
-                            theme().active
-                        } else {
-                            theme().card
-                        }))
-                        .hover(move |s| {
-                            s.bg(rgb(if is_selected {
-                                theme().active
-                            } else {
-                                theme().hover
-                            }))
-                        })
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .child(
-                            elide(entry.name.clone())
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme().text)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .child(pill(
-                                    entry.branch.clone(),
-                                    theme().accent_bg,
-                                    theme().accent_border,
-                                    theme().link,
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(rgb(theme().subtle))
-                                        .child(if is_zh() {
-                                            format!("{} 个文件", entry.files.len())
-                                        } else {
-                                            format!("{} files", entry.files.len())
-                                        }),
-                                ),
-                        )
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.dispatch_shelf(
-                                ShelfAction::SelectEntry {
-                                    snapshot: click_snap.clone(),
-                                    entry: click_entry.clone(),
-                                },
-                                cx,
-                            );
-                        }))
-                }))
-                .into_any_element(),
+                .into_any_element()
+            }
             _ if state.loading => {
                 empty(tr("正在读取 Shelf…", "Loading shelves…")).into_any_element()
             }
@@ -262,67 +303,80 @@ impl DesktopView {
         };
 
         let files_view: AnyElement = match &selected {
-            Some(entry) if !entry.files.is_empty() => div()
-                .id("shelf-files")
+            Some(entry) if !entry.files.is_empty() => {
+                let entry = entry.clone();
+                let selected_file = state.selected_file.clone();
+                let count = entry.files.len();
+                uniform_list(
+                    "shelf-files",
+                    count,
+                    cx.processor(move |_view, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .filter_map(|idx| {
+                                let file = entry.files.get(idx)?;
+                                let is_open = selected_file.as_ref() == Some(file);
+                                let color = match file.status.as_str() {
+                                    "A" | "?" => theme().success,
+                                    "D" => theme().error,
+                                    "R" | "C" => theme().warning,
+                                    _ => theme().link,
+                                };
+                                let click_entry = entry.clone();
+                                let click_file = file.clone();
+                                Some(
+                                    div().pb(px(2.)).child(
+                                        div()
+                                            .id(("shelf-file", idx))
+                                            .role(Role::ListItem)
+                                            .aria_selected(is_open)
+                                            .tab_index(0)
+                                            .h(px(24.))
+                                            .px(px(7.))
+                                            .rounded(px(4.))
+                                            .when(is_open, |r| r.bg(rgb(theme().active)))
+                                            .hover(move |s| {
+                                                s.bg(rgb(if is_open {
+                                                    theme().active
+                                                } else {
+                                                    theme().hover
+                                                }))
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(icon(Icon::File, color))
+                                            .child(elide(file.path.display().to_string()).flex_1())
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgb(color))
+                                                    .child(file.status.clone()),
+                                            )
+                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                                view.shelf_ui.editor_open = true;
+                                                view.shelf_ui.editor_active = true;
+                                                view.dispatch_shelf(
+                                                    ShelfAction::SelectFile {
+                                                        entry: click_entry.clone(),
+                                                        file: click_file.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    ),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.shelf_ui.files_scroll)
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
                 .px(px(6.))
                 .py(px(4.))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .children(entry.files.iter().enumerate().map(|(idx, file)| {
-                    let is_open = state.selected_file.as_ref() == Some(file);
-                    let color = match file.status.as_str() {
-                        "A" | "?" => theme().success,
-                        "D" => theme().error,
-                        "R" | "C" => theme().warning,
-                        _ => theme().link,
-                    };
-                    let click_entry = entry.clone();
-                    let click_file = file.clone();
-                    div()
-                        .id(("shelf-file", idx))
-                        .role(Role::ListItem)
-                        .aria_selected(is_open)
-                        .tab_index(0)
-                        .h(px(24.))
-                        .px(px(7.))
-                        .rounded(px(4.))
-                        .when(is_open, |r| r.bg(rgb(theme().active)))
-                        .hover(move |s| {
-                            s.bg(rgb(if is_open {
-                                theme().active
-                            } else {
-                                theme().hover
-                            }))
-                        })
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(icon(Icon::File, color))
-                        .child(elide(file.path.display().to_string()).flex_1())
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(10.5))
-                                .text_color(rgb(color))
-                                .child(file.status.clone()),
-                        )
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.shelf_ui.editor_open = true;
-                            view.shelf_ui.editor_active = true;
-                            view.dispatch_shelf(
-                                ShelfAction::SelectFile {
-                                    entry: click_entry.clone(),
-                                    file: click_file.clone(),
-                                },
-                                cx,
-                            );
-                        }))
-                }))
-                .into_any_element(),
+                .into_any_element()
+            }
             Some(_) => {
                 empty(tr("此 Shelf 不包含文件", "This shelf has no files")).into_any_element()
             }
@@ -515,13 +569,17 @@ impl DesktopView {
     pub(super) fn shelve_dialog(&self, form: &ShelveForm, cx: &mut Context<Self>) -> Div {
         let enabled = self.daily_can_write() && self.active_worktree() == Some(&form.target);
         let scope = if form.paths.is_empty() {
-            "当前仓库全部非冲突改动".to_owned()
+            tr(
+                "当前仓库全部非冲突改动",
+                "All non-conflicted changes in this repository",
+            )
+            .to_owned()
         } else {
             form.paths
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
-                .join("、")
+                .join(if is_zh() { "、" } else { ", " })
         };
         div()
             .key_context("GroupNameDialog")
@@ -529,18 +587,18 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .on_action(cx.listener(|view, _: &Confirm, window, cx| view.submit_shelve(window, cx)))
-            .child(dialog_heading("搁置改动到 Shelf"))
+            .child(dialog_heading(tr("搁置改动到 Shelf", "Shelve Changes")))
             .child(review_detail(
                 tr("仓库", "Repository"),
                 form.target.root.display().to_string(),
             ))
-            .child(review_detail("搁置范围", scope))
+            .child(review_detail(tr("搁置范围", "Scope"), scope))
             .child(form.name_input.clone())
             .child(
                 div()
                     .id("shelve-keep-local")
                     .role(Role::CheckBox)
-                    .aria_label("保留本地改动")
+                    .aria_label(tr("保留本地改动", "Keep local changes"))
                     .aria_toggled(if form.keep_local {
                         Toggled::True
                     } else {
@@ -555,7 +613,10 @@ impl DesktopView {
                     .py(px(3.))
                     .hover(|r| r.bg(rgb(theme().hover)))
                     .child(check_indicator(form.keep_local))
-                    .child("仅保存补丁副本，保留本地工作区改动")
+                    .child(tr(
+                        "仅保存补丁副本，保留本地工作区改动",
+                        "Save patch copy only and keep local working-tree changes",
+                    ))
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::Shelve(form))) = &mut view.overlay {
                             form.keep_local = !form.keep_local;
@@ -567,11 +628,14 @@ impl DesktopView {
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb(theme().subtle))
-                    .child("Shelf 以独立补丁保存，不影响 git stash list。"),
+                    .child(tr(
+                        "Shelf 以独立补丁保存，不影响 git stash list。",
+                        "Shelves are stored as standalone patches without modifying git stash list.",
+                    )),
             )
             .child(self.review_buttons(
                 "confirm-shelve",
-                "搁置到 Shelf",
+                tr("搁置到 Shelf", "Shelve"),
                 enabled,
                 Self::submit_shelve,
                 cx,
@@ -582,6 +646,9 @@ impl DesktopView {
         let Some(Overlay::Dialog(Dialog::Shelve(form))) = &self.overlay else {
             return;
         };
+        if !self.daily_can_write() || self.active_worktree() != Some(&form.target) {
+            return;
+        }
         let input = form.name_input.read(cx);
         if input.is_composing() {
             return;
@@ -606,21 +673,31 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading("从 Shelf 恢复改动（Unshelve）"))
+            .child(dialog_heading(tr(
+                "从 Shelf 恢复改动（Unshelve）",
+                "Unshelve Changes",
+            )))
             .child(review_detail(
                 tr("仓库", "Repository"),
                 dialog.snapshot.worktree().root.display().to_string(),
             ))
-            .child(review_detail("Shelf 条目", dialog.entry.name.clone()))
             .child(review_detail(
-                "包含文件",
-                format!("{} 个文件", dialog.entry.files.len()),
+                tr("Shelf 条目", "Shelf Entry"),
+                dialog.entry.name.clone(),
+            ))
+            .child(review_detail(
+                tr("包含文件", "Files"),
+                if is_zh() {
+                    format!("{} 个文件", dialog.entry.files.len())
+                } else {
+                    format!("{} files", dialog.entry.files.len())
+                },
             ))
             .child(
                 div()
                     .id("unshelve-keep-entry")
                     .role(Role::CheckBox)
-                    .aria_label("恢复后保留条目")
+                    .aria_label(tr("恢复后保留条目", "Keep shelf entry"))
                     .aria_toggled(if keep_entry {
                         Toggled::True
                     } else {
@@ -635,7 +712,10 @@ impl DesktopView {
                     .py(px(3.))
                     .hover(|r| r.bg(rgb(theme().hover)))
                     .child(check_indicator(keep_entry))
-                    .child("恢复成功后仍保留此 Shelf 条目")
+                    .child(tr(
+                        "恢复成功后仍保留此 Shelf 条目",
+                        "Keep this shelf entry after restoring",
+                    ))
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::Unshelve(dialog))) = &mut view.overlay {
                             dialog.keep_entry = !dialog.keep_entry;
@@ -649,26 +729,31 @@ impl DesktopView {
                     .justify_end()
                     .items_center()
                     .gap(px(8.))
-                    .child(text_button("cancel-unshelve", "取消", false).on_click(
-                        cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                    ))
                     .child(
-                        command_button("confirm-unshelve", "确认恢复", true, enabled).when(
-                            enabled,
-                            |btn| {
-                                btn.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.close_overlay(window, cx);
-                                    view.dispatch_shelf(
-                                        ShelfAction::Unshelve {
-                                            snapshot: snapshot.clone(),
-                                            entry: entry.clone(),
-                                            keep_entry,
-                                        },
-                                        cx,
-                                    );
-                                }))
-                            },
+                        text_button("cancel-unshelve", tr("取消", "Cancel"), false).on_click(
+                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
+                    )
+                    .child(
+                        command_button(
+                            "confirm-unshelve",
+                            tr("确认恢复", "Unshelve"),
+                            true,
+                            enabled,
+                        )
+                        .when(enabled, |btn| {
+                            btn.on_click(cx.listener(move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.dispatch_shelf(
+                                    ShelfAction::Unshelve {
+                                        snapshot: snapshot.clone(),
+                                        entry: entry.clone(),
+                                        keep_entry,
+                                    },
+                                    cx,
+                                );
+                            }))
+                        }),
                     ),
             )
     }
@@ -686,38 +771,44 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading("删除 Shelf 条目"))
-            .child(review_detail("Shelf 条目", dialog.entry.name.clone()))
-            .child(
-                div()
-                    .text_color(rgb(theme().muted))
-                    .child("删除后该 Shelf 补丁将永久移除，不可撤销。"),
-            )
+            .child(dialog_heading(tr("删除 Shelf 条目", "Delete Shelf Entry")))
+            .child(review_detail(
+                tr("Shelf 条目", "Shelf Entry"),
+                dialog.entry.name.clone(),
+            ))
+            .child(div().text_color(rgb(theme().muted)).child(tr(
+                "删除后该 Shelf 补丁将永久移除，不可撤销。",
+                "This shelf patch will be permanently removed and cannot be undone.",
+            )))
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .items_center()
                     .gap(px(8.))
-                    .child(text_button("cancel-delete-shelf", "取消", false).on_click(
-                        cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                    ))
                     .child(
-                        danger_button("confirm-delete-shelf", "删除 Shelf", enabled).when(
-                            enabled,
-                            |btn| {
-                                btn.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.close_overlay(window, cx);
-                                    view.dispatch_shelf(
-                                        ShelfAction::Delete {
-                                            snapshot: snapshot.clone(),
-                                            entry: entry.clone(),
-                                        },
-                                        cx,
-                                    );
-                                }))
-                            },
+                        text_button("cancel-delete-shelf", tr("取消", "Cancel"), false).on_click(
+                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
+                    )
+                    .child(
+                        danger_button(
+                            "confirm-delete-shelf",
+                            tr("删除 Shelf", "Delete Shelf"),
+                            enabled,
+                        )
+                        .when(enabled, |btn| {
+                            btn.on_click(cx.listener(move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.dispatch_shelf(
+                                    ShelfAction::Delete {
+                                        snapshot: snapshot.clone(),
+                                        entry: entry.clone(),
+                                    },
+                                    cx,
+                                );
+                            }))
+                        }),
                     ),
             )
     }

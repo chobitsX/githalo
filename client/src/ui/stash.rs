@@ -16,7 +16,7 @@ use gpui::{
 
 use super::components::*;
 use super::daily::check_indicator;
-use super::history::{ParsedPatch, render_patch_view};
+use super::history::{DiffSyntaxJob, ParsedPatch, render_patch_view};
 use super::operations::{branch_label, review_detail};
 use super::overlay::{Dialog, Overlay, dialog_heading};
 use super::{Confirm, DesktopView, TextField, text_field};
@@ -33,8 +33,10 @@ pub(super) struct StashUi {
 }
 
 impl StashUi {
-    pub(super) fn invalidate_patch(&mut self) {
-        self.patch = None;
+    pub(super) fn rehighlight_patch(&self) -> Option<(Rc<ParsedPatch>, DiffSyntaxJob)> {
+        let (_, patch) = self.patch.as_ref()?;
+        let job = patch.prepare_rehighlight()?;
+        Some((patch.clone(), job))
     }
 }
 
@@ -72,10 +74,10 @@ pub(super) struct StashReview {
 impl StashReview {
     pub(super) fn title(&self) -> &'static str {
         match self.operation {
-            StashOperation::Apply => "应用 Stash",
-            StashOperation::Pop => "弹出 Stash",
-            StashOperation::Drop => "删除 Stash",
-            StashOperation::Branch => "恢复到新分支",
+            StashOperation::Apply => tr("应用 Stash", "Apply Stash"),
+            StashOperation::Pop => tr("弹出 Stash", "Pop Stash"),
+            StashOperation::Drop => tr("删除 Stash", "Drop Stash"),
+            StashOperation::Branch => tr("恢复到新分支", "Create Branch from Stash"),
         }
     }
 }
@@ -143,7 +145,7 @@ impl DesktopView {
         self.dispatch_stash(StashAction::CloseDiff, cx);
     }
 
-    fn stash_snapshot(&self) -> Option<&Arc<StashSnapshot>> {
+    pub(super) fn stash_snapshot(&self) -> Option<&Arc<StashSnapshot>> {
         self.workspace
             .stashes
             .snapshot
@@ -349,7 +351,10 @@ impl DesktopView {
     pub(super) fn stash_patch(&self, available: Pixels, cx: &mut Context<Self>) -> Div {
         let state = &self.workspace.stashes;
         let Some(entry) = state.selected.as_ref() else {
-            return empty("选择 Stash 条目后查看改动");
+            return empty(tr(
+                "选择 Stash 条目后查看改动",
+                "Select a stash entry to view changes",
+            ));
         };
         let title = format!("{}  {}", stash_selector(entry), entry.message);
         let writable = self.stash_can_write();
@@ -565,7 +570,14 @@ impl DesktopView {
         let Some(snapshot) = self.stash_snapshot().cloned() else {
             return;
         };
-        let input = cx.new(|cx| TextField::new("Stash 说明（可选）", String::new(), false, cx));
+        let input = cx.new(|cx| {
+            TextField::new(
+                tr("Stash 说明（可选）", "Stash message (optional)"),
+                String::new(),
+                false,
+                cx,
+            )
+        });
         self.open_confirmation(
             Dialog::SaveStash(StashSaveForm {
                 snapshot,
@@ -605,39 +617,45 @@ impl DesktopView {
             .on_action(cx.listener(|view, _: &Confirm, window, cx| {
                 view.confirm_stash_save(window, cx);
             }))
-            .child(dialog_heading("保存 Stash"))
+            .child(dialog_heading(tr("保存 Stash", "Save Stash")))
             .child(review_detail(
                 tr("仓库", "Repository"),
                 form.snapshot.worktree().root.display().to_string(),
             ))
             .child(review_detail(
-                "当前分支",
+                tr("当前分支", "Current Branch"),
                 branch_label(form.snapshot.branch_ref(), form.snapshot.head_oid()),
             ))
             .child(form.input.clone())
             .child(
-                stash_option("stash-untracked", "包含未跟踪文件", form.include_untracked).on_click(
-                    cx.listener(|view, _, _, cx| {
-                        if let Some(Overlay::Dialog(Dialog::SaveStash(form))) = &mut view.overlay {
-                            form.include_untracked = !form.include_untracked;
-                            cx.notify();
-                        }
-                    }),
-                ),
+                stash_option(
+                    "stash-untracked",
+                    tr("包含未跟踪文件", "Include untracked files"),
+                    form.include_untracked,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    if let Some(Overlay::Dialog(Dialog::SaveStash(form))) = &mut view.overlay {
+                        form.include_untracked = !form.include_untracked;
+                        cx.notify();
+                    }
+                })),
             )
             .child(
-                stash_option("stash-keep-index", "保留暂存区", form.keep_index).on_click(
-                    cx.listener(|view, _, _, cx| {
-                        if let Some(Overlay::Dialog(Dialog::SaveStash(form))) = &mut view.overlay {
-                            form.keep_index = !form.keep_index;
-                            cx.notify();
-                        }
-                    }),
-                ),
+                stash_option(
+                    "stash-keep-index",
+                    tr("保留暂存区", "Keep index"),
+                    form.keep_index,
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    if let Some(Overlay::Dialog(Dialog::SaveStash(form))) = &mut view.overlay {
+                        form.keep_index = !form.keep_index;
+                        cx.notify();
+                    }
+                })),
             )
             .child(self.review_buttons(
                 "confirm-stash-save",
-                "保存 Stash",
+                tr("保存 Stash", "Save Stash"),
                 enabled,
                 Self::confirm_stash_save,
                 cx,
@@ -660,7 +678,14 @@ impl DesktopView {
             return;
         };
         let branch_input = (operation == StashOperation::Branch).then(|| {
-            let input = cx.new(|cx| TextField::new("新分支名称", String::new(), false, cx));
+            let input = cx.new(|cx| {
+                TextField::new(
+                    tr("新分支名称", "New branch name"),
+                    String::new(),
+                    false,
+                    cx,
+                )
+            });
             cx.subscribe(&input, |_, _, _: &text_field::Changed, cx| cx.notify())
                 .detach();
             input
@@ -722,12 +747,22 @@ impl DesktopView {
 
     pub(super) fn stash_review_dialog(&self, review: &StashReview, cx: &mut Context<Self>) -> Div {
         let description = match review.operation {
-            StashOperation::Apply => "将改动应用到当前仓库，保留此 Stash 条目。",
-            StashOperation::Pop => "将改动应用到当前仓库，成功后移除条目。发生冲突时保留条目。",
-            StashOperation::Drop => "从仓库的 Stash 列表中移除此条目。关联工作树也会看到这项变化。",
-            StashOperation::Branch => {
-                "从 Stash 的基点创建并切换分支，恢复改动及暂存状态。成功后移除条目。"
-            }
+            StashOperation::Apply => tr(
+                "将改动应用到当前仓库，保留此 Stash 条目。",
+                "Apply changes to the working tree and keep this stash entry.",
+            ),
+            StashOperation::Pop => tr(
+                "将改动应用到当前仓库，成功后移除条目。发生冲突时保留条目。",
+                "Apply changes and drop this stash if clean; kept if conflicts occur.",
+            ),
+            StashOperation::Drop => tr(
+                "从仓库的 Stash 列表中移除此条目。关联工作树也会看到这项变化。",
+                "Remove this entry from the repository stash list (shared across linked worktrees).",
+            ),
+            StashOperation::Branch => tr(
+                "从 Stash 的基点创建并切换分支，恢复改动及暂存状态。成功后移除条目。",
+                "Create and switch to a new branch at the stash base, restore changes, and drop the stash.",
+            ),
         };
         let enabled = self.stash_review_can_write(review, cx);
         stash_dialog_body()
@@ -737,12 +772,21 @@ impl DesktopView {
                 review.snapshot.worktree().root.display().to_string(),
             ))
             .child(review_detail(
-                "当前分支",
+                tr("当前分支", "Current Branch"),
                 branch_label(review.snapshot.branch_ref(), review.snapshot.head_oid()),
             ))
-            .child(review_detail("条目", stash_selector(&review.entry)))
-            .child(review_detail("说明", review.entry.message.clone()))
-            .child(review_detail("对象 ID", review.entry.oid.clone()))
+            .child(review_detail(
+                tr("条目", "Entry"),
+                stash_selector(&review.entry),
+            ))
+            .child(review_detail(
+                tr("说明", "Message"),
+                review.entry.message.clone(),
+            ))
+            .child(review_detail(
+                tr("对象 ID", "Commit"),
+                review.entry.oid.clone(),
+            ))
             .child(div().text_color(rgb(theme().muted)).child(description))
             .when(
                 matches!(
@@ -751,15 +795,19 @@ impl DesktopView {
                 ),
                 |body| {
                     body.child(
-                        stash_option("stash-restore-index", "恢复暂存状态", review.restore_index)
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if let Some(Overlay::Dialog(Dialog::ReviewStash(review))) =
-                                    &mut view.overlay
-                                {
-                                    review.restore_index = !review.restore_index;
-                                    cx.notify();
-                                }
-                            })),
+                        stash_option(
+                            "stash-restore-index",
+                            tr("恢复暂存状态", "Restore index state"),
+                            review.restore_index,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(Overlay::Dialog(Dialog::ReviewStash(review))) =
+                                &mut view.overlay
+                            {
+                                review.restore_index = !review.restore_index;
+                                cx.notify();
+                            }
+                        })),
                     )
                 },
             )
@@ -768,7 +816,10 @@ impl DesktopView {
                     .on_action(cx.listener(|view, _: &Confirm, window, cx| {
                         view.confirm_stash_review(window, cx);
                     }))
-                    .child(review_detail("起点", review.entry.base_oid.clone()))
+                    .child(review_detail(
+                        tr("起点", "Base"),
+                        review.entry.base_oid.clone(),
+                    ))
                     .child(input)
             })
             .child(self.review_buttons(

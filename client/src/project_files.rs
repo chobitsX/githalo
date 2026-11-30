@@ -1,11 +1,13 @@
 use std::{
     collections::BTreeMap,
+    ffi::OsString,
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
+    process::Stdio,
 };
 
-use crate::git::read_command;
+use crate::git::{os_string, read_command};
 
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
 
@@ -91,7 +93,27 @@ fn resolve_new_target(root: &Path, relative: &Path) -> Result<PathBuf, String> {
     validate_relative(relative, false)?;
     let root_real = canonical_root(root)?;
     let full = root_real.join(relative);
-    // Walk up to the nearest existing ancestor to ensure no symlink escapes the repo root.
+    // Reject writing through an existing or dangling symlink at the target path itself or any
+    // ancestor that escapes `root_real`.
+    let mut cur = root_real.clone();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            return Err("路径必须位于当前仓库工作树内".into());
+        };
+        cur.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                let resolved = cur
+                    .canonicalize()
+                    .map_err(|_| "不允许通过悬空符号链接写入文件".to_owned())?;
+                if !resolved.starts_with(&root_real) {
+                    return Err("目标路径通过符号链接超出了仓库工作树范围".into());
+                }
+            }
+        } else {
+            break;
+        }
+    }
     let mut probe = full.as_path();
     while !probe.exists() {
         probe = probe.parent().ok_or_else(|| "目标父目录无效".to_owned())?;
@@ -103,6 +125,32 @@ fn resolve_new_target(root: &Path, relative: &Path) -> Result<PathBuf, String> {
         return Err("目标路径超出了仓库工作树范围".into());
     }
     Ok(full)
+}
+
+/// Resolves an existing entry without following a symlink on the final path component, so
+/// deleting or renaming a symlink acts on the link itself rather than destroying its target.
+fn resolve_existing_nofollow_leaf(root: &Path, relative: &Path) -> Result<PathBuf, String> {
+    validate_relative(relative, false)?;
+    let root_real = canonical_root(root)?;
+    let file_name = relative
+        .file_name()
+        .ok_or_else(|| "文件路径无效".to_owned())?;
+    let parent_rel = relative.parent().unwrap_or_else(|| Path::new(""));
+    let parent_real = if parent_rel.as_os_str().is_empty() {
+        root_real.clone()
+    } else {
+        root_real
+            .join(parent_rel)
+            .canonicalize()
+            .map_err(|e| format!("无法访问目录 {}（{e}）", parent_rel.display()))?
+    };
+    if !parent_real.starts_with(&root_real) {
+        return Err("目标路径超出了仓库工作树范围".into());
+    }
+    let candidate = parent_real.join(file_name);
+    fs::symlink_metadata(&candidate)
+        .map_err(|e| format!("无法访问 {}（{e}）", relative.display()))?;
+    Ok(candidate)
 }
 
 pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, String> {
@@ -203,12 +251,12 @@ pub fn create_dir(root: &Path, relative: &Path) -> Result<(), String> {
 }
 
 pub fn rename_entry(root: &Path, from: &Path, to: &Path) -> Result<(), String> {
-    let src = resolve_existing(root, from)?;
+    let src = resolve_existing_nofollow_leaf(root, from)?;
     let dst = resolve_new_target(root, to)?;
     if src == dst {
         return Err("新名称与原名称相同".into());
     }
-    if dst.exists() {
+    if fs::symlink_metadata(&dst).is_ok() {
         return Err(format!("目标路径 {} 已存在", to.display()));
     }
     if let Some(parent) = dst.parent() {
@@ -220,10 +268,13 @@ pub fn rename_entry(root: &Path, from: &Path, to: &Path) -> Result<(), String> {
 }
 
 pub fn delete_entry(root: &Path, relative: &Path) -> Result<(), String> {
-    let full = resolve_existing(root, relative)?;
+    let full = resolve_existing_nofollow_leaf(root, relative)?;
     let meta = fs::symlink_metadata(&full)
         .map_err(|e| format!("无法读取 {}（{e}）", relative.display()))?;
-    if meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        fs::remove_file(&full)
+            .map_err(|e| format!("无法删除符号链接 {}（{e}）", relative.display()))
+    } else if meta.is_dir() {
         fs::remove_dir_all(&full)
             .map_err(|e| format!("无法删除文件夹 {}（{e}）", relative.display()))
     } else {
@@ -260,32 +311,70 @@ pub struct GutterDiffMap {
 
 impl GutterDiffMap {
     pub fn hunk_for_line(&self, line_idx: usize) -> Option<&GutterDiffHunk> {
-        self.hunks.iter().find(|h| {
-            if h.new_count == 0 {
-                h.new_start == line_idx
-            } else {
-                line_idx >= h.new_start && line_idx < h.new_start + h.new_count
-            }
-        })
+        self.hunks
+            .iter()
+            .find(|h| {
+                if h.new_count == 0 {
+                    h.new_start == line_idx
+                } else {
+                    line_idx >= h.new_start && line_idx < h.new_start + h.new_count
+                }
+            })
+            .or_else(|| {
+                // Pure deletion right at EOF (`new_start == line_count`) attaches to the final line.
+                self.hunks
+                    .iter()
+                    .find(|h| h.new_count == 0 && h.new_start == line_idx.saturating_add(1))
+            })
     }
 }
 
 /// Compute per-line Git diff markers for `relative` against `HEAD`.
 pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, String> {
+    const MAX_GUTTER_DIFF_BYTES: usize = 512 * 1024;
     validate_relative(relative, false)?;
-    // Check if the file is tracked in HEAD. If untracked, mark all lines as Added.
+
+    // Skip binary or oversized files up front so `git diff -U0` cannot blow up memory.
+    if let Ok(real) = resolve_existing(root, relative)
+        && let Ok(meta) = fs::metadata(&real)
+    {
+        if meta.len() > MAX_PREVIEW_BYTES as u64 {
+            return Ok(GutterDiffMap::default());
+        }
+        if let Ok(mut f) = fs::File::open(&real) {
+            let mut probe = [0u8; 8192];
+            if let Ok(n) = f.read(&mut probe)
+                && probe[..n].contains(&0)
+            {
+                return Ok(GutterDiffMap::default());
+            }
+        }
+    }
+
+    // Check if the file is tracked in HEAD using exact path bytes (no UTF-8 lossy conversion).
+    let mut head_spec = OsString::from("HEAD:");
+    #[cfg(unix)]
+    {
+        head_spec.push(relative.as_os_str());
+    }
+    #[cfg(not(unix))]
+    {
+        head_spec.push(relative.to_string_lossy().replace('\\', "/"));
+    }
     let in_head = read_command(root)
-        .args([
-            "cat-file",
-            "-e",
-            &format!("HEAD:{}", relative.to_string_lossy()),
-        ])
+        .args(["cat-file", "-e"])
+        .arg(&head_spec)
         .output()
         .is_ok_and(|out| out.status.success());
 
     if !in_head {
         let mut map = GutterDiffMap::default();
-        if let Ok(ProjectFileContent::Text { content, .. }) = read_file(root, relative) {
+        if let Ok(ProjectFileContent::Text {
+            content,
+            truncated: false,
+            ..
+        }) = read_file(root, relative)
+        {
             let lines: Vec<String> = content.lines().map(ToOwned::to_owned).collect();
             let count = lines.len();
             if count > 0 {
@@ -305,8 +394,10 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
         return Ok(map);
     }
 
-    let output = read_command(root)
+    let mut child = read_command(root)
         .args([
+            "-c",
+            "diff.suppressBlankEmpty=false",
             "diff",
             "--no-color",
             "--no-ext-diff",
@@ -316,12 +407,27 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
             "--",
         ])
         .arg(relative)
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|e| e.to_string())?;
-    if !output.status.success() {
+    let mut buf = Vec::new();
+    let cap = (MAX_GUTTER_DIFF_BYTES as u64).saturating_add(1);
+    if let Some(stdout) = child.stdout.take() {
+        let _ = stdout.take(cap).read_to_end(&mut buf);
+    }
+    if buf.len() > MAX_GUTTER_DIFF_BYTES {
+        let _ = child.kill();
+        let _ = child.wait();
         return Ok(GutterDiffMap::default());
     }
-    let patch = String::from_utf8_lossy(&output.stdout);
+    let Ok(status) = child.wait() else {
+        return Ok(GutterDiffMap::default());
+    };
+    if !status.success() {
+        return Ok(GutterDiffMap::default());
+    }
+    let patch = String::from_utf8_lossy(&buf);
     Ok(parse_unified_zero_hunks(&patch))
 }
 
@@ -424,20 +530,36 @@ pub fn rollback_hunk_in_text(text: &str, hunk: &GutterDiffHunk) -> String {
 
 /// Read working-tree Git status per relative file path for coloring the project tree.
 pub fn git_status_map(root: &Path) -> BTreeMap<PathBuf, FileGitStatus> {
+    const MAX_STATUS_BYTES: usize = 4 * 1024 * 1024;
     let mut map = BTreeMap::new();
-    let Ok(output) = read_command(root)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
-        .output()
+    let Ok(mut child) = read_command(root)
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
     else {
         return map;
     };
-    if !output.status.success() || output.stdout.is_empty() {
+    let mut stdout = Vec::new();
+    if let Some(pipe) = child.stdout.take() {
+        let _ = pipe
+            .take((MAX_STATUS_BYTES as u64).saturating_add(1))
+            .read_to_end(&mut stdout);
+    }
+    let truncated = stdout.len() > MAX_STATUS_BYTES;
+    if truncated {
+        stdout.truncate(MAX_STATUS_BYTES);
+        let _ = child.kill();
+    }
+    let Ok(status) = child.wait() else {
+        return map;
+    };
+    if (!truncated && !status.success()) || stdout.is_empty() {
         return map;
     }
-    let mut entries = output
-        .stdout
+    let mut entries = stdout
         .strip_suffix(b"\0")
-        .unwrap_or(&output.stdout)
+        .unwrap_or(&stdout)
         .split(|&b| b == 0);
     while let Some(raw) = entries.next() {
         if raw.len() < 4 || raw[2] != b' ' {
@@ -445,8 +567,10 @@ pub fn git_status_map(root: &Path) -> BTreeMap<PathBuf, FileGitStatus> {
         }
         let x = raw[0];
         let y = raw[1];
-        let path_str = String::from_utf8_lossy(&raw[3..]);
-        let path = PathBuf::from(path_str.as_ref());
+        let path = match os_string(&raw[3..]) {
+            Ok(os) => PathBuf::from(os),
+            Err(_) => PathBuf::from(String::from_utf8_lossy(&raw[3..]).as_ref()),
+        };
         // Renamed / copied porcelain entries include the original path in the next NUL record.
         if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
             let _ = entries.next();
@@ -546,5 +670,30 @@ mod tests {
         );
         let reverted_add = rollback_hunk_in_text(current, &map.hunks[1]);
         assert_eq!(reverted_add, "one\nnew two\nnew three\nfour\nfive\nsix\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delete_entry_removes_directory_symlink_without_deleting_target() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside-target");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("precious.txt"), "do not delete\n").unwrap();
+
+        let root = fs::canonicalize(&root).unwrap();
+        let outside = fs::canonicalize(&outside).unwrap();
+        symlink(&outside, root.join("link-dir")).unwrap();
+
+        delete_entry(&root, Path::new("link-dir")).unwrap();
+        assert!(fs::symlink_metadata(root.join("link-dir")).is_err());
+        assert!(outside.is_dir());
+        assert_eq!(
+            fs::read_to_string(outside.join("precious.txt")).unwrap(),
+            "do not delete\n"
+        );
     }
 }

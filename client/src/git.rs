@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::SystemTime;
@@ -117,10 +118,12 @@ fn capture_state_stamp(
             upstream,
             ..
         } => {
-            let branch_path = loose_ref_path(common_dir, branch_ref);
+            // 若分支引用或跟踪引用无法映射为有效 loose ref 路径（例如非 UTF-8 分支名），
+            // 放弃生成状态指纹，避免后续刷新漏检引用变更导致状态假死。
+            let branch_path = loose_ref_path(common_dir, branch_ref)?;
             let tracking_path = match upstream {
                 UpstreamStatus::Resolved { tracking_ref, .. } => {
-                    loose_ref_path(common_dir, tracking_ref)
+                    Some(loose_ref_path(common_dir, tracking_ref)?)
                 }
                 UpstreamStatus::Unavailable {
                     tracking_ref: Some(tracking_ref),
@@ -129,13 +132,13 @@ fn capture_state_stamp(
                 | UpstreamStatus::Deleted {
                     tracking_ref: Some(tracking_ref),
                     ..
-                } => loose_ref_path(common_dir, tracking_ref),
+                } => Some(loose_ref_path(common_dir, tracking_ref)?),
                 _ => None,
             };
-            (branch_path, tracking_path)
+            (Some(branch_path), tracking_path)
         }
         SyncStatus::UnbornBranch { branch_ref, .. } => {
-            (loose_ref_path(common_dir, branch_ref), None)
+            (Some(loose_ref_path(common_dir, branch_ref)?), None)
         }
         SyncStatus::DetachedHead { .. } => (None, None),
         SyncStatus::WorktreeUnavailable { .. } | SyncStatus::ReadFailed { .. } => return None,
@@ -258,23 +261,86 @@ pub fn read_sync_with_common(target: &WorktreeTarget) -> SyncReadResult {
 }
 
 const LOCAL_CHANGES_SCAN_CAP: usize = 999;
+const LOCAL_CHANGES_MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
-/// 极速统计工作树本地未提交改动数（单进程、免锁、不递归子模块、跳过重命名探测）。
+/// 极速统计工作树本地未提交改动数（单进程、免锁、不递归子模块、跳过重命名探测、流式限读防 OOM）。
 pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String> {
     if fs::symlink_metadata(root).is_err() || fs::symlink_metadata(root.join(".git")).is_err() {
         return Err("无法访问 Git 工作树".into());
     }
     let mut command = read_command(root);
-    command.arg("--work-tree").arg(root).args([
-        "status",
-        "--porcelain=v1",
-        "-z",
-        "--untracked-files=normal",
-        "--ignore-submodules=dirty",
-        "--no-renames",
-    ]);
-    let output = checked(&mut command, "无法读取工作区改动状态")?;
-    Ok(parse_porcelain_v1_z_counts(&output))
+    command
+        .arg("--work-tree")
+        .arg(root)
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=dirty",
+            "--no-renames",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .map_err(|err| format!("无法运行 Git（{err}）"))?;
+    let mut stdout = child.stdout.take().expect("piped Git stdout");
+    let stderr = child.stderr.take().expect("piped Git stderr");
+
+    let (read_res, err_bytes) = std::thread::scope(|scope| {
+        let err_handle = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
+            buf
+        });
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut stopped_early = false;
+        let mut io_err: Option<std::io::Error> = None;
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remain = LOCAL_CHANGES_MAX_STDOUT_BYTES.saturating_sub(out.len());
+                    if n >= remain {
+                        out.extend_from_slice(&chunk[..remain]);
+                        stopped_early = true;
+                        break;
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    io_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if stopped_early || io_err.is_some() {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let err = err_handle.join().unwrap_or_default();
+        (
+            io_err
+                .map(Err)
+                .unwrap_or_else(|| status.map(|s| (s, stopped_early, out))),
+            err,
+        )
+    });
+
+    let (status, stopped_early, bytes) =
+        read_res.map_err(|err| format!("无法运行 Git（{err}）"))?;
+    if !stopped_early && !status.success() {
+        let fake = Output {
+            status,
+            stdout: Vec::new(),
+            stderr: err_bytes,
+        };
+        return Err(failure("无法读取工作区改动状态", &fake));
+    }
+    Ok(parse_porcelain_v1_z_counts(&bytes))
 }
 
 fn parse_porcelain_v1_z_counts(bytes: &[u8]) -> LocalChangesCount {
@@ -544,6 +610,10 @@ pub fn fetch_all_remotes(snapshot: &SyncSnapshot) -> Result<FetchAllOutcome, Str
         let mut command = read_command(root);
         command
             .args([
+                "-c",
+                "http.lowSpeedLimit=1000",
+                "-c",
+                "http.lowSpeedTime=30",
                 "fetch",
                 "--porcelain",
                 "--prune",
@@ -557,7 +627,10 @@ pub fn fetch_all_remotes(snapshot: &SyncSnapshot) -> Result<FetchAllOutcome, Str
         let output = run(&mut command)?;
         if !output.status.success() {
             let remote_name = remote.to_string_lossy();
-            let detail = failure(&format!("无法从远端 {remote_name} 获取更新"), &output);
+            let detail = redact_urls_in_text(&failure(
+                &format!("无法从远端 {remote_name} 获取更新"),
+                &output,
+            ));
             warnings.push(detail);
             continue;
         }
@@ -710,9 +783,18 @@ fn git_command(path: &Path) -> Command {
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never")
         .stdin(Stdio::null())
         .args(["--no-pager", "-c", "color.ui=false", "-C"])
         .arg(path);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        command.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        );
+    }
     command
 }
 
@@ -741,24 +823,29 @@ pub(crate) struct WorktreeIdentity {
 }
 
 pub(crate) fn worktree_identity(root: &Path) -> Result<WorktreeIdentity, String> {
-    verify_root(root)?;
-    let git_dir = canonical_path(&checked(
-        read_command(root).args(["rev-parse", "--absolute-git-dir"]),
-        "无法读取工作树的 Git 目录",
-    )?)?;
+    Ok(worktree_and_common(root)?.0)
+}
+
+/// 在单次 `rev-parse` 中同时验证工作树根目录并返回 `(WorktreeIdentity, common_dir)`。
+pub(crate) fn worktree_and_common(root: &Path) -> Result<(WorktreeIdentity, PathBuf), String> {
+    let resolved = verify_and_resolve_dirs(root)?;
     #[cfg(unix)]
     let filesystem_id = {
         use std::os::unix::fs::MetadataExt;
-        let stat = git_dir
+        let stat = resolved
+            .git_dir
             .metadata()
             .map_err(|e| format!("无法辨识 Git 目录（{e}）"))?;
         (stat.dev(), stat.ino())
     };
-    Ok(WorktreeIdentity {
-        git_dir,
-        #[cfg(unix)]
-        filesystem_id,
-    })
+    Ok((
+        WorktreeIdentity {
+            git_dir: resolved.git_dir,
+            #[cfg(unix)]
+            filesystem_id,
+        },
+        resolved.common_dir,
+    ))
 }
 
 pub(crate) fn canonical_path(output: &[u8]) -> Result<PathBuf, String> {
@@ -1035,13 +1122,30 @@ fn exact_ref_oid(root: &Path, reference: &OsStr) -> Result<String, String> {
     object_id(line_content(&output)?)
 }
 
+/// 尝试在非 reftable 仓库下直接通过文件系统读取 HEAD 与对应提交 OID（避免频繁启动子进程）。
+/// 返回 `Some((branch_ref, oid))` 仅当两者均可直接确定；遇到 packed-refs、符号引用或 unborn 分支时返回 `None` 回退到 Git CLI。
+pub(crate) fn try_read_head_and_oid(
+    git_dir: &Path,
+    common_dir: &Path,
+) -> Option<(Option<OsString>, String)> {
+    let is_reftable = common_dir.join("reftable").exists();
+    match try_read_head_file(git_dir, is_reftable)? {
+        FastHead::Detached(oid) => Some((None, oid)),
+        FastHead::Branch(branch_ref) => {
+            let oid = try_read_loose_ref_oid(common_dir, &branch_ref, is_reftable)?;
+            Some((Some(branch_ref), oid))
+        }
+    }
+}
+
 pub(crate) fn ref_exists(root: &Path, reference: &OsStr) -> Result<bool, String> {
+    // 使用 `--verify --quiet --` 而非 Git 2.43+ 新增的 `--exists`，兼容旧版 Git 且隔离以 `-` 开头的引用名。
     let output = run(read_command(root)
-        .args(["show-ref", "--exists"])
+        .args(["show-ref", "--verify", "--quiet", "--"])
         .arg(reference))?;
     match output.status.code() {
         Some(0) => Ok(true),
-        Some(2) => Ok(false),
+        Some(1) => Ok(false),
         _ => Err(failure("无法检查引用是否存在", &output)),
     }
 }
@@ -1101,6 +1205,10 @@ fn fetch_ref(root: &Path, config: &UpstreamConfig, tracking_ref: &OsStr) -> Resu
     let mut command = read_command(root);
     command
         .args([
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=30",
             "fetch",
             "--porcelain",
             "--verbose",
@@ -1133,7 +1241,7 @@ fn fetch_ref(root: &Path, config: &UpstreamConfig, tracking_ref: &OsStr) -> Resu
         excluded.push(suffix);
         command.arg(excluded);
     }
-    let output = checked(&mut command, "无法获取上游引用")?;
+    let output = checked(&mut command, "无法获取上游引用").map_err(|e| redact_urls_in_text(&e))?;
 
     output
         .split_inclusive(|&byte| byte == b'\n')
@@ -1269,4 +1377,38 @@ pub(crate) fn failure(task: &str, output: &Output) -> String {
     } else {
         format!("{task}（{message}）")
     }
+}
+
+/// 脱敏错误或日志文本中可能包含内嵌凭证的 URL（如 `https://user:token@host/repo?token=xxx` -> `https://***@host/repo`）。
+pub(crate) fn redact_urls_in_text(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0usize;
+    while let Some(rel) = text[cursor..].find("://") {
+        let scheme_end = cursor + rel + 3;
+        out.push_str(&text[cursor..scheme_end]);
+        let rest = &text[scheme_end..];
+        let url_end = rest
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '\'' | '"' | '<' | '>' | ')' | ']' | '（' | '）')
+            })
+            .unwrap_or(rest.len());
+        let token = &rest[..url_end];
+        let auth_end = token.find(['/', '?', '#']).unwrap_or(token.len());
+        let (authority, tail) = token.split_at(auth_end);
+        if let Some(at_pos) = authority.rfind('@') {
+            out.push_str("***@");
+            out.push_str(&authority[at_pos + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        // 同时剥离 URL 中的查询串与片段，避免泄露 `?access_token=...` 等敏感参数。
+        let clean_tail = tail.split(['?', '#']).next().unwrap_or(tail);
+        out.push_str(clean_tail);
+        cursor = scheme_end + url_end;
+    }
+    out.push_str(&text[cursor..]);
+    out
 }

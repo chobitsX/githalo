@@ -53,6 +53,11 @@ pub(super) struct TagForm {
     pub(super) error: Option<SharedString>,
 }
 
+pub(super) struct DeleteTagDialog {
+    pub(super) target: WorktreeTarget,
+    pub(super) name: String,
+}
+
 pub(super) struct BranchAtForm {
     pub(super) target: WorktreeTarget,
     pub(super) start_oid: String,
@@ -371,8 +376,15 @@ impl DesktopView {
                 theme().danger_bg,
                 theme().danger_border,
                 theme().error,
-                format!("合并冲突 · {} 个文件", conflicts.len()),
-                "解决磁盘冲突后点击「标记已解决」或在终端 git add，再完成合并提交",
+                if is_zh() {
+                    format!("合并冲突 · {} 个文件", conflicts.len())
+                } else {
+                    format!("Merge Conflicts · {}", conflicts.len())
+                },
+                tr(
+                    "解决磁盘冲突后点击「标记已解决」或在终端 git add，再完成合并提交",
+                    "Resolve conflicts then click Mark Resolved or git add before completing the merge commit",
+                ),
             )
         } else {
             (
@@ -380,8 +392,11 @@ impl DesktopView {
                 theme().success_bg,
                 theme().success_border,
                 theme().success,
-                "合并就绪".to_owned(),
-                "所有冲突已解决并暂存，可以完成合并提交",
+                tr("合并就绪", "Merge Ready").to_owned(),
+                tr(
+                    "所有冲突已解决并暂存，可以完成合并提交",
+                    "All conflicts are resolved and staged; ready to complete the merge commit",
+                ),
             )
         };
         let target_branch = short_branch_label(status.branch_ref(), status.head_oid());
@@ -454,7 +469,7 @@ impl DesktopView {
                                             row.child(
                                                 command_button(
                                                     "open-merge-conflicts",
-                                                    "查看冲突",
+                                                    tr("查看冲突", "View Conflicts"),
                                                     false,
                                                     true,
                                                 )
@@ -464,6 +479,7 @@ impl DesktopView {
                                                         Action::ShowPanel(Panel::Commit),
                                                         cx,
                                                     );
+                                                    view.refresh_app_menus(cx);
                                                 })),
                                             )
                                         })
@@ -471,7 +487,7 @@ impl DesktopView {
                                             icon_button(
                                                 "reload-merge-state",
                                                 Icon::Reload,
-                                                "刷新合并状态",
+                                                tr("刷新合并状态", "Refresh Merge State"),
                                             )
                                             .on_click(
                                                 cx.listener(|view, _, _, cx| {
@@ -485,7 +501,7 @@ impl DesktopView {
                                         .child(
                                             command_button(
                                                 "commit-merge",
-                                                "完成合并提交",
+                                                tr("完成合并提交", "Complete Merge"),
                                                 !has_conflicts,
                                                 can_commit,
                                             )
@@ -507,7 +523,12 @@ impl DesktopView {
                                             ),
                                         )
                                         .child(
-                                            danger_button("abort-merge", "中止…", writable).when(
+                                            danger_button(
+                                                "abort-merge",
+                                                tr("中止…", "Abort…"),
+                                                writable,
+                                            )
+                                            .when(
                                                 writable,
                                                 |btn| {
                                                     btn.on_click(cx.listener(
@@ -567,8 +588,15 @@ impl DesktopView {
                 theme().danger_bg,
                 theme().danger_border,
                 theme().error,
-                format!("Revert 冲突 · {} 个文件", conflicts.len()),
-                "解决磁盘冲突后点击「标记已解决」或在终端 git add，再继续 Revert",
+                if is_zh() {
+                    format!("Revert 冲突 · {} 个文件", conflicts.len())
+                } else {
+                    format!("Revert Conflicts · {}", conflicts.len())
+                },
+                tr(
+                    "解决磁盘冲突后点击「标记已解决」或在终端 git add，再继续 Revert",
+                    "Resolve conflicts then click Mark Resolved or git add before continuing Revert",
+                ),
             )
         } else if empty_commit {
             (
@@ -576,8 +604,11 @@ impl DesktopView {
                 theme().warn_bg,
                 theme().warn_border,
                 theme().warning,
-                "Revert 空提交".to_owned(),
-                "当前暂存区相对 HEAD 没有剩余变更，可直接中止",
+                tr("Revert 空提交", "Empty Revert").to_owned(),
+                tr(
+                    "当前暂存区相对 HEAD 没有剩余变更，可直接中止",
+                    "No remaining changes relative to HEAD; abort to clean up",
+                ),
             )
         } else {
             (
@@ -585,8 +616,11 @@ impl DesktopView {
                 theme().success_bg,
                 theme().success_border,
                 theme().success,
-                "Revert 就绪".to_owned(),
-                "冲突已解决并暂存，可以继续完成反向提交",
+                tr("Revert 就绪", "Revert Ready").to_owned(),
+                tr(
+                    "冲突已解决并暂存，可以继续完成反向提交",
+                    "All conflicts are resolved and staged; ready to complete the revert commit",
+                ),
             )
         };
         let target_branch = short_branch_label(status.branch_ref(), status.head_oid());
@@ -667,7 +701,7 @@ impl DesktopView {
                                             row.child(
                                                 command_button(
                                                     "open-revert-conflicts",
-                                                    "查看冲突",
+                                                    tr("查看冲突", "View Conflicts"),
                                                     false,
                                                     true,
                                                 )
@@ -677,6 +711,7 @@ impl DesktopView {
                                                         Action::ShowPanel(Panel::Commit),
                                                         cx,
                                                     );
+                                                    view.refresh_app_menus(cx);
                                                 })),
                                             )
                                         })
@@ -684,7 +719,7 @@ impl DesktopView {
                                             icon_button(
                                                 "reload-revert-state",
                                                 Icon::Reload,
-                                                "刷新 Revert 状态",
+                                                tr("刷新 Revert 状态", "Refresh Revert State"),
                                             )
                                             .on_click(
                                                 cx.listener(|view, _, _, cx| {
@@ -699,7 +734,7 @@ impl DesktopView {
                                             row.child(
                                                 command_button(
                                                     "continue-revert",
-                                                    "继续 Revert",
+                                                    tr("继续 Revert", "Continue Revert"),
                                                     !has_conflicts,
                                                     can_continue,
                                                 )
@@ -718,7 +753,12 @@ impl DesktopView {
                                             )
                                         })
                                         .child(
-                                            danger_button("abort-revert", "中止…", writable).when(
+                                            danger_button(
+                                                "abort-revert",
+                                                tr("中止…", "Abort…"),
+                                                writable,
+                                            )
+                                            .when(
                                                 writable,
                                                 |btn| {
                                                     btn.on_click(cx.listener(
@@ -1776,6 +1816,73 @@ impl DesktopView {
             )
     }
 
+    pub(super) fn open_delete_tag_dialog(
+        &mut self,
+        target: WorktreeTarget,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.daily_can_write() || self.active_worktree() != Some(&target) {
+            return;
+        }
+        self.open_confirmation(
+            Dialog::DeleteTag(DeleteTagDialog { target, name }),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn delete_tag_dialog(
+        &self,
+        dialog: &DeleteTagDialog,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let enabled = self.daily_can_write() && self.active_worktree() == Some(&dialog.target);
+        let target = dialog.target.clone();
+        let name = dialog.name.clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(dialog_heading(tr("确认删除本地标签", "Delete Local Tag")))
+            .child(review_detail(tr("标签名称", "Tag"), dialog.name.clone()))
+            .child(div().text_size(px(12.)).text_color(rgb(theme().muted)).child(tr(
+                "此操作仅删除本地标签引用（git tag -d），不会删除远端服务器上的同名标签。",
+                "This deletes the local tag ref (git tag -d) only; remote tags are unaffected.",
+            )))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        text_button("cancel-delete-tag", tr("取消", "Cancel"), false).on_click(
+                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
+                        ),
+                    )
+                    .child(
+                        danger_button(
+                            "confirm-delete-tag",
+                            tr("确认删除标签", "Delete Tag"),
+                            enabled,
+                        )
+                        .when(enabled, |btn| {
+                            btn.on_click(cx.listener(move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.dispatch_repo_op(
+                                    RepoOpAction::DeleteTag {
+                                        target: target.clone(),
+                                        name: name.clone(),
+                                    },
+                                    cx,
+                                );
+                            }))
+                        }),
+                    ),
+            )
+    }
+
     pub(super) fn create_tag_dialog(&self, form: &TagForm, cx: &mut Context<Self>) -> Div {
         let enabled = self.daily_can_write() && self.active_worktree() == Some(&form.target);
         div()
@@ -1786,8 +1893,11 @@ impl DesktopView {
             .on_action(
                 cx.listener(|view, _: &Confirm, window, cx| view.submit_create_tag(window, cx)),
             )
-            .child(dialog_heading("新建标签"))
-            .child(review_detail("目标提交", short_oid(&form.oid).to_owned()))
+            .child(dialog_heading(tr("新建标签", "Create Tag")))
+            .child(review_detail(
+                tr("目标提交", "Target commit"),
+                short_oid(&form.oid).to_owned(),
+            ))
             .child(form.name_input.clone())
             .child(form.message_input.clone())
             .children(
@@ -1797,7 +1907,7 @@ impl DesktopView {
             )
             .child(self.review_buttons(
                 "confirm-create-tag",
-                "创建标签",
+                tr("创建标签", "Create Tag"),
                 enabled,
                 Self::submit_create_tag,
                 cx,
@@ -1805,16 +1915,23 @@ impl DesktopView {
     }
 
     fn submit_create_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daily_can_write() {
+            return;
+        }
+        let active_target = self.active_worktree().cloned();
         let Some(Overlay::Dialog(Dialog::CreateTag(form))) = &mut self.overlay else {
             return;
         };
+        if active_target.as_ref() != Some(&form.target) {
+            return;
+        }
         let name_field = form.name_input.read(cx);
-        if name_field.is_composing() {
+        if name_field.is_composing() || form.message_input.read(cx).is_composing() {
             return;
         }
         let name = name_field.text().trim().to_owned();
         if name.is_empty() {
-            form.error = Some("请输入标签名称".into());
+            form.error = Some(tr("请输入标签名称", "Enter a tag name").into());
             form.name_input.focus_handle(cx).focus(window, cx);
             cx.notify();
             return;
@@ -1846,9 +1963,12 @@ impl DesktopView {
                     view.submit_create_branch_at(window, cx)
                 }),
             )
-            .child(dialog_heading("从此提交新建分支"))
+            .child(dialog_heading(tr(
+                "从此提交新建分支",
+                "Create Branch from Commit",
+            )))
             .child(review_detail(
-                "起点提交",
+                tr("起点提交", "Start commit"),
                 format!("{}  {}", short_oid(&form.start_oid), form.start_subject),
             ))
             .child(form.input.clone())
@@ -1856,7 +1976,7 @@ impl DesktopView {
                 div()
                     .id("checkout-branch-at")
                     .role(Role::CheckBox)
-                    .aria_label("创建后切换")
+                    .aria_label(tr("创建后切换", "Checkout after creation"))
                     .aria_toggled(if form.checkout {
                         Toggled::True
                     } else {
@@ -1870,7 +1990,7 @@ impl DesktopView {
                     .px(px(4.))
                     .py(px(3.))
                     .child(check_indicator(form.checkout))
-                    .child("创建后切换")
+                    .child(tr("创建后切换", "Checkout after creation"))
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::CreateBranchAt(form))) =
                             &mut view.overlay
@@ -1888,9 +2008,9 @@ impl DesktopView {
             .child(self.review_buttons(
                 "confirm-branch-at",
                 if form.checkout {
-                    "创建并切换"
+                    tr("创建并切换", "Create & Checkout")
                 } else {
-                    "创建分支"
+                    tr("创建分支", "Create Branch")
                 },
                 enabled,
                 Self::submit_create_branch_at,
@@ -1899,16 +2019,23 @@ impl DesktopView {
     }
 
     fn submit_create_branch_at(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daily_can_write() {
+            return;
+        }
+        let active_target = self.active_worktree().cloned();
         let Some(Overlay::Dialog(Dialog::CreateBranchAt(form))) = &mut self.overlay else {
             return;
         };
+        if active_target.as_ref() != Some(&form.target) {
+            return;
+        }
         let input = form.input.read(cx);
         if input.is_composing() {
             return;
         }
         let name = input.text().trim().to_owned();
         if name.is_empty() {
-            form.error = Some("请输入分支名称".into());
+            form.error = Some(tr("请输入分支名称", "Enter a branch name").into());
             form.input.focus_handle(cx).focus(window, cx);
             cx.notify();
             return;
@@ -1938,8 +2065,11 @@ impl DesktopView {
             .on_action(
                 cx.listener(|view, _: &Confirm, window, cx| view.submit_rename_branch(window, cx)),
             )
-            .child(dialog_heading("重命名本地分支"))
-            .child(review_detail("当前名称", form.current_name.clone()))
+            .child(dialog_heading(tr("重命名本地分支", "Rename Local Branch")))
+            .child(review_detail(
+                tr("当前名称", "Current name"),
+                form.current_name.clone(),
+            ))
             .child(form.input.clone())
             .children(
                 form.error
@@ -1948,7 +2078,7 @@ impl DesktopView {
             )
             .child(self.review_buttons(
                 "confirm-rename-branch",
-                "保存新名称",
+                tr("保存新名称", "Rename Branch"),
                 enabled,
                 Self::submit_rename_branch,
                 cx,
@@ -1956,16 +2086,23 @@ impl DesktopView {
     }
 
     fn submit_rename_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daily_can_write() {
+            return;
+        }
+        let active_target = self.active_worktree().cloned();
         let Some(Overlay::Dialog(Dialog::RenameBranch(form))) = &mut self.overlay else {
             return;
         };
+        if active_target.as_ref() != Some(form.snapshot.worktree()) {
+            return;
+        }
         let input = form.input.read(cx);
         if input.is_composing() {
             return;
         }
         let new_name = input.text().trim().to_owned();
         if new_name.is_empty() {
-            form.error = Some("请输入新的分支名称".into());
+            form.error = Some(tr("请输入新的分支名称", "Enter a new branch name").into());
             form.input.focus_handle(cx).focus(window, cx);
             cx.notify();
             return;

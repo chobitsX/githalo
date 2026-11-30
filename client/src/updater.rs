@@ -6,9 +6,12 @@
 
 use std::cmp::Ordering;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,15 +37,28 @@ pub struct SemVer {
 
 impl SemVer {
     pub fn parse(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+        let trimmed = raw.trim();
+        // 仅允许剥离至多一个前导 `v` / `V`，拒绝 `vv1.0.0` 等畸形标签。
+        let trimmed = trimmed
+            .strip_prefix('v')
+            .or_else(|| trimmed.strip_prefix('V'))
+            .unwrap_or(trimmed);
         if trimmed.is_empty() {
             return None;
         }
         // 剥离构建元数据 `+...`
         let without_build = trimmed.split('+').next().unwrap_or(trimmed);
         let (core, pre) = match without_build.split_once('-') {
-            Some((c, p)) if !p.is_empty() => (c, Some(p.to_owned())),
-            Some((c, _)) => (c, None),
+            Some((_, "")) => return None,
+            Some((c, p)) => {
+                // 预发布标识符不得含空段（如 `1.0.0-beta..1`）或非法路径字符。
+                if p.split('.').any(|seg| {
+                    seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }) {
+                    return None;
+                }
+                (c, Some(p.to_owned()))
+            }
             None => (without_build, None),
         };
         let mut nums = core.split('.');
@@ -68,6 +84,31 @@ impl SemVer {
     }
 }
 
+/// 按 SemVer 2.0.0 规范逐段比较预发布标识：纯数字段按数值比较（如 `beta.10 > beta.2`），
+/// 数字段优先级低于非数字段，前缀相同时段数更多者更高。
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut ia = a.split('.');
+    let mut ib = b.split('.');
+    loop {
+        match (ia.next(), ib.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(sa), Some(sb)) => {
+                let ord = match (sa.parse::<u64>(), sb.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => Ordering::Less,
+                    (Err(_), Ok(_)) => Ordering::Greater,
+                    (Err(_), Err(_)) => sa.cmp(sb),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+        }
+    }
+}
+
 impl Ord for SemVer {
     fn cmp(&self, other: &Self) -> Ordering {
         (self.major, self.minor, self.patch)
@@ -77,7 +118,7 @@ impl Ord for SemVer {
                 // 正式版高于同主次补丁号的预发布版
                 (None, Some(_)) => Ordering::Greater,
                 (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
+                (Some(a), Some(b)) => cmp_prerelease(a, b),
             })
     }
 }
@@ -180,6 +221,10 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
     let user_agent = format!("GitHalo/{current_version}");
     let output = Command::new("curl")
         .args([
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--fail",
             "--silent",
             "--show-error",
@@ -239,6 +284,20 @@ pub fn evaluate_release_json(
     }
 }
 
+/// 校验远程返回的目录名/文件名仅为安全单级名称，杜绝路径穿越写入缓存外目录。
+fn validate_single_path_segment(name: &str, label: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.contains('\0')
+    {
+        return Err(format!("更新元信息包含非法的{label}：{name}"));
+    }
+    Ok(())
+}
+
 /// 后台下载新版本安装包并完成校验与准备。
 pub fn download_and_prepare_update(
     release: &ReleaseInfo,
@@ -252,6 +311,8 @@ pub fn download_and_prepare_update(
         .asset_name
         .clone()
         .unwrap_or_else(|| format!("GitHalo-{}-macos-arm64.dmg", release.version));
+    validate_single_path_segment(&release.version, "版本号")?;
+    validate_single_path_segment(&asset_name, "安装包文件名")?;
 
     let updates_root = updates_cache_root()?;
     fs::create_dir_all(&updates_root).map_err(|e| format!("无法创建更新缓存目录（{e}）"))?;
@@ -263,8 +324,9 @@ pub fn download_and_prepare_update(
     let tmp_dmg_path = version_dir.join(format!("{asset_name}.part"));
     let _ = fs::remove_file(&tmp_dmg_path);
 
+    // 若 Release 发布了 `.sha256` 校验文件，下载失败必须直接报错，绝不静默跳过完整性校验。
     let expected_sha256 = if let Some(sha_url) = release.sha256_url.as_deref() {
-        fetch_expected_sha256(sha_url).ok()
+        Some(fetch_expected_sha256(sha_url)?)
     } else {
         None
     };
@@ -357,6 +419,8 @@ pub fn apply_prepared_update_and_relaunch(
         if !staged_app.is_dir() {
             return Err("已下载的更新包不存在，请重新下载".into());
         }
+        // 安装替换前复验代码签名，防止下载完成与用户点击重启之间缓存目录被篡改（TOCTOU）。
+        verify_macos_app_signature(staged_app)?;
         spawn_macos_replace_and_relaunch(staged_app, target_app, &prepared.dmg_path)?;
         return Ok(InstallAction::RestartNow);
     }
@@ -418,6 +482,10 @@ fn cleanup_old_update_dirs(root: &Path, keep_version: &str) {
 fn fetch_expected_sha256(url: &str) -> Result<String, String> {
     let output = Command::new("curl")
         .args([
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--fail",
             "--silent",
             "--show-error",
@@ -470,6 +538,10 @@ fn download_file_with_progress(
 ) -> Result<(), String> {
     let mut child = Command::new("curl")
         .args([
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--fail",
             "--silent",
             "--show-error",
@@ -488,20 +560,28 @@ fn download_file_with_progress(
         .spawn()
         .map_err(|e| format!("无法启动下载进程（{e}）"))?;
 
+    // 独立后台线程排空 stderr（上限 64 KiB），避免 curl 输出诊断信息塞满管道导致死锁。
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(64 * 1024).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
     let mut last_reported = 0u64;
     loop {
         if cancel.load(AtomicOrdering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stderr_handle.join();
             let _ = fs::remove_file(dest);
             return Err("已取消下载".into());
         }
         match child.try_wait() {
             Ok(Some(status)) => {
-                let mut stderr_buf = String::new();
-                if let Some(mut err) = child.stderr.take() {
-                    let _ = std::io::Read::read_to_string(&mut err, &mut stderr_buf);
-                }
+                let stderr_buf = stderr_handle.join().unwrap_or_default();
                 if !status.success() {
                     let _ = fs::remove_file(dest);
                     let detail = stderr_buf.trim();
@@ -542,6 +622,8 @@ fn download_file_with_progress(
             }
             Err(e) => {
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_handle.join();
                 let _ = fs::remove_file(dest);
                 return Err(format!("监控下载进程失败（{e}）"));
             }
@@ -567,12 +649,16 @@ impl Drop for MountGuard {
 }
 
 #[cfg(target_os = "macos")]
+static MOUNT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(target_os = "macos")]
 fn extract_app_from_dmg(
     dmg_path: &Path,
     version_dir: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<PathBuf, String> {
-    let mount_dir = version_dir.join(format!("mount-{}", std::process::id()));
+    let seq = MOUNT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let mount_dir = version_dir.join(format!("mount-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&mount_dir);
     fs::create_dir_all(&mount_dir).map_err(|e| format!("无法创建挂载目录（{e}）"))?;
 
@@ -644,14 +730,23 @@ fn verify_macos_app_signature(app_path: &Path) -> Result<(), String> {
         .stdin(Stdio::null())
         .output()
         .map_err(|e| format!("无法读取签名证书信息（{e}）"))?;
+    if !info.status.success() {
+        let err = String::from_utf8_lossy(&info.stderr);
+        return Err(format!("读取新版本签名证书信息失败（{}）", err.trim()));
+    }
     let details = format!(
         "{}\n{}",
         String::from_utf8_lossy(&info.stdout),
         String::from_utf8_lossy(&info.stderr)
     );
     let expected_line = format!("TeamIdentifier={EXPECTED_TEAM_ID}");
-    if !details.lines().any(|line| line.trim() == expected_line) {
-        return Err("新版本签名团队标识不匹配，已中止安装以保障安全".into());
+    let has_team = details.lines().any(|line| line.trim() == expected_line);
+    let has_dev_id = details.lines().any(|line| {
+        line.trim()
+            .starts_with("Authority=Developer ID Application:")
+    });
+    if !has_team || !has_dev_id {
+        return Err("新版本签名证书或团队标识不匹配，已中止安装以保障安全".into());
     }
     Ok(())
 }
@@ -693,9 +788,13 @@ fn spawn_macos_replace_and_relaunch(
     target_app: &Path,
     dmg_path: &Path,
 ) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
     let pid = std::process::id();
-    // 独立守护脚本：等待当前进程完全退出 -> 备份原 .app -> 替换新 .app -> 失败自动回滚 -> 重启新版本。
+    // 独立守护脚本：脱离主进程组并忽略 HUP；等待主进程退出（超时未退则绝不强行覆盖，改开 DMG）；
+    // 原子备份原 .app -> 替换新 .app -> 失败自动回滚 -> 重启新版本。
     let script = r#"
+trap '' HUP
 PID="$1"
 STAGED="$2"
 TARGET="$3"
@@ -709,6 +808,12 @@ for _ in $(seq 1 150); do
   fi
   sleep 0.1
 done
+
+# 若主进程仍存活（例如用户取消退出或仍在关闭中），安全放弃覆盖并改为打开 DMG。
+if kill -0 "$PID" 2>/dev/null; then
+  open "$DMG"
+  exit 1
+fi
 
 # 2. 原子备份当前版本并安装新版本
 rm -rf "$BACKUP"
@@ -740,6 +845,7 @@ fi
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .process_group(0)
         .spawn()
         .map_err(|e| format!("无法启动更新安装守护进程（{e}）"))?;
     Ok(())
@@ -1035,6 +1141,7 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
 
     if let Some(assets) = root.get("assets").and_then(JsonValue::as_array) {
         let mut fallback_dmg: Option<(String, String, Option<u64>)> = None;
+        let mut sha_map: Vec<(String, String)> = Vec::new();
         for asset in assets {
             let Some(aname) = asset.get("name").and_then(JsonValue::as_str) else {
                 continue;
@@ -1048,17 +1155,22 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
             let size = asset.get("size").and_then(JsonValue::as_u64);
             let lower = aname.to_ascii_lowercase();
             if lower.ends_with(".dmg") {
-                if lower.contains("arm64") || lower.contains("aarch64") {
+                let arch_match = if cfg!(target_arch = "aarch64") {
+                    lower.contains("arm64") || lower.contains("aarch64")
+                } else if cfg!(target_arch = "x86_64") {
+                    lower.contains("x86_64") || lower.contains("amd64") || lower.contains("intel")
+                } else {
+                    false
+                };
+                if arch_match {
                     asset_name = Some(aname.to_owned());
                     asset_url = Some(url.to_owned());
                     asset_size = size;
                 } else if fallback_dmg.is_none() {
                     fallback_dmg = Some((aname.to_owned(), url.to_owned(), size));
                 }
-            } else if lower.ends_with(".dmg.sha256")
-                && (sha256_url.is_none() || lower.contains("arm64"))
-            {
-                sha256_url = Some(url.to_owned());
+            } else if lower.ends_with(".dmg.sha256") {
+                sha_map.push((lower, url.to_owned()));
             }
         }
         if asset_url.is_none()
@@ -1067,6 +1179,14 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
             asset_name = Some(aname);
             asset_url = Some(url);
             asset_size = size;
+        }
+        // 严格按最终选中的安装包名精确匹配 `<dmg_name>.sha256`，防止跨架构误配校验值。
+        if let Some(selected_name) = asset_name.as_deref() {
+            let expected_sha_name = format!("{}.sha256", selected_name.to_ascii_lowercase());
+            sha256_url = sha_map
+                .into_iter()
+                .find(|(name, _)| *name == expected_sha_name)
+                .map(|(_, url)| url);
         }
     }
 
@@ -1178,5 +1298,76 @@ mod tests {
             10_000 + AUTO_CHECK_INTERVAL_SECS - 1
         ));
         assert!(should_auto_check(10_000, 10_000 + AUTO_CHECK_INTERVAL_SECS));
+    }
+
+    #[test]
+    fn semver_prerelease_numeric_identifiers_compare_numerically() {
+        let beta2 = SemVer::parse("1.0.0-beta.2").unwrap();
+        let beta10 = SemVer::parse("1.0.0-beta.10").unwrap();
+        let alpha = SemVer::parse("1.0.0-alpha").unwrap();
+        let alpha1 = SemVer::parse("1.0.0-alpha.1").unwrap();
+        let num = SemVer::parse("1.0.0-1").unwrap();
+
+        assert!(beta10 > beta2, "beta.10 must be newer than beta.2");
+        assert!(alpha1 > alpha, "longer prerelease must be newer");
+        assert!(alpha > num, "alphanumeric identifier > numeric identifier");
+    }
+
+    #[test]
+    fn validate_single_path_segment_rejects_traversal_and_hidden_names() {
+        assert!(validate_single_path_segment("0.8.3", "版本号").is_ok());
+        assert!(validate_single_path_segment("GitHalo-0.8.3-macos-arm64.dmg", "文件名").is_ok());
+        assert!(validate_single_path_segment("../evil", "版本号").is_err());
+        assert!(validate_single_path_segment("a/b", "文件名").is_err());
+        assert!(validate_single_path_segment("a\\b", "文件名").is_err());
+        assert!(validate_single_path_segment(".hidden", "文件名").is_err());
+        assert!(validate_single_path_segment("", "版本号").is_err());
+    }
+
+    #[test]
+    fn release_sha256_strictly_matches_selected_asset_name() {
+        let json_missing_arm64_sha = r#"{
+            "tag_name": "v0.9.0",
+            "name": "GitHalo v0.9.0",
+            "draft": false,
+            "prerelease": false,
+            "html_url": "https://github.com/chobitsX/githalo/releases/tag/v0.9.0",
+            "body": "release",
+            "assets": [
+                {
+                    "name": "GitHalo-0.9.0-macos-arm64.dmg",
+                    "size": 1000,
+                    "browser_download_url": "https://github.com/chobitsX/githalo/releases/download/v0.9.0/GitHalo-0.9.0-macos-arm64.dmg"
+                },
+                {
+                    "name": "GitHalo-0.9.0-macos-x86_64.dmg",
+                    "size": 1000,
+                    "browser_download_url": "https://github.com/chobitsX/githalo/releases/download/v0.9.0/GitHalo-0.9.0-macos-x86_64.dmg"
+                },
+                {
+                    "name": "GitHalo-0.9.0-macos-x86_64.dmg.sha256",
+                    "size": 90,
+                    "browser_download_url": "https://github.com/chobitsX/githalo/releases/download/v0.9.0/GitHalo-0.9.0-macos-x86_64.dmg.sha256"
+                }
+            ]
+        }"#;
+        let outcome = evaluate_release_json(json_missing_arm64_sha, "0.8.2").unwrap();
+        let CheckUpdateOutcome::Available(info) = outcome else {
+            panic!("expected Available");
+        };
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(
+                info.asset_name.as_deref(),
+                Some("GitHalo-0.9.0-macos-arm64.dmg")
+            );
+            // arm64 缺少对应的 .sha256，严禁错误匹配 x86_64 的 .sha256
+            assert_eq!(info.sha256_url, None);
+        } else if cfg!(target_arch = "x86_64") {
+            assert!(
+                info.sha256_url
+                    .as_deref()
+                    .is_some_and(|u| u.ends_with("x86_64.dmg.sha256"))
+            );
+        }
     }
 }

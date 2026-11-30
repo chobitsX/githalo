@@ -139,8 +139,8 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     border_strong: 0x363944,
 
     text: 0xe7e9ed,
-    muted: 0x9fa5b0,
-    subtle: 0x6b717e,
+    muted: 0xa4aab6,
+    subtle: 0x868d9b,
 
     hover: 0x23262e,
     select_soft: 0x262932,
@@ -205,7 +205,7 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     editor_chrome_bg: 0x1b1d22,
     editor_gutter_bg: 0x1b1d21,
     editor_gutter_border: 0x262930,
-    editor_line_num: 0x5d6370,
+    editor_line_num: 0x767d8c,
     editor_current_line_bg: 0x20232b,
     editor_selection_bg: 0x1c2f2e,
     editor_bookmark_color: 0xe5b473,
@@ -260,8 +260,8 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     border_strong: 0xc5cedd,
 
     text: 0x171c26,
-    muted: 0x515c6e,
-    subtle: 0x7c8799,
+    muted: 0x4b5668,
+    subtle: 0x5c677a,
 
     hover: 0xe5eaf2,
     select_soft: 0xffffff,
@@ -326,7 +326,7 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     editor_chrome_bg: 0xf5f7fa,
     editor_gutter_bg: 0xf8f9fb,
     editor_gutter_border: 0xe6eaf1,
-    editor_line_num: 0x8a95a6,
+    editor_line_num: 0x6b778a,
     editor_current_line_bg: 0xf1f6fd,
     editor_selection_bg: 0xc8ece4,
     editor_bookmark_color: 0xc27710,

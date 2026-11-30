@@ -385,3 +385,44 @@ fn drop_selected_changes_rewrites_head_and_earlier_commit_safely() {
     assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "b2\n");
     assert_eq!(fs::read_to_string(root.join("d.txt")).unwrap(), "d3\n");
 }
+
+#[test]
+fn local_compare_diff_preserves_markdown_dashes_and_pluses_in_body() {
+    let (_dir, root, _target) = init_repo();
+
+    fs::write(
+        root.join("doc.md"),
+        "---\ntitle: v1\n---\n+++ keep plus line\nbody\n",
+    )
+    .unwrap();
+    git(&root, &["add", "doc.md"]);
+    git(&root, &["commit", "-m", "c1: add doc"]);
+    let c1 = git(&root, &["rev-parse", "HEAD"]);
+
+    fs::write(
+        root.join("doc.md"),
+        "---\ntitle: v2\n---\n+++ keep plus line\nbody changed\n",
+    )
+    .unwrap();
+
+    let doc = ChangedFile {
+        path: PathBuf::from("doc.md"),
+        status: "M".into(),
+        previous_path: None,
+    };
+    let cmp = history::diff_commit_file_with_local(&root, &[c1], &doc, false, None).unwrap();
+
+    // 只有补丁头部 --- / +++ 应被重写为 a/doc.md 与 b/doc.md，正文中的 --- 和 +++ 行必须原样保留。
+    assert!(cmp.diff.contains("--- a/doc.md"));
+    assert!(cmp.diff.contains("+++ b/doc.md"));
+    assert!(
+        cmp.diff.contains("\n ---\n") || cmp.diff.contains("\n----\n"),
+        "expected markdown front-matter `---` preserved in patch:\n{}",
+        cmp.diff
+    );
+    assert!(
+        cmp.diff.contains("\n +++ keep plus line\n"),
+        "expected body `+++ keep plus line` preserved in patch:\n{}",
+        cmp.diff
+    );
+}

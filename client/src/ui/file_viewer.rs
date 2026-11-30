@@ -1,22 +1,24 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use githalo::i18n::{is_zh, tr};
 use githalo::project_files::{GutterDiffHunk, GutterDiffKind};
 use githalo::syntax;
-use githalo::workspace::{Action, FileGitStatus, OpenProjectFile, ProjectFileContent};
+use githalo::workspace::{Action, ChangedFile, FileGitStatus, OpenProjectFile, ProjectFileContent};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, ClipboardItem, Context, Div, Entity, Focusable, FontWeight, SharedString, Window,
-    div, prelude::*, px, rgb,
+    AnyElement, App, ClipboardItem, Context, Div, Entity, Focusable, FontWeight, SharedString,
+    Window, div, prelude::*, px, rgb,
 };
 
 use super::code_editor::{CodeEditor, EditorEvent};
 use super::components::*;
 use super::file_icons::file_type_icon;
 use super::operations::review_detail;
-use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item, menu_rule};
+use super::overlay::{
+    Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading, menu_item, menu_rule,
+};
 use super::{Confirm, DesktopView, TextField, text_field};
 
 pub(super) struct FileViewerUi {
@@ -30,6 +32,7 @@ pub(super) struct FileViewerUi {
     pub(super) goto_bar_open: bool,
     pub(super) selected_tree_path: Option<PathBuf>,
     pub(super) pending_focus_path: Option<PathBuf>,
+    pub(super) pending_inline_blame: BTreeSet<PathBuf>,
     pub(super) force_reload_paths: HashSet<PathBuf>,
     editors: BTreeMap<PathBuf, Entity<CodeEditor>>,
     worktree: Option<WorktreeTarget>,
@@ -87,6 +90,7 @@ impl FileViewerUi {
             goto_bar_open: false,
             selected_tree_path: None,
             pending_focus_path: None,
+            pending_inline_blame: BTreeSet::new(),
             force_reload_paths: HashSet::new(),
             editors: BTreeMap::new(),
             worktree: None,
@@ -114,10 +118,41 @@ impl FileViewerUi {
         });
     }
 
-    pub(super) fn is_dirty(&self, path: &Path, cx: &Context<DesktopView>) -> bool {
+    pub(super) fn is_dirty(&self, path: &Path, cx: &App) -> bool {
         self.editors
             .get(path)
             .is_some_and(|editor| editor.read(cx).is_dirty())
+    }
+
+    pub(super) fn has_dirty_editors(&self, cx: &App) -> bool {
+        self.editors.values().any(|ed| ed.read(cx).is_dirty())
+    }
+
+    pub(super) fn dirty_editor_paths(&self, cx: &App) -> Vec<PathBuf> {
+        self.editors
+            .iter()
+            .filter(|(_, ed)| ed.read(cx).is_dirty())
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    pub(super) fn collect_dirty_saves(&self, cx: &App) -> Vec<(PathBuf, String)> {
+        self.editors
+            .iter()
+            .filter_map(|(path, ed)| {
+                let e = ed.read(cx);
+                (!e.is_read_only() && e.is_dirty()).then(|| (path.clone(), e.text_for_save()))
+            })
+            .collect()
+    }
+
+    pub(super) fn collect_dirty_save_for_path(
+        &self,
+        path: &Path,
+        cx: &App,
+    ) -> Option<(PathBuf, String)> {
+        let ed = self.editors.get(path)?.read(cx);
+        (!ed.is_read_only() && ed.is_dirty()).then(|| (path.to_path_buf(), ed.text_for_save()))
     }
 }
 
@@ -155,39 +190,70 @@ pub(super) struct GutterHunkPreviewDialog {
 
 pub(super) fn reveal_in_file_manager(abs_path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg("-R").arg(abs_path).status();
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg("-R").arg(abs_path);
+        c
+    };
     #[cfg(target_os = "windows")]
-    let status = Command::new("explorer")
-        .arg(format!("/select,{}", abs_path.display()))
-        .status();
+    let mut cmd = {
+        let mut c = Command::new("explorer");
+        c.arg(format!("/select,{}", abs_path.display()));
+        c
+    };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let status = Command::new("xdg-open")
-        .arg(abs_path.parent().unwrap_or(abs_path))
-        .status();
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(abs_path.parent().unwrap_or(abs_path));
+        c
+    };
 
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("无法打开文件管理器（{s}）")),
-        Err(e) => Err(format!("无法启动文件管理器（{e}）")),
-    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| {
+            if is_zh() {
+                format!("无法启动文件管理器（{e}）")
+            } else {
+                format!("Failed to launch file manager ({e})")
+            }
+        })
 }
 
 pub(super) fn open_with_default_app(abs_path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(abs_path).status();
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(abs_path);
+        c
+    };
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(abs_path)
-        .status();
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.args(["/C", "start", ""]).arg(abs_path);
+        c
+    };
     #[cfg(all(unix, not(target_os = "macos")))]
-    let status = Command::new("xdg-open").arg(abs_path).status();
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(abs_path);
+        c
+    };
 
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("无法用默认应用打开文件（{s}）")),
-        Err(e) => Err(format!("无法启动默认应用（{e}）")),
-    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| {
+            if is_zh() {
+                format!("无法启动默认应用（{e}）")
+            } else {
+                format!("Failed to open with default app ({e})")
+            }
+        })
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -207,6 +273,7 @@ impl DesktopView {
             self.file_viewer_ui.worktree = worktree;
             self.file_viewer_ui.selected_tree_path = None;
             self.file_viewer_ui.pending_focus_path = None;
+            self.file_viewer_ui.pending_inline_blame.clear();
             self.file_viewer_ui.force_reload_paths.clear();
             self.file_viewer_ui.editors.clear();
             self.file_viewer_ui.find_bar_open = false;
@@ -372,6 +439,18 @@ impl DesktopView {
             self.file_viewer_ui
                 .editors
                 .insert(path.clone(), editor.clone());
+            if self.file_viewer_ui.pending_inline_blame.remove(&path) {
+                editor.update(cx, |ed, cx| ed.set_show_inline_blame(true, cx));
+                let needs_load = self
+                    .workspace
+                    .open_project_files
+                    .iter()
+                    .find(|f| f.path == path)
+                    .is_some_and(|f| f.inline_blame.is_none() && !f.inline_blame_loading);
+                if needs_load {
+                    self.dispatch(Action::LoadProjectFileBlame(path.clone()), cx);
+                }
+            }
             if self.file_viewer_ui.pending_focus_path.as_ref() == Some(&path) {
                 self.file_viewer_ui.pending_focus_path = None;
                 editor.focus_handle(cx).focus(window, cx);
@@ -538,6 +617,73 @@ impl DesktopView {
             editor.focus_handle(cx).focus(window, cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn request_close_project_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_viewer_ui.is_dirty(&path, cx) {
+            self.open_confirmation(
+                Dialog::UnsavedChanges(PendingDirtyAction::CloseFile(path)),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.force_close_project_file(path, cx);
+    }
+
+    pub(super) fn force_close_project_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.file_viewer_ui.pending_inline_blame.remove(&path);
+        self.file_viewer_ui.force_reload_paths.remove(&path);
+        self.dispatch(Action::CloseProjectFile(path), cx);
+    }
+
+    pub(super) fn request_reload_project_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_viewer_ui.is_dirty(&path, cx) {
+            self.open_confirmation(
+                Dialog::UnsavedChanges(PendingDirtyAction::ReloadFile(path)),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.force_reload_project_file(path, cx);
+    }
+
+    pub(super) fn force_reload_project_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.file_viewer_ui.force_reload_paths.insert(path.clone());
+        self.dispatch(Action::ReloadProjectFile(path), cx);
+    }
+
+    pub(super) fn enable_inline_blame_for_path(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(editor) = self.file_viewer_ui.editors.get(path).cloned() else {
+            self.file_viewer_ui
+                .pending_inline_blame
+                .insert(path.to_path_buf());
+            return;
+        };
+        if !editor.read(cx).show_inline_blame() {
+            editor.update(cx, |ed, cx| ed.set_show_inline_blame(true, cx));
+        }
+        let needs_load = self
+            .workspace
+            .open_project_files
+            .iter()
+            .find(|f| f.path == path)
+            .is_some_and(|f| f.inline_blame.is_none() && !f.inline_blame_loading);
+        if needs_load {
+            self.dispatch(Action::LoadProjectFileBlame(path.to_path_buf()), cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn toggle_inline_blame_for_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -774,11 +920,8 @@ impl DesktopView {
                     tr("从磁盘重新加载文件", "Reload file from disk"),
                 )
                 .size(px(24.))
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.file_viewer_ui
-                        .force_reload_paths
-                        .insert(p_reload.clone());
-                    view.dispatch(Action::ReloadProjectFile(p_reload.clone()), cx);
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.request_reload_project_file(p_reload.clone(), window, cx);
                 })),
             );
 
@@ -800,6 +943,26 @@ impl DesktopView {
             let can_replace = !is_read_only && total > 0;
 
             div()
+                .key_context("GroupNameDialog")
+                .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                    if view.file_viewer_ui.find_input.read(cx).is_composing()
+                        || view.file_viewer_ui.replace_input.read(cx).is_composing()
+                    {
+                        return;
+                    }
+                    if view.file_viewer_ui.replace_bar_open
+                        && view.file_viewer_ui.replace_input.focus_handle(cx).is_focused(window)
+                    {
+                        let rep = view.file_viewer_ui.replace_input.read(cx).text().to_owned();
+                        if let Some(ed) = view.active_editor() {
+                            ed.update(cx, |e, cx| {
+                                e.replace_current_match(&rep, window, cx);
+                            });
+                        }
+                    } else if let Some(ed) = view.active_editor() {
+                        ed.update(cx, |e, cx| e.step_find_match(1, window, cx));
+                    }
+                }))
                 .px(px(10.))
                 .py(px(6.))
                 .gap(px(6.))
@@ -1541,8 +1704,24 @@ impl DesktopView {
         };
         let old_code = dialog.hunk.old_lines.join("\n");
         let has_old = !dialog.hunk.old_lines.is_empty();
+        let is_read_only = self
+            .file_viewer_ui
+            .editors
+            .get(&dialog.path)
+            .is_some_and(|e| e.read(cx).is_read_only());
         let path_rb = dialog.path.clone();
         let hunk_rb = dialog.hunk.clone();
+        const MAX_PREVIEW_LINES: usize = 200;
+        let old_omitted = dialog
+            .hunk
+            .old_lines
+            .len()
+            .saturating_sub(MAX_PREVIEW_LINES);
+        let new_omitted = dialog
+            .hunk
+            .new_lines
+            .len()
+            .saturating_sub(MAX_PREVIEW_LINES);
 
         div()
             .flex()
@@ -1565,26 +1744,70 @@ impl DesktopView {
                     .py(px(4.))
                     .font_family("Menlo")
                     .text_size(px(11.5))
-                    .children(dialog.hunk.old_lines.iter().enumerate().map(|(i, line)| {
-                        div()
-                            .id(("hunk-old", i))
-                            .px(px(8.))
-                            .py(px(1.))
-                            .bg(rgb(theme().diff_removed_bg))
-                            .text_color(rgb(theme().diff_removed_fg))
-                            .whitespace_nowrap()
-                            .child(format!("- {line}"))
-                    }))
-                    .children(dialog.hunk.new_lines.iter().enumerate().map(|(i, line)| {
-                        div()
-                            .id(("hunk-new", i))
-                            .px(px(8.))
-                            .py(px(1.))
-                            .bg(rgb(theme().diff_added_bg))
-                            .text_color(rgb(theme().diff_added_fg))
-                            .whitespace_nowrap()
-                            .child(format!("+ {line}"))
-                    })),
+                    .children(
+                        dialog
+                            .hunk
+                            .old_lines
+                            .iter()
+                            .take(MAX_PREVIEW_LINES)
+                            .enumerate()
+                            .map(|(i, line)| {
+                                div()
+                                    .id(("hunk-old", i))
+                                    .px(px(8.))
+                                    .py(px(1.))
+                                    .bg(rgb(theme().diff_removed_bg))
+                                    .text_color(rgb(theme().diff_removed_fg))
+                                    .whitespace_nowrap()
+                                    .child(format!("- {line}"))
+                            }),
+                    )
+                    .when(old_omitted > 0, |body| {
+                        body.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle))
+                                .child(if is_zh() {
+                                    format!("… 已省略其余 {old_omitted} 行旧代码")
+                                } else {
+                                    format!("… {old_omitted} more removed lines omitted")
+                                }),
+                        )
+                    })
+                    .children(
+                        dialog
+                            .hunk
+                            .new_lines
+                            .iter()
+                            .take(MAX_PREVIEW_LINES)
+                            .enumerate()
+                            .map(|(i, line)| {
+                                div()
+                                    .id(("hunk-new", i))
+                                    .px(px(8.))
+                                    .py(px(1.))
+                                    .bg(rgb(theme().diff_added_bg))
+                                    .text_color(rgb(theme().diff_added_fg))
+                                    .whitespace_nowrap()
+                                    .child(format!("+ {line}"))
+                            }),
+                    )
+                    .when(new_omitted > 0, |body| {
+                        body.child(
+                            div()
+                                .px(px(8.))
+                                .py(px(2.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle))
+                                .child(if is_zh() {
+                                    format!("… 已省略其余 {new_omitted} 行新代码")
+                                } else {
+                                    format!("… {new_omitted} more added lines omitted")
+                                }),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -1611,19 +1834,21 @@ impl DesktopView {
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
-                    .child(
-                        danger_button(
-                            "confirm-hunk-rollback",
-                            tr("回滚此块（可 ⌘Z 撤销）", "Rollback Hunk"),
-                            true,
+                    .when(!is_read_only, |row| {
+                        row.child(
+                            danger_button(
+                                "confirm-hunk-rollback",
+                                tr("回滚此块（可 ⌘Z 撤销）", "Rollback Hunk"),
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.close_overlay(window, cx);
+                                    view.rollback_gutter_hunk(&path_rb, &hunk_rb, window, cx);
+                                },
+                            )),
                         )
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.rollback_gutter_hunk(&path_rb, &hunk_rb, window, cx);
-                            },
-                        )),
-                    ),
+                    }),
             )
     }
 
@@ -1686,24 +1911,32 @@ impl DesktopView {
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
                         view.open_project_file_tab(p_blame.clone(), true, window, cx);
-                        view.toggle_inline_blame_for_path(&p_blame, cx);
+                        view.enable_inline_blame_for_path(&p_blame, cx);
                     },
                 ));
                 if let Some(head_oid) = self
                     .active_branch_snapshot()
                     .and_then(|s| s.head_oid().map(ToOwned::to_owned))
                 {
-                    let label = path.display().to_string();
+                    let diff_repo = repo.clone();
+                    let diff_path = path.clone();
                     items.push(menu_item(
                         "pf-diff-head",
                         tr("查看与 HEAD 的差异", "Show Diff with HEAD"),
                         None,
                         cx,
                         move |view, _, window, cx| {
-                            view.open_compare_working_tree_dialog(
-                                head_oid.clone(),
-                                format!("HEAD ({label})"),
-                                window,
+                            view.close_overlay(window, cx);
+                            view.open_local_compare_tab(
+                                diff_repo.clone(),
+                                vec![head_oid.clone()],
+                                ChangedFile {
+                                    path: diff_path.clone(),
+                                    status: "M".to_owned(),
+                                    previous_path: None,
+                                },
+                                false,
+                                None,
                                 cx,
                             );
                         },
@@ -2068,9 +2301,15 @@ impl DesktopView {
     }
 
     fn submit_project_entry_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.daily_can_write() {
+            return;
+        }
         let Some(Overlay::Dialog(Dialog::ProjectEntryName(form))) = &mut self.overlay else {
             return;
         };
+        if form.input.read(cx).is_composing() {
+            return;
+        }
         let name = form.input.read(cx).text().trim().to_owned();
         if name.is_empty() {
             form.error = Some(tr("名称不能为空", "Name cannot be empty").into());

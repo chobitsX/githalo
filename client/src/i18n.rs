@@ -91,6 +91,9 @@ pub fn tr(zh: &'static str, en: &'static str) -> &'static str {
 }
 
 /// Detect the operating system locale: Chinese -> [`Locale::ZhCn`], anything else -> [`Locale::EnUs`].
+///
+/// Caches the OS probe result (`defaults read -g AppleLanguages` on macOS) so calling this during
+/// UI rendering never spawns a subprocess on every frame.
 pub fn detect_system_locale() -> Locale {
     if let Ok(explicit) = std::env::var("GITHALO_LANG")
         && let Some(locale) = parse_locale_hint(&explicit)
@@ -98,22 +101,25 @@ pub fn detect_system_locale() -> Locale {
         return locale;
     }
 
-    // On macOS, GUI apps launched from Finder/Dock often lack LANG/LC_ALL, so consult
-    // macOS system preferences first unless the user explicitly set LC_ALL/LC_MESSAGES/LANG.
-    for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(value) = std::env::var(key)
-            && let Some(locale) = parse_locale_hint(&value)
-        {
+    static CACHED_LOCALE: std::sync::OnceLock<Locale> = std::sync::OnceLock::new();
+    *CACHED_LOCALE.get_or_init(|| {
+        // On macOS, GUI apps launched from Finder/Dock often lack LANG/LC_ALL, so consult
+        // macOS system preferences first unless the user explicitly set LC_ALL/LC_MESSAGES/LANG.
+        for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+            if let Ok(value) = std::env::var(key)
+                && let Some(locale) = parse_locale_hint(&value)
+            {
+                return locale;
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if let Some(locale) = detect_macos_apple_languages() {
             return locale;
         }
-    }
 
-    #[cfg(target_os = "macos")]
-    if let Some(locale) = detect_macos_apple_languages() {
-        return locale;
-    }
-
-    Locale::EnUs
+        Locale::EnUs
+    })
 }
 
 #[cfg(target_os = "macos")]

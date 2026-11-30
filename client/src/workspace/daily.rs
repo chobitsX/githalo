@@ -1,4 +1,9 @@
-use std::{ffi::OsString, path::PathBuf, sync::Arc, time::SystemTime};
+use std::{
+    ffi::OsString,
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+    time::SystemTime,
+};
 
 use super::{Event, Panel, Workspace};
 use crate::git::FetchOutcome;
@@ -7,7 +12,6 @@ use crate::{
         self, BranchSnapshot, PullStrategy, PushOptions, RemoteOperation, RemoteOutcome,
         RemotePreview,
     },
-    registry::Registry,
     staging::{
         self, ChangeDiff, ChangesSnapshot, CommitOptions, CommitPreview, CommitScope,
         CommitSelection, DiffSide,
@@ -249,10 +253,21 @@ impl Workspace {
         };
         let serial = self.next_id();
         self.daily.changes_request = serial;
+        self.latest_working_changes_request
+            .store(serial, Ordering::Relaxed);
         self.daily.changes_loading = true;
-        self.runtime
-            .detail
-            .run(move || event(DailyEvent::Changes(serial, staging::changes(&target))));
+        let latest = self.latest_working_changes_request.clone();
+        let pool = if self.panel == Panel::Commit {
+            &self.runtime.detail
+        } else {
+            &self.runtime.prefetch
+        };
+        pool.run(move || {
+            if latest.load(Ordering::Relaxed) != serial {
+                return event(DailyEvent::Changes(serial, Err(String::new())));
+            }
+            event(DailyEvent::Changes(serial, staging::changes(&target)))
+        });
     }
 
     fn close_change(&mut self) {
@@ -296,8 +311,14 @@ impl Workspace {
         };
         let serial = self.next_id();
         self.daily.branch_request = serial;
+        self.latest_branches_request
+            .store(serial, Ordering::Relaxed);
         self.daily.branches_loading = true;
-        self.runtime.detail.run(move || {
+        let latest = self.latest_branches_request.clone();
+        self.runtime.prefetch.run(move || {
+            if latest.load(Ordering::Relaxed) != serial {
+                return event(DailyEvent::Branches(serial, Err(String::new())));
+            }
             event(DailyEvent::Branches(
                 serial,
                 branch_ops::read_branches(&target),
@@ -391,13 +412,12 @@ impl Workspace {
             },
         );
         self.bump_board_version();
-        let db_path = self.runtime.db_path.clone();
+        let store = self.runtime.store_handle();
         let events = self.runtime.events_sender();
         let worktree_id = target.id;
         self.runtime.write.run(move || {
-            let result = Registry::open(&db_path)
-                .and_then(|db| db.worktree(target.id))
-                .map_err(|e| e.to_string())
+            let result = store
+                .query(move |db| db.worktree(worktree_id).map_err(|e| e.to_string()))
                 .and_then(|current| {
                     if current.as_ref() == Some(&target) {
                         let reporter: Box<dyn FnMut(String, Option<u8>) + Send> =
@@ -922,49 +942,66 @@ impl Workspace {
             self.related_worktrees(&target)
         };
         if current {
-            self.load_cherry_pick_state();
-            self.load_repo_op_states();
-            if self
-                .repo_ops
-                .remotes
-                .as_ref()
-                .is_some_and(|(t, _)| t == &target)
-            {
-                self.dispatch_repo_op(super::RepoOpAction::LoadRemotes {
-                    target: target.clone(),
-                });
-            }
-            if self
-                .repo_ops
-                .worktrees
-                .as_ref()
-                .is_some_and(|(t, _)| t == &target)
-            {
-                self.dispatch_repo_op(super::RepoOpAction::LoadWorktrees {
-                    target: target.clone(),
-                });
-            }
-            if self
-                .repo_ops
-                .tags
-                .as_ref()
-                .is_some_and(|(t, _)| t == &target)
-            {
-                self.dispatch_repo_op(super::RepoOpAction::LoadTags {
-                    target: target.clone(),
-                });
-            }
             if !index_only {
+                self.load_cherry_pick_state();
+                self.load_repo_op_states();
+                if self
+                    .repo_ops
+                    .remotes
+                    .as_ref()
+                    .is_some_and(|(t, _)| t == &target)
+                {
+                    self.dispatch_repo_op(super::RepoOpAction::LoadRemotes {
+                        target: target.clone(),
+                    });
+                }
+                if self
+                    .repo_ops
+                    .worktrees
+                    .as_ref()
+                    .is_some_and(|(t, _)| t == &target)
+                {
+                    self.dispatch_repo_op(super::RepoOpAction::LoadWorktrees {
+                        target: target.clone(),
+                    });
+                }
+                if self
+                    .repo_ops
+                    .tags
+                    .as_ref()
+                    .is_some_and(|(t, _)| t == &target)
+                {
+                    self.dispatch_repo_op(super::RepoOpAction::LoadTags {
+                        target: target.clone(),
+                    });
+                }
                 self.daily.branches = None;
                 self.load_history();
                 if self.panel == Panel::ProjectFiles {
-                    self.reload_tree();
+                    self.refresh_tree_silently();
                 }
+                self.reload_open_project_files_silently();
                 self.load_branches();
+                self.load_working_changes();
+                self.load_stashes();
+                self.load_shelves();
+            } else {
+                // Index-only operations (stage / unstage / mark resolved) never change stashes,
+                // shelves, remotes, tags, or branches; only refresh conflict states if active.
+                if self.cherry_pick.status.is_some() {
+                    self.load_cherry_pick_state();
+                }
+                if self.repo_ops.merge_status.is_some()
+                    || self.repo_ops.revert_status.is_some()
+                    || self.repo_ops.rebase_status.is_some()
+                {
+                    self.load_repo_op_states();
+                }
+                if self.panel == Panel::ProjectFiles {
+                    self.load_project_git_status();
+                }
+                self.load_working_changes();
             }
-            self.load_working_changes();
-            self.load_stashes();
-            self.load_shelves();
             match feedback {
                 Ok(text) => {
                     self.daily.notice = Some(text.clone());

@@ -50,7 +50,8 @@ pub fn clone_repository(
             ));
         }
     }
-    let mut cmd = bare_git_command();
+    let allow_file = is_explicit_local_url(url);
+    let mut cmd = bare_git_command(allow_file);
     cmd.args(["clone", "--quiet"]);
     if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {
@@ -61,7 +62,10 @@ pub fn clone_repository(
     cmd.arg("--").arg(url).arg(destination);
     let output = run(&mut cmd)?;
     if !output.status.success() {
-        return Err(operation_failure("克隆仓库失败", &output));
+        return Err(git::redact_urls_in_text(&operation_failure(
+            "克隆仓库失败",
+            &output,
+        )));
     }
     git::discover(destination)
 }
@@ -76,7 +80,7 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
     }
     fs::create_dir_all(directory)
         .map_err(|e| format!("无法创建目录 {}（{e}）", directory.display()))?;
-    let mut cmd = bare_git_command();
+    let mut cmd = bare_git_command(false);
     cmd.args(["init", "--quiet"]);
     if let Some(branch) = initial_branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {
@@ -272,7 +276,13 @@ pub fn remove_worktree(
 ) -> Result<(), String> {
     let checkout = Checkout::read(target)?;
     let list = list_worktrees(target)?;
-    if list.first().is_some_and(|main| main.path == worktree_path) {
+    let canonical_target = worktree_path
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_path.to_path_buf());
+    if list
+        .first()
+        .is_some_and(|main| main.path == canonical_target)
+    {
         return Err("不能删除主工作树".into());
     }
     let mut cmd = checkout.command();
@@ -378,7 +388,21 @@ impl Checkout {
     }
 }
 
-fn bare_git_command() -> Command {
+/// 判断克隆地址是否为显式本地路径或 `file://` URL（仅此时才允许 `protocol.file.allow=always`，
+/// 防止恶意远端仓库通过子模块 `file://` 协议读取本地任意仓库）。
+fn is_explicit_local_url(url: &str) -> bool {
+    if url.starts_with("file://") {
+        return true;
+    }
+    if url.contains("://") {
+        return false;
+    }
+    // 排除 SCP 风格 SSH 地址（如 `git@github.com:org/repo.git`），仅放行本地路径。
+    let path = Path::new(url);
+    path.is_absolute() || url.starts_with("./") || url.starts_with("../") || path.exists()
+}
+
+fn bare_git_command(allow_file_protocol: bool) -> Command {
     let mut cmd = Command::new("git");
     for variable in [
         "GIT_DIR",
@@ -386,18 +410,36 @@ fn bare_git_command() -> Command {
         "GIT_INDEX_FILE",
         "GIT_COMMON_DIR",
         "GIT_OBJECT_DIRECTORY",
+        "GIT_CONFIG",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
     ] {
         cmd.env_remove(variable);
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("SSH_ASKPASS_REQUIRE", "never")
         .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
         .args([
             "--no-pager",
             "-c",
             "color.ui=false",
             "-c",
-            "protocol.file.allow=always",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=30",
         ]);
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        cmd.env(
+            "GIT_SSH_COMMAND",
+            "ssh -o BatchMode=yes -o ConnectTimeout=15",
+        );
+    }
+    if allow_file_protocol {
+        cmd.args(["-c", "protocol.file.allow=always"]);
+    }
     cmd
 }
 

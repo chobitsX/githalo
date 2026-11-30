@@ -370,21 +370,14 @@ impl DesktopView {
                     items.push(menu_item(
                         ("context-delete-tag", index),
                         if is_zh() {
-                            format!("删除本地标签 “{name}”")
+                            format!("删除本地标签 “{name}”…")
                         } else {
-                            format!("Delete Local Tag \"{name}\"")
+                            format!("Delete Local Tag \"{name}\"…")
                         },
                         None,
                         cx,
                         move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.dispatch_repo_op(
-                                RepoOpAction::DeleteTag {
-                                    target: target.clone(),
-                                    name: name.clone(),
-                                },
-                                cx,
-                            );
+                            view.open_delete_tag_dialog(target.clone(), name.clone(), window, cx);
                         },
                     ));
                 }
@@ -1102,8 +1095,15 @@ impl DesktopView {
                 theme().danger_bg,
                 theme().danger_border,
                 theme().error,
-                format!("Cherry-pick 冲突 · {} 个文件", conflicts.len()),
-                "解决磁盘冲突后点击「标记已解决」或在终端 git add，再继续提交",
+                if is_zh() {
+                    format!("Cherry-pick 冲突 · {} 个文件", conflicts.len())
+                } else {
+                    format!("Cherry-pick Conflicts · {}", conflicts.len())
+                },
+                tr(
+                    "解决磁盘冲突后点击「标记已解决」或在终端 git add，再继续提交",
+                    "Resolve conflicts then click Mark Resolved or git add before continuing",
+                ),
             )
         } else if empty_commit {
             (
@@ -1111,8 +1111,11 @@ impl DesktopView {
                 theme().warn_bg,
                 theme().warn_border,
                 theme().warning,
-                "Cherry-pick 空提交".to_owned(),
-                "当前变更已存在或已抵消，无需提交可直接中止",
+                tr("Cherry-pick 空提交", "Empty Cherry-pick").to_owned(),
+                tr(
+                    "当前变更已存在或已抵消，无需提交可直接中止",
+                    "Changes are already applied or canceled out; abort to clean up",
+                ),
             )
         } else {
             (
@@ -1120,15 +1123,18 @@ impl DesktopView {
                 theme().success_bg,
                 theme().success_border,
                 theme().success,
-                "Cherry-pick 就绪".to_owned(),
-                "所有冲突已解决并暂存，可以继续完成提交",
+                tr("Cherry-pick 就绪", "Cherry-pick Ready").to_owned(),
+                tr(
+                    "所有冲突已解决并暂存，可以继续完成提交",
+                    "All conflicts are resolved and staged; ready to continue",
+                ),
             )
         };
 
         let target_branch = short_branch_label(status.branch_ref(), status.head_oid());
         let short_pick = short_oid(status.cherry_pick_head()).to_owned();
         let subject = if status.commit_subject().is_empty() {
-            "（无提交说明）"
+            tr("（无提交说明）", "(No commit message)")
         } else {
             status.commit_subject()
         };
@@ -1207,7 +1213,7 @@ impl DesktopView {
                                             row.child(
                                                 command_button(
                                                     "open-commit-conflicts",
-                                                    "查看冲突",
+                                                    tr("查看冲突", "View Conflicts"),
                                                     false,
                                                     true,
                                                 )
@@ -1217,6 +1223,7 @@ impl DesktopView {
                                                         Action::ShowPanel(Panel::Commit),
                                                         cx,
                                                     );
+                                                    view.refresh_app_menus(cx);
                                                 })),
                                             )
                                         })
@@ -1224,7 +1231,10 @@ impl DesktopView {
                                             icon_button(
                                                 "reload-cherry-pick",
                                                 Icon::Reload,
-                                                "刷新 Cherry-pick 状态",
+                                                tr(
+                                                    "刷新 Cherry-pick 状态",
+                                                    "Refresh Cherry-pick State",
+                                                ),
                                             )
                                             .on_click(
                                                 cx.listener(|view, _, _, cx| {
@@ -1239,7 +1249,7 @@ impl DesktopView {
                                             row.child(
                                                 command_button(
                                                     "continue-cherry-pick",
-                                                    "继续 Cherry-pick",
+                                                    tr("继续 Cherry-pick", "Continue Cherry-pick"),
                                                     !has_conflicts,
                                                     can_continue,
                                                 )
@@ -1258,8 +1268,14 @@ impl DesktopView {
                                             )
                                         })
                                         .child(
-                                            danger_button("abort-cherry-pick", "中止…", writable)
-                                                .when(writable, |btn| {
+                                            danger_button(
+                                                "abort-cherry-pick",
+                                                tr("中止…", "Abort…"),
+                                                writable,
+                                            )
+                                            .when(
+                                                writable,
+                                                |btn| {
                                                     btn.on_click(cx.listener(
                                                         move |view, _, window, cx| {
                                                             view.open_abort_cherry_pick(
@@ -1269,7 +1285,8 @@ impl DesktopView {
                                                             );
                                                         },
                                                     ))
-                                                }),
+                                                },
+                                            ),
                                         ),
                                 ),
                         )

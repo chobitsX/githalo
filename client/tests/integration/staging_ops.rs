@@ -1105,3 +1105,91 @@ fn file_checks_use_literal_paths_and_keep_rename_detection() {
     assert!(rename.text.contains("rename from rename-source.txt"));
     assert!(rename.text.contains("rename to rename-target.txt"));
 }
+
+#[cfg(unix)]
+#[test]
+fn commit_respects_custom_core_hooks_path_and_no_verify_flag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::empty("sha1");
+    fixture.write("a.txt", "v1\n");
+    fixture.git(&["add", "a.txt"]);
+    fixture.git(&["commit", "-m", "init"]);
+
+    // 配置自定义 core.hooksPath 并放入拒绝提交的 pre-commit hook
+    let hooks_dir = fixture.target.root.join("custom-hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+    let pre_commit = hooks_dir.join("pre-commit");
+    fs::write(
+        &pre_commit,
+        "#!/bin/sh\necho 'blocked by custom hook' >&2\nexit 1\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&pre_commit).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&pre_commit, perms).unwrap();
+    fixture.git(&["config", "--local", "core.hooksPath", "custom-hooks"]);
+
+    fixture.write("a.txt", "v2\n");
+    fixture.git(&["add", "a.txt"]);
+
+    let snap = staging::changes(&fixture.target).unwrap();
+    let preview = staging::prepare_commit(&fixture.target, &snap, CommitScope::AllStaged).unwrap();
+
+    // 默认开启 hook：必须被 custom-hooks/pre-commit 拦截
+    let err = staging::commit(&fixture.target, &preview, "should fail hook").unwrap_err();
+    assert!(
+        err.contains("blocked by custom hook"),
+        "unexpected err: {err}"
+    );
+
+    // 显式开启 no_verify：应跳过 hook 并成功提交
+    let oid = staging::commit_with_options(
+        &fixture.target,
+        &preview,
+        "bypass hook",
+        staging::CommitOptions {
+            sign_off: false,
+            no_verify: true,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%s", &oid]).trim(),
+        "bypass hook"
+    );
+}
+
+#[test]
+fn stage_single_block_for_unstaged_deleted_file_removes_index_entry_instead_of_writing_empty_blob()
+{
+    let fixture = Fixture::empty("sha1");
+    fixture.write("multi.txt", "one\ntwo\nthree\n");
+    fixture.git(&["add", "multi.txt"]);
+    fixture.git(&["commit", "-m", "init"]);
+
+    // 删除工作区文件但不暂存，此时为 Unstaged + Deleted
+    fs::remove_file(fixture.target.root.join("multi.txt")).unwrap();
+    let diff = fixture.diff(DiffSide::Unstaged, "multi.txt");
+    assert_eq!(diff.file.kind, ChangeKind::Deleted);
+
+    // 通过单块应用接口暂存唯一删除块后，索引条目必须被移除（staged 为 Deleted），绝不能写入 0 字节空文件
+    staging::apply_diff_block_to_index(&fixture.target, &diff, 0, false).unwrap();
+    let after = staging::changes(&fixture.target).unwrap();
+    assert!(
+        after
+            .staged
+            .iter()
+            .any(|f| f.path == Path::new("multi.txt") && f.kind == ChangeKind::Deleted),
+        "expected multi.txt staged as Deleted, got staged={:?}",
+        after.staged
+    );
+    assert!(
+        !after
+            .unstaged
+            .iter()
+            .any(|f| f.path == Path::new("multi.txt")),
+        "multi.txt should no longer be in unstaged: {:?}",
+        after.unstaged
+    );
+}

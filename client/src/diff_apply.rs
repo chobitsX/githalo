@@ -178,8 +178,11 @@ pub fn parse_diff_blocks(raw_diff: &str) -> Vec<DiffBlockPatch> {
 
         if let Some((_, _, old_left, new_left)) = hunk.as_mut() {
             let prefix = line.as_bytes().first().copied();
-            let is_old = *old_left > 0 && matches!(prefix, Some(b'-' | b' '));
-            let is_new = *new_left > 0 && matches!(prefix, Some(b'+' | b' '));
+            // Treat bare empty lines inside a hunk as context lines when `diff.suppressBlankEmpty`
+            // is enabled in the user's Git config.
+            let is_blank_context = line.is_empty() && *old_left > 0 && *new_left > 0;
+            let is_old = (*old_left > 0 && matches!(prefix, Some(b'-' | b' '))) || is_blank_context;
+            let is_new = (*new_left > 0 && matches!(prefix, Some(b'+' | b' '))) || is_blank_context;
             match (is_old, is_new) {
                 (true, false) => {
                     if pending_old.is_empty() && pending_new.is_empty() {
@@ -297,7 +300,7 @@ pub fn apply_diff_block_to_bytes(
         }
     }
 
-    let eol = detect_eol(right_bytes);
+    let eol = detect_eol_with_diff_fallback(right_bytes, raw_diff);
     let do_append = append && block.kind == DiffBlockKind::Modified;
     let at_eof = end == lines.len();
 
@@ -361,7 +364,7 @@ pub fn apply_diff_block_to_left_bytes(
         }
     }
 
-    let eol = detect_eol(left_bytes);
+    let eol = detect_eol_with_diff_fallback(left_bytes, raw_diff);
     let at_eof = end == lines.len();
 
     let mut out = Vec::with_capacity(left_bytes.len().saturating_add(256));
@@ -398,7 +401,7 @@ pub fn apply_diff_block_to_local_file(
     append: bool,
 ) -> Result<ApplyBlockOutcome, String> {
     validate_worktree_relative_path(relative_path)?;
-    let full_path = worktree_root.join(relative_path);
+    let full_path = resolve_safe_local_target(worktree_root, relative_path)?;
 
     let previous_bytes = match fs::read(&full_path) {
         Ok(bytes) => Some(bytes),
@@ -436,7 +439,7 @@ pub fn restore_local_file_bytes(
     previous_bytes: Option<&[u8]>,
 ) -> Result<(), String> {
     validate_worktree_relative_path(relative_path)?;
-    let full_path = worktree_root.join(relative_path);
+    let full_path = resolve_safe_local_target(worktree_root, relative_path)?;
     match previous_bytes {
         Some(bytes) => {
             if let Some(parent) = full_path.parent()
@@ -495,10 +498,40 @@ fn parse_hunk_span(span: &str) -> Option<(usize, usize)> {
     }
 }
 
-fn detect_eol(bytes: &[u8]) -> &'static [u8] {
-    if let Some(pos) = bytes.iter().position(|&b| b == b'\n')
-        && pos > 0
-        && bytes[pos - 1] == b'\r'
+fn resolve_safe_local_target(
+    worktree_root: &Path,
+    relative_path: &Path,
+) -> Result<std::path::PathBuf, String> {
+    let root_real =
+        fs::canonicalize(worktree_root).map_err(|err| format!("无法解析工作树根目录（{err}）"))?;
+    let mut cur = root_real.clone();
+    for component in relative_path.components() {
+        let Component::Normal(part) = component else {
+            return Err("文件路径必须位于当前仓库工作树内".into());
+        };
+        cur.push(part);
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                return Err("不支持直接对符号链接或其下路径执行单块写回".into());
+            }
+        } else {
+            break;
+        }
+    }
+    Ok(root_real.join(relative_path))
+}
+
+fn detect_eol_with_diff_fallback(bytes: &[u8], raw_diff: &str) -> &'static [u8] {
+    if let Some(pos) = bytes.iter().position(|&b| b == b'\n') {
+        if pos > 0 && bytes[pos - 1] == b'\r' {
+            return b"\r\n";
+        }
+        return b"\n";
+    }
+    // When restoring into an empty or deleted file, preserve CRLF if the diff patch lines use CRLF.
+    if raw_diff
+        .split('\n')
+        .any(|line| (line.starts_with('-') || line.starts_with('+')) && line.ends_with('\r'))
     {
         return b"\r\n";
     }

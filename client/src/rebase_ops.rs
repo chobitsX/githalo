@@ -307,10 +307,16 @@ pub fn checkout_and_rebase(
             join_paths(&conflicts)
         ));
     }
-    let raw_branch = branch_ref.to_string_lossy();
-    let Some(branch_name) = raw_branch.strip_prefix("refs/heads/") else {
+    let Some(branch_name_bytes) = branch_ref.as_encoded_bytes().strip_prefix(b"refs/heads/") else {
         return Err("仅支持检出本地分支并执行 Rebase".into());
     };
+    if branch_name_bytes.is_empty()
+        || branch_name_bytes.starts_with(b"-")
+        || branch_name_bytes == b"@"
+    {
+        return Err("无效的本地分支名".into());
+    }
+    let branch_name = os_string(branch_name_bytes)?;
     if branch_ref == onto_ref {
         return Err("不能将分支 Rebase 到自身".into());
     }
@@ -322,7 +328,7 @@ pub fn checkout_and_rebase(
     if autostash {
         cmd.arg("--autostash");
     }
-    cmd.arg(&onto_oid).arg(branch_name);
+    cmd.arg(&onto_oid).arg(&branch_name);
     let output = run(&mut cmd)?;
     finish_rebase_command(&checkout, target, output, "无法检出并执行 Rebase")
 }
@@ -421,37 +427,34 @@ pub fn execute_interactive(
         }
     }
 
-    // Store message files and todo script under git_dir so multi-step conflict pauses survive app restarts.
+    // Store message files, custom GIT_EDITOR helper, and todo script under git_dir so multi-step
+    // conflict pauses survive app restarts and Skip never corrupts the preceding commit's message.
     let msg_dir = checkout.identity.git_dir.join(MSG_DIR_NAME);
     let _ = fs::remove_dir_all(&msg_dir);
-    fs::create_dir_all(&msg_dir).map_err(|e| format!("无法准备 Rebase 临时目录（{e}）"))?;
+    let by_oid_dir = msg_dir.join("by-oid");
+    fs::create_dir_all(&by_oid_dir).map_err(|e| format!("无法准备 Rebase 临时目录（{e}）"))?;
 
     let mut todo = String::new();
-    for (idx, item) in items.iter().enumerate() {
+    let mut needs_custom_editor = false;
+    for item in items {
         match &item.action {
             RebaseTodoAction::Pick => {
                 todo.push_str(&format!("pick {}\n", item.oid));
             }
             RebaseTodoAction::Reword(msg) => {
-                let file = msg_dir.join(format!("msg-{idx}.txt"));
+                let file = by_oid_dir.join(format!("{}.txt", item.oid));
                 fs::write(&file, msg).map_err(|e| format!("无法写入提交说明文件（{e}）"))?;
-                todo.push_str(&format!("pick {}\n", item.oid));
-                todo.push_str(&format!(
-                    "exec git commit --amend -F {}\n",
-                    shell_quote(&file)
-                ));
+                needs_custom_editor = true;
+                todo.push_str(&format!("reword {}\n", item.oid));
             }
             RebaseTodoAction::Fixup => {
                 todo.push_str(&format!("fixup {}\n", item.oid));
             }
             RebaseTodoAction::Squash(Some(msg)) => {
-                let file = msg_dir.join(format!("msg-{idx}.txt"));
+                let file = by_oid_dir.join(format!("{}.txt", item.oid));
                 fs::write(&file, msg).map_err(|e| format!("无法写入提交说明文件（{e}）"))?;
-                todo.push_str(&format!("fixup {}\n", item.oid));
-                todo.push_str(&format!(
-                    "exec git commit --amend -F {}\n",
-                    shell_quote(&file)
-                ));
+                needs_custom_editor = true;
+                todo.push_str(&format!("squash {}\n", item.oid));
             }
             RebaseTodoAction::Squash(None) => {
                 todo.push_str(&format!("squash {}\n", item.oid));
@@ -461,11 +464,15 @@ pub fn execute_interactive(
             }
         }
     }
+    if needs_custom_editor {
+        write_rebase_editor_script(&msg_dir)?;
+    }
     let todo_file = msg_dir.join("todo.txt");
     fs::write(&todo_file, &todo).map_err(|e| format!("无法写入 Rebase 计划文件（{e}）"))?;
     let seq_editor = format!("cp {} ", shell_quote(&todo_file));
 
     let mut cmd = checkout.write_command();
+    attach_rebase_editor(&checkout, &mut cmd);
     cmd.env("GIT_SEQUENCE_EDITOR", seq_editor)
         .args(["rebase", "-i"]);
     if autostash {
@@ -535,7 +542,9 @@ pub fn continue_rebase(status: &RebaseStatus) -> Result<RebaseOutcome, String> {
             join_paths(&conflicts)
         ));
     }
-    let output = run(checkout.write_command().args(["rebase", "--continue"]))?;
+    let mut cmd = checkout.write_command();
+    attach_rebase_editor(&checkout, &mut cmd);
+    let output = run(cmd.args(["rebase", "--continue"]))?;
     finish_rebase_command(&checkout, &status.worktree, output, "无法继续 Rebase")
 }
 
@@ -543,7 +552,9 @@ pub fn continue_rebase(status: &RebaseStatus) -> Result<RebaseOutcome, String> {
 pub fn skip_rebase(status: &RebaseStatus) -> Result<RebaseOutcome, String> {
     let checkout = Checkout::read(&status.worktree)?;
     verify_status(&checkout, status)?;
-    let output = run(checkout.write_command().args(["rebase", "--skip"]))?;
+    let mut cmd = checkout.write_command();
+    attach_rebase_editor(&checkout, &mut cmd);
+    let output = run(cmd.args(["rebase", "--skip"]))?;
     finish_rebase_command(
         &checkout,
         &status.worktree,
@@ -627,7 +638,7 @@ impl Checkout {
         let mut cmd = self.command();
         cmd.env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
-            .args(["-c", "core.editor=true"]);
+            .args(["-c", "core.editor=true", "-c", "submodule.recurse=false"]);
         cmd
     }
 
@@ -862,22 +873,79 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-fn has_conflict_markers(path: &Path) -> Result<bool, String> {
-    let bytes = fs::read(path).map_err(|e| format!("无法读取文件 {}（{e}）", path.display()))?;
-    let mut saw_start = false;
-    let mut saw_end = false;
-    for line in bytes.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.starts_with(b"<<<<<<< ") || line == b"<<<<<<<" {
-            saw_start = true;
-        } else if line.starts_with(b">>>>>>> ") || line == b">>>>>>>" {
-            saw_end = true;
-        }
-        if saw_start && saw_end {
-            return Ok(true);
-        }
+fn write_rebase_editor_script(msg_dir: &Path) -> Result<(), String> {
+    let script_path = msg_dir.join("editor.sh");
+    // 原生 reword/squash 编辑器脚本：根据 rebase-merge/done 末尾已执行的命令及 OID 写入自定义提交说明。
+    // 若遇冲突被 Skip，Git 不会触发该步骤的编辑器，彻底杜绝篡改前一条提交说明。
+    let script = r#"#!/bin/sh
+TARGET="$1"
+MSG_DIR="$(dirname "$0")"
+GIT_DIR="$(dirname "$MSG_DIR")"
+DONE_FILE="$GIT_DIR/rebase-merge/done"
+if [ -f "$DONE_FILE" ]; then
+  MATCH=""
+  LINE_NO=$(wc -l < "$DONE_FILE" | tr -d ' ')
+  while [ "$LINE_NO" -gt 0 ]; do
+    LINE=$(sed -n "${LINE_NO}p" "$DONE_FILE")
+    CMD=$(printf '%s\n' "$LINE" | awk '{print $1}')
+    OID=$(printf '%s\n' "$LINE" | awk '{print $2}')
+    case "$CMD" in
+      reword|r|squash|s)
+        if [ -n "$OID" ]; then
+          if [ -f "$MSG_DIR/by-oid/$OID.txt" ]; then
+            MATCH="$MSG_DIR/by-oid/$OID.txt"
+            break
+          fi
+          for cand in "$MSG_DIR/by-oid/${OID}"*.txt; do
+            if [ -f "$cand" ]; then
+              MATCH="$cand"
+              break
+            fi
+          done
+          [ -n "$MATCH" ] && break
+        fi
+        if [ "$CMD" = "reword" ] || [ "$CMD" = "r" ]; then
+          break
+        fi
+        ;;
+      fixup|f)
+        ;;
+      pick|p)
+        break
+        ;;
+    esac
+    LINE_NO=$((LINE_NO - 1))
+  done
+  if [ -n "$MATCH" ]; then
+    cp "$MATCH" "$TARGET"
+  fi
+fi
+exit 0
+"#;
+    fs::write(&script_path, script).map_err(|e| format!("无法写入 Rebase 编辑器脚本（{e}）"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o700);
+        fs::set_permissions(&script_path, perms)
+            .map_err(|e| format!("无法设置 Rebase 编辑器脚本权限（{e}）"))?;
     }
-    Ok(false)
+    Ok(())
+}
+
+fn attach_rebase_editor(checkout: &Checkout, cmd: &mut Command) {
+    let editor = checkout
+        .identity
+        .git_dir
+        .join(MSG_DIR_NAME)
+        .join("editor.sh");
+    if editor.is_file() {
+        cmd.env("GIT_EDITOR", shell_quote(&editor));
+    }
+}
+
+fn has_conflict_markers(path: &Path) -> Result<bool, String> {
+    crate::conflict_ops::has_conflict_markers_file(path)
 }
 
 fn join_paths(paths: &[PathBuf]) -> String {

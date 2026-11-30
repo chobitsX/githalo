@@ -421,6 +421,31 @@ pub fn continue_pick(status: &CherryPickStatus) -> Result<CherryPickOutcome, Str
     Err(operation_failure("无法继续 Cherry-pick", &output))
 }
 
+/// Skip the current conflicting/empty commit in an in-progress cherry-pick.
+pub fn skip_pick(status: &CherryPickStatus) -> Result<CherryPickOutcome, String> {
+    let checkout = Checkout::read(&status.worktree)?;
+    verify_status(&checkout, status)?;
+    let output = run(checkout.write_command().args(["cherry-pick", "--skip"]))?;
+    if output.status.success() {
+        if let Some(next_status) = read_state(&status.worktree)? {
+            return Ok(CherryPickOutcome::Stopped {
+                status: Box::new(next_status),
+                details: command_details(&output),
+            });
+        }
+        let head = checkout.head()?;
+        let new_head_oid = head.oid.ok_or("跳过 Cherry-pick 后无法读取当前 HEAD")?;
+        return Ok(CherryPickOutcome::Applied { new_head_oid });
+    }
+    if let Some(next_status) = read_state(&status.worktree)? {
+        return Ok(CherryPickOutcome::Stopped {
+            status: Box::new(next_status),
+            details: command_details(&output),
+        });
+    }
+    Err(operation_failure("无法跳过当前 Cherry-pick 提交", &output))
+}
+
 /// Abort an in-progress cherry-pick and restore HEAD, index, and worktree.
 pub fn abort_pick(status: &CherryPickStatus) -> Result<CherryPickAbortOutcome, String> {
     let checkout = Checkout::read(&status.worktree)?;
@@ -466,7 +491,7 @@ impl Checkout {
         let mut cmd = self.command();
         cmd.env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
-            .args(["-c", "core.editor=true"]);
+            .args(["-c", "core.editor=true", "-c", "submodule.recurse=false"]);
         cmd
     }
 
@@ -634,21 +659,7 @@ fn verify_status(checkout: &Checkout, status: &CherryPickStatus) -> Result<(), S
 }
 
 fn has_conflict_markers(path: &Path) -> Result<bool, String> {
-    let bytes = fs::read(path).map_err(|e| format!("无法读取文件 {}（{e}）", path.display()))?;
-    let mut saw_start = false;
-    let mut saw_end = false;
-    for line in bytes.split(|&b| b == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        if line.starts_with(b"<<<<<<< ") || line == b"<<<<<<<" {
-            saw_start = true;
-        } else if line.starts_with(b">>>>>>> ") || line == b">>>>>>>" {
-            saw_end = true;
-        }
-        if saw_start && saw_end {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    crate::conflict_ops::has_conflict_markers_file(path)
 }
 
 fn join_paths(paths: &[PathBuf]) -> String {

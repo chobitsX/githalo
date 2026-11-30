@@ -345,8 +345,7 @@ struct CheckoutIdentity {
 
 impl CheckoutIdentity {
     fn read(target: &WorktreeTarget) -> Result<Self, String> {
-        let git = git::worktree_identity(&target.root)?;
-        let common_dir = git::common_dir(&target.root)?;
+        let (git, common_dir) = git::worktree_and_common(&target.root)?;
         #[cfg(unix)]
         let common_filesystem_id = {
             use std::os::unix::fs::MetadataExt;
@@ -376,6 +375,14 @@ impl CheckoutIdentity {
     }
 
     fn head(&self) -> Result<ChangesHead, String> {
+        if let Some((branch_ref, oid)) =
+            git::try_read_head_and_oid(&self.git.git_dir, &self.common_dir)
+        {
+            return Ok(ChangesHead {
+                branch_ref,
+                oid: Some(oid),
+            });
+        }
         let head = run(self.command().args(["symbolic-ref", "--quiet", "HEAD"]))?;
         let branch_ref = match head.status.code() {
             Some(0) => Some(os_string(line_content(&head.stdout)?)?),
@@ -410,6 +417,27 @@ struct ReflogEntry {
 }
 
 fn read_entries(identity: &Arc<CheckoutIdentity>) -> Result<Vec<StashEntry>, String> {
+    // 非 reftable 仓库快速判空：当 loose `refs/stash` 与 `packed-refs` 均不含 stash 引用时零子进程直接返回空列表。
+    if !identity.common_dir.join("reftable").exists()
+        && !identity.common_dir.join(STASH_REF).exists()
+    {
+        let packed_path = identity.common_dir.join("packed-refs");
+        let absent_in_packed = match std::fs::metadata(&packed_path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Ok(meta) if meta.len() <= 4 * 1024 * 1024 => {
+                std::fs::read(&packed_path).ok().is_some_and(|bytes| {
+                    !bytes
+                        .windows(STASH_REF.len())
+                        .any(|w| w == STASH_REF.as_bytes())
+                })
+            }
+            _ => false,
+        };
+        if absent_in_packed {
+            return Ok(Vec::new());
+        }
+    }
+
     let data = checked(
         identity.command().args([
             "stash",
