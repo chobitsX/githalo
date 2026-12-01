@@ -8,6 +8,7 @@ pub mod git;
 pub mod history;
 pub mod history_ops;
 pub mod i18n;
+pub mod markdown;
 pub mod merge_ops;
 pub mod nested;
 pub mod project_files;

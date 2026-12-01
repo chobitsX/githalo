@@ -1513,3 +1513,47 @@ fn fetch_repo_discovers_colleague_branch_and_updates_branches_panel() {
             .is_some_and(|m| m.contains("新增 1 个分支") || m.contains("1 new branch"))
     );
 }
+
+#[test]
+fn expand_project_dir_opens_nested_folders_along_relative_path() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let repo = root.join("docs-repo");
+    fs::create_dir_all(repo.join("部署运维/本地环境/configs")).unwrap();
+    git(&repo, &["init", "-q"]);
+    fs::write(repo.join("README.md"), "# Root\n").unwrap();
+    fs::write(repo.join("部署运维/本地环境/configs/app.md"), "# Config\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let mut harness = Harness::open(&root.join("workspace.sqlite3"));
+    let _id = harness.add_repo(&repo, None);
+    harness.wait("settle initial workspace", settled);
+
+    harness
+        .workspace
+        .dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    harness
+        .workspace
+        .dispatch(Action::ExpandProjectDir(PathBuf::from(
+            "部署运维/本地环境/configs",
+        )));
+    harness.wait("expand nested project directories", |ws| {
+        settled(ws)
+            && ws
+                .tree
+                .iter()
+                .any(|row| row.path == Path::new("部署运维/本地环境/configs/app.md"))
+    });
+
+    for dir in ["部署运维", "部署运维/本地环境", "部署运维/本地环境/configs"] {
+        assert!(
+            harness
+                .workspace
+                .tree
+                .iter()
+                .any(|row| row.path == Path::new(dir) && row.is_dir && row.expanded),
+            "expected expanded directory {dir} in tree"
+        );
+    }
+}

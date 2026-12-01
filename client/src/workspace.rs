@@ -182,6 +182,7 @@ pub enum Action {
     },
     CloseDiff,
     ToggleDir(PathBuf),
+    ExpandProjectDir(PathBuf),
     ReloadProjectTree,
     CollapseAllProjectDirs,
     OpenProjectFile(PathBuf),
@@ -1096,6 +1097,7 @@ impl Workspace {
             }
             Action::CloseDiff => self.close_diff(),
             Action::ToggleDir(path) => self.toggle_dir(&path),
+            Action::ExpandProjectDir(path) => self.expand_project_dir(&path),
             Action::ReloadProjectTree => self.reload_tree(),
             Action::CollapseAllProjectDirs => self.collapse_all_dirs(),
             Action::OpenProjectFile(path) => self.open_project_file(path, false),

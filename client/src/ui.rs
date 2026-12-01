@@ -10,6 +10,7 @@ mod file_icons;
 mod file_viewer;
 mod graph;
 mod history;
+mod markdown_preview;
 mod nested;
 mod operations;
 mod overlay;
@@ -30,7 +31,8 @@ use std::time::{Duration, Instant};
 
 use githalo::branch_ops::{PullStrategy, RemoteOperation};
 use githalo::i18n::{
-    self, AppPreferences, BranchClickMode, LanguagePreference, normalize_ui_scale, tr,
+    self, AppPreferences, BranchClickMode, LanguagePreference, MarkdownViewMode,
+    normalize_ui_scale, tr,
 };
 use githalo::project_files;
 use githalo::theme::{self as app_theme, ThemeMode, ThemePreference};
@@ -80,6 +82,7 @@ actions!(
         LogSelectAll,
         ShowSelectedDiff,
         EditSelectedSource,
+        ToggleMarkdownPreview,
         Quit
     ]
 );
@@ -110,6 +113,8 @@ enum PaletteCommand {
     ToggleBranchesDrawer,
     ToggleCommitDetails,
     ToggleDiffMode,
+    SetMarkdownViewMode(MarkdownViewMode),
+    ToggleMarkdownToc,
     ToggleTheme,
     SetTheme(ThemePreference),
     OpenSettings,
@@ -268,6 +273,11 @@ pub fn bind_keys(cx: &mut App) {
             EditSelectedSource,
             Some("GitClient"),
         ),
+        KeyBinding::new(
+            &format!("{mod_key}-shift-v"),
+            ToggleMarkdownPreview,
+            Some("GitClient"),
+        ),
         KeyBinding::new(&format!("{mod_key}-q"), Quit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -340,6 +350,8 @@ pub struct DesktopView {
     pub(super) commit_sign_off: bool,
     pub(super) commit_no_verify: bool,
     pub(super) commit_show_conventional: bool,
+    pub(super) markdown_view_mode: MarkdownViewMode,
+    pub(super) markdown_show_toc: bool,
     pub(super) commit_diff_expanded: bool,
     pub(super) commit_diff_block_idx: usize,
     pub(super) commit_refs_expanded: bool,
@@ -557,6 +569,8 @@ impl DesktopView {
             commit_sign_off: prefs.commit_sign_off,
             commit_no_verify: prefs.commit_no_verify,
             commit_show_conventional: prefs.commit_show_conventional,
+            markdown_view_mode: prefs.markdown_view_mode,
+            markdown_show_toc: prefs.markdown_show_toc,
             commit_diff_expanded: false,
             commit_diff_block_idx: 0,
             commit_refs_expanded: false,
@@ -622,6 +636,8 @@ impl DesktopView {
             commit_no_verify: self.commit_no_verify,
             commit_show_conventional: self.commit_show_conventional,
             show_changes_to_parents: self.workspace.show_changes_to_parents,
+            markdown_view_mode: self.markdown_view_mode,
+            markdown_show_toc: self.markdown_show_toc,
             auto_check_updates: self.auto_check_updates,
             last_update_check_epoch: self.last_update_check_epoch,
             skipped_update_version: self.skipped_update_version.clone(),
@@ -637,6 +653,7 @@ impl DesktopView {
             self.ui_scale = normalized;
             window.set_rem_size(px(16. * (normalized as f32 / 100.)));
             self.sidebar_list_state.remeasure();
+            self.file_viewer_ui.remeasure_previews(cx);
             self.save_preferences();
             self.refresh_app_menus(cx);
             cx.notify();
@@ -660,6 +677,55 @@ impl DesktopView {
             self.refresh_app_menus(cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn set_markdown_view_mode(
+        &mut self,
+        mode: MarkdownViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.markdown_view_mode == mode {
+            return;
+        }
+        self.markdown_view_mode = mode;
+        if mode != MarkdownViewMode::Source
+            && let Some(active_path) = self.workspace.active_project_file.clone()
+        {
+            self.ensure_markdown_preview_for_path(&active_path, window, cx);
+        }
+        if mode == MarkdownViewMode::Preview {
+            self.file_viewer_ui.find_bar_open = false;
+            self.file_viewer_ui.replace_bar_open = false;
+            self.file_viewer_ui.goto_bar_open = false;
+            self.focus.focus(window, cx);
+        }
+        self.save_preferences();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_markdown_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_active_md = self
+            .workspace
+            .active_project_file
+            .as_deref()
+            .is_some_and(githalo::markdown::is_markdown_path);
+        if !is_active_md {
+            return;
+        }
+        let next = match self.markdown_view_mode {
+            MarkdownViewMode::Split => MarkdownViewMode::Preview,
+            MarkdownViewMode::Preview | MarkdownViewMode::Source => MarkdownViewMode::Split,
+        };
+        self.set_markdown_view_mode(next, window, cx);
+    }
+
+    pub(super) fn toggle_markdown_toc(&mut self, cx: &mut Context<Self>) {
+        self.markdown_show_toc = !self.markdown_show_toc;
+        self.file_viewer_ui
+            .set_markdown_toc_visible(self.markdown_show_toc, cx);
+        self.save_preferences();
+        cx.notify();
     }
 
     pub(super) fn diff_mode_toggle(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
@@ -1599,6 +1665,42 @@ impl DesktopView {
             },
             PaletteEntry {
                 category: tr("视图", "View"),
+                title: tr("Markdown：源码视图", "Markdown: Source View").into(),
+                subtitle: None,
+                shortcut: None,
+                icon: Icon::File,
+                cmd: PaletteCommand::SetMarkdownViewMode(MarkdownViewMode::Source),
+            },
+            PaletteEntry {
+                category: tr("视图", "View"),
+                title: tr("Markdown：分屏预览", "Markdown: Split Preview").into(),
+                subtitle: None,
+                shortcut: Some(format!("⇧{m}V")),
+                icon: Icon::Compare,
+                cmd: PaletteCommand::SetMarkdownViewMode(MarkdownViewMode::Split),
+            },
+            PaletteEntry {
+                category: tr("视图", "View"),
+                title: tr("Markdown：纯预览模式", "Markdown: Preview Only").into(),
+                subtitle: None,
+                shortcut: Some(format!("⇧{m}V")),
+                icon: Icon::Eye,
+                cmd: PaletteCommand::SetMarkdownViewMode(MarkdownViewMode::Preview),
+            },
+            PaletteEntry {
+                category: tr("视图", "View"),
+                title: tr(
+                    "显示 / 隐藏 Markdown 目录大纲",
+                    "Toggle Markdown Outline (TOC)",
+                )
+                .into(),
+                subtitle: None,
+                shortcut: None,
+                icon: Icon::ListTree,
+                cmd: PaletteCommand::ToggleMarkdownToc,
+            },
+            PaletteEntry {
+                category: tr("视图", "View"),
                 title: if app_theme::is_light() {
                     tr("切换为深色主题", "Switch to Dark Theme")
                 } else {
@@ -1805,6 +1907,12 @@ impl DesktopView {
             }
             PaletteCommand::ToggleDiffMode => {
                 self.set_diff_side_by_side(!self.diff_side_by_side, cx);
+            }
+            PaletteCommand::SetMarkdownViewMode(mode) => {
+                self.set_markdown_view_mode(mode, window, cx);
+            }
+            PaletteCommand::ToggleMarkdownToc => {
+                self.toggle_markdown_toc(cx);
             }
             PaletteCommand::ToggleTheme => self.toggle_theme(window, cx),
             PaletteCommand::SetTheme(pref) => self.set_theme(pref, window, cx),
@@ -2997,30 +3105,53 @@ impl Render for DesktopView {
                 if view.overlay.is_none() {
                     view.save_active_project_file(cx);
                 }
+            }))
+            .on_action(cx.listener(|view, _: &ToggleMarkdownPreview, window, cx| {
+                if view.overlay.is_none() {
+                    view.toggle_markdown_preview(window, cx);
+                }
             }));
         self.attach_menu_actions(root, cx)
-            .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
-                if let Some((origin, width)) = view.sidebar_drag {
-                    view.sidebar_width = Some(width + event.position.x - origin);
-                    cx.notify();
-                } else if let Some((origin, width)) = view.branches_ui.drag {
-                    view.branches_ui.width = Some(width + event.position.x - origin);
-                    cx.notify();
-                } else if let Some((origin_y, start_h)) = view.branches_drawer_drag {
-                    let next = (start_h + origin_y - event.position.y).clamp(px(140.), px(460.));
-                    view.branches_drawer_height = next;
-                    cx.notify();
-                } else if let Some((origin_y, start_h)) = view.daily_ui.draft_drag {
-                    let next = (start_h + origin_y - event.position.y).clamp(px(64.), px(260.));
-                    view.daily_ui.draft_height = next;
-                    view.sync_commit_draft_height(cx);
-                    cx.notify();
-                } else if let Some((origin_y, start_h)) = view.multi_commit_details_drag {
-                    let next = (start_h + origin_y - event.position.y).clamp(px(120.), px(520.));
-                    view.multi_commit_details_height = next;
-                    cx.notify();
-                }
-            }))
+            .on_mouse_move(
+                cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
+                    if let Some((origin, width)) = view.sidebar_drag {
+                        view.sidebar_width = Some(width + event.position.x - origin);
+                        cx.notify();
+                    } else if let Some((origin, width)) = view.branches_ui.drag {
+                        view.branches_ui.width = Some(width + event.position.x - origin);
+                        cx.notify();
+                    } else if let Some((origin_y, start_h)) = view.branches_drawer_drag {
+                        let next =
+                            (start_h + origin_y - event.position.y).clamp(px(140.), px(460.));
+                        view.branches_drawer_height = next;
+                        cx.notify();
+                    } else if let Some((origin_y, start_h)) = view.daily_ui.draft_drag {
+                        let next = (start_h + origin_y - event.position.y).clamp(px(64.), px(260.));
+                        view.daily_ui.draft_height = next;
+                        view.sync_commit_draft_height(cx);
+                        cx.notify();
+                    } else if let Some((origin_y, start_h)) = view.multi_commit_details_drag {
+                        let next =
+                            (start_h + origin_y - event.position.y).clamp(px(120.), px(520.));
+                        view.multi_commit_details_height = next;
+                        cx.notify();
+                    } else if let Some((origin, start_w)) = view.file_viewer_ui.markdown_split_drag
+                    {
+                        let viewport = window.viewport_size().width;
+                        let sidebar_w = if view.sidebar_visible {
+                            view.sidebar_width_for(viewport) + px(4.)
+                        } else {
+                            px(0.)
+                        };
+                        let scale = view.ui_scale as f32 / 100.;
+                        let max_w =
+                            (viewport - px(38. * scale) - sidebar_w - px(240.)).max(px(220.));
+                        view.file_viewer_ui.markdown_editor_width =
+                            Some((start_w + event.position.x - origin).clamp(px(220.), max_w));
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
@@ -3037,6 +3168,7 @@ impl Render for DesktopView {
                     view.branches_drawer_drag = None;
                     view.daily_ui.draft_drag = None;
                     view.multi_commit_details_drag = None;
+                    view.file_viewer_ui.markdown_split_drag = None;
                 }),
             )
             .on_mouse_up_out(
@@ -3047,6 +3179,7 @@ impl Render for DesktopView {
                     view.branches_drawer_drag = None;
                     view.daily_ui.draft_drag = None;
                     view.multi_commit_details_drag = None;
+                    view.file_viewer_ui.markdown_split_drag = None;
                 }),
             )
             .child(self.titlebar(cx))

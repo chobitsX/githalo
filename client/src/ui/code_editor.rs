@@ -404,6 +404,10 @@ impl CodeEditor {
         !self.read_only && self.dirty
     }
 
+    pub(super) fn text(&self) -> &str {
+        &self.text
+    }
+
     fn refresh_dirty(&mut self) {
         self.dirty = !self.read_only && self.text != self.original_text;
     }

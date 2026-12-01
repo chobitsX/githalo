@@ -125,6 +125,17 @@ pub(super) struct ThemePalette {
     pub badge_commit_active_bg: u32,
     pub badge_stash_active_bg: u32,
     pub badge_shelf_active_bg: u32,
+
+    // Markdown 原生预览语义色板
+    pub md_surface: u32,
+    pub md_code_inline_bg: u32,
+    pub md_code_inline_fg: u32,
+    pub md_code_block_bg: u32,
+    pub md_code_header_bg: u32,
+    pub md_table_header_bg: u32,
+    pub md_table_stripe_bg: u32,
+    pub md_quote_bg: u32,
+    pub md_hr: u32,
 }
 
 // ===== GitHalo v2 深色设计令牌（克制冷石板暗色层级 + 品牌青绿强调色） =====
@@ -246,6 +257,16 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     badge_commit_active_bg: 0x243652,
     badge_stash_active_bg: 0x3e311d,
     badge_shelf_active_bg: 0x32294c,
+
+    md_surface: 0x191b1f,
+    md_code_inline_bg: 0x262b36,
+    md_code_inline_fg: 0x8ae6d3,
+    md_code_block_bg: 0x14161b,
+    md_code_header_bg: 0x1c1f26,
+    md_table_header_bg: 0x20242d,
+    md_table_stripe_bg: 0x1d2028,
+    md_quote_bg: 0x1e222a,
+    md_hr: 0x2c303a,
 };
 
 // ===== GitHalo v2 浅色设计令牌（冷白石板五级表面 + 沉稳翡翠青绿强调色） =====
@@ -367,6 +388,16 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     badge_commit_active_bg: 0xd4e4fd,
     badge_stash_active_bg: 0xfbe5bc,
     badge_shelf_active_bg: 0xe3d6fc,
+
+    md_surface: 0xffffff,
+    md_code_inline_bg: 0xedf2f7,
+    md_code_inline_fg: 0x0b6b5c,
+    md_code_block_bg: 0xf6f8fb,
+    md_code_header_bg: 0xedf1f7,
+    md_table_header_bg: 0xf1f5f9,
+    md_table_stripe_bg: 0xf9fbfd,
+    md_quote_bg: 0xf6f9fc,
+    md_hr: 0xe2e8f0,
 };
 
 /// 获取当前生效的主题调色板（无锁读取全局主题状态）。
@@ -403,6 +434,7 @@ pub(super) enum Icon {
     Globe,
     HeadTag,
     HistoryClock,
+    ListTree,
     More,
     PanelLeft,
     PanelRight,
@@ -583,6 +615,12 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                     stroke.arc_to(rad(5.), px(0.), false, true, at(3., 8.));
                     stroke.arc_to(rad(5.), px(0.), false, true, at(13., 8.));
                     &[]
+                }
+                Icon::ListTree => {
+                    draw(&[(3.0, 4.0), (13.2, 4.0)]);
+                    draw(&[(5.5, 8.0), (13.2, 8.0)]);
+                    draw(&[(5.5, 12.0), (13.2, 12.0)]);
+                    &[(3.0, 8.0), (3.0, 12.0)]
                 }
                 Icon::PanelLeft => {
                     draw(&[

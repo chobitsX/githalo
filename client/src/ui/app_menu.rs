@@ -956,6 +956,13 @@ impl DesktopView {
                         "Tab / ⇧Tab".to_owned(),
                         tr("智能缩进 / 块反缩进", "Indent / Outdent"),
                     ),
+                    (
+                        format!("⇧{m}V"),
+                        tr(
+                            "切换 Markdown 分屏 / 预览",
+                            "Toggle Markdown Split / Preview",
+                        ),
+                    ),
                 ],
             ),
         ];

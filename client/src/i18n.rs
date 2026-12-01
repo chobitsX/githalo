@@ -200,6 +200,33 @@ impl BranchClickMode {
     }
 }
 
+/// View mode for Markdown files opened in the project file viewer.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum MarkdownViewMode {
+    Source,
+    #[default]
+    Split,
+    Preview,
+}
+
+impl MarkdownViewMode {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Split => "split",
+            Self::Preview => "preview",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "source" => Self::Source,
+            "preview" => Self::Preview,
+            _ => Self::Split,
+        }
+    }
+}
+
 /// Persisted lightweight desktop preferences stored next to the workspace database.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPreferences {
@@ -223,6 +250,10 @@ pub struct AppPreferences {
     pub commit_no_verify: bool,
     pub commit_show_conventional: bool,
     pub show_changes_to_parents: bool,
+    /// Markdown 文件打开时的默认显示模式（默认分屏并记忆上次选择）。
+    pub markdown_view_mode: MarkdownViewMode,
+    /// Markdown 预览右侧目录大纲（TOC）展开状态。
+    pub markdown_show_toc: bool,
     /// 启动后在后台静默检查 GitHub 新版本（默认开启）。
     pub auto_check_updates: bool,
     /// 上次自动检查更新的 Unix 秒时间戳（用于 6 小时冷却节流）。
@@ -273,6 +304,8 @@ impl Default for AppPreferences {
             commit_no_verify: false,
             commit_show_conventional: false,
             show_changes_to_parents: false,
+            markdown_view_mode: MarkdownViewMode::Split,
+            markdown_show_toc: true,
             auto_check_updates: true,
             last_update_check_epoch: 0,
             skipped_update_version: String::new(),
@@ -348,6 +381,10 @@ impl AppPreferences {
                 "commit_no_verify" => prefs.commit_no_verify = parse_bool(value),
                 "commit_show_conventional" => prefs.commit_show_conventional = parse_bool(value),
                 "show_changes_to_parents" => prefs.show_changes_to_parents = parse_bool(value),
+                "markdown_view_mode" => {
+                    prefs.markdown_view_mode = MarkdownViewMode::from_key(value);
+                }
+                "markdown_show_toc" => prefs.markdown_show_toc = parse_bool(value),
                 "auto_check_updates" => prefs.auto_check_updates = parse_bool(value),
                 "last_update_check_epoch" => {
                     if let Ok(ts) = value.trim().parse::<u64>() {
@@ -399,7 +436,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\npull_strategy={}\nshow_commit_details={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nauto_check_updates={}\nlast_update_check_epoch={}\nskipped_update_version={}\n",
+            "language={}\ntheme={}\nui_scale={}\npull_strategy={}\nshow_commit_details={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nlast_update_check_epoch={}\nskipped_update_version={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -420,6 +457,8 @@ impl AppPreferences {
             self.commit_no_verify,
             self.commit_show_conventional,
             self.show_changes_to_parents,
+            self.markdown_view_mode.as_key(),
+            self.markdown_show_toc,
             self.auto_check_updates,
             self.last_update_check_epoch,
             self.skipped_update_version,
@@ -518,6 +557,8 @@ mod tests {
             commit_no_verify: true,
             commit_show_conventional: true,
             show_changes_to_parents: true,
+            markdown_view_mode: MarkdownViewMode::Preview,
+            markdown_show_toc: false,
             auto_check_updates: false,
             last_update_check_epoch: 1_795_740_000,
             skipped_update_version: "0.8.1".to_owned(),
@@ -526,5 +567,23 @@ mod tests {
         };
         saved.save(&path).unwrap();
         assert_eq!(AppPreferences::load(&path), saved);
+    }
+
+    #[test]
+    fn markdown_view_mode_parses_and_defaults_to_split() {
+        assert_eq!(MarkdownViewMode::default(), MarkdownViewMode::Split);
+        assert_eq!(
+            MarkdownViewMode::from_key("source"),
+            MarkdownViewMode::Source
+        );
+        assert_eq!(
+            MarkdownViewMode::from_key("PREVIEW"),
+            MarkdownViewMode::Preview
+        );
+        assert_eq!(MarkdownViewMode::from_key("split"), MarkdownViewMode::Split);
+        assert_eq!(
+            MarkdownViewMode::from_key("unknown"),
+            MarkdownViewMode::Split
+        );
     }
 }

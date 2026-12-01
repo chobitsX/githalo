@@ -26,12 +26,17 @@ Third-Party & Reference Notices
    Diff syntax highlighting.
    Licensed under the MIT License.
 
-4. Offline Git Test Fixture (Scap)
+4. pulldown-cmark (Markdown Parser)
+   GitHalo uses `pulldown-cmark` (https://github.com/pulldown-cmark/pulldown-cmark)
+   for CommonMark and GitHub Flavored Markdown parsing in the Markdown previewer.
+   Licensed under the MIT License.
+
+5. Offline Git Test Fixture (Scap)
    `client/src/git/fixtures/sync.bundle` is derived from the public Git
    history of `zed-industries/scap` (MIT License). See
    `client/src/git/fixtures/SCAP-LICENSE.txt` and
    `client/src/git/fixtures/README.md` for full attribution details.
 
-5. Other Rust Dependencies
+6. Other Rust Dependencies
    All Cargo dependencies are listed in `client/Cargo.toml` and pinned in
    `client/Cargo.lock`, subject to their respective open-source licenses.

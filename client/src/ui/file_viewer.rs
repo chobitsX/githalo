@@ -2,19 +2,23 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use githalo::i18n::{is_zh, tr};
+use githalo::i18n::{MarkdownViewMode, is_zh, tr};
+use githalo::markdown::{self, ResolvedLink};
 use githalo::project_files::{GutterDiffHunk, GutterDiffKind};
 use githalo::syntax;
-use githalo::workspace::{Action, ChangedFile, FileGitStatus, OpenProjectFile, ProjectFileContent};
+use githalo::workspace::{
+    Action, ChangedFile, FileGitStatus, OpenProjectFile, Panel, ProjectFileContent,
+};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, App, ClipboardItem, Context, Div, Entity, Focusable, FontWeight, SharedString,
-    Window, div, prelude::*, px, rgb,
+    AnyElement, App, ClipboardItem, Context, CursorStyle, Div, Entity, Focusable, FontWeight,
+    MouseButton, Pixels, Role, SharedString, Window, div, prelude::*, px, rgb,
 };
 
 use super::code_editor::{CodeEditor, EditorEvent};
 use super::components::*;
 use super::file_icons::file_type_icon;
+use super::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent};
 use super::operations::review_detail;
 use super::overlay::{
     Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading, menu_item, menu_rule,
@@ -34,7 +38,11 @@ pub(super) struct FileViewerUi {
     pub(super) pending_focus_path: Option<PathBuf>,
     pub(super) pending_inline_blame: BTreeSet<PathBuf>,
     pub(super) force_reload_paths: HashSet<PathBuf>,
+    pub(super) markdown_editor_width: Option<Pixels>,
+    pub(super) markdown_split_drag: Option<(Pixels, Pixels)>,
     editors: BTreeMap<PathBuf, Entity<CodeEditor>>,
+    markdown_previews: BTreeMap<PathBuf, Entity<MarkdownPreview>>,
+    pending_markdown_anchors: BTreeMap<PathBuf, String>,
     worktree: Option<WorktreeTarget>,
 }
 
@@ -92,7 +100,11 @@ impl FileViewerUi {
             pending_focus_path: None,
             pending_inline_blame: BTreeSet::new(),
             force_reload_paths: HashSet::new(),
+            markdown_editor_width: None,
+            markdown_split_drag: None,
             editors: BTreeMap::new(),
+            markdown_previews: BTreeMap::new(),
+            pending_markdown_anchors: BTreeMap::new(),
             worktree: None,
         }
     }
@@ -100,6 +112,21 @@ impl FileViewerUi {
     pub(super) fn rehighlight_all(&self, cx: &mut Context<DesktopView>) {
         for editor in self.editors.values() {
             editor.update(cx, |ed, cx| ed.rehighlight(cx));
+        }
+        for preview in self.markdown_previews.values() {
+            preview.update(cx, |p, cx| p.rehighlight(cx));
+        }
+    }
+
+    pub(super) fn remeasure_previews(&self, cx: &mut Context<DesktopView>) {
+        for preview in self.markdown_previews.values() {
+            preview.update(cx, |p, cx| p.remeasure(cx));
+        }
+    }
+
+    pub(super) fn set_markdown_toc_visible(&self, visible: bool, cx: &mut Context<DesktopView>) {
+        for preview in self.markdown_previews.values() {
+            preview.update(cx, |p, cx| p.set_toc_visible(visible, cx));
         }
     }
 
@@ -275,7 +302,10 @@ impl DesktopView {
             self.file_viewer_ui.pending_focus_path = None;
             self.file_viewer_ui.pending_inline_blame.clear();
             self.file_viewer_ui.force_reload_paths.clear();
+            self.file_viewer_ui.markdown_split_drag = None;
             self.file_viewer_ui.editors.clear();
+            self.file_viewer_ui.markdown_previews.clear();
+            self.file_viewer_ui.pending_markdown_anchors.clear();
             self.file_viewer_ui.find_bar_open = false;
             self.file_viewer_ui.replace_bar_open = false;
             self.file_viewer_ui.goto_bar_open = false;
@@ -304,6 +334,9 @@ impl DesktopView {
         self.file_viewer_ui
             .editors
             .retain(|p, _| open_paths.contains(p));
+        self.file_viewer_ui
+            .markdown_previews
+            .retain(|p, _| open_paths.contains(p));
 
         for open in &self.workspace.open_project_files {
             if let Some(editor) = self.file_viewer_ui.editors.get(&open.path).cloned() {
@@ -311,6 +344,7 @@ impl DesktopView {
                 let gutter = open.gutter_diff.clone();
                 let blame = open.inline_blame.clone();
                 let blame_loading = open.inline_blame_loading;
+                let mut text_synced = false;
                 editor.update(cx, |ed, cx| {
                     ed.set_gutter_diff(gutter, cx);
                     ed.set_inline_blame(blame, blame_loading, cx);
@@ -321,9 +355,20 @@ impl DesktopView {
                         ed.set_read_only(*truncated, cx);
                         if force || open.revision > ed.base_revision() {
                             ed.sync_saved_revision(content, open.revision, force, cx);
+                            text_synced = true;
                         }
                     }
                 });
+                if text_synced
+                    && let Some(preview) = self
+                        .file_viewer_ui
+                        .markdown_previews
+                        .get(&open.path)
+                        .cloned()
+                {
+                    let latest = editor.read(cx).text().to_owned();
+                    preview.update(cx, |p, cx| p.update_source(latest, 0, cx));
+                }
             }
         }
     }
@@ -391,7 +436,22 @@ impl DesktopView {
                 &editor,
                 window,
                 move |view, _, event: &EditorEvent, window, cx| match event {
-                    EditorEvent::Changed | EditorEvent::CursorMoved => {
+                    EditorEvent::Changed => {
+                        if markdown::is_markdown_path(&event_path)
+                            && view.markdown_view_mode != MarkdownViewMode::Source
+                            && let Some(preview) = view
+                                .file_viewer_ui
+                                .markdown_previews
+                                .get(&event_path)
+                                .cloned()
+                            && let Some(ed) = view.file_viewer_ui.editors.get(&event_path).cloned()
+                        {
+                            let latest = ed.read(cx).text().to_owned();
+                            preview.update(cx, |p, cx| p.update_source(latest, 80, cx));
+                        }
+                        cx.notify();
+                    }
+                    EditorEvent::CursorMoved => {
                         cx.notify();
                     }
                     EditorEvent::GutterContextMenu { line_idx, position } => {
@@ -453,7 +513,159 @@ impl DesktopView {
             }
             if self.file_viewer_ui.pending_focus_path.as_ref() == Some(&path) {
                 self.file_viewer_ui.pending_focus_path = None;
-                editor.focus_handle(cx).focus(window, cx);
+                if !markdown::is_markdown_path(&path)
+                    || self.markdown_view_mode != MarkdownViewMode::Preview
+                {
+                    editor.focus_handle(cx).focus(window, cx);
+                }
+            }
+        }
+
+        if self.markdown_view_mode != MarkdownViewMode::Source
+            && let Some(active_path) = self.workspace.active_project_file.clone()
+            && markdown::is_markdown_path(&active_path)
+            && self.file_viewer_ui.editors.contains_key(&active_path)
+        {
+            self.ensure_markdown_preview_for_path(&active_path, window, cx);
+        }
+    }
+
+    pub(super) fn ensure_markdown_preview_for_path(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !markdown::is_markdown_path(path) {
+            return;
+        }
+        let Some(ed) = self.file_viewer_ui.editors.get(path).cloned() else {
+            return;
+        };
+        let pending_anchor = self.file_viewer_ui.pending_markdown_anchors.remove(path);
+
+        if let Some(existing) = self.file_viewer_ui.markdown_previews.get(path).cloned() {
+            let latest = ed.read(cx).text().to_owned();
+            existing.update(cx, |p, cx| {
+                p.set_toc_visible(self.markdown_show_toc, cx);
+                p.update_source(latest, 0, cx);
+                if let Some(anchor) = pending_anchor {
+                    p.set_pending_anchor(Some(anchor), cx);
+                }
+            });
+            return;
+        }
+
+        let initial_text = ed.read(cx).text().to_owned();
+        let worktree_root = self.active_worktree().map(|t| t.root.clone());
+        let toc_visible = self.markdown_show_toc;
+        let preview = cx.new(|cx| {
+            let mut p = MarkdownPreview::new(
+                path.to_path_buf(),
+                worktree_root,
+                initial_text,
+                toc_visible,
+                cx,
+            );
+            if let Some(anchor) = pending_anchor {
+                p.set_pending_anchor(Some(anchor), cx);
+            }
+            p
+        });
+
+        let link_path = path.to_path_buf();
+        cx.subscribe_in(
+            &preview,
+            window,
+            move |view, _, event: &MarkdownPreviewEvent, window, cx| match event {
+                MarkdownPreviewEvent::OpenLink { raw_url } => {
+                    view.handle_markdown_link(&link_path, raw_url, window, cx);
+                }
+                MarkdownPreviewEvent::HoverLink { hint } => {
+                    view.set_hovered_hint(hint.clone(), cx);
+                }
+                MarkdownPreviewEvent::ToggleToc => {
+                    view.toggle_markdown_toc(cx);
+                }
+            },
+        )
+        .detach();
+
+        self.file_viewer_ui
+            .markdown_previews
+            .insert(path.to_path_buf(), preview);
+    }
+
+    fn handle_markdown_link(
+        &mut self,
+        current_path: &Path,
+        raw_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw_url.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("mailto:")
+        {
+            cx.open_url(trimmed);
+            return;
+        }
+        let Some(root) = self.active_worktree().map(|t| t.root.clone()) else {
+            return;
+        };
+        match markdown::resolve_link_target(&root, current_path, trimmed) {
+            ResolvedLink::ExternalUrl(url) => {
+                cx.open_url(&url);
+            }
+            ResolvedLink::HeadingAnchor(anchor) => {
+                if let Some(preview) = self
+                    .file_viewer_ui
+                    .markdown_previews
+                    .get(current_path)
+                    .cloned()
+                {
+                    let found = preview.update(cx, |p, cx| p.scroll_to_anchor(&anchor, cx));
+                    if !found {
+                        self.notice = Some(if is_zh() {
+                            format!("未在当前文档中找到章节锚点：#{anchor}")
+                        } else {
+                            format!("Heading anchor not found: #{anchor}")
+                        });
+                        cx.notify();
+                    }
+                }
+            }
+            ResolvedLink::RepoFile { relative, anchor } => {
+                if let Some(anchor) = anchor
+                    && markdown::is_markdown_path(&relative)
+                {
+                    if let Some(preview) = self
+                        .file_viewer_ui
+                        .markdown_previews
+                        .get(&relative)
+                        .cloned()
+                    {
+                        preview.update(cx, |p, cx| p.set_pending_anchor(Some(anchor), cx));
+                    } else {
+                        self.file_viewer_ui
+                            .pending_markdown_anchors
+                            .insert(relative.clone(), anchor);
+                    }
+                }
+                self.open_project_file_tab(relative, false, window, cx);
+            }
+            ResolvedLink::RepoDir(relative) => {
+                self.sidebar_visible = true;
+                self.dispatch(Action::ShowPanel(Panel::ProjectFiles), cx);
+                self.file_viewer_ui.selected_tree_path = Some(relative.clone());
+                self.dispatch(Action::ExpandProjectDir(relative), cx);
+                self.refresh_app_menus(cx);
+            }
+            ResolvedLink::Unsupported(reason) => {
+                self.notice = Some(reason);
+                cx.notify();
             }
         }
     }
@@ -639,6 +851,8 @@ impl DesktopView {
     pub(super) fn force_close_project_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.file_viewer_ui.pending_inline_blame.remove(&path);
         self.file_viewer_ui.force_reload_paths.remove(&path);
+        self.file_viewer_ui.pending_markdown_anchors.remove(&path);
+        self.file_viewer_ui.markdown_previews.remove(&path);
         self.dispatch(Action::CloseProjectFile(path), cx);
     }
 
@@ -762,6 +976,13 @@ impl DesktopView {
         let path = open.path.clone();
         let lang_label = syntax::language_label(&path);
         let editor = self.file_viewer_ui.editors.get(&path).cloned();
+        let is_markdown = markdown::is_markdown_path(&path);
+        let md_mode = self.markdown_view_mode;
+        let show_editor = !is_markdown || md_mode != MarkdownViewMode::Preview;
+        let show_preview = is_markdown && md_mode != MarkdownViewMode::Source;
+        let preview = show_preview
+            .then(|| self.file_viewer_ui.markdown_previews.get(&path).cloned())
+            .flatten();
         let is_dirty = editor.as_ref().is_some_and(|e| e.read(cx).is_dirty());
         let is_read_only = editor.as_ref().is_some_and(|e| e.read(cx).is_read_only());
         let blame_on = editor
@@ -847,7 +1068,87 @@ impl DesktopView {
                         })),
                 )
             })
-            .when(editor.is_some(), |bar| {
+            .when(is_markdown && editor.is_some(), |bar| {
+                let modes = [
+                    (MarkdownViewMode::Source, tr("源码", "Source")),
+                    (MarkdownViewMode::Split, tr("分屏", "Split")),
+                    (MarkdownViewMode::Preview, tr("预览", "Preview")),
+                ];
+                let toc_count = preview.as_ref().map_or(0, |p| p.read(cx).toc_count());
+                let toc_label = if toc_count > 0 {
+                    if is_zh() {
+                        format!("大纲 ({toc_count})")
+                    } else {
+                        format!("Outline ({toc_count})")
+                    }
+                } else {
+                    tr("大纲", "Outline").to_owned()
+                };
+                bar.child(
+                    div()
+                        .flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(theme().border))
+                        .bg(rgb(theme().chrome))
+                        .p(px(1.5))
+                        .children(modes.into_iter().enumerate().map(|(idx, (mode, label))| {
+                            let active = md_mode == mode;
+                            div()
+                                .id(("md-view-mode", idx))
+                                .role(Role::Button)
+                                .aria_selected(active)
+                                .tab_index(0)
+                                .h(px(21.))
+                                .px(px(8.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .text_size(px(11.5))
+                                .bg(rgb(if active {
+                                    theme().active
+                                } else {
+                                    theme().chrome
+                                }))
+                                .text_color(rgb(if active {
+                                    theme().brand_text
+                                } else {
+                                    theme().subtle
+                                }))
+                                .when(active, |s| s.font_weight(FontWeight::MEDIUM))
+                                .hover(|s| {
+                                    if active {
+                                        s
+                                    } else {
+                                        s.text_color(rgb(theme().text))
+                                    }
+                                })
+                                .child(label)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.set_markdown_view_mode(mode, window, cx);
+                                }))
+                        })),
+                )
+                .when(show_preview, |b| {
+                    let toc_on = self.markdown_show_toc;
+                    b.child(
+                        icon_text_button("md-toggle-toc", Icon::ListTree, toc_label, false, true)
+                            .h(px(23.))
+                            .text_size(px(11.5))
+                            .when(toc_on, |btn| {
+                                btn.bg(rgb(theme().active))
+                                    .border_color(rgb(theme().active_border))
+                                    .text_color(rgb(theme().brand_text))
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.toggle_markdown_toc(cx);
+                            })),
+                    )
+                })
+            })
+            .when(editor.is_some() && show_editor, |bar| {
                 bar.child(
                     icon_button(
                         "editor-toggle-find",
@@ -926,7 +1227,7 @@ impl DesktopView {
             );
 
         // Collapsible Find / Replace bar
-        let find_bar: Option<Div> = (self.file_viewer_ui.find_bar_open && editor.is_some()).then(|| {
+        let find_bar: Option<Div> = (self.file_viewer_ui.find_bar_open && editor.is_some() && show_editor).then(|| {
             let (cur, total) = editor
                 .as_ref()
                 .map_or((0, 0), |e| e.read(cx).find_match_status());
@@ -1152,7 +1453,7 @@ impl DesktopView {
 
         // Collapsible Go to Line bar
         let goto_bar: Option<Div> =
-            (self.file_viewer_ui.goto_bar_open && editor.is_some()).then(|| {
+            (self.file_viewer_ui.goto_bar_open && editor.is_some() && show_editor).then(|| {
                 let max_lines = editor.as_ref().map_or(1, |e| e.read(cx).line_count());
                 div()
                     .key_context("GroupNameDialog")
@@ -1223,14 +1524,119 @@ impl DesktopView {
         } else if let Some(err) = &open.error {
             empty(err.clone()).into_any_element()
         } else if let Some(editor) = editor.clone() {
-            div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(editor)
-                .into_any_element()
+            if is_markdown && md_mode == MarkdownViewMode::Preview {
+                if let Some(preview_entity) = preview {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(preview_entity)
+                        .into_any_element()
+                } else {
+                    empty(tr(
+                        "正在初始化 Markdown 预览…",
+                        "Initializing Markdown preview…",
+                    ))
+                    .into_any_element()
+                }
+            } else if is_markdown && md_mode == MarkdownViewMode::Split {
+                let left_pane = div()
+                    .min_h_0()
+                    .min_w(px(220.))
+                    .flex()
+                    .flex_col()
+                    .when_some(self.file_viewer_ui.markdown_editor_width, |d, w| {
+                        d.w(w).flex_shrink_0()
+                    })
+                    .when(self.file_viewer_ui.markdown_editor_width.is_none(), |d| {
+                        d.flex_1()
+                    })
+                    .child(editor);
+
+                let splitter = div()
+                    .id("markdown-split-divider")
+                    .w(px(5.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(rgb(theme().border))
+                    .bg(rgb(theme().panel))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|s| s.bg(rgb(theme().brand)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                            if event.click_count >= 2 {
+                                view.file_viewer_ui.markdown_editor_width = None;
+                                view.file_viewer_ui.markdown_split_drag = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            let viewport = window.viewport_size().width;
+                            let sidebar_w = if view.sidebar_visible {
+                                view.sidebar_width_for(viewport) + px(4.)
+                            } else {
+                                px(0.)
+                            };
+                            let scale = view.ui_scale as f32 / 100.;
+                            let avail = (viewport - px(38. * scale) - sidebar_w).max(px(480.));
+                            let start_w = view
+                                .file_viewer_ui
+                                .markdown_editor_width
+                                .unwrap_or((avail - px(5.)) * 0.5)
+                                .clamp(px(220.), (avail - px(240.)).max(px(220.)));
+                            view.file_viewer_ui.markdown_split_drag =
+                                Some((event.position.x, start_w));
+                            cx.stop_propagation();
+                        }),
+                    );
+
+                let right_pane: AnyElement = if let Some(preview_entity) = preview {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w(px(220.))
+                        .flex()
+                        .flex_col()
+                        .child(preview_entity)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w(px(220.))
+                        .flex()
+                        .flex_col()
+                        .child(empty(tr(
+                            "正在初始化 Markdown 预览…",
+                            "Initializing Markdown preview…",
+                        )))
+                        .into_any_element()
+                };
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .child(left_pane)
+                    .child(splitter)
+                    .child(right_pane)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(editor)
+                    .into_any_element()
+            }
         } else {
             match &open.content {
                 Some(ProjectFileContent::Binary { total_bytes }) => {
@@ -1319,7 +1725,7 @@ impl DesktopView {
         };
 
         // Rebased-inspired bottom editor status bar
-        let status_bar: Option<Div> = editor.map(|ed_entity| {
+        let status_bar: Option<Div> = show_editor.then_some(editor).flatten().map(|ed_entity| {
             let ed = ed_entity.read(cx);
             let (ln, col) = ed.cursor_line_col();
             let sel_len = ed.selection_char_len();

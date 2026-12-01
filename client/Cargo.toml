@@ -16,6 +16,7 @@ desktop = ["dep:gpui", "dep:gpui_platform"]
 async-channel = "2.5"
 chrono = "0.4"
 dirs = "6"
+pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.39", features = ["bundled"] }
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 tempfile = "3"

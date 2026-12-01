@@ -141,6 +141,61 @@ fn find_syntax<'a>(syntaxes: &'a SyntaxSet, path: &Path) -> &'a SyntaxReference 
     syntaxes.find_syntax_plain_text()
 }
 
+fn find_syntax_by_language_hint<'a>(syntaxes: &'a SyntaxSet, hint: &str) -> &'a SyntaxReference {
+    let token = hint
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if token.is_empty() {
+        return syntaxes.find_syntax_plain_text();
+    }
+    let mapped_path = match token.as_str() {
+        "rs" | "rust" => Some("a.rs"),
+        "ts" | "typescript" | "mts" | "cts" => Some("a.ts"),
+        "tsx" => Some("a.tsx"),
+        "js" | "javascript" | "mjs" | "cjs" => Some("a.js"),
+        "jsx" => Some("a.jsx"),
+        "sh" | "bash" | "zsh" | "fish" | "shell" | "console" | "shellsession" => Some("a.sh"),
+        "py" | "python" | "py3" | "pyi" => Some("a.py"),
+        "yml" | "yaml" => Some("a.yml"),
+        "json" | "jsonc" | "json5" | "jsonl" => Some("a.json"),
+        "toml" => Some("a.toml"),
+        "ini" | "conf" | "cfg" | "properties" => Some("a.ini"),
+        "md" | "markdown" | "mdx" => Some("a.md"),
+        "html" | "htm" | "xhtml" => Some("a.html"),
+        "css" => Some("a.css"),
+        "scss" | "sass" | "less" => Some("a.scss"),
+        "xml" | "svg" | "plist" => Some("a.xml"),
+        "go" | "golang" => Some("a.go"),
+        "java" => Some("a.java"),
+        "kt" | "kotlin" | "kts" => Some("a.kt"),
+        "swift" => Some("a.swift"),
+        "c" => Some("a.c"),
+        "cpp" | "c++" | "cxx" | "cc" | "hpp" => Some("a.cpp"),
+        "cs" | "csharp" => Some("a.cs"),
+        "sql" | "postgres" | "postgresql" | "mysql" | "sqlite" => Some("a.sql"),
+        "rb" | "ruby" => Some("a.rb"),
+        "php" => Some("a.php"),
+        "lua" => Some("a.lua"),
+        "r" => Some("a.r"),
+        "dockerfile" | "docker" => Some("Dockerfile"),
+        "makefile" | "make" => Some("Makefile"),
+        "diff" | "patch" => Some("a.diff"),
+        _ => None,
+    };
+    if let Some(pseudo) = mapped_path {
+        let s = find_syntax(syntaxes, Path::new(pseudo));
+        if s.name != syntaxes.find_syntax_plain_text().name {
+            return s;
+        }
+    }
+    syntaxes
+        .find_syntax_by_token(&token)
+        .unwrap_or_else(|| syntaxes.find_syntax_plain_text())
+}
+
 /// Human-readable display label for the detected language of `path`.
 pub fn language_label(path: &Path) -> &'static str {
     let name = path
@@ -400,6 +455,57 @@ pub fn highlight_code_lines(path: &Path, lines: &[&str]) -> Vec<Vec<SyntaxSpan>>
     highlight_code_lines_for_theme(path, lines, crate::theme::is_light())
 }
 
+/// Highlight a Markdown fenced code snippet using a language hint and bounded wall-clock budget.
+///
+/// Returns one `Vec<SyntaxSpan>` per line matching `code.split('\n')` (with trailing `\r` excluded).
+pub fn highlight_code_snippet_for_theme(
+    language_hint: &str,
+    code: &str,
+    light: bool,
+    budget: Duration,
+) -> Vec<Vec<SyntaxSpan>> {
+    let eng = engine();
+    let syntax = find_syntax_by_language_hint(&eng.syntaxes, language_hint);
+    let theme = if light {
+        &eng.light_theme
+    } else {
+        &eng.dark_theme
+    };
+    let mut highlighter = SafeLineHighlighter::new(syntax, theme);
+    let mut result = Vec::new();
+    if code.is_empty() {
+        result.push(Vec::new());
+        return result;
+    }
+
+    let started = Instant::now();
+    let mut budget_exceeded = false;
+    let mut processed = 0usize;
+    for (idx, line_with_ending) in LinesWithEndings::from(code).enumerate() {
+        let content_len = line_with_ending.trim_end_matches(['\r', '\n']).len();
+        if idx >= MAX_HIGHLIGHT_LINES || budget_exceeded {
+            result.push(Vec::new());
+            continue;
+        }
+        if processed > 0 && processed.is_multiple_of(16) && started.elapsed() >= budget {
+            budget_exceeded = true;
+            result.push(Vec::new());
+            continue;
+        }
+        processed += 1;
+        result.push(highlighter.highlight_line(
+            &eng.syntaxes,
+            line_with_ending,
+            content_len,
+            light,
+        ));
+    }
+    if code.ends_with('\n') {
+        result.push(Vec::new());
+    }
+    result
+}
+
 /// Highlight a sequence of code lines with an explicit light/dark theme selection.
 pub fn highlight_code_lines_for_theme(
     path: &Path,
@@ -574,5 +680,42 @@ mod tests {
             }
         }
         assert_ne!(dark[1], light[1]);
+    }
+
+    #[test]
+    fn highlights_code_snippets_by_language_hint_safely() {
+        let budget = Duration::from_millis(400);
+        for (lang, snippet) in [
+            (
+                "rust",
+                "pub fn add(a: i32, b: i32) -> i32 { a + b } // 中文",
+            ),
+            (
+                "typescript",
+                "const msg: string = '你好';\nexport default msg;",
+            ),
+            ("bash", "#!/usr/bin/env bash\necho \"hello\" && exit 0"),
+            ("unknown-lang-xyz", "plain text 中文内容"),
+        ] {
+            for light in [false, true] {
+                let spans = highlight_code_snippet_for_theme(lang, snippet, light, budget);
+                let lines: Vec<&str> = snippet.split('\n').collect();
+                assert_eq!(spans.len(), lines.len(), "lang={lang}");
+                for (line, line_spans) in lines.iter().zip(&spans) {
+                    for span in line_spans {
+                        assert!(span.start < span.end);
+                        assert!(span.end <= line.len());
+                        assert!(line.is_char_boundary(span.start));
+                        assert!(line.is_char_boundary(span.end));
+                    }
+                }
+                if lang != "unknown-lang-xyz" {
+                    assert!(
+                        spans.iter().any(|s| !s.is_empty()),
+                        "expected non-empty spans for lang={lang}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -898,6 +898,27 @@ impl Workspace {
         self.rebuild_tree();
     }
 
+    pub(super) fn expand_project_dir(&mut self, path: &Path) {
+        if !self.dirs.contains_key(Path::new("")) {
+            self.load_dir(PathBuf::new());
+        }
+        let mut chain = Vec::new();
+        let mut cur = PathBuf::new();
+        for comp in path.components() {
+            if let std::path::Component::Normal(part) = comp {
+                cur.push(part);
+                chain.push(cur.clone());
+            }
+        }
+        for dir in chain {
+            self.expanded_dirs.insert(dir.clone());
+            if !self.dirs.contains_key(&dir) {
+                self.load_dir(dir);
+            }
+        }
+        self.rebuild_tree();
+    }
+
     pub(super) fn apply_directory(
         &mut self,
         path: PathBuf,
