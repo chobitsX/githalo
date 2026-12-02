@@ -114,18 +114,16 @@ pub fn detect_system_theme() -> ThemeMode {
         _ => {}
     }
 
-    let mut detected = ThemeMode::Dark;
     SYSTEM_THEME_ENV_ONCE.get_or_init(|| {
         #[cfg(target_os = "macos")]
-        {
-            detected = detect_macos_interface_style();
-        }
+        let detected = detect_macos_interface_style();
+        #[cfg(not(target_os = "macos"))]
+        let detected = ThemeMode::Dark;
         set_cached_system_theme(detected);
     });
     match CACHED_SYSTEM_THEME.load(Ordering::Relaxed) {
-        1 => ThemeMode::Dark,
         2 => ThemeMode::Light,
-        _ => detected,
+        _ => ThemeMode::Dark,
     }
 }
 
