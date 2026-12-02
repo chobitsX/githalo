@@ -967,3 +967,37 @@ impl Workspace {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_late_patch_completion_does_not_restore_the_previous_worktree_diff() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let first = WorktreeId::new(1).unwrap();
+        let second = WorktreeId::new(2).unwrap();
+        for (id, name) in [(first, "first"), (second, "second")] {
+            ws.repos.push(RepoRow::new(WorktreeTarget {
+                id,
+                root: temp.path().join(name),
+                path_revision: 1,
+            }));
+        }
+
+        ws.selected = Some(first);
+        ws.selected_file = Some("README.md".into());
+        ws.diff_loading = true;
+        let old_request = ws.next_id();
+        ws.patch_request = old_request;
+
+        ws.dispatch(Action::Select(second));
+        ws.apply(Update(Event::Patch(old_request, Ok("old patch".into()))));
+
+        assert_eq!(ws.selected, Some(second));
+        assert!(!ws.diff_loading);
+        assert!(ws.selected_file.is_none());
+        assert!(ws.diff.is_none());
+    }
+}

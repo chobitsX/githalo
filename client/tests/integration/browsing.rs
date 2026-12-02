@@ -370,6 +370,13 @@ fn batch_cherry_pick_and_batch_revert_apply_multiple_commits() {
     let root = directory.path().join("batch-ops");
     fs::create_dir_all(&root).unwrap();
     run_git(&root, &["init", "-b", "main"]);
+    // The application runs its own Git commands without the fixture helper's environment.
+    run_git(&root, &["config", "--local", "user.name", "Tester"]);
+    run_git(
+        &root,
+        &["config", "--local", "user.email", "tester@example.com"],
+    );
+    run_git(&root, &["config", "--local", "commit.gpgSign", "false"]);
 
     fs::write(root.join("base.txt"), "base\n").unwrap();
     run_git(&root, &["add", "."]);

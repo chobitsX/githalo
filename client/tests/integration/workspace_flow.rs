@@ -340,22 +340,14 @@ fn selections_and_project_files_follow_the_worktree_and_groups_reopen() {
     );
     assert!(!harness.group(Some(store)).expanded);
     assert!(!harness.group(None).expanded);
-    assert!(matches!(
-        harness.updates.try_recv(),
-        Err(TryRecvError::Empty)
-    ));
 
-    // Take the patch completion out of the queue before switching, then deliver it afterward.
+    // Switch before applying the pending patch. Repository status and nested-scan
+    // updates can arrive independently of the patch completion.
     harness
         .workspace
         .dispatch(Action::SelectFile(MAIN_FILE.into()));
     assert!(harness.workspace.diff_loading);
-    let first_patch = harness.receive(
-        "complete the first worktree's pending patch",
-        Instant::now() + WAIT,
-    );
     harness.workspace.dispatch(Action::Select(second_id));
-    harness.workspace.apply(first_patch);
     assert_eq!(harness.workspace.selected, Some(second_id));
     assert!(harness.workspace.diff.is_none());
     assert!(harness.workspace.selected_file.is_none());
@@ -370,6 +362,8 @@ fn selections_and_project_files_follow_the_worktree_and_groups_reopen() {
                     .any(|commit| commit.oid == UPSTREAM)
         },
     );
+    assert!(harness.workspace.diff.is_none());
+    assert!(harness.workspace.selected_file.is_none());
     harness.workspace.dispatch(Action::ToggleDir("src".into()));
     harness.wait("read the second worktree's src directory", |workspace| {
         has_tree_entry(workspace, "src/second-only.txt")
@@ -1288,7 +1282,7 @@ fn init_plain_repo(base: &Path, name: &str) -> PathBuf {
     let path = base.join(name);
     fs::create_dir_all(&path).unwrap();
     git(&path, &["init", "-q"]);
-    path
+    path.canonicalize().unwrap()
 }
 
 #[test]
@@ -1524,7 +1518,19 @@ fn expand_project_dir_opens_nested_folders_along_relative_path() {
     fs::write(repo.join("README.md"), "# Root\n").unwrap();
     fs::write(repo.join("部署运维/本地环境/configs/app.md"), "# Config\n").unwrap();
     git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-q", "-m", "init"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=GitHalo Tests",
+            "-c",
+            "user.email=githalo-test@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ],
+    );
 
     let mut harness = Harness::open(&root.join("workspace.sqlite3"));
     let _id = harness.add_repo(&repo, None);
