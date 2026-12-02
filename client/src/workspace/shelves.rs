@@ -27,6 +27,12 @@ pub enum ShelfAction {
         paths: Vec<PathBuf>,
         keep_local: bool,
     },
+    UnshelveFiles {
+        snapshot: Arc<ShelfSnapshot>,
+        entry: ShelfEntry,
+        paths: Vec<PathBuf>,
+        keep_entry: bool,
+    },
     Unshelve {
         snapshot: Arc<ShelfSnapshot>,
         entry: ShelfEntry,
@@ -164,23 +170,13 @@ impl Workspace {
                 snapshot,
                 entry,
                 keep_entry,
-            } => {
-                if self.shelves.loading || !self.current_shelf_snapshot(&snapshot) {
-                    self.daily_error("工作树或 Shelf 列表已变化，请刷新后再试");
-                    return;
-                }
-                let name = entry.name.clone();
-                self.write(snapshot.worktree().clone(), move || {
-                    let UnshelveOutcome::Restored { kept } =
-                        shelf::unshelve(&snapshot, &entry, keep_entry)?;
-                    let tail = if kept {
-                        "（原条目已保留）"
-                    } else {
-                        "（已移出 Shelf）"
-                    };
-                    Ok(Effect::Changed(format!("已恢复 Shelf「{name}」{tail}")))
-                });
-            }
+            } => self.restore_shelf(snapshot, entry, None, keep_entry),
+            ShelfAction::UnshelveFiles {
+                snapshot,
+                entry,
+                paths,
+                keep_entry,
+            } => self.restore_shelf(snapshot, entry, Some(paths), keep_entry),
             ShelfAction::Delete { snapshot, entry } => {
                 if self.shelves.loading || !self.current_shelf_snapshot(&snapshot) {
                     self.daily_error("工作树或 Shelf 列表已变化，请刷新后再试");
@@ -193,6 +189,32 @@ impl Workspace {
                 });
             }
         }
+    }
+
+    fn restore_shelf(
+        &mut self,
+        snapshot: Arc<ShelfSnapshot>,
+        entry: ShelfEntry,
+        paths: Option<Vec<PathBuf>>,
+        keep_entry: bool,
+    ) {
+        if self.shelves.loading || !self.current_shelf_snapshot(&snapshot) {
+            self.daily_error("工作树或 Shelf 列表已变化，请刷新后再试");
+            return;
+        }
+        let name = entry.name.clone();
+        self.write(snapshot.worktree().clone(), move || {
+            let UnshelveOutcome::Restored { kept } = match paths {
+                Some(paths) => shelf::unshelve_files(&snapshot, &entry, &paths, keep_entry)?,
+                None => shelf::unshelve(&snapshot, &entry, keep_entry)?,
+            };
+            let tail = if kept {
+                "（原条目已保留）"
+            } else {
+                "（已移出 Shelf）"
+            };
+            Ok(Effect::Changed(format!("已恢复 Shelf「{name}」{tail}")))
+        });
     }
 
     pub(super) fn apply_shelf(&mut self, event: ShelfEvent) {

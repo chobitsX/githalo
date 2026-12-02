@@ -9,7 +9,8 @@ use gpui::{
     point, prelude::*, px, rems, rgb, size,
 };
 
-use super::components::theme;
+use super::components::{Icon, icon, icon_button, theme};
+use githalo::i18n::tr;
 
 actions!(
     text_field,
@@ -154,6 +155,7 @@ pub(super) struct TextField {
     placeholder: SharedString,
     text: String,
     multiline: bool,
+    search: bool,
     custom_height: Option<Pixels>,
     anchor: usize,
     caret: usize,
@@ -198,6 +200,7 @@ impl TextField {
             placeholder: placeholder.into(),
             text,
             multiline: false,
+            search: false,
             custom_height: None,
             anchor: if select_all { 0 } else { end },
             caret: end,
@@ -217,6 +220,13 @@ impl TextField {
     pub(super) fn multiline(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
         Self {
             multiline: true,
+            ..Self::new(placeholder, String::new(), false, cx)
+        }
+    }
+
+    pub(super) fn search(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+        Self {
+            search: true,
             ..Self::new(placeholder, String::new(), false, cx)
         }
     }
@@ -272,6 +282,22 @@ impl TextField {
         self.last_edit_kind = None;
         cx.emit(Changed);
         cx.notify();
+    }
+
+    pub(super) fn replace_merge_result(
+        &mut self,
+        value: String,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.record_undo(EditKind::Other);
+        self.text = value;
+        self.caret = self.text.find("<<<<<<<").unwrap_or(self.text.len());
+        self.anchor = self.caret;
+        self.marked = None;
+        self.layout = None;
+        self.follow_caret = true;
+        self.changed(window, cx);
     }
 
     fn record_undo(&mut self, kind: EditKind) {
@@ -1024,7 +1050,7 @@ impl Render for TextField {
         };
         let text_canvas = text_canvas.w_full().h(canvas_height);
 
-        div()
+        let input = div()
             .id("input")
             .w_full()
             .h(box_height)
@@ -1032,6 +1058,9 @@ impl Render for TextField {
             .when(self.multiline, |el| el.items_start().py(px(6.)))
             .when(!self.multiline, |el| el.items_center())
             .px(px(7.))
+            .when(self.search && !self.text.is_empty(), |field| {
+                field.pr(rems(1.75))
+            })
             .bg(rgb(theme().panel))
             .border_1()
             .border_color(rgb(if focused {
@@ -1127,6 +1156,42 @@ impl Render for TextField {
             }))
             .on_action(cx.listener(|field, _: &Undo, w, cx| field.undo(w, cx)))
             .on_action(cx.listener(|field, _: &Redo, w, cx| field.redo(w, cx)))
-            .child(text_canvas)
+            .when(self.search, |field| {
+                field.gap(px(5.)).child(icon(Icon::Search, theme().subtle))
+            })
+            .child(text_canvas.when(self.search, |canvas| canvas.flex_1().min_w_0()));
+        if !self.search {
+            return input.into_any_element();
+        }
+        div()
+            .relative()
+            .w_full()
+            .child(input)
+            .when(!self.text.is_empty(), |group| {
+                group.child(
+                    div()
+                        .absolute()
+                        .right(px(4.))
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .child(
+                            icon_button(
+                                "clear-search",
+                                Icon::Close,
+                                tr("清除搜索", "Clear search"),
+                            )
+                            .size(rems(1.15))
+                            .on_click(cx.listener(
+                                |field, _, window, cx| {
+                                    field.clear(window, cx);
+                                    field.focus.focus(window, cx);
+                                },
+                            )),
+                        ),
+                )
+            })
+            .into_any_element()
     }
 }

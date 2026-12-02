@@ -41,6 +41,7 @@ impl FileGitStatus {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProjectFileContent {
+    Directory,
     Text {
         content: String,
         total_bytes: u64,
@@ -193,7 +194,7 @@ pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, Str
     let meta = fs::metadata(&real)
         .map_err(|e| format!("无法读取文件信息 {}（{e}）", relative.display()))?;
     if meta.is_dir() {
-        return Err("所选目标是目录而非文件".into());
+        return Ok(ProjectFileContent::Directory);
     }
     let total_bytes = meta.len();
     let mut file =

@@ -84,9 +84,15 @@ pub struct RemotePreview {
     tracking_ref: Option<OsString>,
     /// 预览期固化的本地跟踪引用 OID，供 Push `--force-with-lease` 防后台 Fetch 竞态绕过。
     expected_tracking_oid: Option<String>,
+    outgoing: Option<Vec<(String, String)>>,
 }
 
 impl RemotePreview {
+    /// Up to seven local commits compared with the actual push target's tracking ref.
+    pub fn outgoing(&self) -> Option<&[(String, String)]> {
+        self.outgoing.as_deref()
+    }
+
     pub fn kind(&self) -> RemoteOperation {
         self.kind
     }
@@ -198,6 +204,7 @@ pub fn preview_pull(target: &WorktreeTarget) -> Result<RemotePreview, String> {
         endpoint,
         tracking_ref,
         expected_tracking_oid: None,
+        outgoing: None,
     })
 }
 
@@ -235,6 +242,32 @@ pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
         .map(|reference| optional_tracking_oid(&state, reference))
         .transpose()?
         .flatten();
+    let outgoing = expected_tracking_oid
+        .as_ref()
+        .zip(state.head_oid.as_ref())
+        .and_then(|(base, head)| {
+            let range = format!("{base}..{head}");
+            let output = checked(
+                state.command().args([
+                    "log",
+                    "-7",
+                    "--no-show-signature",
+                    "--no-notes",
+                    "--format=%H%x09%s",
+                    &range,
+                    "--",
+                ]),
+                "无法读取待推送提交",
+            )
+            .ok()?;
+            Some(
+                String::from_utf8_lossy(&output)
+                    .lines()
+                    .filter_map(|l| l.split_once('\t'))
+                    .map(|(oid, subject)| (oid.to_owned(), subject.to_owned()))
+                    .collect(),
+            )
+        });
     Ok(RemotePreview {
         kind: RemoteOperation::Push,
         state,
@@ -243,6 +276,7 @@ pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
         endpoint: Some(endpoint),
         tracking_ref,
         expected_tracking_oid,
+        outgoing,
     })
 }
 

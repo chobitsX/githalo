@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use githalo::branch_ops::PullStrategy;
 use githalo::history::ChangedFile;
-use githalo::i18n::{self, LanguagePreference, Locale, UI_SCALE_PRESETS, is_zh, tr};
+use githalo::i18n::{LanguagePreference, is_zh, tr};
 use githalo::syntax::{self, SyntaxSpan};
-use githalo::theme::{self as app_theme, ThemeMode, ThemePreference};
+use githalo::theme::{self as app_theme, ThemePreference};
 use githalo::workspace::{Action, FileInspectData, GroupId, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -23,7 +23,7 @@ use super::daily::check_indicator;
 use super::file_icons::file_type_icon;
 use super::history::mono_font;
 use super::operations::review_detail;
-use super::overlay::{Dialog, Overlay, dialog_heading, menu_item, menu_rule};
+use super::overlay::{Dialog, Overlay, dialog_heading};
 use super::{Confirm, DesktopView, TextField, text_field};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -31,6 +31,7 @@ pub(super) enum SettingsSection {
     #[default]
     Appearance,
     General,
+    Updates,
     Workspace,
     Shortcuts,
 }
@@ -51,6 +52,7 @@ pub(super) struct InitRepoForm {
 }
 
 pub(super) struct RemotesDialog {
+    pending_remove: Option<githalo::repo_admin::RemoteEntry>,
     pub(super) target: WorktreeTarget,
     pub(super) name_input: Entity<TextField>,
     pub(super) url_input: Entity<TextField>,
@@ -58,6 +60,7 @@ pub(super) struct RemotesDialog {
 }
 
 pub(super) struct WorktreesDialog {
+    pending_remove: Option<githalo::repo_admin::LinkedWorktreeInfo>,
     pub(super) target: WorktreeTarget,
     pub(super) path_input: Entity<TextField>,
     pub(super) new_branch_input: Entity<TextField>,
@@ -380,92 +383,6 @@ pub(super) struct TagsDialog {
 }
 
 impl DesktopView {
-    pub(super) fn repo_admin_menu_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let Some(target) = self.active_worktree().cloned() else {
-            return vec![menu_item(
-                "open-settings-dialog",
-                tr("视图与偏好设置…", "Preferences & Language…"),
-                Some(
-                    tr(
-                        "界面语言、默认 Pull 策略、布局与快捷键",
-                        "Language, default Pull strategy, layout & shortcuts",
-                    )
-                    .into(),
-                ),
-                cx,
-                |view, _, window, cx| {
-                    view.open_settings_dialog(window, cx);
-                },
-            )];
-        };
-        let t1 = target.clone();
-        let t2 = target.clone();
-        let t3 = target;
-        vec![
-            menu_item(
-                "open-remotes-dialog",
-                tr("管理远端仓库（Remotes）…", "Manage Remotes…"),
-                Some(
-                    tr(
-                        "查看、新增或删除远端地址",
-                        "Inspect, add, update, or remove remotes",
-                    )
-                    .into(),
-                ),
-                cx,
-                move |view, _, window, cx| {
-                    view.open_remotes_dialog(t1.clone(), window, cx);
-                },
-            ),
-            menu_item(
-                "open-tags-dialog",
-                tr("管理标签与推送（Tags）…", "Manage & Push Tags…"),
-                Some(
-                    tr(
-                        "查看本地标签、推送到远端或删除",
-                        "Browse local tags, push to remote, or delete",
-                    )
-                    .into(),
-                ),
-                cx,
-                move |view, _, window, cx| {
-                    view.open_tags_dialog(t2.clone(), None, window, cx);
-                },
-            ),
-            menu_item(
-                "open-worktrees-dialog",
-                tr("管理关联工作树（Worktrees）…", "Manage Worktrees…"),
-                Some(
-                    tr(
-                        "创建、锁定、移除或清理失效工作树",
-                        "Create, lock, remove, or prune linked worktrees",
-                    )
-                    .into(),
-                ),
-                cx,
-                move |view, _, window, cx| {
-                    view.open_worktrees_dialog(t3.clone(), window, cx);
-                },
-            ),
-            menu_rule(),
-            menu_item(
-                "open-settings-dialog",
-                tr("视图与偏好设置…", "Preferences & Language…"),
-                Some(
-                    tr(
-                        "界面语言、默认 Pull 策略、布局与快捷键",
-                        "Language, default Pull strategy, layout & shortcuts",
-                    )
-                    .into(),
-                ),
-                cx,
-                |view, _, window, cx| {
-                    view.open_settings_dialog(window, cx);
-                },
-            ),
-        ]
-    }
-
     pub(super) fn open_clone_dialog(
         &mut self,
         group: Option<GroupId>,
@@ -584,6 +501,7 @@ impl DesktopView {
         });
         self.open_confirmation(
             Dialog::Remotes(RemotesDialog {
+                pending_remove: None,
                 target: target.clone(),
                 name_input,
                 url_input,
@@ -641,6 +559,7 @@ impl DesktopView {
         });
         self.open_confirmation(
             Dialog::Worktrees(WorktreesDialog {
+                pending_remove: None,
                 target: target.clone(),
                 path_input,
                 new_branch_input,
@@ -667,8 +586,26 @@ impl DesktopView {
                 "克隆远程仓库（Clone）",
                 "Clone Repository",
             )))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(tr("远端地址", "Remote URL")),
+            )
             .child(form.url_input.clone())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(tr("本地目标目录", "Destination directory")),
+            )
             .child(form.dest_input.clone())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(tr("分支名称", "Branch name")),
+            )
             .child(form.branch_input.clone())
             .children(
                 form.error
@@ -732,7 +669,19 @@ impl DesktopView {
                 "初始化新 Git 仓库（Init）",
                 "Initialize New Git Repository",
             )))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(tr("仓库目录", "Repository directory")),
+            )
             .child(form.dir_input.clone())
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(tr("分支名称", "Branch name")),
+            )
             .child(form.branch_input.clone())
             .children(
                 form.error
@@ -774,6 +723,18 @@ impl DesktopView {
         self.dispatch_repo_op(action, cx);
     }
 
+    pub(super) fn cancel_admin_removal(&mut self, cx: &mut Context<Self>) -> bool {
+        let dismissed = match &mut self.overlay {
+            Some(Overlay::Dialog(Dialog::Remotes(form))) => form.pending_remove.take().is_some(),
+            Some(Overlay::Dialog(Dialog::Worktrees(form))) => form.pending_remove.take().is_some(),
+            _ => false,
+        };
+        if dismissed {
+            cx.notify();
+        }
+        dismissed
+    }
+
     pub(super) fn remotes_dialog(
         &self,
         form: &RemotesDialog,
@@ -788,6 +749,22 @@ impl DesktopView {
             .filter(|(t, _)| t == &form.target)
             .map(|(_, list)| list.as_slice());
 
+        if let Some(remote) = &form.pending_remove {
+            let expected = remote.clone();
+            let enabled = writable && remotes.is_some_and(|list| list.contains(remote));
+            let target = form.target.clone();
+            return div().flex().flex_col().gap(px(12.))
+                .child(dialog_heading(tr("移除远端仓库？", "Remove remote?")))
+                .child(review_detail(tr("远端名称","Remote"),remote.name.clone()))
+                .child(review_detail(tr("地址","URL"),remote.fetch_url.clone()))
+                .child(div().text_color(rgb(theme().muted)).child(tr("此操作会移除本地远端配置及其跟踪引用。服务器上的仓库会保留。","This removes the local remote and its tracking refs. The repository on the server is kept.")))
+                .child(div().flex().justify_end().gap(px(8.))
+                    .child(text_button("cancel-remove-remote",tr("取消","Cancel"),false).on_click(cx.listener(|v,_,_,cx|{v.cancel_admin_removal(cx);})))
+                    .child(danger_button("confirm-remove-remote",tr("移除远端","Remove remote"),enabled).when(enabled,|b|b.on_click(cx.listener(move|v,_,_,cx|{
+                        if !v.cancel_admin_removal(cx){return}
+                        v.dispatch_repo_op(RepoOpAction::RemoveRemote{target:target.clone(),name:expected.name.clone()},cx);
+                    })))));
+        }
         let list_view = match remotes {
             Some(list) if !list.is_empty() => div()
                 .id("remotes-list")
@@ -797,8 +774,7 @@ impl DesktopView {
                 .flex_col()
                 .gap(px(5.))
                 .children(list.iter().enumerate().map(|(idx, r)| {
-                    let target = form.target.clone();
-                    let name = r.name.clone();
+                    let remove_remote = r.clone();
                     div()
                         .p(px(8.))
                         .rounded(px(6.))
@@ -841,14 +817,14 @@ impl DesktopView {
                                 .h(px(23.))
                                 .text_size(px(11.5))
                                 .when(writable, |btn| {
-                                    btn.on_click(cx.listener(move |view, _, _, cx| {
-                                        view.dispatch_repo_op(
-                                            RepoOpAction::RemoveRemote {
-                                                target: target.clone(),
-                                                name: name.clone(),
-                                            },
-                                            cx,
-                                        );
+                                    btn.on_click(cx.listener(move |view, _, window, cx| {
+                                        if let Some(Overlay::Dialog(Dialog::Remotes(form))) =
+                                            &mut view.overlay
+                                        {
+                                            form.pending_remove = Some(remove_remote.clone());
+                                            view.overlay_focus.focus(window, cx);
+                                            cx.notify();
+                                        }
                                     }))
                                 }),
                         )
@@ -996,6 +972,25 @@ impl DesktopView {
             .filter(|(t, _)| t == &form.target)
             .map(|(_, list)| list.as_slice());
 
+        if let Some(wt) = &form.pending_remove {
+            let enabled = writable
+                && !wt.is_main
+                && wt.locked.is_none()
+                && worktrees.is_some_and(|list| list.contains(wt));
+            let target = form.target.clone();
+            let path = wt.path.clone();
+            return div().flex().flex_col().gap(px(12.))
+                .child(dialog_heading(tr("移除关联工作树？","Remove linked worktree?")))
+                .child(review_detail(tr("目录","Directory"),path.display().to_string()))
+                .child(review_detail(tr("分支","Branch"),wt.branch.as_deref().unwrap_or("HEAD").trim_start_matches("refs/heads/").to_owned()))
+                .child(div().text_color(rgb(theme().muted)).child(tr("将删除此工作树的本地目录，分支会保留。若有本地改动，Git 会拒绝移除。","This deletes the local worktree directory and keeps its branch. Git will refuse to remove a dirty worktree.")))
+                .child(div().flex().justify_end().gap(px(8.))
+                    .child(text_button("cancel-remove-worktree",tr("取消","Cancel"),false).on_click(cx.listener(|v,_,_,cx|{v.cancel_admin_removal(cx);})))
+                    .child(danger_button("confirm-remove-worktree",tr("移除工作树","Remove worktree"),enabled).when(enabled,|b|b.on_click(cx.listener(move|v,_,_,cx|{
+                        if !v.cancel_admin_removal(cx){return}
+                        v.dispatch_repo_op(RepoOpAction::RemoveLinkedWorktree{target:target.clone(),path:path.clone(),force:false},cx);
+                    })))));
+        }
         let list_view = match worktrees {
             Some(list) if !list.is_empty() => {
                 let count = list.len();
@@ -1135,8 +1130,7 @@ impl DesktopView {
                                             .when(!wt.is_main && !is_prunable, |row| {
                                                 let lock_target = row_target.clone();
                                                 let lock_path = wt_path.clone();
-                                                let rem_target = row_target.clone();
-                                                let rem_path = wt_path.clone();
+                                                let remove_worktree = wt.clone();
                                                 row.child(
                                                     command_button(
                                                         ("wt-lock", idx),
@@ -1182,15 +1176,10 @@ impl DesktopView {
                                                     .when(writable && !is_locked, |btn| {
                                                         btn.on_click(window.listener_for(
                                                             &entity,
-                                                            move |view, _, _, cx| {
-                                                                view.dispatch_repo_op(
-                                                                    RepoOpAction::RemoveLinkedWorktree {
-                                                                        target: rem_target.clone(),
-                                                                        path: rem_path.clone(),
-                                                                        force: false,
-                                                                    },
-                                                                    cx,
-                                                                );
+                                                            move |view, _, window, cx| {
+                                                                if let Some(Overlay::Dialog(Dialog::Worktrees(form))) = &mut view.overlay {
+                                                                    form.pending_remove=Some(remove_worktree.clone()); view.overlay_focus.focus(window,cx);cx.notify();
+                                                                }
                                                             },
                                                         ))
                                                     }),
@@ -3247,17 +3236,22 @@ impl DesktopView {
             (
                 SettingsSection::Appearance,
                 Icon::Eye,
-                tr("外观与显示", "Appearance"),
+                tr("外观与语言", "Appearance & language"),
             ),
             (
                 SettingsSection::General,
                 Icon::Branch,
-                tr("通用与 Git", "General & Git"),
+                tr("Git 策略", "Git strategy"),
             ),
             (
                 SettingsSection::Workspace,
                 Icon::PanelLeft,
                 tr("工作区布局", "Workspace"),
+            ),
+            (
+                SettingsSection::Updates,
+                Icon::Download,
+                tr("更新", "Updates"),
             ),
             (
                 SettingsSection::Shortcuts,
@@ -3268,18 +3262,22 @@ impl DesktopView {
 
         let (page_title, page_subtitle) = match active_section {
             SettingsSection::Appearance => (
-                tr("外观与显示", "Appearance & Display"),
+                tr("外观与语言", "Appearance & language"),
                 tr(
-                    "选择跟随系统的明暗主题，并按屏幕密度等比缩放界面",
-                    "Match your system appearance and tune proportional interface scaling",
+                    "选择主题、缩放比例与显示语言",
+                    "Choose a theme, interface scale and display language",
                 ),
             ),
             SettingsSection::General => (
-                tr("通用与 Git 策略", "General & Git Strategy"),
+                tr("Git 策略", "Git strategy"),
                 tr(
-                    "配置界面显示语言以及拉取远端更新时的默认合并策略",
-                    "Configure display language and default update strategy for Pull",
+                    "选择拉取远端更新时的默认策略",
+                    "Choose the default strategy for pulling remote changes",
                 ),
+            ),
+            SettingsSection::Updates => (
+                tr("软件更新", "Software updates"),
+                tr("当前版本与自动检查", "Current version and automatic checks"),
             ),
             SettingsSection::Workspace => (
                 tr("工作区与面板布局", "Workspace & Layout"),
@@ -3360,6 +3358,7 @@ impl DesktopView {
                             div()
                                 .id(("settings-nav", idx))
                                 .role(Role::Tab)
+                                .aria_label(label)
                                 .aria_selected(selected)
                                 .tab_index(0)
                                 .relative()
@@ -3444,6 +3443,7 @@ impl DesktopView {
         let body_content: AnyElement = match active_section {
             SettingsSection::Appearance => self.settings_appearance_pane(cx).into_any_element(),
             SettingsSection::General => self.settings_general_pane(cx).into_any_element(),
+            SettingsSection::Updates => self.settings_updates_pane(cx).into_any_element(),
             SettingsSection::Workspace => self.settings_workspace_pane(cx).into_any_element(),
             SettingsSection::Shortcuts => self.settings_shortcuts_pane().into_any_element(),
         };
@@ -3557,264 +3557,91 @@ impl DesktopView {
     }
 
     fn settings_appearance_pane(&self, cx: &mut Context<Self>) -> Div {
-        let system_mode = app_theme::detect_system_theme();
-        let system_badge = match system_mode {
-            ThemeMode::Light => tr("系统当前：浅色", "OS now: Light"),
-            ThemeMode::Dark => tr("系统当前：深色", "OS now: Dark"),
+        let row = |name: &'static str, control: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .py(px(15.))
+                .border_b_1()
+                .border_color(rgb(theme().border))
+                .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                .child(control)
         };
-        let theme_cards = [
-            (
-                ThemePreference::System,
-                tr("跟随系统", "Auto"),
-                tr("随系统自动切换", "Match OS"),
-            ),
-            (
-                ThemePreference::Light,
-                tr("浅色主题", "Light"),
-                tr("冷白石板与翡翠青绿", "Crisp slate light"),
-            ),
-            (
-                ThemePreference::Dark,
-                tr("深色主题", "Dark"),
-                tr("低噪暗色与品牌青绿", "Calm slate dark"),
-            ),
+        let themes = [
+            (ThemePreference::System, tr("跟随系统", "System")),
+            (ThemePreference::Light, tr("浅色", "Light")),
+            (ThemePreference::Dark, tr("深色", "Dark")),
         ];
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(20.))
-            // 1. Visual Theme Cards
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(settings_section_label(tr("外观主题", "THEME")))
-                            .child(pill(
-                                system_badge,
-                                theme().card,
-                                theme().border,
-                                theme().muted,
-                            )),
-                    )
-                    .child(div().flex().gap(px(10.)).children(
-                        theme_cards.into_iter().enumerate().map(|(idx, (pref, label, desc))| {
-                            let selected = self.theme_pref == pref;
-                            div()
-                                .id(("settings-theme", idx))
-                                .role(Role::Button)
-                                .aria_selected(selected)
-                                .tab_index(0)
-                                .flex_1()
-                                .min_w_0()
-                                .p(px(8.))
-                                .rounded(px(9.))
-                                .border_1()
-                                .border_color(rgb(if selected {
-                                    theme().brand
-                                } else {
-                                    theme().border
-                                }))
-                                .bg(rgb(if selected {
-                                    theme().brand_bg
-                                } else {
-                                    theme().card
-                                }))
-                                .hover(move |s| {
-                                    s.border_color(rgb(if selected {
-                                        theme().brand
-                                    } else {
-                                        theme().border_strong
-                                    }))
-                                    .bg(rgb(if selected {
-                                        theme().brand_bg
-                                    } else {
-                                        theme().hover
-                                    }))
-                                })
-                                .flex()
-                                .flex_col()
-                                .gap(px(8.))
-                                .child(theme_preview_thumbnail(pref))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .px(px(2.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .min_w_0()
-                                                .child(
-                                                    elide(label)
-                                                        .text_size(px(12.))
-                                                        .font_weight(if selected {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
-                                                        .text_color(rgb(if selected {
-                                                            theme().brand_text
-                                                        } else {
-                                                            theme().text
-                                                        })),
-                                                )
-                                                .child(
-                                                    elide(desc)
-                                                        .text_size(px(10.5))
-                                                        .text_color(rgb(theme().subtle)),
-                                                ),
-                                        )
-                                        .child(radio_dot(selected)),
-                                )
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.set_theme(pref, window, cx);
-                                }))
-                        }),
-                    )),
-            )
-            // 2. Display Scaling Card
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(settings_section_label(tr("显示与比例", "DISPLAY & SCALE")))
-                    .child(
-                        settings_card().child(
-                            div()
-                                .px(px(14.))
-                                .py(px(12.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(10.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(12.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.))
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.5))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(theme().text))
-                                                        .child(tr("界面缩放", "Interface Scale")),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(rgb(theme().subtle))
-                                                        .child(if cfg!(target_os = "macos") {
-                                                            tr(
-                                                                "文字、行高与矢量图标等比无损缩放 · 快捷键 ⌘= / ⌘- / ⌘0",
-                                                                "Proportional text, rows & icons · Shortcuts ⌘= / ⌘- / ⌘0",
-                                                            )
-                                                        } else {
-                                                            tr(
-                                                                "文字、行高与矢量图标等比无损缩放 · 快捷键 Ctrl+= / Ctrl+- / Ctrl+0",
-                                                                "Proportional text, rows & icons · Shortcuts Ctrl+= / Ctrl+- / Ctrl+0",
-                                                            )
-                                                        }),
-                                                ),
-                                        )
-                                        .child(pill(
-                                            format!("{}%", self.ui_scale),
-                                            theme().brand_bg,
-                                            theme().brand_border,
-                                            theme().brand_text,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .p(px(2.5))
-                                        .rounded(px(7.))
-                                        .bg(rgb(theme().chrome))
-                                        .border_1()
-                                        .border_color(rgb(theme().border))
-                                        .flex()
-                                        .gap(px(2.))
-                                        .children(UI_SCALE_PRESETS.into_iter().enumerate().map(
-                                            |(idx, preset)| {
-                                                let selected = self.ui_scale == preset;
-                                                div()
-                                                    .id(("settings-ui-scale", idx))
-                                                    .role(Role::Button)
-                                                    .aria_selected(selected)
-                                                    .tab_index(0)
-                                                    .flex_1()
-                                                    .h(px(26.))
-                                                    .rounded(px(5.))
-                                                    .border_1()
-                                                    .border_color(rgb(if selected {
-                                                        theme().border_strong
-                                                    } else {
-                                                        theme().chrome
-                                                    }))
-                                                    .bg(rgb(if selected {
-                                                        theme().select_soft
-                                                    } else {
-                                                        theme().chrome
-                                                    }))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(12.))
-                                                    .text_color(rgb(if selected {
-                                                        theme().text
-                                                    } else {
-                                                        theme().muted
-                                                    }))
-                                                    .when(selected, |s| {
-                                                        s.font_weight(FontWeight::SEMIBOLD)
-                                                    })
-                                                    .hover(move |s| {
-                                                        s.bg(rgb(if selected {
-                                                            theme().select_soft
-                                                        } else {
-                                                            theme().hover
-                                                        }))
-                                                        .text_color(rgb(theme().text))
-                                                    })
-                                                    .child(format!("{preset}%"))
-                                                    .on_click(cx.listener(
-                                                        move |view, _, window, cx| {
-                                                            view.set_ui_scale(preset, window, cx);
-                                                        },
-                                                    ))
-                                            },
-                                        )),
-                                ),
-                        ),
-                    ),
-            )
-    }
-
-    fn settings_general_pane(&self, cx: &mut Context<Self>) -> Div {
-        let languages = [
+        let langs = [
             (LanguagePreference::System, tr("跟随系统", "System")),
             (LanguagePreference::ZhCn, "简体中文"),
             (LanguagePreference::EnUs, "English"),
         ];
-        let system_detected = match i18n::detect_system_locale() {
-            Locale::ZhCn => tr("当前系统语言：简体中文", "Detected OS locale: Chinese"),
-            Locale::EnUs => tr("当前系统语言：英文", "Detected OS locale: English"),
+        let choices = || {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .rounded(px(6.))
+                .bg(rgb(theme().sidebar_bg))
+                .p(px(3.))
         };
+        div()
+            .flex()
+            .flex_col()
+            .child(row(
+                tr("主题", "Theme"),
+                choices()
+                    .children(themes.into_iter().enumerate().map(|(i, (value, label))| {
+                        text_button(("settings-theme", i), label, self.theme_pref == value)
+                            .aria_selected(self.theme_pref == value)
+                            .on_click(cx.listener(move |v, _, w, cx| v.set_theme(value, w, cx)))
+                    }))
+                    .into_any_element(),
+            ))
+            .child(row(
+                tr("界面缩放", "Interface scale"),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        command_button("settings-zoom-out", "−", false, self.ui_scale > 90)
+                            .aria_label(tr("缩小界面", "Zoom out"))
+                            .when(self.ui_scale > 90, |b| {
+                                b.on_click(cx.listener(|v, _, w, cx| v.step_ui_scale(-5, w, cx)))
+                            }),
+                    )
+                    .child(
+                        text_button("settings-zoom-reset", format!("{}%", self.ui_scale), false)
+                            .aria_label(tr("重置为 100%", "Reset to 100%"))
+                            .tooltip(tooltip(tr("重置为 100%", "Reset to 100%").to_owned()))
+                            .on_click(cx.listener(|v, _, w, cx| v.set_ui_scale(100, w, cx))),
+                    )
+                    .child(
+                        command_button("settings-zoom-in", "+", false, self.ui_scale < 130)
+                            .aria_label(tr("放大界面", "Zoom in"))
+                            .when(self.ui_scale < 130, |b| {
+                                b.on_click(cx.listener(|v, _, w, cx| v.step_ui_scale(5, w, cx)))
+                            }),
+                    )
+                    .into_any_element(),
+            ))
+            .child(row(
+                tr("显示语言", "Display language"),
+                choices()
+                    .children(langs.into_iter().enumerate().map(|(i, (value, label))| {
+                        text_button(("settings-lang", i), label, self.language_pref == value)
+                            .aria_selected(self.language_pref == value)
+                            .on_click(cx.listener(move |v, _, _, cx| v.set_language(value, cx)))
+                    }))
+                    .into_any_element(),
+            ))
+    }
+
+    fn settings_general_pane(&self, cx: &mut Context<Self>) -> Div {
         let strategies = [
             (
                 PullStrategy::FastForwardOnly,
@@ -3824,202 +3651,103 @@ impl DesktopView {
             (PullStrategy::Rebase, None),
         ];
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(20.))
-            // 1. Language
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(settings_section_label(tr("语言与区域", "LANGUAGE")))
-                    .child(
-                        settings_card().child(
+        div().flex().flex_col().gap(px(20.)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(settings_section_label(tr(
+                    "默认 PULL 更新策略",
+                    "DEFAULT PULL STRATEGY",
+                )))
+                .child(
+                    settings_card().children(strategies.into_iter().enumerate().map(
+                        |(idx, (strategy, badge))| {
+                            let selected = self.default_pull_strategy == strategy;
                             div()
+                                .id(("settings-pull-strategy", idx))
+                                .role(Role::Button)
+                                .aria_selected(selected)
+                                .tab_index(0)
+                                .when(idx > 0, |row| {
+                                    row.border_t_1().border_color(rgb(theme().border))
+                                })
                                 .px(px(14.))
-                                .py(px(12.))
+                                .py(px(11.))
+                                .bg(rgb(if selected {
+                                    theme().brand_bg
+                                } else {
+                                    theme().card
+                                }))
+                                .hover(move |s| {
+                                    s.bg(rgb(if selected {
+                                        theme().brand_bg
+                                    } else {
+                                        theme().hover
+                                    }))
+                                })
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(14.))
+                                .items_start()
+                                .gap(px(10.))
+                                .child(div().pt(px(2.)).child(radio_dot(selected)))
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .flex()
                                         .flex_col()
                                         .gap(px(2.))
-                                        .min_w_0()
                                         .child(
                                             div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(theme().text))
-                                                .child(tr("界面语言", "Display Language")),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.5))
+                                                        .font_weight(if selected {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(rgb(if selected {
+                                                            theme().brand_text
+                                                        } else {
+                                                            theme().text
+                                                        }))
+                                                        .child(strategy.label()),
+                                                )
+                                                .when_some(badge, |row, text| {
+                                                    row.child(pill(
+                                                        text,
+                                                        theme().panel,
+                                                        theme().brand_border,
+                                                        theme().brand_text,
+                                                    ))
+                                                }),
                                         )
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(px(11.5))
+                                                .line_height(px(16.))
                                                 .text_color(rgb(theme().subtle))
-                                                .child(system_detected),
+                                                .child(strategy.description()),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .p(px(2.5))
-                                        .rounded(px(7.))
-                                        .bg(rgb(theme().chrome))
-                                        .border_1()
-                                        .border_color(rgb(theme().border))
-                                        .flex()
-                                        .flex_shrink_0()
-                                        .gap(px(2.))
-                                        .children(languages.into_iter().enumerate().map(
-                                            |(idx, (pref, label))| {
-                                                let selected = self.language_pref == pref;
-                                                div()
-                                                    .id(("settings-language", idx))
-                                                    .role(Role::Button)
-                                                    .aria_selected(selected)
-                                                    .tab_index(0)
-                                                    .h(px(25.))
-                                                    .px(px(10.))
-                                                    .rounded(px(5.))
-                                                    .border_1()
-                                                    .border_color(rgb(if selected {
-                                                        theme().border_strong
-                                                    } else {
-                                                        theme().chrome
-                                                    }))
-                                                    .bg(rgb(if selected {
-                                                        theme().select_soft
-                                                    } else {
-                                                        theme().chrome
-                                                    }))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(11.5))
-                                                    .text_color(rgb(if selected {
-                                                        theme().text
-                                                    } else {
-                                                        theme().muted
-                                                    }))
-                                                    .when(selected, |s| {
-                                                        s.font_weight(FontWeight::MEDIUM)
-                                                    })
-                                                    .hover(move |s| {
-                                                        s.bg(rgb(if selected {
-                                                            theme().select_soft
-                                                        } else {
-                                                            theme().hover
-                                                        }))
-                                                        .text_color(rgb(theme().text))
-                                                    })
-                                                    .child(label)
-                                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                                        view.set_language(pref, cx);
-                                                    }))
-                                            },
-                                        )),
-                                ),
-                        ),
-                    ),
-            )
-            // 2. Default Pull Strategy
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(settings_section_label(tr(
-                        "默认 PULL 更新策略",
-                        "DEFAULT PULL STRATEGY",
-                    )))
-                    .child(
-                        settings_card().children(strategies.into_iter().enumerate().map(
-                            |(idx, (strategy, badge))| {
-                                let selected = self.default_pull_strategy == strategy;
-                                div()
-                                    .id(("settings-pull-strategy", idx))
-                                    .role(Role::Button)
-                                    .aria_selected(selected)
-                                    .tab_index(0)
-                                    .when(idx > 0, |row| {
-                                        row.border_t_1().border_color(rgb(theme().border))
-                                    })
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .bg(rgb(if selected {
-                                        theme().brand_bg
-                                    } else {
-                                        theme().card
-                                    }))
-                                    .hover(move |s| {
-                                        s.bg(rgb(if selected {
-                                            theme().brand_bg
-                                        } else {
-                                            theme().hover
-                                        }))
-                                    })
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(10.))
-                                    .child(div().pt(px(2.)).child(radio_dot(selected)))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(7.))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(if selected {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::MEDIUM
-                                                            })
-                                                            .text_color(rgb(if selected {
-                                                                theme().brand_text
-                                                            } else {
-                                                                theme().text
-                                                            }))
-                                                            .child(strategy.label()),
-                                                    )
-                                                    .when_some(badge, |row, text| {
-                                                        row.child(pill(
-                                                            text,
-                                                            theme().panel,
-                                                            theme().brand_border,
-                                                            theme().brand_text,
-                                                        ))
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .line_height(px(16.))
-                                                    .text_color(rgb(theme().subtle))
-                                                    .child(strategy.description()),
-                                            ),
-                                    )
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.default_pull_strategy = strategy;
-                                        view.save_preferences();
-                                        cx.notify();
-                                    }))
-                            },
-                        )),
-                    ),
-            )
-            // 3. Software Update
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.default_pull_strategy = strategy;
+                                    view.save_preferences();
+                                    cx.notify();
+                                }))
+                        },
+                    )),
+                ),
+        )
+        // 3. Software Update
+    }
+
+    fn settings_updates_pane(&self, cx: &mut Context<Self>) -> Div {
+        div().flex().flex_col()
             .child(
                 div()
                     .flex()
@@ -4217,7 +3945,7 @@ impl DesktopView {
         let nav_shortcuts: Vec<(Vec<&'static str>, &'static str)> = vec![
             (
                 vec![m, shift, "P"],
-                tr("全局命令与仓库快速跳转面板", "Command & Repository Palette"),
+                tr("在更多操作中查找", "Find an action in More Actions"),
             ),
             (
                 vec![m, "L"],
@@ -4487,242 +4215,4 @@ fn settings_toggle_row(
         )
         .child(toggle_switch(checked))
         .on_click(on_click)
-}
-
-/// 精致的迷你 GitHalo 窗口缩略图，用于「外观主题」三张预览卡（跟随系统采用左右浅/深双拼）。
-fn theme_preview_thumbnail(pref: ThemePreference) -> Div {
-    let mini_window = |p: &ThemePalette| {
-        div()
-            .w_full()
-            .h_full()
-            .bg(rgb(p.panel))
-            .flex()
-            .flex_col()
-            // Mini titlebar with macOS traffic lights
-            .child(
-                div()
-                    .h(px(14.))
-                    .px(px(6.))
-                    .bg(rgb(p.chrome))
-                    .border_b_1()
-                    .border_color(rgb(p.border))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(3.))
-                            .child(div().size(px(4.5)).rounded(px(999.)).bg(rgb(0xff5f57)))
-                            .child(div().size(px(4.5)).rounded(px(999.)).bg(rgb(0xfebc2e)))
-                            .child(div().size(px(4.5)).rounded(px(999.)).bg(rgb(0x28c840))),
-                    )
-                    .child(
-                        div()
-                            .w(px(22.))
-                            .h(px(5.))
-                            .rounded(px(2.))
-                            .bg(rgb(p.border_strong)),
-                    ),
-            )
-            // Mini body: sidebar + commit graph
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .w(px(36.))
-                            .h_full()
-                            .bg(rgb(p.sidebar_bg))
-                            .border_r_1()
-                            .border_color(rgb(p.border))
-                            .p(px(5.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .h(px(4.))
-                                    .w(px(22.))
-                                    .rounded(px(2.))
-                                    .bg(rgb(p.border_strong)),
-                            )
-                            .child(
-                                div()
-                                    .h(px(6.))
-                                    .w_full()
-                                    .rounded(px(2.))
-                                    .bg(rgb(p.active))
-                                    .border_l_2()
-                                    .border_color(rgb(p.brand)),
-                            )
-                            .child(div().h(px(4.)).w(px(24.)).rounded(px(2.)).bg(rgb(p.border))),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .h_full()
-                            .p(px(6.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(div().size(px(5.)).rounded(px(999.)).bg(rgb(p.brand)))
-                                    .child(
-                                        div().h(px(4.5)).w(px(44.)).rounded(px(2.)).bg(rgb(p.text)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(div().size(px(5.)).rounded(px(999.)).bg(rgb(p.link)))
-                                    .child(
-                                        div().h(px(4.)).w(px(54.)).rounded(px(2.)).bg(rgb(p.muted)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(
-                                        div().size(px(5.)).rounded(px(999.)).bg(rgb(p.remote_text)),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(4.))
-                                            .w(px(36.))
-                                            .rounded(px(2.))
-                                            .bg(rgb(p.border_strong)),
-                                    ),
-                            ),
-                    ),
-            )
-    };
-
-    let frame = div()
-        .h(px(66.))
-        .w_full()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(theme().border_strong))
-        .overflow_hidden();
-
-    match pref {
-        ThemePreference::Light => frame.child(mini_window(&LIGHT_PALETTE)),
-        ThemePreference::Dark => frame.child(mini_window(&DARK_PALETTE)),
-        ThemePreference::System => frame
-            .flex()
-            .child(
-                div()
-                    .w_1_2()
-                    .h_full()
-                    .overflow_hidden()
-                    .border_r_1()
-                    .border_color(rgb(theme().border_strong))
-                    .child(mini_window(&LIGHT_PALETTE)),
-            )
-            .child(
-                div().w_1_2().h_full().overflow_hidden().child(
-                    div()
-                        .w_full()
-                        .h_full()
-                        .bg(rgb(DARK_PALETTE.panel))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .h(px(14.))
-                                .px(px(6.))
-                                .bg(rgb(DARK_PALETTE.chrome))
-                                .border_b_1()
-                                .border_color(rgb(DARK_PALETTE.border))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .w(px(22.))
-                                        .h(px(5.))
-                                        .rounded(px(2.))
-                                        .bg(rgb(DARK_PALETTE.border_strong)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .p(px(6.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded(px(999.))
-                                                .bg(rgb(DARK_PALETTE.brand)),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(4.5))
-                                                .w(px(36.))
-                                                .rounded(px(2.))
-                                                .bg(rgb(DARK_PALETTE.text)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded(px(999.))
-                                                .bg(rgb(DARK_PALETTE.link)),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(4.))
-                                                .w(px(44.))
-                                                .rounded(px(2.))
-                                                .bg(rgb(DARK_PALETTE.muted)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .size(px(5.))
-                                                .rounded(px(999.))
-                                                .bg(rgb(DARK_PALETTE.remote_text)),
-                                        )
-                                        .child(
-                                            div()
-                                                .h(px(4.))
-                                                .w(px(28.))
-                                                .rounded(px(2.))
-                                                .bg(rgb(DARK_PALETTE.border_strong)),
-                                        ),
-                                ),
-                        ),
-                ),
-            ),
-    }
 }

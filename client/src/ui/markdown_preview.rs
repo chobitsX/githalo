@@ -90,6 +90,10 @@ impl MarkdownPreview {
         this
     }
 
+    pub(super) fn matches_source(&self, source: &str) -> bool {
+        self.source_text == source
+    }
+
     pub(super) fn toc_count(&self) -> usize {
         self.doc.toc.len()
     }

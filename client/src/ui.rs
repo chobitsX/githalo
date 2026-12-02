@@ -20,12 +20,11 @@ mod shelf;
 mod sidebar;
 mod stash;
 mod text_field;
+mod toolbar;
 mod updater_ui;
 
-use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -48,12 +47,12 @@ use gpui::{
 
 use components::*;
 use daily::DailyUi;
-use file_viewer::{ProjectEntryFormKind, reveal_in_file_manager};
 use history::HistoryDetails;
-use overlay::{Dialog, MenuKind, Overlay, PathOperation, PendingDirtyAction, dialog_heading};
+use overlay::{Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading};
 use shelf::ShelfUi;
 use stash::StashUi;
 use text_field::TextField;
+use toolbar::PickerKind;
 
 actions!(
     desktop,
@@ -86,61 +85,6 @@ actions!(
         Quit
     ]
 );
-
-#[derive(Clone)]
-enum PaletteCommand {
-    SwitchRepo(WorktreeId),
-    ShowPanel(Panel),
-    Fetch,
-    Pull,
-    Push,
-    NewBranch,
-    CreateTag,
-    ManageTags,
-    ManageRemotes,
-    ManageWorktrees,
-    StashSave,
-    ShelveChanges,
-    ScanNested,
-    AddLocalRepo,
-    CloneRepo,
-    InitRepo,
-    NewGroup,
-    NewFile,
-    RevealInFinder,
-    ReloadAll,
-    ToggleBranchesColumn,
-    ToggleBranchesDrawer,
-    ToggleCommitDetails,
-    ToggleDiffMode,
-    SetMarkdownViewMode(MarkdownViewMode),
-    ToggleMarkdownToc,
-    ToggleTheme,
-    SetTheme(ThemePreference),
-    OpenSettings,
-    OpenShortcuts,
-    CheckForUpdates,
-    OpenAbout,
-}
-
-struct PaletteEntry {
-    category: &'static str,
-    title: String,
-    subtitle: Option<String>,
-    shortcut: Option<String>,
-    icon: Icon,
-    cmd: PaletteCommand,
-}
-
-#[derive(Default)]
-struct PaletteCache {
-    query: String,
-    board_version: u64,
-    selected: Option<WorktreeId>,
-    zh: bool,
-    light: bool,
-    entries: Rc<Vec<PaletteEntry>>,
-}
 
 /// 独立状态栏悬停提示实体：鼠标滑过侧栏或工具按钮时仅局部重绘此提示条，不触发主窗口全量重绘。
 struct HoveredHintBar {
@@ -229,9 +173,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("GitClient")),
         KeyBinding::new("enter", Confirm, Some("GroupNameDialog")),
         KeyBinding::new("enter", Confirm, Some("StashForm")),
-        KeyBinding::new("enter", Confirm, Some("CommandPalette")),
-        KeyBinding::new("up", PaletteUp, Some("CommandPalette")),
-        KeyBinding::new("down", PaletteDown, Some("CommandPalette")),
+        KeyBinding::new("enter", Confirm, Some("ToolbarPicker > TextField")),
+        KeyBinding::new("up", PaletteUp, Some("ToolbarPicker > TextField")),
+        KeyBinding::new("down", PaletteDown, Some("ToolbarPicker > TextField")),
         KeyBinding::new("tab", FocusNext, Some("GitClient")),
         KeyBinding::new("shift-tab", FocusPrevious, Some("GitClient")),
         KeyBinding::new(
@@ -299,8 +243,7 @@ pub struct DesktopView {
     repo_order_version: u64,
     sidebar_board_cache: sidebar::SidebarBoardCache,
     sidebar_list_state: ListState,
-    palette_scroll: UniformListScrollHandle,
-    palette_cache: RefCell<PaletteCache>,
+    recent_repos: Vec<i64>,
     adopt_nested_scroll: UniformListScrollHandle,
     overlay: Option<Overlay>,
     main_window: Option<gpui::AnyWindowHandle>,
@@ -313,6 +256,9 @@ pub struct DesktopView {
     notice: Option<String>,
     path_prompt_open: bool,
     sidebar_visible: bool,
+    task_workspace_active: bool,
+    compact_history_details: bool,
+    remote_details_expanded: bool,
     sidebar_width: Option<Pixels>,
     sidebar_drag: Option<(Pixels, Pixels)>,
     preferred_group: Option<Option<GroupId>>,
@@ -397,15 +343,7 @@ impl DesktopView {
         let (mut workspace, updates) = Workspace::new(database_path());
         workspace.show_changes_to_parents = prefs.show_changes_to_parents;
         let search = cx.new(|cx| {
-            TextField::new(
-                tr(
-                    "搜索说明、哈希，支持过滤语法…",
-                    "Search message/hash, or filter…",
-                ),
-                String::new(),
-                false,
-                cx,
-            )
+            TextField::search(tr("搜索提交说明、哈希…", "Search commits or hashes…"), cx)
         });
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
             view.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
@@ -448,6 +386,7 @@ impl DesktopView {
                         view.sync_daily_view(cx);
                         view.sync_stash_view(cx);
                         view.sync_shelf_view(cx);
+                        view.preview_first_task_file();
                         view.sync_rebase_dialog(cx);
                         cx.notify();
                     })
@@ -518,8 +457,7 @@ impl DesktopView {
             repo_order_version: 0,
             sidebar_board_cache: sidebar::SidebarBoardCache::default(),
             sidebar_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
-            palette_scroll: UniformListScrollHandle::new(),
-            palette_cache: RefCell::new(PaletteCache::default()),
+            recent_repos: prefs.recent_repos,
             adopt_nested_scroll: UniformListScrollHandle::new(),
             overlay: None,
             main_window: Some(window.window_handle()),
@@ -532,6 +470,9 @@ impl DesktopView {
             notice: None,
             path_prompt_open: false,
             sidebar_visible: true,
+            task_workspace_active: false,
+            compact_history_details: false,
+            remote_details_expanded: false,
             sidebar_width: None,
             sidebar_drag: None,
             preferred_group: None,
@@ -641,6 +582,7 @@ impl DesktopView {
             auto_check_updates: self.auto_check_updates,
             last_update_check_epoch: self.last_update_check_epoch,
             skipped_update_version: self.skipped_update_version.clone(),
+            recent_repos: self.recent_repos.clone(),
             group_repo_order: self.group_repo_order.clone(),
             nested_repo_order: self.nested_repo_order.clone(),
         };
@@ -744,6 +686,7 @@ impl DesktopView {
                     .id((id, 0usize))
                     .role(Role::Button)
                     .aria_selected(split)
+                    .aria_label(tr("左右对比", "Side by side"))
                     .tab_index(0)
                     .h(rems(1.375))
                     .px(px(8.))
@@ -769,6 +712,7 @@ impl DesktopView {
                     .id((id, 1usize))
                     .role(Role::Button)
                     .aria_selected(!split)
+                    .aria_label(tr("统一视图", "Unified diff"))
                     .tab_index(0)
                     .h(rems(1.375))
                     .px(px(8.))
@@ -863,13 +807,7 @@ impl DesktopView {
         i18n::apply_preference(pref);
         self.save_preferences();
         self.search.update(cx, |field, cx| {
-            field.set_placeholder(
-                tr(
-                    "搜索说明、哈希，支持过滤语法…",
-                    "Search message/hash, or filter…",
-                ),
-                cx,
-            );
+            field.set_placeholder(tr("搜索提交说明、哈希…", "Search commits or hashes…"), cx);
         });
         self.repo_filter.update(cx, |field, cx| {
             field.set_placeholder(tr("搜索仓库或子仓…", "Filter repositories…"), cx);
@@ -882,6 +820,12 @@ impl DesktopView {
     }
 
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
+        if let Action::ShowPanel(panel) = &action {
+            self.task_workspace_active =
+                matches!(panel, Panel::Commit | Panel::Stash | Panel::Shelf);
+            self.compact_history_details = false;
+            self.daily_ui.compact_composer_open = false;
+        }
         self.workspace.dispatch(action);
         self.sync_history_view(cx);
         self.sync_branches_panel(None, cx);
@@ -890,8 +834,73 @@ impl DesktopView {
         self.sync_daily_view(cx);
         self.sync_stash_view(cx);
         self.sync_shelf_view(cx);
+        self.preview_first_task_file();
         self.sync_rebase_dialog(cx);
         cx.notify();
+    }
+
+    fn preview_first_task_file(&mut self) {
+        if !self.task_workspace_active {
+            return;
+        }
+        match self.workspace.panel {
+            Panel::Commit => {
+                let state = &self.workspace.daily;
+                if !state.changes_loading
+                    && state.selection.is_none()
+                    && let Some(snapshot) = &state.changes
+                {
+                    use githalo::staging::DiffSide;
+                    if let Some((side, file)) = snapshot
+                        .unstaged
+                        .first()
+                        .map(|f| (DiffSide::Unstaged, f))
+                        .or_else(|| snapshot.staged.first().map(|f| (DiffSide::Staged, f)))
+                    {
+                        self.workspace
+                            .dispatch(Action::Daily(DailyAction::OpenChange {
+                                snapshot: snapshot.clone(),
+                                side,
+                                path: file.path.clone(),
+                            }));
+                    }
+                }
+            }
+            Panel::Stash => {
+                let state = &self.workspace.stashes;
+                if !state.loading
+                    && !state.files_loading
+                    && state.selected_file.is_none()
+                    && state.error.is_none()
+                    && let (Some(entry), Some(file)) = (&state.selected, state.files.first())
+                {
+                    self.workspace.dispatch(Action::Stash(Box::new(
+                        githalo::workspace::StashAction::SelectFile {
+                            entry: entry.clone(),
+                            file: file.clone(),
+                        },
+                    )));
+                }
+            }
+            Panel::Shelf => {
+                let state = &self.workspace.shelves;
+                if !state.loading
+                    && !state.diff_loading
+                    && state.diff.is_none()
+                    && state.error.is_none()
+                    && let Some(entry) = &state.selected
+                    && let Some(file) = state.selected_file.as_ref().or_else(|| entry.files.first())
+                {
+                    self.workspace.dispatch(Action::Shelf(Box::new(
+                        githalo::workspace::ShelfAction::SelectFile {
+                            entry: entry.clone(),
+                            file: file.clone(),
+                        },
+                    )));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn sync_history_view(&mut self, cx: &mut Context<Self>) {
@@ -938,8 +947,12 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.workspace.repo(id).is_none() {
+            return;
+        }
         self.preferred_group = group;
-        if self.workspace.selected != Some(id) {
+        let previous = self.workspace.selected;
+        if previous != Some(id) {
             self.commit_diff_expanded = false;
             self.pending_open_new_branch = false;
             self.pending_open_stash_save = false;
@@ -957,6 +970,9 @@ impl DesktopView {
                 .update(cx, |search, cx| search.clear(window, cx));
         }
         self.dispatch(Action::Select(id), cx);
+        if previous != Some(id) && self.workspace.selected == Some(id) {
+            self.remember_repo_switch(previous, id);
+        }
     }
 
     pub(super) fn request_quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1336,811 +1352,6 @@ impl DesktopView {
         }
     }
 
-    pub(super) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let input = cx.new(|cx| {
-            TextField::new(
-                tr(
-                    "输入命令或仓库名快速跳转…",
-                    "Type a command or repository name…",
-                ),
-                String::new(),
-                false,
-                cx,
-            )
-        });
-        cx.subscribe(&input, |view, _, _: &text_field::Changed, cx| {
-            if let Some(Overlay::Dialog(Dialog::CommandPalette { selected_idx, .. })) =
-                &mut view.overlay
-            {
-                *selected_idx = 0;
-            }
-            view.palette_scroll
-                .scroll_to_item(0, gpui::ScrollStrategy::Top);
-            cx.notify();
-        })
-        .detach();
-        self.palette_scroll = UniformListScrollHandle::new();
-        self.open_confirmation(
-            Dialog::CommandPalette {
-                input: input.clone(),
-                selected_idx: 0,
-            },
-            window,
-            cx,
-        );
-        input.focus_handle(cx).focus(window, cx);
-    }
-
-    fn build_palette_entries(&self, query: &str) -> Vec<PaletteEntry> {
-        let m = if cfg!(target_os = "macos") {
-            "⌘"
-        } else {
-            "Ctrl+"
-        };
-        let opt = if cfg!(target_os = "macos") {
-            "⌥"
-        } else {
-            "Alt+"
-        };
-        let has_repo = self.workspace.selected.is_some();
-        let mut list = Vec::new();
-
-        // 1. 高频 Git 操作
-        if has_repo {
-            list.extend([
-                PaletteEntry {
-                    category: tr("Git", "Git"),
-                    title: tr("获取远端更新 (Fetch)", "Fetch Remote Updates").into(),
-                    subtitle: None,
-                    shortcut: Some(format!("⇧{m}T")),
-                    icon: Icon::Refresh,
-                    cmd: PaletteCommand::Fetch,
-                },
-                PaletteEntry {
-                    category: tr("Git", "Git"),
-                    title: tr("拉取当前分支 (Pull)…", "Pull Current Branch…").into(),
-                    subtitle: None,
-                    shortcut: Some(format!("{m}T")),
-                    icon: Icon::Download,
-                    cmd: PaletteCommand::Pull,
-                },
-                PaletteEntry {
-                    category: tr("Git", "Git"),
-                    title: tr("推送当前分支 (Push)…", "Push Current Branch…").into(),
-                    subtitle: None,
-                    shortcut: Some(format!("⇧{m}K")),
-                    icon: Icon::Upload,
-                    cmd: PaletteCommand::Push,
-                },
-                PaletteEntry {
-                    category: tr("Git", "Git"),
-                    title: tr("打开 Commit 提交面板", "Open Commit Panel").into(),
-                    subtitle: None,
-                    shortcut: Some(format!("{m}K")),
-                    icon: Icon::File,
-                    cmd: PaletteCommand::ShowPanel(Panel::Commit),
-                },
-                PaletteEntry {
-                    category: tr("Git", "Git"),
-                    title: tr("新建分支…", "New Branch…").into(),
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Branch,
-                    cmd: PaletteCommand::NewBranch,
-                },
-                PaletteEntry {
-                    category: tr("Git", "Git"),
-                    title: tr("新建标签 (Tag)…", "Create Tag…").into(),
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Tag,
-                    cmd: PaletteCommand::CreateTag,
-                },
-                PaletteEntry {
-                    category: tr("Git", "Git"),
-                    title: tr("保存 Stash…", "Stash Working Changes…").into(),
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Shelve,
-                    cmd: PaletteCommand::StashSave,
-                },
-                PaletteEntry {
-                    category: tr("Git", "Git"),
-                    title: tr("搁置改动到 Shelf…", "Shelve Changes…").into(),
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Shelve,
-                    cmd: PaletteCommand::ShelveChanges,
-                },
-                PaletteEntry {
-                    category: tr("管理", "Manage"),
-                    title: tr("管理远端仓库 (Remotes)…", "Manage Remotes…").into(),
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Globe,
-                    cmd: PaletteCommand::ManageRemotes,
-                },
-                PaletteEntry {
-                    category: tr("管理", "Manage"),
-                    title: tr("管理标签与推送 (Tags)…", "Manage & Push Tags…").into(),
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Tag,
-                    cmd: PaletteCommand::ManageTags,
-                },
-                PaletteEntry {
-                    category: tr("管理", "Manage"),
-                    title: tr("管理关联工作树 (Worktrees)…", "Manage Worktrees…").into(),
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Repositories,
-                    cmd: PaletteCommand::ManageWorktrees,
-                },
-                PaletteEntry {
-                    category: tr("管理", "Manage"),
-                    title: tr("扫描嵌套子仓库…", "Scan Nested Repositories…").into(),
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Stack,
-                    cmd: PaletteCommand::ScanNested,
-                },
-                PaletteEntry {
-                    category: tr("文件", "File"),
-                    title: tr("新建项目文件…", "New Project File…").into(),
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Add,
-                    cmd: PaletteCommand::NewFile,
-                },
-                PaletteEntry {
-                    category: tr("文件", "File"),
-                    title: if cfg!(target_os = "macos") {
-                        tr("在 Finder 中显示当前仓库", "Reveal Repository in Finder").into()
-                    } else {
-                        tr(
-                            "在文件管理器中显示当前仓库",
-                            "Reveal Repository in File Manager",
-                        )
-                        .into()
-                    },
-                    subtitle: None,
-                    shortcut: None,
-                    icon: Icon::Folder,
-                    cmd: PaletteCommand::RevealInFinder,
-                },
-            ]);
-        }
-
-        // 2. 仓库快速跳转（先用预存小写键过滤，再构造展示字符串，避免千仓规模下每按键全量 format）
-        let q_trimmed = query.trim().to_lowercase();
-        let q_tokens: Vec<&str> = q_trimmed.split_whitespace().collect();
-        let repo_category = tr("跳转仓库", "Switch Repo");
-        let repo_category_lower = repo_category.to_lowercase();
-        for repo in &self.workspace.repos {
-            if !q_tokens.is_empty() {
-                let branch_lower = repo.branch.to_lowercase();
-                let matches = q_tokens.iter().all(|tok| {
-                    repo_category_lower.contains(tok)
-                        || repo.name_lower.contains(tok)
-                        || repo.path_lower.contains(tok)
-                        || branch_lower.contains(tok)
-                });
-                if !matches {
-                    continue;
-                }
-            }
-            let is_current = self.workspace.selected == Some(repo.target.id);
-            let sub = format!(
-                "{} · {}",
-                if repo.branch.is_empty() {
-                    "—"
-                } else {
-                    &repo.branch
-                },
-                abbreviate_home_path(&repo.target.root.to_string_lossy())
-            );
-            list.push(PaletteEntry {
-                category: repo_category,
-                title: if is_current {
-                    format!("{}  ✓", repo.name)
-                } else {
-                    repo.name.clone()
-                },
-                subtitle: Some(sub),
-                shortcut: None,
-                icon: Icon::RepoBook,
-                cmd: PaletteCommand::SwitchRepo(repo.target.id),
-            });
-        }
-
-        // 3. 全局仓库登记与视图控制
-        list.extend([
-            PaletteEntry {
-                category: tr("仓库", "Repo"),
-                title: tr("添加本地仓库…", "Add Local Repository…").into(),
-                subtitle: None,
-                shortcut: Some(format!("{m}O")),
-                icon: Icon::Add,
-                cmd: PaletteCommand::AddLocalRepo,
-            },
-            PaletteEntry {
-                category: tr("仓库", "Repo"),
-                title: tr("克隆远程仓库 (Clone)…", "Clone Repository…").into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::Download,
-                cmd: PaletteCommand::CloneRepo,
-            },
-            PaletteEntry {
-                category: tr("仓库", "Repo"),
-                title: tr("初始化新仓库 (Init)…", "Initialize New Repository…").into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::Add,
-                cmd: PaletteCommand::InitRepo,
-            },
-            PaletteEntry {
-                category: tr("仓库", "Repo"),
-                title: tr("新建仓库分组…", "New Repository Group…").into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::Folder,
-                cmd: PaletteCommand::NewGroup,
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr("切换到仓库列表", "Show Repositories Panel").into(),
-                subtitle: None,
-                shortcut: Some(format!("{m}1")),
-                icon: Icon::Repositories,
-                cmd: PaletteCommand::ShowPanel(Panel::Repositories),
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr("切换到项目文件树", "Show Project Files Panel").into(),
-                subtitle: None,
-                shortcut: Some(format!("{m}2")),
-                icon: Icon::Folder,
-                cmd: PaletteCommand::ShowPanel(Panel::ProjectFiles),
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr("切换到 Stash 面板", "Show Stash Panel").into(),
-                subtitle: None,
-                shortcut: Some(format!("{m}4")),
-                icon: Icon::Shelve,
-                cmd: PaletteCommand::ShowPanel(Panel::Stash),
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr("切换到 Shelf 面板", "Show Shelf Panel").into(),
-                subtitle: None,
-                shortcut: Some(format!("{m}5")),
-                icon: Icon::Shelve,
-                cmd: PaletteCommand::ShowPanel(Panel::Shelf),
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr(
-                    "显示 / 隐藏独立分支分栏",
-                    "Toggle Standalone Branches Column",
-                )
-                .into(),
-                subtitle: None,
-                shortcut: Some(format!("{m}B")),
-                icon: Icon::PanelLeft,
-                cmd: PaletteCommand::ToggleBranchesColumn,
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr(
-                    "显示 / 隐藏侧栏底部分支抽屉",
-                    "Toggle Sidebar Branches Drawer",
-                )
-                .into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::Branch,
-                cmd: PaletteCommand::ToggleBranchesDrawer,
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr("显示 / 隐藏右侧提交详情面板", "Toggle Commit Details Pane").into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::PanelRight,
-                cmd: PaletteCommand::ToggleCommitDetails,
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr(
-                    "切换左右并排 / 统一 Diff 视图",
-                    "Toggle Split / Unified Diff",
-                )
-                .into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::Compare,
-                cmd: PaletteCommand::ToggleDiffMode,
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr("Markdown：源码视图", "Markdown: Source View").into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::File,
-                cmd: PaletteCommand::SetMarkdownViewMode(MarkdownViewMode::Source),
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr("Markdown：分屏预览", "Markdown: Split Preview").into(),
-                subtitle: None,
-                shortcut: Some(format!("⇧{m}V")),
-                icon: Icon::Compare,
-                cmd: PaletteCommand::SetMarkdownViewMode(MarkdownViewMode::Split),
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr("Markdown：纯预览模式", "Markdown: Preview Only").into(),
-                subtitle: None,
-                shortcut: Some(format!("⇧{m}V")),
-                icon: Icon::Eye,
-                cmd: PaletteCommand::SetMarkdownViewMode(MarkdownViewMode::Preview),
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr(
-                    "显示 / 隐藏 Markdown 目录大纲",
-                    "Toggle Markdown Outline (TOC)",
-                )
-                .into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::ListTree,
-                cmd: PaletteCommand::ToggleMarkdownToc,
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: if app_theme::is_light() {
-                    tr("切换为深色主题", "Switch to Dark Theme")
-                } else {
-                    tr("切换为浅色主题", "Switch to Light Theme")
-                }
-                .into(),
-                subtitle: Some(tr("立即切换界面明暗外观", "Toggle light/dark appearance").into()),
-                shortcut: None,
-                icon: Icon::Eye,
-                cmd: PaletteCommand::ToggleTheme,
-            },
-            PaletteEntry {
-                category: tr("视图", "View"),
-                title: tr("外观主题：跟随系统", "Appearance: Follow System").into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::Settings,
-                cmd: PaletteCommand::SetTheme(ThemePreference::System),
-            },
-            PaletteEntry {
-                category: tr("系统", "App"),
-                title: tr("从磁盘重新加载全部状态", "Reload All from Disk").into(),
-                subtitle: None,
-                shortcut: Some(format!("{opt}{m}Y")),
-                icon: Icon::Reload,
-                cmd: PaletteCommand::ReloadAll,
-            },
-            PaletteEntry {
-                category: tr("系统", "App"),
-                title: tr("偏好设置…", "Preferences & Settings…").into(),
-                subtitle: None,
-                shortcut: Some(format!("{m},")),
-                icon: Icon::Settings,
-                cmd: PaletteCommand::OpenSettings,
-            },
-            PaletteEntry {
-                category: tr("系统", "App"),
-                title: tr("检查软件更新…", "Check for Updates…").into(),
-                subtitle: Some(
-                    tr(
-                        "检查可用更新并支持应用内一键下载升级",
-                        "Check for updates & upgrade in-app",
-                    )
-                    .into(),
-                ),
-                shortcut: None,
-                icon: Icon::Refresh,
-                cmd: PaletteCommand::CheckForUpdates,
-            },
-            PaletteEntry {
-                category: tr("系统", "App"),
-                title: tr("查看快捷键一览…", "Keyboard Shortcuts…").into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::Eye,
-                cmd: PaletteCommand::OpenShortcuts,
-            },
-            PaletteEntry {
-                category: tr("系统", "App"),
-                title: tr("关于 GitHalo", "About GitHalo").into(),
-                subtitle: None,
-                shortcut: None,
-                icon: Icon::RepoBook,
-                cmd: PaletteCommand::OpenAbout,
-            },
-        ]);
-
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return list;
-        }
-        let tokens: Vec<&str> = q.split_whitespace().collect();
-        list.into_iter()
-            .filter(|item| {
-                let hay = format!(
-                    "{} {} {}",
-                    item.category.to_lowercase(),
-                    item.title.to_lowercase(),
-                    item.subtitle.as_deref().unwrap_or_default().to_lowercase()
-                );
-                tokens.iter().all(|tok| hay.contains(tok))
-            })
-            .collect()
-    }
-
-    fn execute_palette_command(
-        &mut self,
-        cmd: PaletteCommand,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_overlay(window, cx);
-        match cmd {
-            PaletteCommand::SwitchRepo(id) => self.select_repo(id, None, window, cx),
-            PaletteCommand::ShowPanel(panel) => {
-                self.sidebar_visible = true;
-                self.dispatch(Action::ShowPanel(panel), cx);
-                self.refresh_app_menus(cx);
-            }
-            PaletteCommand::Fetch => {
-                if let Some(id) = self.workspace.selected {
-                    self.dispatch(Action::FetchRepo(id), cx);
-                }
-            }
-            PaletteCommand::Pull => self.prepare_remote(RemoteOperation::Pull, window, cx),
-            PaletteCommand::Push => self.prepare_remote(RemoteOperation::Push, window, cx),
-            PaletteCommand::NewBranch => {
-                if let Some(snapshot) = self.active_branch_snapshot() {
-                    self.open_branch_form(snapshot, window, cx);
-                } else if self.active_worktree().is_some() {
-                    self.pending_open_new_branch = true;
-                    self.dispatch_daily(DailyAction::LoadBranches, cx);
-                }
-            }
-            PaletteCommand::CreateTag => {
-                if let Some(oid) = self
-                    .workspace
-                    .selected_commit
-                    .clone()
-                    .or_else(|| self.workspace.commits.first().map(|c| c.oid.clone()))
-                {
-                    self.open_create_tag_dialog(oid, window, cx);
-                }
-            }
-            PaletteCommand::ManageTags => {
-                if let Some(target) = self.active_worktree().cloned() {
-                    self.open_tags_dialog(target, None, window, cx);
-                }
-            }
-            PaletteCommand::ManageRemotes => {
-                if let Some(target) = self.active_worktree().cloned() {
-                    self.open_remotes_dialog(target, window, cx);
-                }
-            }
-            PaletteCommand::ManageWorktrees => {
-                if let Some(target) = self.active_worktree().cloned() {
-                    self.open_worktrees_dialog(target, window, cx);
-                }
-            }
-            PaletteCommand::StashSave => {
-                self.sidebar_visible = true;
-                self.dispatch(Action::ShowPanel(Panel::Stash), cx);
-                if self.stash_snapshot().is_some() {
-                    self.open_stash_save(window, cx);
-                } else if self.active_worktree().is_some() {
-                    self.pending_open_stash_save = true;
-                }
-                self.refresh_app_menus(cx);
-            }
-            PaletteCommand::ShelveChanges => {
-                self.sidebar_visible = true;
-                self.dispatch(Action::ShowPanel(Panel::Shelf), cx);
-                self.open_shelve_dialog(Vec::new(), window, cx);
-                self.refresh_app_menus(cx);
-            }
-            PaletteCommand::ScanNested => {
-                if let Some(id) = self.workspace.selected {
-                    self.dispatch(Action::ScanNested(id), cx);
-                }
-            }
-            PaletteCommand::AddLocalRepo => {
-                self.select_path(PathOperation::Add(None), window, cx);
-            }
-            PaletteCommand::CloneRepo => self.open_clone_dialog(None, window, cx),
-            PaletteCommand::InitRepo => self.open_init_dialog(None, window, cx),
-            PaletteCommand::NewGroup => self.open_group_name(None, window, cx),
-            PaletteCommand::NewFile => {
-                if self.active_worktree().is_some() {
-                    self.open_project_entry_form(
-                        ProjectEntryFormKind::NewFile,
-                        PathBuf::new(),
-                        None,
-                        window,
-                        cx,
-                    );
-                }
-            }
-            PaletteCommand::RevealInFinder => {
-                if let Some(target) = self.active_worktree()
-                    && let Err(err) = reveal_in_file_manager(&target.root)
-                {
-                    self.notice = Some(err);
-                    cx.notify();
-                }
-            }
-            PaletteCommand::ReloadAll => {
-                self.dispatch(Action::Reload, cx);
-            }
-            PaletteCommand::ToggleBranchesColumn => {
-                self.toggle_branches_panel(cx);
-                self.refresh_app_menus(cx);
-            }
-            PaletteCommand::ToggleBranchesDrawer => {
-                self.show_branches_drawer = !self.show_branches_drawer;
-                self.ensure_branches_loaded_if_visible(cx);
-                self.save_preferences();
-                cx.notify();
-            }
-            PaletteCommand::ToggleCommitDetails => {
-                self.show_commit_details = !self.show_commit_details;
-                self.save_preferences();
-                self.refresh_app_menus(cx);
-                cx.notify();
-            }
-            PaletteCommand::ToggleDiffMode => {
-                self.set_diff_side_by_side(!self.diff_side_by_side, cx);
-            }
-            PaletteCommand::SetMarkdownViewMode(mode) => {
-                self.set_markdown_view_mode(mode, window, cx);
-            }
-            PaletteCommand::ToggleMarkdownToc => {
-                self.toggle_markdown_toc(cx);
-            }
-            PaletteCommand::ToggleTheme => self.toggle_theme(window, cx),
-            PaletteCommand::SetTheme(pref) => self.set_theme(pref, window, cx),
-            PaletteCommand::OpenSettings => self.open_settings_dialog(window, cx),
-            PaletteCommand::OpenShortcuts => self.open_confirmation(Dialog::Shortcuts, window, cx),
-            PaletteCommand::CheckForUpdates => self.open_update_dialog(window, cx),
-            PaletteCommand::OpenAbout => self.open_confirmation(Dialog::About, window, cx),
-        }
-    }
-
-    fn cached_palette_entries(&self, query: &str) -> Rc<Vec<PaletteEntry>> {
-        let zh = i18n::is_zh();
-        let light = app_theme::is_light();
-        let mut cache = self.palette_cache.borrow_mut();
-        if cache.query == query
-            && cache.board_version == self.workspace.board_version
-            && cache.selected == self.workspace.selected
-            && cache.zh == zh
-            && cache.light == light
-            && !cache.entries.is_empty()
-        {
-            return Rc::clone(&cache.entries);
-        }
-        let built = Rc::new(self.build_palette_entries(query));
-        cache.query.clear();
-        cache.query.push_str(query);
-        cache.board_version = self.workspace.board_version;
-        cache.selected = self.workspace.selected;
-        cache.zh = zh;
-        cache.light = light;
-        cache.entries = Rc::clone(&built);
-        built
-    }
-
-    fn command_palette_dialog(
-        &self,
-        input: &Entity<TextField>,
-        selected_idx: usize,
-        viewport_height: Pixels,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let query = input.read(cx).text().to_owned();
-        let entries = self.cached_palette_entries(&query);
-        let count = entries.len();
-        let clamped_sel = if count == 0 {
-            0
-        } else {
-            selected_idx.min(count - 1)
-        };
-        let confirm_cmd = entries.get(clamped_sel).map(|e| e.cmd.clone());
-        let max_h = (viewport_height * 0.55).clamp(px(220.), px(420.));
-
-        div()
-            .key_context("CommandPalette")
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .on_action(cx.listener(move |view, _: &PaletteUp, _, cx| {
-                if let Some(Overlay::Dialog(Dialog::CommandPalette { selected_idx, .. })) =
-                    &mut view.overlay
-                    && count > 0
-                {
-                    *selected_idx = if *selected_idx == 0 {
-                        count - 1
-                    } else {
-                        *selected_idx - 1
-                    };
-                    view.palette_scroll
-                        .scroll_to_item(*selected_idx, gpui::ScrollStrategy::Top);
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(move |view, _: &PaletteDown, _, cx| {
-                if let Some(Overlay::Dialog(Dialog::CommandPalette { selected_idx, .. })) =
-                    &mut view.overlay
-                    && count > 0
-                {
-                    *selected_idx = (*selected_idx + 1) % count;
-                    view.palette_scroll
-                        .scroll_to_item(*selected_idx, gpui::ScrollStrategy::Bottom);
-                    cx.notify();
-                }
-            }))
-            .on_action(cx.listener(move |view, _: &Confirm, window, cx| {
-                if let Some(cmd) = confirm_cmd.clone() {
-                    view.execute_palette_command(cmd, window, cx);
-                }
-            }))
-            .child(
-                div()
-                    .h(px(34.))
-                    .px(px(10.))
-                    .gap(px(8.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .bg(rgb(theme().panel))
-                    .border_1()
-                    .border_color(rgb(theme().border_strong))
-                    .child(icon(Icon::Search, theme().brand))
-                    .child(div().flex_1().min_w_0().child(input.clone()))
-                    .child(
-                        div()
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(rgb(theme().border_strong))
-                            .text_size(px(10.5))
-                            .text_color(rgb(theme().subtle))
-                            .child("Esc"),
-                    ),
-            )
-            .child(if entries.is_empty() {
-                empty(tr(
-                    "没有匹配的命令或仓库",
-                    "No matching commands or repositories",
-                ))
-                .h(px(120.))
-                .into_any_element()
-            } else {
-                let row_h = px(32.);
-                let list_h = (row_h * count as f32).min(max_h);
-                let weak_view = cx.weak_entity();
-                gpui::uniform_list("command-palette-list", count, move |range, window, _cx| {
-                    let Some(entity) = weak_view.upgrade() else {
-                        return Vec::new();
-                    };
-                    range
-                        .filter_map(|idx| {
-                            let entry = entries.get(idx)?;
-                            let is_sel = idx == clamped_sel;
-                            let cmd = entry.cmd.clone();
-                            Some(
-                                div()
-                                    .id(("palette-item", idx))
-                                    .role(Role::MenuItem)
-                                    .aria_selected(is_sel)
-                                    .relative()
-                                    .h(row_h)
-                                    .px(px(10.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .when(is_sel, |r| {
-                                        r.bg(rgb(theme().active)).child(selection_bar())
-                                    })
-                                    .hover(move |s| {
-                                        s.bg(rgb(if is_sel {
-                                            theme().active
-                                        } else {
-                                            theme().hover
-                                        }))
-                                    })
-                                    .child(icon(
-                                        entry.icon,
-                                        if is_sel {
-                                            theme().brand_text
-                                        } else {
-                                            theme().muted
-                                        },
-                                    ))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(5.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(rgb(theme().card))
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(theme().subtle))
-                                            .child(entry.category),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.))
-                                            .child(
-                                                elide(entry.title.clone())
-                                                    .text_color(rgb(theme().text))
-                                                    .when(is_sel, |t| {
-                                                        t.font_weight(FontWeight::MEDIUM)
-                                                    }),
-                                            )
-                                            .when_some(entry.subtitle.clone(), |r, sub| {
-                                                r.child(
-                                                    elide(sub)
-                                                        .flex_1()
-                                                        .text_size(px(11.))
-                                                        .text_color(rgb(theme().subtle)),
-                                                )
-                                            }),
-                                    )
-                                    .when_some(entry.shortcut.clone(), |r, sc| {
-                                        r.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .border_1()
-                                                .border_color(rgb(theme().border_strong))
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(theme().muted))
-                                                .child(sc),
-                                        )
-                                    })
-                                    .on_click(window.listener_for(
-                                        &entity,
-                                        move |view, _, window, cx| {
-                                            view.execute_palette_command(cmd.clone(), window, cx);
-                                        },
-                                    )),
-                            )
-                        })
-                        .collect()
-                })
-                .track_scroll(&self.palette_scroll)
-                .h(list_h)
-                .w_full()
-                .into_any_element()
-            })
-    }
-
     fn titlebar(&self, cx: &mut Context<Self>) -> Div {
         let selected = self
             .workspace
@@ -2473,50 +1684,83 @@ impl DesktopView {
                 .into_any_element()
         });
 
-        let palette_shortcut = if cfg!(target_os = "macos") {
-            "⇧⌘P"
-        } else {
-            "Ctrl+Shift+P"
-        };
+        let repo_picker_open = self.toolbar_picker_open(PickerKind::Repositories);
+        let more_open = self.toolbar_picker_open(PickerKind::Actions);
 
         div()
-            .h(rems(2.625))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    if matches!(view.overlay, Some(Overlay::Toolbar(_))) {
+                        view.close_overlay(window, cx);
+                    }
+                }),
+            )
+            .h(rems(toolbar::TITLEBAR_HEIGHT))
             .flex_shrink_0()
-            .pl(px(if cfg!(target_os = "macos") { 80. } else { 12. }))
-            .pr(px(10.))
+            .pl(px(toolbar::TITLEBAR_LEFT))
+            .pr(px(toolbar::TITLEBAR_RIGHT))
             .flex()
             .items_center()
             .gap(px(7.))
             .bg(rgb(theme().chrome))
-            .child(
-                div()
-                    .id("worktree-picker")
-                    .role(Role::Button)
-                    .aria_label(format!("{} {title}", tr("选择仓库，当前", "Repository:")))
-                    .tab_index(0)
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(rems(1.75))
-                    .px(px(8.))
-                    .min_w(px(96.))
-                    .max_w(px(260.))
-                    .rounded(px(6.))
-                    .hover(|s| s.bg(rgb(theme().hover)))
-                    .focus_visible(|s| s.bg(rgb(theme().hover)))
-                    .child(icon(
-                        if has_nested {
-                            Icon::Stack
-                        } else {
-                            Icon::RepoBook
-                        },
-                        theme().muted,
-                    ))
-                    .child(elide(title).font_weight(FontWeight::MEDIUM))
-                    .child(icon(Icon::ChevronDown, theme().subtle))
-                    .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
-                        view.open_menu(MenuKind::Worktrees, event.position(), window, cx);
-                    })),
+            .when(
+                self.workspace.ready && self.workspace.repos.is_empty(),
+                |r| {
+                    r.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(app_mark(21.))
+                            .child("GitHalo"),
+                    )
+                },
+            )
+            .when(
+                !self.workspace.ready || !self.workspace.repos.is_empty(),
+                |r| {
+                    r.child(
+                        div()
+                            .id("worktree-picker")
+                            .role(Role::Button)
+                            .aria_expanded(repo_picker_open)
+                            .aria_label(format!("{} {title}", tr("选择仓库，当前", "Repository:")))
+                            .tab_index(0)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(rems(1.75))
+                            .px(px(8.))
+                            .min_w(px(96.))
+                            .max_w(px(260.))
+                            .rounded(px(6.))
+                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .focus_visible(|s| s.bg(rgb(theme().hover)))
+                            .child(icon(
+                                if has_nested {
+                                    Icon::Stack
+                                } else {
+                                    Icon::RepoBook
+                                },
+                                theme().muted,
+                            ))
+                            .when(repo_picker_open, |b| b.bg(rgb(theme().hover)))
+                            .child(elide(title).font_weight(FontWeight::MEDIUM))
+                            .child(icon(
+                                if repo_picker_open {
+                                    Icon::ChevronUp
+                                } else {
+                                    Icon::ChevronDown
+                                },
+                                theme().subtle,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.toggle_toolbar_picker(PickerKind::Repositories, window, cx);
+                            })),
+                    )
+                },
             )
             .children(selected.map(|_| vertical_rule()))
             .children(branch)
@@ -2533,66 +1777,116 @@ impl DesktopView {
                 },
             ))
             .children(action_group)
-            .children(self.topbar_update_pill(cx))
             .child(
-                div()
-                    .id("command-palette-trigger")
-                    .role(Role::Button)
-                    .aria_label(tr("命令与仓库快速跳转", "Command Palette"))
-                    .tab_index(0)
-                    .h(rems(1.6875))
-                    .w(px(196.))
-                    .px(px(9.))
-                    .gap(px(6.))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(theme().border))
-                    .bg(rgb(theme().card))
-                    .hover(|s| {
-                        s.bg(rgb(theme().hover))
-                            .border_color(rgb(theme().border_strong))
+                icon_button("more-actions", Icon::More, toolbar::more_actions_tooltip())
+                    .aria_expanded(more_open)
+                    .relative()
+                    .when(self.has_update_notice(), |button| {
+                        button
+                            .aria_description(tr(
+                                "菜单中有软件更新",
+                                "Software update in More Actions",
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(3.))
+                                    .right(px(3.))
+                                    .size(px(5.))
+                                    .rounded_full()
+                                    .bg(rgb(theme().brand)),
+                            )
                     })
-                    .child(icon(Icon::Search, theme().subtle))
-                    .child(
-                        elide(tr("命令与跳转…", "Commands & Go to…"))
-                            .flex_1()
-                            .text_size(rems(0.75))
-                            .text_color(rgb(theme().subtle)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(4.))
-                            .py(px(0.5))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(rgb(theme().border_strong))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme().subtle))
-                            .child(palette_shortcut),
-                    )
+                    .when(more_open, |b| b.bg(rgb(theme().hover)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|view, _, window, cx| {
-                        view.open_command_palette(window, cx);
+                        view.toggle_toolbar_picker(PickerKind::Actions, window, cx);
                     })),
             )
+    }
+
+    fn first_workspace(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        div()
+            .id("welcome-workspace")
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(rems(1.0))
+            .bg(rgb(theme().panel))
+            .p(rems(1.5))
+            .drag_over::<gpui::ExternalPaths>(|s, _, _, _| s.bg(rgb(theme().brand_bg)))
+            .on_drop::<gpui::ExternalPaths>(cx.listener(|v, paths: &gpui::ExternalPaths, _, cx| {
+                v.drop_external_paths(paths, None, cx)
+            }))
+            .child(app_mark(76.))
             .child(
-                icon_button(
-                    "repo-admin-menu",
-                    Icon::More,
-                    tr(
-                        "仓库管理与偏好设置 (Remotes / Tags / Worktrees / 设置)",
-                        "Repository Tools & Preferences",
-                    ),
-                )
-                .on_click(cx.listener(
-                    |view, event: &gpui::ClickEvent, window, cx| {
-                        view.open_menu(MenuKind::RepoAdmin, event.position(), window, cx);
-                    },
-                )),
+                div()
+                    .text_size(rems(1.75))
+                    .line_height(rems(2.2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("打开你的第一个仓库", "Open your first repository")),
             )
+            .child(div().text_color(rgb(theme().muted)).child(tr(
+                "将本地仓库文件夹拖到窗口，或选择一种方式开始。",
+                "Drop a local repository folder here, or choose how to get started.",
+            )))
+            .child(
+                div()
+                    .mt(px(4.))
+                    .flex()
+                    .gap(px(10.))
+                    .child(
+                        icon_text_button(
+                            "welcome-add",
+                            Icon::Folder,
+                            tr("添加本地仓库…", "Add local repository…"),
+                            true,
+                            true,
+                        )
+                        .h(rems(2.2))
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.select_path(overlay::PathOperation::Add(None), w, cx)
+                        })),
+                    )
+                    .child(
+                        icon_text_button(
+                            "welcome-clone",
+                            Icon::Download,
+                            tr("克隆仓库…", "Clone repository…"),
+                            false,
+                            true,
+                        )
+                        .h(rems(2.2))
+                        .on_click(cx.listener(|v, _, w, cx| v.open_clone_dialog(None, w, cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("welcome-init")
+                    .role(Role::Button)
+                    .aria_label(tr("初始化新仓库", "Initialize repository"))
+                    .tab_index(0)
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_color(rgb(theme().brand_text))
+                    .rounded(px(4.))
+                    .hover(|b| b.bg(rgb(theme().brand_bg)))
+                    .focus_visible(|b| b.bg(rgb(theme().brand_bg)))
+                    .child(tr("初始化新仓库…", "Initialize a new repository…"))
+                    .on_click(cx.listener(|v, _, w, cx| v.open_init_dialog(None, w, cx))),
+            )
+    }
+
+    fn main_content_width(&self, viewport: Pixels) -> Pixels {
+        viewport
+            - px(38. * self.ui_scale as f32 / 100.)
+            - if self.sidebar_visible {
+                self.sidebar_width_for(viewport) + px(4.)
+            } else {
+                px(0.)
+            }
     }
 
     fn rail(&self, cx: &mut Context<Self>) -> Div {
@@ -2955,15 +2249,20 @@ impl DesktopView {
     }
 }
 
-pub(super) fn abbreviate_home_path(raw: &str) -> String {
+fn home_prefix() -> Option<&'static str> {
     static HOME_PREFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    let home = HOME_PREFIX.get_or_init(|| {
-        std::env::var("HOME")
-            .ok()
-            .map(|h| h.trim_end_matches('/').to_owned())
-            .filter(|h| !h.is_empty())
-    });
-    if let Some(home) = home.as_deref()
+    HOME_PREFIX
+        .get_or_init(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| h.trim_end_matches('/').to_owned())
+                .filter(|h| !h.is_empty())
+        })
+        .as_deref()
+}
+
+pub(super) fn abbreviate_home_path(raw: &str) -> String {
+    if let Some(home) = home_prefix()
         && let Some(rest) = raw.strip_prefix(home)
     {
         if rest.is_empty() {
@@ -2978,7 +2277,6 @@ pub(super) fn abbreviate_home_path(raw: &str) -> String {
 
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let scale = self.ui_scale as f32 / 100.;
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);
@@ -2993,14 +2291,9 @@ impl Render for DesktopView {
         self.hovered_hint_bar
             .update(cx, |bar, cx| bar.set_fallback(fallback_path, cx));
         let viewport = window.viewport_size().width;
+        let viewport_height = window.viewport_size().height;
         let sidebar_width = self.sidebar_width_for(viewport);
-        let available = viewport
-            - px(38. * scale)
-            - if self.sidebar_visible {
-                sidebar_width + px(4.)
-            } else {
-                px(0.)
-            };
+        let available = self.main_content_width(viewport);
         let root = div()
             .id("main-window")
             .key_context("GitClient")
@@ -3019,13 +2312,33 @@ impl Render for DesktopView {
                     view.close_popup_menu(cx);
                     view.focus.focus(window, cx);
                 } else if view.overlay.is_some() {
-                    view.close_overlay(window, cx);
+                    if !view.cancel_admin_removal(cx) {
+                        view.close_overlay(window, cx);
+                    }
+                } else if view.compact_history_details
+                    && !view.task_workspace_active
+                    && view.workspace.active_project_file.is_none()
+                    && !view.commit_diff_expanded
+                    && view.custom_tabs.active_id.is_none()
+                    && view.main_content_width(window.viewport_size().width)
+                        < px(680. * view.ui_scale as f32 / 100.)
+                {
+                    view.compact_history_details = false;
+                    cx.notify();
                 } else if view.dismiss_editor_bars(window, cx) {
                     // Closed find/replace or go-to-line bar inside the active code editor.
                 } else if let Some(active_id) = view.custom_tabs.active_id {
                     view.custom_tabs.close(active_id);
                     cx.notify();
+                } else if view.working_patch_open()
+                    && view.daily_ui.compact_composer_open
+                    && window.viewport_size().height < px(600. * view.ui_scale as f32 / 100.)
+                {
+                    view.daily_ui.compact_composer_open = false;
+                    view.focus.focus(window, cx);
+                    cx.notify();
                 } else if view.working_patch_open() {
+                    view.task_workspace_active = false;
                     view.dispatch_daily(DailyAction::CloseChange, cx);
                 } else if view.stash_patch_open() {
                     view.close_stash_patch(cx);
@@ -3066,14 +2379,13 @@ impl Render for DesktopView {
                 }
             }))
             .on_action(cx.listener(|view, _: &OpenCommandPalette, window, cx| {
-                if view.overlay.is_none() {
-                    view.open_command_palette(window, cx);
-                }
+                view.open_toolbar_picker(PickerKind::Actions, window, cx);
             }))
-            .on_action(cx.listener(|view, _: &OpenCommit, _, cx| {
+            .on_action(cx.listener(|view, _: &OpenCommit, window, cx| {
                 if view.overlay.is_none() {
                     view.sidebar_visible = true;
                     view.dispatch(Action::ShowPanel(Panel::Commit), cx);
+                    view.focus_commit_message(window, cx);
                     view.refresh_app_menus(cx);
                 }
             }))
@@ -3184,7 +2496,9 @@ impl Render for DesktopView {
             )
             .child(self.titlebar(cx))
             .children(self.remote_progress_banner())
-            .child(
+            .child(if self.workspace.ready && self.workspace.repos.is_empty() {
+                self.first_workspace(cx).into_any_element()
+            } else {
                 div()
                     .flex()
                     .flex_1()
@@ -3193,11 +2507,12 @@ impl Render for DesktopView {
                     .border_color(rgb(theme().border))
                     .child(self.rail(cx))
                     .when(self.sidebar_visible, |this| {
-                        this.child(self.sidebar(sidebar_width, cx))
+                        this.child(self.sidebar(sidebar_width, viewport_height, cx))
                             .child(self.sash(sidebar_width, cx))
                     })
-                    .child(self.history(available, cx)),
-            )
+                    .child(self.history(available, viewport_height, cx))
+                    .into_any_element()
+            })
             .child(self.status_bar(cx))
             .children(self.render_overlay(window, cx))
     }

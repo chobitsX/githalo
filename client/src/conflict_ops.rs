@@ -41,9 +41,21 @@ pub struct ThreeWayConflict {
     pub yours: Option<ConflictSide>,
     pub theirs: Option<ConflictSide>,
     pub working_copy: Option<String>,
+    complete_working_text: bool,
 }
 
 impl ThreeWayConflict {
+    /// An editable seed must represent the working file completely and round-trip as UTF-8.
+    pub fn editable_working_copy(&self) -> Option<&str> {
+        let sides_complete = [self.yours.as_ref(), self.theirs.as_ref()]
+            .into_iter()
+            .flatten()
+            .all(|s| !s.binary && !s.truncated);
+        (self.complete_working_text && sides_complete)
+            .then_some(self.working_copy.as_deref())
+            .flatten()
+    }
+
     pub fn worktree(&self) -> &WorktreeTarget {
         &self.worktree
     }
@@ -82,19 +94,24 @@ pub fn read_conflict(target: &WorktreeTarget, path: &Path) -> Result<ThreeWayCon
         .find(|(s, _, _)| *s == 3)
         .map(|(_, mode, oid)| checkout.read_blob_preview(mode, oid))
         .transpose()?;
-    let working_copy = read_file_bounded(&target.root.join(path), MAX_PREVIEW_BYTES)
-        .ok()
-        .map(|(bytes, truncated)| {
-            if bytes[..bytes.len().min(8192)].contains(&0) {
-                "（二进制文件）".to_owned()
-            } else {
-                let mut text = String::from_utf8_lossy(&bytes).into_owned();
-                if truncated {
-                    text.push_str("\n… 内容较大，仅预览前 256 KiB …");
-                }
-                text
+    let (working_copy, complete_working_text) =
+        match read_file_bounded(&target.root.join(path), MAX_PREVIEW_BYTES) {
+            Ok((bytes, truncated)) => {
+                let text = std::str::from_utf8(&bytes).ok();
+                let safe = !truncated && text.is_some() && !bytes.contains(&0);
+                let preview = if bytes[..bytes.len().min(8192)].contains(&0) {
+                    "（二进制文件）".to_owned()
+                } else {
+                    let mut preview = String::from_utf8_lossy(&bytes).into_owned();
+                    if truncated {
+                        preview.push_str("\n… 内容较大，仅预览前 256 KiB …");
+                    }
+                    preview
+                };
+                (Some(preview), safe)
             }
-        });
+            Err(_) => (None, false),
+        };
     Ok(ThreeWayConflict {
         worktree: target.clone(),
         identity: checkout.identity,
@@ -106,6 +123,7 @@ pub fn read_conflict(target: &WorktreeTarget, path: &Path) -> Result<ThreeWayCon
         yours,
         theirs,
         working_copy,
+        complete_working_text,
     })
 }
 
@@ -214,7 +232,10 @@ pub fn resolve_conflict(
             )?;
         }
         ConflictStrategy::CustomContent(content) => {
-            if has_conflict_markers_bytes(content.as_bytes()) {
+            if conflict.editable_working_copy().is_none() {
+                return Err("当前仅有预览，无法作为完整合并结果写入。可采用一侧完整文件，或在外部编辑后暂存。".into());
+            }
+            if unresolved_blocks(content) > 0 || has_conflict_markers_bytes(content.as_bytes()) {
                 return Err("自定义内容仍包含冲突标记（<<<<<<< / >>>>>>>），请清理后再保存".into());
             }
             write_file_bytes(&full, content.as_bytes())?;
@@ -921,7 +942,7 @@ impl Checkout {
             let msg = String::from_utf8_lossy(&stderr);
             return Err(format!("无法读取 Git 对象内容（{}）", msg.trim()));
         }
-        let binary = buf[..buf.len().min(8192)].contains(&0);
+        let binary = buf.contains(&0) || (!truncated && std::str::from_utf8(&buf).is_err());
         if binary {
             return Ok(ConflictSide {
                 oid: oid.to_owned(),
@@ -951,6 +972,78 @@ impl Checkout {
         )?;
         Ok(!output.is_empty())
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum BlockChoice {
+    Current,
+    Incoming,
+    Both,
+}
+
+fn marker(line: &str) -> Option<(u8, usize)> {
+    let text = line.trim_end_matches(['\r', '\n']).as_bytes();
+    let ch = *text.first()?;
+    if !matches!(ch, b'<' | b'|' | b'=' | b'>') {
+        return None;
+    }
+    let n = text.iter().take_while(|&&b| b == ch).count();
+    (n >= 7 && (text.len() == n || (ch != b'=' && text[n].is_ascii_whitespace())))
+        .then_some((ch, n))
+}
+
+pub fn unresolved_blocks(text: &str) -> usize {
+    let starts = text
+        .lines()
+        .filter(|l| matches!(marker(l), Some((b'<', _))))
+        .count();
+    let ends = text
+        .lines()
+        .filter(|l| matches!(marker(l), Some((b'>', _))))
+        .count();
+    starts.max(ends)
+}
+
+/// Replace exactly the first complete marker block, preserving all surrounding text and line endings.
+pub fn choose_next_block(text: &str, choice: BlockChoice) -> Option<String> {
+    let mut start = None;
+    let mut ours_end = None;
+    let mut theirs_start = None;
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        let after = at + line.len();
+        if let Some((ch, n)) = marker(line) {
+            match (ch, start) {
+                (b'<', None) => start = Some((at, after, n)),
+                (b'<', Some(_)) => return None,
+                (b'|', Some((_, _, width)))
+                    if width == n && ours_end.is_none() && theirs_start.is_none() =>
+                {
+                    ours_end = Some(at)
+                }
+                (b'=', Some((_, _, width))) if width == n && theirs_start.is_none() => {
+                    ours_end.get_or_insert(at);
+                    theirs_start = Some(after);
+                }
+                (b'>', Some((open, ours, width))) if width == n => {
+                    let (end, incoming) = (ours_end?, theirs_start?);
+                    let mut out = String::with_capacity(text.len());
+                    out.push_str(&text[..open]);
+                    if matches!(choice, BlockChoice::Current | BlockChoice::Both) {
+                        out.push_str(&text[ours..end]);
+                    }
+                    if matches!(choice, BlockChoice::Incoming | BlockChoice::Both) {
+                        out.push_str(&text[incoming..at]);
+                    }
+                    out.push_str(&text[after..]);
+                    return Some(out);
+                }
+                _ => {}
+            }
+        }
+        at = after;
+    }
+    None
 }
 
 fn concat_both_bytes(yours: &[u8], theirs: &[u8], yours_first: bool) -> Vec<u8> {
@@ -1105,4 +1198,23 @@ fn operation_failure(task: &str, output: &Output) -> String {
         return format!("{task}（{stdout}）");
     }
     format!("{task}（{}）", output.status)
+}
+
+#[cfg(test)]
+mod manual_block_tests {
+    use super::*;
+    #[test]
+    fn resolve_one_diff3_block_without_duplicating_common_lines_or_changing_crlf() {
+        let second = "<<<<<<< local\nx\n=======\ny\n>>>>>>> remote\n";
+        let text = format!(
+            "shared\r\n<<<<<<< local\r\nours\r\n||||||| base\r\nbase\r\n=======\r\ntheirs\r\n>>>>>>> remote\r\nafter\r\n{second}"
+        );
+        assert_eq!(unresolved_blocks(&text), 2);
+        let first = choose_next_block(&text, BlockChoice::Incoming).unwrap();
+        assert_eq!(first, format!("shared\r\ntheirs\r\nafter\r\n{second}"));
+        let result = choose_next_block(&first, BlockChoice::Both).unwrap();
+        assert_eq!(result, "shared\r\ntheirs\r\nafter\r\nx\ny\n");
+        assert_eq!(unresolved_blocks(&result), 0);
+        assert!(choose_next_block("<<<<<<< local\nours\n", BlockChoice::Current).is_none());
+    }
 }

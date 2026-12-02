@@ -140,3 +140,61 @@ fn shelf_keep_entry_and_delete() {
     shelf::delete_shelf(&snap, &snap.entries()[0]).unwrap();
     assert!(shelf::list_shelves(&target).unwrap().entries().is_empty());
 }
+
+#[test]
+fn restoring_one_shelf_file_leaves_other_paths_and_the_original_shelf() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "selective");
+    fs::write(root.join("a.txt"), "changed a\n").unwrap();
+    fs::write(root.join("b.txt"), "changed b\n").unwrap();
+    shelf::shelve_files(&target, "both", &[], false).unwrap();
+    let snap = shelf::list_shelves(&target).unwrap();
+    let entry = &snap.entries()[0];
+    assert!(shelf::unshelve_files(&snap, entry, &[], false).is_err());
+    assert!(shelf::unshelve_files(&snap, entry, &["other".into()], false).is_err());
+    assert_eq!(
+        shelf::unshelve_files(&snap, entry, &["a.txt".into()], false).unwrap(),
+        UnshelveOutcome::Restored { kept: true }
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("a.txt")).unwrap(),
+        "changed a\n"
+    );
+    assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "base-b\n");
+    assert_eq!(git(&root, &["show", ":b.txt"]), "base-b");
+    assert_eq!(
+        shelf::list_shelves(&target).unwrap().entries()[0]
+            .files
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn shelving_an_unborn_mixed_file_preserves_the_worktree_and_index() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    git(&root, &["init", "--initial-branch=main"]);
+    let target = WorktreeTarget {
+        id: WorktreeId::new(1).unwrap(),
+        root: root.clone(),
+        path_revision: 1,
+    };
+    fs::write(root.join("note"), "index version\n").unwrap();
+    git(&root, &["add", "note"]);
+    fs::write(root.join("note"), "working version\n").unwrap();
+    assert!(shelf::shelve_files(&target, "mixed", &[], false).is_err());
+    assert_eq!(git(&root, &["show", ":note"]), "index version");
+    assert_eq!(
+        fs::read_to_string(root.join("note")).unwrap(),
+        "working version\n"
+    );
+    let copy = shelf::shelve_files(&target, "copy", &[], true).unwrap();
+    let patch = shelf::file_diff(&target, &copy, &copy.files[0]).unwrap();
+    assert!(patch.contains("+working version"));
+    assert_eq!(git(&root, &["show", ":note"]), "index version");
+    assert_eq!(
+        fs::read_to_string(root.join("note")).unwrap(),
+        "working version\n"
+    );
+}

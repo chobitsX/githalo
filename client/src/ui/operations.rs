@@ -36,7 +36,7 @@ impl ReviewDialog {
         match self {
             Self::Commit { push_after: true } => tr("确认提交并推送", "Confirm Commit & Push"),
             Self::Commit { push_after: false } => tr("确认提交", "Confirm Commit"),
-            Self::Pull { .. } => tr("确认 Pull", "Confirm Pull"),
+            Self::Pull { .. } => tr("拉取预览", "Pull preview"),
             Self::Push {
                 force_with_lease: true,
                 ..
@@ -45,7 +45,7 @@ impl ReviewDialog {
                 "Confirm Force Push (--force-with-lease)",
             ),
             Self::Push { up_to: Some(_), .. } => tr("推送至此提交", "Push Up To Commit"),
-            Self::Push { .. } => tr("确认 Push", "Confirm Push"),
+            Self::Push { .. } => tr("推送预览", "Push preview"),
         }
     }
 
@@ -53,12 +53,12 @@ impl ReviewDialog {
         match self {
             Self::Commit { push_after: true } => tr("提交并打开 Push", "Commit & Open Push"),
             Self::Commit { push_after: false } => tr("确认提交", "Commit"),
-            Self::Pull { .. } => tr("确认 Pull", "Pull"),
+            Self::Pull { .. } => tr("拉取", "Pull"),
             Self::Push {
                 force_with_lease: true,
                 ..
             } => tr("确认强制推送", "Force Push"),
-            Self::Push { .. } => tr("确认 Push", "Push"),
+            Self::Push { .. } => tr("推送", "Push"),
         }
     }
 
@@ -246,8 +246,8 @@ impl DesktopView {
                 },
                 Some(
                     tr(
-                        "请使用独立分支面板 (⌘B) 或命令面板 (⇧⌘P) 搜索切换",
-                        "Use the Branches panel (⌘B) or Command Palette (⇧⌘P) to search",
+                        "请在分支面板中搜索目标分支",
+                        "Search for the branch in the Branches panel",
                     )
                     .to_owned(),
                 ),
@@ -830,6 +830,7 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remote_details_expanded = false;
         self.open_confirmation(Dialog::GitReview { kind, target }, window, cx);
         self.dispatch_daily(action, cx);
     }
@@ -1101,7 +1102,7 @@ impl DesktopView {
         } else {
             preview.remote().to_string_lossy().into_owned()
         };
-        let mut body = div()
+        let technical = div()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -1125,7 +1126,7 @@ impl DesktopView {
                 } else {
                     tr("推送远端", "Push Remote")
                 },
-                remote,
+                remote.clone(),
             ))
             .child(review_detail(
                 if pull {
@@ -1142,6 +1143,112 @@ impl DesktopView {
                 )
             }));
 
+        let local_name = preview.branch_ref().to_string_lossy();
+        let local_name = local_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&local_name);
+        let remote_name = preview.remote_ref().to_string_lossy();
+        let remote_name = format!(
+            "{remote}/{}",
+            remote_name
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&remote_name)
+        );
+        let endpoint = |label: &'static str, name: &str| {
+            div()
+                .min_w_0()
+                .flex_1()
+                .rounded(px(6.))
+                .p(px(10.))
+                .bg(rgb(theme().sidebar_bg))
+                .border_1()
+                .border_color(rgb(theme().border))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme().muted))
+                        .child(label),
+                )
+                .child(
+                    elide(name.to_owned())
+                        .text_ellipsis_middle()
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+        };
+        let local = endpoint(tr("本地分支", "Local branch"), local_name);
+        let dest = endpoint(tr("远端分支", "Remote branch"), &remote_name);
+        let (from, to) = if pull { (dest, local) } else { (local, dest) };
+        let mut body = div().flex().flex_col().gap(px(9.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(from)
+                .child("→")
+                .child(to),
+        );
+        if matches!(dialog_kind, ReviewDialog::Push { up_to: None, .. }) {
+            if let Some(rows) = preview.outgoing() {
+                let summary = match (is_zh(), rows.len()) {
+                    (true, 0) => "与本地跟踪引用相比，没有新增提交".to_owned(),
+                    (false, 0) => "No new commits compared with the local tracking ref".to_owned(),
+                    (true, 7) => "待推送提交 · 显示前 6 条（相对本地跟踪引用）".to_owned(),
+                    (false, 7) => "First 6 outgoing commits · local tracking ref".to_owned(),
+                    (true, n) => format!("{n} 个待推送提交 · 相对本地跟踪引用"),
+                    (false, n) => format!("{n} outgoing · compared with local tracking ref"),
+                };
+                body = body
+                    .child(div().font_weight(FontWeight::MEDIUM).child(summary))
+                    .children(rows.iter().take(6).map(|(oid, title)| {
+                        div()
+                            .flex()
+                            .gap(px(9.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .font_family(super::history::mono_font())
+                                    .text_color(rgb(theme().link))
+                                    .child(oid.get(..8).unwrap_or(oid).to_owned()),
+                            )
+                            .child(elide(title.clone()))
+                    }));
+            } else {
+                body = body.child(div().text_color(rgb(theme().muted)).child(tr(
+                    "本地暂无目标分支的跟踪记录。",
+                    "The destination has no local tracking reference.",
+                )));
+            }
+        }
+        body = body
+            .child(
+                div()
+                    .id("sync-technical")
+                    .role(Role::Button)
+                    .aria_expanded(self.remote_details_expanded)
+                    .aria_label(tr("技术详情", "Technical details"))
+                    .tab_index(0)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .py(px(4.))
+                    .child(icon(
+                        if self.remote_details_expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        theme().muted,
+                    ))
+                    .child(tr("技术详情", "Technical details"))
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.remote_details_expanded = !v.remote_details_expanded;
+                        cx.notify();
+                    })),
+            )
+            .when(self.remote_details_expanded, |d| d.child(technical));
         match dialog_kind {
             ReviewDialog::Pull { strategy } => {
                 let current = *strategy;

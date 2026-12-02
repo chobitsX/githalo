@@ -1098,6 +1098,106 @@ pub(super) fn workspace_tab(
         .focus_visible(move |tab| tab.border_color(rgb(t.brand)))
 }
 
+pub(super) fn app_mark(size: f32) -> impl IntoElement {
+    static MARK: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
+    let image = MARK.get_or_init(|| {
+        std::sync::Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../../../docs/design/githalo-logo.png").to_vec(),
+        ))
+    });
+    gpui::img(image.clone()).size(px(size))
+}
+
+pub(super) fn saved_at_label(unix_secs: i64) -> String {
+    chrono::DateTime::from_timestamp(unix_secs, 0)
+        .map(|time| {
+            time.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// Page header shared by the history, diff and saved-change workspaces.
+pub(super) fn workspace_header(
+    title: impl Into<SharedString>,
+    context: impl Into<SharedString>,
+) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(rems(1.))
+        .py(rems(0.65))
+        .bg(rgb(theme().panel))
+        .border_b_1()
+        .border_color(rgb(theme().border))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    elide(title)
+                        .text_size(rems(1.20))
+                        .line_height(rems(1.55))
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .child(
+                    elide(context)
+                        .text_size(rems(0.73))
+                        .text_color(rgb(theme().muted)),
+                ),
+        )
+}
+
+pub(super) fn workspace_empty(
+    symbol: Icon,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .items_center()
+        .justify_center()
+        .gap(rems(0.65))
+        .p(rems(1.))
+        .text_center()
+        .child(
+            div()
+                .size(rems(2.6))
+                .rounded(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(theme().brand_bg))
+                .child(icon_sized(symbol, theme().brand_text, 21.)),
+        )
+        .child(
+            div()
+                .text_size(rems(1.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(
+            div()
+                .max_w(rems(28.))
+                .text_size(rems(0.8))
+                .text_color(rgb(theme().muted))
+                .child(detail.into()),
+        )
+}
+
 pub(super) fn empty(text: impl Into<SharedString>) -> Div {
     div()
         .flex()

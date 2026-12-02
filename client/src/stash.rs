@@ -64,6 +64,15 @@ pub struct StashEntry {
 }
 
 impl StashEntry {
+    pub fn saved_at_secs(&self) -> Option<i64> {
+        std::str::from_utf8(&self.log.date)
+            .ok()?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()
+    }
+
     pub(crate) fn verify_target(&self, target: &WorktreeTarget) -> Result<(), String> {
         if &self.identity.worktree != target
             || self.identity.as_ref() != &CheckoutIdentity::read(target)?

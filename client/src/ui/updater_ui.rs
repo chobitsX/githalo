@@ -1,4 +1,4 @@
-//! 应用内更新交互逻辑、顶栏提示胶囊与更新弹窗 UI。
+//! 应用内更新交互逻辑、更多操作菜单提示与更新弹窗 UI。
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,7 +10,7 @@ use githalo::updater::{
     RELEASES_PAGE_URL, ReleaseInfo, apply_prepared_update_and_relaunch, check_latest_release,
     download_and_prepare_update, format_bytes, now_epoch_secs, should_auto_check,
 };
-use gpui::{AnyElement, Context, Div, FontWeight, Role, Window, div, prelude::*, px, rems, rgb};
+use gpui::{Context, Div, FontWeight, Role, Window, div, prelude::*, px, rgb};
 
 use super::DesktopView;
 use super::components::*;
@@ -299,118 +299,44 @@ impl DesktopView {
         }
     }
 
-    /// 顶栏右侧精致的非打扰更新状态微胶囊（无新版本时返回 `None`）。
-    pub(super) fn topbar_update_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (label, tip, bg, border, fg, dot) = match &self.app_update {
-            AppUpdateState::Available { release } => (
-                if is_zh() {
-                    format!("新版本 v{}", release.version)
-                } else {
-                    format!("Update v{}", release.version)
-                },
-                if is_zh() {
-                    format!("发现新版本 v{}，点击查看更新内容并下载", release.version)
-                } else {
-                    format!(
-                        "GitHalo v{} is available — click to view release notes & download",
-                        release.version
-                    )
-                },
-                theme().brand_bg,
-                theme().brand_border,
-                theme().brand_text,
-                theme().brand,
-            ),
-            AppUpdateState::Downloading { percent, stage, .. } => {
-                let label = match stage {
-                    DownloadStage::Downloading => match percent {
-                        Some(p) if is_zh() => format!("下载更新 {p}%"),
-                        Some(p) => format!("Updating {p}%"),
-                        None => tr("下载更新…", "Downloading…").to_owned(),
-                    },
-                    DownloadStage::VerifyingChecksum => tr("校验更新…", "Verifying…").to_owned(),
-                    DownloadStage::ExtractingApp => tr("解压更新…", "Extracting…").to_owned(),
-                    DownloadStage::VerifyingSignature => tr("验签中…", "Checking sig…").to_owned(),
-                };
-                (
-                    label,
-                    tr(
-                        "正在后台准备新版本，点击查看进度",
-                        "Preparing update in background — click for details",
-                    )
-                    .to_owned(),
-                    theme().accent_bg,
-                    theme().accent_border,
-                    theme().link,
-                    theme().link,
-                )
-            }
-            AppUpdateState::ReadyToRestart { prepared } => (
-                if prepared.can_in_place_restart() {
-                    if is_zh() {
-                        format!("重启更新 v{}", prepared.release.version)
-                    } else {
-                        format!("Restart for v{}", prepared.release.version)
-                    }
-                } else if is_zh() {
-                    format!("安装 v{}", prepared.release.version)
-                } else {
-                    format!("Install v{}", prepared.release.version)
-                },
-                if is_zh() {
-                    format!(
-                        "GitHalo v{} 已下载并校验完成，点击立即重启更新",
-                        prepared.release.version
-                    )
-                } else {
-                    format!(
-                        "GitHalo v{} is ready — click to restart and apply",
-                        prepared.release.version
-                    )
-                },
-                theme().success_bg,
-                theme().success_border,
-                theme().success,
-                theme().success,
-            ),
-            _ => return None,
-        };
-
-        Some(
-            div()
-                .id("topbar-update-pill")
-                .role(Role::Button)
-                .tab_index(0)
-                .h(rems(1.6875))
-                .px(px(8.5))
-                .flex_shrink_0()
-                .rounded(px(6.))
-                .bg(rgb(bg))
-                .border_1()
-                .border_color(rgb(border))
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .text_size(rems(0.72))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(fg))
-                .hover(|s| s.border_color(rgb(theme().brand)))
-                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                    view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
-                }))
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.open_confirmation(Dialog::AppUpdate, window, cx);
-                }))
-                .child(
-                    div()
-                        .size(px(5.5))
-                        .flex_shrink_0()
-                        .rounded(px(999.))
-                        .bg(rgb(dot)),
-                )
-                .child(label)
-                .into_any_element(),
+    pub(super) fn has_update_notice(&self) -> bool {
+        matches!(
+            self.app_update,
+            AppUpdateState::Available { .. }
+                | AppUpdateState::Downloading { .. }
+                | AppUpdateState::ReadyToRestart { .. }
         )
+    }
+
+    /// Show background update progress and the install entry inside More Actions.
+    pub(super) fn update_menu_label(&self) -> Option<String> {
+        Some(match &self.app_update {
+            AppUpdateState::Available { release } => format!(
+                "{} v{}…",
+                tr("发现新版本", "Update available"),
+                release.version
+            ),
+            AppUpdateState::Downloading { percent, stage, .. } => match stage {
+                DownloadStage::Downloading => percent.map_or_else(
+                    || tr("正在下载更新…", "Downloading update…").to_owned(),
+                    |p| format!("{} {p}%", tr("下载更新", "Downloading update")),
+                ),
+                DownloadStage::VerifyingChecksum => tr("校验更新…", "Verifying update…").to_owned(),
+                DownloadStage::ExtractingApp => tr("解压更新…", "Extracting update…").to_owned(),
+                DownloadStage::VerifyingSignature => {
+                    tr("验证更新签名…", "Verifying signature…").to_owned()
+                }
+            },
+            AppUpdateState::ReadyToRestart { prepared } => {
+                let verb = if prepared.can_in_place_restart() {
+                    tr("重启更新", "Restart to update")
+                } else {
+                    tr("安装更新", "Install update")
+                };
+                format!("{verb} v{}…", prepared.release.version)
+            }
+            _ => return None,
+        })
     }
 
     /// 内置「软件更新」模态对话框。

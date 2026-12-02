@@ -136,6 +136,13 @@ pub fn shelve_files(
         {
             return Err(format!("文件 {} 处于冲突状态，无法搁置", path.display()));
         }
+        let unborn_mixed = snapshot.head.oid.is_none() && staged.is_some() && unstaged.is_some();
+        if unborn_mixed && !keep_local {
+            return Err(format!(
+                "{} 在首次提交前同时有已暂存和未暂存版本。请使用「仅保存补丁副本」保留两份本地内容，或先统一版本。",
+                path.display()
+            ));
+        }
         let is_untracked =
             staged.is_none() && unstaged.is_some_and(|f| matches!(f.kind, ChangeKind::Untracked));
         let prev_path = staged
@@ -154,7 +161,12 @@ pub fn shelve_files(
             }
             .to_owned()
         };
-        candidates.push((path.clone(), prev_path, status, is_untracked));
+        candidates.push((
+            path.clone(),
+            prev_path,
+            status,
+            is_untracked || unborn_mixed,
+        ));
     }
 
     let now = SystemTime::now()
@@ -168,8 +180,18 @@ pub fn shelve_files(
     let mut files = Vec::new();
 
     for (index, (path, prev_path, status, is_untracked)) in candidates.iter().enumerate() {
-        let patch =
-            checkout.build_file_patch(&snapshot.head, path, prev_path.as_deref(), *is_untracked)?;
+        let patch = match checkout.build_file_patch(
+            &snapshot.head,
+            path,
+            prev_path.as_deref(),
+            *is_untracked,
+        ) {
+            Ok(patch) => patch,
+            Err(error) => {
+                let _ = fs::remove_dir_all(&shelf_dir);
+                return Err(error);
+            }
+        };
         if patch.is_empty() {
             let _ = fs::remove_dir_all(&shelf_dir);
             return Err(format!("文件 {} 未产生可保存的补丁差异", path.display()));
@@ -267,6 +289,25 @@ pub fn unshelve(
     entry: &ShelfEntry,
     keep_entry: bool,
 ) -> Result<UnshelveOutcome, String> {
+    restore_patch_files(snapshot, entry, None, keep_entry)
+}
+
+/// Restore checked files in manifest order. A partial restore always keeps the complete shelf.
+pub fn unshelve_files(
+    snapshot: &ShelfSnapshot,
+    entry: &ShelfEntry,
+    paths: &[PathBuf],
+    keep_entry: bool,
+) -> Result<UnshelveOutcome, String> {
+    restore_patch_files(snapshot, entry, Some(paths), keep_entry)
+}
+
+fn restore_patch_files(
+    snapshot: &ShelfSnapshot,
+    entry: &ShelfEntry,
+    paths: Option<&[PathBuf]>,
+    keep_entry: bool,
+) -> Result<UnshelveOutcome, String> {
     verify_single_component(&entry.id, "Shelf ID")?;
     let checkout = Checkout::read(&snapshot.worktree)?;
     if checkout.identity != snapshot.identity || checkout.common_dir != snapshot.common_dir {
@@ -276,8 +317,44 @@ pub fn unshelve(
     if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("无效的 Shelf 目录（不允许符号链接）".into());
     }
-    let patch_path = dir.join(PATCH_FILE);
-    let patch = fs::read(&patch_path).map_err(|e| format!("无法读取 Shelf 补丁（{e}）"))?;
+    if !snapshot.entries.contains(entry) || read_entry(&dir)? != *entry {
+        return Err("Shelf 条目已变化，请刷新后重新选择文件".into());
+    }
+    let selected = paths.map(|paths| paths.iter().collect::<std::collections::BTreeSet<_>>());
+    let partial = if let Some(selected) = &selected {
+        let matched = entry
+            .files
+            .iter()
+            .filter(|file| selected.contains(&file.path))
+            .count();
+        if matched == 0 || matched != selected.len() {
+            return Err("请选择此 Shelf 中的有效文件".into());
+        }
+        matched < entry.files.len()
+    } else {
+        false
+    };
+    let keep_entry = keep_entry || partial;
+    let patch = if partial {
+        let mut bytes = Vec::new();
+        for file in entry.files.iter().filter(|f| {
+            selected
+                .as_ref()
+                .is_some_and(|paths| paths.contains(&f.path))
+        }) {
+            verify_single_component(&file.patch_file, "补丁文件名")?;
+            bytes.extend(
+                fs::read(dir.join(&file.patch_file))
+                    .map_err(|e| format!("无法读取选中的补丁（{e}）"))?,
+            );
+            if !bytes.ends_with(b"\n") {
+                bytes.push(b'\n');
+            }
+        }
+        bytes
+    } else {
+        fs::read(dir.join(PATCH_FILE)).map_err(|e| format!("无法读取 Shelf 补丁（{e}）"))?
+    };
     let output = run_input(
         checkout
             .write_command()

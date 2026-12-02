@@ -767,7 +767,12 @@ impl DesktopView {
         }
     }
 
-    pub(super) fn sidebar(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+    pub(super) fn sidebar(
+        &self,
+        width: Pixels,
+        viewport_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let panel = self.workspace.panel;
         let scale = self.ui_scale as f32 / 100.;
         let counts = self.sidebar_badge_counts();
@@ -784,7 +789,7 @@ impl DesktopView {
             let mut segments = Vec::new();
             if counts.diverged_repos > 0 {
                 segments.push(if is_zh() {
-                    format!("{} 个待同步提交", counts.diverged_repos)
+                    format!("{} 个仓库待同步", counts.diverged_repos)
                 } else {
                     format!("{} to sync", counts.diverged_repos)
                 });
@@ -998,7 +1003,7 @@ impl DesktopView {
                 )
             })
             .child(match panel {
-                Panel::Repositories => self.repositories(cx),
+                Panel::Repositories => self.repositories(viewport_height, cx),
                 Panel::ProjectFiles => self.project_files(cx),
                 Panel::Commit => self.commit_panel(cx),
                 Panel::Stash => self.stash_panel(cx),
@@ -1006,7 +1011,7 @@ impl DesktopView {
             })
     }
 
-    fn repositories(&self, cx: &mut Context<Self>) -> Div {
+    fn repositories(&self, viewport_height: Pixels, cx: &mut Context<Self>) -> Div {
         let cache = &self.sidebar_board_cache;
         let total_repos = cache.total_repos;
         let diverged_repos = cache.diverged_repos;
@@ -1521,7 +1526,7 @@ impl DesktopView {
             .children(batch_fetch_banner)
             .child(board)
             .when(drawer_shown, |col| {
-                col.child(self.sidebar_branches_drawer(cx))
+                col.child(self.sidebar_branches_drawer(viewport_height, cx))
             })
             .children(
                 selected
@@ -2148,7 +2153,7 @@ impl DesktopView {
             .into_any_element()
     }
 
-    fn drop_external_paths(
+    pub(super) fn drop_external_paths(
         &mut self,
         paths: &ExternalPaths,
         group: Option<GroupId>,

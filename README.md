@@ -71,7 +71,7 @@ Modern developers rarely work on a single repository. Between microservices, fro
 ### 2. Complete Professional Git Workflows
 - **Rebased-Style Tri-State Commit Tree & Precision Staging**: Check files, compacted directories, or groups directly to atomically stage/unstage (with partial-hunk indeterminate `−` state), switch between Changes/Unversioned tree and classic Staged/Unstaged dual view, use the 7-action toolbar, right-click to add to `.gitignore` / rollback / shelve / open in editor, resize the commit box, pick from commit message history, and commit instantly via `⌘Enter` (with optional review dialog, `-s` Signed-off-by, `--no-verify`, and Conventional Commit prefixes).
 - **Dual-Mode Branches & Tags Tree (Sidebar Drawer + `⌘B` Standalone Column)**: Browse `HEAD`, `Local`, `Remote`, and `Tags` either inside the **resizable bottom sidebar drawer** (enabled by default for a clean 3-column layout) or expanded as a **standalone Log side column (`⌘B`)**. Features `/` directory grouping, favorites pinning, real-time filtering, click-to-filter or navigate Log history, and full branch context actions (checkout remote tracking branch, Checkout & Rebase, Compare, Diff with Working Tree, rename `F2`, delete).
-- **Command Palette & Fast Repository Switcher (`⇧⌘P`)**: Run high-frequency Git commands, toggle panels/diff modes, or jump directly to any registered repository from anywhere without leaving the keyboard.
+- **Repository switcher and More Actions**: Click the repository name to search every registered worktree by name, path or branch. Recent worktrees appear first. Open **···** or press `⇧⌘P` to find Git commands and application settings.
 - **Interactive Rebase & Guided Recovery**: Visual Interactive Rebase (`Pick`, `Reword`, `Squash`, `Fixup`, `Drop`, reorder) plus standard Rebase (`--autostash`). Mid-operation conflict banners persist across restarts with `Continue`, `Skip`, and confirmed `Abort`.
 - **Built-In 3-Way Conflict Resolver**: Inspect `Base`, `Yours`, and `Theirs` with operation-aware labels (Merge, Rebase, Cherry-pick, Revert), accept either or both sides, or edit the merged result directly in the built-in multi-line editor before staging.
 - **Merge, Cherry-Pick, Reset & Revert**: Merge with fast-forward / `--no-ff` / `--ff-only` / `--squash`, Cherry-pick with `-x` and merge parent `-m`, Undo Commit (`--soft HEAD^`), Reset (`Soft` / `Mixed` / `Hard` / `Keep`), and Revert with full conflict recovery.
@@ -147,7 +147,7 @@ cargo test --release --locked --no-default-features --test integration first_rel
 
 | Shortcut (macOS / Linux & Win) | Action |
 | --- | --- |
-| `Cmd+Shift+P` / `Ctrl+Shift+P` | Open Command Palette & quick repository switcher |
+| `Cmd+Shift+P` / `Ctrl+Shift+P` | Find an action in the **···** menu |
 | `Cmd+K` / `Ctrl+K` | Open Commit panel |
 | `Cmd+Shift+K` / `Ctrl+Shift+K` | Open Push confirmation |
 | `Cmd+T` / `Ctrl+T` | Open Pull dialog |

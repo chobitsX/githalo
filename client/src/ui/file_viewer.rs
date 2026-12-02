@@ -25,6 +25,47 @@ use super::overlay::{
 };
 use super::{Confirm, DesktopView, TextField, text_field};
 
+struct MarkdownLayout {
+    mode: MarkdownViewMode,
+    editor_width: Pixels,
+    split_fits: bool,
+    toc_fits: bool,
+}
+
+fn markdown_layout(
+    requested: MarkdownViewMode,
+    available: Pixels,
+    preferred: Option<Pixels>,
+    scale: f32,
+) -> MarkdownLayout {
+    let pane_min = px(245. * scale);
+    let width = (available - px(5.)).max(px(0.));
+    let split_fits = width >= pane_min * 2.;
+    let mode = if !split_fits && requested == MarkdownViewMode::Split {
+        MarkdownViewMode::Source
+    } else {
+        requested
+    };
+    let editor_width = if split_fits {
+        preferred
+            .unwrap_or(width * 0.5)
+            .clamp(pane_min, width - pane_min)
+    } else {
+        available
+    };
+    let preview_width = if mode == MarkdownViewMode::Split {
+        width - editor_width
+    } else {
+        available
+    };
+    MarkdownLayout {
+        mode,
+        editor_width,
+        split_fits,
+        toc_fits: mode != MarkdownViewMode::Source && preview_width >= px(580. * scale),
+    }
+}
+
 pub(super) struct FileViewerUi {
     pub(super) tree_filter: Entity<TextField>,
     pub(super) find_input: Entity<TextField>,
@@ -544,11 +585,21 @@ impl DesktopView {
         };
         let pending_anchor = self.file_viewer_ui.pending_markdown_anchors.remove(path);
 
+        let layout = markdown_layout(
+            self.markdown_view_mode,
+            self.main_content_width(window.viewport_size().width),
+            self.file_viewer_ui.markdown_editor_width,
+            self.ui_scale as f32 / 100.,
+        );
+        let toc_visible = self.markdown_show_toc && layout.toc_fits;
         if let Some(existing) = self.file_viewer_ui.markdown_previews.get(path).cloned() {
-            let latest = ed.read(cx).text().to_owned();
+            let latest = (!existing.read(cx).matches_source(ed.read(cx).text()))
+                .then(|| ed.read(cx).text().to_owned());
             existing.update(cx, |p, cx| {
-                p.set_toc_visible(self.markdown_show_toc, cx);
-                p.update_source(latest, 0, cx);
+                p.set_toc_visible(toc_visible, cx);
+                if let Some(latest) = latest {
+                    p.update_source(latest, 0, cx);
+                }
                 if let Some(anchor) = pending_anchor {
                     p.set_pending_anchor(Some(anchor), cx);
                 }
@@ -558,7 +609,6 @@ impl DesktopView {
 
         let initial_text = ed.read(cx).text().to_owned();
         let worktree_root = self.active_worktree().map(|t| t.root.clone());
-        let toc_visible = self.markdown_show_toc;
         let preview = cx.new(|cx| {
             let mut p = MarkdownPreview::new(
                 path.to_path_buf(),
@@ -971,13 +1021,20 @@ impl DesktopView {
     pub(super) fn project_file_viewer(
         &self,
         open: &OpenProjectFile,
+        available: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
         let path = open.path.clone();
         let lang_label = syntax::language_label(&path);
         let editor = self.file_viewer_ui.editors.get(&path).cloned();
         let is_markdown = markdown::is_markdown_path(&path);
-        let md_mode = self.markdown_view_mode;
+        let layout = markdown_layout(
+            self.markdown_view_mode,
+            available,
+            self.file_viewer_ui.markdown_editor_width,
+            self.ui_scale as f32 / 100.,
+        );
+        let md_mode = layout.mode;
         let show_editor = !is_markdown || md_mode != MarkdownViewMode::Preview;
         let show_preview = is_markdown && md_mode != MarkdownViewMode::Source;
         let preview = show_preview
@@ -985,9 +1042,6 @@ impl DesktopView {
             .flatten();
         let is_dirty = editor.as_ref().is_some_and(|e| e.read(cx).is_dirty());
         let is_read_only = editor.as_ref().is_some_and(|e| e.read(cx).is_read_only());
-        let blame_on = editor
-            .as_ref()
-            .is_some_and(|e| e.read(cx).show_inline_blame());
         let git_status = self.workspace.project_git_status.get(&path).copied();
         let target = self.active_worktree().cloned();
         let abs_path = target.as_ref().map(|t| t.root.join(&path));
@@ -998,10 +1052,7 @@ impl DesktopView {
             .collect::<Vec<_>>()
             .join(" / ");
 
-        let p_blame = path.clone();
         let p_history = path.clone();
-        let p_reload = path.clone();
-        let abs_reveal = abs_path.clone();
         let abs_open = abs_path.clone();
 
         let save_label = if cfg!(target_os = "macos") {
@@ -1010,26 +1061,21 @@ impl DesktopView {
             tr("保存 (Ctrl+S)", "Save (Ctrl+S)")
         };
 
-        // Compact single-row top bar (Rebased-inspired)
-        let header = div()
-            .h(px(36.))
-            .px(px(10.))
-            .gap(px(6.))
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .bg(rgb(theme().sidebar_bg))
-            .border_b_1()
-            .border_color(rgb(theme().border))
-            .child(file_type_icon(&path))
-            .child(
-                elide(breadcrumbs)
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme().text)),
-            )
+        let file_name = path
+            .file_name()
+            .unwrap_or(path.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let context = if breadcrumbs == file_name {
+            self.workspace
+                .selected
+                .and_then(|id| self.workspace.repo(id))
+                .map(|repo| repo.name.clone())
+                .unwrap_or_default()
+        } else {
+            breadcrumbs
+        };
+        let page_heading = workspace_header(file_name, context)
             .when_some(git_status, |bar, status| {
                 let (bg, border, fg) = match status {
                     FileGitStatus::Modified => {
@@ -1067,7 +1113,16 @@ impl DesktopView {
                             view.save_active_project_file(cx);
                         })),
                 )
-            })
+            });
+        let header = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .flex_shrink_0()
+            .h(gpui::rems(2.25))
+            .px(gpui::rems(1.))
+            .border_b_1()
+            .border_color(rgb(theme().border))
             .when(is_markdown && editor.is_some(), |bar| {
                 let modes = [
                     (MarkdownViewMode::Source, tr("源码", "Source")),
@@ -1094,44 +1149,53 @@ impl DesktopView {
                         .border_color(rgb(theme().border))
                         .bg(rgb(theme().chrome))
                         .p(px(1.5))
-                        .children(modes.into_iter().enumerate().map(|(idx, (mode, label))| {
-                            let active = md_mode == mode;
-                            div()
-                                .id(("md-view-mode", idx))
-                                .role(Role::Button)
-                                .aria_selected(active)
-                                .tab_index(0)
-                                .h(px(21.))
-                                .px(px(8.))
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .text_size(px(11.5))
-                                .bg(rgb(if active {
-                                    theme().active
-                                } else {
-                                    theme().chrome
-                                }))
-                                .text_color(rgb(if active {
-                                    theme().brand_text
-                                } else {
-                                    theme().subtle
-                                }))
-                                .when(active, |s| s.font_weight(FontWeight::MEDIUM))
-                                .hover(|s| {
-                                    if active {
-                                        s
-                                    } else {
-                                        s.text_color(rgb(theme().text))
-                                    }
+                        .children(
+                            modes
+                                .into_iter()
+                                .filter(|(mode, _)| {
+                                    *mode != MarkdownViewMode::Split || layout.split_fits
                                 })
-                                .child(label)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.set_markdown_view_mode(mode, window, cx);
-                                }))
-                        })),
+                                .enumerate()
+                                .map(|(idx, (mode, label))| {
+                                    let active = md_mode == mode;
+                                    div()
+                                        .id(("md-view-mode", idx))
+                                        .role(Role::Button)
+                                        .aria_selected(active)
+                                        .aria_label(label)
+                                        .tab_index(0)
+                                        .h(px(21.))
+                                        .px(px(8.))
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .bg(rgb(if active {
+                                            theme().active
+                                        } else {
+                                            theme().chrome
+                                        }))
+                                        .text_color(rgb(if active {
+                                            theme().brand_text
+                                        } else {
+                                            theme().subtle
+                                        }))
+                                        .when(active, |s| s.font_weight(FontWeight::MEDIUM))
+                                        .hover(|s| {
+                                            if active {
+                                                s
+                                            } else {
+                                                s.text_color(rgb(theme().text))
+                                            }
+                                        })
+                                        .child(label)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.set_markdown_view_mode(mode, window, cx);
+                                        }))
+                                }),
+                        ),
                 )
-                .when(show_preview, |b| {
+                .when(show_preview && layout.toc_fits, |b| {
                     let toc_on = self.markdown_show_toc;
                     b.child(
                         icon_text_button("md-toggle-toc", Icon::ListTree, toc_label, false, true)
@@ -1148,6 +1212,7 @@ impl DesktopView {
                     )
                 })
             })
+            .child(div().flex_1())
             .when(editor.is_some() && show_editor, |bar| {
                 bar.child(
                     icon_button(
@@ -1170,14 +1235,6 @@ impl DesktopView {
                         }
                     })),
                 )
-                .child(
-                    text_button("file-viewer-blame", "Blame", blame_on)
-                        .h(px(23.))
-                        .text_size(px(11.5))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.toggle_inline_blame_for_path(&p_blame, cx);
-                        })),
-                )
             })
             .child(
                 text_button("file-viewer-history", tr("文件历史", "History"), false)
@@ -1193,36 +1250,14 @@ impl DesktopView {
                         );
                     })),
             )
-            .when_some(abs_reveal, |bar, full| {
-                bar.child(
-                    text_button(
-                        "file-viewer-reveal",
-                        if cfg!(target_os = "macos") {
-                            "Finder"
-                        } else {
-                            tr("目录", "Reveal")
-                        },
-                        false,
-                    )
-                    .h(px(23.))
-                    .text_size(px(11.5))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if let Err(err) = reveal_in_file_manager(&full) {
-                            view.notice = Some(err);
-                            cx.notify();
-                        }
-                    })),
-                )
-            })
             .child(
                 icon_button(
-                    "file-viewer-reload",
-                    Icon::Reload,
-                    tr("从磁盘重新加载文件", "Reload file from disk"),
+                    "editor-tools",
+                    Icon::More,
+                    tr("更多文件操作", "More file actions"),
                 )
-                .size(px(24.))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.request_reload_project_file(p_reload.clone(), window, cx);
+                .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
+                    v.open_menu(MenuKind::EditorTools, e.position(), w, cx)
                 })),
             );
 
@@ -1544,15 +1579,11 @@ impl DesktopView {
             } else if is_markdown && md_mode == MarkdownViewMode::Split {
                 let left_pane = div()
                     .min_h_0()
-                    .min_w(px(220.))
+                    .w(layout.editor_width)
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
-                    .when_some(self.file_viewer_ui.markdown_editor_width, |d, w| {
-                        d.w(w).flex_shrink_0()
-                    })
-                    .when(self.file_viewer_ui.markdown_editor_width.is_none(), |d| {
-                        d.flex_1()
-                    })
                     .child(editor);
 
                 let splitter = div()
@@ -1639,6 +1670,31 @@ impl DesktopView {
             }
         } else {
             match &open.content {
+                Some(ProjectFileContent::Directory) => workspace_empty(
+                    Icon::Folder,
+                    tr("当前选择的是目录", "Directory selected"),
+                    path.display().to_string(),
+                )
+                .when_some(abs_path.clone(), |d, full| {
+                    d.child(
+                        text_button(
+                            "reveal-project-directory",
+                            if cfg!(target_os = "macos") {
+                                tr("在 Finder 中显示", "Reveal in Finder")
+                            } else {
+                                tr("在文件管理器中显示", "Reveal in file manager")
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Err(e) = reveal_in_file_manager(&full) {
+                                v.notice = Some(e);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                })
+                .into_any_element(),
                 Some(ProjectFileContent::Binary { total_bytes }) => {
                     let abs_open_btn = abs_open.clone();
                     let abs_reveal_btn = abs_path.clone();
@@ -1837,6 +1893,7 @@ impl DesktopView {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .child(page_heading)
             .child(header)
             .children(find_bar)
             .children(goto_bar)
@@ -1844,6 +1901,63 @@ impl DesktopView {
             .children(status_bar)
     }
 
+    pub(super) fn editor_tools(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use super::overlay::menu_item;
+        let (Some(path), Some(repo)) = (
+            self.workspace.active_project_file.clone(),
+            self.active_worktree(),
+        ) else {
+            return vec![];
+        };
+        let mut items = Vec::new();
+        if let Some(ed) = self.active_editor() {
+            let p = path.clone();
+            let label = if ed.read(cx).show_inline_blame() {
+                tr("隐藏逐行作者", "Hide inline blame")
+            } else {
+                tr("查看逐行作者（Blame）", "Show inline blame")
+            };
+            items.push(menu_item(
+                "editor-blame",
+                label,
+                None,
+                cx,
+                move |v, _, w, cx| {
+                    v.close_overlay(w, cx);
+                    v.toggle_inline_blame_for_path(&p, cx);
+                },
+            ));
+        }
+        let abs = repo.root.join(&path);
+        items.push(menu_item(
+            "editor-reveal",
+            if cfg!(target_os = "macos") {
+                tr("在 Finder 中显示", "Reveal in Finder")
+            } else {
+                tr("在文件管理器中显示", "Reveal in file manager")
+            },
+            None,
+            cx,
+            move |v, _, w, cx| {
+                v.close_overlay(w, cx);
+                if let Err(e) = reveal_in_file_manager(&abs) {
+                    v.notice = Some(e);
+                    cx.notify();
+                }
+            },
+        ));
+        items.push(menu_item(
+            "editor-reload",
+            tr("从磁盘重新载入…", "Reload from disk…"),
+            None,
+            cx,
+            move |v, _, w, cx| {
+                v.close_overlay(w, cx);
+                v.request_reload_project_file(path.clone(), w, cx);
+            },
+        ));
+        items
+    }
     /// Context menu when right-clicking the line-number / git-marker gutter in the code editor.
     pub(super) fn editor_gutter_menu_items(
         &self,

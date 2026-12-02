@@ -948,7 +948,11 @@ impl DesktopView {
     }
 
     /// Resizable Branches & Tags drawer docked at the bottom of the Repositories sidebar.
-    pub(super) fn sidebar_branches_drawer(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn sidebar_branches_drawer(
+        &self,
+        viewport_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let snapshot = self.active_branch_snapshot();
         let query_text = self.branches_ui.search.read(cx).text().to_owned();
         let rows = self.cached_branch_tree_rows(snapshot.as_ref(), &query_text);
@@ -968,12 +972,14 @@ impl DesktopView {
             &query_text,
             cx,
         );
-        let current_h = self.branches_drawer_height;
+        // Reserve the titlebar, filters and at least two repository rows in a short window.
+        let max_height = (viewport_height - px(250. * self.ui_scale as f32 / 100.)).max(px(92.));
+        let current_h = self.branches_drawer_height.min(max_height);
 
         div()
             .h(current_h)
             .flex_shrink_0()
-            .min_h(px(136.))
+            .min_h(px(92.))
             .flex()
             .flex_col()
             .bg(rgb(theme().rail_bg))

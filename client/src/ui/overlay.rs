@@ -48,11 +48,16 @@ use super::repo_ops::{
 };
 use super::shelf::{DeleteShelfDialog, ShelveForm, UnshelveDialog};
 use super::stash::{StashReview, StashSaveForm};
+use super::toolbar::ToolbarPicker;
 use super::{Confirm, DesktopView, Dismiss, TextField};
 
 #[derive(Clone)]
 pub(super) enum MenuKind {
-    Worktrees,
+    EditorTools,
+    HistoryScope,
+    WorkingDiffActions,
+    StashActions,
+    ShelfActions,
     Branches,
     BranchActions {
         snapshot: Arc<BranchSnapshot>,
@@ -81,7 +86,6 @@ pub(super) enum MenuKind {
     Commits(Vec<String>),
     CommitChangedFile(CommitChangeFileTarget),
     CommitChangedDir(CommitChangeDirTarget),
-    RepoAdmin,
     Add,
     Group(Option<GroupId>),
     Repository {
@@ -120,6 +124,7 @@ pub(super) enum Overlay {
         anchor: Point<Pixels>,
     },
     Dialog(Dialog),
+    Toolbar(ToolbarPicker),
 }
 
 pub(super) enum Dialog {
@@ -187,10 +192,6 @@ pub(super) enum Dialog {
     DropSelectedChanges(DropChangesDialog),
     GetFromRevision(GetFromRevisionDialog),
     CreatePatch(CreatePatchDialog),
-    CommandPalette {
-        input: Entity<TextField>,
-        selected_idx: usize,
-    },
     Settings,
     About,
     Shortcuts,
@@ -212,7 +213,7 @@ pub(super) fn record_menu_height(height: f32) {
 
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
-        MenuKind::Worktrees | MenuKind::Branches => 360.,
+        MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(_) => 320.,
         MenuKind::BranchTreeSettings => 272.,
         MenuKind::ProjectEntry(_) => 264.,
@@ -1005,7 +1006,7 @@ impl DesktopView {
         cx.notify();
     }
 
-    fn remember_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
+    pub(super) fn remember_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.overlay.is_none() {
             self.previous_focus = window.focused(cx);
         }
@@ -1193,6 +1194,12 @@ impl DesktopView {
                     )
                     .into_any_element()
             }
+            Overlay::Toolbar(picker) => div()
+                .absolute()
+                .inset_0()
+                .child(backdrop.top(rems(super::toolbar::TITLEBAR_HEIGHT)))
+                .child(self.toolbar_popover(picker, window, cx))
+                .into_any_element(),
             Overlay::Dialog(dialog) => div()
                 .absolute()
                 .inset_0()
@@ -1208,6 +1215,30 @@ impl DesktopView {
 
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match kind {
+            MenuKind::EditorTools => self.editor_tools(cx),
+            MenuKind::HistoryScope => [
+                (true, tr("当前分支", "Current branch")),
+                (false, tr("全部分支", "All branches")),
+            ]
+            .into_iter()
+            .map(|(head, label)| {
+                menu_item(
+                    if head { "history-head" } else { "history-all" },
+                    label,
+                    None,
+                    cx,
+                    move |view, _, window, cx| {
+                        view.close_overlay(window, cx);
+                        view.branches_ui.selected_key =
+                            Some(if head { "head" } else { "all" }.to_owned());
+                        view.dispatch(Action::SetBranchFilter(head.then(|| "HEAD".to_owned())), cx);
+                    },
+                )
+            })
+            .collect(),
+            MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),
+            MenuKind::StashActions => self.stash_operation_items(cx),
+            MenuKind::ShelfActions => self.shelf_operation_items(cx),
             MenuKind::Branches => self.branch_menu_items(cx),
             MenuKind::BranchActions {
                 snapshot,
@@ -1235,128 +1266,6 @@ impl DesktopView {
             MenuKind::Commits(oids) => self.multi_commit_menu_items(oids, cx),
             MenuKind::CommitChangedFile(target) => self.commit_changed_file_menu_items(target, cx),
             MenuKind::CommitChangedDir(target) => self.commit_changed_dir_menu_items(target, cx),
-            MenuKind::RepoAdmin => self.repo_admin_menu_items(cx),
-            MenuKind::Worktrees => {
-                const MENU_WORKTREE_CAP: usize = 60;
-                let total_repos = self.workspace.repos.len();
-                let nested_children: std::collections::BTreeSet<WorktreeId> = self
-                    .workspace
-                    .nested
-                    .values()
-                    .flat_map(|n| n.children.iter().copied())
-                    .collect();
-                let mut items = Vec::new();
-                let mut shown_ids = std::collections::BTreeSet::new();
-                let mut push_repo = |repo: &githalo::workspace::RepoRow,
-                                     indent: bool,
-                                     idx_salt: usize,
-                                     cap: Option<usize>|
-                 -> bool {
-                    if let Some(limit) = cap
-                        && items.len() >= limit
-                    {
-                        return false;
-                    }
-                    let id = repo.target.id;
-                    if !shown_ids.insert(id) {
-                        return true;
-                    }
-                    let path = super::abbreviate_home_path(&repo.target.root.to_string_lossy());
-                    let selected = self.workspace.selected == Some(id);
-                    let prefix = match (selected, indent) {
-                        (true, true) => "✓  ↳ ",
-                        (true, false) => "✓   ",
-                        (false, true) => "    ↳ ",
-                        (false, false) => "",
-                    };
-                    let label = format!("{prefix}{}", repo.name);
-                    items.push(menu_item(
-                        ("worktree-option", (id.get() as usize) * 2 + idx_salt),
-                        label,
-                        Some(path),
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.select_repo(id, None, window, cx);
-                        },
-                    ));
-                    true
-                };
-
-                if total_repos <= MENU_WORKTREE_CAP {
-                    for repo in &self.workspace.repos {
-                        if nested_children.contains(&repo.target.id) {
-                            continue;
-                        }
-                        push_repo(repo, false, 0, None);
-                        if let Some(nested) = self.workspace.nested.get(&repo.target.id) {
-                            for child_id in &nested.children {
-                                if let Some(child) = self.workspace.repo(*child_id) {
-                                    push_repo(child, true, 1, None);
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // For large multi-repo workspaces, cap the dropdown to keep menu layout instant
-                    // while prioritizing the active repo, top-level repos, and diverged sub-repos.
-                    if let Some(selected_id) = self.workspace.selected
-                        && let Some(selected_repo) = self.workspace.repo(selected_id)
-                    {
-                        push_repo(
-                            selected_repo,
-                            nested_children.contains(&selected_id),
-                            0,
-                            Some(MENU_WORKTREE_CAP),
-                        );
-                    }
-                    'outer: for repo in &self.workspace.repos {
-                        if nested_children.contains(&repo.target.id) {
-                            continue;
-                        }
-                        if !push_repo(repo, false, 0, Some(MENU_WORKTREE_CAP)) {
-                            break 'outer;
-                        }
-                        if let Some(nested) = self.workspace.nested.get(&repo.target.id) {
-                            for child_id in &nested.children {
-                                if let Some(child) = self.workspace.repo(*child_id)
-                                    && child.counts.is_some_and(|c| c.ahead > 0 || c.behind > 0)
-                                    && !push_repo(child, true, 1, Some(MENU_WORKTREE_CAP))
-                                {
-                                    break 'outer;
-                                }
-                            }
-                        }
-                    }
-                    let hidden = total_repos.saturating_sub(shown_ids.len());
-                    if hidden > 0 {
-                        items.push(menu_rule());
-                        let search_label = if is_zh() {
-                            format!("搜索全部 {total_repos} 个仓库（还有 {hidden} 个）…")
-                        } else {
-                            format!("Search all {total_repos} repositories ({hidden} more)…")
-                        };
-                        items.push(menu_item(
-                            "worktree-open-palette",
-                            search_label,
-                            Some(if cfg!(target_os = "macos") {
-                                "⇧⌘P".to_owned()
-                            } else {
-                                "Ctrl+Shift+P".to_owned()
-                            }),
-                            cx,
-                            |view, _, window, cx| {
-                                view.open_command_palette(window, cx);
-                            },
-                        ));
-                    }
-                }
-                if !items.is_empty() {
-                    items.push(menu_rule());
-                }
-                items.push(add_worktree(None, cx));
-                items
-            }
             MenuKind::Add => vec![
                 add_worktree(None, cx),
                 menu_item(
@@ -2552,17 +2461,6 @@ impl DesktopView {
                     .w((viewport_width - px(96.)).clamp(px(560.), px(780.)))
                     .child(self.create_patch_dialog(form, viewport_height, cx));
             }
-            Dialog::CommandPalette {
-                input,
-                selected_idx,
-            } => {
-                container = container
-                    .aria_label(tr("命令与跳转面板", "Command Palette"))
-                    .w(px(560.))
-                    .p(px(10.))
-                    .gap(px(8.))
-                    .child(self.command_palette_dialog(input, *selected_idx, viewport_height, cx));
-            }
             Dialog::Settings => {
                 let dialog_w = (viewport_width - px(48.)).clamp(px(580.), px(740.));
                 let dialog_h = (viewport_height - px(64.)).clamp(px(390.), px(548.));
@@ -2673,7 +2571,7 @@ pub(super) fn menu_rule() -> AnyElement {
         .into_any_element()
 }
 
-fn popup_shadow() -> Vec<BoxShadow> {
+pub(super) fn popup_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: rgba(theme().shadow_rgba).into(),
         offset: point(px(0.), px(4.)),

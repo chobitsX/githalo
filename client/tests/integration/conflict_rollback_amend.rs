@@ -378,3 +378,32 @@ fn keep_both_merges_only_conflict_hunks_without_duplicating_shared_context() {
     assert_eq!(resolved_theirs_first.matches("header-1").count(), 1);
     assert_eq!(resolved_theirs_first.matches("footer-2").count(), 1);
 }
+
+#[test]
+fn truncated_conflict_can_accept_the_complete_side_but_cannot_stage_a_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "large");
+    commit_file(&root, "large.txt", "base\n", "base");
+    git(&root, &["switch", "-c", "topic"]);
+    commit_file(&root, "large.txt", "incoming\n", "incoming");
+    git(&root, &["switch", "main"]);
+    let ours = format!("{}TAIL-MARKER\n", "current\n".repeat(42_000));
+    commit_file(&root, "large.txt", &ours, "current");
+    let preview = merge_ops::preview(&target, OsStr::new("refs/heads/topic")).unwrap();
+    assert!(matches!(
+        merge_ops::execute(&preview, MergeMode::Default).unwrap(),
+        MergeOutcome::Stopped { .. }
+    ));
+    let conflict = conflict_ops::read_conflict(&target, Path::new("large.txt")).unwrap();
+    assert!(conflict.editable_working_copy().is_none());
+    let before = fs::read(root.join("large.txt")).unwrap();
+    let partial = conflict.yours.as_ref().unwrap().content.clone();
+    assert!(
+        conflict_ops::resolve_conflict(&conflict, &ConflictStrategy::CustomContent(partial))
+            .is_err()
+    );
+    assert_eq!(fs::read(root.join("large.txt")).unwrap(), before);
+    conflict_ops::resolve_conflict(&conflict, &ConflictStrategy::AcceptYours).unwrap();
+    assert_eq!(fs::read_to_string(root.join("large.txt")).unwrap(), ours);
+    assert_eq!(git(&root, &["show", ":large.txt"]), ours.trim_end());
+}

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use githalo::i18n::{is_zh, tr};
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::workspace::{
-    Action, ChangedFile, Commit, CommitRef, CommitRefKind, DailyAction, ParentChangesGroup,
-    Workspace, WorktreeId,
+    Action, ChangedFile, Commit, CommitRef, CommitRefKind, ParentChangesGroup, Workspace,
+    WorktreeId,
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Div, FontStyle,
@@ -29,7 +29,12 @@ use super::overlay::MenuKind;
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
 impl DesktopView {
-    pub(super) fn history(&self, available: Pixels, cx: &mut Context<Self>) -> Div {
+    pub(super) fn history(
+        &self,
+        available: Pixels,
+        viewport_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let working_diff = self.working_patch_open();
         let stash_diff = self.stash_patch_open();
         let shelf_diff = self.shelf_patch_open();
@@ -56,7 +61,9 @@ impl DesktopView {
             && !commit_diff
             && !project_file_active;
         let branches_panel_width = self.branches_ui.panel_width(available);
-        let branches_occupied = if self.show_branches_panel {
+        let scale = self.ui_scale as f32 / 100.;
+        let show_branch_column = self.show_branches_panel && available >= px(660. * scale);
+        let branches_occupied = if show_branch_column {
             branches_panel_width + px(4.)
         } else {
             px(0.)
@@ -66,6 +73,12 @@ impl DesktopView {
             (log_and_details_width * 0.46).clamp(px(260.), px(620.))
         } else {
             (log_and_details_width * 0.33).clamp(px(240.), px(368.))
+        };
+        let compact_history = log_and_details_width < px(680. * scale);
+        let details_visible = if compact_history {
+            self.compact_history_details
+        } else {
+            self.show_commit_details
         };
         let current_head_label = self
             .workspace
@@ -309,211 +322,126 @@ impl DesktopView {
                                     .on_click(cx.listener(|view, _, _, cx| view.close_diff(cx))),
                                 )
                             })
-                            .when(self.working_patch_available(), |tabs| {
-                                tabs.child(
-                                    workspace_tab(
-                                        "working-diff-tab",
-                                        tr("工作区 Diff", "Working Diff"),
-                                        working_diff,
+                            .when_some(
+                                match self.workspace.panel {
+                                    githalo::workspace::Panel::Commit => {
+                                        Some(tr("工作区更改", "Changes"))
+                                    }
+                                    githalo::workspace::Panel::Stash => Some("Stash"),
+                                    githalo::workspace::Panel::Shelf => Some("Shelf"),
+                                    _ => None,
+                                },
+                                |tabs, label| {
+                                    let selected = working_diff || stash_diff || shelf_diff;
+                                    tabs.child(
+                                        workspace_tab("task-workspace-tab", label, selected)
+                                            .child(icon(
+                                                Icon::File,
+                                                if selected {
+                                                    theme().brand_text
+                                                } else {
+                                                    theme().muted
+                                                },
+                                            ))
+                                            .child(label)
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.task_workspace_active = true;
+                                                view.preview_first_task_file();
+                                                cx.notify();
+                                            })),
                                     )
-                                    .child(icon(
-                                        Icon::File,
-                                        if working_diff {
-                                            theme().brand_text
-                                        } else {
-                                            theme().muted
-                                        },
-                                    ))
-                                    .child(tr("工作区 Diff", "Working Diff"))
-                                    .when(
-                                        !working_diff,
-                                        |tab| {
-                                            tab.on_click(cx.listener(|view, _, _, cx| {
-                                                view.show_working_patch(true, cx);
-                                            }))
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    icon_button(
-                                        "close-working-diff",
-                                        Icon::Close,
-                                        tr("关闭工作区 Diff", "Close Working Diff"),
-                                    )
-                                    .size(px(22.))
-                                    .on_click(cx.listener(
-                                        |view, _, _, cx| {
-                                            view.dispatch_daily(DailyAction::CloseChange, cx)
-                                        },
-                                    )),
-                                )
-                            })
-                            .when(self.stash_patch_available(), |tabs| {
-                                tabs.child(
-                                    workspace_tab("stash-diff-tab", "Stash Diff", stash_diff)
-                                        .child(icon(
-                                            Icon::File,
-                                            if stash_diff {
-                                                theme().brand_text
-                                            } else {
-                                                theme().muted
-                                            },
-                                        ))
-                                        .child("Stash Diff")
-                                        .when(!stash_diff, |tab| {
-                                            tab.on_click(cx.listener(|view, _, _, cx| {
-                                                view.show_stash_patch(true, cx);
-                                            }))
-                                        }),
-                                )
-                                .child(
-                                    icon_button(
-                                        "close-stash-diff",
-                                        Icon::Close,
-                                        tr("关闭 Stash Diff", "Close Stash Diff"),
-                                    )
-                                    .size(px(22.))
-                                    .on_click(
-                                        cx.listener(|view, _, _, cx| view.close_stash_patch(cx)),
-                                    ),
-                                )
-                            })
-                            .when(self.shelf_patch_available(), |tabs| {
-                                tabs.child(
-                                    workspace_tab("shelf-diff-tab", "Shelf Diff", shelf_diff)
-                                        .child(icon(
-                                            Icon::File,
-                                            if shelf_diff {
-                                                theme().brand_text
-                                            } else {
-                                                theme().muted
-                                            },
-                                        ))
-                                        .child("Shelf Diff")
-                                        .when(!shelf_diff, |tab| {
-                                            tab.on_click(cx.listener(|view, _, _, cx| {
-                                                view.show_shelf_patch(true, cx);
-                                            }))
-                                        }),
-                                )
-                                .child(
-                                    icon_button(
-                                        "close-shelf-diff",
-                                        Icon::Close,
-                                        tr("关闭 Shelf Diff", "Close Shelf Diff"),
-                                    )
-                                    .size(px(22.))
-                                    .on_click(
-                                        cx.listener(|view, _, _, cx| view.close_shelf_patch(cx)),
-                                    ),
-                                )
-                            })
+                                },
+                            )
                             .children(self.render_custom_main_tab_strip(cx)),
                     )
                     .when(log_active, |tabs| {
-                        let bcol = self.show_branches_panel;
-                        let details_shown = self.show_commit_details;
+                        let bcol = show_branch_column;
+                        let details_shown = details_visible;
                         tabs.child(
                             div()
                                 .flex()
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap(px(4.))
-                                .child(
-                                    div()
-                                        .id("toggle-branches-col")
-                                        .role(Role::Button)
-                                        .aria_label(tr(
-                                            "显示 / 隐藏独立分支分栏 (⌘B)",
-                                            "Toggle Standalone Branches Column (⌘B)",
-                                        ))
-                                        .aria_expanded(bcol)
-                                        .tab_index(0)
-                                        .tooltip(tooltip(
-                                            tr(
+                                .when(available >= px(660. * scale), |r| {
+                                    r.child(
+                                        div()
+                                            .id("toggle-branches-col")
+                                            .role(Role::Button)
+                                            .aria_label(tr(
                                                 "显示 / 隐藏独立分支分栏 (⌘B)",
                                                 "Toggle Standalone Branches Column (⌘B)",
-                                            )
-                                            .to_owned(),
-                                        ))
-                                        .size(px(24.))
-                                        .rounded(px(5.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(bcol, |b| b.bg(rgb(theme().select_soft)))
-                                        .hover(move |s| {
-                                            s.bg(rgb(if bcol {
-                                                theme().select_soft
-                                            } else {
-                                                theme().hover
-                                            }))
-                                        })
-                                        .child(icon(
-                                            Icon::PanelLeft,
-                                            if bcol {
-                                                theme().brand_text
-                                            } else {
-                                                theme().muted
-                                            },
-                                        ))
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.toggle_branches_panel(cx);
-                                            view.refresh_app_menus(cx);
-                                        })),
-                                )
+                                            ))
+                                            .aria_expanded(bcol)
+                                            .tab_index(0)
+                                            .tooltip(tooltip(
+                                                tr(
+                                                    "显示 / 隐藏独立分支分栏 (⌘B)",
+                                                    "Toggle Standalone Branches Column (⌘B)",
+                                                )
+                                                .to_owned(),
+                                            ))
+                                            .size(px(24.))
+                                            .rounded(px(5.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(bcol, |b| b.bg(rgb(theme().select_soft)))
+                                            .hover(move |s| {
+                                                s.bg(rgb(if bcol {
+                                                    theme().select_soft
+                                                } else {
+                                                    theme().hover
+                                                }))
+                                            })
+                                            .child(icon(
+                                                Icon::PanelLeft,
+                                                if bcol {
+                                                    theme().brand_text
+                                                } else {
+                                                    theme().muted
+                                                },
+                                            ))
+                                            .on_click(cx.listener(|view, _, _, cx| {
+                                                view.toggle_branches_panel(cx);
+                                                view.refresh_app_menus(cx);
+                                            })),
+                                    )
+                                })
                                 .child(
-                                    div()
-                                        .id("toggle-commit-details")
-                                        .role(Role::Button)
-                                        .aria_label(if details_shown {
-                                            tr("隐藏提交详情面板", "Hide Commit Details")
+                                    text_button(
+                                        "toggle-commit-details",
+                                        if compact_history && details_shown {
+                                            tr("返回历史", "Back to history")
                                         } else {
-                                            tr("显示提交详情面板", "Show Commit Details")
-                                        })
-                                        .aria_expanded(details_shown)
-                                        .tab_index(0)
-                                        .tooltip(tooltip(
-                                            if details_shown {
-                                                tr("隐藏提交详情面板", "Hide Commit Details")
+                                            tr("提交详情", "Details")
+                                        },
+                                        false,
+                                    )
+                                    .aria_expanded(details_shown)
+                                    .h(rems(1.55))
+                                    .when(details_shown, |b| {
+                                        b.bg(rgb(theme().brand_bg))
+                                            .text_color(rgb(theme().brand_text))
+                                    })
+                                    .on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            if compact_history {
+                                                view.compact_history_details = !details_shown;
                                             } else {
-                                                tr("显示提交详情面板", "Show Commit Details")
+                                                view.show_commit_details = !details_shown;
+                                                view.save_preferences();
+                                                view.refresh_app_menus(cx);
                                             }
-                                            .to_owned(),
-                                        ))
-                                        .size(px(24.))
-                                        .rounded(px(5.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(details_shown, |b| b.bg(rgb(theme().select_soft)))
-                                        .hover(move |s| {
-                                            s.bg(rgb(if details_shown {
-                                                theme().select_soft
-                                            } else {
-                                                theme().hover
-                                            }))
-                                        })
-                                        .child(icon(
-                                            Icon::PanelRight,
-                                            if details_shown {
-                                                theme().brand_text
-                                            } else {
-                                                theme().muted
-                                            },
-                                        ))
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.show_commit_details = !view.show_commit_details;
-                                            view.save_preferences();
-                                            view.refresh_app_menus(cx);
                                             cx.notify();
-                                        })),
+                                        },
+                                    )),
                                 ),
                         )
                     }),
             )
             .child(if working_diff {
-                self.working_patch(cx)
+                self.changes_workspace(viewport_height, cx)
             } else if stash_diff {
                 self.stash_patch(available, cx)
             } else if shelf_diff {
@@ -523,13 +451,15 @@ impl DesktopView {
             } else if commit_diff && let Some(path) = self.workspace.selected_file.as_deref() {
                 self.expanded_commit_patch(path, cx)
             } else if let Some(open) = active_project_file.as_ref() {
-                self.project_file_viewer(open, cx)
+                self.project_file_viewer(open, available, cx)
             } else {
                 let mut row = div().flex().flex_1().min_h_0().min_w_0();
-                if self.show_branches_panel {
+                if show_branch_column {
                     row = row.child(self.branches_panel(branches_panel_width, cx));
                 }
-                if self.show_commit_details {
+                if compact_history && details_visible {
+                    row.child(self.details(log_and_details_width, cx))
+                } else if details_visible {
                     row.child(self.log((log_and_details_width - details_width).max(px(220.)), cx))
                         .child(self.details(details_width, cx))
                 } else {
@@ -832,319 +762,95 @@ impl DesktopView {
         let can_load_more =
             !self.workspace.history_loading && commits.len() >= self.workspace.history_limit;
 
-        let toolbar = div()
-            .h(rems(2.375))
-            .px(px(10.))
-            .gap(px(7.))
+        let total = commits.len();
+        let meta = match (is_zh(), filtered, selected_count > 1) {
+            (true, _, true) => format!("已选择 {selected_count} 条提交 · 已载入 {total} 条"),
+            (false, _, true) => format!("{selected_count} selected · {total} loaded"),
+            (true, true, _) => format!("匹配 {count} 条 · 已载入 {total} 条"),
+            (false, true, _) => format!("{count} matches · {total} loaded"),
+            (true, _, _) => format!("已载入 {total} 条提交"),
+            (false, _, _) => format!("{total} commits loaded"),
+        };
+        let scope = match self.workspace.branch_filter.as_deref() {
+            Some("HEAD") => tr("当前分支", "Current branch").to_owned(),
+            None => tr("全部分支", "All branches").to_owned(),
+            Some(reference) => middle_truncate_branch(short_branch_display(reference), 20),
+        };
+        let toolbar = workspace_header(tr("提交历史", "Commit history"), meta)
+            .when(can_load_more, |row| {
+                row.child(
+                    text_button(
+                        "load-more-history",
+                        tr("载入更早提交", "Load earlier"),
+                        false,
+                    )
+                    .on_click(
+                        cx.listener(|view, _, _, cx| view.dispatch(Action::LoadMoreHistory, cx)),
+                    ),
+                )
+            })
+            .when(selected_count > 1, |row| {
+                row.child(
+                    icon_button(
+                        "clear-multi-log",
+                        Icon::Close,
+                        tr("取消多选", "Clear multi-selection"),
+                    )
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(oid) = view.workspace.selected_commit.clone() {
+                            view.dispatch(Action::SelectCommit(oid), cx);
+                        }
+                    })),
+                )
+            });
+        let wide = width >= px(545. * self.ui_scale as f32 / 100.);
+        let filters = div()
             .flex()
-            .flex_shrink_0()
             .items_center()
-            .border_b_1()
-            .border_color(rgb(theme().border))
+            .gap(px(8.))
+            .min_w_0()
+            .when(wide, |r| r.w((width * 0.57).min(px(420.))))
+            .when(!wide, |r| {
+                r.w_full()
+                    .px(rems(1.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(rgb(theme().border))
+            })
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(140.))
-                    .max_w(px(320.))
-                    .h(px(26.))
-                    .px(px(8.))
-                    .gap(px(6.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .bg(rgb(theme().card))
-                    .border_1()
-                    .border_color(rgb(theme().border))
-                    .child(icon(Icon::Search, theme().subtle))
-                    .child(div().flex_1().min_w_0().child(self.search.clone()))
-                    .when(filtered, |box_div| {
-                        box_div.child(
-                            icon_button(
-                                "clear-search",
-                                Icon::Close,
-                                tr("清除提交搜索", "Clear search"),
-                            )
-                            .size(px(17.))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.search
-                                    .update(cx, |search, cx| search.clear(window, cx))
-                            })),
+                    .min_w_0()
+                    .max_w(rems(26.))
+                    .id("history-search-help")
+                    .tooltip(tooltip(
+                        tr(
+                            "支持 author:、branch:、after:、before: 筛选条件",
+                            "Filters: author:, branch:, after:, before:",
                         )
-                    }),
+                        .to_owned(),
+                    ))
+                    .child(self.search.clone()),
             )
-            .when(!filtered && width >= px(520.), |row| {
-                row.child(
-                    div()
-                        .id("search-syntax-hint")
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(rgb(theme().card))
-                        .border_1()
-                        .border_color(rgb(theme().border))
-                        .font_family(mono_font())
-                        .text_size(px(10.))
-                        .text_color(rgb(theme().subtle))
-                        .tooltip(tooltip(
-                            tr(
-                                "支持过滤语法：author:姓名  branch:分支  after:2026-01-01  before:2026-12-31",
-                                "Filter syntax: author:name  branch:ref  after:YYYY-MM-DD  before:YYYY-MM-DD",
-                            )
-                            .to_owned(),
-                        ))
-                        .child("author: · branch: · after:"),
-                )
-            })
-            .child({
-                let current_head_label = self
-                    .workspace
-                    .selected
-                    .and_then(|id| self.workspace.repo(id))
-                    .map(|r| r.branch.clone())
-                    .filter(|b| !b.is_empty() && b != "—")
-                    .unwrap_or_else(|| "HEAD".to_owned());
-                match self.workspace.branch_filter.as_deref() {
-                    Some("HEAD") => div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(5.))
-                        .h(px(24.))
-                        .pl(px(8.))
-                        .pr(px(4.))
-                        .rounded(px(5.))
-                        .bg(rgb(theme().brand_bg))
-                        .border_1()
-                        .border_color(rgb(theme().brand_border))
-                        .text_size(px(11.5))
-                        .child(
-                            div()
-                                .text_color(rgb(theme().subtle))
-                                .child(tr("当前:", "HEAD:")),
-                        )
-                        .child(
-                            elide(middle_truncate_branch(&current_head_label, 22))
-                                .max_w(px(175.))
-                                .text_color(rgb(theme().brand_text))
-                                .font_weight(FontWeight::MEDIUM),
-                        )
-                        .child(
-                            div()
-                                .id("switch-to-all-branches-chip")
-                                .role(Role::Button)
-                                .tab_index(0)
-                                .tooltip(tooltip(
-                                    tr("切换为显示全部分支提交图谱", "Show all branches")
-                                        .to_owned(),
-                                ))
-                                .px(px(5.))
-                                .h(px(17.))
-                                .rounded(px(3.))
-                                .bg(rgb(theme().card))
-                                .border_1()
-                                .border_color(rgb(theme().border))
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.5))
-                                .text_color(rgb(theme().muted))
-                                .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
-                                .child(tr("全部", "All"))
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.branches_ui.selected_key = Some("all".to_owned());
-                                    view.dispatch(Action::SetBranchFilter(None), cx);
-                                })),
-                        ),
-                    None => div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(5.))
-                        .h(px(24.))
-                        .pl(px(8.))
-                        .pr(px(4.))
-                        .rounded(px(5.))
-                        .bg(rgb(theme().card))
-                        .border_1()
-                        .border_color(rgb(theme().border))
-                        .text_size(px(11.5))
-                        .child(
-                            div()
-                                .text_color(rgb(theme().muted))
-                                .child(tr("全部分支", "All Branches")),
-                        )
-                        .child(
-                            div()
-                                .id("switch-to-head-branch-chip")
-                                .role(Role::Button)
-                                .tab_index(0)
-                                .tooltip(tooltip(
-                                    tr("仅显示当前分支 (HEAD) 的提交", "Filter to current HEAD")
-                                        .to_owned(),
-                                ))
-                                .px(px(5.))
-                                .h(px(17.))
-                                .rounded(px(3.))
-                                .bg(rgb(theme().brand_bg))
-                                .border_1()
-                                .border_color(rgb(theme().brand_border))
-                                .flex()
-                                .items_center()
-                                .text_size(px(10.5))
-                                .text_color(rgb(theme().brand_text))
-                                .hover(|s| s.bg(rgb(theme().active)))
-                                .child(tr("仅当前", "HEAD"))
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.branches_ui.selected_key = Some("head".to_owned());
-                                    view.dispatch(
-                                        Action::SetBranchFilter(Some("HEAD".to_owned())),
-                                        cx,
-                                    );
-                                })),
-                        ),
-                    Some(active_ref) => {
-                        let display =
-                            middle_truncate_branch(short_branch_display(active_ref), 24);
-                        div()
-                            .flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(5.))
-                            .h(px(24.))
-                            .pl(px(8.))
-                            .pr(px(4.))
-                            .rounded(px(5.))
-                            .bg(rgb(theme().brand_bg))
-                            .border_1()
-                            .border_color(rgb(theme().brand_border))
-                            .text_size(px(11.5))
-                            .child(
-                                div()
-                                    .text_color(rgb(theme().subtle))
-                                    .child(tr("分支:", "Branch:")),
-                            )
-                            .child(
-                                elide(display)
-                                    .max_w(px(195.))
-                                    .text_color(rgb(theme().brand_text))
-                                    .font_weight(FontWeight::MEDIUM),
-                            )
-                            .child(
-                                div()
-                                    .id("clear-branch-filter-chip")
-                                    .role(Role::Button)
-                                    .aria_label(tr("回到当前分支", "Back to current branch"))
-                                    .tab_index(0)
-                                    .tooltip(tooltip(
-                                        tr("回到当前分支 (HEAD)", "Back to current branch (HEAD)")
-                                            .to_owned(),
-                                    ))
-                                    .size(px(16.))
-                                    .rounded(px(3.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(rgb(theme().muted))
-                                    .hover(|s| {
-                                        s.bg(rgb(theme().hover)).text_color(rgb(theme().text))
-                                    })
-                                    .child("×")
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.branches_ui.selected_key = Some("head".to_owned());
-                                        view.dispatch(
-                                            Action::SetBranchFilter(Some("HEAD".to_owned())),
-                                            cx,
-                                        );
-                                    })),
-                            )
-                    }
-                }
-            })
-            .child(div().flex_1().min_w_0())
-            .when(selected_count > 1, |row| {
-                let clear_primary = self
-                    .workspace
-                    .selected_commit
-                    .clone()
-                    .or_else(|| self.workspace.selected_commits.first().cloned());
-                row.child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(4.))
-                        .h(px(23.))
-                        .pl(px(8.))
-                        .pr(px(4.))
-                        .rounded(px(5.))
-                        .bg(rgb(theme().brand_bg))
-                        .border_1()
-                        .border_color(rgb(theme().brand_border))
-                        .text_size(px(11.))
-                        .text_color(rgb(theme().brand_text))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(if is_zh() {
-                            format!("已选 {selected_count} 条")
-                        } else {
-                            format!("{selected_count} selected")
-                        })
-                        .when_some(clear_primary, |chip, primary| {
-                            chip.child(
-                                div()
-                                    .id("clear-multi-commit-selection")
-                                    .role(Role::Button)
-                                    .aria_label(tr("取消多选", "Clear multi-selection"))
-                                    .tab_index(0)
-                                    .tooltip(tooltip(
-                                        tr(
-                                            "取消多选（Esc），仅保留当前焦点提交",
-                                            "Clear multi-selection (Esc)",
-                                        )
-                                        .to_owned(),
-                                    ))
-                                    .size(px(16.))
-                                    .rounded(px(3.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(rgb(theme().muted))
-                                    .hover(|s| {
-                                        s.bg(rgb(theme().hover)).text_color(rgb(theme().text))
-                                    })
-                                    .child("×")
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.dispatch(Action::SelectCommit(primary.clone()), cx);
-                                    })),
-                            )
-                        }),
-                )
-            })
-            .when(can_load_more, |row| {
-                row.child(
-                    command_button(
-                        "load-more-history",
-                        tr("加载更多", "Load More"),
-                        false,
-                        true,
-                    )
-                    .h(rems(1.5))
-                    .px(px(8.))
-                    .text_size(rems(0.73))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.dispatch(Action::LoadMoreHistory, cx);
+            .child(
+                text_button("history-scope", scope, false)
+                    .aria_description(tr("筛选提交历史", "Filter the history"))
+                    .child(icon(Icon::ChevronDown, theme().subtle))
+                    .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
+                        view.open_menu(MenuKind::HistoryScope, event.position(), window, cx)
                     })),
-                )
-            })
-            .when(width >= px(340.), |row| {
-                row.child(div().text_size(rems(0.73)).text_color(rgb(theme().subtle)).child(
-                    if is_zh() {
-                        format!("{count} 条提交")
-                    } else {
-                        format!("{count} commits")
-                    },
-                ))
-            });
+            );
 
+        let toolbar = if wide {
+            toolbar.child(filters)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .child(toolbar)
+                .child(filters)
+        };
         let graph = (!filtered && count > 0)
             .then(|| self.cached_commit_graph())
             .flatten();
@@ -1171,7 +877,7 @@ impl DesktopView {
                         .child(tr("图谱", "Graph")),
                 )
                 .child(div().flex_1().min_w_0().child(tr("提交说明", "Subject")))
-                .when(width >= px(360.), |r| {
+                .when(width >= px(590.), |r| {
                     r.child(
                         div()
                             .w(px(118.))
@@ -1179,7 +885,7 @@ impl DesktopView {
                             .child(tr("作者", "Author")),
                     )
                 })
-                .when(width >= px(440.), |r| {
+                .when(width >= px(410.), |r| {
                     r.child(
                         div()
                             .w(px(78.))
@@ -1210,7 +916,13 @@ impl DesktopView {
             } else {
                 tr("此仓库暂无提交", "No commits yet in this repository")
             };
-            empty(message).into_any_element()
+            if filtered && !self.workspace.history_loading {
+                workspace_empty(Icon::Search, tr("没有匹配的提交", "No matching commits"),
+                    if is_zh() { format!("已搜索载入的 {total} 条提交。可清除搜索或调整分支范围。") }
+                    else { format!("Searched {total} loaded commits. Clear the search or change the branch scope.") }).into_any_element()
+            } else {
+                empty(message).into_any_element()
+            }
         } else {
             let view = cx.weak_entity();
             let today_days = current_epoch_days();
@@ -2231,6 +1943,22 @@ impl DesktopView {
             commit.date.clone()
         };
 
+        let meta = |name: &'static str, value: AnyElement| {
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap(px(7.))
+                .text_size(rems(0.76))
+                .child(
+                    div()
+                        .w(rems(3.5))
+                        .flex_shrink_0()
+                        .text_color(rgb(theme().muted))
+                        .child(name),
+                )
+                .child(value)
+        };
         div()
             .id("commit-details")
             .flex_shrink_0()
@@ -2244,20 +1972,17 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(if compact { 6. } else { 8. }))
-            .when(!commit.refs.is_empty(), |pane| {
-                pane.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(4.))
-                        .children(commit.refs.iter().map(ref_pill_full)),
-                )
-            })
             .child(
                 div()
-                    .text_size(rems(0.85))
-                    .line_height(rems(1.25))
+                    .text_size(rems(0.76))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(theme().muted))
+                    .child(tr("提交详情", "Commit details")),
+            )
+            .child(
+                div()
+                    .text_size(rems(1.01))
+                    .line_height(rems(1.42))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().text))
                     .child(subject(commit).to_owned()),
@@ -2281,89 +2006,52 @@ impl DesktopView {
                     )
                 },
             )
-            .child(
+            .child(meta(
+                tr("作者", "Author"),
                 div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(author_avatar(&commit.author, 18.))
+                    .child(elide(commit.author.clone()))
+                    .into_any_element(),
+            ))
+            .when(!compact, |d| {
+                d.child(meta(
+                    tr("时间", "Date"),
+                    elide(date_display).into_any_element(),
+                ))
+            })
+            .child(meta(
+                tr("提交 ID", "Commit"),
+                div()
+                    .id("copy-commit-id")
+                    .role(Role::Button)
+                    .aria_label(tr("复制完整提交 ID", "Copy full commit hash"))
+                    .tab_index(0)
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .min_w_0()
-                    .text_size(rems(0.75))
-                    .child(author_avatar(&commit.author, 18.))
-                    .child(
-                        elide(commit.author.clone())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme().text)),
-                    )
-                    .child(
-                        elide(date_display)
-                            .flex_1()
-                            .text_size(rems(0.72))
-                            .text_color(rgb(theme().subtle)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(rems(0.72))
-                    .text_color(rgb(theme().subtle))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(tr("提交", "Commit"))
-                            .child(
-                                div()
-                                    .id("copy-commit-id")
-                                    .role(Role::Button)
-                                    .aria_label(tr("复制提交 ID", "Copy commit hash"))
-                                    .tab_index(0)
-                                    .tooltip(tooltip(format!(
-                                        "{}\n{oid}",
-                                        tr("点击复制完整提交 ID", "Click to copy full commit hash")
-                                    )))
-                                    .px(px(5.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(theme().accent_bg))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .font_family(mono_font())
-                                    .text_color(rgb(theme().link))
-                                    .hover(|s| s.bg(rgb(theme().hover)))
-                                    .child(short_oid)
-                                    .child(icon(Icon::Copy, theme().subtle))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            oid.clone(),
-                                        ));
-                                        view.notice = Some(
-                                            tr("已复制提交 ID", "Copied commit hash").to_owned(),
-                                        );
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .when(!parents.is_empty(), |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(tr("父提交", "Parents"))
-                                .child(
-                                    div()
-                                        .font_family(mono_font())
-                                        .text_color(rgb(theme().muted))
-                                        .child(parents),
-                                ),
-                        )
-                    }),
-            )
+                    .rounded(px(4.))
+                    .text_color(rgb(theme().link))
+                    .tooltip(tooltip(oid.clone()))
+                    .hover(|s| s.bg(rgb(theme().accent_bg)))
+                    .child(div().font_family(mono_font()).child(short_oid))
+                    .child(icon_sized(Icon::Copy, theme().subtle, 12.))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
+                        v.notice = Some(tr("已复制提交 ID", "Copied commit hash").to_owned());
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ))
+            .when(!compact && !parents.is_empty(), |d| {
+                d.child(meta(
+                    tr("父提交", "Parents"),
+                    elide(parents).font_family(mono_font()).into_any_element(),
+                ))
+            })
             .when(!compact, |pane| pane.children(self.containing_refs_row(cx)))
             .when(!compact, |pane| {
                 pane.child(
@@ -2486,39 +2174,43 @@ impl DesktopView {
             (b, t) => format!("In {b} branches · {t} tags"),
         };
 
-        const FOLD_LIMIT: usize = 4;
         let expanded = self.commit_refs_expanded;
-        let total = refs.len();
-        let visible_len = if expanded || total <= FOLD_LIMIT {
-            total
-        } else {
-            FOLD_LIMIT
-        };
-        let hidden = total.saturating_sub(visible_len);
-
         Some(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(5.))
-                .pt(px(1.))
+                .gap(px(4.))
                 .child(
                     div()
+                        .id("containing-refs-toggle")
+                        .role(Role::Button)
+                        .aria_label(summary_label.clone())
+                        .aria_expanded(expanded)
+                        .tab_index(0)
                         .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .text_size(rems(0.71))
-                        .text_color(rgb(theme().subtle))
-                        .child(icon(Icon::Branch, theme().subtle))
-                        .child(summary_label),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
                         .items_center()
                         .gap(px(4.))
-                        .children(refs.iter().take(visible_len).enumerate().map(|(idx, r)| {
+                        .rounded(px(4.))
+                        .text_size(rems(0.73))
+                        .text_color(rgb(theme().muted))
+                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .child(icon(
+                            if expanded {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            theme().subtle,
+                        ))
+                        .child(summary_label)
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.commit_refs_expanded = !v.commit_refs_expanded;
+                            cx.notify();
+                        })),
+                )
+                .when(expanded, |r| {
+                    r.child(div().flex().flex_wrap().gap(px(4.)).children(
+                        refs.iter().enumerate().map(|(idx, r)| {
                             let full_ref = match r.kind {
                                 CommitRefKind::Head | CommitRefKind::LocalBranch => {
                                     format!("refs/heads/{}", r.name)
@@ -2555,62 +2247,9 @@ impl DesktopView {
                                     };
                                     view.dispatch(Action::SetBranchFilter(next), cx);
                                 }))
-                        }))
-                        .when(hidden > 0, |row| {
-                            row.child(
-                                div()
-                                    .id("expand-containing-refs")
-                                    .role(Role::Button)
-                                    .aria_label(tr("展开全部分支", "Show all containing branches"))
-                                    .tab_index(0)
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(theme().card))
-                                    .border_1()
-                                    .border_color(rgb(theme().border_strong))
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(theme().muted))
-                                    .hover(|s| {
-                                        s.bg(rgb(theme().hover)).text_color(rgb(theme().text))
-                                    })
-                                    .child(if is_zh() {
-                                        format!("+{hidden} 展开")
-                                    } else {
-                                        format!("+{hidden} more")
-                                    })
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.commit_refs_expanded = true;
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .when(expanded && total > FOLD_LIMIT, |row| {
-                            row.child(
-                                div()
-                                    .id("collapse-containing-refs")
-                                    .role(Role::Button)
-                                    .aria_label(tr("收起多余分支", "Collapse containing branches"))
-                                    .tab_index(0)
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(theme().card))
-                                    .border_1()
-                                    .border_color(rgb(theme().border_strong))
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(theme().muted))
-                                    .hover(|s| {
-                                        s.bg(rgb(theme().hover)).text_color(rgb(theme().text))
-                                    })
-                                    .child(tr("收起", "Less"))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.commit_refs_expanded = false;
-                                        cx.notify();
-                                    })),
-                            )
                         }),
-                ),
+                    ))
+                }),
         )
     }
 
@@ -3183,13 +2822,13 @@ fn log_entry() -> Div {
         .items_center()
         .w_full()
         .min_w_0()
-        .h(rems(1.75))
+        .h(rems(2.125))
         .px(px(10.))
         .gap(px(8.))
 }
 
 fn commit_columns(commit: &Commit, width: Pixels, today_days: Option<i64>) -> impl IntoElement {
-    let max_refs = if width >= px(480.) { 3 } else { 2 };
+    let max_refs = usize::from(width >= px(445.));
     let extra_refs = commit.refs.len().saturating_sub(max_refs);
     let subj_view = render_styled_subject(subject(commit));
     let rel = today_days
@@ -3209,20 +2848,26 @@ fn commit_columns(commit: &Commit, width: Pixels, today_days: Option<i64>) -> im
                 .items_center()
                 .min_w_0()
                 .gap(px(5.))
-                .when(!commit.refs.is_empty(), |row| {
-                    row.children(commit.refs.iter().take(max_refs).map(ref_pill_compact))
-                        .when(extra_refs > 0, |row| {
-                            row.child(pill(
-                                format!("+{extra_refs}"),
-                                theme().card,
-                                theme().border_strong,
-                                theme().muted,
-                            ))
-                        })
-                })
-                .child(subj_view),
+                .child(subj_view)
+                .when(!commit.refs.is_empty() && width >= px(315.), |row| {
+                    row.children(
+                        commit
+                            .refs
+                            .iter()
+                            .take(max_refs)
+                            .map(|r| ref_pill_compact(r).max_w(px(92.))),
+                    )
+                    .when(extra_refs > 0, |row| {
+                        row.child(pill(
+                            format!("+{extra_refs}"),
+                            theme().card,
+                            theme().border_strong,
+                            theme().muted,
+                        ))
+                    })
+                }),
         )
-        .when(width >= px(360.), |row| {
+        .when(width >= px(590.), |row| {
             row.child(
                 div()
                     .w(px(118.))
@@ -3240,7 +2885,7 @@ fn commit_columns(commit: &Commit, width: Pixels, today_days: Option<i64>) -> im
                     ),
             )
         })
-        .when(width >= px(440.), |row| {
+        .when(width >= px(410.), |row| {
             row.child(
                 div()
                     .w(px(78.))
@@ -3341,12 +2986,12 @@ fn extract_initials(author: &str) -> String {
 }
 
 fn current_epoch_days() -> Option<i64> {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs() as i64;
-    // Shift by +8h local approximation when UTC offset is unavailable in std; civil date diff within +/-1d stays accurate for YYYY-MM-DD.
-    Some((secs + 8 * 3600).div_euclid(86_400))
+    let local = chrono::Local::now().date_naive();
+    Some(
+        local
+            .signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?)
+            .num_days(),
+    )
 }
 
 fn parse_ymd_days(ymd: &str) -> Option<i64> {
@@ -3371,7 +3016,9 @@ fn format_relative_date(date: &str, today_days: Option<i64>) -> String {
         return date.to_owned();
     };
     let diff = today - commit_day;
-    if diff <= 0 {
+    if diff < 0 {
+        date.to_owned()
+    } else if diff == 0 {
         tr("今天", "Today").to_owned()
     } else if diff == 1 {
         tr("昨天", "Yesterday").to_owned()

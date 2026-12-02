@@ -18,14 +18,13 @@ use super::components::*;
 use super::daily::check_indicator;
 use super::history::{DiffSyntaxJob, ParsedPatch, render_patch_view};
 use super::operations::{branch_label, review_detail};
-use super::overlay::{Dialog, Overlay, dialog_heading};
+use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item, menu_rule};
 use super::{Confirm, DesktopView, TextField, text_field};
 
 #[derive(Default)]
 pub(super) struct StashUi {
     worktree: Option<WorktreeTarget>,
     selected: Option<StashEntry>,
-    editor: StashEditor,
     entries_scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
@@ -38,14 +37,6 @@ impl StashUi {
         let job = patch.prepare_rehighlight()?;
         Some((patch.clone(), job))
     }
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum StashEditor {
-    #[default]
-    Closed,
-    Background,
-    Active,
 }
 
 pub(super) struct StashSaveForm {
@@ -88,15 +79,11 @@ impl DesktopView {
         if self.stash_ui.worktree.as_ref() != worktree {
             self.stash_ui.worktree = worktree.cloned();
             self.stash_ui.entries_scroll = UniformListScrollHandle::new();
-            self.stash_ui.editor = StashEditor::Closed;
         }
         let selected = self.workspace.stashes.selected.as_ref();
         if self.stash_ui.selected.as_ref() != selected {
             self.stash_ui.selected = selected.cloned();
             self.stash_ui.files_scroll = UniformListScrollHandle::new();
-        }
-        if selected.is_none() {
-            self.stash_ui.editor = StashEditor::Closed;
         }
 
         let diff = self.workspace.stashes.diff.as_ref();
@@ -122,26 +109,20 @@ impl DesktopView {
     }
 
     pub(super) fn stash_patch_available(&self) -> bool {
-        self.workspace.panel == Panel::Stash && self.stash_ui.editor != StashEditor::Closed
+        self.workspace.panel == Panel::Stash
     }
 
     pub(super) fn stash_patch_open(&self) -> bool {
-        self.stash_patch_available() && self.stash_ui.editor == StashEditor::Active
+        self.stash_patch_available() && self.task_workspace_active
     }
 
     pub(super) fn show_stash_patch(&mut self, active: bool, cx: &mut Context<Self>) {
-        if self.stash_patch_available() {
-            self.stash_ui.editor = if active {
-                StashEditor::Active
-            } else {
-                StashEditor::Background
-            };
-            cx.notify();
-        }
+        self.task_workspace_active = active && self.stash_patch_available();
+        cx.notify();
     }
 
     pub(super) fn close_stash_patch(&mut self, cx: &mut Context<Self>) {
-        self.stash_ui.editor = StashEditor::Closed;
+        self.task_workspace_active = false;
         self.dispatch_stash(StashAction::CloseDiff, cx);
     }
 
@@ -153,7 +134,7 @@ impl DesktopView {
             .filter(|snapshot| Some(snapshot.worktree()) == self.active_worktree())
     }
 
-    fn stash_can_write(&self) -> bool {
+    pub(super) fn stash_can_write(&self) -> bool {
         self.daily_can_write() && !self.workspace.stashes.loading && self.stash_snapshot().is_some()
     }
 
@@ -174,11 +155,6 @@ impl DesktopView {
             Some(_) => empty(tr("暂无 Stash 条目", "No stash entries")).into_any_element(),
             None => empty(tr("暂未读取到 Stash 列表", "Stash list unavailable")).into_any_element(),
         };
-        let actions = [
-            ("stash-apply", "Apply…", StashOperation::Apply),
-            ("stash-pop", "Pop…", StashOperation::Pop),
-            ("stash-drop", "Drop…", StashOperation::Drop),
-        ];
         div()
             .flex()
             .flex_col()
@@ -194,6 +170,12 @@ impl DesktopView {
                     .gap(px(6.))
                     .border_b_1()
                     .border_color(rgb(theme().border))
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Stash"),
+                    )
                     .child(
                         icon_button(
                             "reload-stash",
@@ -231,30 +213,6 @@ impl DesktopView {
                     .text_color(rgb(theme().error))
                     .child(elide(error.lines().next().unwrap_or_default().to_owned()))
             }))
-            .when(state.selected.is_some(), |panel| {
-                panel.child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(4.))
-                        .p(px(7.))
-                        .border_t_1()
-                        .border_color(rgb(theme().border))
-                        .children(actions.into_iter().map(|(id, label, operation)| {
-                            let btn = if matches!(operation, StashOperation::Drop) {
-                                danger_button(id, label, writable)
-                            } else {
-                                command_button(id, label, false, writable)
-                            };
-                            btn.flex_1().px(px(6.)).when(writable, |button| {
-                                button.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.open_stash_review(operation, window, cx);
-                                }))
-                            })
-                        })),
-                )
-            })
     }
 
     fn stash_entries(&self, snapshot: &Arc<StashSnapshot>, cx: &mut Context<Self>) -> AnyElement {
@@ -294,7 +252,12 @@ impl DesktopView {
         let selected = self.workspace.stashes.selected.as_ref() == Some(entry);
         let selector = stash_selector(entry);
         let message = entry.message.clone();
-        let oid = entry.oid.clone();
+        let time = entry
+            .saved_at_secs()
+            .map(saved_at_label)
+            .unwrap_or_default();
+        let (clean_title, _) = stash_title(&message);
+        let clean_title = clean_title.to_owned();
         let snapshot = snapshot.clone();
         let entry = entry.clone();
         div()
@@ -320,9 +283,9 @@ impl DesktopView {
                 }))
             })
             .focus_visible(|row| row.bg(rgb(theme().active)))
-            .child(elide(message))
+            .child(elide(clean_title).font_weight(FontWeight::MEDIUM))
             .child(
-                elide(format!("{selector} · {}", oid.get(..12).unwrap_or(&oid)))
+                elide(format!("{selector}  ·  {time}"))
                     .text_color(rgb(if selected {
                         theme().text
                     } else {
@@ -341,7 +304,8 @@ impl DesktopView {
                     );
                 }
                 if view.workspace.stashes.selected.as_ref() == Some(&entry) {
-                    view.stash_ui.editor = StashEditor::Active;
+                    view.task_workspace_active = true;
+                    view.preview_first_task_file();
                     cx.notify();
                 }
             }))
@@ -351,12 +315,51 @@ impl DesktopView {
     pub(super) fn stash_patch(&self, available: Pixels, cx: &mut Context<Self>) -> Div {
         let state = &self.workspace.stashes;
         let Some(entry) = state.selected.as_ref() else {
-            return empty(tr(
-                "选择 Stash 条目后查看改动",
-                "Select a stash entry to view changes",
-            ));
+            return if state.loading {
+                workspace_empty(Icon::Refresh, tr("正在读取 Stash", "Loading stashes"), "")
+            } else if let Some(err) = &state.error {
+                workspace_empty(
+                    Icon::Shelve,
+                    tr("无法读取 Stash", "Could not load stashes"),
+                    err.clone(),
+                )
+                .child(
+                    text_button("stash-retry", tr("重新读取", "Retry"), false).on_click(
+                        cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx)),
+                    ),
+                )
+            } else {
+                workspace_empty(
+                    Icon::Shelve,
+                    tr("还没有 Stash", "No stashes yet"),
+                    tr(
+                        "保存工作区的改动，稍后可以在这里查看、应用或恢复到新分支。",
+                        "Save working changes here to inspect or reapply them later.",
+                    ),
+                )
+                .child(
+                    command_button(
+                        "first-stash",
+                        tr("保存 Stash…", "Save stash…"),
+                        true,
+                        self.stash_can_write(),
+                    )
+                    .when(self.stash_can_write(), |b| {
+                        b.on_click(cx.listener(|v, _, w, cx| v.open_stash_save(w, cx)))
+                    }),
+                )
+            };
         };
-        let title = format!("{}  {}", stash_selector(entry), entry.message);
+        let (title, origin) = stash_title(&entry.message);
+        let time = entry
+            .saved_at_secs()
+            .map(saved_at_label)
+            .unwrap_or_default();
+        let context = [stash_selector(entry), origin.to_owned(), time]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
         let writable = self.stash_can_write();
         let part_and_path = state.selected_file.as_ref().map(|file| {
             let part = part_label(&file.part);
@@ -381,6 +384,8 @@ impl DesktopView {
         } else {
             empty(tr("选择文件后查看 Diff", "Select a file to view its diff")).into_any_element()
         };
+        let compact = available < px(520. * self.ui_scale as f32 / 100.);
+        let height = (state.files.len().clamp(1, 4) as f32 * 29.) + 8.;
         div()
             .flex()
             .flex_col()
@@ -388,77 +393,108 @@ impl DesktopView {
             .min_h_0()
             .min_w_0()
             .child(
-                div()
-                    .id("stash-diff-entry")
-                    .h(px(34.))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(7.))
-                    .px(px(9.))
-                    .border_b_1()
-                    .border_color(rgb(theme().border))
-                    .child(elide(title).flex_1().font_weight(FontWeight::MEDIUM))
+                workspace_header(title.to_owned(), context)
                     .child(
                         command_button(
-                            "stash-new-branch",
-                            tr("恢复到新分支…", "Restore to New Branch…"),
-                            false,
+                            "stash-apply",
+                            tr("应用并保留…", "Apply & keep…"),
+                            true,
                             writable,
                         )
-                        .when(writable, |button| {
-                            button.on_click(cx.listener(|view, _, window, cx| {
-                                view.open_stash_review(StashOperation::Branch, window, cx);
+                        .when(writable, |b| {
+                            b.on_click(cx.listener(|v, _, w, cx| {
+                                v.open_stash_review(StashOperation::Apply, w, cx)
                             }))
                         }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_shrink_0()
-                            .min_h_0()
-                            .w((available * 0.30).clamp(px(166.), px(306.)))
-                            .border_r_1()
-                            .border_color(rgb(theme().border))
-                            .child(stash_pane_heading().child(tr("变更文件", "Changed Files")))
-                            .child(files),
                     )
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .child(
-                                stash_pane_heading()
-                                    .gap(px(7.))
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_color(rgb(theme().subtle))
-                                            .child(part_and_path.as_ref().map_or("Diff", |v| v.0)),
-                                    )
-                                    .children(part_and_path.map(|(_, path)| {
-                                        div()
-                                            .id("stash-diff-file")
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(elide(path))
-                                    }))
-                                    .child(self.diff_mode_toggle("stash-diff-mode", cx)),
-                            )
-                            .child(diff),
+                        icon_button(
+                            "stash-more",
+                            Icon::More,
+                            tr("更多 Stash 操作", "More stash actions"),
+                        )
+                        .on_click(cx.listener(
+                            |v, e: &gpui::ClickEvent, w, cx| {
+                                v.open_menu(MenuKind::StashActions, e.position(), w, cx)
+                            },
+                        )),
                     ),
             )
+            .child(stash_pane_heading().child(format!(
+                "{}  ·  {}",
+                tr("变更文件", "Changed files"),
+                state.files.len()
+            )))
+            .child(
+                div()
+                    .h(px(height))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .child(files),
+            )
+            .child(
+                stash_pane_heading()
+                    .gap(px(7.))
+                    .when_some(part_and_path, |row, (part, path)| {
+                        row.child(elide(path).flex_1()).when(!compact, |r| {
+                            r.child(div().text_color(rgb(theme().muted)).child(part))
+                        })
+                    })
+                    .child(self.diff_mode_toggle("stash-diff-mode", cx)),
+            )
+            .child(if let Some(error) = &state.error {
+                workspace_empty(
+                    Icon::File,
+                    tr("无法读取补丁", "Could not load patch"),
+                    error.clone(),
+                )
+                .child(
+                    text_button("retry-stash-diff", tr("重试", "Retry"), false).on_click(
+                        cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx)),
+                    ),
+                )
+                .into_any_element()
+            } else {
+                diff
+            })
+    }
+
+    pub(super) fn stash_operation_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(entry) = self.workspace.stashes.selected.clone() else {
+            return vec![];
+        };
+        let mut items = Vec::new();
+        for (key, label, op) in [
+            (
+                "stash-pop",
+                tr("应用并移除…", "Apply & remove…"),
+                StashOperation::Pop,
+            ),
+            (
+                "stash-branch",
+                tr("恢复到新分支…", "Restore to new branch…"),
+                StashOperation::Branch,
+            ),
+            (
+                "stash-drop",
+                tr("删除此 Stash…", "Delete this stash…"),
+                StashOperation::Drop,
+            ),
+        ] {
+            if op == StashOperation::Drop {
+                items.push(menu_rule());
+            }
+            let expected = entry.clone();
+            items.push(menu_item(key, label, None, cx, move |v, _, w, cx| {
+                v.close_overlay(w, cx);
+                if v.stash_can_write() && v.workspace.stashes.selected.as_ref() == Some(&expected) {
+                    v.open_stash_review(op, w, cx);
+                }
+            }));
+        }
+        items
     }
 
     fn stash_files(&self, entry: &StashEntry, cx: &mut Context<Self>) -> AnyElement {
@@ -884,6 +920,18 @@ fn stash_option(id: &'static str, label: &'static str, checked: bool) -> Statefu
         .child(label)
 }
 
+fn stash_title(message: &str) -> (&str, &str) {
+    for prefix in ["On ", "WIP on "] {
+        if let Some((origin, title)) = message
+            .strip_prefix(prefix)
+            .and_then(|s| s.split_once(": "))
+            && !title.trim().is_empty()
+        {
+            return (title, origin);
+        }
+    }
+    (message, "")
+}
 fn stash_selector(entry: &StashEntry) -> String {
     format!("stash@{{{}}}", entry.index)
 }

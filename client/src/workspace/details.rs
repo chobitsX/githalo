@@ -467,7 +467,7 @@ impl Workspace {
             let result = project_files::read_file(&target.root, &path);
             let skip_gutter = matches!(
                 result,
-                Ok(ProjectFileContent::Binary { .. })
+                Ok(ProjectFileContent::Directory | ProjectFileContent::Binary { .. })
                     | Ok(ProjectFileContent::Text {
                         truncated: true,
                         ..
@@ -507,7 +507,7 @@ impl Workspace {
                 let result = project_files::read_file(&root, &path);
                 let skip_gutter = matches!(
                     result,
-                    Ok(ProjectFileContent::Binary { .. })
+                    Ok(ProjectFileContent::Directory | ProjectFileContent::Binary { .. })
                         | Ok(ProjectFileContent::Text {
                             truncated: true,
                             ..

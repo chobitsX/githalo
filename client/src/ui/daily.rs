@@ -13,7 +13,7 @@ use githalo::staging::{
 use githalo::workspace::{Action, DailyAction, Panel, RepoOpAction, ReviewKind, WorktreeId};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, ClipboardItem, Context, CursorStyle, Div, Entity, FontWeight,
+    AnyElement, ClipboardItem, Context, CursorStyle, Div, Entity, Focusable, FontWeight,
     ListHorizontalSizingBehavior, MouseButton, Pixels, Role, ScrollStrategy, Toggled,
     UniformListScrollHandle, Window, div, prelude::*, px, rems, rgb, uniform_list,
 };
@@ -202,15 +202,6 @@ enum CommitTreeRow {
         file_count: usize,
         state: CheckState,
     },
-    RepoHeader {
-        group: CommitGroupKind,
-        collapse_key: String,
-        expanded: bool,
-        repo_name: String,
-        branch: String,
-        file_count: usize,
-        state: CheckState,
-    },
     Directory {
         group: CommitGroupKind,
         collapse_key: String,
@@ -396,8 +387,6 @@ fn combine_check_state(total: usize, checked: usize, partial: usize) -> CheckSta
 
 fn build_commit_tree_rows(
     snapshot: &ChangesSnapshot,
-    repo_name: &str,
-    branch: &str,
     staging_view: bool,
     group_by_dir: bool,
     collapsed: &HashSet<String>,
@@ -475,25 +464,7 @@ fn build_commit_tree_rows(
             continue;
         }
 
-        let base_depth = if !staging_view {
-            let repo_key = format!("r:{group_key}");
-            let repo_expanded = !collapsed.contains(&repo_key);
-            rows.push(CommitTreeRow::RepoHeader {
-                group: kind,
-                collapse_key: repo_key,
-                expanded: repo_expanded,
-                repo_name: repo_name.to_owned(),
-                branch: branch.to_owned(),
-                file_count: total,
-                state,
-            });
-            if !repo_expanded {
-                continue;
-            }
-            2
-        } else {
-            1
-        };
+        let base_depth = 1;
 
         if group_by_dir {
             let mut root = DirNode::default();
@@ -531,11 +502,10 @@ fn collect_all_collapsible_keys(
     group_by_dir: bool,
 ) -> HashSet<String> {
     let empty = HashSet::new();
-    let rows = build_commit_tree_rows(snapshot, "", "", staging_view, group_by_dir, &empty);
+    let rows = build_commit_tree_rows(snapshot, staging_view, group_by_dir, &empty);
     rows.into_iter()
         .filter_map(|row| match row {
-            CommitTreeRow::Directory { collapse_key, .. }
-            | CommitTreeRow::RepoHeader { collapse_key, .. } => Some(collapse_key),
+            CommitTreeRow::Directory { collapse_key, .. } => Some(collapse_key),
             _ => None,
         })
         .collect()
@@ -564,8 +534,6 @@ struct CommitTreeCache {
     staging_view: bool,
     group_by_dir: bool,
     collapsed_version: u64,
-    repo_name: String,
-    branch: String,
     rows: Option<Rc<Vec<CommitTreeRow>>>,
 }
 
@@ -578,7 +546,6 @@ pub(super) struct DailyUi {
     last_commit: Option<u64>,
     amend: bool,
     selected_hunks: BTreeSet<usize>,
-    patch_active: bool,
     collapsed: HashSet<String>,
     collapsed_version: u64,
     tree_cache: std::cell::RefCell<CommitTreeCache>,
@@ -590,6 +557,7 @@ pub(super) struct DailyUi {
     local_undo_target: Option<(WorktreeTarget, PathBuf)>,
     local_undo_stack: Vec<Option<Vec<u8>>>,
     pub(super) draft_height: Pixels,
+    pub(super) compact_composer_open: bool,
     pub(super) draft_drag: Option<(Pixels, Pixels)>,
     pub(super) review_patch: Option<(u64, Rc<ParsedPatch>)>,
 }
@@ -626,7 +594,6 @@ impl Default for DailyUi {
             last_commit: None,
             amend: false,
             selected_hunks: BTreeSet::new(),
-            patch_active: false,
             collapsed: HashSet::new(),
             collapsed_version: 0,
             tree_cache: std::cell::RefCell::new(CommitTreeCache::default()),
@@ -638,6 +605,7 @@ impl Default for DailyUi {
             local_undo_target: None,
             local_undo_stack: Vec::new(),
             draft_height: px(DEFAULT_DRAFT_HEIGHT),
+            compact_composer_open: false,
             draft_drag: None,
             review_patch: None,
         }
@@ -824,9 +792,6 @@ impl DesktopView {
             }
         }
         let diff = self.workspace.daily.diff.as_ref();
-        if self.workspace.daily.selection.is_none() {
-            self.daily_ui.patch_active = false;
-        }
         let previous = self.daily_ui.patch.as_ref().map(|patch| &patch.diff);
         if !same_arc(previous, diff) {
             let same_file_and_side = match (previous, diff) {
@@ -982,23 +947,7 @@ impl DesktopView {
     }
 
     pub(super) fn commit_panel(&self, cx: &mut Context<Self>) -> Div {
-        let Some(draft) = self.draft() else {
-            return empty(tr(
-                "选择仓库后查看本地变更",
-                "Select a repository to view local changes",
-            ));
-        };
         let state = &self.workspace.daily;
-        let repo_row = self
-            .workspace
-            .selected
-            .and_then(|id| self.workspace.repo(id));
-        let repo_name = repo_row.map_or("", |r| r.name.as_str());
-        let branch_name = repo_row
-            .map(|r| r.branch.as_str())
-            .filter(|b| !b.is_empty())
-            .unwrap_or("HEAD");
-
         let selected_file_ref: Option<(DiffSide, &FileChange)> =
             state.selection.as_ref().and_then(|(side, path)| {
                 let snap = state.changes.as_ref()?;
@@ -1227,7 +1176,7 @@ impl DesktopView {
             });
 
         let changes = match &state.changes {
-            Some(snapshot) => self.working_files(snapshot, repo_name, branch_name, cx),
+            Some(snapshot) => self.working_files(snapshot, cx),
             None if state.changes_loading => {
                 empty(tr("正在读取工作区变更…", "Loading working changes…")).into_any_element()
             }
@@ -1236,6 +1185,129 @@ impl DesktopView {
             }
         };
 
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .px(px(12.))
+                    .pt(px(10.))
+                    .pb(px(3.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(tr("变更文件", "Changed files"))
+                    .child(
+                        text_button(
+                            "commit-group-mode",
+                            if self.commit_staging_view {
+                                tr("按暂存状态", "By stage")
+                            } else {
+                                tr("合并列表", "Combined list")
+                            },
+                            false,
+                        )
+                        .h(px(22.))
+                        .text_size(px(11.))
+                        .tooltip(tooltip(
+                            tr(
+                                "切换已暂存／未暂存与合并列表",
+                                "Switch between staged/unstaged and the combined list",
+                            )
+                            .to_owned(),
+                        ))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.commit_staging_view = !v.commit_staging_view;
+                            v.save_preferences();
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(toolbar)
+            .children(self.commit_panel_ongoing_banner(cx))
+            .child(changes)
+    }
+
+    pub(super) fn focus_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.daily_ui.compact_composer_open =
+            window.viewport_size().height < px(600. * self.ui_scale as f32 / 100.);
+        if let Some(draft) = self.draft() {
+            draft.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn changes_workspace(&self, height: Pixels, cx: &mut Context<Self>) -> Div {
+        let compact = height < px(600. * self.ui_scale as f32 / 100.);
+        let count = self
+            .workspace
+            .daily
+            .changes
+            .as_ref()
+            .map_or(0, |s| s.staged.len());
+        let scope = if is_zh() {
+            format!("已暂存 {count} 个文件")
+        } else {
+            format!("{count} staged")
+        };
+        let pane = div().flex().flex_col().flex_1().min_h_0().min_w_0();
+        if compact && self.daily_ui.compact_composer_open {
+            return pane
+                .child(
+                    workspace_header(tr("撰写提交", "Compose commit"), scope).child(
+                        text_button(
+                            "back-to-working-diff",
+                            tr("返回 Diff", "Back to diff"),
+                            false,
+                        )
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.daily_ui.compact_composer_open = false;
+                            v.focus.focus(w, cx);
+                            cx.notify();
+                        })),
+                    ),
+                )
+                .child(
+                    div()
+                        .id("compact-compose-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.commit_composer(cx)),
+                );
+        }
+        let pane = pane.child(self.working_patch(cx));
+        if compact {
+            pane.child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_t_1()
+                    .border_color(rgb(theme().border))
+                    .child(elide(scope).text_color(rgb(theme().muted)))
+                    .child(
+                        text_button("compose-commit", tr("写提交说明…", "Compose commit…"), true)
+                            .on_click(cx.listener(|v, _, w, cx| v.focus_commit_message(w, cx))),
+                    ),
+            )
+        } else {
+            pane.child(self.commit_composer(cx))
+        }
+    }
+
+    fn commit_composer(&self, cx: &mut Context<Self>) -> Div {
+        let Some(draft) = self.draft() else {
+            return div();
+        };
+        let state = &self.workspace.daily;
         let amend = self.daily_ui.amend;
         let head_oid = state
             .changes
@@ -1275,19 +1347,42 @@ impl DesktopView {
             tr("Amend 提交", "Amend Commit").to_owned()
         } else if staged_count > 0 {
             if is_zh() {
-                format!("提交 ({staged_count})")
+                format!("提交 {staged_count} 个文件")
             } else {
-                format!("Commit ({staged_count})")
+                format!("Commit {staged_count} file(s)")
             }
         } else {
             tr("提交", "Commit").to_owned()
         };
-        let commit_push_label = if amend {
-            tr("Amend 并推送…", "Amend & Push…")
+        let status = if state.changes_loading {
+            tr("正在读取变更…", "Reading changes…").to_owned()
+        } else if !self.daily_can_write() || self.has_ongoing_operation() {
+            tr(
+                "等待当前仓库操作完成",
+                "Waiting for the current repository operation",
+            )
+            .to_owned()
+        } else if !no_conflicts {
+            tr(
+                "先解决冲突，再提交更改",
+                "Resolve conflicts before committing",
+            )
+            .to_owned()
+        } else if staged_count == 0 && !amend {
+            tr(
+                "先暂存要提交的文件或变更块",
+                "Stage a file or hunk to commit",
+            )
+            .to_owned()
+        } else if !self.draft_ready(cx) {
+            tr("请填写提交说明", "Enter a commit message").to_owned()
+        } else if amend {
+            tr("将修改最近一次提交", "The last commit will be amended").to_owned()
+        } else if is_zh() {
+            format!("已暂存 {staged_count} 个文件")
         } else {
-            tr("提交并推送…", "Commit & Push…")
+            format!("{staged_count} staged")
         };
-
         // Resizable horizontal splitter between change tree and commit message box
         let splitter = div()
             .id("commit-draft-splitter")
@@ -1327,9 +1422,10 @@ impl DesktopView {
             .flex_col()
             .flex_shrink_0()
             .gap(px(6.))
-            .px(px(8.))
+            .px(rems(1.))
             .pt(px(4.))
-            .pb(px(8.))
+            .pb(px(10.))
+            .bg(rgb(theme().panel))
             .on_action(cx.listener(|view, _: &CommitNow, window, cx| {
                 view.trigger_primary_commit(false, window, cx);
             }))
@@ -1340,7 +1436,13 @@ impl DesktopView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr("提交说明", "Commit message")),
+                    )
+                    .child(div().flex_1())
                     .child(
                         div()
                             .id("toggle-amend")
@@ -1377,7 +1479,7 @@ impl DesktopView {
                                     }))
                             })
                             .child(check_indicator(amend && has_head))
-                            .child(tr("Amend", "Amend"))
+                            .child(tr("修改上次提交", "Amend last commit"))
                             .when(amend, |row| {
                                 row.when_some(head_oid.as_deref(), |r, oid| {
                                     let short = oid.get(..7).unwrap_or(oid).to_owned();
@@ -1396,7 +1498,6 @@ impl DesktopView {
                                 })
                             }),
                     )
-                    .child(div().flex_1())
                     .when(first_line_chars > 0, |row| {
                         row.child(
                             div()
@@ -1457,8 +1558,15 @@ impl DesktopView {
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        command_button("commit-staged", commit_btn_label, true, commit_enabled)
+                        elide(status.clone())
                             .flex_1()
+                            .text_color(rgb(theme().muted))
+                            .text_size(rems(0.76)),
+                    )
+                    .child(
+                        command_button("commit-staged", commit_btn_label, true, commit_enabled)
+                            .aria_description(status)
+                            .px(px(16.))
                             .when(commit_enabled, |button| {
                                 button.on_click(cx.listener(|view, _, window, cx| {
                                     view.trigger_primary_commit(false, window, cx);
@@ -1466,19 +1574,10 @@ impl DesktopView {
                             }),
                     )
                     .child(
-                        command_button("commit-and-push", commit_push_label, false, commit_enabled)
-                            .flex_1()
-                            .when(commit_enabled, |button| {
-                                button.on_click(cx.listener(|view, _, window, cx| {
-                                    view.trigger_primary_commit(true, window, cx);
-                                }))
-                            }),
-                    )
-                    .child(
                         icon_button(
                             "commit-options-gear",
-                            Icon::Settings,
-                            tr("提交选项", "Commit Options"),
+                            Icon::More,
+                            tr("更多提交操作与选项", "More commit actions and options"),
                         )
                         .size(px(26.))
                         .when(
@@ -1500,11 +1599,8 @@ impl DesktopView {
         div()
             .flex()
             .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(toolbar)
-            .children(self.commit_panel_ongoing_banner(cx))
-            .child(changes)
+            .flex_shrink_0()
+            .min_w_0()
             .child(splitter)
             .child(commit_box)
     }
@@ -1578,12 +1674,7 @@ impl DesktopView {
         Vec::new()
     }
 
-    fn cached_commit_tree_rows(
-        &self,
-        snapshot: &Arc<ChangesSnapshot>,
-        repo_name: &str,
-        branch: &str,
-    ) -> Rc<Vec<CommitTreeRow>> {
+    fn cached_commit_tree_rows(&self, snapshot: &Arc<ChangesSnapshot>) -> Rc<Vec<CommitTreeRow>> {
         let ptr = Arc::as_ptr(snapshot) as usize;
         {
             let cache = self.daily_ui.tree_cache.borrow();
@@ -1591,8 +1682,6 @@ impl DesktopView {
                 && cache.staging_view == self.commit_staging_view
                 && cache.group_by_dir == self.commit_group_by_dir
                 && cache.collapsed_version == self.daily_ui.collapsed_version
-                && cache.repo_name == repo_name
-                && cache.branch == branch
                 && let Some(rows) = &cache.rows
             {
                 return rows.clone();
@@ -1600,8 +1689,6 @@ impl DesktopView {
         }
         let rows = Rc::new(build_commit_tree_rows(
             snapshot,
-            repo_name,
-            branch,
             self.commit_staging_view,
             self.commit_group_by_dir,
             &self.daily_ui.collapsed,
@@ -1611,20 +1698,12 @@ impl DesktopView {
         cache.staging_view = self.commit_staging_view;
         cache.group_by_dir = self.commit_group_by_dir;
         cache.collapsed_version = self.daily_ui.collapsed_version;
-        cache.repo_name = repo_name.to_owned();
-        cache.branch = branch.to_owned();
         cache.rows = Some(rows.clone());
         rows
     }
 
-    fn working_files(
-        &self,
-        snapshot: &Arc<ChangesSnapshot>,
-        repo_name: &str,
-        branch: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let rows = self.cached_commit_tree_rows(snapshot, repo_name, branch);
+    fn working_files(&self, snapshot: &Arc<ChangesSnapshot>, cx: &mut Context<Self>) -> AnyElement {
+        let rows = self.cached_commit_tree_rows(snapshot);
         if rows.is_empty() {
             return empty(tr("工作区干净，暂无本地变更", "Working tree is clean"))
                 .into_any_element();
@@ -1791,104 +1870,6 @@ impl DesktopView {
                             }
                         }),
                     )
-                    .into_any_element()
-            }
-            CommitTreeRow::RepoHeader {
-                group,
-                collapse_key,
-                expanded,
-                repo_name,
-                branch,
-                file_count,
-                state,
-            } => {
-                let key = collapse_key.clone();
-                let snap_chk = snapshot.clone();
-                let group_kind = *group;
-                let st = *state;
-                let badge_color = if *group == CommitGroupKind::Unversioned {
-                    theme().untracked_fg
-                } else {
-                    theme().editor_git_modified
-                };
-                div()
-                    .id(("commit-repo-header", row_idx))
-                    .h(rems(1.625))
-                    .w_full()
-                    .min_w_0()
-                    .pl(px(16.))
-                    .pr(px(6.))
-                    .gap(px(5.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .hover(|s| s.bg(rgb(theme().hover)))
-                    .child(icon(
-                        if *expanded {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        theme().subtle,
-                    ))
-                    .child(
-                        div()
-                            .id(("commit-repo-chk", row_idx))
-                            .p(px(2.))
-                            .child(tri_check_indicator(st))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.stop_propagation();
-                                let paths = collect_group_paths(
-                                    &snap_chk,
-                                    view.commit_staging_view,
-                                    group_kind,
-                                    None,
-                                );
-                                view.toggle_paths_stage(snap_chk.clone(), paths, st, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .size(px(10.))
-                            .flex_shrink_0()
-                            .rounded(px(2.5))
-                            .bg(rgb(badge_color)),
-                    )
-                    .child(
-                        elide(repo_name.clone())
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(rems(0.8125))
-                            .text_color(rgb(theme().text)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(rems(0.72))
-                            .text_color(rgb(theme().subtle))
-                            .child(count_suffix(*file_count)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(px(110.))
-                            .px(px(5.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(rgb(theme().card))
-                            .border_1()
-                            .border_color(rgb(theme().border))
-                            .text_size(rems(0.7))
-                            .text_color(rgb(theme().muted))
-                            .child(elide(branch.clone())),
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        if !view.daily_ui.collapsed.remove(&key) {
-                            view.daily_ui.collapsed.insert(key.clone());
-                        }
-                        view.daily_ui.collapsed_version =
-                            view.daily_ui.collapsed_version.wrapping_add(1);
-                        cx.notify();
-                    }))
                     .into_any_element()
             }
             CommitTreeRow::Directory {
@@ -2083,6 +2064,18 @@ impl DesktopView {
                     .child(
                         div()
                             .id(("commit-file-chk", row_idx))
+                            .role(Role::CheckBox)
+                            .tab_index(0)
+                            .aria_label(format!(
+                                "{} {}",
+                                tr("暂存文件", "Stage file"),
+                                path_chk.display()
+                            ))
+                            .aria_toggled(match state {
+                                CheckState::Checked => Toggled::True,
+                                CheckState::Partial => Toggled::Mixed,
+                                CheckState::Unchecked => Toggled::False,
+                            })
                             .p(px(2.))
                             .child(tri_check_indicator(state))
                             .on_click(cx.listener(move |view, _, _, cx| {
@@ -2635,6 +2628,17 @@ impl DesktopView {
         let conv = self.commit_show_conventional;
         vec![
             menu_item(
+                "commit-and-push",
+                tr("提交并推送…", "Commit & Push…"),
+                None,
+                cx,
+                |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.trigger_primary_commit(true, window, cx);
+                },
+            ),
+            menu_rule(),
+            menu_item(
                 "co-review",
                 if review {
                     tr("✓ 提交前打开审阅确认弹窗", "✓ Review Diff Before Commit")
@@ -2718,24 +2722,46 @@ impl DesktopView {
     }
 
     pub(super) fn working_patch_available(&self) -> bool {
-        self.workspace.panel == Panel::Commit && self.workspace.daily.selection.is_some()
+        self.workspace.panel == Panel::Commit
     }
 
     pub(super) fn working_patch_open(&self) -> bool {
-        self.daily_ui.patch_active && self.working_patch_available()
+        self.task_workspace_active && self.working_patch_available()
     }
 
     pub(super) fn show_working_patch(&mut self, active: bool, cx: &mut Context<Self>) {
-        self.daily_ui.patch_active = active && self.working_patch_available();
+        self.task_workspace_active = active && self.working_patch_available();
         cx.notify();
     }
 
     pub(super) fn working_patch(&self, cx: &mut Context<Self>) -> Div {
         let Some((side, path)) = &self.workspace.daily.selection else {
-            return empty(tr(
-                "选择变更文件后查看 Diff",
-                "Select a changed file to inspect its Diff",
-            ));
+            let state = &self.workspace.daily;
+            return if state.changes_loading {
+                workspace_empty(
+                    Icon::Refresh,
+                    tr("正在读取工作区", "Reading working tree"),
+                    tr(
+                        "正在检查暂存区与本地文件。",
+                        "Checking the index and local files.",
+                    ),
+                )
+            } else if let Some(error) = &state.error {
+                workspace_empty(
+                    Icon::File,
+                    tr("无法读取更改", "Could not load changes"),
+                    error.clone(),
+                )
+            } else {
+                workspace_empty(
+                    Icon::File,
+                    tr("工作区没有待预览的改动", "No changes to preview"),
+                    tr(
+                        "修改项目文件后，可以在此审阅差异并暂存。",
+                        "Edit a project file to review and stage its changes here.",
+                    ),
+                )
+            };
         };
         let path = path.to_string_lossy().into_owned();
         let state = &self.workspace.daily;
@@ -2778,17 +2804,18 @@ impl DesktopView {
 
         let toolbar = div()
             .flex()
-            .h(px(39.))
+            .h(rems(2.35))
             .flex_shrink_0()
             .items_center()
             .gap(px(6.))
-            .px(px(8.))
+            .px(rems(1.))
             .border_b_1()
             .border_color(rgb(theme().border))
             .child(
                 command_button("working-diff-prev", "↑", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
+                    .aria_label(tr("上一处差异", "Previous difference"))
                     .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(|view, _, _, cx| {
@@ -2800,25 +2827,13 @@ impl DesktopView {
                 command_button("working-diff-next", "↓", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
+                    .aria_label(tr("下一处差异", "Next difference"))
                     .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(|view, _, _, cx| {
                             view.jump_working_diff_block(1, cx);
                         }))
                     }),
-            )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .text_color(rgb(theme().muted))
-                    .child(side_label(*side)),
-            )
-            .child(
-                div()
-                    .id("working-diff-path")
-                    .flex_1()
-                    .min_w_0()
-                    .child(elide(path_display)),
             )
             .children(diff_count_label.map(|lbl| {
                 div()
@@ -2856,7 +2871,7 @@ impl DesktopView {
                         }),
                 )
             })
-            .child(self.diff_mode_toggle("working-diff-mode", cx))
+            .child(div().flex_1())
             .children(patch.map(|patch| self.working_patch_commands(patch, cx)));
         let content = match patch {
             _ if state.diff_loading => {
@@ -2876,6 +2891,13 @@ impl DesktopView {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .child(
+                workspace_header(
+                    tr("工作区 Diff", "Working tree diff"),
+                    format!("{}  ·  {path_display}", side_label(*side)),
+                )
+                .child(self.diff_mode_toggle("working-diff-mode", cx)),
+            )
             .child(toolbar)
             .child(content)
     }
@@ -2902,13 +2924,6 @@ impl DesktopView {
         } else {
             format!("{update} {hunks} Hunks")
         };
-        let commit_label = if hunks == 0 {
-            tr("仅提交此文件…", "Commit File…").to_owned()
-        } else if is_zh() {
-            format!("仅提交 {hunks} 个块…")
-        } else {
-            format!("Commit {hunks} Hunks…")
-        };
         let conflicted = matches!(diff.file.kind, ChangeKind::Conflicted(_));
         if conflicted {
             let resolve_path = diff.file.path.clone();
@@ -2931,20 +2946,14 @@ impl DesktopView {
                     }),
                 );
         }
-        let commit_enabled = writable && self.draft_ready(cx) && !self.has_ongoing_operation();
         let update_diff = diff.clone();
-        let commit_diff = diff.clone();
-        let rollback_head = diff.head.clone();
-        let rollback_side = diff.side;
-        let rollback_file = diff.file.clone();
-        let shelve_path = diff.file.path.clone();
         div()
             .flex()
             .flex_shrink_0()
             .items_center()
             .gap(px(6.))
             .child(
-                command_button("update-index", index_label, false, writable).when(
+                command_button("update-index", index_label, true, writable).when(
                     writable,
                     |button| {
                         button.on_click(cx.listener(move |view, _, _, cx| {
@@ -2965,46 +2974,83 @@ impl DesktopView {
                 ),
             )
             .child(
-                command_button("commit-selection", commit_label, false, commit_enabled).when(
-                    commit_enabled,
-                    |button| {
-                        button.on_click(cx.listener(move |view, _, window, cx| {
-                            view.prepare_commit(Some(commit_diff.clone()), false, window, cx);
-                        }))
+                icon_button(
+                    "working-file-more",
+                    Icon::More,
+                    tr("更多文件操作", "More file actions"),
+                )
+                .on_click(cx.listener(
+                    |view, ev: &gpui::ClickEvent, window, cx| {
+                        view.open_menu(MenuKind::WorkingDiffActions, ev.position(), window, cx)
                     },
-                ),
+                )),
             )
-            .child(
-                command_button(
-                    "shelve-working-file",
-                    tr("搁置此文件…", "Shelve File…"),
-                    false,
-                    writable,
-                )
-                .when(writable, |button| {
-                    button.on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_shelve_dialog(vec![shelve_path.clone()], window, cx);
-                    }))
-                }),
-            )
-            .child(
-                danger_button(
-                    "rollback-working-file",
-                    tr("回滚改动…", "Rollback…"),
-                    writable,
-                )
-                .when(writable, |button| {
-                    button.on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_rollback_dialog(
-                            rollback_head.clone(),
-                            rollback_side,
-                            rollback_file.clone(),
-                            window,
-                            cx,
-                        );
-                    }))
-                }),
-            )
+    }
+
+    pub(super) fn working_diff_menu_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(patch) = &self.daily_ui.patch else {
+            return Vec::new();
+        };
+        let diff = patch.diff.clone();
+        let hunks = self.daily_ui.selected_hunks.len();
+        let label = if hunks == 0 {
+            tr("仅提交此文件…", "Commit only this file…").to_owned()
+        } else if is_zh() {
+            format!("仅提交选中的 {hunks} 个块…")
+        } else {
+            format!("Commit {hunks} selected hunks…")
+        };
+        let mut items = Vec::new();
+        if self.draft_ready(cx) && !self.has_ongoing_operation() && self.daily_can_write() {
+            let commit = diff.clone();
+            items.push(menu_item(
+                "commit-selection",
+                label,
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    if same_arc(view.workspace.daily.diff.as_ref(), Some(&commit)) {
+                        view.prepare_commit(Some(commit.clone()), false, window, cx);
+                    }
+                },
+            ));
+        }
+        let shelf = diff.clone();
+        items.push(menu_item(
+            "shelve-working-file",
+            tr("搁置此文件…", "Shelve this file…"),
+            None,
+            cx,
+            move |view, _, window, cx| {
+                view.close_overlay(window, cx);
+                if same_arc(view.workspace.daily.diff.as_ref(), Some(&shelf)) {
+                    view.open_shelve_dialog(vec![shelf.file.path.clone()], window, cx);
+                }
+            },
+        ));
+        items.push(menu_rule());
+        items.push(menu_item(
+            "rollback-working-file",
+            tr("丢弃此文件的改动…", "Discard changes to this file…"),
+            None,
+            cx,
+            move |view, _, window, cx| {
+                view.close_overlay(window, cx);
+                if same_arc(view.workspace.daily.diff.as_ref(), Some(&diff))
+                    && view.daily_can_write()
+                {
+                    view.open_rollback_dialog(
+                        diff.head.clone(),
+                        diff.side,
+                        diff.file.clone(),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        ));
+        items
     }
 
     fn working_diff_block_actions(

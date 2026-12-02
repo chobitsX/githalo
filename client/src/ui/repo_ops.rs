@@ -86,6 +86,8 @@ pub(super) struct ResolveConflictDialog {
     pub(super) target: WorktreeTarget,
     pub(super) path: PathBuf,
     pub(super) custom_mode: bool,
+    custom_seeded: bool,
+    show_base: bool,
     pub(super) custom_input: Entity<TextField>,
 }
 
@@ -2212,12 +2214,20 @@ impl DesktopView {
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };
-        let custom_input = cx.new(|cx| TextField::multiline("在此编辑最终合并文件内容…", cx));
+        let custom_input = cx
+            .new(|cx| TextField::multiline(tr("编辑最终合并结果…", "Edit the merge result…"), cx));
+        cx.subscribe(
+            &custom_input,
+            |_, _, _: &super::text_field::Changed, cx: &mut Context<Self>| cx.notify(),
+        )
+        .detach();
         self.open_confirmation(
             Dialog::ResolveConflict(ResolveConflictDialog {
                 target: target.clone(),
                 path: path.clone(),
                 custom_mode: false,
+                custom_seeded: false,
+                show_base: false,
                 custom_input,
             }),
             window,
@@ -2311,61 +2321,51 @@ impl DesktopView {
             Some(c) => {
                 let both_text = c.yours.as_ref().is_some_and(|s| !s.binary)
                     && c.theirs.as_ref().is_some_and(|s| !s.binary);
-                let any_text = c.yours.as_ref().is_some_and(|s| !s.binary)
-                    || c.theirs.as_ref().is_some_and(|s| !s.binary);
                 let c_yours = c.clone();
                 let c_theirs = c.clone();
                 let c_both_y = c.clone();
                 let c_both_t = c.clone();
                 let c_custom = c.clone();
                 let custom_input = dialog.custom_input.clone();
-                let seed_yours = c
-                    .yours
-                    .as_ref()
-                    .filter(|s| !s.binary)
-                    .map(|s| s.content.clone())
-                    .unwrap_or_default();
-                let seed_theirs = c
-                    .theirs
-                    .as_ref()
-                    .filter(|s| !s.binary)
-                    .map(|s| s.content.clone())
-                    .unwrap_or_default();
-                let seed_both = if seed_yours.is_empty() {
-                    seed_theirs.clone()
-                } else if seed_theirs.is_empty() {
-                    seed_yours.clone()
-                } else if seed_yours.ends_with('\n') {
-                    format!("{seed_yours}{seed_theirs}")
-                } else {
-                    format!("{seed_yours}\n{seed_theirs}")
-                };
-                let seed_toggle = seed_both.clone();
+                let can_edit = c.editable_working_copy().is_some();
+                let seed_conflict = c.clone();
                 let custom_mode = dialog.custom_mode;
-                let fill_yours = seed_yours.clone();
-                let fill_theirs = seed_theirs.clone();
-                let fill_both = seed_both;
-                let input_for_yours = custom_input.clone();
-                let input_for_theirs = custom_input.clone();
-                let input_for_both = custom_input.clone();
+                let remaining =
+                    githalo::conflict_ops::unresolved_blocks(custom_input.read(cx).text());
                 let input_for_save = custom_input.clone();
+                let base_label = if dialog.show_base {
+                    tr("收起共同基准", "Hide base")
+                } else {
+                    tr("查看共同基准", "Show base")
+                };
+                let base_controls = div().flex().items_center().gap(px(8.))
+                    .child(text_button("conflict-base", base_label, false).aria_expanded(dialog.show_base)
+                        .on_click(cx.listener(|view,_,_,cx| {
+                            if let Some(Overlay::Dialog(Dialog::ResolveConflict(dialog))) = &mut view.overlay {
+                                dialog.show_base = !dialog.show_base;
+                                cx.notify();
+                            }
+                        })))
+                    .when(!can_edit, |row| row.child(div().text_color(rgb(theme().warning)).child(
+                        tr("仅供预览。可采用一侧的完整文件，或外部编辑后暂存。", "Preview only. Accept a complete side, or edit externally and stage the file."))));
                 let body = div()
                     .flex()
                     .flex_col()
                     .gap(px(10.))
+                    .child(base_controls)
                     .child(
                         div()
                             .flex()
                             .gap(px(8.))
                             .min_w_0()
-                            .child(conflict_pane(
+                            .when(dialog.show_base, |r|r.child(conflict_pane(
                                 "conflict-pane-base",
-                                "共同基准（Base）",
+                                tr("共同基准（Base）","Common ancestor"),
                                 theme().subtle,
                                 theme().border,
                                 c.base.as_ref(),
                                 pane_h,
-                            ))
+                            )))
                             .child(conflict_pane(
                                 "conflict-pane-yours",
                                 &c.yours_label,
@@ -2383,7 +2383,7 @@ impl DesktopView {
                                 pane_h,
                             )),
                     )
-                    .when(custom_mode && any_text, |panel| {
+                    .when(custom_mode && can_edit, |panel| {
                         panel.child(
                             div()
                                 .flex()
@@ -2394,61 +2394,31 @@ impl DesktopView {
                                 .border_1()
                                 .border_color(rgb(theme().accent_border))
                                 .bg(rgb(theme().card))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(theme().link))
-                                                .child("手动合并结果编辑器"),
-                                        )
-                                        .child(div().flex_1())
-                                        .child(
-                                            text_button("fill-custom-yours", "填入本地", false)
-                                                .h(px(22.))
-                                                .text_size(px(11.))
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    let text = fill_yours.clone();
-                                                    input_for_yours
-                                                        .update(cx, |f, cx| f.set_text(text, cx));
-                                                })),
-                                        )
-                                        .child(
-                                            text_button("fill-custom-theirs", "填入传入", false)
-                                                .h(px(22.))
-                                                .text_size(px(11.))
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    let text = fill_theirs.clone();
-                                                    input_for_theirs
-                                                        .update(cx, |f, cx| f.set_text(text, cx));
-                                                })),
-                                        )
-                                        .child(
-                                            text_button("fill-custom-both", "填入双方", false)
-                                                .h(px(22.))
-                                                .text_size(px(11.))
-                                                .on_click(cx.listener(move |_, _, _, cx| {
-                                                    let text = fill_both.clone();
-                                                    input_for_both
-                                                        .update(cx, |f, cx| f.set_text(text, cx));
-                                                })),
-                                        ),
-                                )
+                                .child(div().flex().flex_wrap().items_center().gap(px(6.))
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(if is_zh(){format!("合并结果 · 剩余 {remaining} 处冲突")}else{format!("Merge result · {remaining} unresolved")}))
+                                    .child(div().flex_1())
+                                    .children([
+                                        ("block-current",tr("当前块用本地","Use current block"),githalo::conflict_ops::BlockChoice::Current),
+                                        ("block-incoming",tr("当前块用传入","Use incoming block"),githalo::conflict_ops::BlockChoice::Incoming),
+                                        ("block-both",tr("当前块保留双方","Keep both in block"),githalo::conflict_ops::BlockChoice::Both),
+                                    ].into_iter().map(|(id,label,choice)| {
+                                        let input=custom_input.clone();
+                                        command_button(id,label,false,remaining>0 && writable).when(remaining>0&&writable,|btn|btn.on_click(cx.listener(move |_, _, window, cx|{
+                                            let next=githalo::conflict_ops::choose_next_block(input.read(cx).text(),choice);
+                                            if let Some(next)=next {input.update(cx,|f,cx|f.replace_merge_result(next, window, cx));}
+                                        })))
+                                    })))
                                 .child(custom_input.clone())
                                 .child(
                                     div().flex().justify_end().child(
                                         command_button(
                                             "save-custom-conflict",
-                                            "保存自定义结果并暂存",
+                                            tr("保存结果并标记为已解决","Save result and mark resolved"),
                                             true,
-                                            writable,
+                                            writable && can_edit && remaining==0,
                                         )
                                         .when(
-                                            writable,
+                                            writable && can_edit && remaining==0,
                                             |btn| {
                                                 btn.on_click(cx.listener(
                                                     move |view, _, window, cx| {
@@ -2535,7 +2505,7 @@ impl DesktopView {
                                 row.child(
                                     command_button(
                                         "resolve-both-yours-first",
-                                        "保留双方（先本地）",
+                                        tr("保留双方（先本地）","Keep both (current first)"),
                                         false,
                                         writable,
                                     )
@@ -2555,7 +2525,7 @@ impl DesktopView {
                                 .child(
                                     command_button(
                                         "resolve-both-theirs-first",
-                                        "保留双方（先传入）",
+                                        tr("保留双方（先传入）","Keep both (incoming first)"),
                                         false,
                                         writable,
                                     )
@@ -2573,14 +2543,14 @@ impl DesktopView {
                                     }),
                                 )
                             })
-                            .when(any_text, |row| {
+                            .when(can_edit, |row| {
                                 row.child(
                                     command_button(
                                         "toggle-custom-conflict-editor",
                                         if custom_mode {
-                                            "收起编辑器"
+                                            tr("收起编辑器","Hide editor")
                                         } else {
-                                            "手动编辑结果…"
+                                            tr("手动编辑结果…","Edit merge result…")
                                         },
                                         false,
                                         writable,
@@ -2593,8 +2563,9 @@ impl DesktopView {
                                             {
                                                 d.custom_mode = !d.custom_mode;
                                                 if d.custom_mode {
-                                                    if d.custom_input.read(cx).text().is_empty() {
-                                                        let seed = seed_toggle.clone();
+                                                    if !d.custom_seeded {
+                                                        d.custom_seeded=true;
+                                                        let seed=seed_conflict.editable_working_copy().unwrap_or_default().to_owned();
                                                         d.custom_input.update(cx, |f, cx| {
                                                             f.set_text(seed, cx)
                                                         });
@@ -2654,7 +2625,7 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(dialog_heading("三方冲突解决"))
+                    .child(dialog_heading(tr("三方冲突解决", "Resolve conflict")))
                     .child(pill(
                         op_label,
                         theme().danger_bg,

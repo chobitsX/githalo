@@ -246,7 +246,7 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
     ]);
 
     let view_menu = Menu::new(tr("视图", "View")).items([
-        MenuItem::action(tr("命令面板…", "Command Palette…"), OpenCommandPalette),
+        MenuItem::action(tr("查找操作…", "Find an Action…"), OpenCommandPalette),
         MenuItem::separator(),
         MenuItem::action(tr("侧边栏", "Sidebar"), ToggleSidebar).checked(state.sidebar_visible),
         MenuItem::action(
@@ -715,17 +715,13 @@ impl DesktopView {
                 view.open_worktrees_dialog(target, window, cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &MenuOpenStash, window, cx| {
+        .on_action(cx.listener(|view, _: &MenuOpenStash, _, cx| {
             if view.overlay.is_some() {
                 return;
             }
             view.sidebar_visible = true;
             view.dispatch(Action::ShowPanel(Panel::Stash), cx);
-            if view.stash_snapshot().is_some() {
-                view.open_stash_save(window, cx);
-            } else if view.active_worktree().is_some() {
-                view.pending_open_stash_save = true;
-            }
+            view.pending_open_stash_save = view.active_worktree().is_some();
             view.refresh_app_menus(cx);
         }))
         .on_action(cx.listener(|view, _: &MenuOpenShelf, window, cx| {
@@ -882,7 +878,7 @@ impl DesktopView {
                 vec![
                     (
                         format!("⇧{m}P"),
-                        tr("打开命令与仓库跳转面板", "Open Command Palette"),
+                        tr("在更多操作中查找", "Search More Actions"),
                     ),
                     (format!("{m},"), tr("打开设置", "Open Settings")),
                     (format!("{m}O"), tr("添加本地仓库", "Add Local Repository")),

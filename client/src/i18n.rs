@@ -260,6 +260,8 @@ pub struct AppPreferences {
     pub last_update_check_epoch: u64,
     /// 用户主动选择「跳过此版本」的版本号（如 `0.8.1`）。
     pub skipped_update_version: String,
+    /// Most recently visited worktree IDs, newest first.
+    pub recent_repos: Vec<i64>,
     /// Custom drag-and-drop repository order per group (`0` = ungrouped, `> 0` = GroupId).
     pub group_repo_order: BTreeMap<i64, Vec<i64>>,
     /// Custom drag-and-drop nested child order per parent worktree ID (pinned ahead of alphabetical).
@@ -268,6 +270,7 @@ pub struct AppPreferences {
 
 /// Allowed UI zoom percentage presets (90% .. 130%).
 pub const UI_SCALE_PRESETS: [u16; 5] = [90, 100, 110, 120, 130];
+pub const RECENT_REPO_LIMIT: usize = 8;
 
 /// Clamp and snap a persisted or computed UI scale percentage into `[90, 130]`.
 pub fn normalize_ui_scale(raw: u16) -> u16 {
@@ -298,7 +301,7 @@ impl Default for AppPreferences {
             branches_click_mode: BranchClickMode::Filter,
             favorite_branches,
             commit_group_by_dir: true,
-            commit_staging_view: false,
+            commit_staging_view: true,
             commit_review_before: false,
             commit_sign_off: false,
             commit_no_verify: false,
@@ -309,6 +312,7 @@ impl Default for AppPreferences {
             auto_check_updates: true,
             last_update_check_epoch: 0,
             skipped_update_version: String::new(),
+            recent_repos: Vec::new(),
             group_repo_order: BTreeMap::new(),
             nested_repo_order: BTreeMap::new(),
         }
@@ -386,6 +390,10 @@ impl AppPreferences {
                 }
                 "markdown_show_toc" => prefs.markdown_show_toc = parse_bool(value),
                 "auto_check_updates" => prefs.auto_check_updates = parse_bool(value),
+                "recent_repos" => {
+                    prefs.recent_repos = parse_id_list(value);
+                    prefs.recent_repos.truncate(RECENT_REPO_LIMIT);
+                }
                 "last_update_check_epoch" => {
                     if let Ok(ts) = value.trim().parse::<u64>() {
                         prefs.last_update_check_epoch = ts;
@@ -463,6 +471,15 @@ impl AppPreferences {
             self.last_update_check_epoch,
             self.skipped_update_version,
         );
+        if !self.recent_repos.is_empty() {
+            let ids = self
+                .recent_repos
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            content.push_str(&format!("recent_repos={ids}\n"));
+        }
         for (&group_key, ids) in &self.group_repo_order {
             if !ids.is_empty() {
                 let joined = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
@@ -562,6 +579,7 @@ mod tests {
             auto_check_updates: false,
             last_update_check_epoch: 1_795_740_000,
             skipped_update_version: "0.8.1".to_owned(),
+            recent_repos: vec![12, 8, 3],
             group_repo_order,
             nested_repo_order,
         };
