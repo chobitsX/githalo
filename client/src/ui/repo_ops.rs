@@ -7,7 +7,9 @@ use githalo::conflict_ops::{ConflictSide, ConflictStrategy};
 use githalo::history_ops::{ResetMode, RevertOptions, RevertStatus};
 use githalo::i18n::{is_zh, tr};
 use githalo::merge_ops::{MergeMode, MergeRelation, MergeStatus};
-use githalo::staging::{ChangeKind, ChangesHead, DiffSide, FileChange};
+use githalo::staging::{
+    ChangeKind, ChangesHead, ChangesSnapshot, CommitOptions, CommitScope, DiffSide, FileChange,
+};
 use githalo::workspace::{Action, Panel, RepoOpAction, RepoOpPreview};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -99,9 +101,13 @@ pub(super) struct RollbackDialog {
 
 pub(super) struct AmendDialog {
     pub(super) target: WorktreeTarget,
+    pub(super) snapshot: Arc<ChangesSnapshot>,
     pub(super) head: ChangesHead,
     pub(super) head_oid: String,
+    pub(super) scope: CommitScope,
+    pub(super) scope_summary: String,
     pub(super) message: String,
+    pub(super) options: CommitOptions,
 }
 
 impl DesktopView {
@@ -2271,11 +2277,16 @@ impl DesktopView {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn open_amend_dialog(
         &mut self,
+        snapshot: Arc<ChangesSnapshot>,
         head: ChangesHead,
         head_oid: String,
+        scope: CommitScope,
+        scope_summary: String,
         message: String,
+        options: CommitOptions,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2288,9 +2299,13 @@ impl DesktopView {
         self.open_confirmation(
             Dialog::AmendCommit(AmendDialog {
                 target,
+                snapshot,
                 head,
                 head_oid,
+                scope,
+                scope_summary,
                 message,
+                options,
             }),
             window,
             cx,
@@ -2750,7 +2765,7 @@ impl DesktopView {
                     ChangeKind::Renamed => ("R", theme().remote_text),
                     ChangeKind::Copied => ("C", theme().remote_text),
                     ChangeKind::TypeChanged => ("T", theme().warning),
-                    ChangeKind::Untracked => ("?", theme().untracked_fg),
+                    ChangeKind::Untracked => ("U", theme().untracked_fg),
                     ChangeKind::Conflicted(_) => ("!", theme().error),
                 };
                 let side_tag = match side {
@@ -2893,8 +2908,11 @@ impl DesktopView {
     pub(super) fn amend_dialog(&self, dialog: &AmendDialog, cx: &mut Context<Self>) -> Div {
         let enabled = self.can_start_repo_op() && self.active_worktree() == Some(&dialog.target);
         let target = dialog.target.clone();
+        let snapshot = dialog.snapshot.clone();
         let head_oid = dialog.head_oid.clone();
+        let scope = dialog.scope.clone();
         let message = dialog.message.clone();
+        let options = dialog.options;
         let branch = branch_label(
             dialog.head.branch_ref.as_deref(),
             dialog.head.oid.as_deref(),
@@ -2903,7 +2921,10 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading("确认 Amend（修改最近提交）"))
+            .child(dialog_heading(tr(
+                "确认 Amend（修改最近提交）",
+                "Confirm Amend Commit",
+            )))
             .child(review_detail(
                 tr("仓库", "Repository"),
                 dialog.target.root.display().to_string(),
@@ -2919,47 +2940,60 @@ impl DesktopView {
                             .flex_shrink_0()
                             .text_color(rgb(theme().muted))
                             .font_weight(FontWeight::MEDIUM)
-                            .child("目标分支"),
+                            .child(tr("目标分支", "Target branch")),
                     )
                     .child(pill(branch, theme().accent_bg, theme().accent_border, theme().link))
                     .child(
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(theme().subtle))
-                            .child(format!("原 HEAD {}", short_oid(&dialog.head_oid))),
+                            .child(format!(
+                                "{} {}",
+                                tr("原 HEAD", "Previous HEAD"),
+                                short_oid(&dialog.head_oid)
+                            )),
                     ),
             )
-            .child(review_detail("提交说明", dialog.message.clone()))
-            .child(div().text_size(px(11.5)).text_color(rgb(theme().muted)).child(
-                "Amend 会用当前已暂存内容与新提交说明替换最近一次提交（会改写本地提交 ID）。",
+            .child(review_detail(
+                tr("纳入变更", "Included changes"),
+                dialog.scope_summary.clone(),
             ))
+            .child(review_detail(
+                tr("提交说明", "Commit message"),
+                dialog.message.clone(),
+            ))
+            .child(div().text_size(px(11.5)).text_color(rgb(theme().muted)).child(tr(
+                "Amend 会用上述纳入变更与新提交说明替换最近一次提交（会改写本地提交 ID），未选中的已暂存内容会保留在暂存区。",
+                "Amend replaces the last commit with the included changes and message (rewriting commit ID). Unselected staged changes remain in the index.",
+            )))
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .items_center()
                     .gap(px(8.))
-                    .child(text_button("cancel-amend", "取消", false).on_click(
+                    .child(text_button("cancel-amend", tr("取消", "Cancel"), false).on_click(
                         cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                     ))
                     .child(
-                        command_button("confirm-amend", "确认 Amend", true, enabled).when(
-                            enabled,
-                            |btn| {
+                        command_button("confirm-amend", tr("确认 Amend", "Amend Commit"), true, enabled)
+                            .when(enabled, |btn| {
                                 btn.on_click(cx.listener(move |view, _, window, cx| {
                                     view.close_overlay(window, cx);
                                     view.clear_amend_flag();
                                     view.dispatch_repo_op(
                                         RepoOpAction::AmendCommit {
                                             target: target.clone(),
+                                            snapshot: snapshot.clone(),
                                             head_oid: head_oid.clone(),
+                                            scope: scope.clone(),
                                             message: message.clone(),
+                                            options,
                                         },
                                         cx,
                                     );
                                 }))
-                            },
-                        ),
+                            }),
                     ),
             )
     }

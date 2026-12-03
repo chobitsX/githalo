@@ -1,12 +1,12 @@
 use super::{
     ChangeDiff, ChangeKind, ChangesHead, ChangesSnapshot, DiffSide, Entries, Entry, FileChange,
-    Repo, STALE_CHECKOUT, STALE_INDEX, check_changed_paths, check_head, checked, checked_input,
-    command_error, io_error, line, nul_records, object_id, os_bytes, patch, path_bytes, run,
-    single_entry,
+    Repo, STALE_CHECKOUT, STALE_DIFF, STALE_INDEX, check_changed_paths, check_head, checked,
+    checked_input, command_error, io_error, line, nul_records, object_id, os_bytes, patch,
+    path_bytes, run, single_entry,
 };
 use crate::worktree::WorktreeTarget;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -22,6 +22,12 @@ pub struct CommitOptions {
 pub enum CommitScope {
     AllStaged,
     Selected(Vec<CommitSelection>),
+    CheckedPaths {
+        /// 本次提交包含工作区最新完整内容（覆盖未跟踪、未暂存修改/删除、已暂存+工作区再修改、已暂存重命名等）
+        include_full: Vec<PathBuf>,
+        /// 仅提交当前 Git Index 中已暂存的变更（用于合并列表中半选 Partial 状态的文件）
+        include_staged_only: Vec<PathBuf>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -99,8 +105,83 @@ pub fn quick_commit_staged(
     message: &str,
     options: CommitOptions,
 ) -> Result<String, String> {
-    let preview = prepare_commit(worktree, snapshot, CommitScope::AllStaged)?;
+    quick_commit_scope(worktree, snapshot, CommitScope::AllStaged, message, options)
+}
+
+/// 按指定提交范围原子提交工作区变更（支持全量已暂存、差异块或合并列表勾选路径）。
+pub fn quick_commit_scope(
+    worktree: &WorktreeTarget,
+    snapshot: &ChangesSnapshot,
+    scope: CommitScope,
+    message: &str,
+    options: CommitOptions,
+) -> Result<String, String> {
+    let preview = prepare_commit(worktree, snapshot, scope)?;
     commit_with_options(worktree, &preview, message, options)
+}
+
+/// 使用指定提交范围原子 Amend 最近一次提交，同时保留未勾选的原有暂存区内容。
+pub fn amend_with_scope(
+    worktree: &WorktreeTarget,
+    snapshot: &ChangesSnapshot,
+    expected_head_oid: &str,
+    scope: CommitScope,
+    message: &str,
+    options: CommitOptions,
+) -> Result<String, String> {
+    if message.trim().is_empty() || message.contains('\0') {
+        return Err("请输入有效的提交信息".into());
+    }
+    if snapshot.head.oid.as_deref() != Some(expected_head_oid) {
+        return Err(STALE_CHECKOUT.into());
+    }
+    let repo = Repo::open(worktree)?;
+    if worktree != &snapshot.worktree {
+        return Err(STALE_CHECKOUT.into());
+    }
+    repo.verify_identity(&snapshot.identity)?;
+    let mut lock = repo.lock_index()?;
+    repo.ensure_ordinary_commit()?;
+    let scratch = repo.scratch()?;
+    let plan = repo.amend_plan(scratch.path(), snapshot, &scope)?;
+    lock.prepare(&plan.remaining)?;
+    repo.verify_current(&snapshot.head)?;
+
+    let mut command = repo.command(Some(&plan.commit_index));
+    command.args(["commit", "--amend", "--file=-"]);
+    if options.sign_off {
+        command.arg("--signoff");
+    }
+    if options.no_verify {
+        command.arg("--no-verify");
+    }
+    checked_input(&mut command, message.as_bytes(), "Amend 提交失败")?;
+
+    let updated_head = repo.head()?;
+    let Some(oid) = updated_head
+        .oid
+        .clone()
+        .filter(|_| updated_head.branch_ref == snapshot.head.branch_ref)
+    else {
+        let kept = scratch.keep();
+        return Err(format!(
+            "Amend 提交结果待核对，请刷新后检查 HEAD。已保留恢复数据 {}",
+            kept.display()
+        ));
+    };
+
+    let publication = repo
+        .verify_current(&updated_head)
+        .and_then(|()| lock.refresh(&plan.remaining))
+        .and_then(|()| lock.publish());
+    if let Err(error) = publication {
+        let _ = scratch.keep();
+        return Err(format!(
+            "Amend 提交 {oid} 已创建，实际暂存区更新失败。保留待恢复索引 {}（{error}）",
+            plan.remaining.display()
+        ));
+    }
+    Ok(oid)
 }
 
 pub fn commit_with_options(
@@ -217,6 +298,25 @@ impl Repo<'_> {
         snapshot: &ChangesSnapshot,
         scope: &CommitScope,
     ) -> Result<CommitPlan, String> {
+        self.commit_plan_with_mode(scratch, snapshot, scope, false)
+    }
+
+    fn amend_plan(
+        &self,
+        scratch: &Path,
+        snapshot: &ChangesSnapshot,
+        scope: &CommitScope,
+    ) -> Result<CommitPlan, String> {
+        self.commit_plan_with_mode(scratch, snapshot, scope, true)
+    }
+
+    fn commit_plan_with_mode(
+        &self,
+        scratch: &Path,
+        snapshot: &ChangesSnapshot,
+        scope: &CommitScope,
+        allow_empty: bool,
+    ) -> Result<CommitPlan, String> {
         let baseline = scratch.join("baseline");
         self.copy_index(&baseline)?;
         let current = self.changes(Some(&baseline))?;
@@ -243,9 +343,137 @@ impl Repo<'_> {
             CommitScope::Selected(selections) => {
                 self.selected_plan(scratch, &baseline, &current, original, selections)?
             }
+            CommitScope::CheckedPaths {
+                include_full,
+                include_staged_only,
+            } => self.checked_paths_plan(
+                scratch,
+                &baseline,
+                &current,
+                original,
+                include_full,
+                include_staged_only,
+                allow_empty,
+            )?,
         };
         self.check_head(&snapshot.head)?;
         Ok(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn checked_paths_plan(
+        &self,
+        scratch: &Path,
+        baseline: &Path,
+        current: &ChangesSnapshot,
+        original: Entries,
+        include_full: &[PathBuf],
+        include_staged_only: &[PathBuf],
+        allow_empty: bool,
+    ) -> Result<CommitPlan, String> {
+        let full_set: BTreeSet<&Path> = include_full.iter().map(PathBuf::as_path).collect();
+        let staged_only_set: BTreeSet<&Path> =
+            include_staged_only.iter().map(PathBuf::as_path).collect();
+        if full_set.iter().any(|path| staged_only_set.contains(path)) {
+            return Err("同一文件不能同时全量提交与局部提交".into());
+        }
+        if !allow_empty && full_set.is_empty() && staged_only_set.is_empty() {
+            return Err("请选择要提交的文件".into());
+        }
+
+        let staged_map: BTreeMap<&Path, &FileChange> = current
+            .staged
+            .iter()
+            .map(|file| (file.path.as_path(), file))
+            .collect();
+        let unstaged_map: BTreeMap<&Path, &FileChange> = current
+            .unstaged
+            .iter()
+            .map(|file| (file.path.as_path(), file))
+            .collect();
+
+        for &path in &staged_only_set {
+            let Some(file) = staged_map.get(path) else {
+                return Err(STALE_INDEX.into());
+            };
+            if matches!(file.kind, ChangeKind::Conflicted(_))
+                || unstaged_map
+                    .get(path)
+                    .is_some_and(|u| matches!(u.kind, ChangeKind::Conflicted(_)))
+            {
+                return Err("请先解决文件冲突".into());
+            }
+        }
+        for &path in &full_set {
+            let staged_hit = staged_map.get(path);
+            let unstaged_hit = unstaged_map.get(path);
+            if staged_hit.is_none() && unstaged_hit.is_none() {
+                return Err(STALE_DIFF.into());
+            }
+            if staged_hit.is_some_and(|f| matches!(f.kind, ChangeKind::Conflicted(_)))
+                || unstaged_hit.is_some_and(|f| matches!(f.kind, ChangeKind::Conflicted(_)))
+            {
+                return Err("请先解决文件冲突".into());
+            }
+        }
+
+        let commit_index = scratch.join("commit-index");
+        self.read_tree(&commit_index, current.head.oid.as_deref())?;
+        let remaining = scratch.join("remaining-index");
+        if baseline.exists() {
+            fs::copy(baseline, &remaining).map_err(io_error)?;
+        } else {
+            self.read_tree(&remaining, None)?;
+        }
+
+        if full_set.is_empty() && staged_only_set.is_empty() {
+            return Ok(CommitPlan {
+                tree: self.write_tree(&commit_index)?,
+                commit_index,
+                remaining,
+                remaining_entries: original.clone(),
+                original,
+            });
+        }
+
+        let mut staged_copy_paths: BTreeSet<&Path> = BTreeSet::new();
+        let mut committed_op_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        for &path in staged_only_set.iter().chain(full_set.iter()) {
+            if let Some(staged_file) = staged_map.get(path) {
+                for op_path in staged_file.operation_paths() {
+                    staged_copy_paths.insert(op_path);
+                    committed_op_paths.insert(op_path.to_path_buf());
+                }
+            }
+        }
+        self.set_paths(&commit_index, &original, &staged_copy_paths)?;
+
+        let mut unstaged_files: Vec<&FileChange> = full_set
+            .iter()
+            .filter_map(|path| unstaged_map.get(path).copied())
+            .collect();
+        // 先执行删除以腾出路径空间，防止工作区文件与目录互相替换时产生索引冲突
+        unstaged_files.sort_by_key(|file| !matches!(file.kind, ChangeKind::Deleted));
+        for file in unstaged_files {
+            self.stage_file(&commit_index, file)?;
+            for op_path in file.operation_paths() {
+                committed_op_paths.insert(op_path.to_path_buf());
+            }
+        }
+
+        let commit_entries = self.entries(Some(&commit_index))?;
+        let committed_refs: BTreeSet<&Path> =
+            committed_op_paths.iter().map(PathBuf::as_path).collect();
+        self.set_paths(&remaining, &commit_entries, &committed_refs)?;
+        let remaining_entries = self.entries(Some(&remaining))?;
+
+        Ok(CommitPlan {
+            tree: self.write_tree(&commit_index)?,
+            commit_index,
+            remaining,
+            original,
+            remaining_entries,
+        })
     }
 
     fn selected_plan(

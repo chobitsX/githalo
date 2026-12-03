@@ -1193,3 +1193,294 @@ fn stage_single_block_for_unstaged_deleted_file_removes_index_entry_instead_of_w
         after.unstaged
     );
 }
+
+#[test]
+fn checked_paths_commits_only_selected_untracked_files_without_polluting_other_files() {
+    let fixture = Fixture::empty("sha1");
+    fixture.seed(&[("tracked.txt", "v1\n")]);
+    fixture.write("tracked.txt", "v2\n");
+    fixture.write("picked.md", "# release\n");
+    fixture.write("other-untracked.md", "keep untracked\n");
+
+    let snap = fixture.changes();
+    assert!(snap.staged.is_empty());
+
+    let oid = staging::quick_commit_scope(
+        &fixture.target,
+        &snap,
+        CommitScope::CheckedPaths {
+            include_full: vec![PathBuf::from("picked.md")],
+            include_staged_only: Vec::new(),
+        },
+        "feat: commit only picked untracked file",
+        staging::CommitOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(fixture.git(&["show", "HEAD:picked.md"]), "# release\n");
+    assert_eq!(fixture.git(&["show", "HEAD:tracked.txt"]), "v1\n");
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%s", &oid]).trim(),
+        "feat: commit only picked untracked file"
+    );
+    // 真实暂存区依然无任何多余暂存项
+    assert_eq!(fixture.git(&["diff", "--cached", "--name-only"]), "");
+    let after = fixture.changes();
+    assert!(after.staged.is_empty());
+    assert!(
+        after
+            .unstaged
+            .iter()
+            .any(|f| f.path == Path::new("tracked.txt") && f.kind == ChangeKind::Modified)
+    );
+    assert!(
+        after
+            .unstaged
+            .iter()
+            .any(|f| f.path == Path::new("other-untracked.md") && f.kind == ChangeKind::Untracked)
+    );
+    assert!(
+        !after
+            .unstaged
+            .iter()
+            .any(|f| f.path == Path::new("picked.md"))
+    );
+}
+
+#[test]
+fn checked_paths_commits_mixed_full_partial_and_preserves_excluded_staged_entries() {
+    let fixture = Fixture::empty("sha256");
+    let baseline = text_file(&[]);
+    fixture.seed(&[
+        ("partial.txt", &baseline),
+        ("excluded-staged.txt", "v1\n"),
+        ("modified.txt", "old\n"),
+    ]);
+
+    // 1. partial.txt 半选（仅前段改动进 staged，后段改动留在 unstaged）
+    let staged_partial = baseline.replace("line 05\n", "staged chunk\n");
+    fixture.write("partial.txt", &staged_partial);
+    fixture.git(&["add", "partial.txt"]);
+    let working_partial = staged_partial.replace("line 40\n", "unstaged chunk\n");
+    fixture.write("partial.txt", &working_partial);
+
+    // 2. excluded-staged.txt 已在真实 Index 暂存，但在 UI 被用户取消勾选
+    fixture.write("excluded-staged.txt", "must stay staged\n");
+    fixture.git(&["add", "excluded-staged.txt"]);
+
+    // 3. modified.txt 未暂存修改 & untracked.md 未跟踪文件（均勾选为 full）
+    fixture.write("modified.txt", "new\n");
+    fixture.write("untracked.md", "doc content\n");
+
+    let snap = fixture.changes();
+    let preview = staging::prepare_commit(
+        &fixture.target,
+        &snap,
+        CommitScope::CheckedPaths {
+            include_full: vec![PathBuf::from("modified.txt"), PathBuf::from("untracked.md")],
+            include_staged_only: vec![PathBuf::from("partial.txt")],
+        },
+    )
+    .unwrap();
+    let committed_names: Vec<_> = preview
+        .files
+        .iter()
+        .map(|f| f.path.to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        committed_names,
+        vec!["modified.txt", "partial.txt", "untracked.md"]
+    );
+
+    staging::commit(&fixture.target, &preview, "mixed checked commit").unwrap();
+
+    // 验证新提交包含预期内容
+    assert_eq!(fixture.git(&["show", "HEAD:modified.txt"]), "new\n");
+    assert_eq!(fixture.git(&["show", "HEAD:untracked.md"]), "doc content\n");
+    assert_eq!(fixture.git(&["show", "HEAD:partial.txt"]), staged_partial);
+    assert_eq!(fixture.git(&["show", "HEAD:excluded-staged.txt"]), "v1\n");
+
+    // 验证被排除的已暂存文件完好保留在 Index；partial.txt 的未暂存改动完好留在工作区
+    assert_eq!(
+        fixture.git(&["diff", "--cached", "--name-only"]).trim(),
+        "excluded-staged.txt"
+    );
+    assert_eq!(
+        fixture.git(&["show", ":excluded-staged.txt"]),
+        "must stay staged\n"
+    );
+    assert_eq!(fixture.read("partial.txt"), working_partial.as_bytes());
+    let after = fixture.changes();
+    assert_eq!(after.staged.len(), 1);
+    assert_eq!(after.staged[0].path, Path::new("excluded-staged.txt"));
+    assert_eq!(after.unstaged.len(), 1);
+    assert_eq!(after.unstaged[0].path, Path::new("partial.txt"));
+}
+
+#[test]
+fn checked_paths_supports_initial_unborn_branch_commit_without_index() {
+    let fixture = Fixture::empty("sha1");
+    fixture.write("README.md", "# first\n");
+    fixture.write("draft.txt", "leave untracked\n");
+    assert!(!fixture.target.root.join(".git/index").exists());
+
+    let snap = fixture.changes();
+    let oid = staging::quick_commit_scope(
+        &fixture.target,
+        &snap,
+        CommitScope::CheckedPaths {
+            include_full: vec![PathBuf::from("README.md")],
+            include_staged_only: Vec::new(),
+        },
+        "chore: initial commit",
+        staging::CommitOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), oid);
+    assert_eq!(fixture.git(&["show", "HEAD:README.md"]), "# first\n");
+    assert_eq!(
+        fixture.git(&["status", "--porcelain"]).trim(),
+        "?? draft.txt"
+    );
+}
+
+#[test]
+fn checked_paths_handles_staged_rename_with_edits_and_staged_delete_recreate() {
+    let fixture = Fixture::empty("sha1");
+    fixture.seed(&[
+        ("old_name.txt", "body line 1\n"),
+        ("recreate.txt", "before delete\n"),
+    ]);
+
+    // 1. 已暂存重命名 old_name.txt -> new_name.txt 且工作区继续编辑 new_name.txt
+    fixture.git(&["mv", "old_name.txt", "new_name.txt"]);
+    fixture.write("new_name.txt", "body line 1\nedited in worktree\n");
+
+    // 2. 已暂存删除 recreate.txt 后工作区又创建同名新文件
+    fixture.git(&["rm", "recreate.txt"]);
+    fixture.write("recreate.txt", "recreated untracked body\n");
+
+    // 先测试全量勾选 new_name.txt 与 recreate.txt
+    let snap = fixture.changes();
+    staging::quick_commit_scope(
+        &fixture.target,
+        &snap,
+        CommitScope::CheckedPaths {
+            include_full: vec![PathBuf::from("new_name.txt"), PathBuf::from("recreate.txt")],
+            include_staged_only: Vec::new(),
+        },
+        "commit rename+edit and recreate",
+        staging::CommitOptions::default(),
+    )
+    .unwrap();
+
+    assert!(
+        !fixture
+            .git(&["ls-tree", "-r", "--name-only", "HEAD"])
+            .lines()
+            .any(|l| l == "old_name.txt")
+    );
+    assert_eq!(
+        fixture.git(&["show", "HEAD:new_name.txt"]),
+        "body line 1\nedited in worktree\n"
+    );
+    assert_eq!(
+        fixture.git(&["show", "HEAD:recreate.txt"]),
+        "recreated untracked body\n"
+    );
+    assert_eq!(fixture.git(&["status", "--porcelain"]), "");
+}
+
+#[test]
+fn checked_paths_rejects_worktree_modification_after_prepare_commit() {
+    let fixture = Fixture::empty("sha1");
+    fixture.seed(&[("tracked.txt", "v1\n")]);
+    fixture.write("new.txt", "before review edit\n");
+
+    let snap = fixture.changes();
+    let preview = staging::prepare_commit(
+        &fixture.target,
+        &snap,
+        CommitScope::CheckedPaths {
+            include_full: vec![PathBuf::from("new.txt")],
+            include_staged_only: Vec::new(),
+        },
+    )
+    .unwrap();
+
+    // 审阅弹窗打开期间，外部修改了工作区文件内容
+    fixture.write("new.txt", "mutated during review\n");
+    let head_before = fixture.git(&["rev-parse", "HEAD"]);
+    let err = staging::commit(&fixture.target, &preview, "stale preview").unwrap_err();
+    assert!(!err.is_empty());
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head_before);
+    assert!(fixture.changes().staged.is_empty());
+}
+
+#[test]
+fn amend_with_scope_merges_checked_files_or_updates_message_preserving_excluded_index() {
+    let fixture = Fixture::empty("sha1");
+    let first = fixture.seed(&[("base.txt", "v1\n"), ("keep.txt", "k1\n")]);
+    fixture.write("second.txt", "from second commit\n");
+    fixture.git(&["add", "second.txt"]);
+    fixture.git(&["commit", "-qm", "second commit"]);
+    let second_head = fixture.git(&["rev-parse", "HEAD"]).trim().to_owned();
+
+    // keep.txt 已在真实 Index 中暂存（被排除），extra.md 是未跟踪勾选文件，base.txt 是工作区修改
+    fixture.write("keep.txt", "k2-staged\n");
+    fixture.git(&["add", "keep.txt"]);
+    fixture.write("base.txt", "v2-worktree\n");
+    fixture.write("extra.md", "amended note\n");
+
+    let snap = fixture.changes();
+    let amended_oid = staging::amend_with_scope(
+        &fixture.target,
+        &snap,
+        &second_head,
+        CommitScope::CheckedPaths {
+            include_full: vec![PathBuf::from("base.txt"), PathBuf::from("extra.md")],
+            include_staged_only: Vec::new(),
+        },
+        "feat: amended with checked files",
+        staging::CommitOptions::default(),
+    )
+    .unwrap();
+
+    assert_ne!(amended_oid, second_head);
+    assert_eq!(fixture.git(&["rev-parse", "HEAD^"]).trim(), first.trim());
+    assert_eq!(fixture.git(&["show", "HEAD:base.txt"]), "v2-worktree\n");
+    assert_eq!(fixture.git(&["show", "HEAD:extra.md"]), "amended note\n");
+    assert_eq!(fixture.git(&["show", "HEAD:keep.txt"]), "k1\n");
+    // keep.txt 仍在真实暂存区
+    assert_eq!(
+        fixture.git(&["diff", "--cached", "--name-only"]).trim(),
+        "keep.txt"
+    );
+    assert_eq!(fixture.git(&["show", ":keep.txt"]), "k2-staged\n");
+
+    // 再次仅修改上次提交说明（空勾选），应保留 keep.txt 的暂存状态不丢
+    let snap2 = fixture.changes();
+    let reamended_oid = staging::amend_with_scope(
+        &fixture.target,
+        &snap2,
+        &amended_oid,
+        CommitScope::CheckedPaths {
+            include_full: Vec::new(),
+            include_staged_only: Vec::new(),
+        },
+        "feat: edited message only",
+        staging::CommitOptions::default(),
+    )
+    .unwrap();
+    assert_ne!(reamended_oid, amended_oid);
+    assert_eq!(
+        fixture.git(&["log", "-1", "--format=%s"]).trim(),
+        "feat: edited message only"
+    );
+    assert_eq!(
+        fixture.git(&["diff", "--cached", "--name-only"]).trim(),
+        "keep.txt"
+    );
+    assert_eq!(fixture.git(&["show", ":keep.txt"]), "k2-staged\n");
+}

@@ -149,7 +149,7 @@ pub fn shelve_files(
             .and_then(|f| f.previous_path.clone())
             .or_else(|| unstaged.and_then(|f| f.previous_path.clone()));
         let status = if is_untracked {
-            "?".to_owned()
+            "U".to_owned()
         } else {
             let kind = staged.or(unstaged).map(|f| &f.kind);
             match kind {

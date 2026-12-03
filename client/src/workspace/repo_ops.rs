@@ -19,7 +19,9 @@ use crate::{
         RebaseStatus, RebaseTodoItem,
     },
     repo_admin::{self, LinkedWorktreeInfo, RemoteEntry},
-    staging::{ChangesHead, DiffSide, FileChange},
+    staging::{
+        self, ChangesHead, ChangesSnapshot, CommitOptions, CommitScope, DiffSide, FileChange,
+    },
     worktree::WorktreeTarget,
 };
 
@@ -152,8 +154,11 @@ pub enum RepoOpAction {
     },
     AmendCommit {
         target: WorktreeTarget,
+        snapshot: Arc<ChangesSnapshot>,
         head_oid: String,
+        scope: CommitScope,
         message: String,
+        options: CommitOptions,
     },
     PrepareRebase {
         target: WorktreeTarget,
@@ -1027,11 +1032,16 @@ impl Workspace {
             }
             RepoOpAction::AmendCommit {
                 target,
+                snapshot,
                 head_oid,
+                scope,
                 message,
+                options,
             } => {
                 self.write(target.clone(), move || {
-                    let oid = conflict_ops::amend_commit(&target, &head_oid, &message)?;
+                    let oid = staging::amend_with_scope(
+                        &target, &snapshot, &head_oid, scope, &message, options,
+                    )?;
                     Ok(Effect::Committed { message, oid })
                 });
             }

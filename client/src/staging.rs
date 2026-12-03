@@ -4,8 +4,8 @@ mod commit;
 mod patch;
 
 pub use commit::{
-    CommitOptions, CommitPreview, CommitScope, CommitSelection, commit, commit_with_options,
-    prepare_commit, quick_commit_staged,
+    CommitOptions, CommitPreview, CommitScope, CommitSelection, amend_with_scope, commit,
+    commit_with_options, prepare_commit, quick_commit_scope, quick_commit_staged,
 };
 
 use std::{

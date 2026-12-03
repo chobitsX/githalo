@@ -46,6 +46,7 @@ pub enum DailyAction {
     },
     QuickCommit {
         snapshot: Arc<ChangesSnapshot>,
+        scope: CommitScope,
         message: String,
         options: CommitOptions,
     },
@@ -53,6 +54,12 @@ pub enum DailyAction {
         snapshot: Arc<ChangesSnapshot>,
         diff: Option<Arc<ChangeDiff>>,
         hunks: Vec<usize>,
+        message: String,
+    },
+    PrepareCheckedCommit {
+        snapshot: Arc<ChangesSnapshot>,
+        include_full: Vec<PathBuf>,
+        include_staged_only: Vec<PathBuf>,
         message: String,
     },
     ConfirmCommit {
@@ -534,6 +541,7 @@ impl Workspace {
             }
             DailyAction::QuickCommit {
                 snapshot,
+                scope,
                 message,
                 options,
             } => {
@@ -550,7 +558,8 @@ impl Workspace {
                 }
                 let target = snapshot.worktree.clone();
                 self.write(target.clone(), move || {
-                    let oid = staging::quick_commit_staged(&target, &snapshot, &message, options)?;
+                    let oid =
+                        staging::quick_commit_scope(&target, &snapshot, scope, &message, options)?;
                     Ok(Effect::Committed { message, oid })
                 });
             }
@@ -610,6 +619,52 @@ impl Workspace {
                             };
                             (CommitScope::Selected(vec![item]), label)
                         }
+                    };
+                    let preview = staging::prepare_commit(&snapshot.worktree, &snapshot, scope)?;
+                    Ok(ReviewKind::Commit {
+                        preview: Arc::new(preview),
+                        message,
+                        scope: label,
+                    })
+                });
+            }
+            DailyAction::PrepareCheckedCommit {
+                snapshot,
+                include_full,
+                include_staged_only,
+                message,
+            } => {
+                if !self.valid_target(&snapshot.worktree) {
+                    return;
+                }
+                if self.panel != Panel::Commit
+                    || self.daily.changes_loading
+                    || !same(&self.daily.changes, &snapshot)
+                {
+                    self.daily_error("工作区预览已更新，请重新核对选择");
+                    return;
+                }
+                if message.trim().is_empty() {
+                    self.daily_error("请填写提交信息");
+                    return;
+                }
+                if include_full.is_empty() && include_staged_only.is_empty() {
+                    self.daily_error("请勾选要提交的文件");
+                    return;
+                }
+                self.prepare_review(move || {
+                    let total = include_full.len() + include_staged_only.len();
+                    let label = if include_staged_only.is_empty() {
+                        format!("已勾选的 {total} 个文件")
+                    } else {
+                        format!(
+                            "已勾选的 {total} 个文件（含 {} 个部分暂存）",
+                            include_staged_only.len()
+                        )
+                    };
+                    let scope = CommitScope::CheckedPaths {
+                        include_full,
+                        include_staged_only,
                     };
                     let preview = staging::prepare_commit(&snapshot.worktree, &snapshot, scope)?;
                     Ok(ReviewKind::Commit {

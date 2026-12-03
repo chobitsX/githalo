@@ -1,7 +1,7 @@
 use async_channel::{Receiver, TryRecvError};
 use githalo::{
     branch_ops::RemoteOperation,
-    staging::DiffSide,
+    staging::{CommitOptions, CommitScope, DiffSide},
     workspace::{Action, DailyAction, Panel, ReviewKind, Update, Workspace, WorktreeId},
 };
 use std::{
@@ -428,4 +428,61 @@ fn rejected_fast_forward_keeps_head_but_records_the_actual_remote_fetch() {
         upstream
     );
     assert_eq!(git(&path, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn checked_commit_prepare_and_quick_commit_respect_merged_inclusion_and_preserve_excluded_index() {
+    let mut c = Case::new();
+    let (id, path) = c.add("A");
+    fs::write(path.join("excluded.txt"), "staged-kept\n").unwrap();
+    git(&path, &["add", "--", "excluded.txt"]);
+    fs::write(path.join("picked.md"), "# note 1\n").unwrap();
+    fs::write(path.join("quick.md"), "# note 2\n").unwrap();
+
+    c.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    c.wait(|w| w.daily.changes.is_some() && !w.daily.changes_loading);
+
+    // 1. PrepareCheckedCommit + Confirm 提交 picked.md，不触碰 excluded.txt 的暂存区
+    let snap = c.ws.daily.changes.clone().unwrap();
+    c.action(DailyAction::PrepareCheckedCommit {
+        snapshot: snap,
+        include_full: vec![PathBuf::from("picked.md")],
+        include_staged_only: Vec::new(),
+        message: "review checked commit".into(),
+    });
+    c.wait(|w| !w.daily.preparing);
+    let review = c.ws.daily.review.as_ref().unwrap();
+    let ReviewKind::Commit { preview, .. } = &review.kind else {
+        panic!("expected commit review");
+    };
+    assert_eq!(preview.files.len(), 1);
+    assert_eq!(preview.files[0].path, Path::new("picked.md"));
+    let review_id = review.id;
+    c.action(DailyAction::Confirm(review_id));
+    c.wait(|w| !w.writing(id) && !w.daily.changes_loading);
+
+    assert_eq!(git(&path, &["show", "HEAD:picked.md"]), "# note 1");
+    assert_eq!(
+        git(&path, &["diff", "--cached", "--name-only"]),
+        "excluded.txt"
+    );
+
+    // 2. QuickCommit (CheckedPaths) 直接提交 quick.md，仍然完好保留 excluded.txt
+    let snap2 = c.ws.daily.changes.clone().unwrap();
+    c.action(DailyAction::QuickCommit {
+        snapshot: snap2,
+        scope: CommitScope::CheckedPaths {
+            include_full: vec![PathBuf::from("quick.md")],
+            include_staged_only: Vec::new(),
+        },
+        message: "quick checked commit".into(),
+        options: CommitOptions::default(),
+    });
+    c.wait(|w| !w.writing(id) && !w.daily.changes_loading);
+
+    assert_eq!(git(&path, &["show", "HEAD:quick.md"]), "# note 2");
+    assert_eq!(
+        git(&path, &["diff", "--cached", "--name-only"]),
+        "excluded.txt"
+    );
 }

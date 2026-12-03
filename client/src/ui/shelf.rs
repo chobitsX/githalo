@@ -371,10 +371,16 @@ impl DesktopView {
                                 let file = entry.files.get(idx)?;
                                 let is_open = selected_file.as_ref() == Some(file);
                                 let color = match file.status.as_str() {
-                                    "A" | "?" => theme().success,
+                                    "A" => theme().success,
+                                    "U" | "?" => theme().untracked_fg,
                                     "D" => theme().error,
                                     "R" | "C" => theme().warning,
                                     _ => theme().link,
+                                };
+                                let status_badge = if file.status == "?" {
+                                    "U"
+                                } else {
+                                    file.status.as_str()
                                 };
                                 let checked = view.shelf_ui.checked_files.contains(&file.path);
                                 let check_path = file.path.clone();
@@ -446,7 +452,7 @@ impl DesktopView {
                                                     .flex_shrink_0()
                                                     .text_size(px(10.5))
                                                     .text_color(rgb(color))
-                                                    .child(file.status.clone()),
+                                                    .child(status_badge.to_owned()),
                                             )
                                             .on_click(cx.listener(move |view, _, _, cx| {
                                                 view.task_workspace_active = true;

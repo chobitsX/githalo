@@ -33,7 +33,7 @@ impl FileGitStatus {
         match self {
             Self::Modified => "M",
             Self::Added => "A",
-            Self::Untracked => "?",
+            Self::Untracked => "U",
             Self::Conflicted => "!",
         }
     }
