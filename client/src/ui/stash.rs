@@ -7,7 +7,7 @@ use githalo::i18n::tr;
 use githalo::stash::{
     StashEntry, StashFile, StashPart, StashRestoreMode, StashSaveOptions, StashSnapshot,
 };
-use githalo::workspace::{Action, Panel, StashAction};
+use githalo::workspace::{Action, Panel, ShelfAction, StashAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, Context, Div, Entity, Focusable, FontWeight, Pixels, Role, Stateful, Toggled,
@@ -19,7 +19,7 @@ use super::daily::check_indicator;
 use super::history::{DiffSyntaxJob, ParsedPatch, render_patch_view};
 use super::operations::{branch_label, review_detail};
 use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item, menu_rule};
-use super::{Confirm, DesktopView, TextField, text_field};
+use super::{Confirm, DesktopView, StashSubTab, TextField, text_field};
 
 #[derive(Default)]
 pub(super) struct StashUi {
@@ -109,7 +109,7 @@ impl DesktopView {
     }
 
     pub(super) fn stash_patch_available(&self) -> bool {
-        self.workspace.panel == Panel::Stash
+        self.workspace.panel == Panel::Stash && self.stash_sub_tab == StashSubTab::Stash
     }
 
     pub(super) fn stash_patch_open(&self) -> bool {
@@ -138,15 +138,172 @@ impl DesktopView {
         self.daily_can_write() && !self.workspace.stashes.loading && self.stash_snapshot().is_some()
     }
 
-    pub(super) fn stash_panel(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn combined_stash_panel(&self, cx: &mut Context<Self>) -> Div {
         if self.active_worktree().is_none() {
             return empty(tr(
-                "选择仓库后查看 Stash",
-                "Select a repository to view stashes",
+                "选择仓库后查看 Stash / Shelf",
+                "Select a repository to view Stashes & Shelves",
             ));
         }
+        let sub = self.stash_sub_tab;
+        let stash_count = self.stash_snapshot().map_or(0, |snap| snap.entries().len());
+        let shelf_count = self.shelf_snapshot().map_or(0, |snap| snap.entries().len());
+        let stash_writable = self.stash_can_write();
+        let shelf_writable = self.daily_can_write() && !self.workspace.shelves.loading;
+
+        let sub_tab_btn = |id: &'static str,
+                           target: StashSubTab,
+                           name: &'static str,
+                           count: usize,
+                           tip: &'static str| {
+            let active = sub == target;
+            let label = if count > 0 {
+                format!("{name} ({count})")
+            } else {
+                name.to_owned()
+            };
+            div()
+                .id(id)
+                .role(Role::Tab)
+                .aria_label(name)
+                .aria_selected(active)
+                .tab_index(0)
+                .h(gpui::rems(1.42))
+                .px(px(7.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(gpui::rems(0.75))
+                .bg(rgb(if active {
+                    theme().select_soft
+                } else {
+                    theme().chrome
+                }))
+                .text_color(rgb(if active { theme().text } else { theme().muted }))
+                .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
+                .hover(move |s| {
+                    s.bg(rgb(if active {
+                        theme().select_soft
+                    } else {
+                        theme().hover
+                    }))
+                    .text_color(rgb(theme().text))
+                })
+                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                    view.set_hovered_hint(hovered.then(|| tip.to_owned()), cx);
+                }))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.stash_sub_tab != target {
+                        view.stash_sub_tab = target;
+                        view.task_workspace_active = true;
+                        view.preview_first_task_file();
+                        cx.notify();
+                    }
+                }))
+                .child(label)
+        };
+
+        let header = div()
+            .h(gpui::rems(2.5))
+            .px(px(7.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(5.))
+            .border_b_1()
+            .border_color(rgb(theme().border))
+            .child(
+                div()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme().chrome))
+                    .border_1()
+                    .border_color(rgb(theme().border))
+                    .flex()
+                    .items_center()
+                    .child(sub_tab_btn(
+                        "stash-subtab-stash",
+                        StashSubTab::Stash,
+                        "Stash",
+                        stash_count,
+                        tr(
+                            "Git 原生暂存（refs/stash），与命令行 git stash 互通",
+                            "Git native stash (refs/stash), compatible with CLI git stash",
+                        ),
+                    ))
+                    .child(sub_tab_btn(
+                        "stash-subtab-shelf",
+                        StashSubTab::Shelf,
+                        "Shelf",
+                        shelf_count,
+                        tr(
+                            "本地 .patch 补丁集（不污染 git stash），支持按文件勾选恢复",
+                            "Local patch bundles (separate from git stash) with per-file restore",
+                        ),
+                    )),
+            )
+            .child(div().flex_1())
+            .child(match sub {
+                StashSubTab::Stash => icon_button(
+                    "reload-stash",
+                    Icon::Reload,
+                    tr("重读 Stash", "Reload stashes"),
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.dispatch_stash(StashAction::Reload, cx);
+                })),
+                StashSubTab::Shelf => icon_button(
+                    "reload-shelf",
+                    Icon::Reload,
+                    tr("刷新 Shelf 列表", "Reload shelves"),
+                )
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.dispatch_shelf(ShelfAction::Reload, cx);
+                })),
+            })
+            .child(match sub {
+                StashSubTab::Stash => {
+                    command_button("save-stash", tr("保存…", "Save…"), true, stash_writable)
+                        .h(px(23.))
+                        .px(px(8.))
+                        .text_size(gpui::rems(0.74))
+                        .when(stash_writable, |button| {
+                            button.on_click(cx.listener(|view, _, window, cx| {
+                                view.open_stash_save(window, cx);
+                            }))
+                        })
+                }
+                StashSubTab::Shelf => {
+                    command_button("shelve-all", tr("搁置…", "Shelve…"), true, shelf_writable)
+                        .h(px(23.))
+                        .px(px(8.))
+                        .text_size(gpui::rems(0.74))
+                        .when(shelf_writable, |button| {
+                            button.on_click(cx.listener(|view, _, window, cx| {
+                                view.open_shelve_dialog(Vec::new(), window, cx);
+                            }))
+                        })
+                }
+            });
+
+        let body = match sub {
+            StashSubTab::Stash => self.stash_entries_body(cx),
+            StashSubTab::Shelf => self.shelf_entries_body(cx),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(header)
+            .child(body)
+    }
+
+    fn stash_entries_body(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.workspace.stashes;
-        let writable = self.stash_can_write();
         let entries = match self.stash_snapshot() {
             Some(snapshot) if !snapshot.entries().is_empty() => self.stash_entries(snapshot, cx),
             _ if state.loading => {
@@ -160,46 +317,6 @@ impl DesktopView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .h(px(34.))
-                    .mx(px(7.))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(6.))
-                    .border_b_1()
-                    .border_color(rgb(theme().border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Stash"),
-                    )
-                    .child(
-                        icon_button(
-                            "reload-stash",
-                            Icon::Reload,
-                            tr("重读 Stash", "Reload stashes"),
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.dispatch_stash(StashAction::Reload, cx)
-                        })),
-                    )
-                    .child(
-                        command_button(
-                            "save-stash",
-                            tr("保存 Stash…", "Stash Changes…"),
-                            true,
-                            writable,
-                        )
-                        .when(writable, |button| {
-                            button.on_click(cx.listener(|view, _, window, cx| {
-                                view.open_stash_save(window, cx);
-                            }))
-                        }),
-                    ),
-            )
             .child(entries)
             .children(state.error.as_ref().map(|error| {
                 div()

@@ -607,7 +607,7 @@ pub(super) struct DailyUi {
     selected_hunks: BTreeSet<usize>,
     collapsed: HashSet<String>,
     collapsed_version: u64,
-    inclusion_overrides: BTreeMap<WorktreeId, BTreeMap<PathBuf, PathInclusion>>,
+    inclusion_overrides: BTreeMap<(WorktreeId, u64), BTreeMap<PathBuf, PathInclusion>>,
     inclusion_version: u64,
     last_pruned_snapshot: Option<Weak<ChangesSnapshot>>,
     tree_cache: std::cell::RefCell<CommitTreeCache>,
@@ -738,10 +738,7 @@ impl DesktopView {
     }
 
     pub(super) fn active_worktree(&self) -> Option<&WorktreeTarget> {
-        self.workspace
-            .selected
-            .and_then(|id| self.workspace.repo(id))
-            .map(|repo| &repo.target)
+        self.workspace.active_target()
     }
 
     pub(super) fn daily_can_write(&self) -> bool {
@@ -796,30 +793,24 @@ impl DesktopView {
             self.daily_ui.local_undo_stack.clear();
             self.daily_ui.applying_block = false;
         }
-        self.daily_ui.drafts.retain(|(id, revision), _| {
-            self.workspace
-                .repo(*id)
-                .is_some_and(|repo| repo.target.path_revision == *revision)
-        });
+        let workspace = &self.workspace;
+        self.daily_ui
+            .drafts
+            .retain(|(id, revision), _| is_valid_daily_key(workspace, *id, *revision));
         self.daily_ui
             .inclusion_overrides
-            .retain(|id, _| self.workspace.repo(*id).is_some());
+            .retain(|(id, revision), _| is_valid_daily_key(workspace, *id, *revision));
         if let Some(receipt) = &self.workspace.last_commit
             && self.daily_ui.last_commit != Some(receipt.id)
         {
             self.daily_ui.last_commit = Some(receipt.id);
-            if let Some(map) = self
-                .daily_ui
-                .inclusion_overrides
-                .get_mut(&receipt.worktree.id)
-            {
+            let receipt_key = draft_key(&receipt.worktree);
+            if let Some(map) = self.daily_ui.inclusion_overrides.get_mut(&receipt_key) {
                 let before = map.len();
                 map.retain(|_, inclusion| *inclusion == PathInclusion::Exclude);
                 let changed = map.len() != before;
                 if map.is_empty() {
-                    self.daily_ui
-                        .inclusion_overrides
-                        .remove(&receipt.worktree.id);
+                    self.daily_ui.inclusion_overrides.remove(&receipt_key);
                 }
                 if changed {
                     self.daily_ui.inclusion_version =
@@ -968,8 +959,8 @@ impl DesktopView {
     }
 
     fn prune_inclusion_overrides(&mut self, snapshot: &ChangesSnapshot) {
-        let worktree_id = snapshot.worktree.id;
-        let Some(map) = self.daily_ui.inclusion_overrides.get_mut(&worktree_id) else {
+        let key = draft_key(&snapshot.worktree);
+        let Some(map) = self.daily_ui.inclusion_overrides.get_mut(&key) else {
             return;
         };
         let staged_clean: HashSet<&Path> = snapshot
@@ -1011,15 +1002,15 @@ impl DesktopView {
         });
         let changed = map.len() != before;
         if map.is_empty() {
-            self.daily_ui.inclusion_overrides.remove(&worktree_id);
+            self.daily_ui.inclusion_overrides.remove(&key);
         }
         if changed {
             self.daily_ui.inclusion_version = self.daily_ui.inclusion_version.wrapping_add(1);
         }
     }
 
-    fn clear_inclusion_overrides(&mut self, worktree_id: WorktreeId, paths: &[PathBuf]) {
-        let Some(map) = self.daily_ui.inclusion_overrides.get_mut(&worktree_id) else {
+    fn clear_inclusion_overrides(&mut self, key: (WorktreeId, u64), paths: &[PathBuf]) {
+        let Some(map) = self.daily_ui.inclusion_overrides.get_mut(&key) else {
             return;
         };
         let mut changed = false;
@@ -1029,7 +1020,7 @@ impl DesktopView {
             }
         }
         if map.is_empty() {
-            self.daily_ui.inclusion_overrides.remove(&worktree_id);
+            self.daily_ui.inclusion_overrides.remove(&key);
         }
         if changed {
             self.daily_ui.inclusion_version = self.daily_ui.inclusion_version.wrapping_add(1);
@@ -1047,7 +1038,7 @@ impl DesktopView {
         if paths.is_empty() {
             return;
         }
-        let worktree_id = snapshot.worktree.id;
+        let key = draft_key(&snapshot.worktree);
         let staged_set: HashSet<&Path> = snapshot
             .staged
             .iter()
@@ -1068,11 +1059,7 @@ impl DesktopView {
             .map(|f| f.path.as_path())
             .collect();
 
-        let map = self
-            .daily_ui
-            .inclusion_overrides
-            .entry(worktree_id)
-            .or_default();
+        let map = self.daily_ui.inclusion_overrides.entry(key).or_default();
         let mut changed = false;
         let check_target = current_state != CheckState::Checked;
         for path in paths {
@@ -1110,7 +1097,7 @@ impl DesktopView {
             }
         }
         if map.is_empty() {
-            self.daily_ui.inclusion_overrides.remove(&worktree_id);
+            self.daily_ui.inclusion_overrides.remove(&key);
         }
         if changed {
             self.daily_ui.inclusion_version = self.daily_ui.inclusion_version.wrapping_add(1);
@@ -1128,7 +1115,7 @@ impl DesktopView {
         if !self.daily_can_write() || paths.is_empty() {
             return;
         }
-        self.clear_inclusion_overrides(snapshot.worktree.id, &paths);
+        self.clear_inclusion_overrides(draft_key(&snapshot.worktree), &paths);
         let action = if stage {
             DailyAction::BatchStage { snapshot, paths }
         } else {
@@ -1159,7 +1146,10 @@ impl DesktopView {
             .filter(|f| matches!(f.kind, ChangeKind::Conflicted(_)))
             .map(|f| f.path.as_path())
             .collect();
-        let overrides = self.daily_ui.inclusion_overrides.get(&snapshot.worktree.id);
+        let overrides = self
+            .daily_ui
+            .inclusion_overrides
+            .get(&draft_key(&snapshot.worktree));
         let mut include_full = Vec::new();
         let mut include_staged_only = Vec::new();
         for (path, (has_staged, has_unstaged)) in by_path {
@@ -2218,7 +2208,10 @@ impl DesktopView {
                 return (rows.clone(), cache.stats);
             }
         }
-        let overrides = self.daily_ui.inclusion_overrides.get(&snapshot.worktree.id);
+        let overrides = self
+            .daily_ui
+            .inclusion_overrides
+            .get(&draft_key(&snapshot.worktree));
         let (rows, stats) = build_commit_tree_rows(
             snapshot,
             self.commit_staging_view,
@@ -3688,7 +3681,7 @@ impl DesktopView {
                                 && same_arc(view.workspace.daily.diff.as_ref(), Some(&update_diff))
                             {
                                 view.clear_inclusion_overrides(
-                                    update_diff.worktree.id,
+                                    draft_key(&update_diff.worktree),
                                     std::slice::from_ref(&update_diff.file.path),
                                 );
                                 let hunks = view.daily_ui.selected_hunks.iter().copied().collect();
@@ -4067,7 +4060,7 @@ impl DesktopView {
         cx.notify();
 
         let target = diff.worktree.clone();
-        let worktree_id = target.id;
+        let target_key = draft_key(&target);
         let side = diff.side;
         let path = diff.file.path.clone();
         cx.spawn(async move |this, cx| {
@@ -4082,7 +4075,7 @@ impl DesktopView {
                 view.daily_ui.applying_block = false;
                 match result {
                     Ok(()) => {
-                        view.clear_inclusion_overrides(worktree_id, std::slice::from_ref(&path));
+                        view.clear_inclusion_overrides(target_key, std::slice::from_ref(&path));
                         view.notice = Some(match side {
                             DiffSide::Unstaged => {
                                 if is_zh() {
@@ -4401,6 +4394,20 @@ pub(super) fn path_label(file: &FileChange) -> String {
         Some(previous) => format!("{} → {}", previous.display(), file.path.display()),
         None => file.path.to_string_lossy().into_owned(),
     }
+}
+
+fn is_valid_daily_key(
+    workspace: &githalo::workspace::Workspace,
+    id: WorktreeId,
+    revision: u64,
+) -> bool {
+    workspace
+        .repo(id)
+        .is_some_and(|repo| repo.target.path_revision == revision)
+        || workspace
+            .active_linked
+            .as_ref()
+            .is_some_and(|w| w.target.id == id && w.target.path_revision == revision)
 }
 
 fn draft_key(worktree: &WorktreeTarget) -> (WorktreeId, u64) {

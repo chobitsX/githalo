@@ -12,8 +12,8 @@ use super::components::*;
 use super::file_viewer::{ProjectEntryFormKind, reveal_in_file_manager};
 use super::overlay::{Dialog, PathOperation, dialog_heading};
 use super::{
-    DesktopView, FocusSearch, OpenCommandPalette, OpenCommit, Quit, SaveFile, ToggleBranches,
-    TriggerPull, TriggerPush, code_editor, text_field,
+    DesktopView, FocusSearch, OpenCommandPalette, OpenCommit, Quit, SaveFile, StashSubTab,
+    ToggleBranches, TriggerPull, TriggerPush, code_editor, text_field,
 };
 
 const GITHUB_URL: &str = "https://github.com/chobitsX/githalo";
@@ -56,8 +56,8 @@ actions!(
         ShowPanelRepos,
         ShowPanelFiles,
         ShowPanelCommit,
+        ShowPanelWorktrees,
         ShowPanelStash,
-        ShowPanelShelf,
         SetDiffSideBySide,
         SetDiffUnified,
         SetThemeSystem,
@@ -142,8 +142,12 @@ pub(super) fn bind_keys(cx: &mut App) {
         KeyBinding::new(&format!("{mod_key}-1"), ShowPanelRepos, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}-2"), ShowPanelFiles, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}-3"), ShowPanelCommit, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-4"), ShowPanelStash, Some("GitClient")),
-        KeyBinding::new(&format!("{mod_key}-5"), ShowPanelShelf, Some("GitClient")),
+        KeyBinding::new(
+            &format!("{mod_key}-4"),
+            ShowPanelWorktrees,
+            Some("GitClient"),
+        ),
+        KeyBinding::new(&format!("{mod_key}-5"), ShowPanelStash, Some("GitClient")),
         KeyBinding::new(
             &format!("{mod_key}-shift-t"),
             TriggerFetch,
@@ -265,10 +269,10 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
                     .checked(state.sidebar_visible && state.panel == Panel::ProjectFiles),
                 MenuItem::action(tr("Commit 提交", "Commit"), ShowPanelCommit)
                     .checked(state.sidebar_visible && state.panel == Panel::Commit),
-                MenuItem::action("Stash", ShowPanelStash)
+                MenuItem::action(tr("Worktree 工作树", "Worktree"), ShowPanelWorktrees)
+                    .checked(state.sidebar_visible && state.panel == Panel::Worktrees),
+                MenuItem::action("Stash / Shelf", ShowPanelStash)
                     .checked(state.sidebar_visible && state.panel == Panel::Stash),
-                MenuItem::action("Shelf", ShowPanelShelf)
-                    .checked(state.sidebar_visible && state.panel == Panel::Shelf),
             ]),
         ),
         MenuItem::submenu(
@@ -600,18 +604,16 @@ impl DesktopView {
                 view.refresh_app_menus(cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &ShowPanelStash, _, cx| {
+        .on_action(cx.listener(|view, _: &ShowPanelWorktrees, _, cx| {
             if view.overlay.is_none() {
                 view.sidebar_visible = true;
-                view.dispatch(Action::ShowPanel(Panel::Stash), cx);
+                view.dispatch(Action::ShowPanel(Panel::Worktrees), cx);
                 view.refresh_app_menus(cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &ShowPanelShelf, _, cx| {
+        .on_action(cx.listener(|view, _: &ShowPanelStash, _, cx| {
             if view.overlay.is_none() {
-                view.sidebar_visible = true;
-                view.dispatch(Action::ShowPanel(Panel::Shelf), cx);
-                view.refresh_app_menus(cx);
+                view.open_stash_panel(None, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &SetDiffSideBySide, _, cx| {
@@ -708,30 +710,26 @@ impl DesktopView {
                 view.open_remotes_dialog(target, window, cx);
             }
         }))
-        .on_action(cx.listener(|view, _: &MenuManageWorktrees, window, cx| {
-            if view.overlay.is_none()
-                && let Some(target) = view.active_worktree().cloned()
-            {
-                view.open_worktrees_dialog(target, window, cx);
+        .on_action(cx.listener(|view, _: &MenuManageWorktrees, _, cx| {
+            if view.overlay.is_none() && view.active_worktree().is_some() {
+                view.sidebar_visible = true;
+                view.dispatch(Action::ShowPanel(Panel::Worktrees), cx);
+                view.refresh_app_menus(cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuOpenStash, _, cx| {
             if view.overlay.is_some() {
                 return;
             }
-            view.sidebar_visible = true;
-            view.dispatch(Action::ShowPanel(Panel::Stash), cx);
+            view.open_stash_panel(Some(StashSubTab::Stash), cx);
             view.pending_open_stash_save = view.active_worktree().is_some();
-            view.refresh_app_menus(cx);
         }))
         .on_action(cx.listener(|view, _: &MenuOpenShelf, window, cx| {
             if view.overlay.is_some() {
                 return;
             }
-            view.sidebar_visible = true;
-            view.dispatch(Action::ShowPanel(Panel::Shelf), cx);
+            view.open_stash_panel(Some(StashSubTab::Shelf), cx);
             view.open_shelve_dialog(Vec::new(), window, cx);
-            view.refresh_app_menus(cx);
         }))
         .on_action(cx.listener(|view, _: &MenuScanNested, _, cx| {
             if view.overlay.is_none()
@@ -892,7 +890,7 @@ impl DesktopView {
                     (
                         format!("{m}1 – {m}5"),
                         tr(
-                            "切换侧边栏页签（仓库 / 文件 / Commit / Stash / Shelf）",
+                            "切换侧边栏页签（仓库 / 文件 / Commit / Worktree / Stash）",
                             "Switch Sidebar Panels",
                         ),
                     ),

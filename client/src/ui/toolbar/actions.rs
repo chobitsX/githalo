@@ -1,10 +1,10 @@
 //! Repository and application commands available from More Actions.
 
 use super::{PickerKind, PickerRow};
-use crate::ui::DesktopView;
 use crate::ui::components::Icon;
 use crate::ui::file_viewer::{ProjectEntryFormKind, reveal_in_file_manager};
 use crate::ui::overlay::{Dialog, PathOperation};
+use crate::ui::{DesktopView, StashSubTab};
 use githalo::branch_ops::RemoteOperation;
 use githalo::i18n::{MarkdownViewMode, tr};
 use githalo::theme::{self as app_theme, ThemePreference};
@@ -107,21 +107,19 @@ impl DesktopView {
                 }
             }
             ToolbarAction::ManageWorktrees => {
-                if let Some(target) = self.active_worktree().cloned() {
-                    self.open_worktrees_dialog(target, window, cx);
+                if self.active_worktree().is_some() {
+                    self.sidebar_visible = true;
+                    self.dispatch(Action::ShowPanel(Panel::Worktrees), cx);
+                    self.refresh_app_menus(cx);
                 }
             }
             ToolbarAction::StashSave => {
-                self.sidebar_visible = true;
-                self.dispatch(Action::ShowPanel(Panel::Stash), cx);
+                self.open_stash_panel(Some(StashSubTab::Stash), cx);
                 self.pending_open_stash_save = self.active_worktree().is_some();
-                self.refresh_app_menus(cx);
             }
             ToolbarAction::ShelveChanges => {
-                self.sidebar_visible = true;
-                self.dispatch(Action::ShowPanel(Panel::Shelf), cx);
+                self.open_stash_panel(Some(StashSubTab::Shelf), cx);
                 self.open_shelve_dialog(Vec::new(), window, cx);
-                self.refresh_app_menus(cx);
             }
             ToolbarAction::ScanNested => {
                 if let Some(id) = self.workspace.selected {
@@ -241,10 +239,10 @@ pub(super) fn action_rows(
         add(ManageTags, Icon::Tag, "管理标签…", "Manage Tags…", "");
         add(
             ManageWorktrees,
-            Icon::Repositories,
-            "管理工作树…",
-            "Manage Worktrees…",
-            "",
+            Icon::Branch,
+            "打开 Worktree 面板",
+            "Open Worktree Panel",
+            key_label("⌘4", "Ctrl+4"),
         );
     }
     if !has_repo || searching {
@@ -395,17 +393,17 @@ pub(super) fn action_rows(
         key_label("⌘2", "Ctrl+2"),
     );
     add(
-        ShowPanel(Panel::Stash),
-        Icon::Shelve,
-        "显示 Stash 面板",
-        "Show Stash Panel",
+        ShowPanel(Panel::Worktrees),
+        Icon::Branch,
+        "显示 Worktree 面板",
+        "Show Worktree Panel",
         key_label("⌘4", "Ctrl+4"),
     );
     add(
-        ShowPanel(Panel::Shelf),
+        ShowPanel(Panel::Stash),
         Icon::Shelve,
-        "显示 Shelf 面板",
-        "Show Shelf Panel",
+        "显示 Stash / Shelf 面板",
+        "Show Stash / Shelf Panel",
         key_label("⌘5", "Ctrl+5"),
     );
     add(

@@ -16,7 +16,7 @@ use super::daily::check_indicator;
 use super::history::{DiffSyntaxJob, ParsedPatch, render_patch_view};
 use super::operations::review_detail;
 use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item};
-use super::{Confirm, DesktopView, TextField};
+use super::{Confirm, DesktopView, StashSubTab, TextField};
 
 #[derive(Default)]
 pub(super) struct ShelfUi {
@@ -106,7 +106,7 @@ impl DesktopView {
     }
 
     pub(super) fn shelf_patch_available(&self) -> bool {
-        self.workspace.panel == Panel::Shelf
+        self.workspace.panel == Panel::Stash && self.stash_sub_tab == StashSubTab::Shelf
     }
 
     pub(super) fn shelf_patch_open(&self) -> bool {
@@ -170,7 +170,7 @@ impl DesktopView {
         name_input.focus_handle(cx).focus(window, cx);
     }
 
-    fn shelf_snapshot(&self) -> Option<&Arc<ShelfSnapshot>> {
+    pub(super) fn shelf_snapshot(&self) -> Option<&Arc<ShelfSnapshot>> {
         self.workspace
             .shelves
             .snapshot
@@ -178,15 +178,8 @@ impl DesktopView {
             .filter(|snapshot| Some(snapshot.worktree()) == self.active_worktree())
     }
 
-    pub(super) fn shelf_panel(&self, cx: &mut Context<Self>) -> Div {
-        if self.active_worktree().is_none() {
-            return empty(tr(
-                "选择仓库后查看 Shelf",
-                "Select a repository to view shelves",
-            ));
-        }
+    pub(super) fn shelf_entries_body(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.workspace.shelves;
-        let writable = self.daily_can_write() && !state.loading;
         let snapshot = self.shelf_snapshot().cloned();
 
         let entries_view: AnyElement = match &snapshot {
@@ -317,41 +310,6 @@ impl DesktopView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(
-                div()
-                    .h(gpui::rems(2.5))
-                    .px(px(9.))
-                    .gap(px(5.))
-                    .flex()
-                    .items_center()
-                    .flex_shrink_0()
-                    .border_b_1()
-                    .border_color(rgb(theme().border))
-                    .child(
-                        div()
-                            .flex_1()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Shelf"),
-                    )
-                    .child(
-                        icon_button(
-                            "reload-shelf",
-                            Icon::Reload,
-                            tr("刷新 Shelf 列表", "Reload shelves"),
-                        )
-                        .on_click(
-                            cx.listener(|v, _, _, cx| v.dispatch_shelf(ShelfAction::Reload, cx)),
-                        ),
-                    )
-                    .child(
-                        command_button("shelve-all", tr("搁置改动…", "Shelve…"), false, writable)
-                            .when(writable, |b| {
-                                b.on_click(cx.listener(|v, _, w, cx| {
-                                    v.open_shelve_dialog(Vec::new(), w, cx)
-                                }))
-                            }),
-                    ),
-            )
             .child(entries_view)
     }
 

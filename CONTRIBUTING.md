@@ -59,23 +59,24 @@ cargo test --release --locked --no-default-features --test integration first_rel
 ## Architecture Overview
 
 - `client/src/worktree.rs` — Canonical worktree identity (`WorktreeId` + path generation)
+- `client/src/platform.rs` — Cross-platform OS utilities (path display, file manager reveal, Windows process window handling)
 - `client/src/registry.rs` — SQLite persistence for repositories, groups, memberships, and verified fetch records
 - `client/src/git.rs` — Read-only status (`ahead/behind`, detached HEAD, upstream checks) and concurrent Fetch
 - `client/src/history.rs` — Commit graph, diff parsing, file history, blame, revision comparison, structured filtering
-- `client/src/staging.rs` & `client/src/staging/` — Staged/unstaged views, hunk-level staging, and partial commits
+- `client/src/staging.rs` & `client/src/staging/` — Staged/unstaged & pure-UI merged commit views, hunk-level staging, and atomic commits
 - `client/src/branch_ops.rs` & `client/src/branch_ops/` — Branch management, upstream tracking, Pull strategies, safe force Push
+- `client/src/repo_admin.rs` — Clone / Init, Remotes management, Git Worktrees lifecycle, and Sync-with-Main strategy engine
 - `client/src/merge_ops.rs`, `client/src/rebase_ops.rs`, `client/src/cherry_pick.rs`, `client/src/history_ops.rs`, `client/src/conflict_ops.rs` — Merge, interactive Rebase, Cherry-pick, Reset/Revert, and 3-way conflict resolution
 - `client/src/stash.rs` & `client/src/shelf.rs` — Stash inspection/restore and independent patch-based Shelf storage
 - `client/src/workspace.rs` & `client/src/workspace/` — Async task runtime, snapshot verification, and state ownership
-- `client/src/ui.rs` & `client/src/ui/` — GPUI desktop views, side-by-side word diff, modals, and keyboard shortcuts
+- `client/src/ui.rs` & `client/src/ui/` — GPUI desktop views, side-by-side word diff, worktree panel, modals, and keyboard shortcuts
 - `client/src/i18n.rs` — System locale detection, Chinese/English translations, and preferences persistence
 
 ## High-Impact Areas for New Contributors
 
-- **Linux (Wayland / X11) & Windows testing and packaging**
-- **Syntax highlighting in Diff / Blame views**
+- **Linux (Wayland / X11) & macOS Intel testing and packaging**
 - **Git Submodules & Git LFS workflows**
-- **Light theme & customizable color themes**
+- **Custom color themes & user-defined palettes**
 - **Additional UI translations**
 
 ## Pull Request Guidelines

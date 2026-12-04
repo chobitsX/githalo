@@ -313,6 +313,8 @@ pub(super) struct SidebarBadgeCounts {
     pub(super) commit_staged: usize,
     pub(super) commit_unstaged: usize,
     pub(super) commit_conflicts: bool,
+    pub(super) worktree_linked: usize,
+    pub(super) worktree_prunable: usize,
     pub(super) stash_entries: usize,
     pub(super) shelf_entries: usize,
 }
@@ -325,7 +327,113 @@ fn format_badge_count(count: usize) -> String {
     }
 }
 
-fn tab_badge(count: usize, active: bool, dot_only: bool, style: TabBadgeStyle) -> Div {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TabLayoutMode {
+    compact: bool,
+    tight: bool,
+    dot_only: bool,
+    allow_shrink: bool,
+}
+
+fn pill_badge_extra_width(count: usize, compact: bool) -> f32 {
+    match count {
+        0 => 0.0,
+        1..=9 => {
+            if compact {
+                21.0
+            } else {
+                23.0
+            }
+        }
+        10..=99 => {
+            if compact {
+                26.0
+            } else {
+                29.0
+            }
+        }
+        _ => {
+            if compact {
+                32.0
+            } else {
+                35.0
+            }
+        }
+    }
+}
+
+/// 按侧边栏宽度与实际徽标个数/位数划分五阶无断层布局模式，
+/// 在「完整胶囊（图2）」与「完整圆点（图1）」之间消除文字省略过渡带。
+fn sidebar_tab_layout_mode(
+    width_px: f32,
+    scale: f32,
+    zh: bool,
+    badge_counts: [usize; 4],
+) -> TabLayoutMode {
+    let w = width_px / scale.max(0.5);
+    let active_badges = badge_counts.into_iter().filter(|&c| c > 0).count() as f32;
+    let base_regular = if zh { 172.0 } else { 186.0 };
+    let base_compact = if zh { 156.0 } else { 168.0 };
+
+    let pills_regular_extra: f32 = badge_counts
+        .iter()
+        .map(|&c| pill_badge_extra_width(c, false))
+        .sum();
+    let pills_compact_extra: f32 = badge_counts
+        .iter()
+        .map(|&c| pill_badge_extra_width(c, true))
+        .sum();
+
+    let pills_regular_need = 28.0 + base_regular + 52.0 + pills_regular_extra + 20.0;
+    let pills_compact_need = 28.0 + base_compact + 36.0 + pills_compact_extra + 18.0;
+    let dots_regular_need = 28.0 + base_regular + 52.0 + active_badges * 9.5 + 14.0;
+    let dots_compact_need = 28.0 + base_compact + 36.0 + active_badges * 8.5 + 12.0;
+
+    if w >= pills_regular_need {
+        TabLayoutMode {
+            compact: false,
+            tight: false,
+            dot_only: false,
+            allow_shrink: false,
+        }
+    } else if w >= pills_compact_need {
+        TabLayoutMode {
+            compact: true,
+            tight: false,
+            dot_only: false,
+            allow_shrink: false,
+        }
+    } else if w >= dots_regular_need {
+        TabLayoutMode {
+            compact: false,
+            tight: false,
+            dot_only: true,
+            allow_shrink: false,
+        }
+    } else if w >= dots_compact_need {
+        TabLayoutMode {
+            compact: true,
+            tight: false,
+            dot_only: true,
+            allow_shrink: false,
+        }
+    } else {
+        TabLayoutMode {
+            compact: true,
+            tight: true,
+            dot_only: true,
+            allow_shrink: true,
+        }
+    }
+}
+
+fn tab_badge(
+    count: usize,
+    active: bool,
+    dot_only: bool,
+    compact: bool,
+    style: TabBadgeStyle,
+) -> Div {
     if dot_only {
         div()
             .w(px(5.5))
@@ -336,8 +444,8 @@ fn tab_badge(count: usize, active: bool, dot_only: bool, style: TabBadgeStyle) -
     } else {
         div()
             .flex_shrink_0()
-            .min_w(rems(0.95))
-            .px(px(4.5))
+            .min_w(rems(if compact { 0.85 } else { 0.95 }))
+            .px(px(if compact { 3.5 } else { 4.5 }))
             .py(px(0.5))
             .rounded(px(999.))
             .bg(rgb(if active { style.active_bg } else { style.bg }))
@@ -708,12 +816,13 @@ impl DesktopView {
         let actionable_repos = self.sidebar_board_cache.actionable_repos;
 
         let selected = self.workspace.selected;
+        let active_target = self.active_worktree();
         let (commit_files, commit_staged, commit_unstaged, commit_conflicts) = self
             .workspace
             .daily
             .changes
             .as_ref()
-            .filter(|snap| Some(snap.worktree.id) == selected)
+            .filter(|snap| Some(&snap.worktree) == active_target)
             .map(|snap| {
                 let mut unique: BTreeSet<&Path> = BTreeSet::new();
                 let mut conflicts = false;
@@ -738,12 +847,30 @@ impl DesktopView {
             })
             .unwrap_or_default();
 
+        let (worktree_linked, worktree_prunable) = self
+            .workspace
+            .repo_ops
+            .worktrees
+            .as_ref()
+            .filter(|(t, _)| Some(t.id) == selected)
+            .map(|(_, list)| {
+                let linked = list.iter().filter(|w| !w.is_main).count();
+                let prunable = list.iter().filter(|w| w.prunable.is_some()).count();
+                (linked, prunable)
+            })
+            .unwrap_or_else(|| {
+                let linked = selected
+                    .and_then(|id| self.workspace.repo(id))
+                    .map_or(0, |r| r.linked_worktree_count);
+                (linked, 0)
+            });
+
         let stash_entries = self
             .workspace
             .stashes
             .snapshot
             .as_ref()
-            .filter(|snap| Some(snap.worktree().id) == selected)
+            .filter(|snap| Some(snap.worktree()) == active_target)
             .map_or(0, |snap| snap.entries().len());
 
         let shelf_entries = self
@@ -751,7 +878,7 @@ impl DesktopView {
             .shelves
             .snapshot
             .as_ref()
-            .filter(|snap| Some(snap.worktree().id) == selected)
+            .filter(|snap| Some(snap.worktree()) == active_target)
             .map_or(0, |snap| snap.entries().len());
 
         SidebarBadgeCounts {
@@ -762,6 +889,8 @@ impl DesktopView {
             commit_staged,
             commit_unstaged,
             commit_conflicts,
+            worktree_linked,
+            worktree_prunable,
             stash_entries,
             shelf_entries,
         }
@@ -776,14 +905,21 @@ impl DesktopView {
         let panel = self.workspace.panel;
         let scale = self.ui_scale as f32 / 100.;
         let counts = self.sidebar_badge_counts();
-        let active_badges = usize::from(counts.actionable_repos > 0)
-            + usize::from(counts.commit_files > 0)
-            + usize::from(counts.stash_entries > 0)
-            + usize::from(counts.shelf_entries > 0);
-        let compact = width < px(244. * scale);
-        let lang_extra = if is_zh() { 0. } else { 26. };
-        let dot_only =
-            width < px((216. + lang_extra + active_badges.saturating_sub(1) as f32 * 20.) * scale);
+        let stash_total = counts.stash_entries.saturating_add(counts.shelf_entries);
+        let layout = sidebar_tab_layout_mode(
+            f32::from(width),
+            scale,
+            is_zh(),
+            [
+                counts.actionable_repos,
+                counts.commit_files,
+                counts.worktree_linked,
+                stash_total,
+            ],
+        );
+        let compact = layout.compact;
+        let tight = layout.tight;
+        let dot_only = layout.dot_only;
 
         let repos_tip = (counts.actionable_repos > 0).then(|| {
             let mut segments = Vec::new();
@@ -824,22 +960,41 @@ impl DesktopView {
             }
             text
         });
-        let stash_tip = (counts.stash_entries > 0).then(|| {
+        let worktree_tip = (counts.worktree_linked > 0).then(|| {
             if is_zh() {
-                format!("当前仓库有 {} 条 Stash 暂存记录", counts.stash_entries)
-            } else if counts.stash_entries == 1 {
-                "1 stash entry in this repository".to_owned()
+                if counts.worktree_prunable > 0 {
+                    format!(
+                        "当前仓库有 {} 个关联工作树（{} 条已失效待清理）",
+                        counts.worktree_linked, counts.worktree_prunable
+                    )
+                } else {
+                    format!("当前仓库有 {} 个关联工作树", counts.worktree_linked)
+                }
+            } else if counts.worktree_prunable > 0 {
+                format!(
+                    "{} linked worktree(s) ({} stale prunable)",
+                    counts.worktree_linked, counts.worktree_prunable
+                )
+            } else if counts.worktree_linked == 1 {
+                "1 linked worktree in this repository".to_owned()
             } else {
-                format!("{} stash entries in this repository", counts.stash_entries)
+                format!(
+                    "{} linked worktrees in this repository",
+                    counts.worktree_linked
+                )
             }
         });
-        let shelf_tip = (counts.shelf_entries > 0).then(|| {
+        let stash_tip = (stash_total > 0).then(|| {
             if is_zh() {
-                format!("当前仓库有 {} 组 Shelf 搁置集", counts.shelf_entries)
-            } else if counts.shelf_entries == 1 {
-                "1 shelf entry in this repository".to_owned()
+                format!(
+                    "Stash {} 条 · Shelf {} 组",
+                    counts.stash_entries, counts.shelf_entries
+                )
             } else {
-                format!("{} shelf entries in this repository", counts.shelf_entries)
+                format!(
+                    "{} stash(es) · {} shelf(ves)",
+                    counts.stash_entries, counts.shelf_entries
+                )
             }
         });
 
@@ -865,17 +1020,17 @@ impl DesktopView {
                 dot: t.link,
             }
         };
+        let worktree_badge_style = TabBadgeStyle {
+            bg: t.remote_bg,
+            active_bg: t.badge_shelf_active_bg,
+            fg: t.remote_text,
+            dot: t.remote_text,
+        };
         let stash_badge_style = TabBadgeStyle {
             bg: t.warn_bg,
             active_bg: t.badge_stash_active_bg,
             fg: t.warning,
             dot: t.warning,
-        };
-        let shelf_badge_style = TabBadgeStyle {
-            bg: t.remote_bg,
-            active_bg: t.badge_shelf_active_bg,
-            fg: t.remote_text,
-            dot: t.remote_text,
         };
 
         let seg_tab = |id: &'static str,
@@ -892,15 +1047,21 @@ impl DesktopView {
                 .aria_selected(active)
                 .tab_index(0)
                 .flex_grow(1.)
-                .flex_shrink_0()
-                .when(width < px(206. * scale), |t| t.min_w_0().flex_shrink(1.))
+                .when(layout.allow_shrink, |t| t.min_w_0().flex_shrink(1.))
+                .when(!layout.allow_shrink, |t| t.flex_shrink_0())
                 .h(rems(1.5))
-                .px(px(if compact { 5. } else { 7. }))
+                .px(px(if tight {
+                    3.
+                } else if compact {
+                    4.5
+                } else {
+                    6.5
+                }))
                 .rounded(px(5.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(3.5))
+                .gap(px(if compact { 2.5 } else { 3.5 }))
                 .bg(rgb(if active {
                     theme().select_soft
                 } else {
@@ -918,21 +1079,28 @@ impl DesktopView {
                 })
                 .focus_visible(|s| s.border_1().border_color(rgb(theme().brand)))
                 .when_some(tip, |tab, text| {
-                    tab.on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                        view.set_hovered_hint(hovered.then(|| text.clone()), cx);
-                    }))
+                    let tip_text = text.clone();
+                    tab.tooltip(tooltip(tip_text)).on_hover(cx.listener(
+                        move |view, hovered: &bool, _, cx| {
+                            view.set_hovered_hint(hovered.then(|| text.clone()), cx);
+                        },
+                    ))
                 })
                 .child(elide(label))
                 .when(badge_count > 0, |tab| {
                     if let Some(style) = badge_style {
-                        tab.child(tab_badge(badge_count, active, dot_only, style))
+                        tab.child(tab_badge(badge_count, active, dot_only, compact, style))
                     } else {
                         tab
                     }
                 })
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    view.dispatch(Action::ShowPanel(target), cx);
-                    view.refresh_app_menus(cx);
+                    if target == Panel::Stash {
+                        view.open_stash_panel(None, cx);
+                    } else {
+                        view.dispatch(Action::ShowPanel(target), cx);
+                        view.refresh_app_menus(cx);
+                    }
                 }))
         };
 
@@ -955,10 +1123,13 @@ impl DesktopView {
                         .items_center()
                         .border_b_1()
                         .border_color(rgb(theme().border))
-                        .when(compact, |tabs| tabs.text_size(rems(0.74)))
+                        .when(tight, |tabs| tabs.text_size(rems(0.70)))
+                        .when(compact && !tight, |tabs| tabs.text_size(rems(0.73)))
                         .child(
                             div()
                                 .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
                                 .p(px(2.))
                                 .gap(px(2.))
                                 .rounded(px(7.))
@@ -984,20 +1155,20 @@ impl DesktopView {
                                     commit_tip,
                                 ))
                                 .child(seg_tab(
+                                    "worktree-tab",
+                                    "Worktree",
+                                    Panel::Worktrees,
+                                    counts.worktree_linked,
+                                    Some(worktree_badge_style),
+                                    worktree_tip,
+                                ))
+                                .child(seg_tab(
                                     "stash-tab",
                                     "Stash",
                                     Panel::Stash,
-                                    counts.stash_entries,
+                                    stash_total,
                                     Some(stash_badge_style),
                                     stash_tip,
-                                ))
-                                .child(seg_tab(
-                                    "shelf-tab",
-                                    "Shelf",
-                                    Panel::Shelf,
-                                    counts.shelf_entries,
-                                    Some(shelf_badge_style),
-                                    shelf_tip,
                                 )),
                         ),
                 )
@@ -1006,8 +1177,8 @@ impl DesktopView {
                 Panel::Repositories => self.repositories(viewport_height, cx),
                 Panel::ProjectFiles => self.project_files(cx),
                 Panel::Commit => self.commit_panel(cx),
-                Panel::Stash => self.stash_panel(cx),
-                Panel::Shelf => self.shelf_panel(cx),
+                Panel::Worktrees => self.worktrees_panel(cx),
+                Panel::Stash => self.combined_stash_panel(cx),
             })
     }
 
@@ -2494,6 +2665,57 @@ impl DesktopView {
         let is_transient_status = repo.fetching || (repo.loading && !repo.has_status());
         let count_is_historical = repo.historical;
 
+        let wt_count = repo.linked_worktree_count;
+        let wt_badge = (wt_count > 0).then(|| {
+            let in_linked = self
+                .workspace
+                .active_linked
+                .as_ref()
+                .is_some_and(|w| w.owner_id == id);
+            let (bg, border, fg) = if in_linked {
+                (theme().brand_bg, theme().brand_border, theme().brand_text)
+            } else {
+                (
+                    theme().remote_bg,
+                    theme().remote_border,
+                    theme().remote_text,
+                )
+            };
+            let tip = if is_zh() {
+                format!("关联 {wt_count} 个额外工作树 · 点击打开 Worktree 面板")
+            } else if wt_count == 1 {
+                "1 linked worktree · click to open Worktree panel".to_owned()
+            } else {
+                format!("{wt_count} linked worktrees · click to open Worktree panel")
+            };
+            div()
+                .id(("repo-wt-pill", row_key))
+                .flex_shrink_0()
+                .px(px(4.5))
+                .py(px(0.5))
+                .rounded(px(4.))
+                .bg(rgb(bg))
+                .border_1()
+                .border_color(rgb(border))
+                .text_size(rems(0.64))
+                .line_height(rems(0.9))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(fg))
+                .hover(|s| s.border_color(rgb(theme().brand)))
+                .on_hover(
+                    window.listener_for(entity, move |view, hovered: &bool, _, cx| {
+                        view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
+                    }),
+                )
+                .on_click(window.listener_for(entity, move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.select_repo(id, Some(group), window, cx);
+                    view.dispatch(Action::ShowPanel(Panel::Worktrees), cx);
+                    view.refresh_app_menus(cx);
+                }))
+                .child(format!("{wt_count} wt"))
+        });
+
         let local_changes_badge = repo.local_changes.filter(|c| c.files > 0).map(|changes| {
             let (bg, border, fg, dot) = if changes.has_conflicts {
                 (
@@ -2883,6 +3105,7 @@ impl DesktopView {
                             })),
                     )
                 })
+                .children(wt_badge)
                 .children(local_changes_badge)
                 .children(sync_badges)
                 .child(more_btn);
@@ -3032,6 +3255,7 @@ impl DesktopView {
             .when_some(active_remote_pill, |row, pill| {
                 row.child(render_active_pill(pill))
             })
+            .children(wt_badge)
             .children(local_changes_badge)
             .children(sync_badges)
             .child(more_btn);
@@ -3915,5 +4139,43 @@ mod tests {
         assert!(active_filter.matches(&z_dirty));
         assert!(active_filter.matches(&m_diverged));
         assert!(!active_filter.matches(&a_clean));
+    }
+
+    #[test]
+    fn tab_layout_mode_avoids_truncation_gap_between_dots_and_pills() {
+        let badges_one_digit = [2, 2, 1, 2];
+
+        // 295px ~ 320px（4 个 1 位徽标的原断层区间）应稳定展示图 1 圆点态且不允许文字截断
+        for w in [270.0, 295.0, 310.0, 320.0] {
+            let mode = sidebar_tab_layout_mode(w, 1.0, true, badges_one_digit);
+            assert!(mode.dot_only, "width {w} should stay in dot_only mode");
+            assert!(
+                !mode.allow_shrink,
+                "width {w} must keep full tab labels without ellipsis"
+            );
+        }
+
+        // >= 325px 切入图 2 紧凑胶囊，>= 365px 切入标准胶囊，同样禁止省略
+        let compact_pills = sidebar_tab_layout_mode(325.0, 1.0, true, badges_one_digit);
+        assert!(!compact_pills.dot_only);
+        assert!(compact_pills.compact);
+        assert!(!compact_pills.allow_shrink);
+
+        let regular_pills = sidebar_tab_layout_mode(365.0, 1.0, true, badges_one_digit);
+        assert!(!regular_pills.dot_only);
+        assert!(!regular_pills.compact);
+        assert!(!regular_pills.allow_shrink);
+
+        // 存在 99+ 宽徽标时自动提高胶囊门槛，不在 330px 勉强挤出省略号
+        let wide_badges = [120, 45, 2, 10];
+        let guarded = sidebar_tab_layout_mode(330.0, 1.0, true, wide_badges);
+        assert!(guarded.dot_only);
+        assert!(!guarded.allow_shrink);
+
+        // 仅在极窄（如 220px）时启用 allow_shrink 兜底防溢出
+        let narrow = sidebar_tab_layout_mode(220.0, 1.0, true, badges_one_digit);
+        assert!(narrow.dot_only);
+        assert!(narrow.tight);
+        assert!(narrow.allow_shrink);
     }
 }

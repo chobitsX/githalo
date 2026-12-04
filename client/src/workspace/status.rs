@@ -52,6 +52,8 @@ pub struct RepoRow {
     pub counts: Option<SyncCounts>,
     /// 工作区本地未提交改动数（由后台轻量 `dirty` 池或当前选中仓的 `staging::changes` 异步更新）。
     pub local_changes: Option<git::LocalChangesCount>,
+    /// 该仓库关联的额外 linked worktree 数量（由状态读出的 `<common_dir>/worktrees` 零子进程维护）。
+    pub linked_worktree_count: usize,
     pub issue: Option<String>,
     pub historical: bool,
     pub historical_at: Option<SystemTime>,
@@ -122,6 +124,68 @@ fn display_ref(reference: &OsStr) -> String {
         .to_owned()
 }
 
+struct ParsedSyncStatus {
+    branch: String,
+    upstream: Option<String>,
+    upstream_is_local: bool,
+    counts: Option<SyncCounts>,
+    issue: Option<String>,
+}
+
+fn parse_sync_status(snapshot: &SyncSnapshot) -> ParsedSyncStatus {
+    let counts = snapshot.status.counts();
+    let mut upstream_out = None;
+    let mut upstream_is_local = false;
+    let (branch, issue) = match &snapshot.status {
+        SyncStatus::Branch {
+            branch_ref,
+            upstream,
+            ..
+        } => {
+            if let Some((_, config, reference)) = source(&snapshot.status) {
+                upstream_is_local = config.remote == ".";
+                upstream_out = Some(reference.map(display_ref).unwrap_or_else(|| {
+                    let name = display_ref(&config.merge_ref);
+                    if config.remote == "." {
+                        name
+                    } else {
+                        format!("{}/{name}", config.remote.to_string_lossy())
+                    }
+                }));
+            }
+            (
+                display_ref(branch_ref),
+                match upstream {
+                    UpstreamStatus::NotConfigured => Some("未设置上游".to_owned()),
+                    UpstreamStatus::Unavailable { .. } => Some("上游引用不可用".into()),
+                    UpstreamStatus::Deleted { .. } => Some("上游已删除".into()),
+                    UpstreamStatus::ReadFailed { reason } => Some(reason.clone()),
+                    UpstreamStatus::Resolved { comparison, .. } => {
+                        comparison.as_ref().err().cloned()
+                    }
+                },
+            )
+        }
+        SyncStatus::DetachedHead { head_oid } => {
+            (head_oid.chars().take(8).collect(), Some("分离 HEAD".into()))
+        }
+        SyncStatus::UnbornBranch { branch_ref, .. } => {
+            (display_ref(branch_ref), Some("尚无提交".into()))
+        }
+        SyncStatus::WorktreeUnavailable { reason } => {
+            ("—".into(), Some(format!("工作树不可访问（{reason}）")))
+        }
+        SyncStatus::ReadFailed { reason } => ("—".into(), Some(reason.clone())),
+    };
+    ParsedSyncStatus {
+        branch,
+        upstream: upstream_out,
+        upstream_is_local,
+        counts,
+        issue,
+    }
+}
+
 impl RepoRow {
     /// Whether at least one sync snapshot has been loaded for this repository.
     pub fn has_status(&self) -> bool {
@@ -152,6 +216,7 @@ impl RepoRow {
             upstream_is_local: false,
             counts: None,
             local_changes: None,
+            linked_worktree_count: 0,
             issue: None,
             historical: false,
             historical_at: None,
@@ -177,54 +242,14 @@ impl RepoRow {
         let Some(snapshot) = &self.snapshot else {
             return;
         };
-        self.counts = snapshot.status.counts();
-        self.upstream = None;
-        self.upstream_is_local = false;
+        let parsed = parse_sync_status(snapshot);
+        self.counts = parsed.counts;
+        self.upstream = parsed.upstream;
+        self.upstream_is_local = parsed.upstream_is_local;
         self.historical = false;
         self.historical_at = None;
-        let (branch, issue) = match &snapshot.status {
-            SyncStatus::Branch {
-                branch_ref,
-                upstream,
-                ..
-            } => {
-                if let Some((_, config, reference)) = source(&snapshot.status) {
-                    self.upstream_is_local = config.remote == ".";
-                    self.upstream = Some(reference.map(display_ref).unwrap_or_else(|| {
-                        let name = display_ref(&config.merge_ref);
-                        if config.remote == "." {
-                            name
-                        } else {
-                            format!("{}/{name}", config.remote.to_string_lossy())
-                        }
-                    }));
-                }
-                (
-                    display_ref(branch_ref),
-                    match upstream {
-                        UpstreamStatus::NotConfigured => Some("未设置上游".to_owned()),
-                        UpstreamStatus::Unavailable { .. } => Some("上游引用不可用".into()),
-                        UpstreamStatus::Deleted { .. } => Some("上游已删除".into()),
-                        UpstreamStatus::ReadFailed { reason } => Some(reason.clone()),
-                        UpstreamStatus::Resolved { comparison, .. } => {
-                            comparison.as_ref().err().cloned()
-                        }
-                    },
-                )
-            }
-            SyncStatus::DetachedHead { head_oid } => {
-                (head_oid.chars().take(8).collect(), Some("分离 HEAD".into()))
-            }
-            SyncStatus::UnbornBranch { branch_ref, .. } => {
-                (display_ref(branch_ref), Some("尚无提交".into()))
-            }
-            SyncStatus::WorktreeUnavailable { reason } => {
-                ("—".into(), Some(format!("工作树不可访问（{reason}）")))
-            }
-            SyncStatus::ReadFailed { reason } => ("—".into(), Some(reason.clone())),
-        };
-        self.branch = branch;
-        self.issue = issue;
+        self.branch = parsed.branch;
+        self.issue = parsed.issue;
         if let Some((previous, message)) = &self.failure {
             if source(previous).is_some() && source(previous) == source(&snapshot.status) {
                 self.issue = Some(format!("Fetch 失败（{message}）"));
@@ -286,12 +311,19 @@ impl Workspace {
         }
     }
 
-    /// 将当前选中仓已精确读取的 `ChangesSnapshot` 改动数零成本同步至侧边栏行缓存。
+    /// 将当前选中仓或关联工作树已精确读取的 `ChangesSnapshot` 改动数零成本同步至侧边栏与 Worktree 面板缓存。
     pub(super) fn sync_row_local_changes(
         &mut self,
         target: &WorktreeTarget,
         count: git::LocalChangesCount,
     ) {
+        if self.repo_ops.worktrees_owner == Some(target.id) {
+            self.repo_ops
+                .worktree_metrics
+                .entry(target.root.clone())
+                .or_default()
+                .local_changes = Some(count);
+        }
         let Some(row) = self.repo_mut(target.id).filter(|r| r.target == *target) else {
             return;
         };
@@ -302,6 +334,65 @@ impl Workspace {
         if prev_visible != next_visible {
             self.bump_board_version();
         }
+    }
+
+    pub(super) fn load_active_linked_status(&mut self) {
+        let Some(target) = self
+            .active_linked
+            .as_ref()
+            .filter(|w| Some(w.owner_id) == self.selected)
+            .map(|w| w.target.clone())
+        else {
+            return;
+        };
+        let request = self.next_id();
+        self.latest_active_linked_status_request
+            .store(request, Ordering::Relaxed);
+        if let Some(linked) = &mut self.active_linked {
+            linked.loading = true;
+        }
+        let latest = self.latest_active_linked_status_request.clone();
+        self.runtime.status.run(move || {
+            if latest.load(Ordering::Relaxed) != request {
+                return Event::Noop;
+            }
+            let snapshot = git::read_sync(&target);
+            Event::ActiveLinkedStatus {
+                request,
+                target,
+                snapshot,
+            }
+        });
+    }
+
+    pub(super) fn apply_active_linked_status(
+        &mut self,
+        request: u64,
+        target: WorktreeTarget,
+        snapshot: SyncSnapshot,
+    ) {
+        if self
+            .latest_active_linked_status_request
+            .load(Ordering::Relaxed)
+            != request
+        {
+            return;
+        }
+        let Some(linked) = self
+            .active_linked
+            .as_mut()
+            .filter(|w| Some(w.owner_id) == self.selected && w.target == target)
+        else {
+            return;
+        };
+        linked.loading = false;
+        let parsed = parse_sync_status(&snapshot);
+        linked.branch = parsed.branch;
+        linked.upstream = parsed.upstream;
+        linked.upstream_is_local = parsed.upstream_is_local;
+        linked.counts = parsed.counts;
+        linked.issue = parsed.issue;
+        linked.snapshot = Some(snapshot);
     }
 
     /// Refreshes `id` only if its lightweight `.git` fingerprint changed since the last read.
@@ -336,6 +427,7 @@ impl Workspace {
                 common: result.common,
                 snapshot: result.snapshot,
                 stamp: result.stamp,
+                linked_worktree_count: result.linked_worktree_count,
             }
         });
     }
@@ -356,6 +448,7 @@ impl Workspace {
         snapshot: SyncSnapshot,
         common: Option<PathBuf>,
         stamp: Option<git::RepoStateStamp>,
+        linked_worktree_count: usize,
     ) {
         let target = snapshot.worktree.clone();
         let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target) else {
@@ -363,6 +456,7 @@ impl Workspace {
         };
         row.loading = false;
         row.stale = false;
+        row.linked_worktree_count = linked_worktree_count;
         if common.is_some() {
             row.common = common.clone();
         }
@@ -817,6 +911,9 @@ impl Workspace {
         if self.selected.is_some_and(|id| affected.contains(&id)) {
             self.load_history();
             self.load_branches();
+            if self.active_linked.is_some() {
+                self.load_active_linked_status();
+            }
         }
         for id in affected {
             self.start_status(id);
@@ -870,6 +967,9 @@ impl Workspace {
         if self.selected.is_some_and(|id| affected.contains(&id)) {
             self.load_history();
             self.load_branches();
+            if self.active_linked.is_some() {
+                self.load_active_linked_status();
+            }
         }
         for id in affected {
             self.start_status(id);
@@ -900,7 +1000,7 @@ impl Workspace {
         let mut save = vec![target.clone()];
         if shared && common.is_some() {
             for sibling in &self.repos {
-                if sibling.target.id == target.id || sibling.common.as_deref() != common {
+                if sibling.target == *target || sibling.common.as_deref() != common {
                     continue;
                 }
                 affected.push(sibling.target.id);

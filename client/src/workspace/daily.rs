@@ -165,6 +165,7 @@ impl WriteRecord {
 pub(super) enum Effect {
     IndexChanged(String),
     Changed(String),
+    Conflicted(String),
     Pulled {
         head: Result<String, String>,
         conflict: Option<PullStrategy>,
@@ -334,7 +335,9 @@ impl Workspace {
     }
 
     fn valid_target(&mut self, target: &WorktreeTarget) -> bool {
-        if self.current_target().as_ref() != Some(target) {
+        let matches_active = self.current_target().as_ref() == Some(target)
+            || self.owner_target().as_ref() == Some(target);
+        if !matches_active {
             self.daily_error("操作目标已改变，请在当前工作树重新选择");
             return false;
         }
@@ -422,11 +425,25 @@ impl Workspace {
         let store = self.runtime.store_handle();
         let events = self.runtime.events_sender();
         let worktree_id = target.id;
+        let is_linked = self
+            .active_linked
+            .as_ref()
+            .is_some_and(|w| w.owner_id == worktree_id && w.target == target);
+        let owner_target = self.owner_target();
         self.runtime.write.run(move || {
             let result = store
                 .query(move |db| db.worktree(worktree_id).map_err(|e| e.to_string()))
                 .and_then(|current| {
-                    if current.as_ref() == Some(&target) {
+                    let target_valid = if is_linked {
+                        owner_target.as_ref().is_some_and(|owner| {
+                            current.as_ref() == Some(owner)
+                                && crate::git::common_dir(&target.root).ok()
+                                    == crate::git::common_dir(&owner.root).ok()
+                        })
+                    } else {
+                        current.as_ref() == Some(&target)
+                    };
+                    if target_valid {
                         let reporter: Box<dyn FnMut(String, Option<u8>) + Send> =
                             Box::new(move |progress, percent| {
                                 let _ =
@@ -954,6 +971,7 @@ impl Workspace {
             return;
         };
         let index_only = matches!(result, Ok(Effect::IndexChanged(_)));
+        let mut conflicted = false;
         let mut pulled = None;
         let feedback = result.and_then(|effect| match effect {
             Effect::Pulled {
@@ -963,6 +981,7 @@ impl Workspace {
                 at,
             } => {
                 pulled = fetched.map(|f| (f, at));
+                conflicted = conflict.is_some();
                 match conflict {
                     Some(PullStrategy::Merge) => {
                         Ok("Pull 合并遇到冲突，请在顶部横幅解决冲突后完成合并或中止".to_owned())
@@ -972,6 +991,10 @@ impl Workspace {
                     }
                     _ => head.map(|oid| format!("Pull 完成，当前 HEAD {}", short_oid(&oid))),
                 }
+            }
+            Effect::Conflicted(text) => {
+                conflicted = true;
+                Ok(text)
             }
             Effect::Changed(text) | Effect::IndexChanged(text) => Ok(text),
             Effect::Committed { message, oid } => {
@@ -987,7 +1010,8 @@ impl Workspace {
         });
         record.result = Some(feedback.clone());
         self.bump_board_version();
-        let current = self.current_target().as_ref() == Some(&target);
+        let current = self.current_target().as_ref() == Some(&target)
+            || self.owner_target().as_ref() == Some(&target);
         let affected = if index_only {
             Vec::new()
         } else if let Some((receipt, at)) = pulled {
@@ -997,6 +1021,11 @@ impl Workspace {
             self.related_worktrees(&target)
         };
         if current {
+            if conflicted {
+                self.repo_ops.conflict_attention_seq =
+                    self.repo_ops.conflict_attention_seq.wrapping_add(1);
+                self.repo_ops.conflict_attention_target = Some(target.clone());
+            }
             if !index_only {
                 self.load_cherry_pick_state();
                 self.load_repo_op_states();
@@ -1010,15 +1039,11 @@ impl Workspace {
                         target: target.clone(),
                     });
                 }
-                if self
-                    .repo_ops
-                    .worktrees
-                    .as_ref()
-                    .is_some_and(|(t, _)| t == &target)
-                {
-                    self.dispatch_repo_op(super::RepoOpAction::LoadWorktrees {
-                        target: target.clone(),
-                    });
+                if self.repo_ops.worktrees_owner == Some(target.id) {
+                    self.load_worktrees(self.panel == Panel::Worktrees);
+                }
+                if self.active_linked.is_some() {
+                    self.load_active_linked_status();
                 }
                 if self
                     .repo_ops

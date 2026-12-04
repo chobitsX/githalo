@@ -87,7 +87,7 @@ impl Workspace {
             .store(request, Ordering::Relaxed);
         self.shelves.loading = true;
         let latest = self.latest_shelves_request.clone();
-        let pool = if self.panel == Panel::Shelf {
+        let pool = if self.panel == Panel::Stash {
             &self.runtime.detail
         } else {
             &self.runtime.prefetch
@@ -101,7 +101,7 @@ impl Workspace {
     }
 
     fn current_shelf_snapshot(&self, snapshot: &Arc<ShelfSnapshot>) -> bool {
-        self.panel == Panel::Shelf
+        self.panel == Panel::Stash
             && self.current_target().as_ref() == Some(snapshot.worktree())
             && self
                 .shelves
@@ -121,7 +121,7 @@ impl Workspace {
         let Some(target) = self.current_target() else {
             return;
         };
-        if self.panel != Panel::Shelf
+        if self.panel != Panel::Stash
             || self.shelves.selected.as_ref() != Some(&entry)
             || !entry.files.contains(&file)
         {
@@ -227,7 +227,7 @@ impl Workspace {
                         self.shelves.snapshot = None;
                         self.shelves.selected = None;
                         self.close_shelf_diff();
-                        if self.panel == Panel::Shelf {
+                        if self.panel == Panel::Stash {
                             self.shelves.error = Some(err);
                         }
                         return;
