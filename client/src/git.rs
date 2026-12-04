@@ -38,6 +38,7 @@ pub struct RepoStateStamp {
     packed_refs: Option<FileStamp>,
     config: Option<FileStamp>,
     worktree_config: Option<FileStamp>,
+    worktrees_dir: Option<FileStamp>,
     branch_ref_path: Option<PathBuf>,
     branch_ref_bytes: Option<Vec<u8>>,
     tracking_ref_path: Option<PathBuf>,
@@ -67,6 +68,9 @@ impl RepoStateStamp {
             return false;
         }
         if FileStamp::read(&self.git_dir.join("config.worktree")) != self.worktree_config {
+            return false;
+        }
+        if FileStamp::read(&self.common_dir.join("worktrees")) != self.worktrees_dir {
             return false;
         }
         if let Some(path) = &self.branch_ref_path
@@ -157,6 +161,7 @@ fn capture_state_stamp(
         packed_refs: FileStamp::read(&common_dir.join("packed-refs")),
         config: FileStamp::read(&common_dir.join("config")),
         worktree_config: FileStamp::read(&git_dir.join("config.worktree")),
+        worktrees_dir: FileStamp::read(&common_dir.join("worktrees")),
         branch_ref_path,
         branch_ref_bytes,
         tracking_ref_path,
@@ -169,6 +174,24 @@ pub struct SyncReadResult {
     pub snapshot: SyncSnapshot,
     pub common: Option<PathBuf>,
     pub stamp: Option<RepoStateStamp>,
+    pub linked_worktree_count: usize,
+}
+
+/// 零子进程统计 `<common_dir>/worktrees` 下的关联工作树数量（设上限防极端目录阻塞）。
+pub fn count_linked_worktrees_fast(common_dir: &Path) -> usize {
+    let dir = common_dir.join("worktrees");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for item in entries.take(256) {
+        let Ok(entry) = item else { continue };
+        let path = entry.path();
+        if path.is_dir() && path.join("gitdir").is_file() {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// 仓库本地未提交改动计数摘要（用于侧边栏仓库/子仓列表轻量展示）。
@@ -239,6 +262,7 @@ pub fn read_sync_with_common(target: &WorktreeTarget) -> SyncReadResult {
                 },
                 common: None,
                 stamp: None,
+                linked_worktree_count: 0,
             };
         }
     };
@@ -250,6 +274,7 @@ pub fn read_sync_with_common(target: &WorktreeTarget) -> SyncReadResult {
         &resolved.common_dir,
         &status,
     );
+    let linked_worktree_count = count_linked_worktrees_fast(&resolved.common_dir);
     SyncReadResult {
         snapshot: SyncSnapshot {
             worktree: target.clone(),
@@ -257,6 +282,7 @@ pub fn read_sync_with_common(target: &WorktreeTarget) -> SyncReadResult {
         },
         common: Some(resolved.common_dir),
         stamp,
+        linked_worktree_count,
     }
 }
 

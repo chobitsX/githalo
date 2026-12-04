@@ -2080,7 +2080,6 @@ impl DesktopView {
                 // Group 4: New Worktree from branch
                 items.push(menu_rule());
                 {
-                    let wt_target = snapshot.worktree().clone();
                     let wt_branch = name.clone();
                     items.push(menu_item(
                         "bt-new-worktree",
@@ -2092,12 +2091,7 @@ impl DesktopView {
                         None,
                         cx,
                         move |view, _, window, cx| {
-                            view.open_worktrees_dialog_with_ref(
-                                wt_target.clone(),
-                                Some(wt_branch.clone()),
-                                window,
-                                cx,
-                            );
+                            view.open_create_worktree_dialog(Some(wt_branch.clone()), window, cx);
                         },
                     ));
                 }
@@ -2403,7 +2397,6 @@ impl DesktopView {
 
                 items.push(menu_rule());
                 {
-                    let wt_target = snapshot.worktree().clone();
                     let wt_branch = full_name.clone();
                     items.push(menu_item(
                         "bt-remote-worktree",
@@ -2415,12 +2408,7 @@ impl DesktopView {
                         None,
                         cx,
                         move |view, _, window, cx| {
-                            view.open_worktrees_dialog_with_ref(
-                                wt_target.clone(),
-                                Some(wt_branch.clone()),
-                                window,
-                                cx,
-                            );
+                            view.open_create_worktree_dialog(Some(wt_branch.clone()), window, cx);
                         },
                     ));
                 }

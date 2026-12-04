@@ -1,10 +1,11 @@
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
 };
 
-use super::{Event, Workspace, daily::Effect};
+use super::{Event, Panel, Workspace, WorktreeId, daily::Effect};
 use crate::{
     branch_ops::{self, BranchSnapshot},
     conflict_ops::{self, ConflictStrategy, ThreeWayConflict},
@@ -18,7 +19,10 @@ use crate::{
         self, InteractiveRebasePreview, RebaseAbortOutcome, RebaseOutcome, RebasePreview,
         RebaseStatus, RebaseTodoItem,
     },
-    repo_admin::{self, LinkedWorktreeInfo, RemoteEntry},
+    repo_admin::{
+        self, LinkedWorktreeInfo, RemoteEntry, WorktreeMetrics, WorktreeSyncOutcome,
+        WorktreeSyncPreview, WorktreeSyncStrategy,
+    },
     staging::{
         self, ChangesHead, ChangesSnapshot, CommitOptions, CommitScope, DiffSide, FileChange,
     },
@@ -228,6 +232,7 @@ pub enum RepoOpAction {
         new_branch: Option<String>,
         commit_or_branch: String,
         register: bool,
+        switch_after: bool,
     },
     LockLinkedWorktree {
         target: WorktreeTarget,
@@ -242,9 +247,22 @@ pub enum RepoOpAction {
         target: WorktreeTarget,
         path: PathBuf,
         force: bool,
+        delete_branch: Option<(String, bool)>,
     },
     PruneLinkedWorktrees {
         target: WorktreeTarget,
+    },
+    PrepareWorktreeSync {
+        target: WorktreeTarget,
+        base_ref: Option<OsString>,
+        base_oid: Option<String>,
+        main_base_ref: Option<OsString>,
+        main_base_oid: Option<String>,
+    },
+    ExecuteWorktreeSync {
+        preview_id: u64,
+        strategy: WorktreeSyncStrategy,
+        autostash: bool,
     },
     LoadFileInspect {
         target: WorktreeTarget,
@@ -334,6 +352,7 @@ pub enum RepoOpPreview {
     Merge(Arc<MergePreview>),
     Rebase(Arc<RebasePreview>),
     InteractiveRebase(Arc<InteractiveRebasePreview>),
+    WorktreeSync(Arc<WorktreeSyncPreview>),
 }
 
 #[derive(Default)]
@@ -343,6 +362,8 @@ pub struct RepoOpsState {
     pub rebase_status: Option<Arc<RebaseStatus>>,
     pub conflict: Option<Arc<ThreeWayConflict>>,
     pub conflict_loading: bool,
+    pub conflict_attention_seq: u64,
+    pub conflict_attention_target: Option<WorktreeTarget>,
     pub head_message: Option<(WorktreeTarget, String)>,
     pub remotes: Option<(WorktreeTarget, Vec<RemoteEntry>)>,
     pub remotes_loading: bool,
@@ -351,7 +372,10 @@ pub struct RepoOpsState {
     pub remote_branches: Option<(WorktreeTarget, Vec<String>)>,
     pub remote_branches_loading: bool,
     pub worktrees: Option<(WorktreeTarget, Vec<LinkedWorktreeInfo>)>,
+    pub worktrees_owner: Option<WorktreeId>,
+    pub worktree_metrics: BTreeMap<PathBuf, WorktreeMetrics>,
     pub worktrees_loading: bool,
+    pub worktree_metrics_loading: bool,
     pub file_inspect: Option<Arc<FileInspectData>>,
     pub file_inspect_loading: bool,
     pub compare: Option<CompareRevisionsData>,
@@ -371,6 +395,8 @@ pub struct RepoOpsState {
     tags_request: u64,
     remote_branches_request: u64,
     worktrees_request: u64,
+    worktree_metrics_request: u64,
+    worktrees_include_metrics: bool,
     admin_request: u64,
     inspect_request: u64,
     compare_request: u64,
@@ -386,6 +412,33 @@ impl RepoOpsState {
         *self = Self::default();
         self.admin_busy = admin_busy;
         self.admin_request = admin_request;
+    }
+
+    /// 在同一仓库的不同关联工作树之间切换时保留 worktree 列表与缓存度量，防止侧边栏闪白重载。
+    pub(super) fn reset_for_linked_switch(&mut self) {
+        let admin_busy = self.admin_busy;
+        let admin_request = self.admin_request;
+        let conflict_attention_seq = self.conflict_attention_seq;
+        let worktrees = self.worktrees.take();
+        let worktrees_owner = self.worktrees_owner;
+        let worktree_metrics = std::mem::take(&mut self.worktree_metrics);
+        let worktrees_loading = self.worktrees_loading;
+        let worktree_metrics_loading = self.worktree_metrics_loading;
+        let worktrees_request = self.worktrees_request;
+        let worktree_metrics_request = self.worktree_metrics_request;
+        let worktrees_include_metrics = self.worktrees_include_metrics;
+        *self = Self::default();
+        self.admin_busy = admin_busy;
+        self.admin_request = admin_request;
+        self.conflict_attention_seq = conflict_attention_seq;
+        self.worktrees = worktrees;
+        self.worktrees_owner = worktrees_owner;
+        self.worktree_metrics = worktree_metrics;
+        self.worktrees_loading = worktrees_loading;
+        self.worktree_metrics_loading = worktree_metrics_loading;
+        self.worktrees_request = worktrees_request;
+        self.worktree_metrics_request = worktree_metrics_request;
+        self.worktrees_include_metrics = worktrees_include_metrics;
     }
 }
 
@@ -404,10 +457,13 @@ pub(super) enum RepoOpEvent {
     Tags(u64, WorktreeTarget, Result<Vec<TagInfo>, String>),
     RemoteBranches(u64, WorktreeTarget, Result<Vec<String>, String>),
     Worktrees(u64, WorktreeTarget, Result<Vec<LinkedWorktreeInfo>, String>),
+    WorktreeMetrics(u64, WorktreeId, BTreeMap<PathBuf, WorktreeMetrics>),
     AdminCreated {
         serial: u64,
         group: Option<super::GroupId>,
         register: bool,
+        owner_id: Option<WorktreeId>,
+        switch_after: bool,
         result: Result<(PathBuf, String), String>,
     },
     FileInspect(u64, Result<Box<FileInspectData>, String>),
@@ -455,6 +511,57 @@ impl Workspace {
                     rebase,
                 }),
             ))
+        });
+    }
+
+    /// 异步加载当前选中仓库的关联工作树列表；当处于 Worktree 面板时顺带刷新每项本地改动与提交差。
+    pub(super) fn load_worktrees(&mut self, include_metrics: bool) {
+        let Some(owner) = self.owner_target() else {
+            return;
+        };
+        if self.writing(owner.id) {
+            return;
+        }
+        let request = self.next_id();
+        self.repo_ops.worktrees_request = request;
+        self.repo_ops.worktrees_loading = true;
+        if include_metrics {
+            self.repo_ops.worktrees_include_metrics = true;
+        }
+        self.latest_worktrees_request
+            .store(request, Ordering::Relaxed);
+        let latest = self.latest_worktrees_request.clone();
+        let pool = if self.panel == Panel::Worktrees {
+            &self.runtime.detail
+        } else {
+            &self.runtime.prefetch
+        };
+        pool.run(move || {
+            if latest.load(Ordering::Relaxed) != request {
+                return event(RepoOpEvent::Worktrees(request, owner, Ok(Vec::new())));
+            }
+            let result = repo_admin::list_worktrees(&owner);
+            event(RepoOpEvent::Worktrees(request, owner, result))
+        });
+    }
+
+    fn load_worktree_metrics(&mut self, owner_id: WorktreeId, list: Vec<LinkedWorktreeInfo>) {
+        if list.is_empty() {
+            self.repo_ops.worktree_metrics.clear();
+            self.repo_ops.worktree_metrics_loading = false;
+            return;
+        }
+        let request = self.next_id();
+        self.repo_ops.worktree_metrics_request = request;
+        self.repo_ops.worktree_metrics_loading = true;
+        self.latest_worktrees_metrics_request
+            .store(request, Ordering::Relaxed);
+        let latest = self.latest_worktrees_metrics_request.clone();
+        self.runtime.dirty.run(move || {
+            let metrics = repo_admin::read_worktree_metrics(&list, 32, || {
+                latest.load(Ordering::Relaxed) != request
+            });
+            event(RepoOpEvent::WorktreeMetrics(request, owner_id, metrics))
         });
     }
 
@@ -728,35 +835,33 @@ impl Workspace {
                 self.cancel_repo_op_preview();
                 self.write(target, move || {
                     let source = preview.source_display().to_owned();
-                    let message = match merge_ops::execute(&preview, mode)? {
-                        MergeOutcome::AlreadyUpToDate => {
-                            format!("当前分支已包含 {source} 的全部提交，无需合并")
-                        }
-                        MergeOutcome::FastForwarded { new_head_oid } => format!(
-                            "已快进合并 {source} 至 {}",
-                            short_oid(&new_head_oid)
-                        ),
-                        MergeOutcome::Merged { new_head_oid } => format!(
+                    match merge_ops::execute(&preview, mode)? {
+                        MergeOutcome::AlreadyUpToDate => Ok(Effect::Changed(format!(
+                            "当前分支已包含 {source} 的全部提交，无需合并"
+                        ))),
+                        MergeOutcome::FastForwarded { new_head_oid } => Ok(Effect::Changed(
+                            format!("已快进合并 {source} 至 {}", short_oid(&new_head_oid)),
+                        )),
+                        MergeOutcome::Merged { new_head_oid } => Ok(Effect::Changed(format!(
                             "已合并 {source}，合并提交 {}",
                             short_oid(&new_head_oid)
-                        ),
-                        MergeOutcome::Squashed => {
-                            format!("已压缩合并 {source} 到暂存区，请前往 Commit 页提交")
-                        }
+                        ))),
+                        MergeOutcome::Squashed => Ok(Effect::Changed(format!(
+                            "已压缩合并 {source} 到暂存区，请前往 Commit 页提交"
+                        ))),
                         MergeOutcome::Stopped { status, .. } => {
                             let names: Vec<_> = status
                                 .conflicts()
                                 .iter()
                                 .map(|p| p.display().to_string())
                                 .collect();
-                            format!(
+                            Ok(Effect::Conflicted(format!(
                                 "合并 {source} 遇到冲突（{} 个文件：{}），请解决冲突后完成合并或中止",
                                 names.len(),
                                 names.join("、")
-                            )
+                            )))
                         }
-                    };
-                    Ok(Effect::Changed(message))
+                    }
                 });
             }
             RepoOpAction::MarkMergeResolved { status, path } => {
@@ -945,21 +1050,26 @@ impl Workspace {
                     .trim_start_matches("refs/heads/")
                     .trim_start_matches("refs/remotes/")
                     .to_owned();
-                self.write(target.clone(), move || {
-                    let message = match rebase_ops::checkout_and_rebase(
+                self.write(
+                    target.clone(),
+                    move || match rebase_ops::checkout_and_rebase(
                         &target,
                         &branch_ref,
                         &onto_ref,
                         autostash,
                     )? {
-                        RebaseOutcome::Completed { new_head_oid } => format!(
+                        RebaseOutcome::Completed { new_head_oid } => Ok(Effect::Changed(format!(
                             "已检出 {branch_display} 并 Rebase 到 {onto_display}，当前 HEAD {}",
                             short_oid(&new_head_oid)
+                        ))),
+                        RebaseOutcome::Stopped { status, .. } => {
+                            Ok(Effect::Conflicted(rebase_stopped_message(&status)))
+                        }
+                        RebaseOutcome::AutostashConflict { new_head_oid, .. } => Ok(
+                            Effect::Conflicted(autostash_conflict_message(&new_head_oid)),
                         ),
-                        RebaseOutcome::Stopped { status, .. } => rebase_stopped_message(&status),
-                    };
-                    Ok(Effect::Changed(message))
-                });
+                    },
+                );
             }
             RepoOpAction::OpenConflict { target, path } => {
                 if !self.check_prepare_target(&target) {
@@ -1077,14 +1187,18 @@ impl Workspace {
                 self.cancel_repo_op_preview();
                 self.write(target, move || {
                     let onto = preview.onto_display().to_owned();
-                    let message = match rebase_ops::execute_rebase(&preview, autostash)? {
-                        RebaseOutcome::Completed { new_head_oid } => format!(
+                    match rebase_ops::execute_rebase(&preview, autostash)? {
+                        RebaseOutcome::Completed { new_head_oid } => Ok(Effect::Changed(format!(
                             "已 Rebase 到 {onto}，当前 HEAD {}",
                             short_oid(&new_head_oid)
+                        ))),
+                        RebaseOutcome::Stopped { status, .. } => {
+                            Ok(Effect::Conflicted(rebase_stopped_message(&status)))
+                        }
+                        RebaseOutcome::AutostashConflict { new_head_oid, .. } => Ok(
+                            Effect::Conflicted(autostash_conflict_message(&new_head_oid)),
                         ),
-                        RebaseOutcome::Stopped { status, .. } => rebase_stopped_message(&status),
-                    };
-                    Ok(Effect::Changed(message))
+                    }
                 });
             }
             RepoOpAction::PrepareInteractiveRebase { target, from_oid } => {
@@ -1119,17 +1233,18 @@ impl Workspace {
                 let target = preview.worktree().clone();
                 self.cancel_repo_op_preview();
                 self.write(target, move || {
-                    let message =
-                        match rebase_ops::execute_interactive(&preview, &items, autostash)? {
-                            RebaseOutcome::Completed { new_head_oid } => format!(
-                                "交互式 Rebase 完成，当前 HEAD {}",
-                                short_oid(&new_head_oid)
-                            ),
-                            RebaseOutcome::Stopped { status, .. } => {
-                                rebase_stopped_message(&status)
-                            }
-                        };
-                    Ok(Effect::Changed(message))
+                    match rebase_ops::execute_interactive(&preview, &items, autostash)? {
+                        RebaseOutcome::Completed { new_head_oid } => Ok(Effect::Changed(format!(
+                            "交互式 Rebase 完成，当前 HEAD {}",
+                            short_oid(&new_head_oid)
+                        ))),
+                        RebaseOutcome::Stopped { status, .. } => {
+                            Ok(Effect::Conflicted(rebase_stopped_message(&status)))
+                        }
+                        RebaseOutcome::AutostashConflict { new_head_oid, .. } => Ok(
+                            Effect::Conflicted(autostash_conflict_message(&new_head_oid)),
+                        ),
+                    }
                 });
             }
             RepoOpAction::MarkRebaseResolved { status, path } => {
@@ -1153,15 +1268,18 @@ impl Workspace {
                 }
                 let target = status.worktree().clone();
                 self.write(target, move || {
-                    let message = match rebase_ops::continue_rebase(&status)? {
-                        RebaseOutcome::Completed { new_head_oid } => {
-                            format!("Rebase 已全部完成，当前 HEAD {}", short_oid(&new_head_oid))
-                        }
+                    match rebase_ops::continue_rebase(&status)? {
+                        RebaseOutcome::Completed { new_head_oid } => Ok(Effect::Changed(format!(
+                            "Rebase 已全部完成，当前 HEAD {}",
+                            short_oid(&new_head_oid)
+                        ))),
                         RebaseOutcome::Stopped { status: next, .. } => {
-                            rebase_stopped_message(&next)
+                            Ok(Effect::Conflicted(rebase_stopped_message(&next)))
                         }
-                    };
-                    Ok(Effect::Changed(message))
+                        RebaseOutcome::AutostashConflict { new_head_oid, .. } => Ok(
+                            Effect::Conflicted(autostash_conflict_message(&new_head_oid)),
+                        ),
+                    }
                 });
             }
             RepoOpAction::SkipRebase { status } => {
@@ -1170,17 +1288,17 @@ impl Workspace {
                     return;
                 }
                 let target = status.worktree().clone();
-                self.write(target, move || {
-                    let message = match rebase_ops::skip_rebase(&status)? {
-                        RebaseOutcome::Completed { new_head_oid } => format!(
-                            "已跳过提交并完成 Rebase，当前 HEAD {}",
-                            short_oid(&new_head_oid)
-                        ),
-                        RebaseOutcome::Stopped { status: next, .. } => {
-                            rebase_stopped_message(&next)
-                        }
-                    };
-                    Ok(Effect::Changed(message))
+                self.write(target, move || match rebase_ops::skip_rebase(&status)? {
+                    RebaseOutcome::Completed { new_head_oid } => Ok(Effect::Changed(format!(
+                        "已跳过提交并完成 Rebase，当前 HEAD {}",
+                        short_oid(&new_head_oid)
+                    ))),
+                    RebaseOutcome::Stopped { status: next, .. } => {
+                        Ok(Effect::Conflicted(rebase_stopped_message(&next)))
+                    }
+                    RebaseOutcome::AutostashConflict { new_head_oid, .. } => Ok(
+                        Effect::Conflicted(autostash_conflict_message(&new_head_oid)),
+                    ),
                 });
             }
             RepoOpAction::AbortRebase { status } => {
@@ -1220,6 +1338,8 @@ impl Workspace {
                         serial,
                         group,
                         register: true,
+                        owner_id: None,
+                        switch_after: false,
                         result,
                     })
                 });
@@ -1243,6 +1363,8 @@ impl Workspace {
                         serial,
                         group,
                         register: true,
+                        owner_id: None,
+                        switch_after: false,
                         result,
                     })
                 });
@@ -1286,15 +1408,96 @@ impl Workspace {
                 });
             }
             RepoOpAction::LoadWorktrees { target } => {
-                if self.current_target().as_ref() != Some(&target) {
+                if self.owner_target().as_ref() == Some(&target)
+                    || self.current_target().as_ref() == Some(&target)
+                {
+                    self.load_worktrees(self.panel == Panel::Worktrees);
+                }
+            }
+            RepoOpAction::PrepareWorktreeSync {
+                target,
+                base_ref,
+                base_oid,
+                main_base_ref,
+                main_base_oid,
+            } => {
+                if !self.check_prepare_target(&target) {
                     return;
                 }
-                let request = self.next_id();
-                self.repo_ops.worktrees_request = request;
-                self.repo_ops.worktrees_loading = true;
-                self.runtime.detail.run(move || {
-                    let result = repo_admin::list_worktrees(&target);
-                    event(RepoOpEvent::Worktrees(request, target, result))
+                self.start_repo_op_preview(move || {
+                    Ok(RepoOpPreview::WorktreeSync(Arc::new(
+                        repo_admin::preview_worktree_sync(
+                            &target,
+                            base_ref.as_deref(),
+                            base_oid.as_deref(),
+                            main_base_ref.as_deref(),
+                            main_base_oid.as_deref(),
+                        )?,
+                    )))
+                });
+            }
+            RepoOpAction::ExecuteWorktreeSync {
+                preview_id,
+                strategy,
+                autostash,
+            } => {
+                let Some(RepoOpPreview::WorktreeSync(preview)) = self
+                    .repo_ops
+                    .preview
+                    .as_ref()
+                    .filter(|_| self.repo_ops.preview_id == preview_id)
+                    .cloned()
+                else {
+                    self.daily_error("工作树同步预览已过期，请重新打开同步窗口");
+                    return;
+                };
+                if self.current_target().as_ref() != Some(&preview.worktree) {
+                    self.daily_error("工作树已变更，请重新核对同步目标");
+                    return;
+                }
+                let target = preview.worktree.clone();
+                self.cancel_repo_op_preview();
+                self.write(target, move || {
+                    let base = preview.base.display.clone();
+                    let branch = preview.target_branch_display.clone();
+                    match repo_admin::execute_worktree_sync(&preview, strategy, autostash)? {
+                        WorktreeSyncOutcome::AlreadyUpToDate => Ok(Effect::Changed(format!(
+                            "{branch} 已与 {base} 保持一致，无需更新"
+                        ))),
+                        WorktreeSyncOutcome::FastForwarded { new_head_oid } => Ok(Effect::Changed(
+                            format!("已快进拉平至 {base}（{}）", short_oid(&new_head_oid)),
+                        )),
+                        WorktreeSyncOutcome::Rebased { new_head_oid } => Ok(Effect::Changed(
+                            format!(
+                                "已将 {branch} Rebase 到 {base}（{}）",
+                                short_oid(&new_head_oid)
+                            ),
+                        )),
+                        WorktreeSyncOutcome::Merged { new_head_oid } => Ok(Effect::Changed(
+                            format!(
+                                "已将 {base} 合并到 {branch}（{}）",
+                                short_oid(&new_head_oid)
+                            ),
+                        )),
+                        WorktreeSyncOutcome::MergeConflict { status, .. } => {
+                            let names: Vec<_> = status
+                                .conflicts()
+                                .iter()
+                                .map(|p| p.display().to_string())
+                                .collect();
+                            Ok(Effect::Conflicted(format!(
+                                "合并 {base} 遇到冲突（{} 个文件：{}），请在 Commit 面板解决冲突或中止",
+                                names.len(),
+                                names.join("、")
+                            )))
+                        }
+                        WorktreeSyncOutcome::RebaseConflict { status, .. } => {
+                            Ok(Effect::Conflicted(rebase_stopped_message(&status)))
+                        }
+                        WorktreeSyncOutcome::AutostashConflict { new_head_oid, .. } => {
+                            Ok(Effect::Conflicted(autostash_conflict_message(&new_head_oid)))
+                        }
+                    }
                 });
             }
             RepoOpAction::AddLinkedWorktree {
@@ -1303,10 +1506,12 @@ impl Workspace {
                 new_branch,
                 commit_or_branch,
                 register,
+                switch_after,
             } => {
                 let serial = self.next_id();
                 self.repo_ops.admin_request = serial;
                 self.repo_ops.admin_busy = true;
+                let owner_id = target.id;
                 self.runtime.write.run(move || {
                     let result = repo_admin::add_worktree(
                         &target,
@@ -1322,6 +1527,8 @@ impl Workspace {
                         serial,
                         group: None,
                         register,
+                        owner_id: Some(owner_id),
+                        switch_after,
                         result,
                     })
                 });
@@ -1346,13 +1553,30 @@ impl Workspace {
                 target,
                 path,
                 force,
+                delete_branch,
             } => {
                 self.write(target.clone(), move || {
-                    repo_admin::remove_worktree(&target, &path, force)?;
-                    Ok(Effect::Changed(format!(
-                        "已移除关联工作树 {}",
-                        path.display()
-                    )))
+                    let branch_ref = delete_branch
+                        .as_ref()
+                        .map(|(name, force_branch)| (name.as_str(), *force_branch));
+                    let outcome =
+                        repo_admin::remove_worktree_with_branch(&target, &path, force, branch_ref)?;
+                    let dir_label = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    let msg = if outcome.branch_deleted {
+                        let branch_name = delete_branch
+                            .as_ref()
+                            .map(|(n, _)| n.as_str())
+                            .unwrap_or("");
+                        format!("已移除关联工作树 {dir_label} 并删除分支 {branch_name}")
+                    } else if let Some(warn) = outcome.branch_warning {
+                        format!("已移除关联工作树 {dir_label}（{warn}）")
+                    } else {
+                        format!("已移除关联工作树 {}", path.display())
+                    };
+                    Ok(Effect::Changed(msg))
                 });
             }
             RepoOpAction::PruneLinkedWorktrees { target } => {
@@ -1776,17 +2000,75 @@ impl Workspace {
                 if serial == self.repo_ops.worktrees_request =>
             {
                 self.repo_ops.worktrees_loading = false;
-                if self.current_target().as_ref() == Some(&target) {
+                let include_metrics = std::mem::take(&mut self.repo_ops.worktrees_include_metrics)
+                    || self.panel == Panel::Worktrees;
+                if self.latest_worktrees_request.load(Ordering::Relaxed) == serial
+                    && self.selected == Some(target.id)
+                {
                     match result {
-                        Ok(list) => self.repo_ops.worktrees = Some((target, list)),
-                        Err(err) => self.daily_error(err),
+                        Ok(list) => {
+                            let linked_count = list.iter().filter(|w| !w.is_main).count();
+                            if let Some(row) = self.repo_mut(target.id)
+                                && row.linked_worktree_count != linked_count
+                            {
+                                row.linked_worktree_count = linked_count;
+                                self.bump_board_version();
+                            }
+                            self.repo_ops.worktrees_owner = Some(target.id);
+                            self.repo_ops.worktree_metrics.retain(|path, _| {
+                                list.iter().any(|w| &w.path == path && w.prunable.is_none())
+                            });
+                            let active_lost = self
+                                .active_linked
+                                .as_ref()
+                                .filter(|w| w.owner_id == target.id)
+                                .is_some_and(|linked| {
+                                    !list.iter().any(|w| {
+                                        w.path == linked.target.root && w.prunable.is_none()
+                                    })
+                                });
+                            if include_metrics {
+                                self.load_worktree_metrics(target.id, list.clone());
+                            }
+                            self.repo_ops.worktrees = Some((target, list));
+                            if active_lost {
+                                self.select_linked_worktree(None);
+                                self.message = Some(
+                                    crate::i18n::tr(
+                                        "原关联工作树已移除或失效，已切换回主仓库",
+                                        "Active linked worktree was removed or unavailable; switched back to main repository",
+                                    )
+                                    .to_owned(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if self.panel == Panel::Worktrees {
+                                self.daily_error(err);
+                            }
+                        }
                     }
+                }
+            }
+            RepoOpEvent::WorktreeMetrics(serial, owner_id, metrics)
+                if serial == self.repo_ops.worktree_metrics_request =>
+            {
+                self.repo_ops.worktree_metrics_loading = false;
+                if self
+                    .latest_worktrees_metrics_request
+                    .load(Ordering::Relaxed)
+                    == serial
+                    && self.repo_ops.worktrees_owner == Some(owner_id)
+                {
+                    self.repo_ops.worktree_metrics = metrics;
                 }
             }
             RepoOpEvent::AdminCreated {
                 serial,
                 group,
                 register,
+                owner_id,
+                switch_after,
                 result,
             } if serial == self.repo_ops.admin_request => {
                 self.repo_ops.admin_busy = false;
@@ -1795,10 +2077,18 @@ impl Workspace {
                         self.daily.notice = Some(message.clone());
                         self.message = Some(message);
                         if register {
-                            self.dispatch(super::Action::AddRepo { path: root, group });
+                            self.dispatch(super::Action::AddRepo {
+                                path: root.clone(),
+                                group,
+                            });
                         }
-                        if let Some(target) = self.current_target() {
-                            self.dispatch_repo_op(RepoOpAction::LoadWorktrees { target });
+                        if owner_id.is_some() && owner_id == self.selected {
+                            self.load_worktrees(self.panel == Panel::Worktrees);
+                            if switch_after {
+                                self.select_linked_worktree(Some(root));
+                            }
+                        } else if self.selected.is_some() {
+                            self.load_worktrees(self.panel == Panel::Worktrees);
                         }
                     }
                     Err(err) => self.daily_error(err),
@@ -1854,6 +2144,17 @@ fn rebase_stopped_message(status: &RebaseStatus) -> String {
     } else {
         format!("Rebase{step}已暂停，可继续、跳过或中止")
     }
+}
+
+fn autostash_conflict_message(new_head_oid: &str) -> String {
+    let suffix = if new_head_oid.is_empty() {
+        String::new()
+    } else {
+        format!("（HEAD {}）", short_oid(new_head_oid))
+    };
+    format!(
+        "变基已完成{suffix}，但恢复自动暂存（autostash）的本地改动时发生冲突，请在 Commit 面板解决冲突"
+    )
 }
 
 fn short_oid(oid: &str) -> &str {

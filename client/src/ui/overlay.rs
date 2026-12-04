@@ -9,6 +9,7 @@ use githalo::history_ops::RevertStatus;
 use githalo::i18n::{is_zh, tr};
 use githalo::merge_ops::MergeStatus;
 use githalo::rebase_ops::RebaseStatus;
+use githalo::repo_admin::LinkedWorktreeInfo;
 use githalo::workspace::{
     Action, CherryPickAction, DailyAction, GroupId, RepoOpAction, WorktreeId,
 };
@@ -22,7 +23,7 @@ use gpui::{
 
 use super::admin::{
     CloneRepoForm, CompareRevisionsDialog, FileInspectDialog, InitRepoForm, RemotesDialog,
-    TagsDialog, WorktreesDialog,
+    TagsDialog,
 };
 use super::branches::{
     BranchMenuTarget, CheckoutAndRebaseDialog, CheckoutRemoteForm, DeleteRemoteBranchDialog,
@@ -49,6 +50,7 @@ use super::repo_ops::{
 use super::shelf::{DeleteShelfDialog, ShelveForm, UnshelveDialog};
 use super::stash::{StashReview, StashSaveForm};
 use super::toolbar::ToolbarPicker;
+use super::worktrees::{CreateWorktreeForm, RemoveWorktreeDialog, SyncWorktreeDialog};
 use super::{Confirm, DesktopView, Dismiss, TextField};
 
 #[derive(Clone)]
@@ -58,6 +60,7 @@ pub(super) enum MenuKind {
     WorkingDiffActions,
     StashActions,
     ShelfActions,
+    WorktreeItem(LinkedWorktreeInfo),
     Branches,
     BranchActions {
         snapshot: Arc<BranchSnapshot>,
@@ -112,6 +115,13 @@ pub(super) enum PendingDirtyAction {
     SwitchRepo {
         id: WorktreeId,
         group: Option<Option<GroupId>>,
+    },
+    SwitchLinkedWorktree {
+        path: Option<PathBuf>,
+        open_commit: bool,
+    },
+    SyncWorktree {
+        path: PathBuf,
     },
     CloseWindow,
     QuitApp,
@@ -183,7 +193,9 @@ pub(super) enum Dialog {
     CloneRepo(CloneRepoForm),
     InitRepo(InitRepoForm),
     Remotes(RemotesDialog),
-    Worktrees(WorktreesDialog),
+    CreateWorktree(CreateWorktreeForm),
+    RemoveWorktree(RemoveWorktreeDialog),
+    SyncWorktree(SyncWorktreeDialog),
     FileInspect(FileInspectDialog),
     CompareRevisions(CompareRevisionsDialog),
     Tags(TagsDialog),
@@ -227,6 +239,7 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
         MenuKind::Commits(_) => 292.,
         MenuKind::CommitChangedFile(_) => 308.,
         MenuKind::CommitChangedDir(_) => 300.,
+        MenuKind::WorktreeItem(_) => 280.,
         _ => 242.,
     }
 }
@@ -1239,6 +1252,7 @@ impl DesktopView {
             MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),
             MenuKind::StashActions => self.stash_operation_items(cx),
             MenuKind::ShelfActions => self.shelf_operation_items(cx),
+            MenuKind::WorktreeItem(wt) => self.worktree_item_menu_items(wt, cx),
             MenuKind::Branches => self.branch_menu_items(cx),
             MenuKind::BranchActions {
                 snapshot,
@@ -2402,11 +2416,23 @@ impl DesktopView {
                     .w(px(560.))
                     .child(self.remotes_dialog(form, viewport_height, cx));
             }
-            Dialog::Worktrees(form) => {
+            Dialog::CreateWorktree(form) => {
                 container = container
-                    .aria_label(tr("管理关联工作树", "Manage Worktrees"))
-                    .w((viewport_width - px(48.)).min(px(620.)))
-                    .child(self.worktrees_dialog(form, viewport_height, cx));
+                    .aria_label(tr("新建关联工作树", "Create Linked Worktree"))
+                    .w(px(520.))
+                    .child(self.create_worktree_dialog(form, cx));
+            }
+            Dialog::RemoveWorktree(form) => {
+                container = container
+                    .aria_label(tr("移除关联工作树", "Remove Linked Worktree"))
+                    .w(px(460.))
+                    .child(self.remove_worktree_dialog(form, cx));
+            }
+            Dialog::SyncWorktree(form) => {
+                container = container
+                    .aria_label(tr("同步主工作树", "Sync with Main Worktree"))
+                    .w(px(520.))
+                    .child(self.sync_worktree_dialog(form, viewport_height, cx));
             }
             Dialog::FileInspect(dialog) => {
                 container = container

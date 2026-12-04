@@ -7,6 +7,86 @@ impl Workspace {
             return;
         }
         self.selected = id;
+        self.active_linked = None;
+        self.reload_active_context(true);
+    }
+
+    /// 无感切入或退出关联工作树（`Some(path)` 切入，`None` 返回当前所属已注册仓库）。
+    pub(super) fn select_linked_worktree(&mut self, path: Option<PathBuf>) {
+        let Some(owner) = self.selected.and_then(|id| self.repo(id)).cloned() else {
+            return;
+        };
+        match path {
+            None => {
+                if self.active_linked.take().is_some() {
+                    self.reload_active_context(false);
+                }
+            }
+            Some(raw_path) => {
+                let canonical = raw_path.canonicalize().unwrap_or(raw_path);
+                if canonical == owner.target.root {
+                    if self.active_linked.take().is_some() {
+                        self.reload_active_context(false);
+                    }
+                    return;
+                }
+                if self
+                    .active_linked
+                    .as_ref()
+                    .is_some_and(|w| w.owner_id == owner.target.id && w.target.root == canonical)
+                {
+                    return;
+                }
+                let cached = self
+                    .repo_ops
+                    .worktrees
+                    .as_ref()
+                    .filter(|(t, _)| t.id == owner.target.id)
+                    .and_then(|(_, list)| list.iter().find(|w| w.path == canonical));
+                let branch = cached
+                    .map(|w| {
+                        if let Some(b) = w.branch.as_deref().filter(|b| !b.is_empty()) {
+                            b.to_owned()
+                        } else if w.detached {
+                            w.head_oid
+                                .as_deref()
+                                .map(|oid| oid.chars().take(8).collect::<String>())
+                                .unwrap_or_else(|| "detached".to_owned())
+                        } else {
+                            "—".to_owned()
+                        }
+                    })
+                    .unwrap_or_else(|| "—".to_owned());
+                let name = canonical
+                    .file_name()
+                    .unwrap_or(canonical.as_os_str())
+                    .to_string_lossy()
+                    .into_owned();
+                // 使用高位标记区分派生关联工作树与 SQLite 自增 path_revision，防止本地缓存和提交校验冲突。
+                let revision = self.next_id() | (1u64 << 63);
+                self.active_linked = Some(ActiveLinkedWorktree {
+                    owner_id: owner.target.id,
+                    target: WorktreeTarget {
+                        id: owner.target.id,
+                        root: canonical,
+                        path_revision: revision,
+                    },
+                    name,
+                    branch,
+                    upstream: None,
+                    upstream_is_local: false,
+                    counts: None,
+                    issue: None,
+                    loading: true,
+                    snapshot: None,
+                });
+                self.reload_active_context(false);
+                self.load_active_linked_status();
+            }
+        }
+    }
+
+    pub(super) fn reload_active_context(&mut self, reset_worktrees: bool) {
         self.history_request = self.next_id();
         self.latest_history_request
             .store(self.history_request, Ordering::Relaxed);
@@ -29,6 +109,14 @@ impl Workspace {
             .store(cancel_bg, Ordering::Relaxed);
         self.latest_repo_op_states_request
             .store(cancel_bg, Ordering::Relaxed);
+        self.latest_active_linked_status_request
+            .store(cancel_bg, Ordering::Relaxed);
+        if reset_worktrees {
+            self.latest_worktrees_request
+                .store(cancel_bg, Ordering::Relaxed);
+            self.latest_worktrees_metrics_request
+                .store(cancel_bg, Ordering::Relaxed);
+        }
         self.close_diff();
         self.selected_commit = None;
         self.selected_commits.clear();
@@ -62,9 +150,13 @@ impl Workspace {
         self.reset_daily();
         self.stashes = StashState::default();
         self.cherry_pick = CherryPickState::default();
-        self.repo_ops.reset_for_worktree_switch();
+        if reset_worktrees {
+            self.repo_ops.reset_for_worktree_switch();
+        } else {
+            self.repo_ops.reset_for_linked_switch();
+        }
         self.shelves = ShelfState::default();
-        if id.is_some() {
+        if self.selected.is_some() {
             self.load_history();
             self.load_branches();
             self.load_cherry_pick_state();
@@ -76,6 +168,9 @@ impl Workspace {
             self.load_working_changes();
             self.load_stashes();
             self.load_shelves();
+            if reset_worktrees {
+                self.load_worktrees(self.panel == Panel::Worktrees);
+            }
         }
     }
 

@@ -48,8 +48,23 @@ pub enum Panel {
     Repositories,
     ProjectFiles,
     Commit,
+    Worktrees,
     Stash,
-    Shelf,
+}
+
+/// 当前正在无感切入查看/操作的关联工作树状态（不强行注册进 SQLite 仓库列表）。
+#[derive(Clone, Debug)]
+pub struct ActiveLinkedWorktree {
+    pub owner_id: WorktreeId,
+    pub target: WorktreeTarget,
+    pub name: String,
+    pub branch: String,
+    pub upstream: Option<String>,
+    pub upstream_is_local: bool,
+    pub counts: Option<crate::worktree::SyncCounts>,
+    pub issue: Option<String>,
+    pub loading: bool,
+    pub snapshot: Option<SyncSnapshot>,
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +130,7 @@ pub enum Action {
     RepoOp(Box<RepoOpAction>),
     Shelf(Box<ShelfAction>),
     Select(WorktreeId),
+    SelectLinkedWorktree(Option<PathBuf>),
     ShowPanel(Panel),
     ToggleGroup(Option<GroupId>),
     /// 仅刷新当前分支上游跟踪引用的轻量获取（供分组批量同步与既有状态回归测试使用）。
@@ -245,6 +261,12 @@ enum Event {
         snapshot: SyncSnapshot,
         common: Option<PathBuf>,
         stamp: Option<git::RepoStateStamp>,
+        linked_worktree_count: usize,
+    },
+    ActiveLinkedStatus {
+        request: u64,
+        target: WorktreeTarget,
+        snapshot: SyncSnapshot,
     },
     StatusUnchanged {
         target: WorktreeTarget,
@@ -342,6 +364,7 @@ pub struct Workspace {
     scanned_nested: BTreeSet<(WorktreeId, u64)>,
     pub container_discovery: Option<ContainerDiscovery>,
     pub selected: Option<WorktreeId>,
+    pub active_linked: Option<ActiveLinkedWorktree>,
     pub panel: Panel,
     pub commits: Vec<Commit>,
     pub branch_filter: Option<String>,
@@ -384,6 +407,9 @@ pub struct Workspace {
     latest_shelves_request: Arc<AtomicU64>,
     latest_cherry_pick_state_request: Arc<AtomicU64>,
     latest_repo_op_states_request: Arc<AtomicU64>,
+    latest_worktrees_request: Arc<AtomicU64>,
+    latest_worktrees_metrics_request: Arc<AtomicU64>,
+    latest_active_linked_status_request: Arc<AtomicU64>,
     dir_requests: BTreeMap<PathBuf, u64>,
     project_status_request: u64,
     project_file_requests: BTreeMap<PathBuf, u64>,
@@ -436,6 +462,7 @@ impl Workspace {
                 scanned_nested: BTreeSet::new(),
                 container_discovery: None,
                 selected: None,
+                active_linked: None,
                 panel: Panel::Repositories,
                 commits: vec![],
                 branch_filter: Some("HEAD".to_owned()),
@@ -478,6 +505,9 @@ impl Workspace {
                 latest_shelves_request: Arc::new(AtomicU64::new(0)),
                 latest_cherry_pick_state_request: Arc::new(AtomicU64::new(0)),
                 latest_repo_op_states_request: Arc::new(AtomicU64::new(0)),
+                latest_worktrees_request: Arc::new(AtomicU64::new(0)),
+                latest_worktrees_metrics_request: Arc::new(AtomicU64::new(0)),
+                latest_active_linked_status_request: Arc::new(AtomicU64::new(0)),
                 dir_requests: BTreeMap::new(),
                 project_status_request: 0,
                 project_file_requests: BTreeMap::new(),
@@ -655,10 +685,72 @@ impl Workspace {
             .ok()
     }
 
-    fn current_target(&self) -> Option<WorktreeTarget> {
+    pub fn owner_target(&self) -> Option<WorktreeTarget> {
         self.selected
             .and_then(|id| self.repo(id))
             .map(|r| r.target.clone())
+    }
+
+    pub fn active_target(&self) -> Option<&WorktreeTarget> {
+        if let Some(linked) = self
+            .active_linked
+            .as_ref()
+            .filter(|w| Some(w.owner_id) == self.selected)
+        {
+            return Some(&linked.target);
+        }
+        self.selected
+            .and_then(|id| self.repo(id))
+            .map(|r| &r.target)
+    }
+
+    fn current_target(&self) -> Option<WorktreeTarget> {
+        self.active_target().cloned()
+    }
+
+    pub fn active_branch(&self) -> Option<&str> {
+        if let Some(linked) = self
+            .active_linked
+            .as_ref()
+            .filter(|w| Some(w.owner_id) == self.selected)
+        {
+            return Some(linked.branch.as_str()).filter(|b| !b.is_empty() && *b != "—");
+        }
+        self.selected
+            .and_then(|id| self.repo(id))
+            .map(|r| r.branch.as_str())
+            .filter(|b| !b.is_empty() && *b != "—")
+    }
+
+    pub fn active_sync_counts(
+        &self,
+    ) -> Option<(Option<crate::worktree::SyncCounts>, Option<&str>, bool)> {
+        if let Some(linked) = self
+            .active_linked
+            .as_ref()
+            .filter(|w| Some(w.owner_id) == self.selected)
+        {
+            return Some((linked.counts, linked.issue.as_deref(), false));
+        }
+        self.selected
+            .and_then(|id| self.repo(id))
+            .map(|r| (r.counts, r.issue.as_deref(), r.historical))
+    }
+
+    pub fn active_upstream(&self) -> Option<(&str, bool)> {
+        if let Some(linked) = self
+            .active_linked
+            .as_ref()
+            .filter(|w| Some(w.owner_id) == self.selected)
+        {
+            return linked
+                .upstream
+                .as_deref()
+                .map(|u| (u, linked.upstream_is_local));
+        }
+        self.selected
+            .and_then(|id| self.repo(id))
+            .and_then(|r| r.upstream.as_deref().map(|u| (u, r.upstream_is_local)))
     }
 
     pub(super) fn bump_board_version(&mut self) {
@@ -700,6 +792,10 @@ impl Workspace {
             self.load_working_changes();
             self.load_stashes();
             self.load_shelves();
+            self.load_worktrees(self.panel == Panel::Worktrees);
+            if self.active_linked.is_some() {
+                self.load_active_linked_status();
+            }
         }
         let visible = self.visible_worktree_ids();
         let selected = self.selected;
@@ -759,6 +855,7 @@ impl Workspace {
             Action::RepoOp(action) => self.dispatch_repo_op(*action),
             Action::Shelf(action) => self.dispatch_shelf(*action),
             Action::Select(id) => self.select(Some(id), false),
+            Action::SelectLinkedWorktree(path) => self.select_linked_worktree(path),
             Action::ShowPanel(p) => {
                 if self.panel != p {
                     self.cancel_review();
@@ -766,8 +863,6 @@ impl Workspace {
                     self.cancel_repo_op_preview();
                     if self.panel == Panel::Stash {
                         self.stashes.suspend_reads();
-                    }
-                    if self.panel == Panel::Shelf {
                         self.shelves.suspend_reads();
                     }
                 }
@@ -775,8 +870,11 @@ impl Workspace {
                 match p {
                     Panel::ProjectFiles => self.reload_tree(),
                     Panel::Commit => self.load_working_changes(),
-                    Panel::Stash => self.load_stashes(),
-                    Panel::Shelf => self.load_shelves(),
+                    Panel::Worktrees => self.load_worktrees(true),
+                    Panel::Stash => {
+                        self.load_stashes();
+                        self.load_shelves();
+                    }
                     Panel::Repositories => {}
                 }
             }
@@ -1291,7 +1389,13 @@ impl Workspace {
                 snapshot,
                 common,
                 stamp,
-            } => self.apply_status(snapshot, common, stamp),
+                linked_worktree_count,
+            } => self.apply_status(snapshot, common, stamp, linked_worktree_count),
+            Event::ActiveLinkedStatus {
+                request,
+                target,
+                snapshot,
+            } => self.apply_active_linked_status(request, target, snapshot),
             Event::StatusUnchanged { target } => self.apply_status_unchanged(target),
             Event::DirtyCount { target, result } => self.apply_dirty_count(target, result),
             Event::Noop => {}
@@ -1374,7 +1478,7 @@ impl Workspace {
 
     fn apply_board(&mut self, board: RegistryBoard, reload: bool) {
         self.ready = true;
-        let previous = self.current_target();
+        let previous = self.owner_target();
         let mut old: BTreeMap<_, _> = std::mem::take(&mut self.repos)
             .into_iter()
             .map(|r| (r.target.id, r))
@@ -1399,7 +1503,12 @@ impl Workspace {
             self.repos
                 .binary_search_by_key(id, |r| r.target.id)
                 .ok()
-                .is_some_and(|i| self.repos[i].target == record.target)
+                .is_some_and(|i| {
+                    self.repos[i].target == record.target
+                        || self.active_linked.as_ref().is_some_and(|linked| {
+                            linked.owner_id == *id && linked.target == record.target
+                        })
+                })
         });
         if let Some(tracker) = &mut self.batch_fetch {
             tracker
@@ -1495,6 +1604,9 @@ impl Workspace {
             .filter(|id| self.repo(*id).is_some())
             .or_else(|| self.repos.first().map(|r| r.target.id));
         let target_changed = previous != id.and_then(|id| self.repo(id)).map(|r| r.target.clone());
+        if target_changed {
+            self.active_linked = None;
+        }
         self.select(id, target_changed);
         if reload && !target_changed {
             self.load_history();
@@ -1507,6 +1619,10 @@ impl Workspace {
             self.load_working_changes();
             self.load_stashes();
             self.load_shelves();
+            self.load_worktrees(self.panel == Panel::Worktrees);
+            if self.active_linked.is_some() {
+                self.load_active_linked_status();
+            }
         }
         let visible = self.visible_worktree_ids();
         let selected = self.selected;

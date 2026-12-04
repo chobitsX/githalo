@@ -180,6 +180,10 @@ pub enum RebaseOutcome {
         status: Box<RebaseStatus>,
         details: String,
     },
+    AutostashConflict {
+        new_head_oid: String,
+        details: String,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -586,19 +590,6 @@ fn finish_rebase_command(
     output: Output,
     task: &str,
 ) -> Result<RebaseOutcome, String> {
-    if output.status.success() {
-        if let Some(status) = read_state(target)? {
-            return Ok(RebaseOutcome::Stopped {
-                status: Box::new(status),
-                details: command_details(&output),
-            });
-        }
-        let _ = fs::remove_dir_all(checkout.identity.git_dir.join(MSG_DIR_NAME));
-        let head = checkout.head()?;
-        let new_head_oid = head.oid.ok_or("Rebase 完成后无法读取当前 HEAD")?;
-        return Ok(RebaseOutcome::Completed { new_head_oid });
-    }
-
     if let Some(status) = read_state(target)? {
         return Ok(RebaseOutcome::Stopped {
             status: Box::new(status),
@@ -606,7 +597,28 @@ fn finish_rebase_command(
         });
     }
     let _ = fs::remove_dir_all(checkout.identity.git_dir.join(MSG_DIR_NAME));
+    let has_unmerged = !checkout.unmerged_paths()?.is_empty();
+    if has_unmerged || is_autostash_conflict_output(&output, has_unmerged) {
+        let new_head_oid = checkout.head()?.oid.unwrap_or_default();
+        return Ok(RebaseOutcome::AutostashConflict {
+            new_head_oid,
+            details: command_details(&output),
+        });
+    }
+    if output.status.success() {
+        let head = checkout.head()?;
+        let new_head_oid = head.oid.ok_or("Rebase 完成后无法读取当前 HEAD")?;
+        return Ok(RebaseOutcome::Completed { new_head_oid });
+    }
     Err(operation_failure(task, &output))
+}
+
+pub(crate) fn is_autostash_conflict_output(output: &Output, has_unmerged: bool) -> bool {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stderr.contains("Applying autostash resulted in conflicts")
+        || stdout.contains("Applying autostash resulted in conflicts")
+        || (has_unmerged && (stderr.contains("autostash") || stdout.contains("autostash")))
 }
 
 struct Checkout {

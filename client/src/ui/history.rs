@@ -80,12 +80,7 @@ impl DesktopView {
         } else {
             self.show_commit_details
         };
-        let current_head_label = self
-            .workspace
-            .selected
-            .and_then(|id| self.workspace.repo(id))
-            .map(|r| r.branch.as_str())
-            .filter(|b| !b.is_empty() && *b != "—");
+        let current_head_label = self.workspace.active_branch();
         let log_tab_title = match self.workspace.branch_filter.as_deref() {
             Some("HEAD") => match current_head_label {
                 Some(branch) => format!("Log · {}", middle_truncate_branch(branch, 26)),
@@ -327,8 +322,12 @@ impl DesktopView {
                                     githalo::workspace::Panel::Commit => {
                                         Some(tr("工作区更改", "Changes"))
                                     }
-                                    githalo::workspace::Panel::Stash => Some("Stash"),
-                                    githalo::workspace::Panel::Shelf => Some("Shelf"),
+                                    githalo::workspace::Panel::Stash => {
+                                        Some(match self.stash_sub_tab {
+                                            super::StashSubTab::Stash => "Stash",
+                                            super::StashSubTab::Shelf => "Shelf",
+                                        })
+                                    }
                                     _ => None,
                                 },
                                 |tabs, label| {

@@ -22,6 +22,7 @@ mod stash;
 mod text_field;
 mod toolbar;
 mod updater_ui;
+mod worktrees;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -53,6 +54,14 @@ use shelf::ShelfUi;
 use stash::StashUi;
 use text_field::TextField;
 use toolbar::PickerKind;
+use worktrees::WorktreesUi;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Default)]
+pub(super) enum StashSubTab {
+    #[default]
+    Stash,
+    Shelf,
+}
 
 actions!(
     desktop,
@@ -273,6 +282,8 @@ pub struct DesktopView {
     daily_ui: DailyUi,
     stash_ui: StashUi,
     shelf_ui: ShelfUi,
+    worktrees_ui: WorktreesUi,
+    pub(super) stash_sub_tab: StashSubTab,
     pub(super) compare_base: Option<(WorktreeId, String)>,
     settings_section: admin::SettingsSection,
     pub(super) language_pref: LanguagePreference,
@@ -314,6 +325,7 @@ pub struct DesktopView {
     pub(super) skipped_update_version: String,
     app_update: updater_ui::AppUpdateState,
     last_activation_reload: Option<Instant>,
+    last_handled_conflict_seq: u64,
 }
 
 fn theme_mode_from_appearance(appearance: WindowAppearance) -> ThemeMode {
@@ -386,8 +398,11 @@ impl DesktopView {
                         view.sync_daily_view(cx);
                         view.sync_stash_view(cx);
                         view.sync_shelf_view(cx);
+                        view.sync_worktrees_view(cx);
+                        view.sync_conflict_attention(cx);
                         view.preview_first_task_file();
                         view.sync_rebase_dialog(cx);
+                        view.sync_worktree_sync_dialog(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -440,6 +455,7 @@ impl DesktopView {
         let hovered_hint_bar = cx.new(|_| HoveredHintBar::new());
         let branches_ui = branches::BranchesPanelUi::new(cx);
         let file_viewer_ui = file_viewer::FileViewerUi::new(window, cx);
+        let worktrees_ui = worktrees::WorktreesUi::new(cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let view = Self {
@@ -487,6 +503,8 @@ impl DesktopView {
             daily_ui: DailyUi::default(),
             stash_ui: StashUi::default(),
             shelf_ui: ShelfUi::default(),
+            worktrees_ui,
+            stash_sub_tab: StashSubTab::Stash,
             compare_base: None,
             settings_section: admin::SettingsSection::Appearance,
             language_pref: prefs.language,
@@ -528,6 +546,7 @@ impl DesktopView {
             skipped_update_version: prefs.skipped_update_version,
             app_update: updater_ui::AppUpdateState::Idle,
             last_activation_reload: Some(Instant::now()),
+            last_handled_conflict_seq: 0,
         };
         view.refresh_app_menus(cx);
         view.schedule_auto_update_check(cx);
@@ -815,14 +834,41 @@ impl DesktopView {
         self.branches_ui.refresh_placeholder(cx);
         self.file_viewer_ui.refresh_placeholders(cx);
         self.refresh_daily_placeholders(cx);
+        self.worktrees_ui.refresh_placeholder(cx);
         self.refresh_app_menus(cx);
         cx.notify();
     }
 
+    pub(super) fn open_stash_panel(
+        &mut self,
+        sub_tab: Option<StashSubTab>,
+        cx: &mut Context<Self>,
+    ) {
+        let next_sub = match sub_tab {
+            Some(tab) => tab,
+            None => {
+                let stash_empty = self
+                    .stash_snapshot()
+                    .is_some_and(|s| s.entries().is_empty());
+                let shelf_empty = self
+                    .shelf_snapshot()
+                    .is_some_and(|s| s.entries().is_empty());
+                match self.stash_sub_tab {
+                    StashSubTab::Stash if stash_empty && !shelf_empty => StashSubTab::Shelf,
+                    StashSubTab::Shelf if shelf_empty && !stash_empty => StashSubTab::Stash,
+                    other => other,
+                }
+            }
+        };
+        self.stash_sub_tab = next_sub;
+        self.sidebar_visible = true;
+        self.dispatch(Action::ShowPanel(Panel::Stash), cx);
+        self.refresh_app_menus(cx);
+    }
+
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
         if let Action::ShowPanel(panel) = &action {
-            self.task_workspace_active =
-                matches!(panel, Panel::Commit | Panel::Stash | Panel::Shelf);
+            self.task_workspace_active = matches!(panel, Panel::Commit | Panel::Stash);
             self.compact_history_details = false;
             self.daily_ui.compact_composer_open = false;
         }
@@ -834,9 +880,39 @@ impl DesktopView {
         self.sync_daily_view(cx);
         self.sync_stash_view(cx);
         self.sync_shelf_view(cx);
+        self.sync_worktrees_view(cx);
+        self.sync_conflict_attention(cx);
         self.preview_first_task_file();
         self.sync_rebase_dialog(cx);
+        self.sync_worktree_sync_dialog(cx);
         cx.notify();
+    }
+
+    fn sync_conflict_attention(&mut self, cx: &mut Context<Self>) {
+        let seq = self.workspace.repo_ops.conflict_attention_seq;
+        if seq == self.last_handled_conflict_seq {
+            return;
+        }
+        self.last_handled_conflict_seq = seq;
+        if self
+            .workspace
+            .repo_ops
+            .conflict_attention_target
+            .as_ref()
+            .is_some_and(|target| Some(target) == self.active_worktree())
+        {
+            self.sidebar_visible = true;
+            self.workspace.daily.selection = None;
+            self.workspace.daily.diff = None;
+            if self.workspace.panel != Panel::Commit {
+                self.task_workspace_active = true;
+                self.compact_history_details = false;
+                self.daily_ui.compact_composer_open = false;
+                self.workspace.dispatch(Action::ShowPanel(Panel::Commit));
+                self.sync_daily_view(cx);
+            }
+            self.refresh_app_menus(cx);
+        }
     }
 
     fn preview_first_task_file(&mut self) {
@@ -850,11 +926,20 @@ impl DesktopView {
                     && state.selection.is_none()
                     && let Some(snapshot) = &state.changes
                 {
-                    use githalo::staging::DiffSide;
+                    use githalo::staging::{ChangeKind, DiffSide};
                     if let Some((side, file)) = snapshot
                         .unstaged
-                        .first()
+                        .iter()
+                        .find(|f| matches!(f.kind, ChangeKind::Conflicted(_)))
                         .map(|f| (DiffSide::Unstaged, f))
+                        .or_else(|| {
+                            snapshot
+                                .staged
+                                .iter()
+                                .find(|f| matches!(f.kind, ChangeKind::Conflicted(_)))
+                                .map(|f| (DiffSide::Staged, f))
+                        })
+                        .or_else(|| snapshot.unstaged.first().map(|f| (DiffSide::Unstaged, f)))
                         .or_else(|| snapshot.staged.first().map(|f| (DiffSide::Staged, f)))
                     {
                         self.workspace
@@ -866,39 +951,42 @@ impl DesktopView {
                     }
                 }
             }
-            Panel::Stash => {
-                let state = &self.workspace.stashes;
-                if !state.loading
-                    && !state.files_loading
-                    && state.selected_file.is_none()
-                    && state.error.is_none()
-                    && let (Some(entry), Some(file)) = (&state.selected, state.files.first())
-                {
-                    self.workspace.dispatch(Action::Stash(Box::new(
-                        githalo::workspace::StashAction::SelectFile {
-                            entry: entry.clone(),
-                            file: file.clone(),
-                        },
-                    )));
+            Panel::Stash => match self.stash_sub_tab {
+                StashSubTab::Stash => {
+                    let state = &self.workspace.stashes;
+                    if !state.loading
+                        && !state.files_loading
+                        && state.selected_file.is_none()
+                        && state.error.is_none()
+                        && let (Some(entry), Some(file)) = (&state.selected, state.files.first())
+                    {
+                        self.workspace.dispatch(Action::Stash(Box::new(
+                            githalo::workspace::StashAction::SelectFile {
+                                entry: entry.clone(),
+                                file: file.clone(),
+                            },
+                        )));
+                    }
                 }
-            }
-            Panel::Shelf => {
-                let state = &self.workspace.shelves;
-                if !state.loading
-                    && !state.diff_loading
-                    && state.diff.is_none()
-                    && state.error.is_none()
-                    && let Some(entry) = &state.selected
-                    && let Some(file) = state.selected_file.as_ref().or_else(|| entry.files.first())
-                {
-                    self.workspace.dispatch(Action::Shelf(Box::new(
-                        githalo::workspace::ShelfAction::SelectFile {
-                            entry: entry.clone(),
-                            file: file.clone(),
-                        },
-                    )));
+                StashSubTab::Shelf => {
+                    let state = &self.workspace.shelves;
+                    if !state.loading
+                        && !state.diff_loading
+                        && state.diff.is_none()
+                        && state.error.is_none()
+                        && let Some(entry) = &state.selected
+                        && let Some(file) =
+                            state.selected_file.as_ref().or_else(|| entry.files.first())
+                    {
+                        self.workspace.dispatch(Action::Shelf(Box::new(
+                            githalo::workspace::ShelfAction::SelectFile {
+                                entry: entry.clone(),
+                                file: file.clone(),
+                            },
+                        )));
+                    }
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -975,6 +1063,72 @@ impl DesktopView {
         }
     }
 
+    pub(super) fn select_linked_worktree(
+        &mut self,
+        path: Option<PathBuf>,
+        open_commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same_target = match &path {
+            None => self.workspace.active_linked.is_none(),
+            Some(p) => {
+                let canonical = p.canonicalize().unwrap_or_else(|_| p.clone());
+                self.active_worktree().is_some_and(|t| t.root == canonical)
+            }
+        };
+        if same_target {
+            if open_commit {
+                self.sidebar_visible = true;
+                self.dispatch(Action::ShowPanel(Panel::Commit), cx);
+                self.refresh_app_menus(cx);
+            }
+            return;
+        }
+        if self.file_viewer_ui.has_dirty_editors(cx) {
+            self.open_confirmation(
+                Dialog::UnsavedChanges(PendingDirtyAction::SwitchLinkedWorktree {
+                    path,
+                    open_commit,
+                }),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.force_select_linked_worktree(path, open_commit, window, cx);
+    }
+
+    pub(super) fn force_select_linked_worktree(
+        &mut self,
+        path: Option<PathBuf>,
+        open_commit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_diff_expanded = false;
+        self.pending_open_new_branch = false;
+        self.pending_open_stash_save = false;
+        self.custom_tabs.clear();
+        self.search
+            .update(cx, |search, cx| search.clear(window, cx));
+        self.branches_ui
+            .search
+            .update(cx, |search, cx| search.clear(window, cx));
+        self.file_viewer_ui
+            .tree_filter
+            .update(cx, |search, cx| search.clear(window, cx));
+        self.file_viewer_ui
+            .find_input
+            .update(cx, |search, cx| search.clear(window, cx));
+        self.dispatch(Action::SelectLinkedWorktree(path), cx);
+        if open_commit {
+            self.sidebar_visible = true;
+            self.dispatch(Action::ShowPanel(Panel::Commit), cx);
+            self.refresh_app_menus(cx);
+        }
+    }
+
     pub(super) fn request_quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.file_viewer_ui.has_dirty_editors(cx) {
             self.open_confirmation(
@@ -1025,6 +1179,12 @@ impl DesktopView {
             }
             PendingDirtyAction::SwitchRepo { id, group } => {
                 self.force_select_repo(id, group, window, cx);
+            }
+            PendingDirtyAction::SwitchLinkedWorktree { path, open_commit } => {
+                self.force_select_linked_worktree(path, open_commit, window, cx);
+            }
+            PendingDirtyAction::SyncWorktree { path } => {
+                self.force_open_sync_worktree_for(path, window, cx);
             }
             PendingDirtyAction::CloseWindow => {
                 self.allow_window_close = true;
@@ -1125,14 +1285,16 @@ impl DesktopView {
                 "This file has unsaved changes. Reloading from disk will overwrite your edits.",
             )
             .to_owned(),
-            PendingDirtyAction::SwitchRepo { .. } => {
+            PendingDirtyAction::SwitchRepo { .. }
+            | PendingDirtyAction::SwitchLinkedWorktree { .. }
+            | PendingDirtyAction::SyncWorktree { .. } => {
                 if i18n::is_zh() {
                     format!(
-                        "当前仓库有 {count} 个文件包含未保存的修改。切换仓库前，是否先全部保存？"
+                        "当前仓库有 {count} 个文件包含未保存的修改。切换工作树前，是否先全部保存？"
                     )
                 } else {
                     format!(
-                        "{count} file(s) in the current repository have unsaved changes. Save before switching repositories?"
+                        "{count} file(s) in the current worktree have unsaved changes. Save before switching?"
                     )
                 }
             }
@@ -1357,6 +1519,11 @@ impl DesktopView {
             .workspace
             .selected
             .and_then(|id| self.workspace.repo(id));
+        let active_linked = self
+            .workspace
+            .active_linked
+            .as_ref()
+            .filter(|w| Some(w.owner_id) == self.workspace.selected);
         let title = selected.map_or(tr("选择仓库", "Select Repository"), |repo| {
             repo.name.as_str()
         });
@@ -1367,12 +1534,9 @@ impl DesktopView {
                 .is_some_and(|n| !n.children.is_empty())
         });
         let writable = self.daily_can_write();
-        let branch = selected.map(|repo| {
-            let current = if repo.branch.is_empty() {
-                "—"
-            } else {
-                &repo.branch
-            };
+        let active_branch = self.workspace.active_branch();
+        let branch = selected.map(|_| {
+            let current = active_branch.unwrap_or("—");
             div()
                 .id("current-branch")
                 .role(Role::Button)
@@ -1412,9 +1576,11 @@ impl DesktopView {
         let action_group: Option<AnyElement> = selected.map(|repo| {
             let repo_id = repo.target.id;
             let fetching = repo.fetching;
-            let sync_counts = repo
-                .counts
-                .filter(|_| repo.issue.is_none() || repo.historical);
+            let (raw_counts, sync_issue, historical) = self
+                .workspace
+                .active_sync_counts()
+                .unwrap_or((None, None, false));
+            let sync_counts = raw_counts.filter(|_| sync_issue.is_none() || historical);
             let behind = sync_counts.map_or(0, |counts| counts.behind);
             let ahead = sync_counts.map_or(0, |counts| counts.ahead);
             let historical = repo.historical;
@@ -1762,6 +1928,54 @@ impl DesktopView {
                     )
                 },
             )
+            .when_some(active_linked, |row, linked| {
+                let linked_path = abbreviate_home_path(&linked.target.root.to_string_lossy());
+                row.child(
+                    div()
+                        .id("active-linked-wt-pill")
+                        .h(rems(1.55))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .bg(rgb(theme().brand_bg))
+                        .border_1()
+                        .border_color(rgb(theme().brand_border))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .max_w(px(210.))
+                        .child(icon(Icon::Branch, theme().brand_text))
+                        .child(
+                            div()
+                                .id("active-linked-wt-open")
+                                .min_w_0()
+                                .cursor_pointer()
+                                .text_size(rems(0.73))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme().brand_text))
+                                .tooltip(tooltip(linked_path))
+                                .child(elide(format!("WT · {}", linked.name)))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.sidebar_visible = true;
+                                    view.dispatch(Action::ShowPanel(Panel::Worktrees), cx);
+                                    view.refresh_app_menus(cx);
+                                })),
+                        )
+                        .child(
+                            icon_button(
+                                "exit-linked-wt",
+                                Icon::Close,
+                                tr("回到主工作树", "Return to main repository"),
+                            )
+                            .size(px(16.))
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    view.select_linked_worktree(None, false, window, cx);
+                                },
+                            )),
+                        ),
+                )
+            })
             .children(selected.map(|_| vertical_rule()))
             .children(branch)
             .child(div().flex_1().h_full().min_w(px(24.)).on_mouse_down(
@@ -1985,11 +2199,11 @@ impl DesktopView {
     fn sidebar_width_for(&self, viewport: Pixels) -> Pixels {
         let scale = self.ui_scale as f32 / 100.;
         let min_w = px(216. * scale);
-        let default_min = px(262. * scale);
-        let default_max = px(332. * scale);
+        let default_min = px(286. * scale);
+        let default_max = px(352. * scale);
         let max = (viewport * 0.36).clamp(min_w, px(400. * scale));
         self.sidebar_width
-            .unwrap_or_else(|| (viewport * 0.215).clamp(default_min, default_max))
+            .unwrap_or_else(|| (viewport * 0.225).clamp(default_min, default_max))
             .clamp(min_w, max)
     }
 
@@ -2284,10 +2498,8 @@ impl Render for DesktopView {
         self.ensure_custom_tab_editors(cx);
         self.ensure_branches_loaded_if_visible(cx);
         let fallback_path = self
-            .workspace
-            .selected
-            .and_then(|id| self.workspace.repo(id))
-            .map(|repo| abbreviate_home_path(&repo.target.root.to_string_lossy()));
+            .active_worktree()
+            .map(|target| abbreviate_home_path(&target.root.to_string_lossy()));
         self.hovered_hint_bar
             .update(cx, |bar, cx| bar.set_fallback(fallback_path, cx));
         let viewport = window.viewport_size().width;
@@ -2520,7 +2732,7 @@ impl Render for DesktopView {
 
 fn rail_panel(panel: Panel) -> Panel {
     match panel {
-        Panel::Commit | Panel::Stash | Panel::Shelf => Panel::Repositories,
+        Panel::Commit | Panel::Worktrees | Panel::Stash => Panel::Repositories,
         _ => panel,
     }
 }
