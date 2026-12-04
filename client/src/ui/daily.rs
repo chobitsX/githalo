@@ -765,8 +765,20 @@ impl DesktopView {
 
     pub(super) fn refresh_daily_placeholders(&mut self, cx: &mut Context<Self>) {
         let placeholder = tr(
-            "提交说明（⌘Enter 提交，⇧⌘Enter 提交并推送）",
-            "Commit message (⌘Enter commit, ⇧⌘Enter commit & push)",
+            concat!(
+                "提交说明（",
+                primary_key!(),
+                "Enter 提交，",
+                primary_key!(shift),
+                "Enter 提交并推送）"
+            ),
+            concat!(
+                "Commit message (",
+                primary_key!(),
+                "Enter commit, ",
+                primary_key!(shift),
+                "Enter commit & push)"
+            ),
         );
         for draft in self.daily_ui.drafts.values() {
             draft.update(cx, |field, cx| field.set_placeholder(placeholder, cx));
@@ -857,8 +869,20 @@ impl DesktopView {
                     let draft = cx.new(|cx| {
                         let mut field = TextField::multiline(
                             tr(
-                                "提交说明（⌘Enter 提交，⇧⌘Enter 提交并推送）",
-                                "Commit message (⌘Enter commit, ⇧⌘Enter commit & push)",
+                                concat!(
+                                    "提交说明（",
+                                    primary_key!(),
+                                    "Enter 提交，",
+                                    primary_key!(shift),
+                                    "Enter 提交并推送）"
+                                ),
+                                concat!(
+                                    "Commit message (",
+                                    primary_key!(),
+                                    "Enter commit, ",
+                                    primary_key!(shift),
+                                    "Enter commit & push)"
+                                ),
                             ),
                             cx,
                         );
@@ -3017,7 +3041,7 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
-                        if let Err(err) = reveal_in_file_manager(&abs_path) {
+                        if let Err(err) = reveal_in_file_manager(&abs_path, cx) {
                             view.notice = Some(err);
                             cx.notify();
                         }
@@ -3346,8 +3370,12 @@ impl DesktopView {
                 },
                 Some(
                     tr(
-                        "关闭时点击提交或 ⌘Enter 直接完成提交",
-                        "When off, Commit or ⌘Enter commits immediately",
+                        concat!("关闭时点击提交或 ", primary_key!(), "Enter 直接完成提交"),
+                        concat!(
+                            "When off, Commit or ",
+                            primary_key!(),
+                            "Enter commits immediately"
+                        ),
                     )
                     .to_owned(),
                 ),

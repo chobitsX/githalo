@@ -326,16 +326,18 @@ fn verify_assumed_paths(identity: &CheckoutIdentity) -> Result<(), String> {
     input.rewind().map_err(unavailable)?;
     let command = || {
         let mut command = identity.command();
-        command.env("GIT_INDEX_FILE", &index).args([
-            "-c",
-            "core.splitIndex=false",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.ignoreStat=false",
-            "-c",
-            "core.hooksPath=/dev/null",
-        ]);
+        command
+            .env("GIT_INDEX_FILE", crate::platform::git_path(&index))
+            .args([
+                "-c",
+                "core.splitIndex=false",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.ignoreStat=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ]);
         command
     };
     checked(

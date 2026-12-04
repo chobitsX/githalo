@@ -1859,8 +1859,10 @@ dependencies = [
  "gpui_platform",
  "pulldown-cmark",
  "rusqlite",
+ "sha2",
  "syntect",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

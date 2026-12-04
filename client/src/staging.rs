@@ -498,7 +498,7 @@ impl<'a> Repo<'a> {
         let mut cmd = git::read_command(&self.worktree.root);
         if let Some(index) = index {
             cmd.args(["-c", "core.hooksPath=/dev/null"])
-                .env("GIT_INDEX_FILE", index);
+                .env("GIT_INDEX_FILE", crate::platform::git_path(index));
         }
         cmd
     }
@@ -1073,7 +1073,7 @@ fn parse_entries(bytes: &[u8], tree: bool) -> Result<Entries, String> {
 
 fn write_entry(bytes: &mut Vec<u8>, mode: &str, oid: &str, stage: u8, path: &Path) {
     bytes.extend_from_slice(format!("{mode} {oid} {stage}\t").as_bytes());
-    bytes.extend_from_slice(path.as_os_str().as_encoded_bytes());
+    bytes.extend_from_slice(crate::platform::git_path(path).as_encoded_bytes());
     bytes.push(0);
 }
 
@@ -1152,7 +1152,20 @@ impl IndexLock<'_> {
             }
             false
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            };
+            let current = File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)
+                .and_then(|file| crate::platform::file_id(&file));
+            matches!((crate::platform::file_id(&self.file), current), (Ok(a), Ok(b)) if a == b)
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             path.is_file()
         }

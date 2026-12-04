@@ -154,12 +154,12 @@ impl std::fmt::Display for RemoteFailure {
 
 impl std::error::Error for RemoteFailure {}
 
-impl From<String> for RemoteFailure {
+impl From<String> for Box<RemoteFailure> {
     fn from(message: String) -> Self {
-        Self {
+        Box::new(RemoteFailure {
             message,
             fetched: None,
-        }
+        })
     }
 }
 
@@ -593,7 +593,7 @@ fn optional_tracking_oid(
     exact_ref_oid(state, reference).map(Some)
 }
 
-pub fn run_remote(preview: &RemotePreview) -> Result<RemoteOutcome, RemoteFailure> {
+pub fn run_remote(preview: &RemotePreview) -> Result<RemoteOutcome, Box<RemoteFailure>> {
     run_remote_with_options(
         preview,
         PullStrategy::FastForwardOnly,
@@ -605,7 +605,7 @@ pub fn run_remote_with_options(
     preview: &RemotePreview,
     pull: PullStrategy,
     push: &PushOptions,
-) -> Result<RemoteOutcome, RemoteFailure> {
+) -> Result<RemoteOutcome, Box<RemoteFailure>> {
     let mut noop = |_: RemoteProgress| {};
     run_remote_with_progress(preview, pull, push, &mut noop)
 }
@@ -615,11 +615,13 @@ pub fn run_remote_with_progress(
     pull: PullStrategy,
     push: &PushOptions,
     on_progress: &mut dyn FnMut(RemoteProgress),
-) -> Result<RemoteOutcome, RemoteFailure> {
+) -> Result<RemoteOutcome, Box<RemoteFailure>> {
     verify_preview(preview)?;
     match preview.kind {
         RemoteOperation::Pull => run_pull(preview, pull, on_progress),
-        RemoteOperation::Push => run_push(preview, push, on_progress).map_err(RemoteFailure::from),
+        RemoteOperation::Push => {
+            run_push(preview, push, on_progress).map_err(Box::<RemoteFailure>::from)
+        }
     }
 }
 
@@ -740,7 +742,7 @@ fn run_pull(
     preview: &RemotePreview,
     strategy: PullStrategy,
     on_progress: &mut dyn FnMut(RemoteProgress),
-) -> Result<RemoteOutcome, RemoteFailure> {
+) -> Result<RemoteOutcome, Box<RemoteFailure>> {
     if preview.endpoint.is_none() {
         on_progress(RemoteProgress {
             percent: None,
@@ -808,22 +810,22 @@ fn run_pull(
         (Ok(PullIntegration::Conflict), Ok(_)) => {
             Ok(RemoteOutcome::PulledWithConflict { strategy, fetched })
         }
-        (Ok(PullIntegration::Updated(oid)), Err(cleanup)) => Err(RemoteFailure {
+        (Ok(PullIntegration::Updated(oid)), Err(cleanup)) => Err(Box::new(RemoteFailure {
             message: format!("已拉取至提交 {oid}。{cleanup}"),
             fetched,
-        }),
-        (Ok(PullIntegration::Conflict), Err(cleanup)) => Err(RemoteFailure {
+        })),
+        (Ok(PullIntegration::Conflict), Err(cleanup)) => Err(Box::new(RemoteFailure {
             message: format!("拉取已产生冲突，请在冲突横幅中处理。{cleanup}"),
             fetched,
-        }),
-        (Err(reason), Ok(_)) => Err(RemoteFailure {
+        })),
+        (Err(reason), Ok(_)) => Err(Box::new(RemoteFailure {
             message: reason,
             fetched,
-        }),
-        (Err(reason), Err(cleanup)) => Err(RemoteFailure {
+        })),
+        (Err(reason), Err(cleanup)) => Err(Box::new(RemoteFailure {
             message: format!("{reason}。{cleanup}"),
             fetched,
-        }),
+        })),
     }
 }
 

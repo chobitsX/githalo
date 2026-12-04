@@ -76,14 +76,7 @@ impl WorktreeState {
     }
 
     fn command(&self) -> Command {
-        let mut command = read_command(&self.target.root);
-        // Pin the per-worktree Git directory as well as its checkout directory.
-        command
-            .arg("--git-dir")
-            .arg(&self.identity.git_dir)
-            .arg("--work-tree")
-            .arg(&self.target.root);
-        command
+        crate::git::worktree_command(&self.target.root, &self.identity.git_dir)
     }
 }
 
@@ -198,7 +191,9 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
                 reference: os_string(reference)?,
                 oid: object_id(oid_raw)?,
                 upstream: optional_os(upstream)?,
-                worktree_path: optional_os(worktree_path)?.map(PathBuf::from),
+                worktree_path: optional_os(worktree_path)?
+                    .map(PathBuf::from)
+                    .map(|path| path.canonicalize().unwrap_or(path)),
             });
         } else if let Some(remote_tail) = reference.strip_prefix(REMOTES) {
             let full_short = String::from_utf8_lossy(remote_tail).into_owned();

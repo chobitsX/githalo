@@ -722,7 +722,7 @@ impl DesktopView {
             .child(dialog_heading(tr("搁置改动到 Shelf", "Shelve Changes")))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                form.target.root.display().to_string(),
+                githalo::platform::display_path(&form.target.root).display().to_string(),
             ))
             .child(review_detail(tr("搁置范围", "Scope"), scope))
             .child(form.name_input.clone())
@@ -813,7 +813,9 @@ impl DesktopView {
             )))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                dialog.snapshot.worktree().root.display().to_string(),
+                githalo::platform::display_path(&dialog.snapshot.worktree().root)
+                    .display()
+                    .to_string(),
             ))
             .child(review_detail(
                 tr("Shelf 条目", "Shelf Entry"),

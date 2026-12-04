@@ -8,7 +8,9 @@ use std::cmp::Ordering;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(not(windows))]
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
@@ -144,7 +146,7 @@ pub struct ReleaseInfo {
     pub html_url: String,
     /// 发布时间（ISO 8601 字符串，可选）。
     pub published_at: Option<String>,
-    /// 当前平台对应的安装包直链（macOS 为 `.dmg`）。
+    /// 当前平台对应的安装包直链（macOS 磁盘映像或 Windows 便携压缩包）。
     pub asset_url: Option<String>,
     /// 安装包文件名。
     pub asset_name: Option<String>,
@@ -182,7 +184,7 @@ pub enum DownloadStage {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PreparedUpdate {
     pub release: ReleaseInfo,
-    pub dmg_path: PathBuf,
+    pub package_path: PathBuf,
     /// macOS 下从 `.dmg` 提取并完成签名校验的 `GitHalo.app` 临时路径。
     pub staged_app_path: Option<PathBuf>,
     /// 若当前正从可写的 `.app` 包运行，记录其目标替换路径（如 `/Applications/GitHalo.app`）。
@@ -219,7 +221,7 @@ pub fn should_auto_check(last_check_epoch: u64, now_epoch: u64) -> bool {
 /// 请求 GitHub Releases API 检测是否有更新版本。
 pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome, String> {
     let user_agent = format!("GitHalo/{current_version}");
-    let output = Command::new("curl")
+    let output = crate::platform::background_command("curl")
         .args([
             "--proto",
             "=https",
@@ -310,7 +312,7 @@ pub fn download_and_prepare_update(
     let asset_name = release
         .asset_name
         .clone()
-        .unwrap_or_else(|| format!("GitHalo-{}-macos-arm64.dmg", release.version));
+        .ok_or("缺少当前平台的更新包文件名")?;
     validate_single_path_segment(&release.version, "版本号")?;
     validate_single_path_segment(&asset_name, "安装包文件名")?;
 
@@ -320,26 +322,29 @@ pub fn download_and_prepare_update(
 
     let version_dir = updates_root.join(&release.version);
     fs::create_dir_all(&version_dir).map_err(|e| format!("无法创建版本缓存目录（{e}）"))?;
-    let dmg_path = version_dir.join(&asset_name);
-    let tmp_dmg_path = version_dir.join(format!("{asset_name}.part"));
-    let _ = fs::remove_file(&tmp_dmg_path);
+    let package_path = version_dir.join(&asset_name);
+    let partial_path = version_dir.join(format!("{asset_name}.part"));
+    let _ = fs::remove_file(&partial_path);
 
     // 若 Release 发布了 `.sha256` 校验文件，下载失败必须直接报错，绝不静默跳过完整性校验。
     let expected_sha256 = if let Some(sha_url) = release.sha256_url.as_deref() {
         Some(fetch_expected_sha256(sha_url)?)
     } else {
+        #[cfg(windows)]
+        return Err("Windows 更新包缺少配套 SHA-256 校验文件".into());
+        #[cfg(not(windows))]
         None
     };
 
     // 若缓存中已存在完整且通过 SHA-256 校验的安装包，直接复用跳过重复下载。
-    let already_cached = dmg_path.is_file()
+    let already_cached = package_path.is_file()
         && match expected_sha256.as_deref() {
-            Some(expected) => compute_file_sha256(&dmg_path)
+            Some(expected) => compute_file_sha256(&package_path)
                 .ok()
                 .is_some_and(|actual| actual.eq_ignore_ascii_case(expected)),
             None => release
                 .asset_size
-                .is_some_and(|size| fs::metadata(&dmg_path).is_ok_and(|m| m.len() == size)),
+                .is_some_and(|size| fs::metadata(&package_path).is_ok_and(|m| m.len() == size)),
         };
 
     if !already_cached {
@@ -351,16 +356,17 @@ pub fn download_and_prepare_update(
         });
         download_file_with_progress(
             asset_url,
-            &tmp_dmg_path,
+            &partial_path,
             release.asset_size,
             cancel,
             &mut on_progress,
         )?;
         if cancel.load(AtomicOrdering::Relaxed) {
-            let _ = fs::remove_file(&tmp_dmg_path);
+            let _ = fs::remove_file(&partial_path);
             return Err("已取消下载".into());
         }
-        fs::rename(&tmp_dmg_path, &dmg_path).map_err(|e| format!("无法保存下载的安装包（{e}）"))?;
+        fs::rename(&partial_path, &package_path)
+            .map_err(|e| format!("无法保存下载的安装包（{e}）"))?;
     }
 
     if let Some(expected) = expected_sha256.as_deref() {
@@ -370,9 +376,9 @@ pub fn download_and_prepare_update(
             percent: Some(100),
             stage: DownloadStage::VerifyingChecksum,
         });
-        let actual = compute_file_sha256(&dmg_path)?;
+        let actual = compute_file_sha256(&package_path)?;
         if !actual.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&dmg_path);
+            let _ = fs::remove_file(&package_path);
             return Err("安装包 SHA-256 校验未通过，文件可能已损坏，请重试下载".into());
         }
     }
@@ -385,7 +391,7 @@ pub fn download_and_prepare_update(
             percent: Some(100),
             stage: DownloadStage::ExtractingApp,
         });
-        let staged = extract_app_from_dmg(&dmg_path, &version_dir, cancel)?;
+        let staged = extract_app_from_dmg(&package_path, &version_dir, cancel)?;
         on_progress(DownloadProgress {
             downloaded: release.asset_size.unwrap_or(0),
             total: release.asset_size,
@@ -402,7 +408,7 @@ pub fn download_and_prepare_update(
 
     Ok(PreparedUpdate {
         release: release.clone(),
-        dmg_path,
+        package_path,
         staged_app_path,
         install_target,
     })
@@ -421,11 +427,11 @@ pub fn apply_prepared_update_and_relaunch(
         }
         // 安装替换前复验代码签名，防止下载完成与用户点击重启之间缓存目录被篡改（TOCTOU）。
         verify_macos_app_signature(staged_app)?;
-        spawn_macos_replace_and_relaunch(staged_app, target_app, &prepared.dmg_path)?;
+        spawn_macos_replace_and_relaunch(staged_app, target_app, &prepared.package_path)?;
         return Ok(InstallAction::RestartNow);
     }
 
-    open_installer_file(&prepared.dmg_path)?;
+    open_installer_file(&prepared.package_path)?;
     Ok(InstallAction::OpenedInstaller)
 }
 
@@ -439,7 +445,7 @@ fn open_installer_file(path: &Path) -> Result<(), String> {
         .status()
         .map_err(|e| format!("无法打开安装包（{e}）"))?;
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
     let status = Command::new("xdg-open")
         .arg(path)
         .stdin(Stdio::null())
@@ -448,6 +454,9 @@ fn open_installer_file(path: &Path) -> Result<(), String> {
         .status()
         .map_err(|e| format!("无法打开安装包（{e}）"))?;
 
+    #[cfg(windows)]
+    return crate::platform::open_file(path);
+    #[cfg(not(windows))]
     if status.success() {
         Ok(())
     } else {
@@ -480,7 +489,7 @@ fn cleanup_old_update_dirs(root: &Path, keep_version: &str) {
 }
 
 fn fetch_expected_sha256(url: &str) -> Result<String, String> {
-    let output = Command::new("curl")
+    let output = crate::platform::background_command("curl")
         .args([
             "--proto",
             "=https",
@@ -512,21 +521,11 @@ fn fetch_expected_sha256(url: &str) -> Result<String, String> {
 }
 
 fn compute_file_sha256(path: &Path) -> Result<String, String> {
-    let output = Command::new("shasum")
-        .args(["-a", "256"])
-        .arg(path)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("无法计算 SHA-256（{e}）"))?;
-    if !output.status.success() {
-        return Err("计算安装包 SHA-256 失败".into());
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    text.split_whitespace()
-        .next()
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
-        .ok_or_else(|| "SHA-256 输出格式异常".to_owned())
+    use sha2::{Digest, Sha256};
+    let mut file = fs::File::open(path).map_err(|e| format!("无法读取更新包（{e}）"))?;
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest).map_err(|e| format!("无法计算 SHA-256（{e}）"))?;
+    Ok(format!("{:x}", digest.finalize()))
 }
 
 fn download_file_with_progress(
@@ -536,7 +535,7 @@ fn download_file_with_progress(
     cancel: &Arc<AtomicBool>,
     on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<(), String> {
-    let mut child = Command::new("curl")
+    let mut child = crate::platform::background_command("curl")
         .args([
             "--proto",
             "=https",
@@ -1095,6 +1094,10 @@ impl<'a> JsonParser<'a> {
 }
 
 pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
+    parse_release_for(json, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, String> {
     let mut parser = JsonParser::new(json);
     let root = parser.parse_value(0)?;
 
@@ -1142,6 +1145,7 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
     if let Some(assets) = root.get("assets").and_then(JsonValue::as_array) {
         let mut fallback_dmg: Option<(String, String, Option<u64>)> = None;
         let mut sha_map: Vec<(String, String)> = Vec::new();
+        let windows_archive = format!("githalo-{version}-windows-{arch}.zip");
         for asset in assets {
             let Some(aname) = asset.get("name").and_then(JsonValue::as_str) else {
                 continue;
@@ -1154,10 +1158,14 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
             };
             let size = asset.get("size").and_then(JsonValue::as_u64);
             let lower = aname.to_ascii_lowercase();
-            if lower.ends_with(".dmg") {
-                let arch_match = if cfg!(target_arch = "aarch64") {
+            if os == "windows" && matches!(arch, "x86_64" | "aarch64") && lower == windows_archive {
+                asset_name = Some(aname.to_owned());
+                asset_url = Some(url.to_owned());
+                asset_size = size;
+            } else if os == "macos" && lower.ends_with(".dmg") {
+                let arch_match = if arch == "aarch64" {
                     lower.contains("arm64") || lower.contains("aarch64")
-                } else if cfg!(target_arch = "x86_64") {
+                } else if arch == "x86_64" {
                     lower.contains("x86_64") || lower.contains("amd64") || lower.contains("intel")
                 } else {
                     false
@@ -1169,7 +1177,7 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
                 } else if fallback_dmg.is_none() {
                     fallback_dmg = Some((aname.to_owned(), url.to_owned(), size));
                 }
-            } else if lower.ends_with(".dmg.sha256") {
+            } else if lower.ends_with(".sha256") {
                 sha_map.push((lower, url.to_owned()));
             }
         }
@@ -1187,6 +1195,11 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
                 .into_iter()
                 .find(|(name, _)| *name == expected_sha_name)
                 .map(|(_, url)| url);
+        }
+        if os == "windows" && sha256_url.is_none() {
+            asset_name = None;
+            asset_url = None;
+            asset_size = None;
         }
     }
 
@@ -1266,6 +1279,7 @@ mod tests {
             panic!("expected Available outcome");
         };
         assert_eq!(info.version, "0.8.1");
+        let info = parse_release_for(sample, "macos", "aarch64").unwrap();
         assert_eq!(info.tag_name, "v0.8.1");
         assert!(info.notes.contains("测试"));
         assert!(info.notes.contains("\"引号\""));
@@ -1298,6 +1312,53 @@ mod tests {
             10_000 + AUTO_CHECK_INTERVAL_SECS - 1
         ));
         assert!(should_auto_check(10_000, 10_000 + AUTO_CHECK_INTERVAL_SECS));
+    }
+
+    #[test]
+    fn windows_update_requires_the_exact_platform_arch_version_and_checksum() {
+        let zip = "GitHalo-0.9.0-windows-x86_64.zip";
+        let arm = "GitHalo-0.9.0-windows-aarch64.zip";
+        let json_with = |names: &[&str]| {
+            let assets = names.iter().map(|name| format!(
+                r#"{{"name":"{name}","browser_download_url":"https://example.test/{name}"}}"#
+            )).collect::<Vec<_>>().join(",");
+            format!(r#"{{"tag_name":"v0.9.0","assets":[{assets}]}}"#)
+        };
+        let checksum = format!("{zip}.sha256");
+        let mixed = json_with(&["GitHalo-0.9.0-macos-arm64.dmg", arm, zip, &checksum]);
+        let chosen = parse_release_for(&mixed, "windows", "x86_64").unwrap();
+        assert_eq!(chosen.asset_name.as_deref(), Some(zip));
+        assert!(chosen.sha256_url.unwrap().ends_with(&checksum));
+        for (os, arch) in [
+            ("windows", "aarch64"),
+            ("windows", "x86"),
+            ("linux", "x86_64"),
+        ] {
+            assert!(
+                parse_release_for(&mixed, os, arch)
+                    .unwrap()
+                    .asset_url
+                    .is_none()
+            );
+        }
+        let old = json_with(&["GitHalo-0.8.0-windows-x86_64.zip", &checksum]);
+        assert!(
+            parse_release_for(&old, "windows", "x86_64")
+                .unwrap()
+                .asset_url
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn update_checksum_matches_the_published_sha256_test_vector() {
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("中文 试用.zip");
+        std::fs::write(&archive, b"abc").unwrap();
+        assert_eq!(
+            compute_file_sha256(&archive).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
@@ -1351,23 +1412,19 @@ mod tests {
                 }
             ]
         }"#;
-        let outcome = evaluate_release_json(json_missing_arm64_sha, "0.8.2").unwrap();
-        let CheckUpdateOutcome::Available(info) = outcome else {
-            panic!("expected Available");
-        };
-        if cfg!(target_arch = "aarch64") {
-            assert_eq!(
-                info.asset_name.as_deref(),
-                Some("GitHalo-0.9.0-macos-arm64.dmg")
-            );
-            // arm64 缺少对应的 .sha256，严禁错误匹配 x86_64 的 .sha256
-            assert_eq!(info.sha256_url, None);
-        } else if cfg!(target_arch = "x86_64") {
-            assert!(
-                info.sha256_url
-                    .as_deref()
-                    .is_some_and(|u| u.ends_with("x86_64.dmg.sha256"))
-            );
-        }
+        let arm = parse_release_for(json_missing_arm64_sha, "macos", "aarch64").unwrap();
+        assert_eq!(
+            arm.asset_name.as_deref(),
+            Some("GitHalo-0.9.0-macos-arm64.dmg")
+        );
+        assert_eq!(arm.sha256_url, None);
+        let intel = parse_release_for(json_missing_arm64_sha, "macos", "x86_64").unwrap();
+        assert!(
+            intel
+                .sha256_url
+                .as_deref()
+                .unwrap()
+                .ends_with("x86_64.dmg.sha256")
+        );
     }
 }

@@ -575,10 +575,11 @@ impl PopupMenuWindow {
             cx.defer(move |cx| {
                 if let Some(parent) = parent_weak.upgrade() {
                     parent.update(cx, |view, cx| {
-                        if view
-                            .popup_menu
-                            .as_ref()
-                            .is_some_and(|h| gpui::AnyWindowHandle::from(*h) == this_handle)
+                        if view.popup_menu_seq == expected_seq
+                            && view
+                                .popup_menu
+                                .as_ref()
+                                .is_some_and(|h| gpui::AnyWindowHandle::from(*h) == this_handle)
                         {
                             view.popup_menu = None;
                             view.popup_menu_visible = false;

@@ -174,6 +174,14 @@ Download the latest Apple Silicon `.dmg` directly from the **[GitHub Releases](h
 
 > **Signed & Apple-Notarized:** Official macOS release builds (starting from `v0.6.0`) are signed with an Apple Developer ID certificate (Hardened Runtime), notarized by Apple, and stapled for offline Gatekeeper verification — drag to `/Applications` and open directly with no quarantine warnings.
 
+### Windows x64
+
+Extract the Windows ZIP to its own folder and open **GitHalo.exe**. Keep the files together. Git for Windows must be on PATH. Use **Ctrl+O** to open a repository and **Ctrl+Shift+P** for more actions. The workspace is stored in `%LOCALAPPDATA%\githalo`.
+
+Git for Windows can track files with long paths. Some installations cannot use a repository root longer than 260 characters. If Git reports this limit during clone or init, choose a shorter root such as `D:\repos`.
+
+To build a portable ZIP locally, run `.\client\windows\package.ps1` in an x64 Visual Studio Developer PowerShell with Rust, the C++ desktop tools and a Windows SDK installed. The script writes the ZIP and its SHA-256 file to the Cargo target directory under `packages`.
+
 ### Build & Run from Source
 
 ```bash
@@ -210,7 +218,7 @@ Workspace registrations, group memberships, and fetch history are stored locally
 | **macOS (Apple Silicon)** | Verified | Full desktop & 170+ test regression suite verified on Apple Silicon |
 | **macOS (Intel)** | Experimental | Builds via GPUI Metal backend; community testing welcome |
 | **Linux (Wayland / X11)** | Experimental | Headless core verified in CI; `gpui_platform` Wayland/X11 enabled — PRs welcome |
-| **Windows** | Planned | GPUI Windows backend integration & packaging — PRs welcome |
+| **Windows (x64)** | Local preview | Native GPUI desktop client and portable ZIP |
 
 **Upcoming Focus Areas:**
 - Custom themes & user-defined color schemes

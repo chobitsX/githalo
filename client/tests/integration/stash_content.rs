@@ -318,7 +318,7 @@ fn preview_rejects_another_worktree_with_the_same_stash_object() {
     let other = fixture.directory.path().join("另一工作树");
     git(command(fixture.directory.path())
         .args(["clone", "--quiet", "--shared"])
-        .arg(&fixture.target.root)
+        .arg(githalo::platform::git_path(&fixture.target.root))
         .arg(&other));
     git(command(&other).args(["cat-file", "-e", &entry.oid]));
     let other = target(&other, 2);
@@ -339,7 +339,7 @@ fn preview_rejects_another_worktree_with_the_same_stash_object() {
         git(command(fixture.directory.path())
             .args(["clone", "--quiet", "--shared"])
             .arg(&relocated)
-            .arg(&fixture.target.root));
+            .arg(githalo::platform::git_path(&fixture.target.root)));
         git(command(&fixture.target.root).args(["cat-file", "-e", &entry.oid]));
         assert!(stash::files(&fixture.target, &entry).is_err());
         assert!(stash::diff(&fixture.target, &entry, original).is_err());

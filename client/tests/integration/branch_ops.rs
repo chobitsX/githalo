@@ -37,8 +37,8 @@ impl Fixture {
                 "--branch",
                 "base",
             ])
-            .arg(&remote)
-            .arg(&repo));
+            .arg(githalo::platform::git_path(&remote))
+            .arg(githalo::platform::git_path(&repo)));
         git(command(&repo).args(["config", "push.default", "simple"]));
         git(command(&repo).args(["config", "protocol.allow", "never"]));
         git(command(&repo).args(["config", "protocol.file.allow", "always"]));
@@ -59,13 +59,13 @@ impl Fixture {
     }
 
     fn command(&self, args: &[&str]) -> String {
-        git(command(&self.repo).args(args))
+        git(command(&self.repo).args(args.iter().map(|arg| githalo::platform::git_location(arg))))
     }
 
     fn add_remote(&self, name: &str, remote: &Path) {
         git(command(&self.repo)
             .args(["remote", "add", name])
-            .arg(remote));
+            .arg(githalo::platform::git_path(remote)));
     }
 }
 
@@ -73,7 +73,7 @@ fn bare_clone(root: &Path, name: &str) -> PathBuf {
     let remote = root.join(name);
     git(command(root)
         .args(["clone", "--quiet", "--bare", BUNDLE])
-        .arg(&remote));
+        .arg(githalo::platform::git_path(&remote)));
     remote
 }
 
@@ -132,7 +132,7 @@ fn branches_list_real_refs_and_keep_linked_worktrees_separate() {
     let linked = fixture.root.join(linked_name);
     git(command(&fixture.repo)
         .args(["worktree", "add", "--quiet", "-b", "other"])
-        .arg(&linked));
+        .arg(githalo::platform::git_path(&linked)));
     let branches = read_branches(&registered).unwrap();
     assert_eq!(branches.worktree(), &registered);
     assert_eq!(branches.branch_ref(), Some(OsStr::new("refs/heads/base")));
@@ -241,7 +241,10 @@ fn pull_fast_forwards_the_exact_upstream_and_leaves_other_refs_and_fetch_head_al
     assert_eq!(preview.head_oid(), BASE);
     assert_eq!(preview.remote(), "origin");
     assert_eq!(preview.remote_ref(), "refs/heads/releases/stable");
-    assert_eq!(preview.remote_url(), Some(fixture.remote.as_os_str()));
+    assert_eq!(
+        preview.remote_url(),
+        Some(githalo::platform::git_path(&fixture.remote).as_ref())
+    );
     assert_eq!(
         run_remote(&preview),
         Ok(RemoteOutcome::Pulled {
@@ -360,7 +363,10 @@ fn push_uses_the_fork_push_url_and_does_not_create_tracking_configuration() {
     let fork = bare_clone(&fixture.root, "fork.git");
     fixture.add_remote("fallback", &fallback);
     fixture.add_remote("fork", &fixture.remote);
-    let fork_url = format!("url.{}.insteadof", fork.display());
+    let fork_url = format!(
+        "url.{}.insteadof",
+        githalo::platform::git_path(&fork).to_string_lossy()
+    );
     fixture.command(&["config", &fork_url, "fixture-fork://"]);
     fixture.command(&["config", "remote.fork.pushurl", "fixture-fork://"]);
     fixture.command(&["config", "remote.pushDefault", "fallback"]);
@@ -375,7 +381,10 @@ fn push_uses_the_fork_push_url_and_does_not_create_tracking_configuration() {
     assert_eq!(push.kind(), RemoteOperation::Push);
     assert_eq!(push.remote(), "fork");
     assert_eq!(push.remote_ref(), "refs/heads/base");
-    assert_eq!(push.remote_url(), Some(fork.as_os_str()));
+    assert_eq!(
+        push.remote_url(),
+        Some(githalo::platform::git_path(&fork).as_ref())
+    );
 
     fixture.command(&[
         "config",
@@ -438,7 +447,7 @@ fn push_rejects_non_fast_forward_and_unconfirmed_or_stale_destinations() {
     let second = bare_clone(&fixture.root, "second.git");
     git(command(&fixture.repo)
         .args(["config", "remote.origin.pushurl"])
-        .arg(&second));
+        .arg(githalo::platform::git_path(&second)));
     assert!(
         run_remote(&push)
             .unwrap_err()
@@ -448,7 +457,7 @@ fn push_rejects_non_fast_forward_and_unconfirmed_or_stale_destinations() {
     assert!(git(command(&second).args(["for-each-ref", "refs/heads/writable"])).is_empty());
     git(command(&fixture.repo)
         .args(["config", "--add", "remote.origin.pushurl"])
-        .arg(&fixture.remote));
+        .arg(githalo::platform::git_path(&fixture.remote)));
     assert!(preview_push(&target).is_err());
     fixture.command(&["config", "--unset-all", "remote.origin.pushurl"]);
     fixture.command(&["config", "remote.origin.mirror", "true"]);
@@ -745,7 +754,7 @@ fn pull_rechecks_the_worktree_after_a_slow_fetch() {
     );
     git(command(&fixture.repo)
         .args(["config", "remote.origin.uploadpack"])
-        .arg(&script));
+        .arg(githalo::platform::git_path(&script)));
     let preview = preview_pull(&fixture.target()).unwrap();
     let worker = thread::spawn(move || run_remote(&preview));
     let deadline = Instant::now() + Duration::from_secs(5);

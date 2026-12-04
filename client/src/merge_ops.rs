@@ -442,13 +442,8 @@ impl Checkout {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = git::read_command(&self.worktree.root);
-        cmd.arg("--git-dir")
-            .arg(&self.identity.git_dir)
-            .arg("--work-tree")
-            .arg(&self.worktree.root)
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("LC_ALL", "C");
+        let mut cmd = git::worktree_command(&self.worktree.root, &self.identity.git_dir);
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("LC_ALL", "C");
         cmd
     }
 

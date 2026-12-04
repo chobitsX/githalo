@@ -178,9 +178,17 @@ fn text_file(edits: &[(usize, &str)]) -> String {
 fn status_and_file_actions_preserve_dual_sides_and_use_literal_paths() {
     let fixture = Fixture::from_bundle();
     let old = "旧　files [one].txt";
-    let renamed = "-新	名\n.txt";
+    let renamed = if cfg!(windows) {
+        "-新 名[1].txt"
+    } else {
+        "-新	名\n.txt"
+    };
     let binary = "binary.dat";
-    let misleading = ":(glob)**";
+    let misleading = if cfg!(windows) {
+        "literal[abc].txt"
+    } else {
+        ":(glob)**"
+    };
     fixture.seed(&[
         (old, "original long rename contents\n"),
         (binary, "old data\n"),
@@ -215,7 +223,7 @@ fn status_and_file_actions_preserve_dual_sides_and_use_literal_paths() {
     staging::update_index(&fixture.target, &deleted, &[]).unwrap();
     staging::update_index(&fixture.target, &staged, &[]).unwrap();
     assert_eq!(
-        fixture.git(&["show", "::(glob)**"]).trim(),
+        fixture.git(&["show", &format!(":{misleading}")]).trim(),
         "literal file only"
     );
     assert_eq!(fixture.read(binary), b"\x00new\xffdata");
@@ -844,14 +852,14 @@ fn embedded_worktree_diff_identifies_the_gitlink_instead_of_its_metadata() {
                 "base",
             ])
             .arg(bundle)
-            .arg(&nested)
+            .arg(githalo::platform::git_path(&nested))
             .output()
             .unwrap(),
     );
     let oid = assert_git(
         fixture_git(fixture.directory.path())
             .arg("-C")
-            .arg(&nested)
+            .arg(githalo::platform::git_path(&nested))
             .args(["rev-parse", "HEAD"])
             .output()
             .unwrap(),

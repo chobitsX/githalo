@@ -1336,7 +1336,10 @@ impl DesktopView {
                 hdr_btn(
                     "branches-dock-drawer",
                     Icon::ChevronLeft,
-                    tr("收起回侧栏抽屉 (⌘B)", "Dock Back to Sidebar Drawer (⌘B)"),
+                    tr(
+                        concat!("收起回侧栏抽屉 (", primary_key!(), "B)"),
+                        concat!("Dock Back to Sidebar Drawer (", primary_key!(), "B)"),
+                    ),
                     true,
                     false,
                     None,
@@ -1353,8 +1356,8 @@ impl DesktopView {
                     "branches-popout-col",
                     Icon::PanelLeft,
                     tr(
-                        "独立展开为 Log 左侧分栏 (⌘B)",
-                        "Expand as Standalone Column (⌘B)",
+                        concat!("独立展开为 Log 左侧分栏 (", primary_key!(), "B)"),
+                        concat!("Expand as Standalone Column (", primary_key!(), "B)"),
                     ),
                     true,
                     false,

@@ -715,13 +715,8 @@ impl Checkout {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = git::read_command(&self.worktree.root);
-        cmd.arg("--git-dir")
-            .arg(&self.identity.git_dir)
-            .arg("--work-tree")
-            .arg(&self.worktree.root)
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("LC_ALL", "C");
+        let mut cmd = git::worktree_command(&self.worktree.root, &self.identity.git_dir);
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("LC_ALL", "C");
         cmd
     }
 
@@ -1273,7 +1268,7 @@ fn build_tree_without_selected_changes(
 
     let index_cmd = || {
         let mut cmd = checkout.write_command();
-        cmd.env("GIT_INDEX_FILE", &tmp_index)
+        cmd.env("GIT_INDEX_FILE", crate::platform::git_path(&tmp_index))
             .args(["-c", "core.splitIndex=false"]);
         cmd
     };
