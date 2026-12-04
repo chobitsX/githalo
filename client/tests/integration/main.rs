@@ -23,3 +23,6 @@ mod stash_ops;
 mod stash_workspace;
 mod sync_recovery;
 mod workspace_flow;
+
+#[cfg(windows)]
+mod windows;

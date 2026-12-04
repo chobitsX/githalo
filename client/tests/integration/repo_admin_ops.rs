@@ -109,8 +109,11 @@ fn init_clone_and_remotes_crud_work_end_to_end() {
     let cloned_root =
         repo_admin::clone_repository(bare.to_str().unwrap(), &clone_dir, Some("main")).unwrap();
     assert_eq!(
-        fs::read_to_string(cloned_root.join("README.md")).unwrap(),
-        "# fresh\n"
+        fs::read_to_string(cloned_root.join("README.md"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["# fresh"]
     );
     assert_eq!(
         git(&cloned_root, &["symbolic-ref", "--short", "HEAD"]),

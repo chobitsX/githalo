@@ -883,7 +883,7 @@ impl DesktopView {
                 move |view, _, window, cx| {
                     view.close_overlay(window, cx);
                     if let Some(abs) = reveal_target.as_deref()
-                        && let Err(e) = reveal_in_file_manager(abs)
+                        && let Err(e) = reveal_in_file_manager(abs, cx)
                     {
                         view.notice = Some(e);
                         cx.notify();
@@ -1143,7 +1143,7 @@ impl DesktopView {
                 cx,
                 move |view, _, window, cx| {
                     view.close_overlay(window, cx);
-                    if let Err(e) = reveal_in_file_manager(&abs) {
+                    if let Err(e) = reveal_in_file_manager(&abs, cx) {
                         view.notice = Some(e);
                         cx.notify();
                     }
@@ -3072,7 +3072,7 @@ impl DesktopView {
                 .border_1()
                 .border_color(rgb(theme().border))
                 .p(px(8.))
-                .font_family("Menlo")
+                .font_family(crate::ui::history::mono_font())
                 .text_size(px(11.5))
                 .line_height(px(17.))
                 .text_color(rgb(theme().text))

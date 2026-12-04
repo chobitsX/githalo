@@ -178,9 +178,17 @@ fn text_file(edits: &[(usize, &str)]) -> String {
 fn status_and_file_actions_preserve_dual_sides_and_use_literal_paths() {
     let fixture = Fixture::from_bundle();
     let old = "旧　files [one].txt";
-    let renamed = "-新	名\n.txt";
+    let renamed = if cfg!(windows) {
+        "-新 名[1].txt"
+    } else {
+        "-新	名\n.txt"
+    };
     let binary = "binary.dat";
-    let misleading = ":(glob)**";
+    let misleading = if cfg!(windows) {
+        "literal[abc].txt"
+    } else {
+        ":(glob)**"
+    };
     fixture.seed(&[
         (old, "original long rename contents\n"),
         (binary, "old data\n"),
@@ -215,7 +223,7 @@ fn status_and_file_actions_preserve_dual_sides_and_use_literal_paths() {
     staging::update_index(&fixture.target, &deleted, &[]).unwrap();
     staging::update_index(&fixture.target, &staged, &[]).unwrap();
     assert_eq!(
-        fixture.git(&["show", "::(glob)**"]).trim(),
+        fixture.git(&["show", &format!(":{misleading}")]).trim(),
         "literal file only"
     );
     assert_eq!(fixture.read(binary), b"\x00new\xffdata");
@@ -844,14 +852,14 @@ fn embedded_worktree_diff_identifies_the_gitlink_instead_of_its_metadata() {
                 "base",
             ])
             .arg(bundle)
-            .arg(&nested)
+            .arg(githalo::platform::git_path(&nested))
             .output()
             .unwrap(),
     );
     let oid = assert_git(
         fixture_git(fixture.directory.path())
             .arg("-C")
-            .arg(&nested)
+            .arg(githalo::platform::git_path(&nested))
             .args(["rev-parse", "HEAD"])
             .output()
             .unwrap(),
@@ -1197,13 +1205,35 @@ fn stage_single_block_for_unstaged_deleted_file_removes_index_entry_instead_of_w
 #[test]
 fn checked_paths_commits_only_selected_untracked_files_without_polluting_other_files() {
     let fixture = Fixture::empty("sha1");
-    fixture.seed(&[("tracked.txt", "v1\n")]);
+    // Model a filesystem where a same-size edit and the index have the same timestamp.
+    fixture.git(&["config", "core.trustctime", "false"]);
+    fixture.git(&["config", "core.checkStat", "minimal"]);
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let set_stamp = |name: &str| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.target.root.join(name))
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    };
+    fixture.write("tracked.txt", "v1\n");
+    set_stamp("tracked.txt");
+    fixture.git(&["add", "tracked.txt"]);
+    fixture.git(&["commit", "--quiet", "-m", "fixture baseline"]);
+    set_stamp(".git/index");
     fixture.write("tracked.txt", "v2\n");
+    set_stamp("tracked.txt");
     fixture.write("picked.md", "# release\n");
     fixture.write("other-untracked.md", "keep untracked\n");
 
     let snap = fixture.changes();
     assert!(snap.staged.is_empty());
+    assert!(
+        snap.unstaged
+            .iter()
+            .any(|file| file.path == Path::new("tracked.txt"))
+    );
 
     let oid = staging::quick_commit_scope(
         &fixture.target,

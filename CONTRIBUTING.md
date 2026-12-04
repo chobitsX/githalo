@@ -8,7 +8,7 @@ Thank you for your interest in contributing to **GitHalo**! Whether you are fixi
 - **Git**: 2.43+ recommended (needs `git fetch --porcelain`, `git show-ref --exists`, and `git merge-file --object-id` for partial hunk commits)
 - **macOS**: Xcode Command Line Tools (macOS backend uses system fonts and runtime-compiled Metal shaders)
 - **Linux** *(experimental)*: Wayland / X11 & Vulkan development headers required by `gpui_platform`
-- **Windows** *(experimental)*: MSVC toolchain & Windows SDK required by `gpui_platform`
+- **Windows x64**: MSVC C++ desktop tools and Windows SDK required by `gpui_platform` and the portable ZIP packager
 
 ## Building & Running Locally
 

@@ -118,6 +118,11 @@ pub fn detect_system_locale() -> Locale {
             return locale;
         }
 
+        #[cfg(windows)]
+        if let Some(locale) = crate::platform::ui_language() {
+            return locale;
+        }
+
         Locale::EnUs
     })
 }

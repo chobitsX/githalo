@@ -1,3 +1,5 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod ui;
 
 use githalo::i18n::{self, AppPreferences, tr};
@@ -47,10 +49,13 @@ fn main() {
             if let Err(error) = cx.open_window(options, |window, cx| {
                 cx.new(|cx| DesktopView::new(window, cx))
             }) {
-                eprintln!(
+                let message = format!(
                     "{}: {error:#}",
                     tr("无法打开 GitHalo 窗口", "Failed to open GitHalo window")
                 );
+                #[cfg(windows)]
+                githalo::platform::show_startup_error(&message);
+                eprintln!("{message}");
                 std::process::exit(1);
             }
 

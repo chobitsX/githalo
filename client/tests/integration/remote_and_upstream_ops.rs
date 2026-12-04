@@ -37,7 +37,10 @@ fn git_cmd(root: &Path) -> Command {
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
-    let output = git_cmd(root).args(args).output().unwrap();
+    let output = git_cmd(root)
+        .args(args.iter().map(|arg| githalo::platform::git_location(arg)))
+        .output()
+        .unwrap();
     assert!(
         output.status.success(),
         "git {:?} failed: {}",

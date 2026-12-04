@@ -84,7 +84,7 @@ pub fn scan_nested_repos(root: &Path, max_depth: usize, max_dirs: usize) -> Nest
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            if ft.is_symlink() || !ft.is_dir() {
+            if !crate::platform::can_descend(&entry, ft) {
                 continue;
             }
             let name_os = entry.file_name();

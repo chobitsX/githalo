@@ -5,7 +5,9 @@ use githalo::git::{
 use githalo::worktree::{
     SyncCounts, SyncStatus, UpstreamConfig, UpstreamStatus, WorktreeId, WorktreeTarget,
 };
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
+#[cfg(unix)]
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -35,7 +37,7 @@ impl Fixture {
         git_output(
             command(&fixture.root)
                 .args(["clone", "--quiet", "--bare", BUNDLE])
-                .arg(&fixture.remote),
+                .arg(githalo::platform::git_path(&fixture.remote)),
         );
         fixture
     }
@@ -47,7 +49,11 @@ impl Fixture {
         if single_branch {
             command.arg("--single-branch");
         }
-        git_output(command.arg(&self.remote).arg(&repo));
+        git_output(
+            command
+                .arg(githalo::platform::git_path(&self.remote))
+                .arg(githalo::platform::git_path(&repo)),
+        );
         repo
     }
 }
@@ -81,7 +87,10 @@ fn git_output(command: &mut Command) -> Vec<u8> {
 }
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    String::from_utf8(git_output(command(repo).args(args))).unwrap()
+    String::from_utf8(git_output(
+        command(repo).args(args.iter().map(|arg| githalo::platform::git_location(arg))),
+    ))
+    .unwrap()
 }
 
 fn target(repo: &Path, id: i64) -> WorktreeTarget {
@@ -180,7 +189,7 @@ fn sync_distinguishes_unconfigured_unavailable_local_and_special_heads() {
     git_output(
         command(&fixture.root)
             .args(["init", "--quiet", "-b", "main"])
-            .arg(&empty),
+            .arg(githalo::platform::git_path(&empty)),
     );
     assert_eq!(
         read_sync(&target(&empty, 2)).status,
@@ -233,7 +242,7 @@ fn discovery_and_reads_stay_with_the_registered_worktree() {
     git_output(
         command(&outer)
             .args(["init", "--quiet", "-b", "inner"])
-            .arg(&nested),
+            .arg(githalo::platform::git_path(&nested)),
     );
     let inner = target(&nested, 1);
     fs::rename(nested.join(".git"), nested.join("saved-git")).unwrap();
@@ -248,7 +257,7 @@ fn discovery_and_reads_stay_with_the_registered_worktree() {
     git_output(
         command(&outer)
             .args(["worktree", "add", "--quiet", "-b", "linked"])
-            .arg(&linked)
+            .arg(githalo::platform::git_path(&linked))
             .arg(LOCAL),
     );
     git(&outer, &["config", "branch.linked.remote", "origin"]);
@@ -396,7 +405,7 @@ fn refresh_snapshot_survives_a_branch_switch_but_rejects_a_remapped_upstream() {
     git_output(
         command(&repo)
             .args(["remote", "add", "team"])
-            .arg(&fixture.remote),
+            .arg(githalo::platform::git_path(&fixture.remote)),
     );
     git(
         &repo,
@@ -490,7 +499,7 @@ fn raw_refs_and_literal_paths_round_trip_through_git() {
     git_output(
         command(&fixture.root)
             .args(["init", "--quiet", "--bare", "--ref-format=reftable"])
-            .arg(&remote),
+            .arg(githalo::platform::git_path(&remote)),
     );
     git(
         &remote,
@@ -508,10 +517,14 @@ fn raw_refs_and_literal_paths_round_trip_through_git() {
     git_output(
         command(&fixture.root)
             .args(["init", "--quiet", "--ref-format=reftable"])
-            .arg(&repo),
+            .arg(githalo::platform::git_path(&repo)),
     );
     git(&repo, &["fetch", "--quiet", BUNDLE, "refs/heads/base"]);
-    git_output(command(&repo).args(["remote", "add", "origin"]).arg(remote));
+    git_output(
+        command(&repo)
+            .args(["remote", "add", "origin"])
+            .arg(githalo::platform::git_path(&remote)),
+    );
     let branch = OsString::from_vec(b"refs/heads/feature-\xff".to_vec());
     let key = OsString::from_vec(b"branch.feature-\xff.remote".to_vec());
     git_output(command(&repo).arg("update-ref").arg(&branch).arg(BASE));

@@ -11,6 +11,7 @@ pub mod i18n;
 pub mod markdown;
 pub mod merge_ops;
 pub mod nested;
+pub mod platform;
 pub mod project_files;
 pub mod rebase_ops;
 pub mod registry;

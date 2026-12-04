@@ -656,7 +656,9 @@ impl DesktopView {
             .child(dialog_heading(tr("保存 Stash", "Save Stash")))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                form.snapshot.worktree().root.display().to_string(),
+                githalo::platform::display_path(&form.snapshot.worktree().root)
+                    .display()
+                    .to_string(),
             ))
             .child(review_detail(
                 tr("当前分支", "Current Branch"),
@@ -805,7 +807,9 @@ impl DesktopView {
             .child(dialog_heading(review.title()))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                review.snapshot.worktree().root.display().to_string(),
+                githalo::platform::display_path(&review.snapshot.worktree().root)
+                    .display()
+                    .to_string(),
             ))
             .child(review_detail(
                 tr("当前分支", "Current Branch"),
