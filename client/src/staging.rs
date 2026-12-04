@@ -691,7 +691,7 @@ impl<'a> Repo<'a> {
     fn copy_index(&self, dest: &Path) -> Result<(), String> {
         match fs::symlink_metadata(&self.index) {
             Ok(meta) if !meta.is_file() => Err("Git 索引不是普通文件".into()),
-            Ok(_) => fs::copy(&self.index, dest).map(|_| ()).map_err(io_error),
+            Ok(_) => copy_index_file(&self.index, dest),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(io_error(error)),
         }
@@ -1094,6 +1094,21 @@ fn check_changed_paths<'a>(
     Ok(())
 }
 
+fn copy_index_file(source: &Path, destination: &Path) -> Result<(), String> {
+    let mut output = File::create(destination).map_err(io_error)?;
+    write_index_copy(source, &mut output).map_err(io_error)
+}
+
+fn write_index_copy(path: &Path, output: &mut File) -> io::Result<()> {
+    let mut source = File::open(path)?;
+    let metadata = source.metadata()?;
+    io::copy(&mut source, output)?;
+    // Git rechecks same-size files whose timestamp is at least the index mtime.
+    // Advancing that mtime on a byte-for-byte copy can hide a working tree edit.
+    output.set_modified(metadata.modified()?)?;
+    output.set_permissions(metadata.permissions())
+}
+
 struct IndexLock<'a> {
     path: Option<PathBuf>,
     file: File,
@@ -1104,11 +1119,7 @@ impl IndexLock<'_> {
     fn prepare(&mut self, source: &Path) -> Result<(), String> {
         self.file.rewind().map_err(io_error)?;
         self.file.set_len(0).map_err(io_error)?;
-        let mut source = File::open(source).map_err(io_error)?;
-        self.file
-            .set_permissions(source.metadata().map_err(io_error)?.permissions())
-            .map_err(io_error)?;
-        io::copy(&mut source, &mut self.file).map_err(io_error)?;
+        write_index_copy(source, &mut self.file).map_err(io_error)?;
         self.file.sync_all().map_err(io_error)
     }
 
@@ -1267,6 +1278,30 @@ mod tests {
             args,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn published_index_keeps_the_candidate_timestamp() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = dir.path().join("candidate");
+        fs::write(&candidate, b"index contents").unwrap();
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        OpenOptions::new()
+            .write(true)
+            .open(&candidate)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        let index = dir.path().join("index");
+        let path = dir.path().join("index.lock");
+        let mut lock = IndexLock {
+            file: File::create_new(&path).unwrap(),
+            path: Some(path),
+            index: &index,
+        };
+        lock.prepare(&candidate).unwrap();
+        lock.publish().unwrap();
+        assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), stamp);
     }
 
     #[test]

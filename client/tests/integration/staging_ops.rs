@@ -1205,13 +1205,35 @@ fn stage_single_block_for_unstaged_deleted_file_removes_index_entry_instead_of_w
 #[test]
 fn checked_paths_commits_only_selected_untracked_files_without_polluting_other_files() {
     let fixture = Fixture::empty("sha1");
-    fixture.seed(&[("tracked.txt", "v1\n")]);
+    // Model a filesystem where a same-size edit and the index have the same timestamp.
+    fixture.git(&["config", "core.trustctime", "false"]);
+    fixture.git(&["config", "core.checkStat", "minimal"]);
+    let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let set_stamp = |name: &str| {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(fixture.target.root.join(name))
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+    };
+    fixture.write("tracked.txt", "v1\n");
+    set_stamp("tracked.txt");
+    fixture.git(&["add", "tracked.txt"]);
+    fixture.git(&["commit", "--quiet", "-m", "fixture baseline"]);
+    set_stamp(".git/index");
     fixture.write("tracked.txt", "v2\n");
+    set_stamp("tracked.txt");
     fixture.write("picked.md", "# release\n");
     fixture.write("other-untracked.md", "keep untracked\n");
 
     let snap = fixture.changes();
     assert!(snap.staged.is_empty());
+    assert!(
+        snap.unstaged
+            .iter()
+            .any(|file| file.path == Path::new("tracked.txt"))
+    );
 
     let oid = staging::quick_commit_scope(
         &fixture.target,

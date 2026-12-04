@@ -1,8 +1,8 @@
 use super::{
     ChangeDiff, ChangeKind, ChangesHead, ChangesSnapshot, DiffSide, Entries, Entry, FileChange,
     Repo, STALE_CHECKOUT, STALE_DIFF, STALE_INDEX, check_changed_paths, check_head, checked,
-    checked_input, command_error, io_error, line, nul_records, object_id, os_bytes, patch,
-    path_bytes, run, single_entry,
+    checked_input, command_error, copy_index_file, io_error, line, nul_records, object_id,
+    os_bytes, patch, path_bytes, run, single_entry,
 };
 use crate::worktree::WorktreeTarget;
 use std::{
@@ -421,7 +421,7 @@ impl Repo<'_> {
         self.read_tree(&commit_index, current.head.oid.as_deref())?;
         let remaining = scratch.join("remaining-index");
         if baseline.exists() {
-            fs::copy(baseline, &remaining).map_err(io_error)?;
+            copy_index_file(baseline, &remaining)?;
         } else {
             self.read_tree(&remaining, None)?;
         }
@@ -504,7 +504,7 @@ impl Repo<'_> {
         }
         let remaining = scratch.join("remaining-index");
         if baseline.exists() {
-            fs::copy(baseline, &remaining).map_err(io_error)?;
+            copy_index_file(baseline, &remaining)?;
         } else {
             self.read_tree(&remaining, None)?;
         }
