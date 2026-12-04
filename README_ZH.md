@@ -18,7 +18,8 @@
   <img src="https://img.shields.io/badge/UI-GPUI%20(GPU%20加速)-2ea043" alt="GPUI" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache-2.0 License" />
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20实机验证-1f6feb?logo=apple" alt="macOS Apple Silicon" />
-  <img src="https://img.shields.io/badge/Tests-170%2B%20项测试通过-brightgreen" alt="170+ Tests Passing" />
+  <img src="https://img.shields.io/badge/Windows-x64%20实机验证-0078d4?logo=windows" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Tests-270%2B%20项测试通过-brightgreen" alt="270+ Tests Passing" />
 </p>
 
 ---
@@ -46,13 +47,14 @@
 | **多仓业务分组与实时同步看板 (`↓ / ↑`)** | **原生内置** | 单项目视角 | 仅收藏夹 | 仅标签页 | 单仓切换 |
 | **异步嵌套子仓库发现 & 可折叠子树** | **原生内置** | 仅平铺检测 | 不支持 | 不支持 | 不支持 |
 | **拖拽文件夹入组 & 容器目录批量建组** | **原生内置** | 手动添加 | 基础拖拽 | 基础拖拽 | 基础拖拽 |
-| **Git Worktrees 一等管理** | **完整支持** | 完整支持 | 有限支持 | 有限支持 | 不支持 |
+| **Git Worktrees 一等管理** | **完整支持（独立面板 + 一键同步主工作树）** | 完整支持 | 有限支持 | 有限支持 | 不支持 |
 | **按块暂存与局部提交 (Hunk Commit)** | **完整支持** | 完整支持 | 付费版 | 完整支持 | 按行暂存 |
 | **交互式 Rebase & 内置三方解冲突** | **完整支持** | 完整支持 | 付费版 | 完整支持 | 不支持 |
 | **独立 Shelf 补丁搁置（不污染 Stash）** | **完整支持** | 完整支持 | 不支持 | 不支持 | 不支持 |
 | **大文件多变动并排 Diff** | **毫秒级秒开（~52 ms · 零假死）** | 完整支持 | 易卡顿 | 较快 | 基础对比 |
 | **多选提交净变更聚合 & 批量操作** | **完整支持（批量管线）** | 完整支持 | 有限支持 | 完整支持 | 不支持 |
 | **本机 Git 兼容（Hooks / SSH / GPG）** | **100% 原生** | 原生 | libgit2 | 原生 | 原生 |
+| **双平台原生桌面支持** | **macOS (Apple Silicon) & Windows x64** | JVM | Electron | 原生 / C++ | Electron |
 | **原生中 / 英双语** | **自动跟随系统** | 需插件 | 仅英文 | 仅英文 | 仅英文 |
 
 ---
@@ -60,22 +62,22 @@
 ## 核心亮点
 
 ### 1. 多仓业务分组总览、异步嵌套子仓库 & Git Worktree 一等公民
-- **按业务自定义分组 & 丝滑拖拽**：将本地仓库归入不同业务组（同一仓库可跨多组并共享实时状态）。支持直接从访达（Finder）拖入单个或多个文件夹到指定分组（亮起高亮落点并自动展开）或空白处，也支持应用内直接拖动仓库行跨组移动；折叠分组时组头依然清晰汇总待同步数量。
+- **按业务自定义分组 & 丝滑拖拽**：将本地仓库归入不同业务组（同一仓库可跨多组并共享实时状态）。支持直接从访达（Finder）/ 文件资源管理器拖入单个或多个文件夹到指定分组（亮起高亮落点并自动展开）或空白处，也支持应用内直接拖动仓库行跨组移动；折叠分组时组头依然清晰汇总待同步数量。
 - **异步嵌套子仓库自动发现 & 可折叠子树**：添加包含大量嵌套微服务子仓的父项目时，主仓库零等待即刻可用，后台低优先级剪枝扫描线程（跳过 `node_modules`/`target`/符号链接、命中 `.git` 即止）在毫秒级发现全部子仓库并以轻提示引导纳管。可一键勾选**挂在父仓库下形成可折叠子树**（支持**双击父仓整行**或点击子仓胶囊直接展开/收起，右键支持「刷新主仓及全部子仓库」）或新建独立分组；每个子仓库均享有 100% 与主仓库平权的完整 Git 能力。
 - **普通容器文件夹智能批量建组导入**：直接把本身不是 Git 仓库、但内部装着多个 Git 项目的普通目录拖入列表，自动后台扫描并弹窗一键按目录名建组批量导入。
-- **零噪音实时同步状态 & 侧栏语义徽章**：仅在存在待同步提交时展示紧凑彩色 `↓ 落后 / ↑ 领先` 胶囊（彻底消除 `0 / 0` 噪音）；顶部四段式页签（`仓库 / Commit / Stash / Shelf`）实时汇总工作区状态计数，并支持切回窗口时的 Stale-While-Revalidate 无感静默刷新。
+- **零噪音实时同步状态 & 侧栏自适应计数**：仅在存在待同步提交时展示紧凑彩色 `↓ 落后 / ↑ 领先` 胶囊，主仓存在关联 worktree 时展示 `{n} wt` 徽章（彻底消除 `0 / 0` 噪音）；顶部四段式页签（`仓库 / Commit / Worktree / Stash`，其中 `Stash` 内置 `Stash | Shelf` 分段切换）采用 5 阶自适应圆点/胶囊计数，在各种侧栏宽度下均清晰不省略，并支持切回窗口时的 Stale-While-Revalidate 无感静默刷新。
 - **并发可控、故障隔离的后台 Fetch**：支持单仓刷新、父仓及全部子仓联动刷新、整组一键刷新，自动合并重复请求并限制并发；某个仓库断网、HTTP 401 或路径失效时，不影响其他健康仓库继续刷新，并支持逐行单独重试。
 - **严格的异步状态归属校验**：每个后台读写任务均绑定发起时的工作树、分支与上游快照。刷新期间切仓或在终端切分支，迟到结果绝不会串仓或污染当前草稿与刷新时间。
-- **原生 Git Worktrees 管理**：顶栏直接管理关联工作树——支持列表查看、新建工作树（可同时建新分支并自动登记）、锁定/解锁、移除（保护主工作树）及 Prune 清理；关联工作树各自独立显示状态，并在共享远端引用更新后自动重算。
+- **一级 Worktree 工作区与一键同步主工作树**：独立一级 **`Worktree`** 面板（`⌘4` / `Ctrl+4`）专为多分支并行开发与 AI Coding Agent 工作树场景打造——点击即可**无感切入**任意关联 worktree（完整接管 Log / Commit / Diff / 分支抽屉而**不污染主仓库树**），顶栏展示 `WT · <name>` 身份胶囊与一键回主仓按钮，失效路径可自动清理自愈；异步汇总每棵 worktree 的本地改动数与相对主工作树的 `↓ / ↑` 提交差，点击 `↓` 徽标或操作菜单即可触发 **「同步主工作树」**（智能推荐 Fast-Forward / Rebase `--autostash` / Merge 策略、支持在主仓领先远端时切换同步基准、全流程严格隔离在目标 worktree 内执行，遇到冲突自动跳入 Commit 三方解冲突闭环）。
 
 ### 2. 完整的专业级 Git 工作流
-- **三态勾选变更树与精准提交（对齐并超越 Rebased）**：支持按「更改 / 未跟踪文件」目录压缩树或经典「已暂存 / 未暂存」双区视图自由切换，文件/目录/分组三态复选框直连 Git Index（局部 Hunk 自动呈现半选态 `−`）；内置 7 键专业工具栏、右键一键添加 `.gitignore` / 回滚 / 搁置 / 编辑器打开、可拖拽提交框高度、提交历史消息下拉、`⌘Enter` 直接提交以及提交区的「更多」菜单（审阅确认、`-s` Signed-off-by、`--no-verify`、Conventional 前缀）。
+- **双模式变更树与精准局部提交**：默认**合并视图**采用**纯 UI 复选框原子提交**——用醒目橙色 `U` 徽标区分未跟踪文件、勾选不提前污染 Git Index 且文件列表绝不跳动瞬移；同时支持一键切换经典「已暂存 / 未暂存」双区视图（三态复选框直连 Git Index，局部 Hunk 自动呈现半选态 `−`）。内置 7 键专业工具栏、右键一键添加 `.gitignore` / 回滚 / 搁置 / 编辑器打开、可拖拽提交框高度、提交历史消息下拉、`⌘Enter` / `Ctrl+Enter` 直接提交以及「更多」菜单（审阅确认、`-s` Signed-off-by、`--no-verify`、Conventional 前缀）。
 - **双模式分支与标签树（侧栏底部分支抽屉 + `⌘B` 独立分栏）**：按 `HEAD / Local / Remote / Tags` 分组展示并支持 `/` 目录折叠、星标收藏置顶、实时搜索、点击筛选 Log 或跳转定位；默认在**侧栏底部以可拖拽高度抽屉**呈现（保持清爽三栏黄金比例），按 `⌘B` 即可一键展开为 **Log 左侧独立分栏**，内置完整右键菜单（远端分支检出、Checkout & Rebase、修订对比、与工作树 Diff、`F2` 重命名及安全删除）。
 - **切换仓库与更多操作**：点左上角仓库名可按名称、路径或当前分支搜索全部已登记工作树，最近使用的仓库优先显示。点右上角 **···** 或按 `⇧⌘P` 可查找 Git 操作与应用设置。
 - **可视化交互式 Rebase 与中断恢复**：支持标准 Rebase（含 `--autostash`）与可视化交互式 Rebase（上下调序、切换 `Pick / Reword / Squash / Fixup / Drop` 与自定义提交说明）；冲突中断后展示进度横幅，重启应用后仍可无缝 `Continue / Skip / Abort`。
 - **内置三方冲突解决器**：按操作语义（Merge / Rebase / Cherry-pick / Revert）清晰标注 `Base / Yours / Theirs`，支持一键采用本地、采用传入、保留双方，或使用内置多行合并编辑器手动编辑后直接保存暂存。
 - **Merge、Cherry-pick、Reset 与 Revert**：合并支持快进 / `--no-ff` / `--ff-only` / `--squash`；Cherry-pick 支持 `-x` 与合并提交 `-m`；支持 Undo Commit（`--soft HEAD^`）、Reset（`Soft / Mixed / Hard / Keep`）与 Revert（含冲突恢复）。
-- **双保险搁置体系：Stash + 独立 Shelf**：
+- **一体双仓搁置体系：Stash 与独立 Shelf** *（统一整合于 `Stash` 页签顶部的 `Stash | Shelf` 分段开关）*：
   - **Stash**：按已暂存、未暂存、未跟踪三层分别预览逐文件 Diff，支持 Apply、Pop、单条 Drop 以及从原基点恢复到新分支。
   - **Shelf**：独立补丁存储于 `<git-common-dir>/githalo-shelf/`，完全不触碰 `refs/stash`；支持按文件选择性搁置、Diff 预览、Unshelve（保留或移出）及删除。
 - **远端、分支与标签全管理**：Clone、Init、Remotes 管理、分支上游跟踪绑定/解除（支持从侧栏底栏一键绑定）、轻量与附注标签的创建/推送/删除；Pull 支持三段策略切换（`--ff-only` / `Merge` / `Rebase --autostash`）；Push 支持 `--force-with-lease` 安全强推与日志右键「推送至此提交」。
@@ -90,7 +92,7 @@
 
 ### 4. 为极致性能、安全感与原生桌面质感而生
 - **性能优先架构 & 拉取/推送实时流式进度**：所有 Git 子进程、磁盘 I/O 与语法高亮彻底远离 UI 主线程，并带代次校验自动取消过期任务。Pull / Push 支持跨仓并发执行（同仓自动互斥），实时流式解析 `git --progress` 阶段与百分比，在顶栏按钮、进度横幅、侧栏仓库胶囊与状态栏同步呈现，大同步过程依然丝滑跟手。
-- **原生 macOS 交互打磨与全局自适应缩放**：内置完整 7 组原生系统菜单栏、侧栏主/子仓库原生向系统外部（终端 / 访达 / 编辑器）拖拽目录、无遮挡底部状态栏悬停预览、对齐 Apple HIG 的原生箭头光标，以及持久化 `90%`–`130%` 全局界面缩放（`⌘=` / `⌘-` / `⌘0`）。
+- **双平台原生交互打磨与全局自适应缩放**：内置完整 7 组 macOS 原生菜单栏、侧栏主/子仓库原生向系统外部（终端 / 访达 / 编辑器）拖拽目录、Windows x64 原生桌面适配（`Ctrl+` 快捷键体系、`%LOCALAPPDATA%\githalo` 与支持 SHA-256 校验更新的便携 ZIP）、无遮挡底部状态栏悬停预览，以及持久化 `90%`–`130%` 全局界面缩放（`⌘=` / `⌘-` / `⌘0` 或 `Ctrl+=` / `Ctrl+-` / `Ctrl+0`）。
 - **100% 直接驱动本机 Git CLI**：不依赖 `libgit2` 重写协议层，天然完美兼容你本机的 SSH Agent、GPG 签名、Git Hooks（`pre-commit` / `pre-push` 等）、`.gitconfig` `includeIf` 与凭据管理器。
 - **显式确认与防误操作**：提交、推送（明确区分 Fork 推送目标与上游分支）、安全强推、Hard Reset、中止合并/变基等操作均带清晰确认预览，标明实际作用的工作树、分支、目标与文件范围。
 - **原生中 / 英双语**：默认自动识别系统语言，也可在偏好设置中随时切换或通过 `GITHALO_LANG=en|zh` 临时指定。
@@ -102,14 +104,26 @@
 <table>
   <tr>
     <td width="50%">
-      <strong>按变更块暂存与局部提交</strong><br />
-      同文件内按 Hunk 精准勾选暂存或局部提交，未选改动互不干扰。
-      <img src="docs/screenshots/zh-commit-diff.png" alt="按变更块暂存与局部提交" />
+      <strong>一等公民 Worktree 工作区与无感切入</strong><br />
+      独立 Worktree 页签展示每棵工作树的本地改动与相对主仓 <code>↓ / ↑</code> 计数，点击即切入上下文（顶栏 <code>WT · &lt;name&gt;</code> 胶囊）而绝不污染主仓库树。
+      <img src="docs/screenshots/zh-worktree.png" alt="一等公民 Worktree 工作区与无感切入" />
     </td>
     <td width="50%">
-      <strong>三层 Stash 预览与安全恢复</strong><br />
-      分别查看已暂存、未暂存和未跟踪文件 Diff，支持 Apply / Pop / 恢复到新分支。
-      <img src="docs/screenshots/zh-stash.png" alt="Stash 三层预览" />
+      <strong>一键同步主工作树与智能策略推荐</strong><br />
+      自动识别落后状态并推荐 Fast-Forward / Rebase <code>--autostash</code> / Merge，支持切换远端基准，并在独立工作树内安全完成同步或自动跳入三方解冲突。
+      <img src="docs/screenshots/zh-worktree-sync.png" alt="一键同步主工作树弹窗" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>合并视图纯 UI 勾选与三色并排 Diff</strong><br />
+      默认合并列表视图用 <code>U</code> 徽标清晰标识未跟踪文件，勾选即选而不瞬移；右侧实时呈现代词级高亮与 Hunk 级精准暂存。
+      <img src="docs/screenshots/zh-commit-diff.png" alt="合并视图纯 UI 勾选与三色并排 Diff" />
+    </td>
+    <td width="50%">
+      <strong>Stash 与 Shelf 一体化管理及三层预览</strong><br />
+      在 Stash 页签内通过 <code>Stash | Shelf</code> 开关无缝切换，分别审阅已暂存、未暂存与未跟踪三层 Diff 后再安全应用。
+      <img src="docs/screenshots/zh-stash.png" alt="Stash 与 Shelf 一体化预览" />
     </td>
   </tr>
 </table>
@@ -148,14 +162,15 @@ cargo test --release --locked --no-default-features --test integration first_rel
 | 快捷键（macOS / Linux & Win） | 功能 |
 | --- | --- |
 | `Cmd+Shift+P` / `Ctrl+Shift+P` | 在 **···** 菜单中查找操作 |
+| `Cmd+O` / `Ctrl+O` | 打开并添加本地仓库 |
 | `Cmd+K` / `Ctrl+K` | 打开 Commit 提交页 |
 | `Cmd+Shift+K` / `Ctrl+Shift+K` | 打开 Push 推送确认 |
 | `Cmd+T` / `Ctrl+T` | 打开 Pull 拉取弹窗 |
 | `Cmd+L` / `Ctrl+L` | 聚焦提交历史搜索与筛选栏 |
 | `Cmd+B` / `Ctrl+B` | 切换 Log 左侧独立分支分栏 |
 | `Cmd+\` / `Ctrl+\` | 显示 / 隐藏侧边栏 |
-| `Cmd+1`–`Cmd+5` | 快速切换仓库、Commit、Stash、Shelf 与项目文件面板 |
-| `Cmd+=` / `Cmd+-` / `Cmd+0` | 全局自适应缩放（`90%`–`130%`）/ 重置为 `100%` |
+| `Cmd+1`–`Cmd+5` / `Ctrl+1`–`Ctrl+5` | 快速切换仓库、项目文件、Commit、Worktree 与 Stash（含 Shelf）面板 |
+| `Cmd+=` / `Cmd+-` / `Cmd+0` · `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 全局自适应缩放（`90%`–`130%`）/ 重置为 `100%` |
 | `←` / `→` | 在全宽「提交 Diff」标签页切换上一/下一变更文件 |
 
 ---
@@ -209,6 +224,7 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 
 仓库登记、分组与 Fetch 记录保存在本地数据目录：
 - **macOS**：`~/Library/Application Support/githalo/workspace.sqlite3`
+- **Windows**：`%LOCALAPPDATA%\githalo\workspace.sqlite3`
 - 视图与语言偏好保存在同目录的 `preferences.ini`。
 
 ---
@@ -217,7 +233,7 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 
 | 平台 | 当前状态 | 说明 |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | 已实机验证 | 完整桌面交互与 170+ 项自动化回归全部通过 |
+| **macOS (Apple Silicon)** | 已实机验证 | 完整桌面交互与 270+ 项自动化回归全部通过 |
 | **macOS (Intel)** | 实验性支持 | 复用 GPUI Metal 后端，欢迎社区实测反馈 |
 | **Linux (Wayland / X11)** | 实验性支持 | 数据层已接入 CI，`gpui_platform` 已开启 Wayland/X11，欢迎 PR |
 | **Windows（x64）** | Windows 11 实机验证 | GPUI 原生桌面客户端，GitHub Releases 提供便携 ZIP |

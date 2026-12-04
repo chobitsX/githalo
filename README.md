@@ -18,7 +18,8 @@
   <img src="https://img.shields.io/badge/UI-GPUI%20(GPU%20Accelerated)-2ea043" alt="GPUI" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache-2.0 License" />
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20Verified-1f6feb?logo=apple" alt="macOS Apple Silicon" />
-  <img src="https://img.shields.io/badge/Tests-170%2B%20Passing-brightgreen" alt="170+ Tests Passing" />
+  <img src="https://img.shields.io/badge/Windows-x64%20Verified-0078d4?logo=windows" alt="Windows x64" />
+  <img src="https://img.shields.io/badge/Tests-270%2B%20Passing-brightgreen" alt="270+ Tests Passing" />
 </p>
 
 ---
@@ -46,13 +47,14 @@ Modern developers rarely work on a single repository. Between microservices, fro
 | **Multi-Repo Grouped Sync Board (`↓ / ↑`)** | **Built-in** | Single project | Favorites | Tabs | Single repo |
 | **Async Nested Repo Discovery & Sub-Tree** | **Built-in** | Flat roots | None | None | None |
 | **Drag-and-Drop Folder & Group Import** | **Built-in** | Manual | Basic | Basic | Basic |
-| **First-Class Git Worktrees** | **Full** | Full | Limited | Limited | None |
+| **First-Class Git Worktrees** | **Full (Top-Level Tab + Sync)** | Full | Limited | Limited | None |
 | **Hunk Staging & Partial Hunk Commit** | **Full** | Full | Pro | Full | Line-level |
 | **Interactive Rebase & 3-Way Resolver** | **Full** | Full | Pro | Full | None |
 | **Independent Patch Shelf (Non-Stash)** | **Full** | Full | None | None | None |
 | **Large Multi-Hunk File Diff** | **Instant (~52 ms · Zero Freeze)** | Full | Often lags | Fast | Basic |
 | **Multi-Commit Net Diff & Batch Ops** | **Full (Batch CLI)** | Full | Limited | Full | None |
 | **Native Git CLI (Hooks / SSH / GPG)** | **100% Native** | Native | libgit2 | Native | Native |
+| **Cross-Platform Native** | **macOS (Apple Silicon) & Windows x64** | JVM | Electron | Native / C++ | Electron |
 | **Bilingual UI (English & Chinese)** | **Built-in** | Plugin | English | English | English |
 
 ---
@@ -60,22 +62,22 @@ Modern developers rarely work on a single repository. Between microservices, fro
 ## Core Highlights
 
 ### 1. Multi-Repo Sync Cockpit, Nested Sub-Repos & First-Class Worktrees
-- **Business-Oriented Repo Groups & Drag-and-Drop**: Organize repositories into custom groups (one repo can belong to multiple groups with shared live state). Drag single or multiple local folders straight from Finder onto any group (or onto the empty list area), drag rows between groups in-app, and see live totals even when collapsed.
+- **Business-Oriented Repo Groups & Drag-and-Drop**: Organize repositories into custom groups (one repo can belong to multiple groups with shared live state). Drag single or multiple local folders straight from Finder / File Explorer onto any group (or onto the empty list area), drag rows between groups in-app, and see live totals even when collapsed.
 - **Async Nested Repository Discovery & Collapsible Sub-Trees**: Add a parent repo that contains dozens of nested service repos underneath — GitHalo adds the parent immediately with zero wait, then runs a pruned, low-priority background scan (skipping `node_modules`, `target`, symlinks, and stopping at `.git` roots). Adopt discovered sub-repos via a clean checklist modal either as a **collapsible sub-tree under the parent** (double-click the parent row or click its count pill to toggle, with aggregated sync badges & one-click `Fetch Repo & All Nested`) or into a new group. Every sub-repo gets 100% first-class Git capabilities.
 - **Smart Container Folder Import**: Drop a plain non-Git parent folder containing multiple Git repositories — GitHalo automatically scans it in the background and offers one-click grouped import by folder name.
-- **Zero-Noise Live Sync Status & Sidebar Badges**: Every row surfaces compact color-coded `↓ behind` / `↑ ahead` pills only when diverged (eliminating `0 / 0` noise), while the segmented sidebar tabs (`Repos` / `Commit` / `Stash` / `Shelf`) display real-time status counts backed by stale-while-revalidate silent window-focus refresh.
+- **Zero-Noise Live Sync Status & Adaptive Sidebar Counters**: Every row surfaces compact color-coded `↓ behind` / `↑ ahead` pills and `{n} wt` linked-worktree badges only when present (eliminating `0 / 0` noise), while the segmented sidebar tabs (`Repos` / `Commit` / `Worktree` / `Stash`, with `Stash` housing a unified `Stash | Shelf` switcher) display adaptive status pills/dots backed by stale-while-revalidate silent window-focus refresh — staying crisp without ellipsis across sidebar widths.
 - **Concurrent, Fault-Isolated Refresh**: Fetch a single repository, a parent with all its nested sub-repos, or an entire group in the background with concurrency limiting and request deduplication. Offline or HTTP 401 repositories never block healthy ones and can be retried individually.
 - **Snapshot-Verified Async Ownership**: Every background read/write is bound to its originating worktree, branch, and upstream. Switching repositories or branches mid-flight never leaks stale results or overwrites another workspace's draft.
-- **Native Git Worktrees Manager**: List, create (with optional new branch + auto-registration), lock/unlock, remove (with main worktree protection), and prune linked worktrees directly from the top bar. Linked worktrees appear independently and automatically recalculate when shared tracking refs update.
+- **First-Class Git Worktree Workspace & One-Click Sync**: Dedicated top-level **`Worktree`** tab (`⌘4` / `Ctrl+4`) designed for parallel workflows and AI coding agents — switch seamlessly into any linked worktree to inspect its Log, Commit, Diff, and Branches without polluting the repository tree (featuring a top-bar `WT · <name>` identity pill with one-click exit, parent row `{n} wt` counters, and automatic stale-path self-healing). Monitor local change counts and `↓ / ↑` divergence from the main worktree, and run one-click **Sync with Main Worktree** (smart strategy selection across Fast-Forward / Rebase `--autostash` / Merge, switchable upstream base when main is ahead of remote, isolated execution in the target worktree, and automatic handoff to Commit's 3-way resolver on conflict).
 
 ### 2. Complete Professional Git Workflows
-- **Rebased-Style Tri-State Commit Tree & Precision Staging**: Check files, compacted directories, or groups directly to atomically stage/unstage (with partial-hunk indeterminate `−` state), switch between Changes/Unversioned tree and classic Staged/Unstaged dual view, use the 7-action toolbar, right-click to add to `.gitignore` / rollback / shelve / open in editor, resize the commit box, pick from commit message history, and commit instantly via `⌘Enter` (with optional review dialog, `-s` Signed-off-by, `--no-verify`, and Conventional Commit prefixes).
+- **Dual-Mode Commit Tree & Precision Staging**: Choose between the default **Merged View** — which uses pure-UI checkboxes for zero-pollution atomic commits and distinguishes untracked files with an orange `U` badge without jumping rows on check — or the classic **Staged / Unstaged** dual view (tri-state checkboxes wired directly to the Git index with partial-hunk indeterminate `−` state). Includes a 7-action toolbar, right-click to add to `.gitignore` / rollback / shelve / open in editor, resizable commit box, message history, and `⌘Enter` / `Ctrl+Enter` instant commit (with optional review dialog, `-s` Signed-off-by, `--no-verify`, and Conventional Commit prefixes).
 - **Dual-Mode Branches & Tags Tree (Sidebar Drawer + `⌘B` Standalone Column)**: Browse `HEAD`, `Local`, `Remote`, and `Tags` either inside the **resizable bottom sidebar drawer** (enabled by default for a clean 3-column layout) or expanded as a **standalone Log side column (`⌘B`)**. Features `/` directory grouping, favorites pinning, real-time filtering, click-to-filter or navigate Log history, and full branch context actions (checkout remote tracking branch, Checkout & Rebase, Compare, Diff with Working Tree, rename `F2`, delete).
 - **Repository switcher and More Actions**: Click the repository name to search every registered worktree by name, path or branch. Recent worktrees appear first. Open **···** or press `⇧⌘P` to find Git commands and application settings.
 - **Interactive Rebase & Guided Recovery**: Visual Interactive Rebase (`Pick`, `Reword`, `Squash`, `Fixup`, `Drop`, reorder) plus standard Rebase (`--autostash`). Mid-operation conflict banners persist across restarts with `Continue`, `Skip`, and confirmed `Abort`.
 - **Built-In 3-Way Conflict Resolver**: Inspect `Base`, `Yours`, and `Theirs` with operation-aware labels (Merge, Rebase, Cherry-pick, Revert), accept either or both sides, or edit the merged result directly in the built-in multi-line editor before staging.
 - **Merge, Cherry-Pick, Reset & Revert**: Merge with fast-forward / `--no-ff` / `--ff-only` / `--squash`, Cherry-pick with `-x` and merge parent `-m`, Undo Commit (`--soft HEAD^`), Reset (`Soft` / `Mixed` / `Hard` / `Keep`), and Revert with full conflict recovery.
-- **Dual Shelving — Stash & Independent Shelf**:
+- **Unified Shelving — Stash & Independent Shelf** *(via the `Stash | Shelf` segmented switch in the `Stash` panel)*:
   - **Stash**: Inspect staged, unstaged, and untracked layers separately with per-file Diffs; Apply, Pop, Drop, or restore from original base into a new branch.
   - **Shelf**: Patch-based shelving stored under `<git-common-dir>/githalo-shelf/` without touching `refs/stash` — selectively shelve files, preview patches, unshelve (keep or remove), and delete.
 - **Remotes, Branches & Tags**: Clone, Init, manage multiple Remotes, configure branch upstream tracking (including one-click binding from the sidebar footer), create/push/delete lightweight & annotated Tags, Pull with strategy selection (`--ff-only`, `Merge`, `Rebase --autostash`), safe force push (`--force-with-lease`), and `Push up to commit`.
@@ -90,7 +92,7 @@ Modern developers rarely work on a single repository. Between microservices, fro
 
 ### 4. Built for Speed, Safety & Native Desktop Craft
 - **Performance-First Architecture & Live Pull/Push Progress**: Every Git subprocess, disk read, and syntax highlight pass runs off the UI thread with generation-based stale-task cancellation. Pull and Push run concurrently across independent repositories (with per-repo mutual exclusion) and stream live `git --progress` phases & percentages to the top bar, progress banner, sidebar badges, and status bar.
-- **Native macOS Craft & Adaptive UI Scaling**: Complete 7-group native macOS application menu bar, native outbound folder drag from sidebar repos into Terminal/Finder/editors, unobtrusive status-bar hover previews, native HIG arrow cursors, and persisted adaptive UI scaling (`90%`–`130%` via `⌘=` / `⌘-` / `⌘0`).
+- **Native Desktop Craft (macOS & Windows) & Adaptive UI Scaling**: Complete 7-group native macOS application menu bar, native outbound folder drag from sidebar repos into Terminal/Finder/editors, Windows x64 native desktop integration (`Ctrl+` shortcuts, `%LOCALAPPDATA%\githalo`, and portable ZIP with SHA-256 verified self-updates), unobtrusive status-bar hover previews, native pointer cursors, and persisted adaptive UI scaling (`90%`–`130%` via `⌘=` / `⌘-` / `⌘0` or `Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
 - **100% Native Git CLI Execution**: Because GitHalo invokes your system `git` binary instead of reimplementing Git via `libgit2`, your existing SSH agents, GPG signing, `pre-commit` / `pre-push` hooks, `.gitconfig` `includeIf` rules, and credential helpers work out of the box.
 - **Explicit Confirmation Before Destructive or Remote Actions**: Commits, Pushes (clearly distinguishing fork push targets from pull upstreams), `--force-with-lease`, Hard Reset, and Abort dialogs always show the exact worktree, branch, target remote, and affected files before running.
 - **Bilingual Out of the Box**: Automatically follows your OS language (English / Simplified Chinese) and can be switched in Preferences or via `GITHALO_LANG=en|zh`.
@@ -102,14 +104,26 @@ Modern developers rarely work on a single repository. Between microservices, fro
 <table>
   <tr>
     <td width="50%">
-      <strong>Side-by-Side Word Diff &amp; Hunk Staging</strong><br />
-      Inspect inline word-level diffs in Split or Unified mode, stage/commit individual hunks, shelve files, or rollback safely.
-      <img src="docs/screenshots/en-commit-diff.png" alt="Side-by-Side Word Diff and Hunk Staging" />
+      <strong>First-Class Worktree Workspace</strong><br />
+      Dedicated top-level Worktree tab with seamless context switching, <code>WT · &lt;name&gt;</code> identity pill, and live <code>• dirty</code> / <code>↓ behind</code> / <code>↑ ahead</code> counters relative to main.
+      <img src="docs/screenshots/en-worktree.png" alt="First-Class Worktree Workspace" />
     </td>
     <td width="50%">
-      <strong>Layered Stash Inspection</strong><br />
-      Inspect Staged, Unstaged, and Untracked layers separately with side-by-side diffs before Apply, Pop, or Restore to New Branch.
-      <img src="docs/screenshots/en-stash.png" alt="Layered Stash Inspection" />
+      <strong>One-Click Sync Worktree with Main</strong><br />
+      Smart strategy picker (Fast-Forward, Rebase with <code>--autostash</code>, or Merge), switchable upstream base, and isolated execution with automatic 3-way conflict handoff.
+      <img src="docs/screenshots/en-worktree-sync.png" alt="One-Click Sync Worktree with Main" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Side-by-Side Word Diff &amp; Pure-UI Commit Tree</strong><br />
+      Merged commit tree with pure-UI atomic selection, distinct <code>U</code> untracked badges, split word-level syntax-highlighted diffs, and hunk staging.
+      <img src="docs/screenshots/en-commit-diff.png" alt="Side-by-Side Word Diff and Pure-UI Commit Tree" />
+    </td>
+    <td width="50%">
+      <strong>Unified Stash &amp; Independent Shelf</strong><br />
+      Switch effortlessly between Stash and Shelf under one tab; inspect Staged, Unstaged, and Untracked layers with side-by-side diffs before Apply, Pop, or Restore.
+      <img src="docs/screenshots/en-stash.png" alt="Unified Stash and Independent Shelf" />
     </td>
   </tr>
 </table>
@@ -148,14 +162,15 @@ cargo test --release --locked --no-default-features --test integration first_rel
 | Shortcut (macOS / Linux & Win) | Action |
 | --- | --- |
 | `Cmd+Shift+P` / `Ctrl+Shift+P` | Find an action in the **···** menu |
+| `Cmd+O` / `Ctrl+O` | Add a local repository |
 | `Cmd+K` / `Ctrl+K` | Open Commit panel |
 | `Cmd+Shift+K` / `Ctrl+Shift+K` | Open Push confirmation |
 | `Cmd+T` / `Ctrl+T` | Open Pull dialog |
 | `Cmd+L` / `Ctrl+L` | Focus Commit Log search & filter |
 | `Cmd+B` / `Ctrl+B` | Toggle standalone Branches column in Log |
 | `Cmd+\` / `Ctrl+\` | Show / hide sidebar |
-| `Cmd+1`–`Cmd+5` | Switch between Repos, Commit, Stash, Shelf, and Project Files |
-| `Cmd+=` / `Cmd+-` / `Cmd+0` | Zoom UI scale (`90%`–`130%`) / reset to `100%` |
+| `Cmd+1`–`Cmd+5` / `Ctrl+1`–`Ctrl+5` | Switch between Repos, Project Files, Commit, Worktree, and Stash (with Shelf) |
+| `Cmd+=` / `Cmd+-` / `Cmd+0` · `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom UI scale (`90%`–`130%`) / reset to `100%` |
 | `←` / `→` | Navigate previous / next file in full-width Commit Diff tab |
 
 ---
@@ -209,6 +224,7 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 
 Workspace registrations, group memberships, and fetch history are stored locally in:
 - **macOS**: `~/Library/Application Support/githalo/workspace.sqlite3`
+- **Windows**: `%LOCALAPPDATA%\githalo\workspace.sqlite3`
 - UI preferences live alongside it in `preferences.ini`.
 
 ---
@@ -217,7 +233,7 @@ Workspace registrations, group memberships, and fetch history are stored locally
 
 | Platform | Status | Notes |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | Verified | Full desktop & 170+ test regression suite verified on Apple Silicon |
+| **macOS (Apple Silicon)** | Verified | Full desktop & 270+ test regression suite verified on Apple Silicon |
 | **macOS (Intel)** | Experimental | Builds via GPUI Metal backend; community testing welcome |
 | **Linux (Wayland / X11)** | Experimental | Headless core verified in CI; `gpui_platform` Wayland/X11 enabled — PRs welcome |
 | **Windows (x64)** | Tested on Windows 11 | Native GPUI desktop client and portable ZIP on GitHub Releases |
