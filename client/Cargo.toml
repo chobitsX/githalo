@@ -5,7 +5,6 @@ edition = "2024"
 license = "Apache-2.0"
 description = "A fast, native desktop Git client built with Rust and GPUI."
 repository = "https://github.com/chobitsX/githalo"
-homepage = "https://github.com/chobitsX/githalo"
 publish = false
 
 [features]

@@ -523,7 +523,7 @@ fn raw_refs_and_literal_paths_round_trip_through_git() {
     git_output(
         command(&repo)
             .args(["remote", "add", "origin"])
-            .arg(githalo::platform::git_path(remote)),
+            .arg(githalo::platform::git_path(&remote)),
     );
     let branch = OsString::from_vec(b"refs/heads/feature-\xff".to_vec());
     let key = OsString::from_vec(b"branch.feature-\xff.remote".to_vec());
