@@ -778,6 +778,8 @@ fn reject_git_http_requests(listener: TcpListener, shutdown: mpsc::Receiver<()>)
             }
             Err(err) => panic!("accepting the loopback Git request: {err}"),
         };
+        // Winsock can inherit the listener's nonblocking mode on an accepted socket.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
