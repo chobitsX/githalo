@@ -238,6 +238,7 @@ pub struct FetchAllOutcome {
 pub fn discover(path: &Path) -> Result<PathBuf, String> {
     let path = canonicalize(path)?;
     worktree_root(&mut git_command(&path))
+        .map_err(|reason| crate::platform::root_error(&path, reason))
 }
 
 /// Find the canonical Git directory shared by linked worktrees.
@@ -769,14 +770,24 @@ fn resolve_tracking_ref_oid(root: &Path, tracking_ref: &OsStr) -> Option<String>
 /// gitfile. Git must never fall back to a parent repository if this disappears.
 pub(crate) fn read_command(root: &Path) -> Command {
     let mut command = git_command(root);
-    let mut git_dir = OsString::from("--git-dir=");
-    git_dir.push(root.join(".git"));
-    command.arg(git_dir);
+    command.arg("--git-dir=.git");
+    command
+}
+
+pub(crate) fn worktree_command(root: &Path, git_dir: &Path) -> Command {
+    let mut command = git_command(root);
+    command
+        .arg("--git-dir")
+        .arg(crate::platform::git_path(git_dir))
+        .arg("--work-tree")
+        .arg(crate::platform::git_path(root));
     command
 }
 
 fn git_command(path: &Path) -> Command {
-    let mut command = Command::new("git");
+    let mut command = crate::platform::background_command("git");
+    #[cfg(windows)]
+    command.args(["-c", "core.longpaths=true"]);
     for variable in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_ATTR_SOURCE",
@@ -814,7 +825,7 @@ fn git_command(path: &Path) -> Command {
         .env("SSH_ASKPASS_REQUIRE", "never")
         .stdin(Stdio::null())
         .args(["--no-pager", "-c", "color.ui=false", "-C"])
-        .arg(path);
+        .arg(crate::platform::git_path(path));
     if std::env::var_os("GIT_SSH_COMMAND").is_none() {
         command.env(
             "GIT_SSH_COMMAND",
@@ -844,7 +855,7 @@ pub(crate) fn verify_root(root: &Path) -> Result<(), String> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct WorktreeIdentity {
     pub(crate) git_dir: PathBuf,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     filesystem_id: (u64, u64),
 }
 
@@ -864,10 +875,23 @@ pub(crate) fn worktree_and_common(root: &Path) -> Result<(WorktreeIdentity, Path
             .map_err(|e| format!("无法辨识 Git 目录（{e}）"))?;
         (stat.dev(), stat.ino())
     };
+    #[cfg(windows)]
+    let filesystem_id = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+        };
+        fs::File::options()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&resolved.git_dir)
+            .and_then(|file| crate::platform::file_id(&file))
+            .map_err(|e| format!("无法辨识 Git 目录（{e}）"))?
+    };
     Ok((
         WorktreeIdentity {
             git_dir: resolved.git_dir,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             filesystem_id,
         },
         resolved.common_dir,

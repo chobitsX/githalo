@@ -1,3 +1,24 @@
+// Shortcut hints are literals so tooltips and accessible labels agree without
+// allocating a second translated string on each frame.
+#[cfg(target_os = "macos")]
+macro_rules! primary_key {
+    () => {
+        "⌘"
+    };
+    (shift) => {
+        "⇧⌘"
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary_key {
+    () => {
+        "Ctrl+"
+    };
+    (shift) => {
+        "Ctrl+Shift+"
+    };
+}
+
 mod admin;
 mod app_menu;
 mod branches;
@@ -1356,7 +1377,7 @@ impl DesktopView {
                         .flex()
                         .flex_col()
                         .gap(px(3.))
-                        .font_family("Menlo")
+                        .font_family(history::mono_font())
                         .text_size(px(11.5))
                         .text_color(rgb(theme().muted))
                         .children(listed.into_iter().map(elide))
@@ -1452,7 +1473,7 @@ impl DesktopView {
                     .border_color(rgb(theme().border))
                     .bg(rgb(theme().panel))
                     .p(px(10.))
-                    .font_family("Menlo")
+                    .font_family(history::mono_font())
                     .text_size(px(11.5))
                     .line_height(px(17.))
                     .text_color(rgb(theme().text))
@@ -1643,24 +1664,40 @@ impl DesktopView {
                 }
             } else if behind > 0 && historical {
                 if i18n::is_zh() {
-                    format!("拉取当前分支 (⌘T) · 上次缓存 {behind} 个待拉取")
+                    format!(
+                        "拉取当前分支 ({shortcut}T) · 上次缓存 {behind} 个待拉取",
+                        shortcut = primary_key!()
+                    )
                 } else {
-                    format!("Pull Current Branch (⌘T) · {behind} to pull (cached)")
+                    format!(
+                        "Pull Current Branch ({shortcut}T) · {behind} to pull (cached)",
+                        shortcut = primary_key!()
+                    )
                 }
             } else if behind > 0 {
                 if i18n::is_zh() {
-                    format!("拉取当前分支 (⌘T) · {behind} 个待拉取")
+                    format!(
+                        "拉取当前分支 ({shortcut}T) · {behind} 个待拉取",
+                        shortcut = primary_key!()
+                    )
                 } else {
-                    format!("Pull Current Branch (⌘T) · {behind} to pull")
+                    format!(
+                        "Pull Current Branch ({shortcut}T) · {behind} to pull",
+                        shortcut = primary_key!()
+                    )
                 }
             } else if sync_counts.is_some() && !historical {
                 tr(
-                    "拉取当前分支 (⌘T) · 已与上游同步",
-                    "Pull Current Branch (⌘T) · Up to date",
+                    concat!("拉取当前分支 (", primary_key!(), "T) · 已与上游同步"),
+                    concat!("Pull Current Branch (", primary_key!(), "T) · Up to date"),
                 )
                 .to_owned()
             } else {
-                tr("拉取当前分支 (⌘T)", "Pull Current Branch (⌘T)").to_owned()
+                tr(
+                    concat!("拉取当前分支 (", primary_key!(), "T)"),
+                    concat!("Pull Current Branch (", primary_key!(), "T)"),
+                )
+                .to_owned()
             };
 
             let push_tip = if pushing {
@@ -1675,24 +1712,44 @@ impl DesktopView {
                 }
             } else if ahead > 0 && historical {
                 if i18n::is_zh() {
-                    format!("推送当前分支 (⇧⌘K) · 上次缓存 {ahead} 个待推送")
+                    format!(
+                        "推送当前分支 ({shortcut}K) · 上次缓存 {ahead} 个待推送",
+                        shortcut = primary_key!(shift)
+                    )
                 } else {
-                    format!("Push Current Branch (⇧⌘K) · {ahead} to push (cached)")
+                    format!(
+                        "Push Current Branch ({shortcut}K) · {ahead} to push (cached)",
+                        shortcut = primary_key!(shift)
+                    )
                 }
             } else if ahead > 0 {
                 if i18n::is_zh() {
-                    format!("推送当前分支 (⇧⌘K) · {ahead} 个待推送")
+                    format!(
+                        "推送当前分支 ({shortcut}K) · {ahead} 个待推送",
+                        shortcut = primary_key!(shift)
+                    )
                 } else {
-                    format!("Push Current Branch (⇧⌘K) · {ahead} to push")
+                    format!(
+                        "Push Current Branch ({shortcut}K) · {ahead} to push",
+                        shortcut = primary_key!(shift)
+                    )
                 }
             } else if sync_counts.is_some() && !historical {
                 tr(
-                    "推送当前分支 (⇧⌘K) · 暂无待推送提交",
-                    "Push Current Branch (⇧⌘K) · Nothing to push",
+                    concat!("推送当前分支 (", primary_key!(shift), "K) · 暂无待推送提交"),
+                    concat!(
+                        "Push Current Branch (",
+                        primary_key!(shift),
+                        "K) · Nothing to push"
+                    ),
                 )
                 .to_owned()
             } else {
-                tr("推送当前分支 (⇧⌘K)", "Push Current Branch (⇧⌘K)").to_owned()
+                tr(
+                    concat!("推送当前分支 (", primary_key!(shift), "K)"),
+                    concat!("Push Current Branch (", primary_key!(shift), "K)"),
+                )
+                .to_owned()
             };
 
             let pull_icon_tint = if pulling {
@@ -1796,7 +1853,11 @@ impl DesktopView {
                         } else {
                             tr("获取", "Fetch").to_owned()
                         },
-                        tr("获取远端更新 (⇧⌘T)", "Fetch Remote Updates (⇧⌘T)").to_owned(),
+                        tr(
+                            concat!("获取远端更新 (", primary_key!(shift), "T)"),
+                            concat!("Fetch Remote Updates (", primary_key!(shift), "T)"),
+                        )
+                        .to_owned(),
                         !fetching,
                         fetching.then_some(theme().brand_bg),
                         fetching.then_some(theme().brand_text),
@@ -2184,14 +2245,20 @@ impl DesktopView {
                 "repo-tool",
                 Panel::Repositories,
                 Icon::Repositories,
-                tr("仓库与版本控制 (⌘1)", "Repositories & Git (⌘1)"),
+                tr(
+                    concat!("仓库与版本控制 (", primary_key!(), "1)"),
+                    concat!("Repositories & Git (", primary_key!(), "1)"),
+                ),
                 repo_dot_color,
             ))
             .child(button(
                 "project-tool",
                 Panel::ProjectFiles,
                 Icon::Folder,
-                tr("项目文件与代码编辑器 (⌘2)", "Project Files & Editor (⌘2)"),
+                tr(
+                    concat!("项目文件与代码编辑器 (", primary_key!(), "2)"),
+                    concat!("Project Files & Editor (", primary_key!(), "2)"),
+                ),
                 None,
             ))
     }
@@ -2476,6 +2543,9 @@ fn home_prefix() -> Option<&'static str> {
 }
 
 pub(super) fn abbreviate_home_path(raw: &str) -> String {
+    let path = githalo::platform::display_path(std::path::Path::new(raw));
+    let raw = path.to_string_lossy();
+    let raw = raw.as_ref();
     if let Some(home) = home_prefix()
         && let Some(rest) = raw.strip_prefix(home)
     {

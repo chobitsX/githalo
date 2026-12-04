@@ -1,8 +1,8 @@
 use super::{
     ChangeDiff, ChangeKind, ChangesHead, ChangesSnapshot, DiffSide, Entries, Entry, FileChange,
     Repo, STALE_CHECKOUT, STALE_DIFF, STALE_INDEX, check_changed_paths, check_head, checked,
-    checked_input, command_error, io_error, line, nul_records, object_id, os_bytes, patch,
-    path_bytes, run, single_entry,
+    checked_input, command_error, copy_index_file, io_error, line, nul_records, object_id,
+    os_bytes, patch, path_bytes, run, single_entry,
 };
 use crate::worktree::WorktreeTarget;
 use std::{
@@ -421,7 +421,7 @@ impl Repo<'_> {
         self.read_tree(&commit_index, current.head.oid.as_deref())?;
         let remaining = scratch.join("remaining-index");
         if baseline.exists() {
-            fs::copy(baseline, &remaining).map_err(io_error)?;
+            copy_index_file(baseline, &remaining)?;
         } else {
             self.read_tree(&remaining, None)?;
         }
@@ -504,7 +504,7 @@ impl Repo<'_> {
         }
         let remaining = scratch.join("remaining-index");
         if baseline.exists() {
-            fs::copy(baseline, &remaining).map_err(io_error)?;
+            copy_index_file(baseline, &remaining)?;
         } else {
             self.read_tree(&remaining, None)?;
         }
@@ -785,11 +785,14 @@ impl Repo<'_> {
         }
         write_hook(&hooks.join("reference-transaction"), REFERENCE_HOOK)?;
         let mut config = std::ffi::OsString::from("core.hooksPath=");
-        config.push(&hooks);
+        config.push(crate::platform::git_path(&hooks));
         command
             .args(["-c"])
             .arg(config)
-            .env("GITHALO_ORIGINAL_HOOKS", &original_hooks)
+            .env(
+                "GITHALO_ORIGINAL_HOOKS",
+                crate::platform::git_path(&original_hooks),
+            )
             .env("GITHALO_COMMIT_REF", &primary_ref)
             .env(
                 "GITHALO_COMMIT_BRANCH",
@@ -801,10 +804,22 @@ impl Repo<'_> {
                 head.oid.as_deref().unwrap_or_default(),
             )
             .env("GITHALO_COMMIT_TREE", &plan.tree)
-            .env("GITHALO_POST_INDEX", &plan.remaining)
-            .env("GITHALO_COMMIT_PREPARED", &guard.prepared)
-            .env("GITHALO_COMMIT_RECEIPT", &guard.committed)
-            .env("GITHALO_REF_TRANSACTION", transaction);
+            .env(
+                "GITHALO_POST_INDEX",
+                crate::platform::git_path(&plan.remaining),
+            )
+            .env(
+                "GITHALO_COMMIT_PREPARED",
+                crate::platform::git_path(&guard.prepared),
+            )
+            .env(
+                "GITHALO_COMMIT_RECEIPT",
+                crate::platform::git_path(&guard.committed),
+            )
+            .env(
+                "GITHALO_REF_TRANSACTION",
+                crate::platform::git_path(&transaction),
+            );
         Ok(guard)
     }
 

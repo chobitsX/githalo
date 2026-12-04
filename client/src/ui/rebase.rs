@@ -670,7 +670,9 @@ impl DesktopView {
                     .gap(px(8.))
                     .child(review_detail(
                         tr("仓库", "Repository"),
-                        form.target.root.display().to_string(),
+                        githalo::platform::display_path(&form.target.root)
+                            .display()
+                            .to_string(),
                     ))
                     .child(body),
             )
@@ -1079,7 +1081,7 @@ impl DesktopView {
             .child(dialog_heading(tr("中止 Rebase", "Abort Rebase")))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                status.worktree().root.display().to_string(),
+                githalo::platform::display_path(&status.worktree().root).display().to_string(),
             ))
             .child(review_detail(
                 tr("原分支", "Original branch"),

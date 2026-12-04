@@ -210,11 +210,9 @@ impl DesktopView {
                                     let ver = prepared.release.version.clone();
                                     view.app_update = AppUpdateState::ReadyToRestart { prepared };
                                     view.notice = Some(if is_zh() {
-                                        format!(
-                                            "新版本 v{ver} 已下载并校验完成，点击顶栏即可重启更新"
-                                        )
+                                        format!("新版本 v{ver} 已下载并校验，可从更多操作中打开更新。")
                                     } else {
-                                        format!("GitHalo v{ver} is ready — click Restart to update")
+                                        format!("GitHalo v{ver} is verified and available in More Actions.")
                                     });
                                 }
                                 Err(err) => {
@@ -273,30 +271,42 @@ impl DesktopView {
             return;
         };
         let prepared = prepared.clone();
-        match apply_prepared_update_and_relaunch(&prepared) {
-            Ok(InstallAction::RestartNow) => {
-                // 守护脚本已开始等待当前进程退出并原子替换 .app 后拉起新版本
-                cx.quit();
-            }
-            Ok(InstallAction::OpenedInstaller) => {
-                self.close_overlay(window, cx);
-                self.notice = Some(
-                    tr(
-                        "已打开新版本安装包（.dmg），拖入「应用程序」即可完成更新",
-                        "Opened the downloaded .dmg installer — drag GitHalo into Applications to finish updating",
-                    )
-                    .to_owned(),
-                );
+        self.close_overlay(window, cx);
+        self.app_update = AppUpdateState::Idle;
+        let install = cx.background_executor().spawn(async move {
+            let result = apply_prepared_update_and_relaunch(&prepared);
+            (prepared.release, result)
+        });
+        cx.spawn(async move |view, cx| {
+            let (release, result) = install.await;
+            let _ = view.update(cx, |view, cx| {
+                match result {
+                    Ok(InstallAction::RestartNow) => cx.quit(),
+                    Ok(InstallAction::OpenedInstaller) => {
+                        view.notice = Some(
+                            if cfg!(windows) {
+                                tr(
+                                    "请将更新包解压到新文件夹，再运行 GitHalo.exe。",
+                                    "Extract the update to a new folder, then run GitHalo.exe.",
+                                )
+                            } else {
+                                tr("已打开新版本安装包。", "The update package is open.")
+                            }
+                            .to_owned(),
+                        );
+                    }
+                    Err(message) => {
+                        view.notice = Some(message.clone());
+                        view.app_update = AppUpdateState::Error {
+                            message,
+                            release: Some(release),
+                        };
+                    }
+                }
                 cx.notify();
-            }
-            Err(err) => {
-                self.app_update = AppUpdateState::Error {
-                    message: err,
-                    release: Some(prepared.release),
-                };
-                cx.notify();
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn has_update_notice(&self) -> bool {
@@ -370,7 +380,7 @@ impl DesktopView {
                     .bg(rgb(theme().card))
                     .border_1()
                     .border_color(rgb(theme().border))
-                    .font_family("Menlo")
+                    .font_family(crate::ui::history::mono_font())
                     .text_size(px(11.))
                     .text_color(rgb(theme().subtle))
                     .child(format!("{} v{current_ver}", tr("当前", "Current"))),
@@ -521,14 +531,14 @@ impl DesktopView {
                                             .text_color(rgb(theme().muted))
                                             .child(match size_hint {
                                                 Some(sz) if is_zh() => {
-                                                    format!("安装包大小约 {sz} · 支持后台下载与校验后一键重启更新")
+                                                    format!("安装包大小约 {sz}，下载后在后台校验")
                                                 }
                                                 Some(sz) => {
-                                                    format!("Download size ~{sz} · verified in background before restart")
+                                                    format!("Download size ~{sz}, verified in the background")
                                                 }
                                                 None => tr(
-                                                    "支持后台下载与签名校验后一键重启更新",
-                                                    "Downloads and verifies in background before restart",
+                                                    "在后台下载并校验更新包",
+                                                    "Downloads and verifies the update in the background",
                                                 )
                                                 .to_owned(),
                                             }),
@@ -701,7 +711,7 @@ impl DesktopView {
                                     .text_size(px(11.))
                                     .text_color(rgb(theme().subtle))
                                     .child(tr(
-                                        "可关闭此弹窗继续工作，下载完成后将在顶栏提示一键重启更新。",
+                                        "可以关闭弹窗继续工作，下载完成后顶栏会显示更新提示。",
                                         "You may close this dialog while downloading continues in the background.",
                                     )),
                             ),
@@ -747,18 +757,14 @@ impl DesktopView {
                         )
                     }
                 } else if is_zh() {
-                    format!(
-                        "GitHalo v{ver} 已下载并校验完成。当前以调试模式或只读目录运行，点击下方按钮将打开 .dmg 安装包完成更新。"
-                    )
+                    format!("GitHalo v{ver} 已下载并校验完成。点击下方按钮打开更新包。")
                 } else {
-                    format!(
-                        "GitHalo v{ver} is downloaded and verified. Click below to open the .dmg installer."
-                    )
+                    format!("GitHalo v{ver} is downloaded and verified. Open the package below.")
                 };
                 let primary_label = if in_place {
                     tr("立即重启并更新", "Restart & Update Now")
                 } else {
-                    tr("打开安装包 (.dmg)", "Open Installer (.dmg)")
+                    tr("打开更新包", "Open Update Package")
                 };
                 div()
                     .flex()
@@ -800,7 +806,7 @@ impl DesktopView {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                text_button("update-restart-later", tr("稍后重启", "Later"), false)
+                                text_button("update-restart-later", tr("稍后", "Later"), false)
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.close_overlay(window, cx);
                                     })),

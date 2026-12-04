@@ -368,15 +368,31 @@ impl DesktopView {
                                             .id("toggle-branches-col")
                                             .role(Role::Button)
                                             .aria_label(tr(
-                                                "显示 / 隐藏独立分支分栏 (⌘B)",
-                                                "Toggle Standalone Branches Column (⌘B)",
+                                                concat!(
+                                                    "显示 / 隐藏独立分支分栏 (",
+                                                    primary_key!(),
+                                                    "B)"
+                                                ),
+                                                concat!(
+                                                    "Toggle Standalone Branches Column (",
+                                                    primary_key!(),
+                                                    "B)"
+                                                ),
                                             ))
                                             .aria_expanded(bcol)
                                             .tab_index(0)
                                             .tooltip(tooltip(
                                                 tr(
-                                                    "显示 / 隐藏独立分支分栏 (⌘B)",
-                                                    "Toggle Standalone Branches Column (⌘B)",
+                                                    concat!(
+                                                        "显示 / 隐藏独立分支分栏 (",
+                                                        primary_key!(),
+                                                        "B)"
+                                                    ),
+                                                    concat!(
+                                                        "Toggle Standalone Branches Column (",
+                                                        primary_key!(),
+                                                        "B)"
+                                                    ),
                                                 )
                                                 .to_owned(),
                                             ))
@@ -2633,8 +2649,9 @@ impl DesktopView {
                         .h(px(23.))
                         .px(px(7.))
                         .text_size(px(11.))
-                        .on_click(cx.listener(|view, _, _, cx| {
+                        .on_click(cx.listener(|view, _, window, cx| {
                             view.commit_diff_expanded = false;
+                            view.focus.focus(window, cx);
                             cx.notify();
                         })),
                     )
@@ -2694,9 +2711,10 @@ impl DesktopView {
                             .h(px(22.))
                             .px(px(7.))
                             .text_size(px(11.))
-                            .on_click(cx.listener(|view, _, _, cx| {
+                            .on_click(cx.listener(|view, _, window, cx| {
                                 view.custom_tabs.active_id = None;
                                 view.commit_diff_expanded = true;
+                                view.focus.focus(window, cx);
                                 cx.notify();
                             })),
                     )

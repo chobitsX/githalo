@@ -65,11 +65,18 @@ fn validate_relative(relative: &Path, allow_empty: bool) -> Result<(), String> {
         let Component::Normal(part) = component else {
             return Err("路径必须位于当前仓库工作树内".into());
         };
-        if idx == 0 && part == ".git" {
+        if idx == 0 && is_git_dir_name(part) {
             return Err("不允许直接操作 .git 内部目录".into());
         }
     }
     Ok(())
+}
+
+fn is_git_dir_name(name: &std::ffi::OsStr) -> bool {
+    #[cfg(windows)]
+    return name.eq_ignore_ascii_case(".git");
+    #[cfg(not(windows))]
+    return name == ".git";
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, String> {
@@ -169,7 +176,7 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
     for entry in listing {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
-        if name == ".git" {
+        if is_git_dir_name(&name) {
             continue;
         }
         let ty = match entry.file_type() {
@@ -180,7 +187,7 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
         entries.push(ProjectEntry {
             path: relative.join(&name),
             name: name.to_string_lossy().into_owned(),
-            is_dir: ty.is_dir(),
+            is_dir: crate::platform::can_descend(&entry, ty),
             depth,
             expanded: false,
         });
@@ -272,6 +279,11 @@ pub fn delete_entry(root: &Path, relative: &Path) -> Result<(), String> {
     let full = resolve_existing_nofollow_leaf(root, relative)?;
     let meta = fs::symlink_metadata(&full)
         .map_err(|e| format!("无法读取 {}（{e}）", relative.display()))?;
+    #[cfg(windows)]
+    if crate::platform::is_directory_link(&meta) {
+        return fs::remove_dir(&full)
+            .map_err(|e| format!("无法删除目录链接 {}（{e}）", relative.display()));
+    }
     if meta.file_type().is_symlink() {
         fs::remove_file(&full)
             .map_err(|e| format!("无法删除符号链接 {}（{e}）", relative.display()))

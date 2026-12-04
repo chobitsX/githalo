@@ -2600,7 +2600,7 @@ impl Render for CodeEditor {
             .min_w_0()
             .min_h_0()
             .bg(rgb(theme().panel))
-            .font_family("Menlo")
+            .font_family(crate::ui::history::mono_font())
             .text_size(rems(0.8125))
             .cursor(CursorStyle::IBeam)
             .key_context("CodeEditor")

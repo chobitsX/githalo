@@ -50,6 +50,7 @@ fn init_repo() -> (tempfile::TempDir, PathBuf, WorktreeTarget) {
         ("user.name", "Alice"),
         ("user.email", "alice@example.invalid"),
         ("commit.gpgSign", "false"),
+        ("core.autocrlf", "false"),
     ] {
         git(&root, &["config", "--local", k, v]);
     }

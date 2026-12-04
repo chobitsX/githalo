@@ -175,7 +175,9 @@ fn successful_git(command: &mut Command) -> String {
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
-    successful_git(git_command(root).args(args))
+    successful_git(
+        git_command(root).args(args.iter().map(|arg| githalo::platform::git_location(arg))),
+    )
 }
 
 fn bare_remote(directory: &Path) -> PathBuf {
@@ -183,7 +185,7 @@ fn bare_remote(directory: &Path) -> PathBuf {
     successful_git(
         git_command(directory)
             .args(["clone", "--quiet", "--bare", BUNDLE])
-            .arg(&remote),
+            .arg(githalo::platform::git_path(&remote)),
     );
     remote
 }
@@ -201,8 +203,8 @@ fn clone_worktree(directory: &Path, source: &Path, name: &str, branch: &str) -> 
                 "--branch",
                 branch,
             ])
-            .arg(source)
-            .arg(&root),
+            .arg(githalo::platform::git_path(source))
+            .arg(githalo::platform::git_path(&root)),
     );
     root.canonicalize().unwrap()
 }
@@ -428,7 +430,7 @@ fn group_fetch_updates_linked_worktrees_and_one_failure_can_retry() {
     successful_git(
         git_command(&first)
             .args(["worktree", "add", "--quiet", "-b", "linked"])
-            .arg(&linked)
+            .arg(githalo::platform::git_path(&linked))
             .arg("base~1"),
     );
     let linked = linked.canonicalize().unwrap();
@@ -472,7 +474,7 @@ fn group_fetch_updates_linked_worktrees_and_one_failure_can_retry() {
     successful_git(
         git_command(&second)
             .args(["remote", "set-url", "origin"])
-            .arg(root.join("missing.git")),
+            .arg(githalo::platform::git_path(&root.join("missing.git"))),
     );
     harness.workspace.dispatch(Action::Select(second_id));
     harness.wait("select the independent worktree", settled);
@@ -516,7 +518,7 @@ fn group_fetch_updates_linked_worktrees_and_one_failure_can_retry() {
     successful_git(
         git_command(&second)
             .args(["remote", "set-url", "origin"])
-            .arg(&remote),
+            .arg(githalo::platform::git_path(&remote)),
     );
     harness.workspace.dispatch(Action::RefreshRepo(second_id));
     harness.wait("retry only the failed worktree", |workspace| {
@@ -563,7 +565,7 @@ fn group_fetch_updates_linked_worktrees_and_one_failure_can_retry() {
     successful_git(
         git_command(&first)
             .args(["remote", "set-url", "origin"])
-            .arg(root.join("missing.git")),
+            .arg(githalo::platform::git_path(&root.join("missing.git"))),
     );
     reopened.workspace.dispatch(Action::RefreshRepo(first_id));
     reopened.wait(
@@ -711,7 +713,7 @@ fn group_fetch_isolates_authentication_failure_and_a_missing_worktree() {
     successful_git(
         git_command(&denied)
             .args(["remote", "set-url", "origin"])
-            .arg(&remote),
+            .arg(githalo::platform::git_path(&remote)),
     );
     harness.workspace.dispatch(Action::RefreshRepo(denied_id));
     harness.wait(
@@ -776,6 +778,8 @@ fn reject_git_http_requests(listener: TcpListener, shutdown: mpsc::Receiver<()>)
             }
             Err(err) => panic!("accepting the loopback Git request: {err}"),
         };
+        // Winsock can inherit the listener's nonblocking mode on an accepted socket.
+        stream.set_nonblocking(false).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
@@ -814,7 +818,7 @@ fn completed_fetch_from_an_old_branch_only_updates_its_original_upstream() {
     successful_git(
         git_command(&worktree)
             .args(["remote", "add", "team"])
-            .arg(&remote),
+            .arg(githalo::platform::git_path(&remote)),
     );
     git(
         &worktree,
@@ -1471,8 +1475,8 @@ fn fetch_repo_discovers_colleague_branch_and_updates_branches_panel() {
     successful_git(
         git_command(&root)
             .args(["clone", "--quiet", "--no-local", "--branch", "base"])
-            .arg(&remote)
-            .arg(&repo),
+            .arg(githalo::platform::git_path(&remote))
+            .arg(githalo::platform::git_path(&repo)),
     );
     let repo = repo.canonicalize().unwrap();
 

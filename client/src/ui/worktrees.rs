@@ -575,7 +575,7 @@ impl DesktopView {
                 cx,
                 move |view, _, window, cx| {
                     view.close_overlay(window, cx);
-                    if let Err(err) = reveal_in_file_manager(&reveal_path) {
+                    if let Err(err) = reveal_in_file_manager(&reveal_path, cx) {
                         view.notice = Some(err);
                         cx.notify();
                     }
@@ -583,7 +583,9 @@ impl DesktopView {
             ));
         }
 
-        let copy_path = wt.path.to_string_lossy().into_owned();
+        let copy_path = githalo::platform::display_path(&wt.path)
+            .to_string_lossy()
+            .into_owned();
         items.push(menu_item(
             "wt-menu-copy-path",
             tr("复制路径", "Copy Path"),
@@ -978,7 +980,9 @@ impl DesktopView {
                     } else {
                         picked
                     };
-                    let text = final_path.to_string_lossy().into_owned();
+                    let text = githalo::platform::display_path(&final_path)
+                        .to_string_lossy()
+                        .into_owned();
                     form.path_input
                         .update(cx, |input, cx| input.set_text(text, cx));
                 }
@@ -1912,7 +1916,9 @@ impl DesktopView {
                     .gap(px(8.))
                     .child(review_detail(
                         tr("目标工作树", "Target Worktree"),
-                        form.target.root.display().to_string(),
+                        githalo::platform::display_path(&form.target.root)
+                            .display()
+                            .to_string(),
                     ))
                     .child(body),
             )
@@ -2512,8 +2518,9 @@ fn suggest_worktree_path(owner_root: &Path, branch_or_ref: &str) -> String {
     if suffix.is_empty() {
         return String::new();
     }
-    let parent = owner_root.parent().unwrap_or(owner_root);
-    let repo_name = owner_root
+    let clean_root = githalo::platform::display_path(owner_root);
+    let parent = clean_root.parent().unwrap_or(clean_root.as_ref());
+    let repo_name = clean_root
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|n| !n.is_empty())
@@ -2545,9 +2552,13 @@ fn open_in_terminal(dir: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let clean = githalo::platform::shell_path(dir);
         Command::new("cmd")
-            .args(["/C", "start", "cmd", "/K", "cd", "/d"])
-            .arg(dir)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["/C", "start", "", "cmd", "/K", "cd", "/d"])
+            .arg(&clean)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())

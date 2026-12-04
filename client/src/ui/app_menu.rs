@@ -496,7 +496,7 @@ impl DesktopView {
         .on_action(cx.listener(|view, _: &RevealActiveRepo, _, cx| {
             if view.overlay.is_none()
                 && let Some(target) = view.active_worktree()
-                && let Err(err) = reveal_in_file_manager(&target.root)
+                && let Err(err) = reveal_in_file_manager(&target.root, cx)
             {
                 view.notice = Some(err);
                 cx.notify();
@@ -865,6 +865,12 @@ impl DesktopView {
         } else {
             "Ctrl+"
         };
+        let shift_primary = primary_key!(shift);
+        let shift = if cfg!(target_os = "macos") {
+            "⇧"
+        } else {
+            "Shift"
+        };
         let opt = if cfg!(target_os = "macos") {
             "⌥"
         } else {
@@ -875,7 +881,7 @@ impl DesktopView {
                 tr("通用与布局", "General & Layout"),
                 vec![
                     (
-                        format!("⇧{m}P"),
+                        format!("{shift_primary}P"),
                         tr("在更多操作中查找", "Search More Actions"),
                     ),
                     (format!("{m},"), tr("打开设置", "Open Settings")),
@@ -910,18 +916,21 @@ impl DesktopView {
                         format!("{m}Enter"),
                         tr("在 Commit 框内直接提交", "Commit in Commit Box"),
                     ),
-                    (format!("⇧{m}Enter"), tr("提交并推送", "Commit & Push")),
                     (
-                        format!("{m}T / ⇧{m}T"),
+                        format!("{shift_primary}Enter"),
+                        tr("提交并推送", "Commit & Push"),
+                    ),
+                    (
+                        format!("{m}T / {shift_primary}T"),
                         tr("拉取 (Pull) / 获取更新 (Fetch)", "Pull / Fetch"),
                     ),
-                    (format!("⇧{m}K"), tr("推送 (Push)", "Push")),
+                    (format!("{shift_primary}K"), tr("推送 (Push)", "Push")),
                     (
                         format!("{m}L"),
                         tr("聚焦 Log 历史搜索框", "Search Commit Log"),
                     ),
                     (
-                        format!("⇧ / {m} + Click · ⇧↑/↓"),
+                        format!("{shift} / {m}Click · {shift} ↑/↓"),
                         tr(
                             "Log 多选提交并查看聚合变更",
                             "Multi-select Commits & Combined Diff",
@@ -943,7 +952,7 @@ impl DesktopView {
                         tr("添加 / 移除当前行书签", "Toggle Line Bookmark"),
                     ),
                     (
-                        format!("{m}Z / ⇧{m}Z"),
+                        format!("{m}Z / {shift_primary}Z"),
                         tr("撤销 / 重做（含单块回滚）", "Undo / Redo"),
                     ),
                     (
@@ -951,7 +960,7 @@ impl DesktopView {
                         tr("智能缩进 / 块反缩进", "Indent / Outdent"),
                     ),
                     (
-                        format!("⇧{m}V"),
+                        format!("{shift_primary}V"),
                         tr(
                             "切换 Markdown 分屏 / 预览",
                             "Toggle Markdown Split / Preview",
@@ -1019,7 +1028,7 @@ impl DesktopView {
                                                     .bg(rgb(theme().card))
                                                     .border_1()
                                                     .border_color(rgb(theme().border))
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::ui::history::mono_font())
                                                     .text_size(px(11.))
                                                     .text_color(rgb(theme().muted))
                                                     .child(keys),

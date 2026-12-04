@@ -161,13 +161,15 @@ pub fn clone_repository(
         }
         cmd.args(["--branch", branch]);
     }
-    cmd.arg("--").arg(url).arg(destination);
+    cmd.arg("--")
+        .arg(crate::platform::git_location(url))
+        .arg(crate::platform::git_path(destination));
     let output = run(&mut cmd)?;
     if !output.status.success() {
-        return Err(git::redact_urls_in_text(&operation_failure(
-            "克隆仓库失败",
-            &output,
-        )));
+        return Err(crate::platform::root_error(
+            destination,
+            git::redact_urls_in_text(&operation_failure("克隆仓库失败", &output)),
+        ));
     }
     git::discover(destination)
 }
@@ -190,10 +192,13 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
         }
         cmd.arg(format!("--initial-branch={branch}"));
     }
-    cmd.arg("--").arg(directory);
+    cmd.arg("--").arg(crate::platform::git_path(directory));
     let output = run(&mut cmd)?;
     if !output.status.success() {
-        return Err(operation_failure("初始化仓库失败", &output));
+        return Err(crate::platform::root_error(
+            directory,
+            operation_failure("初始化仓库失败", &output),
+        ));
     }
     git::discover(directory)
 }
@@ -239,7 +244,10 @@ pub fn add_remote(target: &WorktreeTarget, name: &str, url: &str) -> Result<(), 
         return Err("请输入有效的远端地址".into());
     }
     let checkout = Checkout::read(target)?;
-    let output = run(checkout.command().args(["remote", "add", "--", name, url]))?;
+    let output = run(checkout
+        .command()
+        .args(["remote", "add", "--", name])
+        .arg(crate::platform::git_location(url)))?;
     if !output.status.success() {
         return Err(operation_failure("添加远端失败", &output));
     }
@@ -261,7 +269,8 @@ pub fn set_remote_url(
     let checkout = Checkout::read(target)?;
     let output = run(checkout
         .command()
-        .args(["remote", "set-url", "--", name, fetch_url]))?;
+        .args(["remote", "set-url", "--", name])
+        .arg(crate::platform::git_location(fetch_url)))?;
     if !output.status.success() {
         return Err(operation_failure("更新远端地址失败", &output));
     }
@@ -271,7 +280,8 @@ pub fn set_remote_url(
         }
         let output = run(checkout
             .command()
-            .args(["remote", "set-url", "--push", "--", name, push]))?;
+            .args(["remote", "set-url", "--push", "--", name])
+            .arg(crate::platform::git_location(push)))?;
         if !output.status.success() {
             return Err(operation_failure("更新远端推送地址失败", &output));
         }
@@ -329,7 +339,9 @@ pub fn add_worktree(
         }
         cmd.args(["-b", branch]);
     }
-    cmd.arg("--").arg(path).arg(target_ref);
+    cmd.arg("--")
+        .arg(crate::platform::git_path(path))
+        .arg(target_ref);
     let output = run(&mut cmd)?;
     if !output.status.success() {
         return Err(operation_failure("创建关联工作树失败", &output));
@@ -349,7 +361,7 @@ pub fn lock_worktree(
     if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
         cmd.args(["--reason", reason]);
     }
-    cmd.arg("--").arg(worktree_path);
+    cmd.arg("--").arg(crate::platform::git_path(worktree_path));
     let output = run(&mut cmd)?;
     if !output.status.success() {
         return Err(operation_failure("锁定工作树失败", &output));
@@ -363,7 +375,7 @@ pub fn unlock_worktree(target: &WorktreeTarget, worktree_path: &Path) -> Result<
     let output = run(checkout
         .command()
         .args(["worktree", "unlock", "--"])
-        .arg(worktree_path))?;
+        .arg(crate::platform::git_path(worktree_path)))?;
     if !output.status.success() {
         return Err(operation_failure("解锁工作树失败", &output));
     }
@@ -392,7 +404,7 @@ pub fn remove_worktree(
     if force {
         cmd.arg("--force");
     }
-    cmd.arg("--").arg(worktree_path);
+    cmd.arg("--").arg(crate::platform::git_path(worktree_path));
     let output = run(&mut cmd)?;
     if !output.status.success() {
         return Err(operation_failure("删除关联工作树失败", &output));
@@ -543,10 +555,12 @@ pub fn detect_in_progress_op(root: &Path) -> Option<WorktreeOpState> {
             return identity.git_dir.join(name).exists();
         }
         let spec = format!("{name}^{{commit}}");
-        run(git::read_command(root)
-            .args(["--git-dir"])
-            .arg(&identity.git_dir)
-            .args(["rev-parse", "--verify", "--quiet", &spec]))
+        run(git::worktree_command(root, &identity.git_dir).args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &spec,
+        ]))
         .is_ok_and(|out| out.status.code() == Some(0))
     };
     if has_pseudo("MERGE_HEAD") || identity.git_dir.join("SQUASH_MSG").is_file() {
@@ -1025,13 +1039,8 @@ impl Checkout {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = git::read_command(&self.worktree.root);
-        cmd.arg("--git-dir")
-            .arg(&self.identity.git_dir)
-            .arg("--work-tree")
-            .arg(&self.worktree.root)
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("LC_ALL", "C");
+        let mut cmd = git::worktree_command(&self.worktree.root, &self.identity.git_dir);
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("LC_ALL", "C");
         cmd
     }
 
@@ -1183,7 +1192,9 @@ fn is_explicit_local_url(url: &str) -> bool {
 }
 
 fn bare_git_command(allow_file_protocol: bool) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::platform::background_command("git");
+    #[cfg(windows)]
+    cmd.args(["-c", "core.longpaths=true"]);
     for variable in [
         "GIT_DIR",
         "GIT_WORK_TREE",

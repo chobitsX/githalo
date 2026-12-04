@@ -145,7 +145,7 @@ impl DesktopView {
             }
             ToolbarAction::RevealInFinder => {
                 if let Some(target) = self.active_worktree()
-                    && let Err(err) = reveal_in_file_manager(&target.root)
+                    && let Err(err) = reveal_in_file_manager(&target.root, cx)
                 {
                     self.notice = Some(err);
                     cx.notify();

@@ -1086,7 +1086,7 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .child(dialog_heading("撤销最近提交（Undo Commit）"))
-            .child(review_detail(tr("仓库", "Repository"), dialog.target.root.display().to_string()))
+            .child(review_detail(tr("仓库", "Repository"), githalo::platform::display_path(&dialog.target.root).display().to_string()))
             .child(review_detail(
                 "撤销提交",
                 format!("{}  {}", short_oid(&dialog.oid), dialog.subject),
@@ -1315,7 +1315,9 @@ impl DesktopView {
                     .gap(px(8.))
                     .child(review_detail(
                         tr("仓库", "Repository"),
-                        form.target.root.display().to_string(),
+                        githalo::platform::display_path(&form.target.root)
+                            .display()
+                            .to_string(),
                     ))
                     .child(body),
             )
@@ -1495,7 +1497,9 @@ impl DesktopView {
                     .gap(px(8.))
                     .child(review_detail(
                         tr("仓库", "Repository"),
-                        form.target.root.display().to_string(),
+                        githalo::platform::display_path(&form.target.root)
+                            .display()
+                            .to_string(),
                     ))
                     .child(body),
             )
@@ -1684,7 +1688,9 @@ impl DesktopView {
                     .gap(px(8.))
                     .child(review_detail(
                         tr("仓库", "Repository"),
-                        form.target.root.display().to_string(),
+                        githalo::platform::display_path(&form.target.root)
+                            .display()
+                            .to_string(),
                     ))
                     .child(body),
             )
@@ -1728,7 +1734,9 @@ impl DesktopView {
             .child(dialog_heading("中止合并"))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                status.worktree().root.display().to_string(),
+                githalo::platform::display_path(&status.worktree().root)
+                    .display()
+                    .to_string(),
             ))
             .child(review_detail(
                 "进行中合并",
@@ -1781,7 +1789,9 @@ impl DesktopView {
             .child(dialog_heading("中止 Revert"))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                status.worktree().root.display().to_string(),
+                githalo::platform::display_path(&status.worktree().root)
+                    .display()
+                    .to_string(),
             ))
             .child(review_detail(
                 "进行中提交",
@@ -2845,7 +2855,9 @@ impl DesktopView {
             )))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                dialog.target.root.display().to_string(),
+                githalo::platform::display_path(&dialog.target.root)
+                    .display()
+                    .to_string(),
             ))
             .child(target_block)
             .child(
@@ -2927,7 +2939,7 @@ impl DesktopView {
             )))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                dialog.target.root.display().to_string(),
+                githalo::platform::display_path(&dialog.target.root).display().to_string(),
             ))
             .child(
                 div()
@@ -3015,7 +3027,7 @@ fn conflict_pane(
             .p(px(8.))
             .text_size(px(11.5))
             .line_height(px(16.5))
-            .font_family("Menlo")
+            .font_family(crate::ui::history::mono_font())
             .text_color(rgb(if side.binary {
                 theme().subtle
             } else {

@@ -1381,8 +1381,8 @@ fn run_no_index_diff(
         "--dst-prefix=b/",
         "--",
     ])
-    .arg(left)
-    .arg(right)
+    .arg(crate::platform::git_path(left))
+    .arg(crate::platform::git_path(right))
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 use githalo::i18n::{MarkdownViewMode, is_zh, tr};
@@ -256,17 +257,29 @@ pub(super) struct GutterHunkPreviewDialog {
     pub(super) hunk: GutterDiffHunk,
 }
 
-pub(super) fn reveal_in_file_manager(abs_path: &Path) -> Result<(), String> {
+#[cfg(windows)]
+pub(super) fn reveal_in_file_manager(abs_path: &Path, cx: &App) -> Result<(), String> {
+    let path = githalo::platform::shell_path(abs_path);
+    if path.parent().is_some() {
+        cx.reveal_path(&path);
+    } else {
+        cx.open_with_system(&path);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn open_with_default_app(abs_path: &Path, cx: &App) -> Result<(), String> {
+    cx.open_with_system(&githalo::platform::shell_path(abs_path));
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub(super) fn reveal_in_file_manager(abs_path: &Path, _cx: &App) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");
         c.arg("-R").arg(abs_path);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("explorer");
-        c.arg(format!("/select,{}", abs_path.display()));
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -290,17 +303,12 @@ pub(super) fn reveal_in_file_manager(abs_path: &Path) -> Result<(), String> {
         })
 }
 
-pub(super) fn open_with_default_app(abs_path: &Path) -> Result<(), String> {
+#[cfg(not(windows))]
+pub(super) fn open_with_default_app(abs_path: &Path, _cx: &App) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut cmd = {
         let mut c = Command::new("open");
         c.arg(abs_path);
-        c
-    };
-    #[cfg(target_os = "windows")]
-    let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", "start", ""]).arg(abs_path);
         c
     };
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -1007,8 +1015,20 @@ impl DesktopView {
             if applied {
                 self.notice = Some(
                     tr(
-                        "已在编辑器中回滚该变更块（按 ⌘S 保存到磁盘，或 ⌘Z 撤销）",
-                        "Rolled back hunk in editor (press ⌘S to save or ⌘Z to undo)",
+                        concat!(
+                            "已在编辑器中回滚该变更块（按 ",
+                            primary_key!(),
+                            "S 保存到磁盘，或 ",
+                            primary_key!(),
+                            "Z 撤销）"
+                        ),
+                        concat!(
+                            "Rolled back hunk in editor (press ",
+                            primary_key!(),
+                            "S to save or ",
+                            primary_key!(),
+                            "Z to undo)"
+                        ),
                     )
                     .to_owned(),
                 );
@@ -1056,7 +1076,7 @@ impl DesktopView {
         let abs_open = abs_path.clone();
 
         let save_label = if cfg!(target_os = "macos") {
-            tr("保存 (⌘S)", "Save (⌘S)")
+            tr("保存 (⌘S)", concat!("Save (", primary_key!(), "S)"))
         } else {
             tr("保存 (Ctrl+S)", "Save (Ctrl+S)")
         };
@@ -1218,7 +1238,10 @@ impl DesktopView {
                     icon_button(
                         "editor-toggle-find",
                         Icon::Search,
-                        tr("查找与替换 (⌘F)", "Find & Replace (⌘F)"),
+                        tr(
+                            concat!("查找与替换 (", primary_key!(), "F)"),
+                            concat!("Find & Replace (", primary_key!(), "F)"),
+                        ),
                     )
                     .size(px(24.))
                     .when(self.file_viewer_ui.find_bar_open, |b| {
@@ -1472,9 +1495,9 @@ impl DesktopView {
                                             });
                                             if count > 0 {
                                                 view.notice = Some(if is_zh() {
-                                                    format!("已替换 {count} 处匹配（支持 ⌘Z 撤销）")
+                                                    format!("已替换 {count} 处匹配（支持 {shortcut}Z 撤销）", shortcut = primary_key!())
                                                 } else {
-                                                    format!("Replaced {count} occurrences (⌘Z to undo)")
+                                                    format!("Replaced {count} occurrences ({shortcut}Z to undo)", shortcut = primary_key!())
                                                 });
                                                 cx.notify();
                                             }
@@ -1687,7 +1710,7 @@ impl DesktopView {
                             false,
                         )
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            if let Err(e) = reveal_in_file_manager(&full) {
+                            if let Err(e) = reveal_in_file_manager(&full, cx) {
                                 v.notice = Some(e);
                                 cx.notify();
                             }
@@ -1748,7 +1771,7 @@ impl DesktopView {
                                         )
                                         .on_click(
                                             cx.listener(move |view, _, _, cx| {
-                                                if let Err(err) = open_with_default_app(&full) {
+                                                if let Err(err) = open_with_default_app(&full, cx) {
                                                     view.notice = Some(err);
                                                     cx.notify();
                                                 }
@@ -1765,7 +1788,8 @@ impl DesktopView {
                                         )
                                         .on_click(
                                             cx.listener(move |view, _, _, cx| {
-                                                if let Err(err) = reveal_in_file_manager(&full) {
+                                                if let Err(err) = reveal_in_file_manager(&full, cx)
+                                                {
                                                     view.notice = Some(err);
                                                     cx.notify();
                                                 }
@@ -1940,7 +1964,7 @@ impl DesktopView {
             cx,
             move |v, _, w, cx| {
                 v.close_overlay(w, cx);
-                if let Err(e) = reveal_in_file_manager(&abs) {
+                if let Err(e) = reveal_in_file_manager(&abs, cx) {
                     v.notice = Some(e);
                     cx.notify();
                 }
@@ -2262,7 +2286,7 @@ impl DesktopView {
                     .border_color(rgb(theme().border))
                     .bg(rgb(theme().panel))
                     .py(px(4.))
-                    .font_family("Menlo")
+                    .font_family(crate::ui::history::mono_font())
                     .text_size(px(11.5))
                     .children(
                         dialog
@@ -2358,7 +2382,10 @@ impl DesktopView {
                         row.child(
                             danger_button(
                                 "confirm-hunk-rollback",
-                                tr("回滚此块（可 ⌘Z 撤销）", "Rollback Hunk"),
+                                tr(
+                                    concat!("回滚此块（可 ", primary_key!(), "Z 撤销）"),
+                                    "Rollback Hunk",
+                                ),
                                 true,
                             )
                             .on_click(cx.listener(
@@ -2549,7 +2576,7 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
-                        if let Err(err) = reveal_in_file_manager(&abs_reveal) {
+                        if let Err(err) = reveal_in_file_manager(&abs_reveal, cx) {
                             view.notice = Some(err);
                             cx.notify();
                         }
@@ -2562,7 +2589,7 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
-                        if let Err(err) = open_with_default_app(&abs_default) {
+                        if let Err(err) = open_with_default_app(&abs_default, cx) {
                             view.notice = Some(err);
                             cx.notify();
                         }
@@ -2666,7 +2693,7 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
-                        if let Err(err) = reveal_in_file_manager(&abs_reveal) {
+                        if let Err(err) = reveal_in_file_manager(&abs_reveal, cx) {
                             view.notice = Some(err);
                             cx.notify();
                         }
@@ -2728,7 +2755,7 @@ impl DesktopView {
                     cx,
                     move |view, _, window, cx| {
                         view.close_overlay(window, cx);
-                        if let Err(err) = reveal_in_file_manager(&abs_root) {
+                        if let Err(err) = reveal_in_file_manager(&abs_root, cx) {
                             view.notice = Some(err);
                             cx.notify();
                         }

@@ -31,7 +31,7 @@ fn git(root: &Path, args: &[&str]) -> String {
         )
         .args(["-c", "init.templateDir=", "-C"])
         .arg(root)
-        .args(args)
+        .args(args.iter().map(|arg| githalo::platform::git_location(arg)))
         .output()
         .unwrap();
     assert!(

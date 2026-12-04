@@ -1496,7 +1496,9 @@ impl DesktopView {
             current && preview.worktree() == &form.target && preview.commit().oid == form.oid
         });
         let ready = preview.is_some() && self.daily_can_write();
-        let path = form.target.root.display().to_string();
+        let path = githalo::platform::display_path(&form.target.root)
+            .display()
+            .to_string();
 
         let body = match preview {
             Some(preview) => self.cherry_pick_preview_body(preview, form, viewport_height, cx),
@@ -1781,7 +1783,7 @@ impl DesktopView {
             .child(dialog_heading("中止 Cherry-pick"))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                status.worktree().root.display().to_string(),
+                githalo::platform::display_path(&status.worktree().root).display().to_string(),
             ))
             .child(review_detail("当前分支", branch))
             .child(review_detail(

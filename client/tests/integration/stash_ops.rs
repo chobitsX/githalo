@@ -47,16 +47,14 @@ impl Fixture {
             return None;
         }
         assert!(output.status.success(), "{clone:?}\n{stderr}");
+        fs::write(root.join(".git/githalo-test-excludes"), b"").unwrap();
         let target = target(&root, 1);
         for (key, value) in [
             ("user.name", "Stash Fixture"),
             ("user.email", "stash@example.test"),
             ("core.autocrlf", "false"),
             ("core.hooksPath", ".git/hooks"),
-            (
-                "core.excludesFile",
-                if cfg!(windows) { "NUL" } else { "/dev/null" },
-            ),
+            ("core.excludesFile", ".git/githalo-test-excludes"),
         ] {
             git(command(&root).args(["config", "--local", key, value]));
         }
@@ -604,7 +602,7 @@ fn a_linked_worktree_insertion_changes_the_position_without_changing_the_target(
     let linked = f.directory.path().join("linked working tree");
     git(command(&f.target.root)
         .args(["worktree", "add", "--quiet", "-b", "linked"])
-        .arg(&linked));
+        .arg(githalo::platform::git_path(&linked)));
     fs::write(linked.join("README.md"), b"from linked\n").unwrap();
     git(command(&linked).args(["stash", "push", "--message", "linked"]));
     let linked_snapshot = read_stashes(&target(&linked, 2)).unwrap();

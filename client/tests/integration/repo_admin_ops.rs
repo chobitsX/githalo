@@ -23,7 +23,7 @@ fn git(root: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_NAME", "Admin Committer")
         .env("GIT_COMMITTER_EMAIL", "admin@example.invalid")
         .args(["-C"])
-        .arg(root)
+        .arg(githalo::platform::git_path(root))
         .args(args)
         .output()
         .unwrap();
@@ -110,8 +110,11 @@ fn init_clone_and_remotes_crud_work_end_to_end() {
     let cloned_root =
         repo_admin::clone_repository(bare.to_str().unwrap(), &clone_dir, Some("main")).unwrap();
     assert_eq!(
-        fs::read_to_string(cloned_root.join("README.md")).unwrap(),
-        "# fresh\n"
+        fs::read_to_string(cloned_root.join("README.md"))
+            .unwrap()
+            .lines()
+            .collect::<Vec<_>>(),
+        ["# fresh"]
     );
     assert_eq!(
         git(&cloned_root, &["symbolic-ref", "--short", "HEAD"]),
@@ -455,6 +458,7 @@ fn worktree_sync_diverged_rebase_merge_and_remote_alternate_base() {
         ("user.name", "WT"),
         ("user.email", "wt@example.invalid"),
         ("commit.gpgSign", "false"),
+        ("core.autocrlf", "false"),
     ] {
         git(&main_root, &["config", "--local", k, v]);
     }
@@ -484,6 +488,7 @@ fn worktree_sync_diverged_rebase_merge_and_remote_alternate_base() {
         ("user.name", "Peer"),
         ("user.email", "peer@example.invalid"),
         ("commit.gpgSign", "false"),
+        ("core.autocrlf", "false"),
     ] {
         git(&peer, &["config", "--local", k, v]);
     }

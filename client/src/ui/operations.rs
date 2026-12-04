@@ -495,7 +495,9 @@ impl DesktopView {
             .child(dialog_heading("新建分支"))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                form.snapshot.worktree().root.display().to_string(),
+                githalo::platform::display_path(&form.snapshot.worktree().root)
+                    .display()
+                    .to_string(),
             ))
             .child(review_detail("起点", source))
             .child(form.input.clone())
@@ -916,7 +918,9 @@ impl DesktopView {
             .as_ref()
             .filter(|review| current && kind.matches(target, review));
         let ready = review.is_some() && self.daily_can_write();
-        let path = target.root.display().to_string();
+        let path = githalo::platform::display_path(&target.root)
+            .display()
+            .to_string();
         let content = match review {
             Some(review) => match &review.kind {
                 ReviewKind::Commit {

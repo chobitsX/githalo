@@ -775,7 +775,9 @@ impl DesktopView {
             )))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                form.target.root.display().to_string(),
+                githalo::platform::display_path(&form.target.root)
+                    .display()
+                    .to_string(),
             ))
             .child(list_view)
             .child(
@@ -1963,8 +1965,16 @@ impl DesktopView {
                 .text_size(px(11.5))
                 .text_color(rgb(theme().subtle))
                 .child(tr(
-                    "点击蓝色提交 Hash 直达该提交（⌘点击新标签页看差异）· 点击行内高亮同提交归属行 · 输入 :行号 跳行",
-                    "Click commit hash to open commit (⌘Click for diff tab) · Click row to highlight commit · Type :line to jump",
+                    concat!(
+                        "点击蓝色提交 Hash 直达该提交（",
+                        primary_key!(),
+                        "点击新标签页看差异）· 点击行内高亮同提交归属行 · 输入 :行号 跳行"
+                    ),
+                    concat!(
+                        "Click commit hash to open commit (",
+                        primary_key!(),
+                        "Click for diff tab) · Click row to highlight commit · Type :line to jump"
+                    ),
                 ))
                 .into_any_element()
         };
@@ -2361,7 +2371,7 @@ impl DesktopView {
                     .border_1()
                     .border_color(rgb(theme().border))
                     .p(px(6.))
-                    .font_family("Menlo")
+                    .font_family(crate::ui::history::mono_font())
                     .text_size(px(11.5))
                     .line_height(px(18.))
                     .child(right_content);
@@ -2634,7 +2644,7 @@ impl DesktopView {
                                                             .child(
                                                                 div()
                                                                     .text_size(px(11.5))
-                                                                    .font_family("Menlo")
+                                                                    .font_family(crate::ui::history::mono_font())
                                                                     .text_color(rgb(theme().subtle))
                                                                     .child(short),
                                                             ),
@@ -2729,7 +2739,9 @@ impl DesktopView {
             )))
             .child(review_detail(
                 tr("仓库", "Repository"),
-                dialog.target.root.display().to_string(),
+                githalo::platform::display_path(&dialog.target.root)
+                    .display()
+                    .to_string(),
             ))
             .child(remote_selector)
             .child(list_view)
@@ -2933,7 +2945,7 @@ impl DesktopView {
                     .justify_between()
                     .child(
                         div()
-                            .font_family("Menlo")
+                            .font_family(crate::ui::history::mono_font())
                             .text_size(px(10.5))
                             .text_color(rgb(theme().subtle))
                             .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
@@ -3664,7 +3676,7 @@ fn keycap(label: &'static str) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .font_family("Menlo")
+        .font_family(crate::ui::history::mono_font())
         .text_size(px(10.5))
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme().text))

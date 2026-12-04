@@ -106,7 +106,7 @@ fn git(root: &Path, args: &[&str]) -> String {
         .env("GIT_COMMITTER_NAME", "Worktree Tester")
         .env("GIT_COMMITTER_EMAIL", "worktree-test@example.invalid")
         .args(["-C"])
-        .arg(root)
+        .arg(githalo::platform::git_path(root))
         .args(args)
         .output()
         .unwrap();
