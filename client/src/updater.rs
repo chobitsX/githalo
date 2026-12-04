@@ -8,9 +8,7 @@ use std::cmp::Ordering;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-#[cfg(not(windows))]
-use std::process::Command;
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
@@ -218,51 +216,61 @@ pub fn should_auto_check(last_check_epoch: u64, now_epoch: u64) -> bool {
     last_check_epoch == 0 || now_epoch.saturating_sub(last_check_epoch) >= AUTO_CHECK_INTERVAL_SECS
 }
 
-/// 请求 GitHub Releases API 检测是否有更新版本。
+/// 请求 GitHub Releases API 检测是否有更新版本（内置瞬态故障重试与 macOS 系统代理探测）。
 pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome, String> {
     let user_agent = format!("GitHalo/{current_version}");
-    let output = crate::platform::background_command("curl")
-        .args([
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "15",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "X-GitHub-Api-Version: 2022-11-28",
-            "-H",
-        ])
-        .arg(format!("User-Agent: {user_agent}"))
-        .arg(LATEST_RELEASE_API)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("无法调用系统 curl 检查更新（{e}）"))?;
+    let header_ua = format!("User-Agent: {user_agent}");
+    let args = [
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--connect-timeout",
+        "10",
+        "--max-time",
+        "20",
+        "-H",
+        "Accept: application/vnd.github+json",
+        "-H",
+        "X-GitHub-Api-Version: 2022-11-28",
+        "-H",
+    ];
+    let extra = [header_ua, LATEST_RELEASE_API.to_owned()];
+    let attempts = build_proxy_attempts(detect_system_proxy_for_url(LATEST_RELEASE_API), 3);
+    let backoff = [Duration::from_millis(600), Duration::from_millis(1500)];
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        if detail.contains("403") {
+    for (idx, proxy) in attempts.iter().enumerate() {
+        let output = run_curl_capture(&args, &extra, proxy.as_deref(), None, 2 * 1024 * 1024)
+            .map_err(|e| format!("无法调用系统 curl 检查更新（{e}）"))?;
+
+        if output.exit_code == Some(0) {
+            let body = String::from_utf8(output.stdout)
+                .map_err(|_| "更新服务返回了无效的响应数据".to_owned())?;
+            return evaluate_release_json(&body, current_version);
+        }
+
+        let lower = output.stderr.to_ascii_lowercase();
+        if has_http_status_code(&lower, "403") || has_http_status_code(&lower, "429") {
             return Err("检查更新请求过于频繁，请稍后再试或选择手动下载".into());
         }
-        return Err(if detail.is_empty() {
-            format!("检查更新失败（{}）", output.status)
-        } else {
-            format!("检查更新失败（{detail}）")
-        });
+
+        let has_next = idx + 1 < attempts.len();
+        if has_next && is_retryable_curl_failure(output.exit_code, &output.stderr) {
+            let _ = sleep_with_cancel(backoff[idx], None);
+            continue;
+        }
+
+        return Err(format!(
+            "检查更新失败（{}）",
+            summarize_curl_error(output.exit_code, &output.stderr)
+        ));
     }
 
-    let body =
-        String::from_utf8(output.stdout).map_err(|_| "更新服务返回了无效的响应数据".to_owned())?;
-    evaluate_release_json(&body, current_version)
+    Err("检查更新失败".into())
 }
 
 /// 解析 GitHub Release JSON 并与当前版本比对。
@@ -328,7 +336,7 @@ pub fn download_and_prepare_update(
 
     // 若 Release 发布了 `.sha256` 校验文件，下载失败必须直接报错，绝不静默跳过完整性校验。
     let expected_sha256 = if let Some(sha_url) = release.sha256_url.as_deref() {
-        Some(fetch_expected_sha256(sha_url)?)
+        Some(fetch_expected_sha256(sha_url, cancel)?)
     } else {
         #[cfg(windows)]
         return Err("Windows 更新包缺少配套 SHA-256 校验文件".into());
@@ -488,36 +496,478 @@ fn cleanup_old_update_dirs(root: &Path, keep_version: &str) {
     }
 }
 
-fn fetch_expected_sha256(url: &str) -> Result<String, String> {
-    let output = crate::platform::background_command("curl")
-        .args([
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--connect-timeout",
-            "8",
-            "--max-time",
-            "15",
-            url,
-        ])
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("无法下载校验文件（{e}）"))?;
-    if !output.status.success() {
-        return Err("无法下载 SHA-256 校验文件".into());
+fn has_explicit_env_proxy() -> bool {
+    ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_url_host(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map_or(url, |(_, after)| after);
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() {
+        return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let token = text
-        .split_whitespace()
-        .next()
-        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        .ok_or_else(|| "校验文件格式无效".to_owned())?;
-    Ok(token.to_ascii_lowercase())
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, right)| right);
+    if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let end = after_bracket.find(']')?;
+        let inner = after_bracket[..end].trim();
+        return (!inner.is_empty()).then_some(inner);
+    }
+    let host = host_port
+        .split_once(':')
+        .map_or(host_port, |(h, _)| h)
+        .trim();
+    (!host.is_empty()).then_some(host)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn is_valid_proxy_host(host: &str) -> bool {
+    let bare = strip_ipv6_brackets(host.trim());
+    !bare.is_empty()
+        && bare.bytes().all(|b| {
+            !b.is_ascii_control()
+                && !b.is_ascii_whitespace()
+                && !matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#')
+        })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn host_matches_exception(host: &str, pattern: &str) -> bool {
+    let host = strip_ipv6_brackets(host.trim()).to_ascii_lowercase();
+    let pat = strip_ipv6_brackets(pattern.trim()).to_ascii_lowercase();
+    if host.is_empty() || pat.is_empty() {
+        return false;
+    }
+    if host == pat {
+        return true;
+    }
+    if let Some(suffix) = pat.strip_prefix('*') {
+        if suffix.is_empty() {
+            return true;
+        }
+        if let Some(bare_domain) = suffix.strip_prefix('.') {
+            return host.ends_with(suffix) || host == bare_domain;
+        }
+        return host.ends_with(suffix);
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        return host.starts_with(prefix);
+    }
+    if let Some(bare_domain) = pat.strip_prefix('.') {
+        return host.ends_with(&pat) || host == bare_domain;
+    }
+    false
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn format_proxy_url(scheme: &str, host: &str, port: u16) -> Option<String> {
+    let trimmed = host.trim();
+    if !is_valid_proxy_host(trimmed) || port == 0 {
+        return None;
+    }
+    let bare = strip_ipv6_brackets(trimmed);
+    if bare.contains(':') {
+        Some(format!("{scheme}://[{bare}]:{port}"))
+    } else {
+        Some(format!("{scheme}://{bare}:{port}"))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_scutil_proxy(output: &str, target_host: &str) -> Option<String> {
+    let mut in_exceptions = false;
+    let mut exceptions: Vec<&str> = Vec::new();
+    let mut https_enable = false;
+    let mut https_host: Option<&str> = None;
+    let mut https_port: Option<u16> = None;
+    let mut socks_enable = false;
+    let mut socks_host: Option<&str> = None;
+    let mut socks_port: Option<u16> = None;
+    let mut http_enable = false;
+    let mut http_host: Option<&str> = None;
+    let mut http_port: Option<u16> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if in_exceptions {
+            if line == "}" {
+                in_exceptions = false;
+                continue;
+            }
+            if let Some((_, pat)) = line.split_once(':') {
+                let pat = pat.trim();
+                if !pat.is_empty() {
+                    exceptions.push(pat);
+                }
+            }
+            continue;
+        }
+        if line.starts_with("ExceptionsList") && line.contains('{') {
+            in_exceptions = true;
+            continue;
+        }
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = val.trim();
+        if val.starts_with('<') {
+            continue;
+        }
+        let is_enabled = val == "1" || val.eq_ignore_ascii_case("true");
+        let parsed_port = val.parse::<u16>().ok().filter(|&p| p > 0);
+        match key {
+            "HTTPSEnable" => https_enable = is_enabled,
+            "HTTPSProxy" => https_host = Some(val),
+            "HTTPSPort" => https_port = parsed_port,
+            "SOCKSEnable" => socks_enable = is_enabled,
+            "SOCKSProxy" => socks_host = Some(val),
+            "SOCKSPort" => socks_port = parsed_port,
+            "HTTPEnable" => http_enable = is_enabled,
+            "HTTPProxy" => http_host = Some(val),
+            "HTTPPort" => http_port = parsed_port,
+            _ => {}
+        }
+    }
+
+    if !target_host.is_empty()
+        && exceptions
+            .iter()
+            .any(|pat| host_matches_exception(target_host, pat))
+    {
+        return None;
+    }
+
+    for (scheme, enabled, host, port) in [
+        ("http", https_enable, https_host, https_port),
+        ("socks5h", socks_enable, socks_host, socks_port),
+        ("http", http_enable, http_host, http_port),
+    ] {
+        if enabled
+            && let (Some(h), Some(p)) = (host, port)
+            && let Some(url) = format_proxy_url(scheme, h, p)
+        {
+            return Some(url);
+        }
+    }
+    None
+}
+
+fn detect_system_proxy_for_url(url: &str) -> Option<String> {
+    if has_explicit_env_proxy() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let host = extract_url_host(url)?;
+        let output = Command::new("scutil")
+            .arg("--proxy")
+            .stdin(Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        parse_macos_scutil_proxy(&text, host)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = url;
+        None
+    }
+}
+
+fn build_proxy_attempts(
+    detected_proxy: Option<String>,
+    max_attempts: usize,
+) -> Vec<Option<String>> {
+    if max_attempts == 0 {
+        return Vec::new();
+    }
+    let Some(proxy) = detected_proxy else {
+        return vec![None; max_attempts];
+    };
+    if max_attempts == 1 {
+        return vec![Some(proxy)];
+    }
+    let mut attempts = vec![Some(proxy); max_attempts - 1];
+    // 末次尝试自动回退直连，避免系统代理临时不可用导致彻底无法更新。
+    attempts.push(None);
+    attempts
+}
+
+fn has_http_status_code(lower_text: &str, code: &str) -> bool {
+    let bytes = lower_text.as_bytes();
+    for (start, _) in lower_text.match_indices(code) {
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+        let end = start + code.len();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_retryable_curl_failure(exit_code: Option<i32>, stderr: &str) -> bool {
+    if matches!(exit_code, Some(2..=4)) {
+        return false;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    for non_retry_code in ["400", "401", "403", "404", "410", "429"] {
+        if has_http_status_code(&lower, non_retry_code) {
+            return false;
+        }
+    }
+    if matches!(
+        exit_code,
+        Some(5..=7 | 18 | 22 | 28 | 35 | 52 | 55 | 56 | 92)
+    ) {
+        return true;
+    }
+    [
+        "ssl_error_syscall",
+        "ssl connect",
+        "connection reset",
+        "broken pipe",
+        "timed out",
+        "timeout",
+        "could not resolve",
+        "connection refused",
+        "network is unreachable",
+        "empty reply",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+        || ["502", "503", "504"]
+            .iter()
+            .any(|code| has_http_status_code(&lower, code))
+}
+
+fn summarize_curl_error(exit_code: Option<i32>, stderr: &str) -> String {
+    let compact = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = compact.to_ascii_lowercase();
+
+    let hint = if lower.contains("ssl_error_syscall") || exit_code == Some(35) {
+        Some("TLS 连接被重置")
+    } else if lower.contains("timed out") || exit_code == Some(28) {
+        Some("网络请求超时")
+    } else if lower.contains("could not resolve") || exit_code == Some(6) {
+        Some("无法解析域名")
+    } else if exit_code == Some(7) {
+        Some("无法连接服务器")
+    } else if has_http_status_code(&lower, "404") {
+        Some("远端文件不存在（404）")
+    } else if has_http_status_code(&lower, "403") {
+        Some("请求被拒绝或触发限流（403）")
+    } else if ["502", "503", "504"]
+        .iter()
+        .any(|c| has_http_status_code(&lower, c))
+    {
+        Some("远端服务暂时不可用")
+    } else if lower.contains("proxy") || exit_code == Some(5) {
+        Some("代理连接失败")
+    } else {
+        None
+    };
+
+    let truncated = if compact.chars().count() > 180 {
+        let mut s: String = compact.chars().take(180).collect();
+        s.push('…');
+        s
+    } else {
+        compact
+    };
+
+    match (hint, truncated.is_empty()) {
+        (Some(h), false) => format!("{h}：{truncated}"),
+        (Some(h), true) => h.to_owned(),
+        (None, false) => truncated,
+        (None, true) => match exit_code {
+            Some(code) => format!("退出码 {code}"),
+            None => "请求被信号中断".to_owned(),
+        },
+    }
+}
+
+fn sleep_with_cancel(delay: Duration, cancel: Option<&Arc<AtomicBool>>) -> bool {
+    let Some(flag) = cancel else {
+        std::thread::sleep(delay);
+        return true;
+    };
+    let slice = Duration::from_millis(50);
+    let mut remaining = delay;
+    while !remaining.is_zero() {
+        if flag.load(AtomicOrdering::Relaxed) {
+            return false;
+        }
+        let step = remaining.min(slice);
+        std::thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+    !flag.load(AtomicOrdering::Relaxed)
+}
+
+fn apply_proxy_env(cmd: &mut Command, proxy: Option<&str>) {
+    if let Some(proxy_url) = proxy {
+        cmd.env("HTTPS_PROXY", proxy_url)
+            .env("https_proxy", proxy_url);
+    }
+}
+
+struct CurlOutput {
+    exit_code: Option<i32>,
+    stdout: Vec<u8>,
+    stderr: String,
+}
+
+fn run_curl_capture(
+    args: &[&str],
+    extra_args: &[String],
+    proxy: Option<&str>,
+    cancel: Option<&Arc<AtomicBool>>,
+    max_stdout_bytes: usize,
+) -> Result<CurlOutput, String> {
+    if cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+        return Err("已取消下载".into());
+    }
+    let mut cmd = crate::platform::background_command("curl");
+    cmd.args(args)
+        .args(extra_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_proxy_env(&mut cmd, proxy);
+
+    let mut child = cmd.spawn().map_err(|e| format!("{e}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let stdout_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout_pipe {
+            let _ = out.take(max_stdout_bytes as u64).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(err) = stderr_pipe {
+            let _ = err.take(64 * 1024).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let status = if let Some(flag) = cancel {
+        loop {
+            if flag.load(AtomicOrdering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err("已取消下载".into());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!("等待网络请求失败（{e}）"));
+                }
+            }
+        }
+    } else {
+        match child.wait() {
+            Ok(status) => status,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("等待网络请求失败（{e}）"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(CurlOutput {
+        exit_code: status.code(),
+        stdout,
+        stderr,
+    })
+}
+
+fn fetch_expected_sha256(url: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
+    let args = [
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--connect-timeout",
+        "12",
+        "--max-time",
+        "25",
+    ];
+    let extra = [url.to_owned()];
+    let attempts = build_proxy_attempts(detect_system_proxy_for_url(url), 3);
+    let backoff = [Duration::from_millis(800), Duration::from_millis(1600)];
+
+    for (idx, proxy) in attempts.iter().enumerate() {
+        let output =
+            match run_curl_capture(&args, &extra, proxy.as_deref(), Some(cancel), 64 * 1024) {
+                Ok(out) => out,
+                Err(err) if err == "已取消下载" => return Err(err),
+                Err(err) => return Err(format!("无法下载校验文件（{err}）")),
+            };
+
+        if output.exit_code == Some(0) {
+            let text = String::from_utf8_lossy(&output.stdout);
+            let token = text
+                .split_whitespace()
+                .next()
+                .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or_else(|| "校验文件格式无效".to_owned())?;
+            return Ok(token.to_ascii_lowercase());
+        }
+
+        let has_next = idx + 1 < attempts.len();
+        if has_next && is_retryable_curl_failure(output.exit_code, &output.stderr) {
+            if !sleep_with_cancel(backoff[idx], Some(cancel)) {
+                return Err("已取消下载".into());
+            }
+            continue;
+        }
+
+        return Err(format!(
+            "无法下载 SHA-256 校验文件（{}）",
+            summarize_curl_error(output.exit_code, &output.stderr)
+        ));
+    }
+
+    Err("无法下载 SHA-256 校验文件".into())
 }
 
 fn compute_file_sha256(path: &Path) -> Result<String, String> {
@@ -528,36 +978,49 @@ fn compute_file_sha256(path: &Path) -> Result<String, String> {
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn download_file_with_progress(
+enum DownloadAttemptError {
+    Cancelled,
+    Startup(String),
+    Failed {
+        exit_code: Option<i32>,
+        stderr: String,
+    },
+}
+
+fn download_file_once(
     url: &str,
     dest: &Path,
     expected_total: Option<u64>,
+    proxy: Option<&str>,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut impl FnMut(DownloadProgress),
-) -> Result<(), String> {
-    let mut child = crate::platform::background_command("curl")
-        .args([
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "600",
-            "--output",
-        ])
-        .arg(dest)
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+) -> Result<(), DownloadAttemptError> {
+    let mut cmd = crate::platform::background_command("curl");
+    cmd.args([
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--location",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "600",
+        "--output",
+    ])
+    .arg(dest)
+    .arg(url)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped());
+    apply_proxy_env(&mut cmd, proxy);
+
+    let mut child = cmd
         .spawn()
-        .map_err(|e| format!("无法启动下载进程（{e}）"))?;
+        .map_err(|e| DownloadAttemptError::Startup(format!("无法启动下载进程（{e}）")))?;
 
     // 独立后台线程排空 stderr（上限 64 KiB），避免 curl 输出诊断信息塞满管道导致死锁。
     let stderr_pipe = child.stderr.take();
@@ -576,18 +1039,16 @@ fn download_file_with_progress(
             let _ = child.wait();
             let _ = stderr_handle.join();
             let _ = fs::remove_file(dest);
-            return Err("已取消下载".into());
+            return Err(DownloadAttemptError::Cancelled);
         }
         match child.try_wait() {
             Ok(Some(status)) => {
                 let stderr_buf = stderr_handle.join().unwrap_or_default();
                 if !status.success() {
                     let _ = fs::remove_file(dest);
-                    let detail = stderr_buf.trim();
-                    return Err(if detail.is_empty() {
-                        format!("下载安装包失败（{status}）")
-                    } else {
-                        format!("下载安装包失败（{detail}）")
+                    return Err(DownloadAttemptError::Failed {
+                        exit_code: status.code(),
+                        stderr: stderr_buf,
                     });
                 }
                 let final_size = fs::metadata(dest)
@@ -624,10 +1085,59 @@ fn download_file_with_progress(
                 let _ = child.wait();
                 let _ = stderr_handle.join();
                 let _ = fs::remove_file(dest);
-                return Err(format!("监控下载进程失败（{e}）"));
+                return Err(DownloadAttemptError::Startup(format!(
+                    "监控下载进程失败（{e}）"
+                )));
             }
         }
     }
+}
+
+fn download_file_with_progress(
+    url: &str,
+    dest: &Path,
+    expected_total: Option<u64>,
+    cancel: &Arc<AtomicBool>,
+    on_progress: &mut impl FnMut(DownloadProgress),
+) -> Result<(), String> {
+    let attempts = build_proxy_attempts(detect_system_proxy_for_url(url), 3);
+    let backoff = [Duration::from_millis(1000), Duration::from_millis(2000)];
+
+    for (idx, proxy) in attempts.iter().enumerate() {
+        if cancel.load(AtomicOrdering::Relaxed) {
+            let _ = fs::remove_file(dest);
+            return Err("已取消下载".into());
+        }
+        let _ = fs::remove_file(dest);
+
+        match download_file_once(
+            url,
+            dest,
+            expected_total,
+            proxy.as_deref(),
+            cancel,
+            on_progress,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(DownloadAttemptError::Cancelled) => return Err("已取消下载".into()),
+            Err(DownloadAttemptError::Startup(msg)) => return Err(msg),
+            Err(DownloadAttemptError::Failed { exit_code, stderr }) => {
+                let has_next = idx + 1 < attempts.len();
+                if has_next && is_retryable_curl_failure(exit_code, &stderr) {
+                    if !sleep_with_cancel(backoff[idx], Some(cancel)) {
+                        return Err("已取消下载".into());
+                    }
+                    continue;
+                }
+                return Err(format!(
+                    "下载安装包失败（{}）",
+                    summarize_curl_error(exit_code, &stderr)
+                ));
+            }
+        }
+    }
+
+    Err("下载安装包失败".into())
 }
 
 #[cfg(target_os = "macos")]
@@ -1426,5 +1936,142 @@ mod tests {
                 .unwrap()
                 .ends_with("x86_64.dmg.sha256")
         );
+    }
+
+    #[test]
+    fn parses_macos_scutil_proxy_priority_and_exceptions() {
+        let disabled = r#"
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : localhost
+  }
+  HTTPEnable : 0
+  HTTPSEnable : 0
+  SOCKSEnable : 0
+}
+"#;
+        assert_eq!(parse_macos_scutil_proxy(disabled, "api.github.com"), None);
+
+        let mixed = r#"
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : 127.*
+    1 : *.internal.local
+    2 : localhost
+  }
+  HTTPEnable : 1
+  HTTPPort : 8080
+  HTTPProxy : 127.0.0.1
+  HTTPSEnable : 1
+  HTTPSPort : 7890
+  HTTPSProxy : 127.0.0.1
+  SOCKSEnable : 1
+  SOCKSPort : 7891
+  SOCKSProxy : 127.0.0.1
+}
+"#;
+        assert_eq!(
+            parse_macos_scutil_proxy(mixed, "api.github.com").as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert_eq!(parse_macos_scutil_proxy(mixed, "localhost"), None);
+        assert_eq!(parse_macos_scutil_proxy(mixed, "127.0.0.1"), None);
+        assert_eq!(parse_macos_scutil_proxy(mixed, "git.internal.local"), None);
+
+        let socks_ipv6 = r#"
+<dictionary> {
+  ExceptionsList : <array> {
+    0 : *.github.com
+  }
+  HTTPSEnable : 1
+  HTTPSPort : 0
+  HTTPSProxy : bad host
+  SOCKSEnable : 1
+  SOCKSPort : 1080
+  SOCKSProxy : ::1
+}
+"#;
+        assert_eq!(parse_macos_scutil_proxy(socks_ipv6, "api.github.com"), None);
+        assert_eq!(
+            parse_macos_scutil_proxy(socks_ipv6, "release-assets.githubusercontent.com").as_deref(),
+            Some("socks5h://[::1]:1080")
+        );
+        assert_eq!(
+            extract_url_host("https://api.github.com:443/repos/a/b"),
+            Some("api.github.com")
+        );
+        assert_eq!(extract_url_host("https://[::1]:8443/path"), Some("::1"));
+    }
+
+    #[test]
+    fn classifies_retryable_and_non_retryable_curl_failures() {
+        assert!(is_retryable_curl_failure(
+            Some(35),
+            "curl: (35) LibreSSL SSL_connect: SSL_ERROR_SYSCALL in connection to api.github.com:443"
+        ));
+        assert!(is_retryable_curl_failure(Some(28), "Operation timed out"));
+        assert!(is_retryable_curl_failure(Some(6), "Could not resolve host"));
+        assert!(is_retryable_curl_failure(
+            Some(7),
+            "Failed to connect to 127.0.0.1 port 8403"
+        ));
+        assert!(is_retryable_curl_failure(
+            Some(22),
+            "The requested URL returned error: 503"
+        ));
+        assert!(is_retryable_curl_failure(
+            None,
+            "HTTP/2 stream 0 was not closed cleanly: connection reset by peer"
+        ));
+
+        assert!(!is_retryable_curl_failure(
+            Some(22),
+            "curl: (22) The requested URL returned error: 404"
+        ));
+        assert!(!is_retryable_curl_failure(
+            Some(22),
+            "curl: (22) The requested URL returned error: 403"
+        ));
+        assert!(!is_retryable_curl_failure(
+            Some(22),
+            "curl: (22) The requested URL returned error: 429"
+        ));
+        assert!(!is_retryable_curl_failure(Some(3), "URL malformed"));
+    }
+
+    #[test]
+    fn summarizes_curl_errors_without_swallowing_details() {
+        let tls = summarize_curl_error(
+            Some(35),
+            "curl: (35) LibreSSL SSL_connect:\n  SSL_ERROR_SYSCALL in connection to api.github.com:443",
+        );
+        assert!(tls.contains("TLS 连接被重置"));
+        assert!(tls.contains("SSL_ERROR_SYSCALL"));
+        assert!(!tls.contains('\n'));
+
+        assert_eq!(summarize_curl_error(Some(28), ""), "网络请求超时");
+
+        let long_msg = "x".repeat(220);
+        let summary = summarize_curl_error(Some(56), &long_msg);
+        assert!(summary.ends_with('…'));
+        assert!(summary.chars().count() < 200);
+    }
+
+    #[test]
+    fn build_proxy_attempts_falls_back_to_direct_after_proxy_retries() {
+        assert_eq!(
+            build_proxy_attempts(Some("http://127.0.0.1:7890".into()), 3),
+            vec![
+                Some("http://127.0.0.1:7890".into()),
+                Some("http://127.0.0.1:7890".into()),
+                None,
+            ]
+        );
+        assert_eq!(build_proxy_attempts(None, 3), vec![None, None, None]);
+        assert_eq!(
+            build_proxy_attempts(Some("socks5h://127.0.0.1:1080".into()), 1),
+            vec![Some("socks5h://127.0.0.1:1080".into())]
+        );
+        assert!(build_proxy_attempts(Some("http://p:1".into()), 0).is_empty());
     }
 }
