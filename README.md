@@ -176,7 +176,9 @@ Download the latest Apple Silicon `.dmg` directly from the **[GitHub Releases](h
 
 ### Windows x64
 
-Extract the Windows ZIP to its own folder and open **GitHalo.exe**. Keep the files together. Git for Windows must be on PATH. Use **Ctrl+O** to open a repository and **Ctrl+Shift+P** for more actions. The workspace is stored in `%LOCALAPPDATA%\githalo`.
+Download the **Windows x86_64 ZIP** from [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest), extract it to its own folder and open **GitHalo.exe**. Keep the files together. Git for Windows must be on PATH. Use **Ctrl+O** to open a repository and **Ctrl+Shift+P** for more actions. The workspace is stored in `%LOCALAPPDATA%\githalo`.
+
+To update, choose **Check for Updates**, then **Download Update**. After GitHalo verifies the ZIP against the published SHA-256, choose **Open Update Package**, extract it to a new folder and launch the new **GitHalo.exe**. Your repositories and preferences carry over.
 
 Git for Windows can track files with long paths. Some installations cannot use a repository root longer than 260 characters. If Git reports this limit during clone or init, choose a shorter root such as `D:\repos`.
 
@@ -218,12 +220,12 @@ Workspace registrations, group memberships, and fetch history are stored locally
 | **macOS (Apple Silicon)** | Verified | Full desktop & 170+ test regression suite verified on Apple Silicon |
 | **macOS (Intel)** | Experimental | Builds via GPUI Metal backend; community testing welcome |
 | **Linux (Wayland / X11)** | Experimental | Headless core verified in CI; `gpui_platform` Wayland/X11 enabled — PRs welcome |
-| **Windows (x64)** | Local preview | Native GPUI desktop client and portable ZIP |
+| **Windows (x64)** | Tested on Windows 11 | Native GPUI desktop client and portable ZIP on GitHub Releases |
 
 **Upcoming Focus Areas:**
 - Custom themes & user-defined color schemes
 - Git Submodules & Git LFS management
-- Prebuilt binaries for macOS Intel, Linux, and Windows, plus Homebrew Cask distribution
+- Prebuilt binaries for macOS Intel and Linux, plus Homebrew Cask distribution
 
 ---
 

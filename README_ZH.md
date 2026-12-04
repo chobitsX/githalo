@@ -176,7 +176,9 @@ cargo test --release --locked --no-default-features --test integration first_rel
 
 ### Windows x64
 
-将 Windows ZIP 解压到单独的文件夹，保留同目录下的文件，然后双击 **GitHalo.exe**。请先安装 Git for Windows 并让终端能找到 `git`。按 **Ctrl+O** 打开仓库，按 **Ctrl+Shift+P** 查找操作。工作区保存在 `%LOCALAPPDATA%\githalo`。
+从 [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest) 下载 **Windows x86_64 ZIP**，解压到单独的文件夹，保留同目录下的文件，然后双击 **GitHalo.exe**。请先安装 Git for Windows 并让终端能找到 `git`。按 **Ctrl+O** 打开仓库，按 **Ctrl+Shift+P** 查找操作。工作区保存在 `%LOCALAPPDATA%\githalo`。
+
+更新时选择 **检查更新** 和 **下载更新**。GitHalo 会用发布页提供的 SHA-256 校验 ZIP。校验通过后，选择 **打开更新包**，解压到新文件夹，再启动其中的 **GitHalo.exe**。新版会读取已有的仓库列表和偏好设置。
 
 Git 可以处理仓库内的长路径文件。部分 Windows 环境的 Git 对仓库根目录长度有限制。如果克隆或初始化时出现长根目录提示，可选择更靠近盘符的位置，例如 `D:\repos`。
 
@@ -218,12 +220,12 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 | **macOS (Apple Silicon)** | 已实机验证 | 完整桌面交互与 170+ 项自动化回归全部通过 |
 | **macOS (Intel)** | 实验性支持 | 复用 GPUI Metal 后端，欢迎社区实测反馈 |
 | **Linux (Wayland / X11)** | 实验性支持 | 数据层已接入 CI，`gpui_platform` 已开启 Wayland/X11，欢迎 PR |
-| **Windows（x64）** | 本地试用 | GPUI 原生桌面客户端和便携 ZIP |
+| **Windows（x64）** | Windows 11 实机验证 | GPUI 原生桌面客户端，GitHub Releases 提供便携 ZIP |
 
 **后续规划：**
 - 自定义主题与用户配色方案扩展
 - Git Submodules 与 Git LFS 专项工作流
-- macOS Intel / Linux / Windows 预编译安装包与 Homebrew Cask 分发
+- macOS Intel / Linux 预编译安装包与 Homebrew Cask 分发
 
 ---
 
