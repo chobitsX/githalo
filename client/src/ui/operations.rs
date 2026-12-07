@@ -2,7 +2,7 @@ use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
 
 use githalo::branch_ops::{
-    BranchSnapshot, PullStrategy, PushOptions, RemoteOperation, RemotePreview,
+    BranchSnapshot, LocalBranch, PullStrategy, PushOptions, RemoteOperation, RemotePreview,
 };
 use githalo::i18n::{is_zh, tr};
 use githalo::workspace::{DailyAction, DailyReview, RepoOpAction, ReviewKind};
@@ -24,11 +24,20 @@ pub(super) enum ReviewDialog {
     },
     Pull {
         strategy: PullStrategy,
+        branch_ref: Option<OsString>,
     },
     Push {
         force_with_lease: bool,
         up_to: Option<(String, String)>,
+        branch_ref: Option<OsString>,
     },
+}
+
+fn branch_matches_preview(expected: Option<&OsStr>, preview: &RemotePreview) -> bool {
+    match expected {
+        Some(reference) => preview.branch_ref() == reference,
+        None => preview.is_current_branch(),
+    }
 }
 
 impl ReviewDialog {
@@ -36,6 +45,10 @@ impl ReviewDialog {
         match self {
             Self::Commit { push_after: true } => tr("确认提交并推送", "Confirm Commit & Push"),
             Self::Commit { push_after: false } => tr("确认提交", "Confirm Commit"),
+            Self::Pull {
+                branch_ref: Some(_),
+                ..
+            } => tr("快进拉取分支", "Fast-Forward Branch"),
             Self::Pull { .. } => tr("拉取预览", "Pull preview"),
             Self::Push {
                 force_with_lease: true,
@@ -53,6 +66,10 @@ impl ReviewDialog {
         match self {
             Self::Commit { push_after: true } => tr("提交并打开 Push", "Commit & Open Push"),
             Self::Commit { push_after: false } => tr("确认提交", "Commit"),
+            Self::Pull {
+                branch_ref: Some(_),
+                ..
+            } => tr("快进拉取", "Fast-Forward"),
             Self::Pull { .. } => tr("拉取", "Pull"),
             Self::Push {
                 force_with_lease: true,
@@ -67,11 +84,15 @@ impl ReviewDialog {
             (Self::Commit { .. }, ReviewKind::Commit { preview, .. }) => {
                 &preview.worktree == target
             }
-            (Self::Pull { .. }, ReviewKind::Remote(preview)) => {
-                preview.kind() == RemoteOperation::Pull && preview.worktree() == target
+            (Self::Pull { branch_ref, .. }, ReviewKind::Remote(preview)) => {
+                preview.kind() == RemoteOperation::Pull
+                    && preview.worktree() == target
+                    && branch_matches_preview(branch_ref.as_deref(), preview)
             }
-            (Self::Push { .. }, ReviewKind::Remote(preview)) => {
-                preview.kind() == RemoteOperation::Push && preview.worktree() == target
+            (Self::Push { branch_ref, .. }, ReviewKind::Remote(preview)) => {
+                preview.kind() == RemoteOperation::Push
+                    && preview.worktree() == target
+                    && branch_matches_preview(branch_ref.as_deref(), preview)
             }
             _ => false,
         }
@@ -341,17 +362,106 @@ impl DesktopView {
             let up_snap = snapshot.clone();
             let up_ref = reference.clone();
             let up_name = current_name.clone();
-            let current_upstream = snapshot
-                .branches()
-                .iter()
-                .find(|b| b.reference == up_ref)
-                .and_then(|b| b.upstream.as_ref())
-                .map(|u| {
-                    let text = u.to_string_lossy();
-                    text.strip_prefix("refs/remotes/")
-                        .unwrap_or(&text)
-                        .to_owned()
-                });
+            let branch_meta = snapshot.branches().iter().find(|b| b.reference == up_ref);
+            let current_upstream = branch_meta.and_then(|b| b.upstream.as_ref()).map(|u| {
+                let text = u.to_string_lossy();
+                text.strip_prefix("refs/remotes/")
+                    .unwrap_or(&text)
+                    .to_owned()
+            });
+            let ahead = branch_meta.map_or(0, |b| b.ahead);
+            let behind = branch_meta.map_or(0, |b| b.behind);
+            let upstream_gone = branch_meta.is_some_and(|b| b.upstream_gone);
+            if !occupied && let Some(up) = current_upstream.as_deref() {
+                let pull_ref = (!is_current).then(|| up_ref.clone());
+                let pull_label = if is_current {
+                    tr("拉取（Pull）…", "Pull…")
+                } else {
+                    tr("快进拉取（Update）…", "Fast-Forward Update…")
+                };
+                let pull_sub = if upstream_gone {
+                    if is_zh() {
+                        format!("上游 '{up}' 已失效，需先调整上游配置")
+                    } else {
+                        format!("Upstream '{up}' is gone")
+                    }
+                } else if is_current {
+                    if behind > 0 {
+                        if is_zh() {
+                            format!("从 '{up}' 拉取 · 落后 {behind} 个提交")
+                        } else {
+                            format!("Pull from '{up}' · {behind} behind")
+                        }
+                    } else if is_zh() {
+                        format!("从 '{up}' 拉取更新")
+                    } else {
+                        format!("Pull from '{up}'")
+                    }
+                } else if behind > 0 {
+                    if is_zh() {
+                        format!("从 '{up}' 快进更新 · 落后 {behind} 个提交（不切换工作区）")
+                    } else {
+                        format!("Fast-forward from '{up}' · {behind} behind (no checkout)")
+                    }
+                } else if is_zh() {
+                    format!("从 '{up}' 快进更新（不切换工作区）")
+                } else {
+                    format!("Fast-forward from '{up}' (without checkout)")
+                };
+                items.push(menu_item(
+                    "branch-action-pull",
+                    pull_label,
+                    Some(pull_sub),
+                    cx,
+                    move |view, _, window, cx| {
+                        view.close_overlay(window, cx);
+                        view.prepare_remote_for_branch(
+                            RemoteOperation::Pull,
+                            pull_ref.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                ));
+            }
+            let push_ref = (!is_current).then(|| up_ref.clone());
+            let push_sub = if is_current {
+                (ahead > 0).then(|| {
+                    if is_zh() {
+                        format!("领先 {ahead} 个提交待推送")
+                    } else {
+                        format!("{ahead} commit(s) ahead to push")
+                    }
+                })
+            } else if ahead > 0 {
+                Some(if is_zh() {
+                    format!("推送 '{name}' · 领先 {ahead} 个提交（不切换工作区）")
+                } else {
+                    format!("Push '{name}' · {ahead} ahead (no checkout)")
+                })
+            } else {
+                Some(if is_zh() {
+                    format!("推送 '{name}' 到远端（不切换工作区）")
+                } else {
+                    format!("Push '{name}' to remote (without checkout)")
+                })
+            };
+            items.push(menu_item(
+                "branch-action-push",
+                tr("推送（Push）…", "Push…"),
+                push_sub,
+                cx,
+                move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.prepare_remote_for_branch(
+                        RemoteOperation::Push,
+                        push_ref.clone(),
+                        window,
+                        cx,
+                    );
+                },
+            ));
+            items.push(menu_rule());
             items.push(menu_item(
                 "branch-action-upstream",
                 tr("设置上游跟踪分支…", "Set Upstream Branch…"),
@@ -776,26 +886,120 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prepare_remote_for_branch(kind, None, window, cx);
+    }
+
+    pub(super) fn prepare_remote_for_branch(
+        &mut self,
+        kind: RemoteOperation,
+        branch_ref: Option<OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.daily_can_write()
             && let Some(target) = self.active_worktree().cloned()
         {
             let dialog_kind = match kind {
                 RemoteOperation::Pull => ReviewDialog::Pull {
                     strategy: self.default_pull_strategy,
+                    branch_ref: branch_ref.clone(),
                 },
                 RemoteOperation::Push => ReviewDialog::Push {
                     force_with_lease: false,
                     up_to: None,
+                    branch_ref: branch_ref.clone(),
                 },
             };
             self.open_git_review(
                 dialog_kind,
                 target.clone(),
-                DailyAction::PrepareRemote { target, kind },
+                DailyAction::PrepareRemote {
+                    target,
+                    kind,
+                    branch_ref,
+                },
                 window,
                 cx,
             );
         }
+    }
+
+    pub(super) fn switch_remote_review_branch(
+        &mut self,
+        branch_ref: Option<OsString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Overlay::Dialog(Dialog::GitReview { kind, target })) = self.overlay.as_ref()
+        else {
+            return;
+        };
+        let target = target.clone();
+        if !self.daily_can_write() || self.active_worktree() != Some(&target) {
+            return;
+        }
+        let (op, next_kind) = match kind {
+            ReviewDialog::Pull { strategy, .. } => (
+                RemoteOperation::Pull,
+                ReviewDialog::Pull {
+                    strategy: *strategy,
+                    branch_ref: branch_ref.clone(),
+                },
+            ),
+            ReviewDialog::Push {
+                force_with_lease,
+                up_to: None,
+                ..
+            } => (
+                RemoteOperation::Push,
+                ReviewDialog::Push {
+                    force_with_lease: *force_with_lease,
+                    up_to: None,
+                    branch_ref: branch_ref.clone(),
+                },
+            ),
+            _ => return,
+        };
+        self.open_git_review(
+            next_kind,
+            target.clone(),
+            DailyAction::PrepareRemote {
+                target,
+                kind: op,
+                branch_ref,
+            },
+            window,
+            cx,
+        );
+    }
+
+    fn checkout_and_pull_review_branch(
+        &mut self,
+        branch_ref: OsString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.daily_can_write() {
+            return;
+        }
+        let Some(target) = self.active_worktree().cloned() else {
+            return;
+        };
+        let Some(snapshot) = self
+            .active_branch_snapshot()
+            .filter(|s| s.worktree() == &target)
+        else {
+            return;
+        };
+        self.pending_pull_after_switch = Some((target, branch_ref.clone()));
+        self.close_overlay(window, cx);
+        self.dispatch_daily(
+            DailyAction::SwitchBranch {
+                snapshot,
+                reference: branch_ref,
+            },
+            cx,
+        );
     }
 
     pub(super) fn prepare_push_up_to(
@@ -812,11 +1016,13 @@ impl DesktopView {
                 ReviewDialog::Push {
                     force_with_lease: false,
                     up_to: Some((oid, subject)),
+                    branch_ref: None,
                 },
                 target.clone(),
                 DailyAction::PrepareRemote {
                     target,
                     kind: RemoteOperation::Push,
+                    branch_ref: None,
                 },
                 window,
                 cx,
@@ -847,15 +1053,19 @@ impl DesktopView {
         if !self.daily_can_write() || self.active_worktree() != Some(&target) {
             return;
         }
-        let Some(review_id) = self
+        let Some(review_ref) = self
             .workspace
             .daily
             .review
             .as_ref()
             .filter(|review| kind.matches(&target, review))
-            .map(|review| review.id)
         else {
             return;
+        };
+        let review_id = review_ref.id;
+        let preview_is_current = match &review_ref.kind {
+            ReviewKind::Remote(preview) => preview.is_current_branch(),
+            ReviewKind::Commit { .. } => true,
         };
         match kind {
             ReviewDialog::Commit { push_after } => {
@@ -872,13 +1082,18 @@ impl DesktopView {
                     cx,
                 );
             }
-            ReviewDialog::Pull { strategy } => {
-                self.default_pull_strategy = strategy;
-                self.save_preferences();
+            ReviewDialog::Pull { strategy, .. } => {
+                let effective_strategy = if preview_is_current {
+                    self.default_pull_strategy = strategy;
+                    self.save_preferences();
+                    strategy
+                } else {
+                    PullStrategy::FastForwardOnly
+                };
                 self.dispatch_daily(
                     DailyAction::ConfirmRemote {
                         id: review_id,
-                        pull: strategy,
+                        pull: effective_strategy,
                         push: PushOptions::default(),
                     },
                     cx,
@@ -887,6 +1102,7 @@ impl DesktopView {
             ReviewDialog::Push {
                 force_with_lease,
                 up_to,
+                ..
             } => {
                 self.dispatch_daily(
                     DailyAction::ConfirmRemote {
@@ -1039,8 +1255,41 @@ impl DesktopView {
                 ..
             }
         );
+        let diverged_switch_ref = review.and_then(|r| match &r.kind {
+            ReviewKind::Remote(p)
+                if p.kind() == RemoteOperation::Pull
+                    && !p.is_current_branch()
+                    && p.is_known_diverged() =>
+            {
+                let target_ref = p.branch_ref();
+                let can_switch = self
+                    .active_branch_snapshot()
+                    .filter(|snap| snap.worktree() == target)
+                    .is_some_and(|snap| {
+                        snap.branches().iter().any(|b| {
+                            b.reference.as_os_str() == target_ref
+                                && b.worktree_path
+                                    .as_ref()
+                                    .is_none_or(|wp| wp == &snap.worktree().root)
+                        })
+                    });
+                can_switch.then(|| target_ref.to_os_string())
+            }
+            _ => None,
+        });
         let confirm_button = if is_force_push {
             danger_button("confirm-git-review", kind.confirm_label(), ready).when(ready, |button| {
+                button.on_click(
+                    cx.listener(|view, _, window, cx| view.confirm_git_review(window, cx)),
+                )
+            })
+        } else if diverged_switch_ref.is_some() {
+            text_button(
+                "confirm-git-review",
+                tr("仍尝试快进", "Try Fast-Forward"),
+                ready,
+            )
+            .when(ready, |button| {
                 button.on_click(
                     cx.listener(|view, _, window, cx| view.confirm_git_review(window, cx)),
                 )
@@ -1055,6 +1304,19 @@ impl DesktopView {
                 },
             )
         };
+        let checkout_and_pull_btn = diverged_switch_ref.map(|switch_ref| {
+            command_button(
+                "checkout-and-pull-review",
+                tr("检出并拉取", "Checkout & Pull"),
+                true,
+                ready,
+            )
+            .when(ready, |button| {
+                button.on_click(cx.listener(move |view, _, window, cx| {
+                    view.checkout_and_pull_review_branch(switch_ref.clone(), window, cx);
+                }))
+            })
+        });
         div()
             .flex()
             .flex_col()
@@ -1085,7 +1347,8 @@ impl DesktopView {
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
-                    .child(confirm_button),
+                    .child(confirm_button)
+                    .children(checkout_and_pull_btn),
             )
     }
 
@@ -1096,15 +1359,32 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let pull = preview.kind() == RemoteOperation::Pull;
-        let upstream = self
-            .workspace
-            .repo(preview.worktree().id)
-            .and_then(|repo| repo.upstream.as_deref())
-            .unwrap_or(tr("未设置上游", "No upstream"));
+        let is_current = preview.is_current_branch();
         let remote = if preview.remote() == "." {
             tr("当前仓库（.）", "Local repository (.)").into()
         } else {
             preview.remote().to_string_lossy().into_owned()
+        };
+        let local_name = preview.branch_ref().to_string_lossy();
+        let local_name = local_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(&local_name)
+            .to_owned();
+        let remote_short = preview.remote_ref().to_string_lossy();
+        let remote_name = format!(
+            "{remote}/{}",
+            remote_short
+                .strip_prefix("refs/heads/")
+                .unwrap_or(&remote_short)
+        );
+        let upstream = if is_current {
+            self.workspace
+                .repo(preview.worktree().id)
+                .and_then(|repo| repo.upstream.as_deref())
+                .unwrap_or(tr("未设置上游", "No upstream"))
+                .to_owned()
+        } else {
+            remote_name.clone()
         };
         let technical = div()
             .flex()
@@ -1115,14 +1395,11 @@ impl DesktopView {
                 preview.branch_ref().to_string_lossy().into_owned(),
             ))
             .child(review_detail(
-                tr("当前提交", "HEAD"),
+                tr("分支提交", "Tip"),
                 preview.head_oid().to_owned(),
             ))
             .when(!pull, |body| {
-                body.child(review_detail(
-                    tr("比较上游", "Upstream"),
-                    upstream.to_owned(),
-                ))
+                body.child(review_detail(tr("比较上游", "Upstream"), upstream.clone()))
             })
             .child(review_detail(
                 if pull {
@@ -1147,17 +1424,6 @@ impl DesktopView {
                 )
             }));
 
-        let local_name = preview.branch_ref().to_string_lossy();
-        let local_name = local_name
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&local_name);
-        let remote_name = preview.remote_ref().to_string_lossy();
-        let remote_name = format!(
-            "{remote}/{}",
-            remote_name
-                .strip_prefix("refs/heads/")
-                .unwrap_or(&remote_name)
-        );
         let endpoint = |label: &'static str, name: &str| {
             div()
                 .min_w_0()
@@ -1182,18 +1448,31 @@ impl DesktopView {
                         .font_weight(FontWeight::SEMIBOLD),
                 )
         };
-        let local = endpoint(tr("本地分支", "Local branch"), local_name);
+        let local_label = if is_current {
+            tr("本地分支（当前）", "Local branch (Current)")
+        } else {
+            tr("本地分支（非当前）", "Local branch (Non-current)")
+        };
+        let local = endpoint(local_label, &local_name);
         let dest = endpoint(tr("远端分支", "Remote branch"), &remote_name);
         let (from, to) = if pull { (dest, local) } else { (local, dest) };
-        let mut body = div().flex().flex_col().gap(px(9.)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(from)
-                .child("→")
-                .child(to),
-        );
+        let quick_switcher = (!matches!(dialog_kind, ReviewDialog::Push { up_to: Some(_), .. }))
+            .then(|| self.remote_branch_quick_switcher(preview, cx))
+            .flatten();
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(px(9.))
+            .children(quick_switcher)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(from)
+                    .child("→")
+                    .child(to),
+            );
         if matches!(dialog_kind, ReviewDialog::Push { up_to: None, .. }) {
             if let Some(rows) = preview.outgoing() {
                 let summary = match (is_zh(), rows.len()) {
@@ -1254,92 +1533,160 @@ impl DesktopView {
             )
             .when(self.remote_details_expanded, |d| d.child(technical));
         match dialog_kind {
-            ReviewDialog::Pull { strategy } => {
-                let current = *strategy;
-                let strategies = [
-                    PullStrategy::FastForwardOnly,
-                    PullStrategy::Merge,
-                    PullStrategy::Rebase,
-                ];
-                body = body.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .mt(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme().muted))
-                                .child(tr("更新策略（Pull Strategy）", "Pull Strategy")),
-                        )
-                        .child(div().flex().gap(px(6.)).children(
-                            strategies.into_iter().enumerate().map(|(idx, item)| {
-                                let selected = current == item;
+            ReviewDialog::Pull { strategy, .. } => {
+                if !is_current {
+                    let banner = if preview.is_known_diverged() {
+                        div()
+                            .mt(px(2.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme().warn_border))
+                            .bg(rgb(theme().warn_bg))
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme().warning))
+                            .child(if is_zh() {
+                                format!(
+                                    "本地分支 {local_name} 与上游已分叉，无法在不检出时快进更新；点击下方「检出并拉取」将先切换到 {local_name} 再选择合并或变基。"
+                                )
+                            } else {
+                                format!(
+                                    "Local branch {local_name} has diverged from upstream and cannot fast-forward without checkout. Click \"Checkout & Pull\" below to switch to {local_name} and choose Merge or Rebase."
+                                )
+                            })
+                    } else {
+                        div()
+                            .mt(px(2.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme().border))
+                            .bg(rgb(theme().sidebar_bg))
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme().muted))
+                            .child(if is_zh() {
+                                format!(
+                                    "无工作区快进（--ff-only）：直接快进更新本地分支 {local_name}，当前检出分支与工作区文件保持不变。"
+                                )
+                            } else {
+                                format!(
+                                    "Worktree-free fast-forward (--ff-only): updates {local_name} directly while keeping the current HEAD and working tree untouched."
+                                )
+                            })
+                    };
+                    body = body.child(banner);
+                } else {
+                    let current = *strategy;
+                    let strategies = [
+                        PullStrategy::FastForwardOnly,
+                        PullStrategy::Merge,
+                        PullStrategy::Rebase,
+                    ];
+                    body = body.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .mt(px(4.))
+                            .child(
                                 div()
-                                    .id(("pull-strategy", idx))
-                                    .role(Role::Button)
-                                    .aria_selected(selected)
-                                    .tab_index(0)
-                                    .flex_1()
-                                    .px(px(10.))
-                                    .py(px(6.))
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(rgb(if selected {
-                                        theme().accent_border
-                                    } else {
-                                        theme().border
-                                    }))
-                                    .bg(rgb(if selected {
-                                        theme().accent_bg
-                                    } else {
-                                        theme().card
-                                    }))
-                                    .text_color(rgb(if selected {
-                                        theme().link
-                                    } else {
-                                        theme().text
-                                    }))
                                     .text_size(px(12.))
-                                    .font_weight(if selected {
-                                        FontWeight::MEDIUM
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .hover(|s| {
-                                        s.bg(rgb(if selected {
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme().muted))
+                                    .child(tr("更新策略（Pull Strategy）", "Pull Strategy")),
+                            )
+                            .child(div().flex().gap(px(6.)).children(
+                                strategies.into_iter().enumerate().map(|(idx, item)| {
+                                    let selected = current == item;
+                                    div()
+                                        .id(("pull-strategy", idx))
+                                        .role(Role::Button)
+                                        .aria_selected(selected)
+                                        .tab_index(0)
+                                        .flex_1()
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(if selected {
+                                            theme().accent_border
+                                        } else {
+                                            theme().border
+                                        }))
+                                        .bg(rgb(if selected {
                                             theme().accent_bg
                                         } else {
-                                            theme().hover
+                                            theme().card
                                         }))
-                                    })
-                                    .child(item.label())
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if let Some(Overlay::Dialog(Dialog::GitReview {
-                                            kind: ReviewDialog::Pull { strategy },
-                                            ..
-                                        })) = &mut view.overlay
-                                        {
-                                            *strategy = item;
-                                            cx.notify();
-                                        }
-                                    }))
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(theme().subtle))
-                                .child(current.description()),
-                        ),
-                );
+                                        .text_color(rgb(if selected {
+                                            theme().link
+                                        } else {
+                                            theme().text
+                                        }))
+                                        .text_size(px(12.))
+                                        .font_weight(if selected {
+                                            FontWeight::MEDIUM
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .hover(|s| {
+                                            s.bg(rgb(if selected {
+                                                theme().accent_bg
+                                            } else {
+                                                theme().hover
+                                            }))
+                                        })
+                                        .child(item.label())
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            if let Some(Overlay::Dialog(Dialog::GitReview {
+                                                kind: ReviewDialog::Pull { strategy, .. },
+                                                ..
+                                            })) = &mut view.overlay
+                                            {
+                                                *strategy = item;
+                                                cx.notify();
+                                            }
+                                        }))
+                                }),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme().subtle))
+                                    .child(current.description()),
+                            ),
+                    );
+                }
             }
             ReviewDialog::Push {
                 force_with_lease,
                 up_to,
+                ..
             } => {
+                if !is_current {
+                    body = body.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme().border))
+                            .bg(rgb(theme().sidebar_bg))
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme().muted))
+                            .child(if is_zh() {
+                                format!(
+                                    "直接推送非当前本地分支 {local_name}，不会切换当前工作区。"
+                                )
+                            } else {
+                                format!(
+                                    "Pushing non-current branch {local_name} directly without switching the working tree."
+                                )
+                            }),
+                    );
+                }
                 let force = *force_with_lease;
                 if let Some((oid, subject)) = up_to {
                     body = body.child(
@@ -1420,6 +1767,140 @@ impl DesktopView {
             ReviewDialog::Commit { .. } => {}
         }
         body
+    }
+
+    fn remote_branch_quick_switcher(
+        &self,
+        preview: &RemotePreview,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let snapshot = self
+            .active_branch_snapshot()
+            .filter(|snap| snap.worktree() == preview.worktree())?;
+        let is_pull = preview.kind() == RemoteOperation::Pull;
+        let current_head = snapshot.branch_ref();
+        let active_preview_ref = preview.branch_ref();
+        let selected_tree_ref = self
+            .branches_ui
+            .selected_key
+            .as_deref()
+            .and_then(|k| k.strip_prefix("ref:"));
+        let filtered_ref = self.workspace.branch_filter.as_deref();
+        let root = &snapshot.worktree().root;
+
+        let mut candidates: Vec<&LocalBranch> = snapshot
+            .branches()
+            .iter()
+            .filter(|branch| {
+                let is_active_preview = branch.reference.as_os_str() == active_preview_ref;
+                if is_active_preview {
+                    return true;
+                }
+                if is_pull {
+                    let is_head = current_head == Some(branch.reference.as_os_str());
+                    let occupied_elsewhere = branch
+                        .worktree_path
+                        .as_ref()
+                        .is_some_and(|path| path != root);
+                    branch.upstream.is_some()
+                        && !branch.upstream_gone
+                        && (is_head || !occupied_elsewhere)
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if candidates.len() < 2 {
+            return None;
+        }
+        candidates.sort_by_key(|branch| {
+            let r = branch.reference.as_os_str();
+            let is_head = current_head == Some(r);
+            let is_preview = r == active_preview_ref;
+            let ref_lossy = branch.reference.to_string_lossy();
+            let is_context = selected_tree_ref == Some(ref_lossy.as_ref())
+                || filtered_ref == Some(ref_lossy.as_ref());
+            let metric = if is_pull { branch.behind } else { branch.ahead };
+            (
+                !is_head,
+                !is_preview,
+                !is_context,
+                std::cmp::Reverse(metric),
+                branch.name.clone(),
+            )
+        });
+        candidates.truncate(4);
+        if candidates.len() < 2 {
+            return None;
+        }
+
+        Some(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme().muted))
+                        .child(tr("目标分支", "Target Branch")),
+                )
+                .children(candidates.into_iter().enumerate().map(|(idx, branch)| {
+                    let is_head = current_head == Some(branch.reference.as_os_str());
+                    let is_selected = branch.reference.as_os_str() == active_preview_ref;
+                    let short = branch.name.to_string_lossy().into_owned();
+                    let count = if is_pull { branch.behind } else { branch.ahead };
+                    let suffix = match (is_head, count > 0, is_pull) {
+                        (true, true, true) => format!(" ({} · ↓{count})", tr("当前", "Current")),
+                        (true, true, false) => format!(" ({} · ↑{count})", tr("当前", "Current")),
+                        (true, false, _) => format!(" ({})", tr("当前", "Current")),
+                        (false, true, true) => format!(" ↓{count}"),
+                        (false, true, false) => format!(" ↑{count}"),
+                        (false, false, _) => String::new(),
+                    };
+                    let next_ref = (!is_head).then(|| branch.reference.clone());
+                    div()
+                        .id(("remote-branch-pill", idx))
+                        .role(Role::Button)
+                        .aria_selected(is_selected)
+                        .tab_index(0)
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(if is_selected {
+                            theme().accent_border
+                        } else {
+                            theme().border
+                        }))
+                        .bg(rgb(if is_selected {
+                            theme().accent_bg
+                        } else {
+                            theme().sidebar_bg
+                        }))
+                        .text_size(px(11.5))
+                        .font_weight(if is_selected {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if is_selected {
+                            theme().link
+                        } else {
+                            theme().text
+                        }))
+                        .when(!is_selected, |el| {
+                            el.cursor_pointer()
+                                .hover(|s| s.bg(rgb(theme().hover)))
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.switch_remote_review_branch(next_ref.clone(), window, cx);
+                                }))
+                        })
+                        .child(format!("{short}{suffix}"))
+                })),
+        )
     }
 
     pub(super) fn review_buttons(

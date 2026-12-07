@@ -79,6 +79,7 @@ pub enum DailyAction {
     PrepareRemote {
         target: WorktreeTarget,
         kind: RemoteOperation,
+        branch_ref: Option<OsString>,
     },
     Confirm(u64),
     ConfirmRemote {
@@ -167,6 +168,8 @@ pub(super) enum Effect {
     Changed(String),
     Conflicted(String),
     Pulled {
+        branch_name: String,
+        is_current_branch: bool,
         head: Result<String, String>,
         conflict: Option<PullStrategy>,
         fetched: Option<FetchOutcome>,
@@ -691,14 +694,24 @@ impl Workspace {
                     })
                 });
             }
-            DailyAction::PrepareRemote { target, kind } => {
+            DailyAction::PrepareRemote {
+                target,
+                kind,
+                branch_ref,
+            } => {
                 if !self.valid_target(&target) {
                     return;
                 }
                 self.prepare_review(move || {
-                    let preview = match kind {
-                        RemoteOperation::Pull => branch_ops::preview_pull(&target),
-                        RemoteOperation::Push => branch_ops::preview_push(&target),
+                    let preview = match (kind, branch_ref.as_deref()) {
+                        (RemoteOperation::Pull, None) => branch_ops::preview_pull(&target),
+                        (RemoteOperation::Pull, Some(branch_ref)) => {
+                            branch_ops::preview_pull_branch(&target, branch_ref)
+                        }
+                        (RemoteOperation::Push, None) => branch_ops::preview_push(&target),
+                        (RemoteOperation::Push, Some(branch_ref)) => {
+                            branch_ops::preview_push_branch(&target, branch_ref)
+                        }
                     }?;
                     Ok(ReviewKind::Remote(Arc::new(preview)))
                 });
@@ -794,6 +807,17 @@ impl Workspace {
                 );
             }
             ReviewKind::Remote(preview) => {
+                let is_current_branch = preview.is_current_branch();
+                let local_short = preview
+                    .branch_ref()
+                    .to_string_lossy()
+                    .trim_start_matches("refs/heads/")
+                    .to_owned();
+                let pull = if !is_current_branch && preview.kind() == RemoteOperation::Pull {
+                    PullStrategy::FastForwardOnly
+                } else {
+                    pull
+                };
                 let remote_name = preview.remote().to_string_lossy();
                 let short_ref = preview
                     .remote_ref()
@@ -808,18 +832,24 @@ impl Workspace {
                 let (kind, label) = match preview.kind() {
                     RemoteOperation::Pull => (
                         WriteKind::Pull,
-                        if crate::i18n::is_zh() {
-                            format!("正在拉取 {target_desc}")
-                        } else {
-                            format!("Pulling {target_desc}")
+                        match (is_current_branch, crate::i18n::is_zh()) {
+                            (true, true) => format!("正在拉取 {target_desc}"),
+                            (true, false) => format!("Pulling {target_desc}"),
+                            (false, true) => {
+                                format!("正在快进拉取 {local_short} ← {target_desc}")
+                            }
+                            (false, false) => {
+                                format!("Fast-forwarding {local_short} ← {target_desc}")
+                            }
                         },
                     ),
                     RemoteOperation::Push => (
                         WriteKind::Push,
-                        if crate::i18n::is_zh() {
-                            format!("正在推送至 {target_desc}")
-                        } else {
-                            format!("Pushing to {target_desc}")
+                        match (is_current_branch, crate::i18n::is_zh()) {
+                            (true, true) => format!("正在推送至 {target_desc}"),
+                            (true, false) => format!("Pushing to {target_desc}"),
+                            (false, true) => format!("正在推送 {local_short} → {target_desc}"),
+                            (false, false) => format!("Pushing {local_short} → {target_desc}"),
                         },
                     ),
                 };
@@ -833,6 +863,8 @@ impl Workspace {
                         };
                         match branch_ops::run_remote_with_progress(&preview, pull, &push, &mut cb) {
                             Ok(RemoteOutcome::Pulled { head_oid, fetched }) => Ok(Effect::Pulled {
+                                branch_name: local_short.clone(),
+                                is_current_branch,
                                 head: Ok(head_oid),
                                 conflict: None,
                                 fetched,
@@ -840,6 +872,8 @@ impl Workspace {
                             }),
                             Ok(RemoteOutcome::PulledWithConflict { strategy, fetched }) => {
                                 Ok(Effect::Pulled {
+                                    branch_name: local_short.clone(),
+                                    is_current_branch,
                                     head: Ok(String::new()),
                                     conflict: Some(strategy),
                                     fetched,
@@ -857,13 +891,24 @@ impl Workspace {
                                     .as_deref()
                                     .map(|oid| format!("，上界 {}", short_oid(oid)))
                                     .unwrap_or_default();
-                                Ok(Effect::Changed(format!(
-                                    "已推送{mode}到 {} 的 {}{suffix}",
-                                    preview.remote().to_string_lossy(),
-                                    preview.remote_ref().to_string_lossy()
-                                )))
+                                let text = if is_current_branch {
+                                    format!(
+                                        "已推送{mode}到 {} 的 {}{suffix}",
+                                        preview.remote().to_string_lossy(),
+                                        preview.remote_ref().to_string_lossy()
+                                    )
+                                } else {
+                                    format!(
+                                        "已推送分支 {local_short}{mode} 到 {} 的 {}{suffix}",
+                                        preview.remote().to_string_lossy(),
+                                        preview.remote_ref().to_string_lossy()
+                                    )
+                                };
+                                Ok(Effect::Changed(text))
                             }
                             Err(error) if error.fetched.is_some() => Ok(Effect::Pulled {
+                                branch_name: local_short.clone(),
+                                is_current_branch,
                                 head: Err(error.message),
                                 conflict: None,
                                 fetched: error.fetched,
@@ -975,6 +1020,8 @@ impl Workspace {
         let mut pulled = None;
         let feedback = result.and_then(|effect| match effect {
             Effect::Pulled {
+                branch_name,
+                is_current_branch,
                 head,
                 conflict,
                 fetched,
@@ -989,7 +1036,23 @@ impl Workspace {
                     Some(PullStrategy::Rebase) => {
                         Ok("Pull 变基遇到冲突，请在顶部横幅解决冲突后继续或中止".to_owned())
                     }
-                    _ => head.map(|oid| format!("Pull 完成，当前 HEAD {}", short_oid(&oid))),
+                    _ => head.map(|oid| {
+                        let short = short_oid(&oid);
+                        match (is_current_branch, crate::i18n::is_zh()) {
+                            (true, true) => {
+                                format!("Pull 完成（{branch_name}），当前 HEAD {short}")
+                            }
+                            (true, false) => format!("Pulled {branch_name}, HEAD {short}"),
+                            (false, true) => {
+                                format!(
+                                    "已快进更新分支 {branch_name} 至 {short}（当前工作区未切换）"
+                                )
+                            }
+                            (false, false) => format!(
+                                "Fast-forwarded {branch_name} to {short} (working tree unchanged)"
+                            ),
+                        }
+                    }),
                 }
             }
             Effect::Conflicted(text) => {

@@ -838,6 +838,7 @@ impl DesktopView {
                     kind: ReviewDialog::Push {
                         force_with_lease: false,
                         up_to: None,
+                        branch_ref: None,
                     },
                     target: pending_target.clone(),
                 }));
@@ -845,7 +846,35 @@ impl DesktopView {
                     .dispatch(Action::Daily(DailyAction::PrepareRemote {
                         target: pending_target,
                         kind: RemoteOperation::Push,
+                        branch_ref: None,
                     }));
+            }
+        }
+        if let Some((pending_target, expected_ref)) = self.pending_pull_after_switch.clone() {
+            let stale_or_failed = self.active_worktree() != Some(&pending_target)
+                || self.workspace.daily.error.is_some();
+            if stale_or_failed {
+                self.pending_pull_after_switch = None;
+            } else if !self.workspace.writing(pending_target.id)
+                && let Some(snap) = self.active_branch_snapshot()
+            {
+                self.pending_pull_after_switch = None;
+                if self.overlay.is_none() && snap.branch_ref() == Some(expected_ref.as_os_str()) {
+                    self.remote_details_expanded = false;
+                    self.overlay = Some(Overlay::Dialog(Dialog::GitReview {
+                        kind: ReviewDialog::Pull {
+                            strategy: self.default_pull_strategy,
+                            branch_ref: None,
+                        },
+                        target: pending_target.clone(),
+                    }));
+                    self.workspace
+                        .dispatch(Action::Daily(DailyAction::PrepareRemote {
+                            target: pending_target,
+                            kind: RemoteOperation::Pull,
+                            branch_ref: None,
+                        }));
+                }
             }
         }
         if self.workspace.panel == Panel::Commit

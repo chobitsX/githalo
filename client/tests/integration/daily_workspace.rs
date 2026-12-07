@@ -147,7 +147,11 @@ impl Case {
     }
     fn remote_review(&mut self, id: WorktreeId, kind: RemoteOperation) -> u64 {
         let target = self.ws.repo(id).unwrap().target.clone();
-        self.action(DailyAction::PrepareRemote { target, kind });
+        self.action(DailyAction::PrepareRemote {
+            target,
+            kind,
+            branch_ref: None,
+        });
         self.wait(|w| !w.daily.preparing);
         self.ws.daily.review.as_ref().expect("remote review").id
     }

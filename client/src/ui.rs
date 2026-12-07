@@ -46,6 +46,7 @@ mod updater_ui;
 mod worktrees;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -337,6 +338,7 @@ pub struct DesktopView {
     pub(super) multi_commit_details_height: Pixels,
     pub(super) multi_commit_details_drag: Option<(Pixels, Pixels)>,
     pub(super) pending_push_commit: Option<WorktreeTarget>,
+    pub(super) pending_pull_after_switch: Option<(WorktreeTarget, OsString)>,
     hovered_hint_bar: Entity<HoveredHintBar>,
     allow_window_close: bool,
     pub(super) pending_open_new_branch: bool,
@@ -558,6 +560,7 @@ impl DesktopView {
             multi_commit_details_height: px(220.),
             multi_commit_details_drag: None,
             pending_push_commit: None,
+            pending_pull_after_switch: None,
             hovered_hint_bar,
             allow_window_close: false,
             pending_open_new_branch: false,
@@ -1652,105 +1655,23 @@ impl DesktopView {
                 tr("推送", "Push").to_owned()
             };
 
-            let pull_tip = if pulling {
-                match active_write.and_then(|w| w.progress.as_deref()) {
-                    Some(detail) => format!(
-                        "{} · {detail}",
-                        active_write.map_or("", |w| w.label.as_str())
-                    ),
-                    None => active_write.map(|w| w.label.clone()).unwrap_or_else(|| {
-                        tr("正在拉取远端更新…", "Pulling from remote…").to_owned()
-                    }),
-                }
-            } else if behind > 0 && historical {
-                if i18n::is_zh() {
-                    format!(
-                        "拉取当前分支 ({shortcut}T) · 上次缓存 {behind} 个待拉取",
-                        shortcut = primary_key!()
-                    )
-                } else {
-                    format!(
-                        "Pull Current Branch ({shortcut}T) · {behind} to pull (cached)",
-                        shortcut = primary_key!()
-                    )
-                }
-            } else if behind > 0 {
-                if i18n::is_zh() {
-                    format!(
-                        "拉取当前分支 ({shortcut}T) · {behind} 个待拉取",
-                        shortcut = primary_key!()
-                    )
-                } else {
-                    format!(
-                        "Pull Current Branch ({shortcut}T) · {behind} to pull",
-                        shortcut = primary_key!()
-                    )
-                }
-            } else if sync_counts.is_some() && !historical {
-                tr(
-                    concat!("拉取当前分支 (", primary_key!(), "T) · 已与上游同步"),
-                    concat!("Pull Current Branch (", primary_key!(), "T) · Up to date"),
-                )
-                .to_owned()
-            } else {
-                tr(
-                    concat!("拉取当前分支 (", primary_key!(), "T)"),
-                    concat!("Pull Current Branch (", primary_key!(), "T)"),
-                )
-                .to_owned()
-            };
+            let pull_tip = format_remote_action_tip(
+                RemoteOperation::Pull,
+                active_branch,
+                active_write.filter(|_| pulling),
+                behind,
+                sync_counts.is_some(),
+                historical,
+            );
 
-            let push_tip = if pushing {
-                match active_write.and_then(|w| w.progress.as_deref()) {
-                    Some(detail) => format!(
-                        "{} · {detail}",
-                        active_write.map_or("", |w| w.label.as_str())
-                    ),
-                    None => active_write
-                        .map(|w| w.label.clone())
-                        .unwrap_or_else(|| tr("正在推送至远端…", "Pushing to remote…").to_owned()),
-                }
-            } else if ahead > 0 && historical {
-                if i18n::is_zh() {
-                    format!(
-                        "推送当前分支 ({shortcut}K) · 上次缓存 {ahead} 个待推送",
-                        shortcut = primary_key!(shift)
-                    )
-                } else {
-                    format!(
-                        "Push Current Branch ({shortcut}K) · {ahead} to push (cached)",
-                        shortcut = primary_key!(shift)
-                    )
-                }
-            } else if ahead > 0 {
-                if i18n::is_zh() {
-                    format!(
-                        "推送当前分支 ({shortcut}K) · {ahead} 个待推送",
-                        shortcut = primary_key!(shift)
-                    )
-                } else {
-                    format!(
-                        "Push Current Branch ({shortcut}K) · {ahead} to push",
-                        shortcut = primary_key!(shift)
-                    )
-                }
-            } else if sync_counts.is_some() && !historical {
-                tr(
-                    concat!("推送当前分支 (", primary_key!(shift), "K) · 暂无待推送提交"),
-                    concat!(
-                        "Push Current Branch (",
-                        primary_key!(shift),
-                        "K) · Nothing to push"
-                    ),
-                )
-                .to_owned()
-            } else {
-                tr(
-                    concat!("推送当前分支 (", primary_key!(shift), "K)"),
-                    concat!("Push Current Branch (", primary_key!(shift), "K)"),
-                )
-                .to_owned()
-            };
+            let push_tip = format_remote_action_tip(
+                RemoteOperation::Push,
+                active_branch,
+                active_write.filter(|_| pushing),
+                ahead,
+                sync_counts.is_some(),
+                historical,
+            );
 
             let pull_icon_tint = if pulling {
                 Some(theme().link)
@@ -2812,6 +2733,69 @@ fn format_sync_badge_count(count: u64) -> Option<String> {
         0 => None,
         1..=999 => Some(count.to_string()),
         _ => Some("999+".to_owned()),
+    }
+}
+
+fn format_remote_action_tip(
+    op: RemoteOperation,
+    active_branch: Option<&str>,
+    active_write: Option<&githalo::workspace::ActiveWrite>,
+    count: u64,
+    has_sync_counts: bool,
+    historical: bool,
+) -> String {
+    if let Some(write) = active_write {
+        return match write.progress.as_deref() {
+            Some(detail) => format!("{} · {detail}", write.label),
+            None => write.label.clone(),
+        };
+    }
+    let zh = i18n::is_zh();
+    let branch_suffix = active_branch
+        .filter(|b| !b.is_empty() && *b != "—")
+        .map(|b| format!(" {b}"))
+        .unwrap_or_default();
+    let (base_zh, base_en, shortcut, count_zh, count_en, synced_zh, synced_en) = match op {
+        RemoteOperation::Pull => (
+            "拉取当前分支",
+            "Pull Current Branch",
+            concat!(primary_key!(), "T"),
+            "待拉取",
+            "to pull",
+            "已与上游同步",
+            "Up to date",
+        ),
+        RemoteOperation::Push => (
+            "推送当前分支",
+            "Push Current Branch",
+            concat!(primary_key!(shift), "K"),
+            "待推送",
+            "to push",
+            "暂无待推送提交",
+            "Nothing to push",
+        ),
+    };
+    let head = if zh {
+        format!("{base_zh}{branch_suffix} ({shortcut})")
+    } else {
+        format!("{base_en}{branch_suffix} ({shortcut})")
+    };
+    if count > 0 && historical {
+        if zh {
+            format!("{head} · 上次缓存 {count} 个{count_zh}")
+        } else {
+            format!("{head} · {count} {count_en} (cached)")
+        }
+    } else if count > 0 {
+        if zh {
+            format!("{head} · {count} 个{count_zh}")
+        } else {
+            format!("{head} · {count} {count_en}")
+        }
+    } else if has_sync_counts && !historical {
+        format!("{head} · {}", if zh { synced_zh } else { synced_en })
+    } else {
+        head
     }
 }
 

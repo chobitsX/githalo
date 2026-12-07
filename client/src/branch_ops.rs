@@ -14,8 +14,8 @@ mod remote;
 
 pub use remote::{
     PullStrategy, PushOptions, RemoteFailure, RemoteOperation, RemoteOutcome, RemotePreview,
-    RemoteProgress, preview_pull, preview_push, run_remote, run_remote_with_options,
-    run_remote_with_progress,
+    RemoteProgress, preview_pull, preview_pull_branch, preview_push, preview_push_branch,
+    run_remote, run_remote_with_options, run_remote_with_progress,
 };
 
 const HEADS: &[u8] = b"refs/heads/";
@@ -86,6 +86,9 @@ pub struct LocalBranch {
     pub reference: OsString,
     pub oid: String,
     pub upstream: Option<OsString>,
+    pub ahead: usize,
+    pub behind: usize,
+    pub upstream_gone: bool,
     pub worktree_path: Option<PathBuf>,
 }
 
@@ -147,10 +150,10 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
     let state = WorktreeState::read(target)?;
     let remotes = configured_remotes(&state);
     let output = checked(
-        state.command().args([
+        state.command().env("LC_ALL", "C").args([
             "for-each-ref",
             "--sort=refname",
-            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(upstream)%00%(worktreepath)%00",
+            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(upstream)%00%(upstream:track,nobracket)%00%(worktreepath)%00",
             "--",
             "refs/heads/",
             "refs/remotes/",
@@ -175,6 +178,7 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
         let peeled_raw = next()?;
         let symref = next()?;
         let upstream = next()?;
+        let upstream_track = next()?;
         let worktree_path = next()?;
         remaining = remaining
             .strip_prefix(b"\n")
@@ -186,11 +190,15 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
         }
 
         if let Some(local_name) = reference.strip_prefix(HEADS) {
+            let (ahead, behind, upstream_gone) = parse_upstream_track(upstream_track);
             branches.push(LocalBranch {
                 name: os_string(local_name)?,
                 reference: os_string(reference)?,
                 oid: object_id(oid_raw)?,
                 upstream: optional_os(upstream)?,
+                ahead,
+                behind,
+                upstream_gone,
                 worktree_path: optional_os(worktree_path)?
                     .map(PathBuf::from)
                     .map(|path| path.canonicalize().unwrap_or(path)),
@@ -631,6 +639,31 @@ fn optional_os(bytes: &[u8]) -> Result<Option<OsString>, String> {
     (!bytes.is_empty()).then(|| os_string(bytes)).transpose()
 }
 
+/// 解析 `git for-each-ref` 中 `%(upstream:track,nobracket)`（`LC_ALL=C`）的输出，返回 `(ahead, behind, upstream_gone)`。
+fn parse_upstream_track(raw: &[u8]) -> (usize, usize, bool) {
+    let text = String::from_utf8_lossy(raw);
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return (0, 0, false);
+    }
+    if trimmed == "gone" {
+        return (0, 0, true);
+    }
+    let mut ahead = 0usize;
+    let mut behind = 0usize;
+    let mut gone = false;
+    for part in trimmed.split(',').map(str::trim) {
+        if let Some(n) = part.strip_prefix("ahead ") {
+            ahead = n.trim().parse::<usize>().unwrap_or(0);
+        } else if let Some(n) = part.strip_prefix("behind ") {
+            behind = n.trim().parse::<usize>().unwrap_or(0);
+        } else if part == "gone" {
+            gone = true;
+        }
+    }
+    (ahead, behind, gone)
+}
+
 fn operation_failure(task: &str, output: &Output) -> String {
     let error = failure(task, output);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -639,5 +672,21 @@ fn operation_failure(task: &str, output: &Output) -> String {
         error
     } else {
         format!("{error}\n{stdout}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_upstream_track;
+
+    #[test]
+    fn parses_upstream_track_variants() {
+        assert_eq!(parse_upstream_track(b""), (0, 0, false));
+        assert_eq!(parse_upstream_track(b"   "), (0, 0, false));
+        assert_eq!(parse_upstream_track(b"ahead 3"), (3, 0, false));
+        assert_eq!(parse_upstream_track(b"behind 6"), (0, 6, false));
+        assert_eq!(parse_upstream_track(b"ahead 2, behind 5"), (2, 5, false));
+        assert_eq!(parse_upstream_track(b"gone"), (0, 0, true));
+        assert_eq!(parse_upstream_track(b"ahead abc, unknown"), (0, 0, false));
     }
 }

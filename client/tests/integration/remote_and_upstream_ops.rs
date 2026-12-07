@@ -7,8 +7,8 @@ use std::{
 
 use githalo::{
     branch_ops::{
-        self, PullStrategy, PushOptions, RemoteOutcome, preview_pull, preview_push,
-        run_remote_with_options,
+        self, PullStrategy, PushOptions, RemoteOutcome, preview_pull, preview_pull_branch,
+        preview_push, preview_push_branch, run_remote_with_options,
     },
     merge_ops, rebase_ops,
     worktree::{WorktreeId, WorktreeTarget},
@@ -328,4 +328,191 @@ fn set_and_unset_branch_upstream_and_list_remote_branches() {
             .upstream
             .is_none()
     );
+}
+
+#[test]
+fn read_branches_reports_ahead_behind_and_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_bare, target, local, peer) = setup_remote_and_clones(&dir);
+
+    // 1. Set up remote dev and track it locally, then advance remote dev by 2 commits.
+    git(&peer, &["switch", "-c", "dev"]);
+    commit_file(&peer, "dev1.txt", "1\n", "dev 1");
+    git(&peer, &["push", "-u", "origin", "dev"]);
+    git(&local, &["fetch", "origin"]);
+    git(&local, &["branch", "--track", "dev", "origin/dev"]);
+    commit_file(&peer, "dev2.txt", "2\n", "dev 2");
+    commit_file(&peer, "dev3.txt", "3\n", "dev 3");
+    git(&peer, &["push", "origin", "dev"]);
+
+    // 2. Advance local main by 1 commit so main is ahead 1.
+    commit_file(&local, "local-main.txt", "m\n", "local main ahead");
+
+    // 3. Create tracked branch `gone_branch`, push it, delete on remote, then fetch --prune.
+    git(&local, &["switch", "-c", "gone_branch"]);
+    git(&local, &["push", "-u", "origin", "gone_branch"]);
+    git(&peer, &["push", "origin", ":gone_branch"]);
+    git(&local, &["fetch", "--prune", "origin"]);
+
+    let snap = branch_ops::read_branches(&target).unwrap();
+    let dev = snap
+        .branches()
+        .iter()
+        .find(|b| b.reference == OsStr::new("refs/heads/dev"))
+        .unwrap();
+    assert_eq!(dev.ahead, 0);
+    assert_eq!(dev.behind, 2);
+    assert!(!dev.upstream_gone);
+
+    let main_branch = snap
+        .branches()
+        .iter()
+        .find(|b| b.reference == OsStr::new("refs/heads/main"))
+        .unwrap();
+    assert_eq!(main_branch.ahead, 1);
+    assert_eq!(main_branch.behind, 0);
+    assert!(!main_branch.upstream_gone);
+
+    let gone = snap
+        .branches()
+        .iter()
+        .find(|b| b.reference == OsStr::new("refs/heads/gone_branch"))
+        .unwrap();
+    assert_eq!(gone.ahead, 0);
+    assert_eq!(gone.behind, 0);
+    assert!(gone.upstream_gone);
+}
+
+#[test]
+fn pull_non_current_branch_fast_forwards_without_touching_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_bare, target, local, peer) = setup_remote_and_clones(&dir);
+
+    // Create `dev` on remote and track it locally.
+    git(&peer, &["switch", "-c", "dev"]);
+    commit_file(&peer, "dev.txt", "v1\n", "dev v1");
+    git(&peer, &["push", "-u", "origin", "dev"]);
+    git(&local, &["fetch", "origin"]);
+    git(&local, &["branch", "--track", "dev", "origin/dev"]);
+
+    // Stay on `feature` with uncommitted local edits in the working tree.
+    git(&local, &["switch", "-c", "feature"]);
+    fs::write(local.join("shared.txt"), "base\ndirty-in-feature\n").unwrap();
+
+    // Advance `origin/dev` from peer.
+    let remote_dev_tip = commit_file(&peer, "dev.txt", "v2\n", "dev v2");
+    git(&peer, &["push", "origin", "dev"]);
+
+    let preview = preview_pull_branch(&target, OsStr::new("refs/heads/dev")).unwrap();
+    assert!(!preview.is_current_branch());
+    assert!(!preview.is_known_diverged());
+    assert_eq!(preview.branch_ref(), OsStr::new("refs/heads/dev"));
+
+    let outcome = run_remote_with_options(
+        &preview,
+        PullStrategy::FastForwardOnly,
+        &PushOptions::default(),
+    )
+    .unwrap();
+    match outcome {
+        RemoteOutcome::Pulled { head_oid, fetched } => {
+            assert_eq!(head_oid, remote_dev_tip);
+            assert!(fetched.is_some());
+        }
+        other => panic!("expected Pulled, got {other:?}"),
+    }
+
+    assert_eq!(
+        git(&local, &["rev-parse", "refs/heads/dev"]),
+        remote_dev_tip
+    );
+    assert_eq!(
+        git(&local, &["rev-parse", "refs/remotes/origin/dev"]),
+        remote_dev_tip
+    );
+    assert_eq!(git(&local, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
+    assert_eq!(
+        fs::read_to_string(local.join("shared.txt")).unwrap(),
+        "base\ndirty-in-feature\n"
+    );
+}
+
+#[test]
+fn pull_non_current_branch_rejects_diverged_non_ff_and_occupied_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_bare, target, local, peer) = setup_remote_and_clones(&dir);
+
+    // Prepare diverged `dev` while HEAD is on `feature`.
+    git(&peer, &["switch", "-c", "dev"]);
+    commit_file(&peer, "dev.txt", "base\n", "dev base");
+    git(&peer, &["push", "-u", "origin", "dev"]);
+    git(&local, &["fetch", "origin"]);
+    git(&local, &["switch", "-c", "dev", "origin/dev"]);
+    commit_file(&local, "local-dev.txt", "local\n", "local dev commit");
+    git(&local, &["switch", "-c", "feature", "origin/main"]);
+
+    commit_file(&peer, "remote-dev.txt", "remote\n", "remote dev commit");
+    git(&peer, &["push", "origin", "dev"]);
+    git(&local, &["fetch", "origin"]);
+
+    let preview = preview_pull_branch(&target, OsStr::new("refs/heads/dev")).unwrap();
+    assert!(!preview.is_current_branch());
+    assert!(preview.is_known_diverged());
+
+    let merge_err = run_remote_with_options(&preview, PullStrategy::Merge, &PushOptions::default())
+        .unwrap_err();
+    assert!(merge_err.message.contains("仅支持快进更新"));
+
+    let ff_err = run_remote_with_options(
+        &preview,
+        PullStrategy::FastForwardOnly,
+        &PushOptions::default(),
+    )
+    .unwrap_err();
+    assert!(ff_err.message.contains("已分叉"));
+
+    // Branch checked out in another linked worktree cannot be pulled from the main worktree.
+    let wt_dir = dir.path().join("wt-branch");
+    let wt_out = git_cmd(&local)
+        .args(["worktree", "add", "--quiet", "-b", "wt-branch"])
+        .arg(githalo::platform::git_path(&wt_dir))
+        .arg("origin/main")
+        .output()
+        .unwrap();
+    assert!(
+        wt_out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+    let wt_err = preview_pull_branch(&target, OsStr::new("refs/heads/wt-branch")).unwrap_err();
+    assert!(wt_err.contains("工作树"));
+    assert!(wt_err.contains("检出"));
+}
+
+#[test]
+fn push_non_current_branch_succeeds_without_checkout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (bare, target, local, _peer) = setup_remote_and_clones(&dir);
+
+    git(&local, &["switch", "-c", "dev"]);
+    git(&local, &["push", "-u", "origin", "dev"]);
+    let dev_new_tip = commit_file(&local, "dev-local.txt", "hello\n", "dev outgoing");
+    git(&local, &["switch", "-c", "feature", "origin/main"]);
+
+    let preview = preview_push_branch(&target, OsStr::new("refs/heads/dev")).unwrap();
+    assert!(!preview.is_current_branch());
+    assert_eq!(preview.branch_ref(), OsStr::new("refs/heads/dev"));
+    let outgoing = preview.outgoing().unwrap();
+    assert_eq!(outgoing.len(), 1);
+    assert_eq!(outgoing[0].0, dev_new_tip);
+
+    let outcome = run_remote_with_options(
+        &preview,
+        PullStrategy::FastForwardOnly,
+        &PushOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(outcome, RemoteOutcome::Pushed);
+    assert_eq!(git(&bare, &["rev-parse", "refs/heads/dev"]), dev_new_tip);
+    assert_eq!(git(&local, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
 }

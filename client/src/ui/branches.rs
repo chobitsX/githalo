@@ -106,6 +106,9 @@ pub(super) enum BranchMenuTarget {
         name: String,
         oid: String,
         upstream: Option<String>,
+        ahead: usize,
+        behind: usize,
+        upstream_gone: bool,
         is_current: bool,
         occupied: bool,
     },
@@ -188,6 +191,9 @@ pub(super) enum BranchTreeRow {
         ref_str: String,
         oid: String,
         upstream: Option<String>,
+        ahead: usize,
+        behind: usize,
+        upstream_gone: bool,
         is_current: bool,
         is_favorite: bool,
         occupied_path: Option<PathBuf>,
@@ -273,6 +279,9 @@ struct LocalEntry {
     ref_str: String,
     oid: String,
     upstream: Option<String>,
+    ahead: usize,
+    behind: usize,
+    upstream_gone: bool,
     is_current: bool,
     is_favorite: bool,
     occupied_path: Option<PathBuf>,
@@ -382,6 +391,9 @@ pub(super) fn build_branch_tree_rows(
                 ref_str,
                 oid: branch.oid.clone(),
                 upstream,
+                ahead: branch.ahead,
+                behind: branch.behind,
+                upstream_gone: branch.upstream_gone,
                 is_current,
                 is_favorite,
                 occupied_path,
@@ -571,6 +583,9 @@ fn flatten_local_dir(
             ref_str: item.ref_str.clone(),
             oid: item.oid.clone(),
             upstream: item.upstream.clone(),
+            ahead: item.ahead,
+            behind: item.behind,
+            upstream_gone: item.upstream_gone,
             is_current: item.is_current,
             is_favorite: item.is_favorite,
             occupied_path: item.occupied_path.clone(),
@@ -601,6 +616,9 @@ fn flatten_local_dir(
             ref_str: item.ref_str.clone(),
             oid: item.oid.clone(),
             upstream: item.upstream.clone(),
+            ahead: item.ahead,
+            behind: item.behind,
+            upstream_gone: item.upstream_gone,
             is_current: item.is_current,
             is_favorite: item.is_favorite,
             occupied_path: item.occupied_path.clone(),
@@ -1498,6 +1516,7 @@ impl DesktopView {
             let snap_arc = snapshot.cloned();
             let active_filter = self.workspace.branch_filter.clone();
             let selected_key = self.branches_ui.selected_key.clone();
+            let writable = self.daily_can_write();
             uniform_list(list_id, count, move |range, window, _cx| {
                 let Some(entity) = view.upgrade() else {
                     return Vec::new();
@@ -1509,9 +1528,12 @@ impl DesktopView {
                         Some(render_branch_row(
                             index,
                             row,
-                            is_selected,
-                            active_filter.as_deref(),
-                            snap_arc.as_ref(),
+                            BranchRowCtx {
+                                is_selected,
+                                writable,
+                                active_filter: active_filter.as_deref(),
+                                snapshot: snap_arc.as_ref(),
+                            },
                             &entity,
                             window,
                         ))
@@ -1905,6 +1927,9 @@ impl DesktopView {
                 name,
                 oid,
                 upstream,
+                ahead,
+                behind,
+                upstream_gone,
                 is_current,
                 occupied,
             } => {
@@ -2099,23 +2124,108 @@ impl DesktopView {
                     ));
                 }
 
-                // Group 5: Push / Upstream / Filter / Favorite / Copy
+                // Group 5: Pull / Push / Upstream / Filter / Favorite / Copy
                 items.push(menu_rule());
-                if enabled && *is_current {
-                    items.push(menu_item_shortcut(
-                        "bt-push",
-                        tr("推送（Push）…", "Push…"),
-                        if cfg!(target_os = "macos") {
-                            "⇧⌘K"
+                if enabled
+                    && !*occupied
+                    && let Some(up) = upstream.as_deref()
+                {
+                    if *is_current {
+                        items.push(menu_item_shortcut(
+                            "bt-pull",
+                            tr("拉取（Pull）…", "Pull…"),
+                            if cfg!(target_os = "macos") {
+                                "⌘T"
+                            } else {
+                                "Ctrl+T"
+                            },
+                            cx,
+                            |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.prepare_remote(RemoteOperation::Pull, window, cx);
+                            },
+                        ));
+                    } else {
+                        let pull_ref = reference.clone();
+                        let subtitle = if *upstream_gone {
+                            if is_zh() {
+                                format!("上游 '{up}' 已失效，需先调整上游配置")
+                            } else {
+                                format!("Upstream '{up}' is gone")
+                            }
+                        } else if *behind > 0 {
+                            if is_zh() {
+                                format!("从 '{up}' 快进更新 · 落后 {behind} 个提交（不切换工作区）")
+                            } else {
+                                format!("Fast-forward from '{up}' · {behind} behind (no checkout)")
+                            }
+                        } else if is_zh() {
+                            format!("从 '{up}' 快进更新（不切换工作区）")
                         } else {
-                            "Ctrl+Shift+K"
-                        },
-                        cx,
-                        |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.prepare_remote(RemoteOperation::Push, window, cx);
-                        },
-                    ));
+                            format!("Fast-forward from '{up}' (without checkout)")
+                        };
+                        items.push(menu_item(
+                            "bt-pull-ff",
+                            tr("快进拉取（Update）…", "Fast-Forward Update…"),
+                            Some(subtitle),
+                            cx,
+                            move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.prepare_remote_for_branch(
+                                    RemoteOperation::Pull,
+                                    Some(pull_ref.clone()),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ));
+                    }
+                }
+                if enabled {
+                    if *is_current {
+                        items.push(menu_item_shortcut(
+                            "bt-push",
+                            tr("推送（Push）…", "Push…"),
+                            if cfg!(target_os = "macos") {
+                                "⇧⌘K"
+                            } else {
+                                "Ctrl+Shift+K"
+                            },
+                            cx,
+                            |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.prepare_remote(RemoteOperation::Push, window, cx);
+                            },
+                        ));
+                    } else {
+                        let push_ref = reference.clone();
+                        let subtitle = if *ahead > 0 {
+                            if is_zh() {
+                                format!("推送 '{name}' · 领先 {ahead} 个提交（不切换工作区）")
+                            } else {
+                                format!("Push '{name}' · {ahead} ahead (no checkout)")
+                            }
+                        } else if is_zh() {
+                            format!("推送 '{name}' 到远端（不切换工作区）")
+                        } else {
+                            format!("Push '{name}' to remote (without checkout)")
+                        };
+                        items.push(menu_item(
+                            "bt-push-branch",
+                            tr("推送（Push）…", "Push…"),
+                            Some(subtitle),
+                            cx,
+                            move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.prepare_remote_for_branch(
+                                    RemoteOperation::Push,
+                                    Some(push_ref.clone()),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        ));
+                    }
                 }
                 if enabled {
                     let up_snap = snapshot.clone();
@@ -3012,15 +3122,26 @@ fn menu_item_shortcut(
         .into_any_element()
 }
 
+struct BranchRowCtx<'a> {
+    is_selected: bool,
+    writable: bool,
+    active_filter: Option<&'a str>,
+    snapshot: Option<&'a Arc<BranchSnapshot>>,
+}
+
 fn render_branch_row(
     index: usize,
     row: BranchTreeRow,
-    is_selected: bool,
-    active_filter: Option<&str>,
-    snapshot: Option<&Arc<BranchSnapshot>>,
+    ctx: BranchRowCtx<'_>,
     entity: &Entity<DesktopView>,
     window: &mut Window,
 ) -> AnyElement {
+    let BranchRowCtx {
+        is_selected,
+        writable,
+        active_filter,
+        snapshot,
+    } = ctx;
     let click_row = row.clone();
     let base = div()
         .id(("branch-tree-row", index))
@@ -3294,6 +3415,9 @@ fn render_branch_row(
             ref_str,
             oid,
             upstream,
+            ahead,
+            behind,
+            upstream_gone,
             is_current,
             is_favorite,
             occupied_path,
@@ -3309,7 +3433,95 @@ fn render_branch_row(
             };
             let menu_snap = snapshot.cloned();
             let occupied = occupied_path.is_some();
-            let upstream_hint = upstream.clone().filter(|_| !occupied && !is_filtered);
+            let has_counts = !occupied && (behind > 0 || ahead > 0);
+            let upstream_hint = upstream
+                .clone()
+                .filter(|_| !occupied && !is_filtered && !has_counts);
+            let target_branch_arg = (!is_current).then(|| reference.clone());
+
+            let sync_badges = has_counts.then(|| {
+                let mut container = div().flex().items_center().flex_shrink_0().gap(px(3.));
+                if behind > 0 {
+                    let up_desc = upstream.as_deref().unwrap_or("");
+                    let tip = match (is_current, is_zh(), up_desc.is_empty()) {
+                        (true, true, false) => {
+                            format!("拉取当前分支 {full_name} ← {up_desc}（落后 {behind} 个提交）")
+                        }
+                        (true, true, true) => {
+                            format!("拉取当前分支 {full_name}（落后 {behind} 个提交）")
+                        }
+                        (true, false, false) => {
+                            format!("Pull {full_name} ← {up_desc} ({behind} behind)")
+                        }
+                        (true, false, true) => format!("Pull {full_name} ({behind} behind)"),
+                        (false, true, false) => format!(
+                            "快进拉取 {full_name} ← {up_desc}（落后 {behind} 个提交，不切换工作区）"
+                        ),
+                        (false, true, true) => {
+                            format!("快进拉取 {full_name}（落后 {behind} 个提交，不切换工作区）")
+                        }
+                        (false, false, false) => format!(
+                            "Fast-forward {full_name} ← {up_desc} ({behind} behind, without checkout)"
+                        ),
+                        (false, false, true) => format!(
+                            "Fast-forward {full_name} ({behind} behind, without checkout)"
+                        ),
+                    };
+                    container = container.child(local_branch_sync_pill(
+                        ("bt-pull-badge", index),
+                        format!("↓{behind}"),
+                        tip,
+                        (theme().accent_bg, theme().accent_border, theme().link),
+                        theme().brand,
+                        writable,
+                        target_branch_arg.clone(),
+                        RemoteOperation::Pull,
+                        entity,
+                        window,
+                    ));
+                }
+                if ahead > 0 {
+                    let up_desc = upstream.as_deref().unwrap_or("");
+                    let tip = match (is_current, is_zh(), up_desc.is_empty()) {
+                        (true, true, false) => {
+                            format!("推送当前分支 {full_name}（领先 {up_desc} {ahead} 个提交）")
+                        }
+                        (true, true, true) => {
+                            format!("推送当前分支 {full_name}（领先 {ahead} 个提交）")
+                        }
+                        (true, false, false) => {
+                            format!("Push {full_name} ({ahead} ahead of {up_desc})")
+                        }
+                        (true, false, true) => format!("Push {full_name} ({ahead} ahead)"),
+                        (false, true, false) => format!(
+                            "推送 {full_name}（领先 {up_desc} {ahead} 个提交，不切换工作区）"
+                        ),
+                        (false, true, true) => {
+                            format!("推送 {full_name}（领先 {ahead} 个提交，不切换工作区）")
+                        }
+                        (false, false, false) => format!(
+                            "Push {full_name} ({ahead} ahead of {up_desc}, without checkout)"
+                        ),
+                        (false, false, true) => {
+                            format!("Push {full_name} ({ahead} ahead, without checkout)")
+                        }
+                    };
+                    container = container.child(local_branch_sync_pill(
+                        ("bt-push-badge", index),
+                        format!("↑{ahead}"),
+                        tip,
+                        (theme().success_bg, theme().success_border, theme().success),
+                        theme().success,
+                        writable,
+                        target_branch_arg.clone(),
+                        RemoteOperation::Push,
+                        entity,
+                        window,
+                    ));
+                }
+                container
+            });
+
             base.pl(indent)
                 .child(icon(kind, icon_color))
                 .child(
@@ -3324,13 +3536,27 @@ fn render_branch_row(
                         })),
                 )
                 .when_some(upstream_hint, |r, up| {
+                    let text = if upstream_gone {
+                        if is_zh() {
+                            format!("{up} · 已删除")
+                        } else {
+                            format!("{up} · gone")
+                        }
+                    } else {
+                        up
+                    };
                     r.child(
-                        elide(up)
+                        elide(text)
                             .max_w(px(88.))
                             .text_size(rems(0.66))
-                            .text_color(rgb(theme().subtle)),
+                            .text_color(rgb(if upstream_gone {
+                                theme().warning
+                            } else {
+                                theme().subtle
+                            })),
                     )
                 })
+                .children(sync_badges)
                 .when(is_filtered, |r| {
                     r.child(div().size(px(6.)).rounded(px(999.)).bg(rgb(theme().brand)))
                 })
@@ -3364,6 +3590,9 @@ fn render_branch_row(
                                         name: full_name.clone(),
                                         oid: oid.clone(),
                                         upstream: upstream.clone(),
+                                        ahead,
+                                        behind,
+                                        upstream_gone,
                                         is_current,
                                         occupied,
                                     }),
@@ -3512,6 +3741,52 @@ fn render_branch_row(
                 .into_any_element()
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn local_branch_sync_pill(
+    id: (&'static str, usize),
+    label: String,
+    tip: String,
+    colors: (u32, u32, u32),
+    hover_border: u32,
+    writable: bool,
+    branch_ref: Option<OsString>,
+    op: RemoteOperation,
+    entity: &Entity<DesktopView>,
+    window: &mut Window,
+) -> AnyElement {
+    let (bg, border, fg) = if writable {
+        colors
+    } else {
+        (theme().hover, theme().border, theme().subtle)
+    };
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(tip.clone())
+        .tooltip(tooltip(tip))
+        .flex_shrink_0()
+        .px(px(4.5))
+        .py(px(0.5))
+        .rounded(px(4.))
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .text_size(rems(0.65))
+        .line_height(rems(0.88))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(fg))
+        .when(writable, |el| {
+            el.cursor_pointer()
+                .hover(move |s| s.border_color(rgb(hover_border)))
+                .on_click(window.listener_for(entity, move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.prepare_remote_for_branch(op, branch_ref.clone(), window, cx);
+                }))
+        })
+        .child(label)
+        .into_any_element()
 }
 
 #[cfg(test)]

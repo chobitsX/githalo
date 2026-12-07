@@ -2,12 +2,12 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{HEADS, STALE, WorktreeState, exact_ref_oid, operation_failure};
+use super::{HEADS, STALE, WorktreeState, exact_ref_oid, operation_failure, optional_os};
 use crate::git::{
     FetchOutcome, checked, commit_oid, config_values, failure, is_oid, line_content, os_string,
     read_command, ref_exists, refspec_match, run, split_at_byte,
@@ -78,6 +78,10 @@ pub struct PushOptions {
 pub struct RemotePreview {
     kind: RemoteOperation,
     state: WorktreeState,
+    branch_ref: OsString,
+    branch_oid: String,
+    is_current_branch: bool,
+    known_diverged: bool,
     remote: OsString,
     remote_ref: OsString,
     endpoint: Option<RemoteEndpoint>,
@@ -102,11 +106,19 @@ impl RemotePreview {
     }
 
     pub fn branch_ref(&self) -> &OsStr {
-        self.state.branch_ref.as_deref().expect("preview branch")
+        &self.branch_ref
     }
 
     pub fn head_oid(&self) -> &str {
-        self.state.head_oid.as_deref().expect("preview HEAD")
+        &self.branch_oid
+    }
+
+    pub fn is_current_branch(&self) -> bool {
+        self.is_current_branch
+    }
+
+    pub fn is_known_diverged(&self) -> bool {
+        self.known_diverged
     }
 
     /// `.` is Git's name for an upstream in the same local repository.
@@ -180,25 +192,59 @@ impl std::fmt::Debug for RemoteEndpoint {
 }
 
 pub fn preview_pull(target: &WorktreeTarget) -> Result<RemotePreview, String> {
+    preview_pull_for_branch(target, None)
+}
+
+pub fn preview_pull_branch(
+    target: &WorktreeTarget,
+    branch_ref: &OsStr,
+) -> Result<RemotePreview, String> {
+    preview_pull_for_branch(target, Some(branch_ref))
+}
+
+fn preview_pull_for_branch(
+    target: &WorktreeTarget,
+    requested_branch: Option<&OsStr>,
+) -> Result<RemotePreview, String> {
     let state = WorktreeState::read(target)?;
-    let branch = checked_out_branch(&state)?;
+    let (branch_ref, branch_oid, is_current_branch) =
+        resolve_target_branch(&state, requested_branch, true)?;
     let root = &target.root;
-    let name = branch_name(branch)?;
+    let name = branch_name(&branch_ref)?;
+    let non_current_label = (!is_current_branch).then(|| name.to_string_lossy().into_owned());
     let merge_refs = config_values(root, &branch_key(&name, ".merge"))?;
-    let remote_ref = upstream_ref(&merge_refs)?.to_os_string();
+    let remote_ref = upstream_ref(&merge_refs, non_current_label.as_deref())?.to_os_string();
     check_ref(root, &remote_ref)?;
     let remote = fetch_remote(root, &name)?;
-    let (endpoint, tracking_ref) = if remote == "." {
-        exact_ref_oid(&state, &remote_ref)?;
-        (None, None)
+    let (endpoint, tracking_ref, upstream_oid) = if remote == "." {
+        let oid = exact_ref_oid(&state, &remote_ref)?;
+        (None, None, Some(oid))
     } else {
         let endpoint = remote_endpoint(&state, &remote, RemoteOperation::Pull)?;
         let tracking_ref = tracking_ref(&state, &remote, &remote_ref, RemoteOperation::Pull)?;
-        (Some(endpoint), tracking_ref)
+        let upstream_oid = tracking_ref
+            .as_deref()
+            .map(|reference| optional_tracking_oid(&state, reference))
+            .transpose()?
+            .flatten();
+        (Some(endpoint), tracking_ref, upstream_oid)
+    };
+    let known_diverged = if !is_current_branch
+        && let Some(upstream_oid) = upstream_oid.as_deref()
+        && upstream_oid != branch_oid
+    {
+        !is_ancestor(&state, &branch_oid, upstream_oid)?
+            && !is_ancestor(&state, upstream_oid, &branch_oid)?
+    } else {
+        false
     };
     Ok(RemotePreview {
         kind: RemoteOperation::Pull,
         state,
+        branch_ref,
+        branch_oid,
+        is_current_branch,
+        known_diverged,
         remote,
         remote_ref,
         endpoint,
@@ -209,10 +255,26 @@ pub fn preview_pull(target: &WorktreeTarget) -> Result<RemotePreview, String> {
 }
 
 pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
+    preview_push_for_branch(target, None)
+}
+
+pub fn preview_push_branch(
+    target: &WorktreeTarget,
+    branch_ref: &OsStr,
+) -> Result<RemotePreview, String> {
+    preview_push_for_branch(target, Some(branch_ref))
+}
+
+fn preview_push_for_branch(
+    target: &WorktreeTarget,
+    requested_branch: Option<&OsStr>,
+) -> Result<RemotePreview, String> {
     let state = WorktreeState::read(target)?;
-    let branch = checked_out_branch(&state)?;
+    let (branch_ref, branch_oid, is_current_branch) =
+        resolve_target_branch(&state, requested_branch, false)?;
     let root = &target.root;
-    let name = branch_name(branch)?;
+    let name = branch_name(&branch_ref)?;
+    let non_current_label = (!is_current_branch).then(|| name.to_string_lossy().into_owned());
     let fetch_remote = fetch_remote(root, &name)?;
     let remote = preferred_config(root, &branch_key(&name, ".pushremote"))?
         .or(preferred_config(root, OsStr::new("remote.pushdefault"))?)
@@ -225,9 +287,15 @@ pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
     }
     let explicit = config_values(root, &remote_key(&remote, ".push"))?;
     let remote_ref = if explicit.is_empty() {
-        default_push_ref(root, branch, &name, remote == fetch_remote)?
+        default_push_ref(
+            root,
+            &branch_ref,
+            &name,
+            remote == fetch_remote,
+            non_current_label.as_deref(),
+        )?
     } else {
-        configured_push_ref(branch, &name, &explicit)?
+        configured_push_ref(&branch_ref, &name, &explicit, is_current_branch)?
     };
     if !remote_ref.as_encoded_bytes().starts_with(HEADS) {
         return Err("普通推送的目标需要是远端分支".into());
@@ -242,35 +310,36 @@ pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
         .map(|reference| optional_tracking_oid(&state, reference))
         .transpose()?
         .flatten();
-    let outgoing = expected_tracking_oid
-        .as_ref()
-        .zip(state.head_oid.as_ref())
-        .and_then(|(base, head)| {
-            let range = format!("{base}..{head}");
-            let output = checked(
-                state.command().args([
-                    "log",
-                    "-7",
-                    "--no-show-signature",
-                    "--no-notes",
-                    "--format=%H%x09%s",
-                    &range,
-                    "--",
-                ]),
-                "无法读取待推送提交",
-            )
-            .ok()?;
-            Some(
-                String::from_utf8_lossy(&output)
-                    .lines()
-                    .filter_map(|l| l.split_once('\t'))
-                    .map(|(oid, subject)| (oid.to_owned(), subject.to_owned()))
-                    .collect(),
-            )
-        });
+    let outgoing = expected_tracking_oid.as_ref().and_then(|base| {
+        let range = format!("{base}..{branch_oid}");
+        let output = checked(
+            state.command().args([
+                "log",
+                "-7",
+                "--no-show-signature",
+                "--no-notes",
+                "--format=%H%x09%s",
+                &range,
+                "--",
+            ]),
+            "无法读取待推送提交",
+        )
+        .ok()?;
+        Some(
+            String::from_utf8_lossy(&output)
+                .lines()
+                .filter_map(|l| l.split_once('\t'))
+                .map(|(oid, subject)| (oid.to_owned(), subject.to_owned()))
+                .collect(),
+        )
+    });
     Ok(RemotePreview {
         kind: RemoteOperation::Push,
         state,
+        branch_ref,
+        branch_oid,
+        is_current_branch,
+        known_diverged: false,
         remote,
         remote_ref,
         endpoint: Some(endpoint),
@@ -278,6 +347,81 @@ pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
         expected_tracking_oid,
         outgoing,
     })
+}
+
+fn resolve_target_branch(
+    state: &WorktreeState,
+    requested: Option<&OsStr>,
+    reject_other_worktree: bool,
+) -> Result<(OsString, String, bool), String> {
+    let Some(req) = requested else {
+        let branch = checked_out_branch(state)?.to_os_string();
+        let oid = state.head_oid.clone().ok_or("当前分支尚无提交")?;
+        return Ok((branch, oid, true));
+    };
+    let name = branch_name(req)?;
+    direct_ref(state, req)?;
+    let oid = exact_ref_oid(state, req)?;
+    let is_current = state.branch_ref.as_deref() == Some(req);
+    if !is_current
+        && reject_other_worktree
+        && let Some(path) = checked_out_worktree_for_branch(state, req)?
+    {
+        let current_root = state
+            .target
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| state.target.root.clone());
+        if path != current_root {
+            return Err(format!(
+                "分支 {} 已在工作树 {} 中检出，请切入该工作树执行拉取",
+                name.to_string_lossy(),
+                crate::platform::display_path(&path).display()
+            ));
+        }
+    }
+    Ok((req.to_os_string(), oid, is_current))
+}
+
+fn checked_out_worktree_for_branch(
+    state: &WorktreeState,
+    reference: &OsStr,
+) -> Result<Option<PathBuf>, String> {
+    let output = checked(
+        state
+            .command()
+            .env("LC_ALL", "C")
+            .args([
+                "for-each-ref",
+                "--count=1",
+                "--format=%(worktreepath)%00",
+                "--",
+            ])
+            .arg(reference),
+        "无法检查分支工作树占用状态",
+    )?;
+    if output.is_empty() {
+        return Ok(None);
+    }
+    let Some((raw_path, _)) = split_at_byte(&output, 0) else {
+        return Ok(None);
+    };
+    let Some(os_path) = optional_os(raw_path)? else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(os_path);
+    Ok(Some(path.canonicalize().unwrap_or(path)))
+}
+
+fn is_ancestor(state: &WorktreeState, ancestor: &str, descendant: &str) -> Result<bool, String> {
+    let mut cmd = state.command();
+    use_stored_history(&mut cmd);
+    let output = run(cmd.args(["merge-base", "--is-ancestor", ancestor, descendant]))?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(failure("无法检查分支提交关系", &output)),
+    }
 }
 
 fn checked_out_branch(state: &WorktreeState) -> Result<&OsStr, String> {
@@ -343,11 +487,20 @@ fn fetch_remote(root: &Path, name: &OsStr) -> Result<OsString, String> {
     Ok("origin".into())
 }
 
-fn upstream_ref(references: &[OsString]) -> Result<&OsStr, String> {
+fn upstream_ref<'a>(
+    references: &'a [OsString],
+    non_current_name: Option<&str>,
+) -> Result<&'a OsStr, String> {
     match references {
-        [] => Err("当前分支未设置上游".into()),
+        [] => Err(match non_current_name {
+            Some(name) => format!("分支 {name} 未设置上游"),
+            None => "当前分支未设置上游".into(),
+        }),
         [reference] => Ok(reference),
-        _ => Err("当前分支配置了多个上游，请先选择单一上游".into()),
+        _ => Err(match non_current_name {
+            Some(name) => format!("分支 {name} 配置了多个上游，请先选择单一上游"),
+            None => "当前分支配置了多个上游，请先选择单一上游".into(),
+        }),
     }
 }
 
@@ -356,6 +509,7 @@ fn default_push_ref(
     branch: &OsStr,
     name: &OsStr,
     same_remote: bool,
+    non_current_name: Option<&str>,
 ) -> Result<OsString, String> {
     let mode = preferred_config(root, OsStr::new("push.default"))?;
     let mode = mode.as_deref().unwrap_or_else(|| OsStr::new("simple"));
@@ -364,7 +518,7 @@ fn default_push_ref(
         b"simple" if !same_remote => Ok(branch.to_os_string()),
         b"simple" => {
             let merge = config_values(root, &branch_key(name, ".merge"))?;
-            if !merge.is_empty() && upstream_ref(&merge)? != branch {
+            if !merge.is_empty() && upstream_ref(&merge, non_current_name)? != branch {
                 return Err("本地分支与上游分支名称不同，push.default=simple 无法选择目标".into());
             }
             Ok(branch.to_os_string())
@@ -374,7 +528,7 @@ fn default_push_ref(
             if merge.is_empty() && config_bool(root, OsStr::new("push.autosetupremote"))? {
                 return Ok(branch.to_os_string());
             }
-            Ok(upstream_ref(&merge)?.to_os_string())
+            Ok(upstream_ref(&merge, non_current_name)?.to_os_string())
         }
         b"upstream" | b"tracking" => Err("push.default=upstream 要求推送到上游远端".into()),
         b"matching" => Err("push.default=matching 无法确认单个分支的推送目标".into()),
@@ -387,6 +541,7 @@ fn configured_push_ref(
     branch: &OsStr,
     short_name: &OsStr,
     rules: &[OsString],
+    is_current: bool,
 ) -> Result<OsString, String> {
     let branch = branch.as_encoded_bytes();
     let short_name = short_name.as_encoded_bytes();
@@ -397,11 +552,11 @@ fn configured_push_ref(
             return Err("远端配置了强制推送规则，请检查 remote.*.push".into());
         }
         if let Some(excluded) = rule.strip_prefix(b"^") {
-            if excluded == b"HEAD"
+            if (is_current && excluded == b"HEAD")
                 || refspec_match(excluded, branch).is_some()
                 || refspec_match(excluded, short_name).is_some()
             {
-                return Err("远端的推送规则排除了当前分支".into());
+                return Err("远端的推送规则排除了所选分支".into());
             }
             continue;
         }
@@ -413,7 +568,8 @@ fn configured_push_ref(
         let capture = if wildcard {
             refspec_match(source, branch).or_else(|| refspec_match(source, short_name))
         } else {
-            (source == b"HEAD" || source == branch || source == short_name).then_some(&[][..])
+            ((is_current && source == b"HEAD") || source == branch || source == short_name)
+                .then_some(&[][..])
         };
         let Some(capture) = capture else { continue };
         let destination = if rule == b"HEAD" {
@@ -434,11 +590,11 @@ fn configured_push_ref(
         if let Some(previous) = &target
             && *previous != destination
         {
-            return Err("当前分支配置了多个推送目标".into());
+            return Err("所选分支配置了多个推送目标".into());
         }
         target = Some(destination);
     }
-    target.ok_or_else(|| "远端的推送规则没有包含当前分支".into())
+    target.ok_or_else(|| "远端的推送规则没有包含所选分支".into())
 }
 
 fn remote_endpoint(
@@ -626,9 +782,15 @@ pub fn run_remote_with_progress(
 }
 
 fn verify_preview(preview: &RemotePreview) -> Result<(), String> {
-    let current = match preview.kind {
-        RemoteOperation::Pull => preview_pull(preview.worktree()),
-        RemoteOperation::Push => preview_push(preview.worktree()),
+    let current = match (preview.kind, preview.is_current_branch) {
+        (RemoteOperation::Pull, true) => preview_pull(preview.worktree()),
+        (RemoteOperation::Pull, false) => {
+            preview_pull_branch(preview.worktree(), preview.branch_ref())
+        }
+        (RemoteOperation::Push, true) => preview_push(preview.worktree()),
+        (RemoteOperation::Push, false) => {
+            preview_push_branch(preview.worktree(), preview.branch_ref())
+        }
     }
     .map_err(|reason| format!("{STALE}（{reason}）"))?;
     if current != *preview {
@@ -647,11 +809,65 @@ fn integrate_pull(
     oid: &str,
     strategy: PullStrategy,
 ) -> Result<PullIntegration, String> {
+    if !preview.is_current_branch {
+        if strategy != PullStrategy::FastForwardOnly {
+            return Err(
+                "非当前检出分支仅支持快进更新（--ff-only），请先检出该分支后再合并或变基".into(),
+            );
+        }
+        return fast_forward_non_current(preview, oid).map(PullIntegration::Updated);
+    }
     match strategy {
         PullStrategy::FastForwardOnly => fast_forward(preview, oid).map(PullIntegration::Updated),
         PullStrategy::Merge => integrate_pull_merge(preview, oid),
         PullStrategy::Rebase => integrate_pull_rebase(preview, oid),
     }
+}
+
+fn fast_forward_non_current(preview: &RemotePreview, oid: &str) -> Result<String, String> {
+    let state = &preview.state;
+    state.verify()?;
+    if let Some(path) = checked_out_worktree_for_branch(state, &preview.branch_ref)? {
+        let short = preview
+            .branch_ref
+            .to_string_lossy()
+            .trim_start_matches("refs/heads/")
+            .to_owned();
+        return Err(format!(
+            "分支 {short} 已在工作树 {} 中检出，请切入该工作树执行拉取",
+            crate::platform::display_path(&path).display()
+        ));
+    }
+    let old = preview.head_oid();
+    if exact_ref_oid(state, &preview.branch_ref)? != old {
+        return Err(STALE.into());
+    }
+    if old == oid {
+        return Ok(oid.to_owned());
+    }
+    if is_ancestor(state, old, oid)? {
+        let output = run(state
+            .command()
+            .args(["update-ref", "--no-deref", "-m", "pull: fast-forward", "--"])
+            .arg(&preview.branch_ref)
+            .arg(oid)
+            .arg(old))?;
+        if !output.status.success() {
+            return Err(operation_failure("无法快进更新本地分支", &output));
+        }
+        return Ok(oid.to_owned());
+    }
+    if is_ancestor(state, oid, old)? {
+        return Ok(old.to_owned());
+    }
+    let short = preview
+        .branch_ref
+        .to_string_lossy()
+        .trim_start_matches("refs/heads/")
+        .to_owned();
+    Err(format!(
+        "本地分支 {short} 与上游已分叉，无法在不检出的情况下快进更新，请先检出该分支后选择合并（Merge）或变基（Rebase）拉取"
+    ))
 }
 
 fn integrate_pull_merge(preview: &RemotePreview, oid: &str) -> Result<PullIntegration, String> {
