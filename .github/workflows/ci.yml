@@ -42,12 +42,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+          targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: client -> target
       - name: Clippy (desktop)
         working-directory: client
         run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Clippy (macOS Intel x86_64 cross-check)
+        working-directory: client
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.0"
+        run: cargo clippy --locked --target x86_64-apple-darwin --all-targets -- -D warnings
       - name: Run full tests
         working-directory: client
         run: cargo test --locked

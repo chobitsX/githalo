@@ -1673,18 +1673,19 @@ fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, St
                 asset_url = Some(url.to_owned());
                 asset_size = size;
             } else if os == "macos" && lower.ends_with(".dmg") {
-                let arch_match = if arch == "aarch64" {
-                    lower.contains("arm64") || lower.contains("aarch64")
-                } else if arch == "x86_64" {
-                    lower.contains("x86_64") || lower.contains("amd64") || lower.contains("intel")
-                } else {
-                    false
+                let is_arm64_dmg = lower.contains("arm64") || lower.contains("aarch64");
+                let is_x86_64_dmg =
+                    lower.contains("x86_64") || lower.contains("amd64") || lower.contains("intel");
+                let arch_match = match arch {
+                    "aarch64" => is_arm64_dmg,
+                    "x86_64" => is_x86_64_dmg,
+                    _ => false,
                 };
                 if arch_match {
                     asset_name = Some(aname.to_owned());
                     asset_url = Some(url.to_owned());
                     asset_size = size;
-                } else if fallback_dmg.is_none() {
+                } else if !is_arm64_dmg && !is_x86_64_dmg && fallback_dmg.is_none() {
                     fallback_dmg = Some((aname.to_owned(), url.to_owned(), size));
                 }
             } else if lower.ends_with(".sha256") {
@@ -1936,6 +1937,94 @@ mod tests {
                 .unwrap()
                 .ends_with("x86_64.dmg.sha256")
         );
+    }
+
+    #[test]
+    fn macos_update_never_falls_back_to_other_architecture_dmg() {
+        let json_with = |names: &[&str]| {
+            let assets = names
+                .iter()
+                .map(|name| {
+                    format!(
+                        r#"{{"name":"{name}","browser_download_url":"https://example.test/{name}"}}"#
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"tag_name":"v0.9.4","assets":[{assets}]}}"#)
+        };
+
+        let arm_only = json_with(&[
+            "GitHalo-0.9.4-macos-arm64.dmg",
+            "GitHalo-0.9.4-macos-arm64.dmg.sha256",
+        ]);
+        assert!(
+            parse_release_for(&arm_only, "macos", "x86_64")
+                .unwrap()
+                .asset_url
+                .is_none()
+        );
+
+        let intel_only = json_with(&[
+            "GitHalo-0.9.4-macos-x86_64.dmg",
+            "GitHalo-0.9.4-macos-x86_64.dmg.sha256",
+        ]);
+        assert!(
+            parse_release_for(&intel_only, "macos", "aarch64")
+                .unwrap()
+                .asset_url
+                .is_none()
+        );
+
+        let both = json_with(&[
+            "GitHalo-0.9.4-macos-arm64.dmg",
+            "GitHalo-0.9.4-macos-arm64.dmg.sha256",
+            "GitHalo-0.9.4-macos-x86_64.dmg",
+            "GitHalo-0.9.4-macos-x86_64.dmg.sha256",
+        ]);
+        let arm_hit = parse_release_for(&both, "macos", "aarch64").unwrap();
+        assert_eq!(
+            arm_hit.asset_name.as_deref(),
+            Some("GitHalo-0.9.4-macos-arm64.dmg")
+        );
+        assert!(
+            arm_hit
+                .sha256_url
+                .as_deref()
+                .unwrap()
+                .ends_with("GitHalo-0.9.4-macos-arm64.dmg.sha256")
+        );
+
+        let intel_hit = parse_release_for(&both, "macos", "x86_64").unwrap();
+        assert_eq!(
+            intel_hit.asset_name.as_deref(),
+            Some("GitHalo-0.9.4-macos-x86_64.dmg")
+        );
+        assert!(
+            intel_hit
+                .sha256_url
+                .as_deref()
+                .unwrap()
+                .ends_with("GitHalo-0.9.4-macos-x86_64.dmg.sha256")
+        );
+
+        let universal = json_with(&[
+            "GitHalo-0.9.4-macos-universal.dmg",
+            "GitHalo-0.9.4-macos-universal.dmg.sha256",
+        ]);
+        for arch in ["aarch64", "x86_64"] {
+            let hit = parse_release_for(&universal, "macos", arch).unwrap();
+            assert_eq!(
+                hit.asset_name.as_deref(),
+                Some("GitHalo-0.9.4-macos-universal.dmg")
+            );
+            assert!(
+                hit.sha256_url
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("GitHalo-0.9.4-macos-universal.dmg.sha256")
+            );
+        }
     }
 
     #[test]

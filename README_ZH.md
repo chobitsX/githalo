@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/UI-GPUI%20(GPU%20加速)-2ea043" alt="GPUI" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache-2.0 License" />
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20实机验证-1f6feb?logo=apple" alt="macOS Apple Silicon" />
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-1f6feb?logo=apple" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/Windows-x64%20实机验证-0078d4?logo=windows" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Tests-270%2B%20项测试通过-brightgreen" alt="270+ Tests Passing" />
 </p>
@@ -54,7 +54,7 @@
 | **大文件多变动并排 Diff** | **毫秒级秒开（~52 ms · 零假死）** | 完整支持 | 易卡顿 | 较快 | 基础对比 |
 | **多选提交净变更聚合 & 批量操作** | **完整支持（批量管线）** | 完整支持 | 有限支持 | 完整支持 | 不支持 |
 | **本机 Git 兼容（Hooks / SSH / GPG）** | **100% 原生** | 原生 | libgit2 | 原生 | 原生 |
-| **双平台原生桌面支持** | **macOS (Apple Silicon) & Windows x64** | JVM | Electron | 原生 / C++ | Electron |
+| **双平台原生桌面支持** | **macOS (Apple Silicon & Intel) & Windows x64** | JVM | Electron | 原生 / C++ | Electron |
 | **原生中 / 英双语** | **自动跟随系统** | 需插件 | 仅英文 | 仅英文 | 仅英文 |
 
 ---
@@ -185,9 +185,14 @@ cargo test --release --locked --no-default-features --test integration first_rel
 
 ### 下载预编译安装包（macOS）
 
-直接前往 **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)** 下载最新版 macOS Apple Silicon `.dmg` 安装包，将 **GitHalo.app** 拖入 `/Applications` 即可使用。
+前往 **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)** 下载对应本机架构的 `.dmg` 安装包，并将 **GitHalo.app** 拖入 `/Applications` 即可使用：
 
-> **已签名并通过 Apple 官方公证**：自 `v0.6.0` 起，官方发布的 macOS 安装包均已使用 Apple Developer ID 证书（Hardened Runtime）签名、通过 Apple 公证服务审核并离线装订公证票据，下载拖入 `/Applications` 后即可直接打开，无需手动解除隔离或绕过 Gatekeeper。
+- **Apple Silicon（M1 / M2 / M3 / M4+）**：`GitHalo-<version>-macos-arm64.dmg`
+- **Intel Mac（x86_64）**：`GitHalo-<version>-macos-x86_64.dmg`
+
+应用内更新（**检查更新**）会自动按本机架构匹配并校验对应的 `.dmg` 与 SHA-256。
+
+> **已签名并通过 Apple 官方公证**：自 `v0.6.0`（Apple Silicon）及后续双架构版本（含 Intel x64）起，官方发布的 macOS 安装包均已使用 Apple Developer ID 证书（Hardened Runtime）签名、通过 Apple 公证服务审核并离线装订公证票据，下载拖入 `/Applications` 后即可直接打开，无需手动解除隔离或绕过 Gatekeeper。
 
 ### Windows x64
 
@@ -234,14 +239,14 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 | 平台 | 当前状态 | 说明 |
 | --- | --- | --- |
 | **macOS (Apple Silicon)** | 已实机验证 | 完整桌面交互与 270+ 项自动化回归全部通过 |
-| **macOS (Intel)** | 实验性支持 | 复用 GPUI Metal 后端，欢迎社区实测反馈 |
+| **macOS (Intel x64)** | 预编译 DMG | 独立签名并公证的 `macos-x86_64.dmg`，复用 GPUI Metal 后端 |
 | **Linux (Wayland / X11)** | 实验性支持 | 数据层已接入 CI，`gpui_platform` 已开启 Wayland/X11，欢迎 PR |
 | **Windows（x64）** | Windows 11 实机验证 | GPUI 原生桌面客户端，GitHub Releases 提供便携 ZIP |
 
 **后续规划：**
 - 自定义主题与用户配色方案扩展
 - Git Submodules 与 Git LFS 专项工作流
-- macOS Intel / Linux 预编译安装包与 Homebrew Cask 分发
+- Linux 预编译安装包与 Homebrew Cask 分发
 
 ---
 

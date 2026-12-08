@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/UI-GPUI%20(GPU%20Accelerated)-2ea043" alt="GPUI" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache-2.0 License" />
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20Verified-1f6feb?logo=apple" alt="macOS Apple Silicon" />
+  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-1f6feb?logo=apple" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/Windows-x64%20Verified-0078d4?logo=windows" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Tests-270%2B%20Passing-brightgreen" alt="270+ Tests Passing" />
 </p>
@@ -54,7 +54,7 @@ Modern developers rarely work on a single repository. Between microservices, fro
 | **Large Multi-Hunk File Diff** | **Instant (~52 ms · Zero Freeze)** | Full | Often lags | Fast | Basic |
 | **Multi-Commit Net Diff & Batch Ops** | **Full (Batch CLI)** | Full | Limited | Full | None |
 | **Native Git CLI (Hooks / SSH / GPG)** | **100% Native** | Native | libgit2 | Native | Native |
-| **Cross-Platform Native** | **macOS (Apple Silicon) & Windows x64** | JVM | Electron | Native / C++ | Electron |
+| **Cross-Platform Native** | **macOS (Apple Silicon & Intel) & Windows x64** | JVM | Electron | Native / C++ | Electron |
 | **Bilingual UI (English & Chinese)** | **Built-in** | Plugin | English | English | English |
 
 ---
@@ -185,9 +185,14 @@ cargo test --release --locked --no-default-features --test integration first_rel
 
 ### Download Prebuilt Release (macOS)
 
-Download the latest Apple Silicon `.dmg` directly from the **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)** page and drag **GitHalo.app** into `/Applications`.
+Download the `.dmg` matching your Mac from the **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)** page and drag **GitHalo.app** into `/Applications`:
 
-> **Signed & Apple-Notarized:** Official macOS release builds (starting from `v0.6.0`) are signed with an Apple Developer ID certificate (Hardened Runtime), notarized by Apple, and stapled for offline Gatekeeper verification — drag to `/Applications` and open directly with no quarantine warnings.
+- **Apple Silicon (M1 / M2 / M3 / M4+)**: `GitHalo-<version>-macos-arm64.dmg`
+- **Intel Mac (x86_64)**: `GitHalo-<version>-macos-x86_64.dmg`
+
+In-app updates (**Check for Updates**) automatically match and verify the DMG for your Mac's architecture.
+
+> **Signed & Apple-Notarized:** Official macOS release builds (starting from `v0.6.0` for Apple Silicon, and subsequent dual-arch releases for Intel x64) are signed with an Apple Developer ID certificate (Hardened Runtime), notarized by Apple, and stapled for offline Gatekeeper verification — drag to `/Applications` and open directly with no quarantine warnings.
 
 ### Windows x64
 
@@ -234,14 +239,14 @@ Workspace registrations, group memberships, and fetch history are stored locally
 | Platform | Status | Notes |
 | --- | --- | --- |
 | **macOS (Apple Silicon)** | Verified | Full desktop & 270+ test regression suite verified on Apple Silicon |
-| **macOS (Intel)** | Experimental | Builds via GPUI Metal backend; community testing welcome |
+| **macOS (Intel x64)** | Prebuilt DMG | Dedicated signed & notarized `macos-x86_64.dmg` built via GPUI Metal backend |
 | **Linux (Wayland / X11)** | Experimental | Headless core verified in CI; `gpui_platform` Wayland/X11 enabled — PRs welcome |
 | **Windows (x64)** | Tested on Windows 11 | Native GPUI desktop client and portable ZIP on GitHub Releases |
 
 **Upcoming Focus Areas:**
 - Custom themes & user-defined color schemes
 - Git Submodules & Git LFS management
-- Prebuilt binaries for macOS Intel and Linux, plus Homebrew Cask distribution
+- Prebuilt binaries for Linux, plus Homebrew Cask distribution
 
 ---
 
