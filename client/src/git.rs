@@ -563,6 +563,18 @@ pub fn fetch_upstream(snapshot: &SyncSnapshot) -> Result<FetchOutcome, String> {
 /// 获取仓库所有已配置远端的分支更新与标签（`git fetch --prune -- <remote>`），
 /// 即使处于分离 HEAD 或当前分支未设置上游也能拉取同事推送的新分支，并清理远端已删除分支。
 pub fn fetch_all_remotes(snapshot: &SyncSnapshot) -> Result<FetchAllOutcome, String> {
+    fetch_all_remotes_inner(snapshot, true)
+}
+
+/// 后台静默自动获取全量远端更新（不写入 `FETCH_HEAD`，避免影响手动 `git merge FETCH_HEAD` 等本地状态）。
+pub fn fetch_all_remotes_silent(snapshot: &SyncSnapshot) -> Result<FetchAllOutcome, String> {
+    fetch_all_remotes_inner(snapshot, false)
+}
+
+fn fetch_all_remotes_inner(
+    snapshot: &SyncSnapshot,
+    write_fetch_head: bool,
+) -> Result<FetchAllOutcome, String> {
     if let SyncStatus::WorktreeUnavailable { reason } | SyncStatus::ReadFailed { reason } =
         &snapshot.status
     {
@@ -635,21 +647,22 @@ pub fn fetch_all_remotes(snapshot: &SyncSnapshot) -> Result<FetchAllOutcome, Str
 
     for remote in &remotes {
         let mut command = read_command(root);
-        command
-            .args([
-                "-c",
-                "http.lowSpeedLimit=1000",
-                "-c",
-                "http.lowSpeedTime=30",
-                "fetch",
-                "--porcelain",
-                "--prune",
-                "--no-recurse-submodules",
-                "--no-auto-maintenance",
-                "--no-write-commit-graph",
-                "--",
-            ])
-            .arg(remote);
+        command.args([
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=30",
+            "fetch",
+            "--porcelain",
+            "--prune",
+            "--no-recurse-submodules",
+            "--no-auto-maintenance",
+            "--no-write-commit-graph",
+        ]);
+        if !write_fetch_head {
+            command.arg("--no-write-fetch-head");
+        }
+        command.arg("--").arg(remote);
 
         let output = run(&mut command)?;
         if !output.status.success() {

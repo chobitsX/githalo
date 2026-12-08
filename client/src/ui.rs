@@ -53,13 +53,13 @@ use std::time::{Duration, Instant};
 
 use githalo::branch_ops::{PullStrategy, RemoteOperation};
 use githalo::i18n::{
-    self, AppPreferences, BranchClickMode, LanguagePreference, MarkdownViewMode,
-    normalize_ui_scale, tr,
+    self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode, LanguagePreference,
+    MarkdownViewMode, normalize_ui_scale, tr,
 };
 use githalo::project_files;
 use githalo::theme::{self as app_theme, ThemeMode, ThemePreference};
 use githalo::workspace::{
-    Action, DailyAction, GroupId, Panel, Workspace, WorktreeId, database_path,
+    Action, AutoFetchConfig, DailyAction, GroupId, Panel, Workspace, WorktreeId, database_path,
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -344,6 +344,10 @@ pub struct DesktopView {
     pub(super) pending_open_new_branch: bool,
     pub(super) pending_open_stash_save: bool,
     pub(super) auto_check_updates: bool,
+    pub(super) auto_fetch_interval: AutoFetchInterval,
+    pub(super) auto_fetch_scope: AutoFetchScope,
+    window_active: bool,
+    auto_fetch_generation: u64,
     pub(super) last_update_check_epoch: u64,
     pub(super) skipped_update_version: String,
     app_update: updater_ui::AppUpdateState,
@@ -377,6 +381,10 @@ impl DesktopView {
         window.set_rem_size(px(16. * (ui_scale as f32 / 100.)));
         let (mut workspace, updates) = Workspace::new(database_path());
         workspace.show_changes_to_parents = prefs.show_changes_to_parents;
+        workspace.dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+            interval: prefs.auto_fetch_interval,
+            scope: prefs.auto_fetch_scope,
+        }));
         let search = cx.new(|cx| {
             TextField::search(tr("搜索提交说明、哈希…", "Search commits or hashes…"), cx)
         });
@@ -436,7 +444,9 @@ impl DesktopView {
         })
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
-            if window.is_window_active() && !view.path_prompt_open {
+            let active = window.is_window_active();
+            view.window_active = active;
+            if active && !view.path_prompt_open {
                 let now = Instant::now();
                 let should_reload = view
                     .last_activation_reload
@@ -444,6 +454,14 @@ impl DesktopView {
                 if should_reload {
                     view.last_activation_reload = Some(now);
                     view.dispatch(Action::RefreshActive, cx);
+                    if view.auto_fetch_interval != AutoFetchInterval::Off {
+                        view.dispatch(
+                            Action::AutoFetchTick {
+                                reset_stale_backoff: true,
+                            },
+                            cx,
+                        );
+                    }
                 }
             }
         })
@@ -481,7 +499,7 @@ impl DesktopView {
         let worktrees_ui = worktrees::WorktreesUi::new(cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let view = Self {
+        let mut view = Self {
             workspace,
             focus,
             overlay_focus: cx.focus_handle(),
@@ -566,6 +584,10 @@ impl DesktopView {
             pending_open_new_branch: false,
             pending_open_stash_save: false,
             auto_check_updates: prefs.auto_check_updates,
+            auto_fetch_interval: prefs.auto_fetch_interval,
+            auto_fetch_scope: prefs.auto_fetch_scope,
+            window_active: window.is_window_active(),
+            auto_fetch_generation: 0,
             last_update_check_epoch: prefs.last_update_check_epoch,
             skipped_update_version: prefs.skipped_update_version,
             app_update: updater_ui::AppUpdateState::Idle,
@@ -574,6 +596,7 @@ impl DesktopView {
         };
         view.refresh_app_menus(cx);
         view.schedule_auto_update_check(cx);
+        view.restart_auto_fetch_loop(cx);
         view
     }
 
@@ -623,6 +646,8 @@ impl DesktopView {
             markdown_view_mode: self.markdown_view_mode,
             markdown_show_toc: self.markdown_show_toc,
             auto_check_updates: self.auto_check_updates,
+            auto_fetch_interval: self.auto_fetch_interval,
+            auto_fetch_scope: self.auto_fetch_scope,
             last_update_check_epoch: self.last_update_check_epoch,
             skipped_update_version: self.skipped_update_version.clone(),
             recent_repos: self.recent_repos.clone(),
@@ -630,6 +655,105 @@ impl DesktopView {
             nested_repo_order: self.nested_repo_order.clone(),
         };
         enqueue_save_preferences(prefs);
+    }
+
+    pub(super) fn restart_auto_fetch_loop(&mut self, cx: &mut Context<Self>) {
+        self.auto_fetch_generation = self.auto_fetch_generation.wrapping_add(1);
+        let generation = self.auto_fetch_generation;
+        if self.auto_fetch_interval == AutoFetchInterval::Off {
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            // 避开首屏加载 5 秒后再做首次静默检查，避免与启动首屏状态/历史争抢。
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            loop {
+                let mut keep_going = false;
+                let updated = view.update(cx, |view, cx| {
+                    if view.auto_fetch_generation != generation
+                        || view.auto_fetch_interval == AutoFetchInterval::Off
+                    {
+                        return;
+                    }
+                    keep_going = true;
+                    if view.window_active && view.workspace.ready {
+                        view.dispatch(
+                            Action::AutoFetchTick {
+                                reset_stale_backoff: false,
+                            },
+                            cx,
+                        );
+                    }
+                });
+                if updated.is_err() || !keep_going {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn set_auto_fetch_interval(
+        &mut self,
+        interval: AutoFetchInterval,
+        cx: &mut Context<Self>,
+    ) {
+        if self.auto_fetch_interval == interval {
+            return;
+        }
+        let prev = self.auto_fetch_interval;
+        self.auto_fetch_interval = interval;
+        self.save_preferences();
+        self.dispatch(
+            Action::ConfigureAutoFetch(AutoFetchConfig {
+                interval: self.auto_fetch_interval,
+                scope: self.auto_fetch_scope,
+            }),
+            cx,
+        );
+        self.restart_auto_fetch_loop(cx);
+        let became_enabled = prev == AutoFetchInterval::Off && interval != AutoFetchInterval::Off;
+        let shortened = matches!(
+            (prev.duration(), interval.duration()),
+            (Some(old), Some(new)) if new < old
+        );
+        if became_enabled || shortened {
+            self.dispatch(
+                Action::AutoFetchTick {
+                    reset_stale_backoff: true,
+                },
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_auto_fetch_scope(&mut self, scope: AutoFetchScope, cx: &mut Context<Self>) {
+        if self.auto_fetch_scope == scope {
+            return;
+        }
+        let widened = self.auto_fetch_scope == AutoFetchScope::ActiveRepo
+            && scope == AutoFetchScope::ActiveAndVisibleTopLevel;
+        self.auto_fetch_scope = scope;
+        self.save_preferences();
+        self.dispatch(
+            Action::ConfigureAutoFetch(AutoFetchConfig {
+                interval: self.auto_fetch_interval,
+                scope: self.auto_fetch_scope,
+            }),
+            cx,
+        );
+        if widened && self.auto_fetch_interval != AutoFetchInterval::Off {
+            self.dispatch(
+                Action::AutoFetchTick {
+                    reset_stale_backoff: true,
+                },
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     pub(super) fn set_ui_scale(&mut self, scale: u16, window: &mut Window, cx: &mut Context<Self>) {

@@ -46,6 +46,23 @@ pub use shelves::{ShelfAction, ShelfState};
 pub use stashes::{StashAction, StashState};
 pub use status::{BatchFetchProgress, RepoRow};
 
+/// 后台定时自动 Fetch 的运行参数（由桌面配置同步注入）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AutoFetchConfig {
+    pub interval: crate::i18n::AutoFetchInterval,
+    pub scope: crate::i18n::AutoFetchScope,
+}
+
+impl Default for AutoFetchConfig {
+    fn default() -> Self {
+        Self {
+            // 无头 `Workspace::new` 默认关闭，由桌面壳层启动时按用户偏好显式启用，避免影响已有集成测试。
+            interval: crate::i18n::AutoFetchInterval::Off,
+            scope: crate::i18n::AutoFetchScope::ActiveRepo,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Panel {
     Repositories,
@@ -146,6 +163,12 @@ pub enum Action {
     /// Lightweight refresh on window activation: refreshes active repo details and checks
     /// expanded/visible repositories via `.git` fingerprints while marking collapsed ones stale.
     RefreshActive,
+    /// 同步桌面端自动 Fetch 间隔与范围设置。
+    ConfigureAutoFetch(AutoFetchConfig),
+    /// 触发一次到期检查并静默调度自动 Fetch（由桌面定时心跳或窗口重新激活发起）。
+    AutoFetchTick {
+        reset_stale_backoff: bool,
+    },
     Reload,
     AddRepo {
         path: PathBuf,
@@ -285,12 +308,14 @@ enum Event {
         common: Option<PathBuf>,
         result: Result<FetchOutcome, String>,
         at: SystemTime,
+        silent: bool,
     },
     FetchedAll {
         before: SyncSnapshot,
         common: Option<PathBuf>,
         result: Result<FetchAllOutcome, String>,
         at: SystemTime,
+        silent: bool,
     },
     FetchCancelled {
         target: WorktreeTarget,
@@ -370,6 +395,12 @@ pub struct Workspace {
     background_dirty_queued: BTreeSet<WorktreeId>,
     background_dirty_in_flight: BTreeSet<WorktreeId>,
     last_background_dirty_sweep: Option<Instant>,
+    auto_fetch: AutoFetchConfig,
+    auto_fetch_armed: bool,
+    auto_fetch_records: BTreeMap<WorktreeId, status::AutoFetchRecord>,
+    auto_fetch_queue: VecDeque<status::AutoFetchJob>,
+    auto_fetch_queued: BTreeSet<WorktreeId>,
+    auto_fetch_in_flight: BTreeMap<WorktreeId, status::AutoFetchFlight>,
     pub container_discovery: Option<ContainerDiscovery>,
     pub selected: Option<WorktreeId>,
     pub active_linked: Option<ActiveLinkedWorktree>,
@@ -472,6 +503,12 @@ impl Workspace {
                 background_dirty_queued: BTreeSet::new(),
                 background_dirty_in_flight: BTreeSet::new(),
                 last_background_dirty_sweep: None,
+                auto_fetch: AutoFetchConfig::default(),
+                auto_fetch_armed: false,
+                auto_fetch_records: BTreeMap::new(),
+                auto_fetch_queue: VecDeque::new(),
+                auto_fetch_queued: BTreeSet::new(),
+                auto_fetch_in_flight: BTreeMap::new(),
                 container_discovery: None,
                 selected: None,
                 active_linked: None,
@@ -880,7 +917,22 @@ impl Workspace {
             Action::Daily(action) => self.dispatch_daily(action),
             Action::Stash(action) => self.dispatch_stash(*action),
             Action::CherryPick(action) => self.dispatch_cherry_pick(*action),
-            Action::RepoOp(action) => self.dispatch_repo_op(*action),
+            Action::RepoOp(action) => {
+                if let RepoOpAction::AddRemote { target, .. }
+                | RepoOpAction::SetRemoteUrl { target, .. }
+                | RepoOpAction::RemoveRemote { target, .. } = action.as_ref()
+                {
+                    let ids = self.related_worktrees(target);
+                    for id in ids {
+                        if let Some(rec) = self.auto_fetch_records.get_mut(&id) {
+                            rec.has_no_remotes = false;
+                            rec.consecutive_failures = 0;
+                            rec.next_allowed_at = Instant::now();
+                        }
+                    }
+                }
+                self.dispatch_repo_op(*action);
+            }
             Action::Shelf(action) => self.dispatch_shelf(*action),
             Action::Select(id) => self.select(Some(id), false),
             Action::SelectLinkedWorktree(path) => self.select_linked_worktree(path),
@@ -995,13 +1047,22 @@ impl Workspace {
             }
             Action::CancelBatchFetch => self.cancel_batch_fetch(),
             Action::RefreshActive => self.refresh_active_view(),
-            Action::Reload => self.runtime.store(|db| {
-                Ok(Event::Board {
-                    board: db.board().map_err(|e| e.to_string())?,
-                    reload: true,
-                    notice: None,
-                })
-            }),
+            Action::ConfigureAutoFetch(config) => self.configure_auto_fetch(config),
+            Action::AutoFetchTick {
+                reset_stale_backoff,
+            } => self.auto_fetch_tick(reset_stale_backoff),
+            Action::Reload => {
+                for rec in self.auto_fetch_records.values_mut() {
+                    rec.has_no_remotes = false;
+                }
+                self.runtime.store(|db| {
+                    Ok(Event::Board {
+                        board: db.board().map_err(|e| e.to_string())?,
+                        reload: true,
+                        notice: None,
+                    })
+                });
+            }
             Action::CreateGroup(name) => {
                 self.edit_catalog(move |db| db.create_group(&name).map(|_| ()))
             }
@@ -1441,13 +1502,15 @@ impl Workspace {
                 common,
                 result,
                 at,
-            } => self.apply_fetch(before, common, result, at),
+                silent,
+            } => self.apply_fetch(before, common, result, at, silent),
             Event::FetchedAll {
                 before,
                 common,
                 result,
                 at,
-            } => self.apply_fetch_all(before, common, result, at),
+                silent,
+            } => self.apply_fetch_all(before, common, result, at, silent),
             Event::FetchCancelled { target } => self.apply_fetch_cancelled(target),
             Event::FetchTime {
                 target,
@@ -1592,6 +1655,13 @@ impl Workspace {
 
         // Filter out already-attached or dismissed paths from pending discovery banners.
         let valid_ids: BTreeSet<WorktreeId> = self.repos.iter().map(|r| r.target.id).collect();
+        self.auto_fetch_records
+            .retain(|id, _| valid_ids.contains(id));
+        self.auto_fetch_queue
+            .retain(|job| valid_ids.contains(&job.id));
+        self.auto_fetch_queued.retain(|id| valid_ids.contains(id));
+        self.auto_fetch_in_flight
+            .retain(|id, _| valid_ids.contains(id));
         self.discovered_nested
             .retain(|parent, _| valid_ids.contains(parent));
         self.scanning_nested

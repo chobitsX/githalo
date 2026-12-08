@@ -407,6 +407,13 @@ impl Workspace {
         self.cancel_review();
         self.cancel_cherry_pick_preview();
         self.cancel_repo_op_preview();
+        let common = self.known_common_dir(target.id);
+        self.cancel_queued_auto_fetch_for(target.id, common.as_deref());
+        let auto_fetch_barriers = if kind != WriteKind::Commit {
+            self.in_flight_auto_fetch_barriers(target.id, common.as_deref())
+        } else {
+            Vec::new()
+        };
         self.daily.notice = None;
         self.daily.error = None;
         self.message = None;
@@ -447,6 +454,9 @@ impl Workspace {
                         current.as_ref() == Some(&target)
                     };
                     if target_valid {
+                        for barrier in &auto_fetch_barriers {
+                            barrier.wait();
+                        }
                         let reporter: Box<dyn FnMut(String, Option<u8>) + Send> =
                             Box::new(move |progress, percent| {
                                 let _ =
@@ -1079,7 +1089,11 @@ impl Workspace {
             Vec::new()
         } else if let Some((receipt, at)) = pulled {
             let common = self.known_common_dir(target.id);
-            self.record_fetch_outcome(&target, common.as_deref(), receipt, at)
+            let updated = self.record_fetch_outcome(&target, common.as_deref(), receipt, at);
+            for &id in &updated {
+                self.record_auto_fetch_manual_success(id, at);
+            }
+            updated
         } else {
             self.related_worktrees(&target)
         };

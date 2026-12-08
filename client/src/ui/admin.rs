@@ -7,7 +7,9 @@ use std::sync::Arc;
 
 use githalo::branch_ops::PullStrategy;
 use githalo::history::ChangedFile;
-use githalo::i18n::{LanguagePreference, is_zh, tr};
+use githalo::i18n::{
+    AUTO_FETCH_INTERVALS, AutoFetchInterval, AutoFetchScope, LanguagePreference, is_zh, tr,
+};
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::theme::{self as app_theme, ThemePreference};
 use githalo::workspace::{FileInspectData, GroupId, RepoOpAction};
@@ -3179,99 +3181,267 @@ impl DesktopView {
             (PullStrategy::Rebase, None),
         ];
 
-        div().flex().flex_col().gap(px(20.)).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(settings_section_label(tr(
-                    "默认 PULL 更新策略",
-                    "DEFAULT PULL STRATEGY",
-                )))
-                .child(
-                    settings_card().children(strategies.into_iter().enumerate().map(
-                        |(idx, (strategy, badge))| {
-                            let selected = self.default_pull_strategy == strategy;
-                            div()
-                                .id(("settings-pull-strategy", idx))
-                                .role(Role::Button)
-                                .aria_selected(selected)
-                                .tab_index(0)
-                                .when(idx > 0, |row| {
-                                    row.border_t_1().border_color(rgb(theme().border))
-                                })
-                                .px(px(14.))
-                                .py(px(11.))
-                                .bg(rgb(if selected {
-                                    theme().brand_bg
-                                } else {
-                                    theme().card
-                                }))
-                                .hover(move |s| {
-                                    s.bg(rgb(if selected {
+        let auto_fetch_enabled = self.auto_fetch_interval != AutoFetchInterval::Off;
+        let scopes = [
+            (AutoFetchScope::ActiveRepo, Some(tr("推荐", "Recommended"))),
+            (AutoFetchScope::ActiveAndVisibleTopLevel, None),
+        ];
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(settings_section_label(tr(
+                        "默认 PULL 更新策略",
+                        "DEFAULT PULL STRATEGY",
+                    )))
+                    .child(
+                        settings_card().children(strategies.into_iter().enumerate().map(
+                            |(idx, (strategy, badge))| {
+                                let selected = self.default_pull_strategy == strategy;
+                                div()
+                                    .id(("settings-pull-strategy", idx))
+                                    .role(Role::Button)
+                                    .aria_selected(selected)
+                                    .tab_index(0)
+                                    .when(idx > 0, |row| {
+                                        row.border_t_1().border_color(rgb(theme().border))
+                                    })
+                                    .px(px(14.))
+                                    .py(px(11.))
+                                    .bg(rgb(if selected {
                                         theme().brand_bg
                                     } else {
-                                        theme().hover
+                                        theme().card
                                     }))
-                                })
-                                .flex()
-                                .items_start()
-                                .gap(px(10.))
-                                .child(div().pt(px(2.)).child(radio_dot(selected)))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(7.))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.5))
-                                                        .font_weight(if selected {
-                                                            FontWeight::SEMIBOLD
-                                                        } else {
-                                                            FontWeight::MEDIUM
-                                                        })
-                                                        .text_color(rgb(if selected {
-                                                            theme().brand_text
-                                                        } else {
-                                                            theme().text
-                                                        }))
-                                                        .child(strategy.label()),
-                                                )
-                                                .when_some(badge, |row, text| {
-                                                    row.child(pill(
-                                                        text,
-                                                        theme().panel,
-                                                        theme().brand_border,
-                                                        theme().brand_text,
-                                                    ))
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .line_height(px(16.))
-                                                .text_color(rgb(theme().subtle))
-                                                .child(strategy.description()),
-                                        ),
-                                )
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.default_pull_strategy = strategy;
-                                    view.save_preferences();
-                                    cx.notify();
-                                }))
-                        },
-                    )),
-                ),
-        )
-        // 3. Software Update
+                                    .hover(move |s| {
+                                        s.bg(rgb(if selected {
+                                            theme().brand_bg
+                                        } else {
+                                            theme().hover
+                                        }))
+                                    })
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(10.))
+                                    .child(div().pt(px(2.)).child(radio_dot(selected)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(if selected {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(rgb(if selected {
+                                                                theme().brand_text
+                                                            } else {
+                                                                theme().text
+                                                            }))
+                                                            .child(strategy.label()),
+                                                    )
+                                                    .when_some(badge, |row, text| {
+                                                        row.child(pill(
+                                                            text,
+                                                            theme().panel,
+                                                            theme().brand_border,
+                                                            theme().brand_text,
+                                                        ))
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .line_height(px(16.))
+                                                    .text_color(rgb(theme().subtle))
+                                                    .child(strategy.description()),
+                                            ),
+                                    )
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.default_pull_strategy = strategy;
+                                        view.save_preferences();
+                                        cx.notify();
+                                    }))
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(settings_section_label(tr(
+                        "自动获取远端更新",
+                        "AUTOMATIC FETCH",
+                    )))
+                    .child(
+                        settings_card()
+                            .child(
+                                div()
+                                    .px(px(14.))
+                                    .py(px(11.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme().text))
+                                                    .child(tr("检查频率", "Fetch Interval")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.))
+                                                    .rounded(px(6.))
+                                                    .bg(rgb(theme().sidebar_bg))
+                                                    .p(px(3.))
+                                                    .children(
+                                                        AUTO_FETCH_INTERVALS
+                                                            .into_iter()
+                                                            .enumerate()
+                                                            .map(|(i, interval)| {
+                                                                let active =
+                                                                    self.auto_fetch_interval == interval;
+                                                                text_button(
+                                                                    ("settings-auto-fetch-interval", i),
+                                                                    interval.label(),
+                                                                    active,
+                                                                )
+                                                                .aria_selected(active)
+                                                                .on_click(cx.listener(
+                                                                    move |view, _, _, cx| {
+                                                                        view.set_auto_fetch_interval(
+                                                                            interval, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                            }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.))
+                                            .text_color(rgb(theme().subtle))
+                                            .child(tr(
+                                                "窗口位于前台时在后台静默同步远端更新；断网自动退避，切仓或切回窗口时按需补刷",
+                                                "Silently fetches remote updates while active; backs off automatically offline and catches up on repository switch or window focus",
+                                            )),
+                                    ),
+                            )
+                            .children(scopes.into_iter().enumerate().map(|(idx, (scope, badge))| {
+                                let selected = self.auto_fetch_scope == scope;
+                                div()
+                                    .id(("settings-auto-fetch-scope", idx))
+                                    .role(Role::Button)
+                                    .aria_selected(selected && auto_fetch_enabled)
+                                    .when(auto_fetch_enabled, |row| row.tab_index(0))
+                                    .border_t_1()
+                                    .border_color(rgb(theme().border))
+                                    .px(px(14.))
+                                    .py(px(11.))
+                                    .when(!auto_fetch_enabled, |row| row.opacity(0.45))
+                                    .bg(rgb(if selected && auto_fetch_enabled {
+                                        theme().brand_bg
+                                    } else {
+                                        theme().card
+                                    }))
+                                    .when(auto_fetch_enabled, |row| {
+                                        row.hover(move |s| {
+                                            s.bg(rgb(if selected {
+                                                theme().brand_bg
+                                            } else {
+                                                theme().hover
+                                            }))
+                                        })
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.set_auto_fetch_scope(scope, cx);
+                                        }))
+                                    })
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .pt(px(2.))
+                                            .child(radio_dot(selected && auto_fetch_enabled)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(if selected && auto_fetch_enabled {
+                                                                FontWeight::SEMIBOLD
+                                                            } else {
+                                                                FontWeight::MEDIUM
+                                                            })
+                                                            .text_color(rgb(if selected && auto_fetch_enabled {
+                                                                theme().brand_text
+                                                            } else {
+                                                                theme().text
+                                                            }))
+                                                            .child(scope.label()),
+                                                    )
+                                                    .when_some(badge, |row, text| {
+                                                        row.child(pill(
+                                                            text,
+                                                            theme().panel,
+                                                            theme().brand_border,
+                                                            theme().brand_text,
+                                                        ))
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .line_height(px(16.))
+                                                    .text_color(rgb(theme().subtle))
+                                                    .child(scope.description()),
+                                            ),
+                                    )
+                            })),
+                    ),
+            )
     }
 
     fn settings_updates_pane(&self, cx: &mut Context<Self>) -> Div {

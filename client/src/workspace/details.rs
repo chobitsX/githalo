@@ -9,6 +9,7 @@ impl Workspace {
         self.selected = id;
         self.active_linked = None;
         self.reload_active_context(true);
+        self.maybe_auto_fetch_selected();
     }
 
     /// 无感切入或退出关联工作树（`Some(path)` 切入，`None` 返回当前所属已注册仓库）。

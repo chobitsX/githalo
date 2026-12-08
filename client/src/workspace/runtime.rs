@@ -54,6 +54,9 @@ pub(super) struct Runtime {
     /// 彻底避免预取队列对切仓首屏 History/Changes/Diff 产生队头阻塞。
     pub(super) prefetch: Pool,
     pub(super) fetch: Pool,
+    /// 低并发独立线程池：专用于后台静默自动 Fetch，避免队头阻塞手动 Fetch / 本地状态池，
+    /// 并确保 write -> auto_fetch 与 fetch -> auto_fetch 单向等待无环永不死锁。
+    pub(super) auto_fetch: Pool,
     pub(super) write: Pool,
     /// 单线程本地文件 I/O 池：保证同一文件连续保存/重命名/删除严格 FIFO 保序，
     /// 且不被网络 Pull/Push 写池阻塞。
@@ -158,6 +161,7 @@ impl Runtime {
                 detail: Pool::new("details", detail_threads, events.clone()),
                 prefetch: Pool::new("prefetch", 2, events.clone()),
                 fetch: Pool::new("fetch", fetch_threads, events.clone()),
+                auto_fetch: Pool::new("auto-fetch", 2, events.clone()),
                 // Allow concurrent writes across distinct repositories (e.g. pulling one sub-repo
                 // while committing or pushing another); same-worktree & shared-common-dir
                 // serialization is enforced in `Workspace::write_with_progress`.

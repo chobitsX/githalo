@@ -8,8 +8,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use async_channel::{Receiver, TryRecvError};
+use githalo::i18n::{AutoFetchInterval, AutoFetchScope};
 use githalo::registry::Registry;
-use githalo::workspace::{Action, GroupId, GroupView, Panel, Update, Workspace, WorktreeId};
+use githalo::workspace::{
+    Action, AutoFetchConfig, GroupId, GroupView, NestedAdoptMode, Panel, Update, Workspace,
+    WorktreeId,
+};
 use githalo::worktree::SyncCounts;
 use tempfile::tempdir;
 
@@ -1566,4 +1570,239 @@ fn expand_project_dir_opens_nested_folders_along_relative_path() {
             "expected expanded directory {dir} in tree"
         );
     }
+}
+
+#[test]
+fn auto_fetch_active_repo_silently_updates_refs_without_toast_or_spinner() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let repo = root.join("active-repo");
+    successful_git(
+        git_command(&root)
+            .args(["clone", "--quiet", "--no-local", "--branch", "base"])
+            .arg(githalo::platform::git_path(&remote))
+            .arg(githalo::platform::git_path(&repo)),
+    );
+    let repo = repo.canonicalize().unwrap();
+
+    let mut harness = Harness::open(&root.join("workspace.sqlite3"));
+    let id = harness.add_repo(&repo, None);
+    harness.wait("settle initial workspace reads", settled);
+    // 借由单线程 SQLite FIFO 队列排空前面 apply_status 发出的 FetchTime 查询。
+    let _ = harness.create_group("sync-1");
+    while let Ok(u) = harness.updates.try_recv() {
+        harness.workspace.apply(u);
+    }
+    assert!(harness.workspace.repo(id).unwrap().last_fetch.is_none());
+
+    // 远端主分支推进一个提交并新增一条分支，同时确保未到间隔时不重复触发。
+    git(&remote, &["update-ref", "refs/heads/base", UPSTREAM]);
+    git(
+        &remote,
+        &["update-ref", "refs/heads/feature/auto-sync", LOCAL],
+    );
+
+    harness
+        .workspace
+        .dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+            interval: AutoFetchInterval::Minutes5,
+            scope: AutoFetchScope::ActiveRepo,
+        }));
+    harness.workspace.dispatch(Action::AutoFetchTick {
+        reset_stale_backoff: false,
+    });
+
+    harness.wait("finish silent active auto-fetch", |ws| {
+        settled(ws)
+            && !ws.repo(id).unwrap().is_auto_fetching()
+            && ws.repo(id).unwrap().counts == behind(1)
+            && ws.repo(id).unwrap().last_fetch.is_some()
+            && ws.daily.branches.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .remote_branches()
+                    .iter()
+                    .any(|b| b.name == "origin/feature/auto-sync")
+            })
+    });
+
+    let row = harness.workspace.repo(id).unwrap();
+    assert!(!row.fetching);
+    assert!(!row.is_auto_fetching());
+    assert_eq!(harness.workspace.message, None);
+
+    // 未到 5 分钟间隔再次 tick，不应重复拉取。
+    git(
+        &remote,
+        &["update-ref", "refs/heads/feature/not-due-yet", UPSTREAM],
+    );
+    harness.workspace.dispatch(Action::AutoFetchTick {
+        reset_stale_backoff: false,
+    });
+    assert!(!harness.workspace.repo(id).unwrap().is_auto_fetching());
+    while let Ok(u) = harness.updates.try_recv() {
+        harness.workspace.apply(u);
+    }
+    let probe = git_command(&repo)
+        .args([
+            "show-ref",
+            "--verify",
+            "--quiet",
+            "refs/remotes/origin/feature/not-due-yet",
+        ])
+        .output()
+        .unwrap();
+    assert!(!probe.status.success());
+}
+
+#[test]
+fn auto_fetch_failure_stays_completely_silent_and_backs_off() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let repo = clone_worktree(&root, &remote, "offline-repo", "base");
+
+    let mut harness = Harness::open(&root.join("workspace.sqlite3"));
+    let id = harness.add_repo(&repo, None);
+    harness.wait("settle initial workspace reads", settled);
+    let _ = harness.create_group("sync-2");
+    while let Ok(u) = harness.updates.try_recv() {
+        harness.workspace.apply(u);
+    }
+
+    // 删除远端模拟断网/远端不可达，验证静默失败不弹 Toast、不标红且进入退避期。
+    fs::remove_dir_all(&remote).unwrap();
+
+    harness
+        .workspace
+        .dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+            interval: AutoFetchInterval::Minutes5,
+            scope: AutoFetchScope::ActiveRepo,
+        }));
+    harness.workspace.dispatch(Action::AutoFetchTick {
+        reset_stale_backoff: false,
+    });
+    assert!(harness.workspace.repo(id).unwrap().is_auto_fetching());
+
+    let first = harness.receive("finish silent auto-fetch failure", Instant::now() + WAIT);
+    harness.workspace.apply(first);
+    harness.wait("settle failed auto-fetch", |ws| {
+        settled(ws) && !ws.repo(id).unwrap().is_auto_fetching()
+    });
+
+    let row = harness.workspace.repo(id).unwrap();
+    assert_eq!(harness.workspace.message, None);
+    assert_eq!(row.issue, None);
+    assert!(!row.historical);
+    assert!(row.last_fetch.is_none());
+    assert!(!row.fetching);
+
+    // 处于指数退避期内，再次 tick 不应立即重试。
+    harness.workspace.dispatch(Action::AutoFetchTick {
+        reset_stale_backoff: false,
+    });
+    assert!(!harness.workspace.repo(id).unwrap().is_auto_fetching());
+}
+
+#[test]
+fn auto_fetch_visible_top_level_skips_collapsed_groups_and_nested_children() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let active_repo = clone_worktree(&root, &remote, "active-repo", "base");
+    let visible_top = clone_worktree(&root, &remote, "visible-top", "base");
+    let nested_child = clone_worktree(&visible_top, &remote, "nested-child", "base");
+    let collapsed_repo = clone_worktree(&root, &remote, "collapsed-repo", "base");
+
+    let mut harness = Harness::open(&root.join("workspace.sqlite3"));
+    let expanded_group = harness.create_group("Expanded");
+    let collapsed_group = harness.create_group("Collapsed");
+    let active_id = harness.add_repo(&active_repo, Some(expanded_group));
+    let visible_top_id = harness.add_repo(&visible_top, Some(expanded_group));
+    let collapsed_id = harness.add_repo(&collapsed_repo, Some(collapsed_group));
+    harness.wait("settle top-level repos", settled);
+
+    harness.workspace.dispatch(Action::AdoptNested {
+        parent: visible_top_id,
+        paths: vec![nested_child.clone()],
+        mode: NestedAdoptMode::UnderParent,
+    });
+    harness.wait("adopt nested child under visible_top", |ws| {
+        settled(ws)
+            && ws
+                .nested
+                .get(&visible_top_id)
+                .is_some_and(|n| n.children.len() == 1)
+    });
+    let child_id = harness.workspace.nested[&visible_top_id].children[0];
+    if !harness.workspace.nested[&visible_top_id].expanded {
+        harness
+            .workspace
+            .dispatch(Action::ToggleNested(visible_top_id));
+    }
+    harness
+        .workspace
+        .dispatch(Action::ToggleGroup(Some(collapsed_group)));
+    assert!(!harness.group(Some(collapsed_group)).expanded);
+
+    harness.workspace.dispatch(Action::Select(active_id));
+    harness.wait("settle selected active repo and nested child", |ws| {
+        settled(ws)
+            && ws.selected == Some(active_id)
+            && ws.repo(active_id).is_some_and(|r| r.has_status())
+            && ws.repo(visible_top_id).is_some_and(|r| r.has_status())
+            && ws.repo(child_id).is_some_and(|r| r.has_status())
+    });
+    let _ = harness.create_group("sync-3");
+    while let Ok(u) = harness.updates.try_recv() {
+        harness.workspace.apply(u);
+    }
+
+    // 远端推进提交：仅当前仓和已展开顶层仓应静默同步，子仓与折叠组均应被跳过。
+    git(&remote, &["update-ref", "refs/heads/base", UPSTREAM]);
+
+    harness
+        .workspace
+        .dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+            interval: AutoFetchInterval::Minutes5,
+            scope: AutoFetchScope::ActiveAndVisibleTopLevel,
+        }));
+    harness.workspace.dispatch(Action::AutoFetchTick {
+        reset_stale_backoff: false,
+    });
+
+    harness.wait(
+        "finish auto-fetch for active and visible top-level repos",
+        |ws| {
+            settled(ws)
+                && !ws.repo(active_id).unwrap().is_auto_fetching()
+                && !ws.repo(visible_top_id).unwrap().is_auto_fetching()
+                && ws.repo(active_id).unwrap().counts == behind(1)
+                && ws.repo(visible_top_id).unwrap().counts == behind(1)
+                && ws.repo(active_id).unwrap().last_fetch.is_some()
+                && ws.repo(visible_top_id).unwrap().last_fetch.is_some()
+        },
+    );
+    while let Ok(u) = harness.updates.try_recv() {
+        harness.workspace.apply(u);
+    }
+
+    assert_eq!(harness.workspace.message, None);
+    let child_row = harness.workspace.repo(child_id).unwrap();
+    assert!(!child_row.is_auto_fetching());
+    assert!(child_row.last_fetch.is_none());
+    assert_eq!(child_row.counts, behind(0));
+    assert_eq!(
+        git(&nested_child, &["rev-parse", "refs/remotes/origin/base"]).trim(),
+        BASE
+    );
+
+    let collapsed_row = harness.workspace.repo(collapsed_id).unwrap();
+    assert!(!collapsed_row.is_auto_fetching());
+    assert!(collapsed_row.last_fetch.is_none());
+    assert_eq!(collapsed_row.counts, behind(0));
+    assert_eq!(
+        git(&collapsed_repo, &["rev-parse", "refs/remotes/origin/base"]).trim(),
+        BASE
+    );
 }

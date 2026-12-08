@@ -1,8 +1,68 @@
 use super::*;
+use crate::i18n::{AutoFetchInterval, AutoFetchScope};
 use crate::registry::HistoricalCounts;
 use crate::worktree::{SyncCounts, SyncStatus, UpstreamStatus};
 use std::ffi::OsStr;
-use std::sync::atomic::AtomicBool;
+use std::sync::{Condvar, Mutex, atomic::AtomicBool};
+
+const AUTO_FETCH_MAX_IN_FLIGHT: usize = 2;
+const AUTO_FETCH_VISIBLE_TOP_LIMIT: usize = 24;
+const AUTO_FETCH_MIN_ATTEMPT_GAP: Duration = Duration::from_secs(15);
+const AUTO_FETCH_MAX_BACKOFF: Duration = Duration::from_secs(60 * 60);
+const AUTO_FETCH_ACTIVATION_BACKOFF_RESET: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Debug)]
+pub(super) struct AutoFetchBarrier(Arc<(Mutex<bool>, Condvar)>);
+
+impl AutoFetchBarrier {
+    fn new() -> Self {
+        Self(Arc::new((Mutex::new(false), Condvar::new())))
+    }
+
+    pub(super) fn wait(&self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            done = cvar.wait(done).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn release(&self) {
+        let (lock, cvar) = &*self.0;
+        let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cvar.notify_all();
+    }
+}
+
+struct AutoFetchBarrierGuard(AutoFetchBarrier);
+
+impl Drop for AutoFetchBarrierGuard {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AutoFetchRecord {
+    pub(super) last_attempt: Instant,
+    pub(super) last_success: Option<SystemTime>,
+    pub(super) consecutive_failures: u32,
+    pub(super) next_allowed_at: Instant,
+    pub(super) has_no_remotes: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AutoFetchJob {
+    pub(super) id: WorktreeId,
+    pub(super) full: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AutoFetchFlight {
+    pub(super) common: Option<PathBuf>,
+    pub(super) barrier: AutoFetchBarrier,
+}
 
 /// Snapshot of an in-flight group or parent+nested batch fetch operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -59,8 +119,10 @@ pub struct RepoRow {
     pub historical_at: Option<SystemTime>,
     pub loading: bool,
     pub fetching: bool,
+    auto_fetching: bool,
     pub stale: bool,
     pub last_fetch: Option<SystemTime>,
+    fetch_time_loaded: bool,
     snapshot: Option<SyncSnapshot>,
     common: Option<PathBuf>,
     stamp: Option<git::RepoStateStamp>,
@@ -202,6 +264,11 @@ impl RepoRow {
         !self.dirty_loading && (self.dirty_stale || self.local_changes.is_none())
     }
 
+    /// 仓库是否正在后台静默自动获取远端更新。
+    pub fn is_auto_fetching(&self) -> bool {
+        self.auto_fetching
+    }
+
     #[doc(hidden)]
     pub fn test_stub(target: WorktreeTarget) -> Self {
         Self::new(target)
@@ -232,8 +299,10 @@ impl RepoRow {
             historical_at: None,
             loading: false,
             fetching: false,
+            auto_fetching: false,
             stale: false,
             last_fetch: None,
+            fetch_time_loaded: false,
             snapshot: None,
             common: None,
             stamp: None,
@@ -544,6 +613,7 @@ impl Workspace {
         }
         if row.snapshot.as_ref().and_then(|s| tracking(&s.status)) != tracking(&snapshot.status) {
             row.last_fetch = None;
+            row.fetch_time_loaded = false;
         }
         if row.snapshot.as_ref().and_then(|s| source(&s.status)) != source(&snapshot.status) {
             row.confirmed = None;
@@ -588,6 +658,7 @@ impl Workspace {
                 if needs_db {
                     if let Some(row) = self.repo_mut(target.id) {
                         row.db_lookup_key = Some(key.clone());
+                        row.fetch_time_loaded = false;
                     }
                     let (branch, config, tracking) = key;
                     self.runtime.store(move |db| {
@@ -617,11 +688,19 @@ impl Workspace {
                             comparison,
                         })
                     });
+                } else if self.selected == Some(target.id)
+                    && self.repo(target.id).is_some_and(|r| r.fetch_time_loaded)
+                {
+                    self.maybe_auto_fetch_selected();
                 }
             }
             None => {
                 if let Some(row) = self.repo_mut(target.id) {
                     row.db_lookup_key = None;
+                    row.fetch_time_loaded = true;
+                }
+                if self.selected == Some(target.id) {
+                    self.maybe_auto_fetch_selected();
                 }
             }
         }
@@ -635,10 +714,13 @@ impl Workspace {
         at: Option<SystemTime>,
         comparison: Option<(OsString, HistoricalCounts)>,
     ) {
+        let mut matched = false;
         if let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target)
             && row.snapshot.as_ref().and_then(|s| tracking(&s.status))
                 == Some((&config, reference.as_os_str()))
         {
+            matched = true;
+            row.fetch_time_loaded = true;
             let prev_fetch = row.last_fetch;
             let prev_confirmed = row.confirmed;
             row.last_fetch = row.last_fetch.max(at);
@@ -656,6 +738,9 @@ impl Workspace {
                 row.publish();
                 self.bump_board_version();
             }
+        }
+        if matched && self.selected == Some(target.id) {
+            self.maybe_auto_fetch_selected();
         }
     }
 
@@ -847,27 +932,40 @@ impl Workspace {
             }
             return;
         }
-        let Some(row) = self.repo_mut(id) else {
+        let Some(row) = self.repo(id) else {
             return;
         };
         if row.fetching {
             return;
         }
-        row.fetching = true;
         let target = row.target.clone();
+        self.cancel_queued_auto_fetch_for(id, common.as_deref());
+        let auto_fetch_barriers = self.in_flight_auto_fetch_barriers(id, common.as_deref());
+        if let Some(row) = self.repo_mut(id) {
+            row.fetching = true;
+        }
         self.bump_board_version();
         let fetch = self.runtime.fetch.clone();
         self.runtime.status.execute(move || {
             let result = git::read_sync_with_common(&target);
-            let before = result.snapshot;
-            let common = result.common;
+            let mut before = result.snapshot;
+            let mut common = result.common;
             fetch.run(move || {
+                if !auto_fetch_barriers.is_empty() {
+                    for barrier in &auto_fetch_barriers {
+                        barrier.wait();
+                    }
+                    let refreshed = git::read_sync_with_common(&target);
+                    before = refreshed.snapshot;
+                    common = refreshed.common;
+                }
                 let result = git::fetch_all_remotes(&before);
                 Event::FetchedAll {
                     before,
                     common,
                     result,
                     at: SystemTime::now(),
+                    silent: false,
                 }
             });
         });
@@ -907,14 +1005,18 @@ impl Workspace {
         {
             return false;
         }
-        let Some(row) = self.repo_mut(id) else {
+        let Some(row) = self.repo(id) else {
             return false;
         };
         if row.fetching {
             return false;
         }
-        row.fetching = true;
         let target = row.target.clone();
+        self.cancel_queued_auto_fetch_for(id, common.as_deref());
+        let auto_fetch_barriers = self.in_flight_auto_fetch_barriers(id, common.as_deref());
+        if let Some(row) = self.repo_mut(id) {
+            row.fetching = true;
+        }
         self.bump_board_version();
         let fetch = self.runtime.fetch.clone();
         let events = self.runtime.events_sender();
@@ -924,10 +1026,22 @@ impl Workspace {
                 return;
             }
             let result = git::read_sync_with_common(&target);
-            let before = result.snapshot;
-            let common = result.common;
+            let mut before = result.snapshot;
+            let mut common = result.common;
             fetch.run(move || {
-                if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                if !auto_fetch_barriers.is_empty() {
+                    for barrier in &auto_fetch_barriers {
+                        barrier.wait();
+                    }
+                    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return Event::FetchCancelled {
+                            target: before.worktree,
+                        };
+                    }
+                    let refreshed = git::read_sync_with_common(&target);
+                    before = refreshed.snapshot;
+                    common = refreshed.common;
+                } else if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
                     return Event::FetchCancelled {
                         target: before.worktree,
                     };
@@ -938,6 +1052,7 @@ impl Workspace {
                     common,
                     result,
                     at: SystemTime::now(),
+                    silent: false,
                 }
             });
         });
@@ -961,11 +1076,54 @@ impl Workspace {
         common: Option<PathBuf>,
         result: Result<FetchOutcome, String>,
         at: SystemTime,
+        silent: bool,
     ) {
-        let target = before.worktree;
+        let target = before.worktree.clone();
+        if silent {
+            self.auto_fetch_in_flight.remove(&target.id);
+            let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target) else {
+                self.pump_auto_fetch();
+                return;
+            };
+            row.auto_fetching = false;
+            match result {
+                Err(_) => {
+                    self.record_auto_fetch_failure(target.id);
+                }
+                Ok(outcome) => {
+                    let oid_changed = matches!(
+                        &outcome,
+                        FetchOutcome::Fetched { oid, .. }
+                            if snapshot_upstream_oid(&before) != Some(oid.as_str())
+                    );
+                    let affected =
+                        self.record_fetch_outcome(&target, common.as_deref(), outcome, at);
+                    for &id in &affected {
+                        self.record_auto_fetch_success(id, at);
+                    }
+                    if oid_changed {
+                        if self.selected.is_some_and(|id| affected.contains(&id)) {
+                            self.load_history();
+                            self.load_branches();
+                            if self.active_linked.is_some() {
+                                self.load_active_linked_status();
+                            }
+                        }
+                        for id in affected {
+                            self.start_status(id);
+                        }
+                        self.bump_board_version();
+                    }
+                }
+            }
+            self.pump_auto_fetch();
+            return;
+        }
+
         let failed = result.is_err();
         let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target) else {
             self.record_batch_fetch_settlement(target.id, failed, false);
+            self.pump_auto_fetch();
             return;
         };
         row.fetching = false;
@@ -982,7 +1140,10 @@ impl Workspace {
                 }
             }
             Ok(outcome) => {
-                affected = self.record_fetch_outcome(&target, common.as_deref(), outcome, at)
+                affected = self.record_fetch_outcome(&target, common.as_deref(), outcome, at);
+                for &id in &affected {
+                    self.record_auto_fetch_manual_success(id, at);
+                }
             }
         }
         self.record_batch_fetch_settlement(target.id, failed, false);
@@ -997,6 +1158,7 @@ impl Workspace {
             self.start_status(id);
         }
         self.bump_board_version();
+        self.pump_auto_fetch();
     }
 
     pub(super) fn apply_fetch_all(
@@ -1005,9 +1167,87 @@ impl Workspace {
         common: Option<PathBuf>,
         result: Result<FetchAllOutcome, String>,
         at: SystemTime,
+        silent: bool,
     ) {
-        let target = before.worktree;
+        let target = before.worktree.clone();
+        if silent {
+            self.auto_fetch_in_flight.remove(&target.id);
+            let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target) else {
+                self.pump_auto_fetch();
+                return;
+            };
+            row.auto_fetching = false;
+            match result {
+                Err(_) => {
+                    self.record_auto_fetch_failure(target.id);
+                }
+                Ok(outcome) => {
+                    if outcome.remote_count == 0 {
+                        self.record_auto_fetch_no_remotes(target.id);
+                        self.pump_auto_fetch();
+                        return;
+                    }
+                    let upstream_oid_changed = matches!(
+                        &outcome.upstream,
+                        FetchOutcome::Fetched { oid, .. }
+                            if snapshot_upstream_oid(&before) != Some(oid.as_str())
+                    );
+                    let refs_changed = outcome.new_branches > 0
+                        || outcome.updated_branches > 0
+                        || outcome.pruned_branches > 0
+                        || outcome.updated_tags > 0
+                        || upstream_oid_changed;
+                    let mut affected =
+                        self.record_fetch_outcome(&target, common.as_deref(), outcome.upstream, at);
+                    if common.is_some() {
+                        for sibling in &self.repos {
+                            if sibling.common.as_deref() == common.as_deref()
+                                && !affected.contains(&sibling.target.id)
+                            {
+                                affected.push(sibling.target.id);
+                            }
+                        }
+                    }
+                    let mut time_updated = false;
+                    for &id in &affected {
+                        self.record_auto_fetch_success(id, at);
+                        if let Some(row) = self.repo_mut(id)
+                            && row
+                                .snapshot
+                                .as_ref()
+                                .and_then(|s| tracking(&s.status))
+                                .is_none()
+                        {
+                            let next = row.last_fetch.max(Some(at));
+                            if row.last_fetch != next {
+                                row.last_fetch = next;
+                                time_updated = true;
+                            }
+                        }
+                    }
+                    if refs_changed {
+                        if self.selected.is_some_and(|id| affected.contains(&id)) {
+                            self.load_history();
+                            self.load_branches();
+                            if self.active_linked.is_some() {
+                                self.load_active_linked_status();
+                            }
+                        }
+                        for id in affected {
+                            self.start_status(id);
+                        }
+                        self.bump_board_version();
+                    } else if time_updated {
+                        self.bump_board_version();
+                    }
+                }
+            }
+            self.pump_auto_fetch();
+            return;
+        }
+
         let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target) else {
+            self.pump_auto_fetch();
             return;
         };
         row.fetching = false;
@@ -1026,6 +1266,7 @@ impl Workspace {
                 }
             }
             Ok(outcome) => {
+                let has_remotes = outcome.remote_count > 0;
                 let summary = format_fetch_all_summary(&outcome);
                 affected =
                     self.record_fetch_outcome(&target, common.as_deref(), outcome.upstream, at);
@@ -1037,6 +1278,11 @@ impl Workspace {
                         {
                             affected.push(sibling.target.id);
                         }
+                    }
+                }
+                if has_remotes {
+                    for &id in &affected {
+                        self.record_auto_fetch_manual_success(id, at);
                     }
                 }
                 self.message = Some(summary);
@@ -1053,6 +1299,7 @@ impl Workspace {
             self.start_status(id);
         }
         self.bump_board_version();
+        self.pump_auto_fetch();
     }
     // Standalone Fetch and the network phase of Pull share exactly the same timestamp rules.
     pub(super) fn record_fetch_outcome(
@@ -1124,6 +1371,464 @@ impl Workspace {
     pub(super) fn known_common_dir(&self, id: WorktreeId) -> Option<PathBuf> {
         self.repo(id).and_then(|row| row.common.clone())
     }
+
+    pub(super) fn configure_auto_fetch(&mut self, config: AutoFetchConfig) {
+        let prev = self.auto_fetch;
+        self.auto_fetch = config;
+        if config.interval == AutoFetchInterval::Off {
+            self.auto_fetch_queue.clear();
+            self.auto_fetch_queued.clear();
+            return;
+        }
+        let became_enabled = prev.interval == AutoFetchInterval::Off;
+        let interval_shortened = match (prev.interval.duration(), config.interval.duration()) {
+            (Some(old), Some(new)) => new < old,
+            _ => false,
+        };
+        let scope_widened = prev.scope == AutoFetchScope::ActiveRepo
+            && config.scope == AutoFetchScope::ActiveAndVisibleTopLevel;
+        if became_enabled || interval_shortened || scope_widened {
+            let now = Instant::now();
+            for rec in self.auto_fetch_records.values_mut() {
+                rec.consecutive_failures = 0;
+                rec.next_allowed_at = now;
+            }
+        }
+    }
+
+    pub(super) fn auto_fetch_tick(&mut self, reset_stale_backoff: bool) {
+        self.auto_fetch_armed = true;
+        let Some(interval) = self.auto_fetch.interval.duration() else {
+            return;
+        };
+        if !self.ready {
+            return;
+        }
+        let now_inst = Instant::now();
+        let now_sys = SystemTime::now();
+        if reset_stale_backoff {
+            for rec in self.auto_fetch_records.values_mut() {
+                if rec.consecutive_failures > 0
+                    && now_inst.saturating_duration_since(rec.last_attempt)
+                        >= AUTO_FETCH_ACTIVATION_BACKOFF_RESET
+                {
+                    rec.next_allowed_at = now_inst;
+                }
+            }
+        }
+
+        let mut seen_common = BTreeSet::new();
+        if let Some(sel) = self.selected
+            && let Some(row) = self.repo(sel)
+            && row_eligible_for_auto_fetch(row, true)
+            && is_auto_fetch_due(
+                interval,
+                now_inst,
+                now_sys,
+                row.last_fetch,
+                self.auto_fetch_records.get(&sel),
+            )
+            && !self.has_repo_conflict_for_auto_fetch(sel, row.common.as_deref())
+        {
+            if let Some(common) = row.common.as_ref() {
+                seen_common.insert(common.clone());
+            }
+            self.enqueue_auto_fetch(sel, true, true);
+        }
+
+        if self.auto_fetch.scope == AutoFetchScope::ActiveAndVisibleTopLevel {
+            let nested_children: BTreeSet<WorktreeId> = self
+                .nested
+                .values()
+                .flat_map(|n| n.children.iter().copied())
+                .collect();
+            let mut seen_members = BTreeSet::new();
+            let mut candidates: Vec<(Option<SystemTime>, WorktreeId, Option<PathBuf>)> = Vec::new();
+            for group in &self.groups {
+                if !group.expanded {
+                    continue;
+                }
+                for &member in &group.members {
+                    if Some(member) == self.selected
+                        || nested_children.contains(&member)
+                        || !seen_members.insert(member)
+                    {
+                        continue;
+                    }
+                    let Some(row) = self.repo(member) else {
+                        continue;
+                    };
+                    if !row_eligible_for_auto_fetch(row, false) {
+                        continue;
+                    }
+                    let rec = self.auto_fetch_records.get(&member);
+                    if !is_auto_fetch_due(interval, now_inst, now_sys, row.last_fetch, rec) {
+                        continue;
+                    }
+                    if self.has_repo_conflict_for_auto_fetch(member, row.common.as_deref()) {
+                        continue;
+                    }
+                    if let Some(common) = row.common.as_ref()
+                        && !seen_common.insert(common.clone())
+                    {
+                        continue;
+                    }
+                    let effective_last = match (row.last_fetch, rec.and_then(|r| r.last_success)) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    candidates.push((effective_last, member, row.common.clone()));
+                }
+            }
+            candidates.sort_by_key(|(last, id, _)| (*last, *id));
+            for (_, id, _) in candidates.into_iter().take(AUTO_FETCH_VISIBLE_TOP_LIMIT) {
+                self.enqueue_auto_fetch(id, false, false);
+            }
+        }
+
+        self.pump_auto_fetch();
+    }
+
+    pub(super) fn maybe_auto_fetch_selected(&mut self) {
+        if !self.auto_fetch_armed || !self.ready {
+            return;
+        }
+        let Some(interval) = self.auto_fetch.interval.duration() else {
+            return;
+        };
+        let Some(sel) = self.selected else {
+            return;
+        };
+        let now_inst = Instant::now();
+        let now_sys = SystemTime::now();
+        let Some(row) = self.repo(sel) else {
+            return;
+        };
+        if !row_eligible_for_auto_fetch(row, true) {
+            return;
+        }
+        if !is_auto_fetch_due(
+            interval,
+            now_inst,
+            now_sys,
+            row.last_fetch,
+            self.auto_fetch_records.get(&sel),
+        ) {
+            return;
+        }
+        if self.has_repo_conflict_for_auto_fetch(sel, row.common.as_deref()) {
+            return;
+        }
+        self.enqueue_auto_fetch(sel, true, true);
+        self.pump_auto_fetch();
+    }
+
+    pub(super) fn cancel_queued_auto_fetch_for(&mut self, id: WorktreeId, common: Option<&Path>) {
+        if self.auto_fetch_queue.is_empty() {
+            return;
+        }
+        let matching: BTreeSet<WorktreeId> = self
+            .repos
+            .iter()
+            .filter(|r| r.target.id == id || (common.is_some() && r.common.as_deref() == common))
+            .map(|r| r.target.id)
+            .collect();
+        self.auto_fetch_queue
+            .retain(|job| job.id != id && !matching.contains(&job.id));
+        self.auto_fetch_queued
+            .retain(|queued_id| *queued_id != id && !matching.contains(queued_id));
+    }
+
+    pub(super) fn in_flight_auto_fetch_barriers(
+        &self,
+        id: WorktreeId,
+        common: Option<&Path>,
+    ) -> Vec<AutoFetchBarrier> {
+        self.auto_fetch_in_flight
+            .iter()
+            .filter(|&(&flight_id, flight)| {
+                flight_id == id || (common.is_some() && flight.common.as_deref() == common)
+            })
+            .map(|(_, flight)| flight.barrier.clone())
+            .collect()
+    }
+
+    pub(super) fn record_auto_fetch_manual_success(&mut self, id: WorktreeId, at: SystemTime) {
+        let now = Instant::now();
+        let rec = self
+            .auto_fetch_records
+            .entry(id)
+            .or_insert(AutoFetchRecord {
+                last_attempt: now,
+                last_success: Some(at),
+                consecutive_failures: 0,
+                next_allowed_at: now,
+                has_no_remotes: false,
+            });
+        rec.last_attempt = now;
+        rec.last_success = rec.last_success.max(Some(at));
+        rec.consecutive_failures = 0;
+        rec.next_allowed_at = now;
+        rec.has_no_remotes = false;
+    }
+
+    fn record_auto_fetch_success(&mut self, id: WorktreeId, at: SystemTime) {
+        let now = Instant::now();
+        let rec = self
+            .auto_fetch_records
+            .entry(id)
+            .or_insert(AutoFetchRecord {
+                last_attempt: now,
+                last_success: Some(at),
+                consecutive_failures: 0,
+                next_allowed_at: now,
+                has_no_remotes: false,
+            });
+        rec.last_success = rec.last_success.max(Some(at));
+        rec.consecutive_failures = 0;
+        rec.next_allowed_at = now;
+        rec.has_no_remotes = false;
+    }
+
+    fn record_auto_fetch_no_remotes(&mut self, id: WorktreeId) {
+        let now = Instant::now();
+        let rec = self
+            .auto_fetch_records
+            .entry(id)
+            .or_insert(AutoFetchRecord {
+                last_attempt: now,
+                last_success: None,
+                consecutive_failures: 0,
+                next_allowed_at: now,
+                has_no_remotes: true,
+            });
+        rec.consecutive_failures = 0;
+        rec.next_allowed_at = now;
+        rec.has_no_remotes = true;
+    }
+
+    fn record_auto_fetch_failure(&mut self, id: WorktreeId) {
+        let base = self
+            .auto_fetch
+            .interval
+            .duration()
+            .unwrap_or(Duration::from_secs(10 * 60));
+        let now = Instant::now();
+        let rec = self
+            .auto_fetch_records
+            .entry(id)
+            .or_insert(AutoFetchRecord {
+                last_attempt: now,
+                last_success: None,
+                consecutive_failures: 0,
+                next_allowed_at: now,
+                has_no_remotes: false,
+            });
+        rec.last_attempt = now;
+        rec.consecutive_failures = rec.consecutive_failures.saturating_add(1);
+        rec.next_allowed_at = now + compute_auto_fetch_backoff(base, rec.consecutive_failures);
+    }
+
+    fn enqueue_auto_fetch(&mut self, id: WorktreeId, full: bool, front: bool) {
+        if self.auto_fetch_in_flight.contains_key(&id) {
+            return;
+        }
+        if self.auto_fetch_queued.contains(&id) {
+            if full {
+                for job in &mut self.auto_fetch_queue {
+                    if job.id == id {
+                        job.full = true;
+                    }
+                }
+            }
+            return;
+        }
+        self.auto_fetch_queued.insert(id);
+        let job = AutoFetchJob { id, full };
+        if front {
+            self.auto_fetch_queue.push_front(job);
+        } else {
+            self.auto_fetch_queue.push_back(job);
+        }
+    }
+
+    fn has_repo_conflict_for_auto_fetch(&self, id: WorktreeId, common: Option<&Path>) -> bool {
+        if self.batch_fetch.is_some() && Some(id) != self.selected {
+            return true;
+        }
+        if self.writes.iter().any(|(other, write)| {
+            write.running()
+                && (*other == id
+                    || (common.is_some()
+                        && self.repo(*other).and_then(|r| r.common.as_deref()) == common))
+        }) {
+            return true;
+        }
+        if self.repos.iter().any(|r| {
+            r.fetching && (r.target.id == id || (common.is_some() && r.common.as_deref() == common))
+        }) {
+            return true;
+        }
+        self.auto_fetch_in_flight.iter().any(|(&other, flight)| {
+            other == id || (common.is_some() && flight.common.as_deref() == common)
+        })
+    }
+
+    fn pump_auto_fetch(&mut self) {
+        if self.auto_fetch.interval == AutoFetchInterval::Off {
+            return;
+        }
+        while self.auto_fetch_in_flight.len() < AUTO_FETCH_MAX_IN_FLIGHT {
+            let Some(job) = self.auto_fetch_queue.pop_front() else {
+                break;
+            };
+            self.auto_fetch_queued.remove(&job.id);
+            let Some(row) = self.repo(job.id) else {
+                continue;
+            };
+            if !row_eligible_for_auto_fetch(row, job.full) {
+                continue;
+            }
+            let common = row.common.clone();
+            if self.has_repo_conflict_for_auto_fetch(job.id, common.as_deref()) {
+                continue;
+            }
+            let target = row.target.clone();
+            let now = Instant::now();
+            let rec = self
+                .auto_fetch_records
+                .entry(job.id)
+                .or_insert(AutoFetchRecord {
+                    last_attempt: now,
+                    last_success: None,
+                    consecutive_failures: 0,
+                    next_allowed_at: now,
+                    has_no_remotes: false,
+                });
+            rec.last_attempt = now;
+            rec.next_allowed_at = now + AUTO_FETCH_MIN_ATTEMPT_GAP;
+
+            if let Some(row) = self.repo_mut(job.id) {
+                row.auto_fetching = true;
+            }
+            let barrier = AutoFetchBarrier::new();
+            self.auto_fetch_in_flight.insert(
+                job.id,
+                AutoFetchFlight {
+                    common,
+                    barrier: barrier.clone(),
+                },
+            );
+
+            let full = job.full;
+            self.runtime.auto_fetch.run(move || {
+                let _guard = AutoFetchBarrierGuard(barrier);
+                let result = git::read_sync_with_common(&target);
+                let before = result.snapshot;
+                let common = result.common;
+                if full {
+                    let result = git::fetch_all_remotes_silent(&before);
+                    Event::FetchedAll {
+                        before,
+                        common,
+                        result,
+                        at: SystemTime::now(),
+                        silent: true,
+                    }
+                } else {
+                    let result = git::fetch_upstream(&before);
+                    Event::Fetched {
+                        before,
+                        common,
+                        result,
+                        at: SystemTime::now(),
+                        silent: true,
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn snapshot_upstream_oid(snapshot: &SyncSnapshot) -> Option<&str> {
+    match &snapshot.status {
+        SyncStatus::Branch {
+            upstream: UpstreamStatus::Resolved { oid, .. },
+            ..
+        } => Some(oid.as_str()),
+        _ => None,
+    }
+}
+
+fn row_eligible_for_auto_fetch(row: &RepoRow, full: bool) -> bool {
+    if !row.has_status() || !row.fetch_time_loaded || row.fetching || row.auto_fetching {
+        return false;
+    }
+    let Some(snapshot) = row.snapshot.as_ref() else {
+        return false;
+    };
+    match &snapshot.status {
+        SyncStatus::WorktreeUnavailable { .. } | SyncStatus::ReadFailed { .. } => false,
+        SyncStatus::Branch { upstream, .. } => {
+            if full {
+                true
+            } else {
+                match upstream {
+                    UpstreamStatus::Resolved { config, .. }
+                    | UpstreamStatus::Unavailable {
+                        config,
+                        tracking_ref: Some(_),
+                    }
+                    | UpstreamStatus::Deleted {
+                        config,
+                        tracking_ref: Some(_),
+                    } => config.remote != ".",
+                    _ => false,
+                }
+            }
+        }
+        SyncStatus::DetachedHead { .. } | SyncStatus::UnbornBranch { .. } => full,
+    }
+}
+
+fn compute_auto_fetch_backoff(base: Duration, consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return base;
+    }
+    let shift = consecutive_failures.saturating_sub(1).min(4);
+    let multiplier = 1u32 << shift;
+    base.saturating_mul(multiplier)
+        .clamp(base, AUTO_FETCH_MAX_BACKOFF)
+}
+
+fn is_auto_fetch_due(
+    interval: Duration,
+    now_inst: Instant,
+    now_sys: SystemTime,
+    last_fetch: Option<SystemTime>,
+    record: Option<&AutoFetchRecord>,
+) -> bool {
+    if let Some(rec) = record {
+        if rec.has_no_remotes {
+            return false;
+        }
+        if now_inst < rec.next_allowed_at {
+            return false;
+        }
+        if now_inst.saturating_duration_since(rec.last_attempt) < AUTO_FETCH_MIN_ATTEMPT_GAP {
+            return false;
+        }
+    }
+    let effective_last = match (last_fetch, record.and_then(|r| r.last_success)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    match effective_last {
+        None => true,
+        Some(ts) => now_sys
+            .duration_since(ts)
+            .is_ok_and(|elapsed| elapsed >= interval),
+    }
 }
 
 fn format_fetch_all_summary(outcome: &FetchAllOutcome) -> String {
@@ -1187,4 +1892,110 @@ fn format_fetch_all_summary(outcome: &FetchAllOutcome) -> String {
         }
     }
     message
+}
+
+#[cfg(test)]
+mod auto_fetch_tests {
+    use super::*;
+
+    #[test]
+    fn auto_fetch_backoff_doubles_and_caps_at_one_hour() {
+        let base = Duration::from_secs(600);
+        assert_eq!(
+            compute_auto_fetch_backoff(base, 0),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            compute_auto_fetch_backoff(base, 1),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            compute_auto_fetch_backoff(base, 2),
+            Duration::from_secs(1200)
+        );
+        assert_eq!(
+            compute_auto_fetch_backoff(base, 3),
+            Duration::from_secs(2400)
+        );
+        assert_eq!(
+            compute_auto_fetch_backoff(base, 4),
+            Duration::from_secs(3600)
+        );
+        assert_eq!(
+            compute_auto_fetch_backoff(base, 10),
+            Duration::from_secs(3600)
+        );
+    }
+
+    #[test]
+    fn auto_fetch_due_respects_interval_backoff_gap_and_no_remotes() {
+        let interval = Duration::from_secs(600);
+        let now_inst = Instant::now();
+        let now_sys = SystemTime::now();
+
+        assert!(is_auto_fetch_due(interval, now_inst, now_sys, None, None));
+
+        let recent_sys = now_sys - Duration::from_secs(120);
+        assert!(!is_auto_fetch_due(
+            interval,
+            now_inst,
+            now_sys,
+            Some(recent_sys),
+            None
+        ));
+
+        let stale_sys = now_sys - Duration::from_secs(601);
+        assert!(is_auto_fetch_due(
+            interval,
+            now_inst,
+            now_sys,
+            Some(stale_sys),
+            None
+        ));
+
+        let no_remotes_rec = AutoFetchRecord {
+            last_attempt: now_inst - Duration::from_secs(1200),
+            last_success: None,
+            consecutive_failures: 0,
+            next_allowed_at: now_inst,
+            has_no_remotes: true,
+        };
+        assert!(!is_auto_fetch_due(
+            interval,
+            now_inst,
+            now_sys,
+            Some(stale_sys),
+            Some(&no_remotes_rec)
+        ));
+
+        let backed_off_rec = AutoFetchRecord {
+            last_attempt: now_inst - Duration::from_secs(60),
+            last_success: None,
+            consecutive_failures: 2,
+            next_allowed_at: now_inst + Duration::from_secs(300),
+            has_no_remotes: false,
+        };
+        assert!(!is_auto_fetch_due(
+            interval,
+            now_inst,
+            now_sys,
+            Some(stale_sys),
+            Some(&backed_off_rec)
+        ));
+
+        let min_gap_rec = AutoFetchRecord {
+            last_attempt: now_inst - Duration::from_secs(5),
+            last_success: None,
+            consecutive_failures: 0,
+            next_allowed_at: now_inst - Duration::from_secs(1),
+            has_no_remotes: false,
+        };
+        assert!(!is_auto_fetch_due(
+            interval,
+            now_inst,
+            now_sys,
+            Some(stale_sys),
+            Some(&min_gap_rec)
+        ));
+    }
 }

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::Duration;
 
 use crate::branch_ops::PullStrategy;
 use crate::theme::ThemePreference;
@@ -232,6 +233,116 @@ impl MarkdownViewMode {
     }
 }
 
+/// 后台静默自动获取远端更新的时间间隔。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AutoFetchInterval {
+    Off,
+    Minutes5,
+    #[default]
+    Minutes10,
+    Minutes20,
+    Minutes30,
+}
+
+/// 设置面板展示的自动 Fetch 间隔选项列表。
+pub const AUTO_FETCH_INTERVALS: [AutoFetchInterval; 5] = [
+    AutoFetchInterval::Off,
+    AutoFetchInterval::Minutes5,
+    AutoFetchInterval::Minutes10,
+    AutoFetchInterval::Minutes20,
+    AutoFetchInterval::Minutes30,
+];
+
+impl AutoFetchInterval {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Minutes5 => "5m",
+            Self::Minutes10 => "10m",
+            Self::Minutes20 => "20m",
+            Self::Minutes30 => "30m",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "0" | "false" | "disabled" => Self::Off,
+            "5m" | "5" => Self::Minutes5,
+            "10m" | "10" => Self::Minutes10,
+            "20m" | "20" => Self::Minutes20,
+            "30m" | "30" => Self::Minutes30,
+            _ => Self::Minutes10,
+        }
+    }
+
+    pub const fn duration(self) -> Option<Duration> {
+        match self {
+            Self::Off => None,
+            Self::Minutes5 => Some(Duration::from_secs(5 * 60)),
+            Self::Minutes10 => Some(Duration::from_secs(10 * 60)),
+            Self::Minutes20 => Some(Duration::from_secs(20 * 60)),
+            Self::Minutes30 => Some(Duration::from_secs(30 * 60)),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => tr("关闭", "Off"),
+            Self::Minutes5 => tr("5 分钟", "5m"),
+            Self::Minutes10 => tr("10 分钟", "10m"),
+            Self::Minutes20 => tr("20 分钟", "20m"),
+            Self::Minutes30 => tr("30 分钟", "30m"),
+        }
+    }
+}
+
+/// 后台静默自动获取远端更新的覆盖范围。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum AutoFetchScope {
+    #[default]
+    ActiveRepo,
+    ActiveAndVisibleTopLevel,
+}
+
+impl AutoFetchScope {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::ActiveRepo => "active",
+            Self::ActiveAndVisibleTopLevel => "visible_top",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "visible_top" | "visible" => Self::ActiveAndVisibleTopLevel,
+            _ => Self::ActiveRepo,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ActiveRepo => tr("仅当前选中仓库", "Active repository only"),
+            Self::ActiveAndVisibleTopLevel => tr(
+                "当前仓库与已展开的顶层仓库",
+                "Active + expanded top-level repositories",
+            ),
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::ActiveRepo => tr(
+                "全量同步当前仓库的所有远端分支与标签（fetch --prune），对大量折叠子仓零额外开销",
+                "Fetch all remote branches and tags for the selected repository with prune; zero overhead on collapsed sub-repositories",
+            ),
+            Self::ActiveAndVisibleTopLevel => tr(
+                "当前仓库全量同步，其余已展开分组的顶层仓库低并发静默更新上游状态（不自动扫描折叠子仓）",
+                "Full fetch for the selected repository plus low-concurrency upstream checks for expanded top-level repositories (never scans collapsed sub-repos)",
+            ),
+        }
+    }
+}
+
 /// Persisted lightweight desktop preferences stored next to the workspace database.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPreferences {
@@ -261,6 +372,10 @@ pub struct AppPreferences {
     pub markdown_show_toc: bool,
     /// 启动后在后台静默检查 GitHub 新版本（默认开启）。
     pub auto_check_updates: bool,
+    /// 后台静默自动获取远端更新的间隔（默认每 10 分钟）。
+    pub auto_fetch_interval: AutoFetchInterval,
+    /// 后台静默自动获取远端更新的范围（默认仅当前选中仓库）。
+    pub auto_fetch_scope: AutoFetchScope,
     /// 上次自动检查更新的 Unix 秒时间戳（用于 6 小时冷却节流）。
     pub last_update_check_epoch: u64,
     /// 用户主动选择「跳过此版本」的版本号（如 `0.8.1`）。
@@ -315,6 +430,8 @@ impl Default for AppPreferences {
             markdown_view_mode: MarkdownViewMode::Split,
             markdown_show_toc: true,
             auto_check_updates: true,
+            auto_fetch_interval: AutoFetchInterval::Minutes10,
+            auto_fetch_scope: AutoFetchScope::ActiveRepo,
             last_update_check_epoch: 0,
             skipped_update_version: String::new(),
             recent_repos: Vec::new(),
@@ -395,6 +512,12 @@ impl AppPreferences {
                 }
                 "markdown_show_toc" => prefs.markdown_show_toc = parse_bool(value),
                 "auto_check_updates" => prefs.auto_check_updates = parse_bool(value),
+                "auto_fetch_interval" => {
+                    prefs.auto_fetch_interval = AutoFetchInterval::from_key(value);
+                }
+                "auto_fetch_scope" => {
+                    prefs.auto_fetch_scope = AutoFetchScope::from_key(value);
+                }
                 "recent_repos" => {
                     prefs.recent_repos = parse_id_list(value);
                     prefs.recent_repos.truncate(RECENT_REPO_LIMIT);
@@ -449,7 +572,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\npull_strategy={}\nshow_commit_details={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nlast_update_check_epoch={}\nskipped_update_version={}\n",
+            "language={}\ntheme={}\nui_scale={}\npull_strategy={}\nshow_commit_details={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -473,6 +596,8 @@ impl AppPreferences {
             self.markdown_view_mode.as_key(),
             self.markdown_show_toc,
             self.auto_check_updates,
+            self.auto_fetch_interval.as_key(),
+            self.auto_fetch_scope.as_key(),
             self.last_update_check_epoch,
             self.skipped_update_version,
         );
@@ -582,6 +707,8 @@ mod tests {
             markdown_view_mode: MarkdownViewMode::Preview,
             markdown_show_toc: false,
             auto_check_updates: false,
+            auto_fetch_interval: AutoFetchInterval::Minutes20,
+            auto_fetch_scope: AutoFetchScope::ActiveAndVisibleTopLevel,
             last_update_check_epoch: 1_795_740_000,
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
@@ -608,5 +735,52 @@ mod tests {
             MarkdownViewMode::from_key("unknown"),
             MarkdownViewMode::Split
         );
+    }
+
+    #[test]
+    fn auto_fetch_preferences_round_trip_and_fallback_cleanly() {
+        assert_eq!(AutoFetchInterval::default(), AutoFetchInterval::Minutes10);
+        assert_eq!(AutoFetchScope::default(), AutoFetchScope::ActiveRepo);
+        assert_eq!(AutoFetchInterval::Off.duration(), None);
+        assert_eq!(
+            AutoFetchInterval::Minutes5.duration(),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            AutoFetchInterval::Minutes10.duration(),
+            Some(Duration::from_secs(600))
+        );
+        assert_eq!(
+            AutoFetchInterval::Minutes20.duration(),
+            Some(Duration::from_secs(1200))
+        );
+        assert_eq!(
+            AutoFetchInterval::Minutes30.duration(),
+            Some(Duration::from_secs(1800))
+        );
+        assert_eq!(AutoFetchInterval::from_key("OFF"), AutoFetchInterval::Off);
+        assert_eq!(
+            AutoFetchInterval::from_key("5m"),
+            AutoFetchInterval::Minutes5
+        );
+        assert_eq!(
+            AutoFetchInterval::from_key("unknown"),
+            AutoFetchInterval::Minutes10
+        );
+        assert_eq!(
+            AutoFetchScope::from_key("visible_top"),
+            AutoFetchScope::ActiveAndVisibleTopLevel
+        );
+        assert_eq!(
+            AutoFetchScope::from_key("unknown"),
+            AutoFetchScope::ActiveRepo
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy.ini");
+        fs::write(&legacy_path, "language=zh\ntheme=dark\n").unwrap();
+        let loaded = AppPreferences::load(&legacy_path);
+        assert_eq!(loaded.auto_fetch_interval, AutoFetchInterval::Minutes10);
+        assert_eq!(loaded.auto_fetch_scope, AutoFetchScope::ActiveRepo);
     }
 }
