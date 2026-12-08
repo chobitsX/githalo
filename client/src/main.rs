@@ -15,6 +15,9 @@ fn main() {
     let prefs = AppPreferences::load(&AppPreferences::default_path());
     i18n::apply_preference(prefs.language);
     theme::apply_preference(prefs.theme);
+    githalo::git_env::apply_settings(&githalo::git_env::GitBinarySettings::from_preferences(
+        &prefs,
+    ));
 
     let initial_appearance = match prefs.theme {
         ThemePreference::System => std::env::var("GITHALO_THEME")

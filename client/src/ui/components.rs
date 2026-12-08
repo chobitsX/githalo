@@ -437,6 +437,7 @@ pub(super) enum Icon {
     ListTree,
     Minus,
     More,
+    PanelBottom,
     PanelLeft,
     PanelRight,
     Refresh,
@@ -626,6 +627,17 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                 Icon::Minus => {
                     draw(&[(3., 8.), (13., 8.)]);
                     &[][..]
+                }
+                Icon::PanelBottom => {
+                    draw(&[
+                        (2.2, 3.2),
+                        (13.8, 3.2),
+                        (13.8, 12.8),
+                        (2.2, 12.8),
+                        (2.2, 3.2),
+                    ]);
+                    draw(&[(2.2, 9.2), (13.8, 9.2)]);
+                    &[]
                 }
                 Icon::PanelLeft => {
                     draw(&[

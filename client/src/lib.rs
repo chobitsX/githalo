@@ -5,6 +5,7 @@ pub mod cherry_pick;
 pub mod conflict_ops;
 pub mod diff_apply;
 pub mod git;
+pub mod git_env;
 pub mod history;
 pub mod history_ops;
 pub mod i18n;

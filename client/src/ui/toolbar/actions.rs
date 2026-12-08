@@ -6,7 +6,7 @@ use crate::ui::file_viewer::{ProjectEntryFormKind, reveal_in_file_manager};
 use crate::ui::overlay::{Dialog, PathOperation};
 use crate::ui::{DesktopView, StashSubTab};
 use githalo::branch_ops::RemoteOperation;
-use githalo::i18n::{MarkdownViewMode, tr};
+use githalo::i18n::{CommitDetailsPosition, MarkdownViewMode, tr};
 use githalo::theme::{self as app_theme, ThemePreference};
 use githalo::workspace::{Action, DailyAction, Panel, WorktreeId};
 use gpui::{Context, Window};
@@ -38,6 +38,7 @@ pub(super) enum ToolbarAction {
     ToggleBranchesColumn,
     ToggleBranchesDrawer,
     ToggleCommitDetails,
+    ToggleCommitDetailsPosition,
     ToggleDiffMode,
     SetMarkdownViewMode(MarkdownViewMode),
     ToggleMarkdownToc,
@@ -169,6 +170,16 @@ impl DesktopView {
                 self.save_preferences();
                 self.refresh_app_menus(cx);
                 cx.notify();
+            }
+            ToolbarAction::ToggleCommitDetailsPosition => {
+                let next = match self.commit_details_position {
+                    CommitDetailsPosition::Right => CommitDetailsPosition::Bottom,
+                    CommitDetailsPosition::Bottom => CommitDetailsPosition::Right,
+                };
+                if !self.show_commit_details {
+                    self.show_commit_details = true;
+                }
+                self.set_commit_details_position(next, cx);
             }
             ToolbarAction::ToggleDiffMode => {
                 self.set_diff_side_by_side(!self.diff_side_by_side, cx);
@@ -425,6 +436,13 @@ pub(super) fn action_rows(
         Icon::PanelRight,
         "显示 / 隐藏提交详情面板",
         "Toggle Commit Details Pane",
+        "",
+    );
+    add(
+        ToggleCommitDetailsPosition,
+        Icon::PanelBottom,
+        "切换提交详情位置（右侧 / 底部）",
+        "Toggle Commit Details Position (Right / Bottom)",
         "",
     );
     add(

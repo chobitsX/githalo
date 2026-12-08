@@ -798,7 +798,7 @@ pub(crate) fn worktree_command(root: &Path, git_dir: &Path) -> Command {
 }
 
 fn git_command(path: &Path) -> Command {
-    let mut command = crate::platform::background_command("git");
+    let mut command = crate::git_env::command_for_path(Some(path));
     #[cfg(windows)]
     command.args(["-c", "core.longpaths=true"]);
     for variable in [

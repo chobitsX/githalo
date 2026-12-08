@@ -1806,3 +1806,86 @@ fn auto_fetch_visible_top_level_skips_collapsed_groups_and_nested_children() {
         BASE
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn per_repo_git_path_override_isolates_and_inherits_across_subrepos() {
+    use githalo::git_env::{
+        effective_override_for, probe_git_executable, resolve_git_executable,
+        set_test_repo_override,
+    };
+    use githalo::worktree::{SyncStatus, WorktreeTarget};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct OverrideGuard(PathBuf);
+    impl Drop for OverrideGuard {
+        fn drop(&mut self) {
+            set_test_repo_override(&self.0, None);
+        }
+    }
+
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let repo_a = clone_worktree(&root, &remote, "repo-a", "base");
+    let sub_pkg = clone_worktree(&repo_a, &remote, "sub-pkg", "base");
+    let repo_b = clone_worktree(&root, &remote, "repo-b", "base");
+
+    let real_git = probe_git_executable("").unwrap().executable;
+    let marker_a = root.join("invoked-a.log");
+    let wrapper_dir = root.join("custom-git/bin");
+    fs::create_dir_all(&wrapper_dir).unwrap();
+    let wrapper = wrapper_dir.join("git");
+    let script = format!(
+        "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
+        marker_a.display(),
+        real_git.display(),
+    );
+    fs::write(&wrapper, script).unwrap();
+    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&wrapper, perms).unwrap();
+
+    // 目录自动探测（传安装根目录而非具体二进制）也能解析到 custom-git/bin/git。
+    let resolved = resolve_git_executable(root.join("custom-git").to_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(resolved, wrapper);
+
+    let _guard = OverrideGuard(repo_a.clone());
+    set_test_repo_override(&repo_a, Some(&resolved));
+
+    // 父仓本身命中直接覆盖，子仓自动继承父仓配置。
+    let parent_eff = effective_override_for(&repo_a).unwrap();
+    assert!(!parent_eff.inherited);
+    let child_eff = effective_override_for(&sub_pkg).unwrap();
+    assert!(child_eff.inherited);
+    assert!(effective_override_for(&repo_b).is_none());
+
+    let snap_a = githalo::git::read_sync(&WorktreeTarget {
+        id: WorktreeId::new(1).unwrap(),
+        root: repo_a.clone(),
+        path_revision: 1,
+    });
+    assert!(matches!(snap_a.status, SyncStatus::Branch { .. }));
+    assert!(marker_a.exists());
+
+    fs::remove_file(&marker_a).unwrap();
+    let snap_sub = githalo::git::read_sync(&WorktreeTarget {
+        id: WorktreeId::new(2).unwrap(),
+        root: sub_pkg.clone(),
+        path_revision: 1,
+    });
+    assert!(matches!(snap_sub.status, SyncStatus::Branch { .. }));
+    assert!(marker_a.exists());
+
+    // 未配置的独立仓库 repo_b 绝不触发 repo_a 的包装脚本。
+    fs::remove_file(&marker_a).unwrap();
+    let snap_b = githalo::git::read_sync(&WorktreeTarget {
+        id: WorktreeId::new(3).unwrap(),
+        root: repo_b.clone(),
+        path_revision: 1,
+    });
+    assert!(matches!(snap_b.status, SyncStatus::Branch { .. }));
+    assert!(!marker_a.exists());
+}

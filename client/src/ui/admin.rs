@@ -1,23 +1,29 @@
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use githalo::branch_ops::PullStrategy;
+use githalo::git_env::{
+    GitBinarySettings, GitProbeResult, effective_override_for, probe_git_executable,
+    resolve_git_executable,
+};
 use githalo::history::ChangedFile;
 use githalo::i18n::{
-    AUTO_FETCH_INTERVALS, AutoFetchInterval, AutoFetchScope, LanguagePreference, is_zh, tr,
+    AUTO_FETCH_INTERVALS, AutoFetchInterval, AutoFetchScope, CommitDetailsPosition,
+    LanguagePreference, is_zh, tr,
 };
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::theme::{self as app_theme, ThemePreference};
-use githalo::workspace::{FileInspectData, GroupId, RepoOpAction};
+use githalo::workspace::{Action, FileInspectData, GroupId, RepoOpAction, WorktreeId};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, Focusable, FontStyle, FontWeight,
-    HighlightStyle, MouseButton, Pixels, Role, ScrollStrategy, SharedString, StyledText, Toggled,
-    UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+    HighlightStyle, MouseButton, PathPromptOptions, Pixels, Role, ScrollStrategy, SharedString,
+    StyledText, Toggled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
 use super::components::*;
@@ -57,6 +63,17 @@ pub(super) struct RemotesDialog {
     pub(super) target: WorktreeTarget,
     pub(super) name_input: Entity<TextField>,
     pub(super) url_input: Entity<TextField>,
+    pub(super) error: Option<SharedString>,
+}
+
+/// 全局默认或按项目独立配置 Git 可执行文件/安装目录的对话框状态。
+pub(super) struct GitPathConfigDialog {
+    pub(super) repo: Option<(Option<WorktreeId>, String, PathBuf)>,
+    pub(super) return_to_settings: bool,
+    pub(super) path_input: Entity<TextField>,
+    pub(super) probe_seq: u64,
+    pub(super) probing: bool,
+    pub(super) probe_result: Option<Result<GitProbeResult, String>>,
     pub(super) error: Option<SharedString>,
 }
 
@@ -2757,7 +2774,575 @@ impl DesktopView {
     }
 
     pub(super) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_global_git_probe(cx);
         self.open_confirmation(Dialog::Settings, window, cx);
+    }
+
+    /// 后台异步探测当前全局 Git 版本，避免在设置页 render 热路径阻塞主线程。
+    pub(super) fn refresh_global_git_probe(&mut self, cx: &mut Context<Self>) {
+        self.git_probe_seq = self.git_probe_seq.wrapping_add(1);
+        let seq = self.git_probe_seq;
+        self.git_probing = true;
+        let raw = self.git_path.clone();
+        let (tx, rx) = async_channel::bounded(1);
+        let _ = std::thread::Builder::new()
+            .name("githalo-git-probe".into())
+            .spawn(move || {
+                let _ = tx.send_blocking(probe_git_executable(&raw));
+            });
+        cx.spawn(async move |view, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = view.update(cx, |view, cx| {
+                if view.git_probe_seq == seq {
+                    view.git_probing = false;
+                    view.git_probe_cache = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn lookup_repo_git_override(&self, root: &Path) -> Option<(String, String)> {
+        let direct = root.to_string_lossy();
+        if let Some(val) = self.repo_git_paths.get(direct.as_ref()) {
+            return Some((direct.into_owned(), val.clone()));
+        }
+        if let Ok(canon) = std::fs::canonicalize(root) {
+            let canon_str = canon.to_string_lossy();
+            if let Some(val) = self.repo_git_paths.get(canon_str.as_ref()) {
+                return Some((canon_str.into_owned(), val.clone()));
+            }
+        }
+        None
+    }
+
+    fn remove_repo_git_override_keys(&mut self, root: &Path) -> bool {
+        let mut removed = self
+            .repo_git_paths
+            .remove(root.to_string_lossy().as_ref())
+            .is_some();
+        if let Ok(canon) = std::fs::canonicalize(root)
+            && self
+                .repo_git_paths
+                .remove(canon.to_string_lossy().as_ref())
+                .is_some()
+        {
+            removed = true;
+        }
+        removed
+    }
+
+    fn apply_and_save_git_paths(&mut self, notice: String, cx: &mut Context<Self>) {
+        let settings = GitBinarySettings {
+            default_git_path: self.git_path.clone(),
+            repo_git_paths: self.repo_git_paths.clone(),
+        };
+        githalo::git_env::apply_settings(&settings);
+        self.save_preferences();
+        self.refresh_global_git_probe(cx);
+        self.notice = Some(notice);
+        self.dispatch(Action::Reload, cx);
+        cx.notify();
+    }
+
+    pub(super) fn remove_repo_git_override(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if self.remove_repo_git_override_keys(root) {
+            self.apply_and_save_git_paths(
+                tr(
+                    "已移除项目 Git 覆盖，改用默认 Git",
+                    "Removed repository Git override; using default Git",
+                )
+                .to_owned(),
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn clear_global_git_path(&mut self, cx: &mut Context<Self>) {
+        if !self.git_path.is_empty() {
+            self.git_path.clear();
+            self.apply_and_save_git_paths(
+                tr(
+                    "已恢复使用系统 PATH 中的默认 Git",
+                    "Restored default Git from system PATH",
+                )
+                .to_owned(),
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn open_git_path_dialog(
+        &mut self,
+        repo: Option<(Option<WorktreeId>, String, PathBuf)>,
+        return_to_settings: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = match &repo {
+            Some((_, _, root)) => self
+                .lookup_repo_git_override(root)
+                .map(|(_, value)| value)
+                .unwrap_or_default(),
+            None => self.git_path.clone(),
+        };
+        let placeholder = if cfg!(windows) {
+            tr(
+                "输入 Git 安装目录（如 C:\\Program Files\\Git）或 git.exe 路径；留空使用默认",
+                "Git install dir (e.g. C:\\Program Files\\Git) or git.exe; empty for default",
+            )
+        } else {
+            tr(
+                "输入 Git 安装目录（如 /opt/homebrew）或 git 可执行文件路径；留空使用默认",
+                "Git install dir (e.g. /opt/homebrew) or git binary path; empty for default",
+            )
+        };
+        let path_input = cx.new(|cx| TextField::new(placeholder, initial, false, cx));
+        cx.subscribe(&path_input, |view, _, _: &text_field::Changed, cx| {
+            view.schedule_git_path_dialog_probe(250, cx);
+        })
+        .detach();
+        self.open_confirmation(
+            Dialog::GitPathConfig(GitPathConfigDialog {
+                repo,
+                return_to_settings,
+                path_input: path_input.clone(),
+                probe_seq: 0,
+                probing: false,
+                probe_result: None,
+                error: None,
+            }),
+            window,
+            cx,
+        );
+        self.schedule_git_path_dialog_probe(0, cx);
+        path_input.focus_handle(cx).focus(window, cx);
+    }
+
+    fn schedule_git_path_dialog_probe(&mut self, delay_ms: u64, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::GitPathConfig(dialog))) = &mut self.overlay else {
+            return;
+        };
+        dialog.probe_seq = dialog.probe_seq.wrapping_add(1);
+        let seq = dialog.probe_seq;
+        dialog.probing = true;
+        dialog.error = None;
+        let raw = dialog.path_input.read(cx).text().to_owned();
+        cx.spawn(async move |view, cx| {
+            if delay_ms > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+            }
+            let still_current = view
+                .update(cx, |view, _| {
+                    matches!(
+                        &view.overlay,
+                        Some(Overlay::Dialog(Dialog::GitPathConfig(d))) if d.probe_seq == seq
+                    )
+                })
+                .unwrap_or(false);
+            if !still_current {
+                return;
+            }
+            let (tx, rx) = async_channel::bounded(1);
+            let _ = std::thread::Builder::new()
+                .name("githalo-git-dialog-probe".into())
+                .spawn(move || {
+                    let _ = tx.send_blocking(probe_git_executable(&raw));
+                });
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = view.update(cx, |view, cx| {
+                if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut view.overlay
+                    && d.probe_seq == seq
+                {
+                    d.probing = false;
+                    d.probe_result = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn browse_git_path(&mut self, pick_file: bool, cx: &mut Context<Self>) {
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: pick_file,
+            directories: !pick_file,
+            multiple: false,
+            prompt: Some(
+                if pick_file {
+                    tr("选择 Git 可执行文件", "Select Git Executable")
+                } else {
+                    tr("选择 Git 安装目录", "Select Git Installation Directory")
+                }
+                .into(),
+            ),
+        });
+        cx.spawn(async move |view, cx| {
+            let Ok(Ok(Some(paths))) = prompt.await else {
+                return;
+            };
+            let Some(picked) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = view.update(cx, |view, cx| {
+                if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut view.overlay {
+                    let text = picked.to_string_lossy().into_owned();
+                    d.path_input
+                        .update(cx, |field, cx| field.set_text(text, cx));
+                    view.schedule_git_path_dialog_probe(0, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn git_path_config_dialog(
+        &self,
+        dialog: &GitPathConfigDialog,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (title, subtitle) = match &dialog.repo {
+            Some((_, name, root)) => (
+                if is_zh() {
+                    format!("配置项目 Git 版本 · {name}")
+                } else {
+                    format!("Configure Git Version · {name}")
+                },
+                root.to_string_lossy().into_owned(),
+            ),
+            None => (
+                tr("配置全局默认 Git 目录", "Configure Default Git Path").to_owned(),
+                tr(
+                    "应用于所有未单独覆盖的项目（留空则使用系统 PATH 中的 git）",
+                    "Applies to all repositories without a per-project override (empty uses git from PATH)",
+                )
+                .to_owned(),
+            ),
+        };
+
+        let inheritance_hint = dialog.repo.as_ref().and_then(|(_, _, root)| {
+            let direct = self.lookup_repo_git_override(root);
+            if direct.is_some() {
+                return None;
+            }
+            match effective_override_for(root) {
+                Some(eff) if eff.inherited => Some(if is_zh() {
+                    format!(
+                        "当前未单独设置，正继承父目录（{}）的配置：{}",
+                        eff.matched_repo_root, eff.configured_git_path
+                    )
+                } else {
+                    format!(
+                        "Inheriting parent override ({}): {}",
+                        eff.matched_repo_root, eff.configured_git_path
+                    )
+                }),
+                _ => Some(if !self.git_path.trim().is_empty() {
+                    if is_zh() {
+                        format!("当前跟随全局默认 Git：{}", self.git_path)
+                    } else {
+                        format!("Following global Git: {}", self.git_path)
+                    }
+                } else {
+                    tr(
+                        "当前跟随全局默认（系统 PATH 中的 git）",
+                        "Following global default (git from system PATH)",
+                    )
+                    .to_owned()
+                }),
+            }
+        });
+
+        let probe_banner = if dialog.probing {
+            div()
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(rgb(theme().sidebar_bg))
+                .border_1()
+                .border_color(rgb(theme().border))
+                .text_size(px(11.5))
+                .text_color(rgb(theme().muted))
+                .child(tr("正在检测 Git 版本…", "Probing Git executable…"))
+        } else if let Some(result) = &dialog.probe_result {
+            match result {
+                Ok(info) => div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme().brand_bg))
+                    .border_1()
+                    .border_color(rgb(theme().brand_border))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme().brand_text))
+                            .child(if info.is_system_default {
+                                if is_zh() {
+                                    format!("已检测到系统默认：{}", info.version_line)
+                                } else {
+                                    format!("System default: {}", info.version_line)
+                                }
+                            } else {
+                                info.version_line.clone()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme().muted))
+                            .child(info.executable.to_string_lossy().into_owned()),
+                    ),
+                Err(err) => div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme().danger_bg))
+                    .border_1()
+                    .border_color(rgb(theme().danger_border))
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme().error))
+                    .child(err.clone()),
+            }
+        } else {
+            div()
+        };
+
+        let return_to_settings = dialog.return_to_settings;
+        let has_initial_override = match &dialog.repo {
+            Some((_, _, root)) => self.lookup_repo_git_override(root).is_some(),
+            None => !self.git_path.trim().is_empty(),
+        };
+
+        div()
+            .key_context("GroupNameDialog")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .on_action(
+                cx.listener(|view, _: &Confirm, window, cx| {
+                    view.submit_git_path_config(window, cx)
+                }),
+            )
+            .child(dialog_heading(title))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme().subtle))
+                    .child(subtitle),
+            )
+            .when_some(inheritance_hint, |col, hint| {
+                col.child(
+                    div()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme().sidebar_bg))
+                        .border_1()
+                        .border_color(rgb(theme().border))
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme().muted))
+                        .child(hint),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr(
+                                "Git 目录或可执行文件路径",
+                                "Git directory or executable path",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                text_button(
+                                    "git-path-browse-dir",
+                                    tr("选择目录…", "Folder…"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.browse_git_path(false, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                text_button(
+                                    "git-path-browse-file",
+                                    tr("选择文件…", "File…"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.browse_git_path(true, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(dialog.path_input.clone())
+            .child(probe_banner)
+            .children(
+                dialog
+                    .error
+                    .clone()
+                    .map(|error| div().text_color(rgb(theme().error)).child(error)),
+            )
+            .child(
+                div()
+                    .pt(px(2.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(div().when(has_initial_override, |wrap| {
+                        wrap.child(
+                            text_button(
+                                "git-path-reset-default",
+                                if dialog.repo.is_some() {
+                                    tr("取消项目覆盖", "Use Global Default")
+                                } else {
+                                    tr("恢复系统默认", "Use System PATH")
+                                },
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |view, _, window, cx| view.reset_git_path_dialog(window, cx),
+                            )),
+                        )
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                text_button("cancel-git-path", tr("取消", "Cancel"), false)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        if return_to_settings {
+                                            view.open_settings_dialog(window, cx);
+                                        } else {
+                                            view.close_overlay(window, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                text_button("save-git-path", tr("保存", "Save"), true).on_click(
+                                    cx.listener(|view, _, window, cx| {
+                                        view.submit_git_path_config(window, cx);
+                                    }),
+                                ),
+                            ),
+                    ),
+            )
+    }
+
+    fn reset_git_path_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::GitPathConfig(dialog))) = &self.overlay else {
+            return;
+        };
+        let repo = dialog.repo.clone();
+        let return_to_settings = dialog.return_to_settings;
+        match repo {
+            Some((_, _, root)) => self.remove_repo_git_override(&root, cx),
+            None => self.clear_global_git_path(cx),
+        }
+        if return_to_settings {
+            self.open_settings_dialog(window, cx);
+        } else {
+            self.close_overlay(window, cx);
+        }
+    }
+
+    fn submit_git_path_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::GitPathConfig(dialog))) = &self.overlay else {
+            return;
+        };
+        let raw = dialog.path_input.read(cx).text().trim().to_owned();
+        let repo = dialog.repo.clone();
+        let return_to_settings = dialog.return_to_settings;
+        let probe_err = match &dialog.probe_result {
+            Some(Err(err)) if !dialog.probing => Some(err.clone()),
+            _ => None,
+        };
+        if !raw.is_empty() {
+            if let Err(err) = resolve_git_executable(&raw) {
+                if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut self.overlay {
+                    d.error = Some(err.into());
+                    cx.notify();
+                }
+                return;
+            }
+            if let Some(err) = probe_err {
+                if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut self.overlay {
+                    d.error = Some(err.into());
+                    cx.notify();
+                }
+                return;
+            }
+        }
+
+        let notice = match repo {
+            Some((_, name, root)) => {
+                self.remove_repo_git_override_keys(&root);
+                if raw.is_empty() {
+                    if is_zh() {
+                        format!("已移除「{name}」的独立 Git 配置，改用默认 Git")
+                    } else {
+                        format!("Cleared custom Git path for {name}")
+                    }
+                } else {
+                    self.repo_git_paths
+                        .insert(root.to_string_lossy().into_owned(), raw);
+                    if is_zh() {
+                        format!("已为「{name}」更新 Git 路径")
+                    } else {
+                        format!("Updated Git path for {name}")
+                    }
+                }
+            }
+            None => {
+                self.git_path = raw.clone();
+                if raw.is_empty() {
+                    tr(
+                        "已恢复使用系统 PATH 中的默认 Git",
+                        "Restored default Git from system PATH",
+                    )
+                    .to_owned()
+                } else {
+                    tr("已更新全局默认 Git 路径", "Updated default Git path").to_owned()
+                }
+            }
+        };
+        self.apply_and_save_git_paths(notice, cx);
+        if return_to_settings {
+            self.open_settings_dialog(window, cx);
+        } else {
+            self.close_overlay(window, cx);
+        }
     }
 
     pub(super) fn settings_dialog(&self, cx: &mut Context<Self>) -> Div {
@@ -2771,7 +3356,7 @@ impl DesktopView {
             (
                 SettingsSection::General,
                 Icon::Branch,
-                tr("Git 策略", "Git strategy"),
+                tr("Git 设置", "Git"),
             ),
             (
                 SettingsSection::Workspace,
@@ -2799,10 +3384,10 @@ impl DesktopView {
                 ),
             ),
             SettingsSection::General => (
-                tr("Git 策略", "Git strategy"),
+                tr("Git 设置", "Git Settings"),
                 tr(
-                    "选择拉取远端更新时的默认策略",
-                    "Choose the default strategy for pulling remote changes",
+                    "配置拉取策略、自动获取远端更新及 Git 安装目录",
+                    "Configure pull strategy, automatic fetch, and Git executables",
                 ),
             ),
             SettingsSection::Updates => (
@@ -2829,6 +3414,7 @@ impl DesktopView {
             .w(px(188.))
             .flex_shrink_0()
             .h_full()
+            .rounded_l(px(11.))
             .bg(rgb(theme().sidebar_bg))
             .border_r_1()
             .border_color(rgb(theme().border))
@@ -2931,6 +3517,12 @@ impl DesktopView {
                                 .child(elide(label))
                                 .on_click(cx.listener(move |view, _, _, cx| {
                                     view.settings_section = section;
+                                    if section == SettingsSection::General
+                                        && view.git_probe_cache.is_none()
+                                        && !view.git_probing
+                                    {
+                                        view.refresh_global_git_probe(cx);
+                                    }
                                     cx.notify();
                                 }))
                         },
@@ -2982,6 +3574,7 @@ impl DesktopView {
             .flex_1()
             .min_w_0()
             .h_full()
+            .rounded_r(px(11.))
             .bg(rgb(theme().panel))
             .flex()
             .flex_col()
@@ -3048,6 +3641,7 @@ impl DesktopView {
                     .h(px(44.))
                     .flex_shrink_0()
                     .px(px(22.))
+                    .rounded_br(px(11.))
                     .bg(rgb(theme().sidebar_bg))
                     .border_t_1()
                     .border_color(rgb(theme().border))
@@ -3209,6 +3803,8 @@ impl DesktopView {
                                     .role(Role::Button)
                                     .aria_selected(selected)
                                     .tab_index(0)
+                                    .when(idx == 0, |row| row.rounded_t(px(7.)))
+                                    .when(idx + 1 == strategies.len(), |row| row.rounded_b(px(7.)))
                                     .when(idx > 0, |row| {
                                         row.border_t_1().border_color(rgb(theme().border))
                                     })
@@ -3365,6 +3961,7 @@ impl DesktopView {
                                     .role(Role::Button)
                                     .aria_selected(selected && auto_fetch_enabled)
                                     .when(auto_fetch_enabled, |row| row.tab_index(0))
+                                    .when(idx + 1 == scopes.len(), |row| row.rounded_b(px(7.)))
                                     .border_t_1()
                                     .border_color(rgb(theme().border))
                                     .px(px(14.))
@@ -3442,6 +4039,285 @@ impl DesktopView {
                             })),
                     ),
             )
+            .child(self.settings_git_paths_section(cx))
+    }
+
+    fn settings_git_paths_section(&self, cx: &mut Context<Self>) -> Div {
+        let has_global_custom = !self.git_path.trim().is_empty();
+        let global_path_label = if has_global_custom {
+            self.git_path.clone()
+        } else {
+            tr("跟随系统 PATH 中的 git", "System default (git from PATH)").to_owned()
+        };
+        let global_version_chip = if self.git_probing {
+            Some((
+                tr("检测中…", "Probing…").to_owned(),
+                theme().sidebar_bg,
+                theme().border,
+                theme().subtle,
+            ))
+        } else {
+            match &self.git_probe_cache {
+                Some(Ok(info)) => Some((
+                    info.version_line.clone(),
+                    theme().brand_bg,
+                    theme().brand_border,
+                    theme().brand_text,
+                )),
+                Some(Err(_)) => Some((
+                    tr("路径不可用", "Unavailable").to_owned(),
+                    theme().danger_bg,
+                    theme().danger_border,
+                    theme().error,
+                )),
+                None => None,
+            }
+        };
+
+        let mut override_rows = Vec::new();
+        for (repo_root, git_path) in &self.repo_git_paths {
+            let matched_repo = self
+                .workspace
+                .repos
+                .iter()
+                .find(|r| r.target.root.to_string_lossy() == repo_root.as_str());
+            let repo_id = matched_repo.map(|r| r.target.id);
+            let display_name = matched_repo
+                .map(|r| r.name.clone())
+                .or_else(|| {
+                    Path::new(repo_root)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| repo_root.clone());
+            override_rows.push((
+                repo_id,
+                display_name,
+                PathBuf::from(repo_root),
+                repo_root.clone(),
+                git_path.clone(),
+            ));
+        }
+
+        let active_repo = self
+            .workspace
+            .selected
+            .and_then(|id| self.workspace.repo(id))
+            .map(|r| (r.target.id, r.name.clone(), r.target.root.clone()));
+
+        let mut card = settings_card().child(
+            div()
+                .px(px(14.))
+                .py(px(11.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(7.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme().text))
+                                        .child(tr("全局默认 Git", "Default Git Executable")),
+                                )
+                                .when_some(global_version_chip, |row, (text, bg, border, fg)| {
+                                    row.child(pill(text, bg, border, fg))
+                                }),
+                        )
+                        .child(
+                            elide(global_path_label)
+                                .when(has_global_custom, |el| el.font_family(mono_font()))
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme().subtle)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(has_global_custom, |row| {
+                            row.child(
+                                text_button(
+                                    "settings-clear-global-git",
+                                    tr("恢复默认", "Reset"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.clear_global_git_path(cx);
+                                    },
+                                )),
+                            )
+                        })
+                        .child(
+                            text_button(
+                                "settings-edit-global-git",
+                                tr("配置…", "Configure…"),
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |view, _, window, cx| {
+                                    view.open_git_path_dialog(None, true, window, cx);
+                                },
+                            )),
+                        ),
+                ),
+        );
+
+        for (idx, (repo_id, name, root_path, root_str, git_path)) in
+            override_rows.into_iter().enumerate()
+        {
+            let edit_root = root_path.clone();
+            let edit_name = name.clone();
+            let remove_root = root_path;
+            card = card.child(
+                div()
+                    .border_t_1()
+                    .border_color(rgb(theme().border))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme().text))
+                                            .child(name),
+                                    )
+                                    .child(
+                                        elide(git_path)
+                                            .flex_1()
+                                            .font_family(mono_font())
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme().brand_text)),
+                                    ),
+                            )
+                            .child(
+                                elide(root_str)
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme().subtle)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                text_button(
+                                    ("settings-edit-repo-git", idx),
+                                    tr("编辑", "Edit"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
+                                        view.open_git_path_dialog(
+                                            Some((repo_id, edit_name.clone(), edit_root.clone())),
+                                            true,
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(
+                                text_button(
+                                    ("settings-remove-repo-git", idx),
+                                    tr("移除", "Remove"),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        view.remove_repo_git_override(&remove_root, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            );
+        }
+
+        card = card.child(
+            div()
+                .border_t_1()
+                .border_color(rgb(theme().border))
+                .px(px(14.))
+                .py(px(10.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme().subtle))
+                        .child(tr(
+                            "也可在左侧仓库列表右键任意项目单独指定 Git 版本（子仓库自动继承父仓配置）",
+                            "Or right-click any repository in the sidebar to assign a project-specific Git (sub-repos inherit parent overrides)",
+                        )),
+                )
+                .when_some(active_repo, |row, (id, name, root)| {
+                    let has_override = self.lookup_repo_git_override(&root).is_some();
+                    let btn_label = if has_override {
+                        tr("配置当前仓库…", "Current Repo…").to_owned()
+                    } else if is_zh() {
+                        format!("为「{name}」配置…")
+                    } else {
+                        format!("Set for {name}…")
+                    };
+                    row.child(
+                        text_button("settings-configure-active-repo-git", btn_label, false)
+                            .flex_shrink_0()
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_git_path_dialog(
+                                    Some((Some(id), name.clone(), root.clone())),
+                                    true,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                }),
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(settings_section_label(tr("Git 安装目录", "GIT EXECUTABLE")))
+            .child(card)
     }
 
     fn settings_updates_pane(&self, cx: &mut Context<Self>) -> Div {
@@ -3469,7 +4345,8 @@ impl DesktopView {
                                     view.save_preferences();
                                     cx.notify();
                                 }),
-                            ))
+                            )
+                            .rounded_t(px(7.)))
                             .child(
                                 div()
                                     .border_t_1()
@@ -3568,7 +4445,8 @@ impl DesktopView {
                                     view.save_preferences();
                                     cx.notify();
                                 }),
-                            ))
+                            )
+                            .rounded_t(px(7.)))
                             .child(settings_toggle_row(
                                 "settings-toggle-branches-panel",
                                 tr("Log 独立分支树分栏", "Standalone Log Branches Column"),
@@ -3585,9 +4463,9 @@ impl DesktopView {
                             ))
                             .child(settings_toggle_row(
                                 "settings-toggle-details",
-                                tr("右侧提交详情与变更文件", "Commit Details & Changed Files"),
+                                tr("提交详情与变更文件", "Commit Details & Changed Files"),
                                 tr(
-                                    "选中提交时在右侧展示提交元信息、文件树与内联 Diff",
+                                    "选中提交时展示提交元信息、变更文件树与内联 Diff",
                                     "Display commit metadata, changed files tree, and inline diff",
                                 ),
                                 None,
@@ -3599,7 +4477,88 @@ impl DesktopView {
                                     view.refresh_app_menus(cx);
                                     cx.notify();
                                 }),
-                            )),
+                            ))
+                            .child(
+                                div()
+                                    .border_t_1()
+                                    .border_color(rgb(theme().border))
+                                    .px(px(14.))
+                                    .py(px(11.))
+                                    .when(!show_details, |row| row.opacity(0.45))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme().text))
+                                                    .child(tr(
+                                                        "提交详情停靠位置",
+                                                        "Commit Details Position",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .line_height(px(16.))
+                                                    .text_color(rgb(theme().subtle))
+                                                    .child(tr(
+                                                        "支持停靠在提交历史右侧（竖排）或下方（横向文件树 + 全宽 Diff）",
+                                                        "Dock beside the log (right) or below the log (horizontal tree + wide diff)",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(theme().sidebar_bg))
+                                            .p(px(3.))
+                                            .children(
+                                                [
+                                                    (CommitDetailsPosition::Right, Icon::PanelRight),
+                                                    (CommitDetailsPosition::Bottom, Icon::PanelBottom),
+                                                ]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(i, (pos, ico))| {
+                                                    let active = self.commit_details_position == pos
+                                                        && show_details;
+                                                    let btn = icon_text_button(
+                                                        ("settings-commit-details-pos", i),
+                                                        ico,
+                                                        pos.label(),
+                                                        active,
+                                                        show_details,
+                                                    )
+                                                    .aria_selected(active);
+                                                    if show_details {
+                                                        btn.on_click(cx.listener(
+                                                            move |view, _, _, cx| {
+                                                                view.set_commit_details_position(
+                                                                    pos, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                    } else {
+                                                        btn
+                                                    }
+                                                }),
+                                            ),
+                                    ),
+                            ),
                     ),
             )
             .child(
@@ -3624,7 +4583,8 @@ impl DesktopView {
                         cx.listener(|view, _, _, cx| {
                             view.set_diff_side_by_side(!view.diff_side_by_side, cx);
                         }),
-                    ))),
+                    )
+                    .rounded(px(7.)))),
             )
     }
 

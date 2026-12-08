@@ -153,7 +153,7 @@ pub fn clone_repository(
         }
     }
     let allow_file = is_explicit_local_url(url);
-    let mut cmd = bare_git_command(allow_file);
+    let mut cmd = bare_git_command(allow_file, Some(destination));
     cmd.args(["clone", "--quiet"]);
     if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {
@@ -184,7 +184,7 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
     }
     fs::create_dir_all(directory)
         .map_err(|e| format!("无法创建目录 {}（{e}）", directory.display()))?;
-    let mut cmd = bare_git_command(false);
+    let mut cmd = bare_git_command(false, Some(directory));
     cmd.args(["init", "--quiet"]);
     if let Some(branch) = initial_branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {
@@ -1191,8 +1191,8 @@ fn is_explicit_local_url(url: &str) -> bool {
     path.is_absolute() || url.starts_with("./") || url.starts_with("../") || path.exists()
 }
 
-fn bare_git_command(allow_file_protocol: bool) -> Command {
-    let mut cmd = crate::platform::background_command("git");
+fn bare_git_command(allow_file_protocol: bool, target_path: Option<&Path>) -> Command {
+    let mut cmd = crate::git_env::command_for_path(target_path);
     #[cfg(windows)]
     cmd.args(["-c", "core.longpaths=true"]);
     for variable in [

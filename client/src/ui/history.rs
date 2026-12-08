@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use githalo::i18n::{is_zh, tr};
+use githalo::i18n::{CommitDetailsPosition, DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT, is_zh, tr};
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::workspace::{
     Action, ChangedFile, Commit, CommitRef, CommitRefKind, ParentChangesGroup, Workspace,
@@ -27,6 +27,13 @@ use super::file_icons::{file_type_icon, folder_type_icon};
 use super::graph;
 use super::overlay::MenuKind;
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum SummaryMode {
+    Compact,
+    Standard,
+    Fill,
+}
 
 impl DesktopView {
     pub(super) fn history(
@@ -69,12 +76,13 @@ impl DesktopView {
             px(0.)
         };
         let log_and_details_width = (available - branches_occupied).max(px(280.));
+        let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom;
         let details_width = if has_commit_file {
             (log_and_details_width * 0.46).clamp(px(260.), px(620.))
         } else {
             (log_and_details_width * 0.33).clamp(px(240.), px(368.))
         };
-        let compact_history = log_and_details_width < px(680. * scale);
+        let compact_history = !details_bottom && log_and_details_width < px(680. * scale);
         let details_visible = if compact_history {
             self.compact_history_details
         } else {
@@ -354,7 +362,6 @@ impl DesktopView {
                             .children(self.render_custom_main_tab_strip(cx)),
                     )
                     .when(log_active, |tabs| {
-                        let bcol = show_branch_column;
                         let details_shown = details_visible;
                         tabs.child(
                             div()
@@ -362,67 +369,6 @@ impl DesktopView {
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap(px(4.))
-                                .when(available >= px(660. * scale), |r| {
-                                    r.child(
-                                        div()
-                                            .id("toggle-branches-col")
-                                            .role(Role::Button)
-                                            .aria_label(tr(
-                                                concat!(
-                                                    "显示 / 隐藏独立分支分栏 (",
-                                                    primary_key!(),
-                                                    "B)"
-                                                ),
-                                                concat!(
-                                                    "Toggle Standalone Branches Column (",
-                                                    primary_key!(),
-                                                    "B)"
-                                                ),
-                                            ))
-                                            .aria_expanded(bcol)
-                                            .tab_index(0)
-                                            .tooltip(tooltip(
-                                                tr(
-                                                    concat!(
-                                                        "显示 / 隐藏独立分支分栏 (",
-                                                        primary_key!(),
-                                                        "B)"
-                                                    ),
-                                                    concat!(
-                                                        "Toggle Standalone Branches Column (",
-                                                        primary_key!(),
-                                                        "B)"
-                                                    ),
-                                                )
-                                                .to_owned(),
-                                            ))
-                                            .size(px(24.))
-                                            .rounded(px(5.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .when(bcol, |b| b.bg(rgb(theme().select_soft)))
-                                            .hover(move |s| {
-                                                s.bg(rgb(if bcol {
-                                                    theme().select_soft
-                                                } else {
-                                                    theme().hover
-                                                }))
-                                            })
-                                            .child(icon(
-                                                Icon::PanelLeft,
-                                                if bcol {
-                                                    theme().brand_text
-                                                } else {
-                                                    theme().muted
-                                                },
-                                            ))
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.toggle_branches_panel(cx);
-                                                view.refresh_app_menus(cx);
-                                            })),
-                                    )
-                                })
                                 .child(
                                     text_button(
                                         "toggle-commit-details",
@@ -451,7 +397,95 @@ impl DesktopView {
                                             cx.notify();
                                         },
                                     )),
-                                ),
+                                )
+                                .when(!compact_history && details_shown, |bar| {
+                                    let t = theme();
+                                    bar.child(
+                                        div()
+                                            .h(rems(1.55))
+                                            .p(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(t.sidebar_bg))
+                                            .border_1()
+                                            .border_color(rgb(t.border))
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(2.))
+                                            .children(
+                                                [
+                                                    (
+                                                        CommitDetailsPosition::Right,
+                                                        "commit-details-dock-right",
+                                                        Icon::PanelRight,
+                                                        tr(
+                                                            "提交详情停靠到右侧",
+                                                            "Dock Commit Details on Right",
+                                                        ),
+                                                    ),
+                                                    (
+                                                        CommitDetailsPosition::Bottom,
+                                                        "commit-details-dock-bottom",
+                                                        Icon::PanelBottom,
+                                                        tr(
+                                                            "提交详情停靠到底部",
+                                                            "Dock Commit Details at Bottom",
+                                                        ),
+                                                    ),
+                                                ]
+                                                .into_iter()
+                                                .map(|(pos, id, kind, tip)| {
+                                                    let active =
+                                                        self.commit_details_position == pos;
+                                                    div()
+                                                        .id(id)
+                                                        .role(Role::Button)
+                                                        .aria_label(tip)
+                                                        .aria_selected(active)
+                                                        .tab_index(0)
+                                                        .tooltip(tooltip(tip.to_owned()))
+                                                        .h_full()
+                                                        .w(px(22.))
+                                                        .rounded(px(4.))
+                                                        .border_1()
+                                                        .border_color(rgb(if active {
+                                                            t.brand_border
+                                                        } else {
+                                                            t.sidebar_bg
+                                                        }))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .when(active, |b| b.bg(rgb(t.brand_bg)))
+                                                        .hover(move |s| {
+                                                            s.bg(rgb(if active {
+                                                                t.brand_bg
+                                                            } else {
+                                                                t.hover
+                                                            }))
+                                                        })
+                                                        .focus_visible(move |s| {
+                                                            s.border_color(rgb(t.brand))
+                                                        })
+                                                        .child(icon(
+                                                            kind,
+                                                            if active {
+                                                                t.brand_text
+                                                            } else {
+                                                                t.muted
+                                                            },
+                                                        ))
+                                                        .on_click(cx.listener(
+                                                            move |view, _, _, cx| {
+                                                                view.set_commit_details_position(
+                                                                    pos, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                }),
+                                            ),
+                                    )
+                                }),
                         )
                     }),
             )
@@ -474,6 +508,46 @@ impl DesktopView {
                 }
                 if compact_history && details_visible {
                     row.child(self.details(log_and_details_width, cx))
+                } else if details_visible && details_bottom {
+                    let max_bottom_h = (viewport_height - px(220.)).clamp(px(200.), px(640.));
+                    let bottom_h = self
+                        .commit_details_bottom_height
+                        .clamp(px(180.), max_bottom_h);
+                    let resize_handle = div()
+                        .id("commit-details-bottom-resize")
+                        .h(px(4.))
+                        .flex_shrink_0()
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .border_t_1()
+                        .border_color(rgb(theme().border))
+                        .hover(|s| s.bg(rgb(theme().brand_border)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                                if event.click_count >= 2 {
+                                    view.commit_details_bottom_height =
+                                        px(f32::from(DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT));
+                                    view.commit_details_bottom_drag = None;
+                                    view.save_preferences();
+                                    cx.notify();
+                                } else {
+                                    view.commit_details_bottom_drag =
+                                        Some((event.position.y, view.commit_details_bottom_height));
+                                }
+                                cx.stop_propagation();
+                            }),
+                        );
+                    row.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.log(log_and_details_width, cx))
+                            .child(resize_handle)
+                            .child(self.details_bottom(log_and_details_width, bottom_h, cx)),
+                    )
                 } else if details_visible {
                     row.child(self.log((log_and_details_width - details_width).max(px(220.)), cx))
                         .child(self.details(details_width, cx))
@@ -1073,8 +1147,8 @@ impl DesktopView {
             .child(content)
     }
 
-    fn details(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
-        let selected_commits: Vec<&Commit> = if self.workspace.selected_commits.len() > 4 {
+    fn resolve_selected_commits(&self) -> Vec<&Commit> {
+        if self.workspace.selected_commits.len() > 4 {
             let by_oid: HashMap<&str, &Commit> = self
                 .workspace
                 .commits
@@ -1099,24 +1173,16 @@ impl DesktopView {
                 .and_then(|oid| self.workspace.commits.iter().find(|c| c.oid == oid))
                 .into_iter()
                 .collect()
-        };
-        if selected_commits.is_empty() {
-            return div()
-                .w(width)
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .border_l_1()
-                .border_color(rgb(theme().border))
-                .child(pane_heading(tr("提交详情", "Commit Details"), None))
-                .child(empty(tr(
-                    "选择提交后查看详情与变更文件",
-                    "Select a commit to view details and changed files",
-                )));
         }
+    }
 
-        let patch_open = self.workspace.selected_file.is_some();
-        let file_count = self.workspace.changes.len();
+    fn build_changes_header(
+        &self,
+        width: Pixels,
+        multi_commit: bool,
+        file_count: usize,
+        patch_open: bool,
+    ) -> Div {
         let file_count_label = (!self.workspace.changes_loading).then(|| {
             if is_zh() {
                 format!("{file_count} 个文件")
@@ -1124,8 +1190,7 @@ impl DesktopView {
                 format!("{file_count} files")
             }
         });
-
-        let changes_header = div()
+        div()
             .h(rems(1.9375))
             .px(px(12.))
             .gap(px(6.))
@@ -1139,7 +1204,7 @@ impl DesktopView {
                     .text_size(rems(0.74))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().muted))
-                    .child(if selected_commits.len() > 1 {
+                    .child(if multi_commit {
                         tr("聚合变更文件", "Combined Changes")
                     } else {
                         tr("变更文件", "Changed Files")
@@ -1160,10 +1225,38 @@ impl DesktopView {
                         .text_color(rgb(theme().subtle))
                         .child(tr("单击预览 · 双击展开", "Click preview · Dbl-click")),
                 )
-            });
+            })
+    }
+
+    fn details(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let selected_commits = self.resolve_selected_commits();
+        if selected_commits.is_empty() {
+            return div()
+                .w(width)
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .border_l_1()
+                .border_color(rgb(theme().border))
+                .child(pane_heading(tr("提交详情", "Commit Details"), None))
+                .child(empty(tr(
+                    "选择提交后查看详情与变更文件",
+                    "Select a commit to view details and changed files",
+                )));
+        }
+
+        let patch_open = self.workspace.selected_file.is_some();
+        let file_count = self.workspace.changes.len();
+        let changes_header =
+            self.build_changes_header(width, selected_commits.len() > 1, file_count, patch_open);
 
         if selected_commits.len() == 1 {
             let commit = selected_commits[0];
+            let summary_mode = if patch_open {
+                SummaryMode::Compact
+            } else {
+                SummaryMode::Standard
+            };
             return div()
                 .w(width)
                 .min_h_0()
@@ -1172,7 +1265,7 @@ impl DesktopView {
                 .flex_col()
                 .border_l_1()
                 .border_color(rgb(theme().border))
-                .child(self.commit_summary(commit, patch_open, cx))
+                .child(self.commit_summary(commit, summary_mode, cx))
                 .child(changes_header)
                 .child(
                     div()
@@ -1184,11 +1277,11 @@ impl DesktopView {
                         .child(self.changed_files(cx)),
                 )
                 .when_some(self.workspace.selected_file.as_deref(), |col, path| {
-                    col.child(self.patch(path, cx))
+                    col.child(self.patch(path, true, cx))
                 });
         }
 
-        // Multi-commit selection layout (Rebased / IntelliJ Git Log parity):
+        // Multi-commit selection layout:
         // Top batch header + combined changed file tree + bottom scrollable list of selected commits.
         // When a file is clicked for inline diff preview, the bottom commit list collapses to give room to the diff.
         div()
@@ -1214,8 +1307,172 @@ impl DesktopView {
                 col.child(self.multi_commit_list(&selected_commits, cx))
             })
             .when_some(self.workspace.selected_file.as_deref(), |col, path| {
-                col.child(self.patch(path, cx))
+                col.child(self.patch(path, true, cx))
             })
+    }
+
+    /// 底部停靠模式下的提交详情：宽屏左侧展示完整虚拟化变更文件树、右侧平铺元信息/多选列表或全幅内联 Diff，窄屏自动退回单栏。
+    fn details_bottom(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
+        let selected_commits = self.resolve_selected_commits();
+        if selected_commits.is_empty() {
+            return div()
+                .w(width)
+                .h(height)
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .bg(rgb(theme().panel))
+                .child(empty(tr(
+                    "选择提交后查看详情与变更文件",
+                    "Select a commit to view details and changed files",
+                )));
+        }
+
+        let scale = self.ui_scale as f32 / 100.;
+        if width < px(560. * scale) {
+            let patch_open = self.workspace.selected_file.is_some();
+            let file_count = self.workspace.changes.len();
+            let changes_header = self.build_changes_header(
+                width,
+                selected_commits.len() > 1,
+                file_count,
+                patch_open,
+            );
+            return div()
+                .w(width)
+                .h(height)
+                .min_h_0()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .bg(rgb(theme().panel))
+                .child(if selected_commits.len() == 1 {
+                    self.commit_summary(selected_commits[0], SummaryMode::Compact, cx)
+                        .into_any_element()
+                } else {
+                    self.multi_commit_header(&selected_commits, cx)
+                        .into_any_element()
+                })
+                .child(changes_header)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_h_0()
+                        .when(patch_open, |pane| pane.h(px(110.)).flex_shrink_0())
+                        .when(!patch_open, |pane| pane.flex_1())
+                        .child(self.changed_files(cx)),
+                )
+                .when_some(self.workspace.selected_file.as_deref(), |col, path| {
+                    col.child(self.patch(path, true, cx))
+                });
+        }
+
+        let left_w = (width * 0.34).clamp(px(250.), px(420.));
+        let patch_open = self.workspace.selected_file.is_some();
+        let file_count = self.workspace.changes.len();
+        let changes_header =
+            self.build_changes_header(left_w, selected_commits.len() > 1, file_count, patch_open);
+
+        let context_strip = patch_open.then(|| {
+            let summary_title = if selected_commits.len() == 1 {
+                let commit = selected_commits[0];
+                format!("{} · {}", short_oid(&commit.oid), subject(commit))
+            } else if is_zh() {
+                format!("已选 {} 条提交", selected_commits.len())
+            } else {
+                format!("{} commits selected", selected_commits.len())
+            };
+            div()
+                .h(px(32.))
+                .px(px(10.))
+                .gap(px(6.))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .bg(rgb(theme().sidebar_bg))
+                .border_b_1()
+                .border_color(rgb(theme().border))
+                .child(elide(summary_title).flex_1().min_w_0().text_size(px(11.5)))
+                .child(
+                    text_button(
+                        "bottom-details-back-summary",
+                        if selected_commits.len() == 1 {
+                            tr("提交信息", "Summary")
+                        } else {
+                            tr("提交列表", "Commits")
+                        },
+                        false,
+                    )
+                    .h(px(22.))
+                    .px(px(7.))
+                    .text_size(px(11.))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.commit_diff_expanded = false;
+                        view.dispatch(Action::CloseDiff, cx);
+                    })),
+                )
+        });
+
+        let left_pane = div()
+            .w(left_w)
+            .h_full()
+            .min_h_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(theme().panel))
+            .children(context_strip)
+            .child(changes_header)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.changed_files(cx)),
+            );
+
+        let right_pane = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(theme().border))
+            .child(
+                if let Some(path) = self.workspace.selected_file.as_deref() {
+                    self.patch(path, false, cx).into_any_element()
+                } else if selected_commits.len() == 1 {
+                    self.commit_summary(selected_commits[0], SummaryMode::Fill, cx)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .child(self.multi_commit_header(&selected_commits, cx))
+                        .child(self.multi_commit_scroll_list(
+                            "bottom-multi-commit-scroll",
+                            &selected_commits,
+                            cx,
+                        ))
+                        .into_any_element()
+                },
+            );
+
+        div()
+            .w(width)
+            .h(height)
+            .min_h_0()
+            .flex_shrink_0()
+            .flex()
+            .bg(rgb(theme().panel))
+            .child(left_pane)
+            .child(right_pane)
     }
 
     fn multi_commit_header(&self, commits: &[&Commit], cx: &mut Context<Self>) -> Div {
@@ -1327,7 +1584,6 @@ impl DesktopView {
     fn multi_commit_list(&self, commits: &[&Commit], cx: &mut Context<Self>) -> Div {
         let count = commits.len();
         let expanded = self.multi_commit_details_expanded;
-        let today_days = current_epoch_days();
         let header = div()
             .id("toggle-multi-commit-details")
             .role(Role::Button)
@@ -1423,9 +1679,6 @@ impl DesktopView {
                 }),
             );
 
-        let owned_commits: Rc<Vec<Commit>> =
-            Rc::new(commits.iter().map(|c| (*c).clone()).collect());
-        let weak_view = cx.weak_entity();
         div()
             .flex_shrink_0()
             .h(self.multi_commit_details_height)
@@ -1434,171 +1687,161 @@ impl DesktopView {
             .bg(rgb(theme().sidebar_bg))
             .child(resize_handle)
             .child(header)
-            .child(
-                uniform_list(
-                    "multi-commit-details-scroll",
-                    count,
-                    move |range, window, _cx| {
-                        let Some(entity) = weak_view.upgrade() else {
-                            return Vec::new();
-                        };
-                        range
-                            .filter_map(|idx| {
-                                let commit = owned_commits.get(idx)?;
-                                let oid = commit.oid.clone();
-                                let copy_oid = commit.oid.clone();
-                                let focus_oid = commit.oid.clone();
-                                let short = short_oid(&oid).to_owned();
-                                let rel = format_relative_date(&commit.date, today_days);
-                                let date_display = if rel != commit.date {
-                                    format!("{} · {rel}", commit.date)
-                                } else {
-                                    commit.date.clone()
-                                };
-                                Some(
-                                    div()
-                                        .id(("multi-commit-card", idx))
-                                        .h(px(54.))
-                                        .px(px(12.))
-                                        .py(px(6.))
-                                        .flex()
-                                        .flex_col()
-                                        .justify_center()
-                                        .gap(px(4.))
-                                        .when(idx > 0, |c| {
-                                            c.border_t_1().border_color(rgb(theme().border))
-                                        })
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(5.))
-                                                .min_w_0()
-                                                .children(
-                                                    commit
-                                                        .refs
-                                                        .iter()
-                                                        .take(2)
-                                                        .map(ref_pill_compact),
-                                                )
-                                                .child(
-                                                    elide(subject(commit).to_owned())
-                                                        .flex_1()
-                                                        .text_size(rems(0.8))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(rgb(theme().text)),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .min_w_0()
-                                                .text_size(rems(0.71))
-                                                .child(author_avatar(&commit.author, 15.))
-                                                .child(
-                                                    elide(commit.author.clone())
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(theme().text)),
-                                                )
-                                                .child(
-                                                    elide(date_display)
-                                                        .flex_1()
-                                                        .text_color(rgb(theme().subtle)),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(("multi-copy-oid", idx))
-                                                        .role(Role::Button)
-                                                        .aria_label(tr(
-                                                            "复制提交 ID",
-                                                            "Copy commit hash",
-                                                        ))
-                                                        .tab_index(0)
-                                                        .tooltip(tooltip(format!(
-                                                            "{}\n{copy_oid}",
-                                                            tr(
-                                                                "点击复制完整提交 ID",
-                                                                "Click to copy full commit hash"
-                                                            )
-                                                        )))
-                                                        .px(px(5.))
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .bg(rgb(theme().accent_bg))
-                                                        .font_family(mono_font())
-                                                        .text_size(px(10.5))
-                                                        .text_color(rgb(theme().link))
-                                                        .hover(|s| s.bg(rgb(theme().hover)))
-                                                        .child(short)
-                                                        .on_click(window.listener_for(
-                                                            &entity,
-                                                            move |view, _, _, cx| {
-                                                                cx.write_to_clipboard(
-                                                                    ClipboardItem::new_string(
-                                                                        copy_oid.clone(),
-                                                                    ),
-                                                                );
-                                                                view.notice = Some(
-                                                                    tr(
-                                                                        "已复制提交 ID",
-                                                                        "Copied commit hash",
-                                                                    )
-                                                                    .to_owned(),
-                                                                );
-                                                                cx.notify();
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(("multi-focus-single", idx))
-                                                        .role(Role::Button)
-                                                        .aria_label(tr(
-                                                            "仅查看此提交",
-                                                            "Inspect this commit only",
-                                                        ))
-                                                        .tab_index(0)
-                                                        .tooltip(tooltip(
-                                                            tr(
-                                                                "仅查看此单条提交",
-                                                                "Focus only this commit",
-                                                            )
-                                                            .to_owned(),
-                                                        ))
-                                                        .px(px(4.))
-                                                        .py(px(1.))
-                                                        .rounded(px(4.))
-                                                        .text_size(px(10.5))
-                                                        .text_color(rgb(theme().subtle))
-                                                        .hover(|s| {
-                                                            s.bg(rgb(theme().hover))
-                                                                .text_color(rgb(theme().text))
-                                                        })
-                                                        .child(tr("单看", "Only"))
-                                                        .on_click(window.listener_for(
-                                                            &entity,
-                                                            move |view, _, _, cx| {
-                                                                view.dispatch(
-                                                                    Action::SelectCommit(
-                                                                        focus_oid.clone(),
-                                                                    ),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                ),
-                                        ),
-                                )
+            .child(self.multi_commit_scroll_list("multi-commit-details-scroll", commits, cx))
+    }
+
+    fn multi_commit_scroll_list(
+        &self,
+        list_id: &'static str,
+        commits: &[&Commit],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let count = commits.len();
+        let today_days = current_epoch_days();
+        let owned_commits: Rc<Vec<Commit>> =
+            Rc::new(commits.iter().map(|c| (*c).clone()).collect());
+        let weak_view = cx.weak_entity();
+        uniform_list(list_id, count, move |range, window, _cx| {
+            let Some(entity) = weak_view.upgrade() else {
+                return Vec::new();
+            };
+            range
+                .filter_map(|idx| {
+                    let commit = owned_commits.get(idx)?;
+                    let oid = commit.oid.clone();
+                    let copy_oid = commit.oid.clone();
+                    let focus_oid = commit.oid.clone();
+                    let short = short_oid(&oid).to_owned();
+                    let rel = format_relative_date(&commit.date, today_days);
+                    let date_display = if rel != commit.date {
+                        format!("{} · {rel}", commit.date)
+                    } else {
+                        commit.date.clone()
+                    };
+                    Some(
+                        div()
+                            .id(("multi-commit-card", idx))
+                            .h(px(54.))
+                            .px(px(12.))
+                            .py(px(6.))
+                            .flex()
+                            .flex_col()
+                            .justify_center()
+                            .gap(px(4.))
+                            .when(idx > 0, |c| {
+                                c.border_t_1().border_color(rgb(theme().border))
                             })
-                            .collect()
-                    },
-                )
-                .track_scroll(&self.history_details.multi_commit_scroll)
-                .flex_1()
-                .min_h_0(),
-            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .min_w_0()
+                                    .children(commit.refs.iter().take(2).map(ref_pill_compact))
+                                    .child(
+                                        elide(subject(commit).to_owned())
+                                            .flex_1()
+                                            .text_size(rems(0.8))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme().text)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .text_size(rems(0.71))
+                                    .child(author_avatar(&commit.author, 15.))
+                                    .child(
+                                        elide(commit.author.clone())
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme().text)),
+                                    )
+                                    .child(
+                                        elide(date_display)
+                                            .flex_1()
+                                            .text_color(rgb(theme().subtle)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("multi-copy-oid", idx))
+                                            .role(Role::Button)
+                                            .aria_label(tr("复制提交 ID", "Copy commit hash"))
+                                            .tab_index(0)
+                                            .tooltip(tooltip(format!(
+                                                "{}\n{copy_oid}",
+                                                tr(
+                                                    "点击复制完整提交 ID",
+                                                    "Click to copy full commit hash"
+                                                )
+                                            )))
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(theme().accent_bg))
+                                            .font_family(mono_font())
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme().link))
+                                            .hover(|s| s.bg(rgb(theme().hover)))
+                                            .child(short)
+                                            .on_click(window.listener_for(
+                                                &entity,
+                                                move |view, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(copy_oid.clone()),
+                                                    );
+                                                    view.notice = Some(
+                                                        tr("已复制提交 ID", "Copied commit hash")
+                                                            .to_owned(),
+                                                    );
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("multi-focus-single", idx))
+                                            .role(Role::Button)
+                                            .aria_label(tr(
+                                                "仅查看此提交",
+                                                "Inspect this commit only",
+                                            ))
+                                            .tab_index(0)
+                                            .tooltip(tooltip(
+                                                tr("仅查看此单条提交", "Focus only this commit")
+                                                    .to_owned(),
+                                            ))
+                                            .px(px(4.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme().subtle))
+                                            .hover(|s| {
+                                                s.bg(rgb(theme().hover))
+                                                    .text_color(rgb(theme().text))
+                                            })
+                                            .child(tr("单看", "Only"))
+                                            .on_click(window.listener_for(
+                                                &entity,
+                                                move |view, _, _, cx| {
+                                                    view.dispatch(
+                                                        Action::SelectCommit(focus_oid.clone()),
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+                })
+                .collect()
+        })
+        .track_scroll(&self.history_details.multi_commit_scroll)
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
     }
 
     fn changed_files(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1934,9 +2177,11 @@ impl DesktopView {
     fn commit_summary(
         &self,
         commit: &Commit,
-        compact: bool,
+        mode: SummaryMode,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let compact = mode == SummaryMode::Compact;
+        let fill = mode == SummaryMode::Fill;
         let oid = commit.oid.clone();
         let pick_oid = commit.oid.clone();
         let branch_oid = commit.oid.clone();
@@ -1976,11 +2221,14 @@ impl DesktopView {
         };
         div()
             .id("commit-details")
-            .flex_shrink_0()
-            .when(compact, |d| d.max_h(px(138.)).overflow_y_scroll())
-            .when(!compact, |d| d.max_h(px(286.)).overflow_y_scroll())
-            .border_b_1()
-            .border_color(rgb(theme().border))
+            .when(fill, |d| d.flex_1().min_h_0().overflow_y_scroll())
+            .when(!fill, |d| {
+                d.flex_shrink_0()
+                    .border_b_1()
+                    .border_color(rgb(theme().border))
+                    .overflow_y_scroll()
+                    .max_h(px(if compact { 138. } else { 286. }))
+            })
             .bg(rgb(theme().sidebar_bg))
             .px(px(13.))
             .py(px(if compact { 9. } else { 12. }))
@@ -2671,7 +2919,7 @@ impl DesktopView {
             ))
     }
 
-    fn patch(&self, path: &Path, cx: &mut Context<Self>) -> Div {
+    fn patch(&self, path: &Path, top_border: bool, cx: &mut Context<Self>) -> Div {
         let path_label = path.to_string_lossy().into_owned();
         let patch =
             self.render_commit_patch_body(self.diff_side_by_side, "patch-lines", Some(path));
@@ -2681,8 +2929,9 @@ impl DesktopView {
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .border_t_1()
-            .border_color(rgb(theme().border))
+            .when(top_border, |d| {
+                d.border_t_1().border_color(rgb(theme().border))
+            })
             .child(
                 div()
                     .h(px(32.))

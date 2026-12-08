@@ -343,6 +343,45 @@ impl AutoFetchScope {
     }
 }
 
+/// 提交历史视图中「提交详情与变更文件」面板的停靠位置。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CommitDetailsPosition {
+    #[default]
+    Right,
+    Bottom,
+}
+
+impl CommitDetailsPosition {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "bottom" | "below" => Self::Bottom,
+            _ => Self::Right,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Right => tr("右侧", "Right"),
+            Self::Bottom => tr("底部", "Bottom"),
+        }
+    }
+}
+
+/// 提交详情置于底部时的默认高度（像素）。
+pub const DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT: u16 = 300;
+
+/// 将提交详情底部高度约束在合理像素范围 `[180, 640]` 内。
+pub fn normalize_commit_details_bottom_height(raw: u16) -> u16 {
+    raw.clamp(180, 640)
+}
+
 /// Persisted lightweight desktop preferences stored next to the workspace database.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPreferences {
@@ -351,6 +390,10 @@ pub struct AppPreferences {
     pub ui_scale: u16,
     pub pull_strategy: PullStrategy,
     pub show_commit_details: bool,
+    /// 提交详情面板停靠位置（右侧或底部，默认右侧）。
+    pub commit_details_position: CommitDetailsPosition,
+    /// 提交详情停靠在底部时的高度（像素，范围 180..=640）。
+    pub commit_details_bottom_height: u16,
     pub diff_side_by_side: bool,
     pub show_branches_panel: bool,
     pub show_branches_drawer: bool,
@@ -386,6 +429,10 @@ pub struct AppPreferences {
     pub group_repo_order: BTreeMap<i64, Vec<i64>>,
     /// Custom drag-and-drop nested child order per parent worktree ID (pinned ahead of alphabetical).
     pub nested_repo_order: BTreeMap<i64, Vec<i64>>,
+    /// 全局自定义 Git 可执行文件或安装目录路径（留空则使用系统 `PATH` 中的 `git`）。
+    pub git_path: String,
+    /// 按项目根路径配置的独立 Git 覆盖映射（`repo_root -> git_path_or_dir`）。
+    pub repo_git_paths: BTreeMap<String, String>,
 }
 
 /// Allowed UI zoom percentage presets (90% .. 130%).
@@ -412,6 +459,8 @@ impl Default for AppPreferences {
             ui_scale: 100,
             pull_strategy: PullStrategy::FastForwardOnly,
             show_commit_details: true,
+            commit_details_position: CommitDetailsPosition::Right,
+            commit_details_bottom_height: DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT,
             diff_side_by_side: true,
             show_branches_panel: false,
             show_branches_drawer: true,
@@ -437,6 +486,8 @@ impl Default for AppPreferences {
             recent_repos: Vec::new(),
             group_repo_order: BTreeMap::new(),
             nested_repo_order: BTreeMap::new(),
+            git_path: String::new(),
+            repo_git_paths: BTreeMap::new(),
         }
     }
 }
@@ -480,6 +531,15 @@ impl AppPreferences {
                     };
                 }
                 "show_commit_details" => prefs.show_commit_details = parse_bool(value),
+                "commit_details_position" => {
+                    prefs.commit_details_position = CommitDetailsPosition::from_key(value);
+                }
+                "commit_details_bottom_height" => {
+                    if let Ok(parsed) = value.trim().parse::<u16>() {
+                        prefs.commit_details_bottom_height =
+                            normalize_commit_details_bottom_height(parsed);
+                    }
+                }
                 "diff_side_by_side" => prefs.diff_side_by_side = parse_bool(value),
                 "show_branches_panel" => prefs.show_branches_panel = parse_bool(value),
                 "show_branches_drawer" => {
@@ -530,6 +590,18 @@ impl AppPreferences {
                 "skipped_update_version" => {
                     prefs.skipped_update_version = value.trim().to_owned();
                 }
+                "git_path" => {
+                    prefs.git_path = decode_pref_value(value.trim());
+                }
+                "repo_git_override" => {
+                    if let Some((repo_raw, git_raw)) = value.trim().split_once('|') {
+                        let repo = decode_pref_value(repo_raw);
+                        let git = decode_pref_value(git_raw);
+                        if !repo.is_empty() && !git.is_empty() {
+                            prefs.repo_git_paths.insert(repo, git);
+                        }
+                    }
+                }
                 other => {
                     if let Some(raw_group) = other.strip_prefix("group_repo_order_")
                         && let Ok(group_key) = raw_group.parse::<i64>()
@@ -572,12 +644,14 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\npull_strategy={}\nshow_commit_details={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\n",
+            "language={}\ntheme={}\nui_scale={}\npull_strategy={}\nshow_commit_details={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
             pull_key,
             self.show_commit_details,
+            self.commit_details_position.as_key(),
+            normalize_commit_details_bottom_height(self.commit_details_bottom_height),
             self.diff_side_by_side,
             self.show_branches_panel,
             self.show_branches_drawer,
@@ -600,6 +674,7 @@ impl AppPreferences {
             self.auto_fetch_scope.as_key(),
             self.last_update_check_epoch,
             self.skipped_update_version,
+            encode_pref_value(self.git_path.trim()),
         );
         if !self.recent_repos.is_empty() {
             let ids = self
@@ -622,8 +697,69 @@ impl AppPreferences {
                 content.push_str(&format!("nested_repo_order_{parent_key}={joined}\n"));
             }
         }
+        for (repo, git_path) in &self.repo_git_paths {
+            let repo = repo.trim();
+            let git_path = git_path.trim();
+            if !repo.is_empty() && !git_path.is_empty() {
+                content.push_str(&format!(
+                    "repo_git_override={}|{}\n",
+                    encode_pref_value(repo),
+                    encode_pref_value(git_path),
+                ));
+            }
+        }
         fs::write(path, content).map_err(|e| e.to_string())
     }
+}
+
+fn encode_pref_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '|' => out.push_str("%7C"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn decode_pref_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(pos) = rest.find('%') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        if let Some(after) = tail.strip_prefix("%25") {
+            out.push('%');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("%7C") {
+            out.push('|');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("%7c") {
+            out.push('|');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("%0D") {
+            out.push('\r');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("%0d") {
+            out.push('\r');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("%0A") {
+            out.push('\n');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("%0a") {
+            out.push('\n');
+            rest = after;
+        } else {
+            out.push('%');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn parse_id_list(raw: &str) -> Vec<i64> {
@@ -683,12 +819,23 @@ mod tests {
         group_repo_order.insert(2, vec![12, 4, 7]);
         let mut nested_repo_order = BTreeMap::new();
         nested_repo_order.insert(42, vec![101, 55, 88]);
+        let mut repo_git_paths = BTreeMap::new();
+        repo_git_paths.insert(
+            "/Users/dev/项目 A|100%=test".to_owned(),
+            "/opt/homebrew/opt/git/bin/git".to_owned(),
+        );
+        repo_git_paths.insert(
+            r"C:\Work\My Repo".to_owned(),
+            r"D:\Tools\Git\cmd\git.exe".to_owned(),
+        );
         let saved = AppPreferences {
             language: LanguagePreference::EnUs,
             theme: ThemePreference::Light,
             ui_scale: 110,
             pull_strategy: PullStrategy::Rebase,
             show_commit_details: false,
+            commit_details_position: CommitDetailsPosition::Bottom,
+            commit_details_bottom_height: 412,
             diff_side_by_side: false,
             show_branches_panel: true,
             show_branches_drawer: false,
@@ -714,6 +861,8 @@ mod tests {
             recent_repos: vec![12, 8, 3],
             group_repo_order,
             nested_repo_order,
+            git_path: "/usr/local/git/bin".to_owned(),
+            repo_git_paths,
         };
         saved.save(&path).unwrap();
         assert_eq!(AppPreferences::load(&path), saved);
@@ -782,5 +931,35 @@ mod tests {
         let loaded = AppPreferences::load(&legacy_path);
         assert_eq!(loaded.auto_fetch_interval, AutoFetchInterval::Minutes10);
         assert_eq!(loaded.auto_fetch_scope, AutoFetchScope::ActiveRepo);
+        assert_eq!(loaded.commit_details_position, CommitDetailsPosition::Right);
+        assert_eq!(
+            loaded.commit_details_bottom_height,
+            DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT
+        );
+        assert!(loaded.git_path.is_empty());
+        assert!(loaded.repo_git_paths.is_empty());
+    }
+
+    #[test]
+    fn commit_details_position_and_height_normalize_cleanly() {
+        assert_eq!(
+            CommitDetailsPosition::default(),
+            CommitDetailsPosition::Right
+        );
+        assert_eq!(
+            CommitDetailsPosition::from_key("bottom"),
+            CommitDetailsPosition::Bottom
+        );
+        assert_eq!(
+            CommitDetailsPosition::from_key("BELOW"),
+            CommitDetailsPosition::Bottom
+        );
+        assert_eq!(
+            CommitDetailsPosition::from_key("unknown"),
+            CommitDetailsPosition::Right
+        );
+        assert_eq!(normalize_commit_details_bottom_height(90), 180);
+        assert_eq!(normalize_commit_details_bottom_height(320), 320);
+        assert_eq!(normalize_commit_details_bottom_height(999), 640);
     }
 }

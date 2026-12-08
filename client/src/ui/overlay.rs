@@ -22,8 +22,8 @@ use gpui::{
 };
 
 use super::admin::{
-    CloneRepoForm, CompareRevisionsDialog, FileInspectDialog, InitRepoForm, RemotesDialog,
-    TagsDialog,
+    CloneRepoForm, CompareRevisionsDialog, FileInspectDialog, GitPathConfigDialog, InitRepoForm,
+    RemotesDialog, TagsDialog,
 };
 use super::branches::{
     BranchMenuTarget, CheckoutAndRebaseDialog, CheckoutRemoteForm, DeleteRemoteBranchDialog,
@@ -193,6 +193,7 @@ pub(super) enum Dialog {
     CloneRepo(CloneRepoForm),
     InitRepo(InitRepoForm),
     Remotes(RemotesDialog),
+    GitPathConfig(GitPathConfigDialog),
     CreateWorktree(CreateWorktreeForm),
     RemoveWorktree(RemoveWorktreeDialog),
     SyncWorktree(SyncWorktreeDialog),
@@ -1471,6 +1472,33 @@ impl DesktopView {
                             view.select_path(PathOperation::Repair(id), window, cx);
                         },
                     ),
+                    {
+                        let repo_name = repo.name.clone();
+                        let repo_root = repo.target.root.clone();
+                        let has_custom = self.lookup_repo_git_override(&repo_root).is_some();
+                        menu_item(
+                            "configure-repo-git-path",
+                            if has_custom {
+                                tr(
+                                    "配置 Git 版本（已自定义）…",
+                                    "Configure Git Version (Custom)…",
+                                )
+                            } else {
+                                tr("配置 Git 版本…", "Configure Git Version…")
+                            },
+                            None,
+                            cx,
+                            move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.open_git_path_dialog(
+                                    Some((Some(id), repo_name.clone(), repo_root.clone())),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                    },
                 ]);
                 if let Some(parent_id) = nested_parent {
                     items.push(menu_item(
@@ -2416,6 +2444,12 @@ impl DesktopView {
                     .aria_label(tr("管理远端仓库", "Manage Remotes"))
                     .w(px(560.))
                     .child(self.remotes_dialog(form, viewport_height, cx));
+            }
+            Dialog::GitPathConfig(dialog) => {
+                container = container
+                    .aria_label(tr("配置 Git 版本", "Configure Git Version"))
+                    .w(px(520.))
+                    .child(self.git_path_config_dialog(dialog, cx));
             }
             Dialog::CreateWorktree(form) => {
                 container = container

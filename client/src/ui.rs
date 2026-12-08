@@ -53,8 +53,9 @@ use std::time::{Duration, Instant};
 
 use githalo::branch_ops::{PullStrategy, RemoteOperation};
 use githalo::i18n::{
-    self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode, LanguagePreference,
-    MarkdownViewMode, normalize_ui_scale, tr,
+    self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode,
+    CommitDetailsPosition, LanguagePreference, MarkdownViewMode,
+    normalize_commit_details_bottom_height, normalize_ui_scale, tr,
 };
 use githalo::project_files;
 use githalo::theme::{self as app_theme, ThemeMode, ThemePreference};
@@ -313,6 +314,9 @@ pub struct DesktopView {
     pub(super) ui_scale: u16,
     pub(super) default_pull_strategy: PullStrategy,
     pub(super) show_commit_details: bool,
+    pub(super) commit_details_position: CommitDetailsPosition,
+    pub(super) commit_details_bottom_height: Pixels,
+    pub(super) commit_details_bottom_drag: Option<(Pixels, Pixels)>,
     pub(super) diff_side_by_side: bool,
     pub(super) show_branches_panel: bool,
     pub(super) show_branches_drawer: bool,
@@ -348,6 +352,11 @@ pub struct DesktopView {
     pub(super) auto_fetch_scope: AutoFetchScope,
     window_active: bool,
     auto_fetch_generation: u64,
+    pub(super) git_path: String,
+    pub(super) repo_git_paths: BTreeMap<String, String>,
+    pub(super) git_probe_seq: u64,
+    pub(super) git_probing: bool,
+    pub(super) git_probe_cache: Option<Result<githalo::git_env::GitProbeResult, String>>,
     pub(super) last_update_check_epoch: u64,
     pub(super) skipped_update_version: String,
     app_update: updater_ui::AppUpdateState,
@@ -366,6 +375,9 @@ impl DesktopView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let prefs = AppPreferences::load(&AppPreferences::default_path());
         i18n::apply_preference(prefs.language);
+        githalo::git_env::apply_settings(&githalo::git_env::GitBinarySettings::from_preferences(
+            &prefs,
+        ));
         let appearance_mode = theme_mode_from_appearance(window.appearance());
         app_theme::set_cached_system_theme(appearance_mode);
         let resolved_theme = match prefs.theme {
@@ -553,6 +565,11 @@ impl DesktopView {
             ui_scale,
             default_pull_strategy: prefs.pull_strategy,
             show_commit_details: prefs.show_commit_details,
+            commit_details_position: prefs.commit_details_position,
+            commit_details_bottom_height: px(f32::from(normalize_commit_details_bottom_height(
+                prefs.commit_details_bottom_height,
+            ))),
+            commit_details_bottom_drag: None,
             diff_side_by_side: prefs.diff_side_by_side,
             show_branches_panel: prefs.show_branches_panel,
             show_branches_drawer: prefs.show_branches_drawer,
@@ -588,6 +605,11 @@ impl DesktopView {
             auto_fetch_scope: prefs.auto_fetch_scope,
             window_active: window.is_window_active(),
             auto_fetch_generation: 0,
+            git_path: prefs.git_path,
+            repo_git_paths: prefs.repo_git_paths,
+            git_probe_seq: 0,
+            git_probing: false,
+            git_probe_cache: None,
             last_update_check_epoch: prefs.last_update_check_epoch,
             skipped_update_version: prefs.skipped_update_version,
             app_update: updater_ui::AppUpdateState::Idle,
@@ -628,6 +650,10 @@ impl DesktopView {
             ui_scale: self.ui_scale,
             pull_strategy: self.default_pull_strategy,
             show_commit_details: self.show_commit_details,
+            commit_details_position: self.commit_details_position,
+            commit_details_bottom_height: normalize_commit_details_bottom_height(
+                f32::from(self.commit_details_bottom_height).round() as u16,
+            ),
             diff_side_by_side: self.diff_side_by_side,
             show_branches_panel: self.show_branches_panel,
             show_branches_drawer: self.show_branches_drawer,
@@ -653,8 +679,23 @@ impl DesktopView {
             recent_repos: self.recent_repos.clone(),
             group_repo_order: self.group_repo_order.clone(),
             nested_repo_order: self.nested_repo_order.clone(),
+            git_path: self.git_path.clone(),
+            repo_git_paths: self.repo_git_paths.clone(),
         };
         enqueue_save_preferences(prefs);
+    }
+
+    pub(super) fn set_commit_details_position(
+        &mut self,
+        pos: CommitDetailsPosition,
+        cx: &mut Context<Self>,
+    ) {
+        if self.commit_details_position != pos {
+            self.commit_details_position = pos;
+            self.save_preferences();
+            self.refresh_app_menus(cx);
+            cx.notify();
+        }
     }
 
     pub(super) fn restart_auto_fetch_loop(&mut self, cx: &mut Context<Self>) {
@@ -2774,6 +2815,12 @@ impl Render for DesktopView {
                             (start_h + origin_y - event.position.y).clamp(px(120.), px(520.));
                         view.multi_commit_details_height = next;
                         cx.notify();
+                    } else if let Some((origin_y, start_h)) = view.commit_details_bottom_drag {
+                        let max_h =
+                            (window.viewport_size().height - px(220.)).clamp(px(200.), px(640.));
+                        let next = (start_h + origin_y - event.position.y).clamp(px(180.), max_h);
+                        view.commit_details_bottom_height = next;
+                        cx.notify();
                     } else if let Some((origin, start_w)) = view.file_viewer_ui.markdown_split_drag
                     {
                         let viewport = window.viewport_size().width;
@@ -2807,6 +2854,9 @@ impl Render for DesktopView {
                     view.branches_drawer_drag = None;
                     view.daily_ui.draft_drag = None;
                     view.multi_commit_details_drag = None;
+                    if view.commit_details_bottom_drag.take().is_some() {
+                        view.save_preferences();
+                    }
                     view.file_viewer_ui.markdown_split_drag = None;
                 }),
             )
@@ -2818,6 +2868,9 @@ impl Render for DesktopView {
                     view.branches_drawer_drag = None;
                     view.daily_ui.draft_drag = None;
                     view.multi_commit_details_drag = None;
+                    if view.commit_details_bottom_drag.take().is_some() {
+                        view.save_preferences();
+                    }
                     view.file_viewer_ui.markdown_split_drag = None;
                 }),
             )
