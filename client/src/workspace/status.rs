@@ -192,6 +192,16 @@ impl RepoRow {
         self.snapshot.is_some()
     }
 
+    /// 仓库是否正在后台统计本地未提交改动数。
+    pub fn is_dirty_loading(&self) -> bool {
+        self.dirty_loading
+    }
+
+    /// 仓库的本地改动数是否尚未扫描或已过期待按需补扫。
+    pub fn is_dirty_unscanned(&self) -> bool {
+        !self.dirty_loading && (self.dirty_stale || self.local_changes.is_none())
+    }
+
     #[doc(hidden)]
     pub fn test_stub(target: WorktreeTarget) -> Self {
         Self::new(target)
@@ -286,27 +296,95 @@ impl Workspace {
         });
     }
 
+    /// 将待补扫仓库入队并以极低并发滑窗（至多同时 2 个）在后台静默检查，避免冷启动或切回时争抢线程池。
+    pub(super) fn enqueue_background_dirty(
+        &mut self,
+        ids: impl IntoIterator<Item = WorktreeId>,
+        notify_on_start: bool,
+    ) {
+        let was_scanning = self.is_background_dirty_scanning();
+        let selected = self.selected;
+        for id in ids {
+            if Some(id) == selected {
+                continue;
+            }
+            if !self.repo(id).is_some_and(RepoRow::is_dirty_unscanned) {
+                continue;
+            }
+            if self.background_dirty_in_flight.contains(&id)
+                || !self.background_dirty_queued.insert(id)
+            {
+                continue;
+            }
+            self.background_dirty_queue.push_back(id);
+        }
+        self.pump_background_dirty();
+        if notify_on_start && was_scanning != self.is_background_dirty_scanning() {
+            self.bump_board_version();
+        }
+    }
+
+    fn pump_background_dirty(&mut self) {
+        let selected = self.selected;
+        while self.background_dirty_in_flight.len() < BACKGROUND_DIRTY_MAX_IN_FLIGHT {
+            let Some(id) = self.background_dirty_queue.pop_front() else {
+                break;
+            };
+            self.background_dirty_queued.remove(&id);
+            if Some(id) == selected {
+                continue;
+            }
+            if !self.repo(id).is_some_and(RepoRow::is_dirty_unscanned) {
+                continue;
+            }
+            self.background_dirty_in_flight.insert(id);
+            self.start_dirty_check(id);
+        }
+    }
+
     pub(super) fn apply_dirty_count(
         &mut self,
         target: WorktreeTarget,
         result: Result<git::LocalChangesCount, String>,
     ) {
+        let was_bg = self.background_dirty_in_flight.remove(&target.id);
         let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target) else {
+            if was_bg {
+                self.pump_background_dirty();
+                if !self.is_background_dirty_scanning() {
+                    self.last_background_dirty_sweep = Some(Instant::now());
+                    self.bump_board_version();
+                }
+            }
             return;
         };
         row.dirty_loading = false;
         row.dirty_stale = false;
         if std::mem::take(&mut row.dirty_read_again) {
             self.start_dirty_check(target.id);
+            if was_bg {
+                self.pump_background_dirty();
+                if !self.is_background_dirty_scanning() {
+                    self.last_background_dirty_sweep = Some(Instant::now());
+                    self.bump_board_version();
+                }
+            }
             return;
         }
         let next = result.ok();
         let prev_visible = row.local_changes.filter(|c| c.files > 0);
         let next_visible = next.filter(|c| c.files > 0);
         row.local_changes = next;
+        if was_bg {
+            self.pump_background_dirty();
+        }
+        let finished_bg = was_bg && !self.is_background_dirty_scanning();
+        if finished_bg {
+            self.last_background_dirty_sweep = Some(Instant::now());
+        }
         // 仅当视觉可见的本地改动数或冲突状态发生变化时才触发侧边栏缓存重建与重绘，
-        // 避免数百个干净子仓扫描完成时引发无谓 UI 刷新。
-        if prev_visible != next_visible {
+        // 避免数百个干净子仓扫描完成时引发无谓 UI 刷新；滑窗全部收尾时统一刷新一次。
+        if prev_visible != next_visible || finished_bg {
             self.bump_board_version();
         }
     }

@@ -8,14 +8,17 @@ mod shelves;
 mod stashes;
 mod status;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+const BACKGROUND_DIRTY_MAX_IN_FLIGHT: usize = 2;
+const BACKGROUND_DIRTY_REFRESH_COOLDOWN: Duration = Duration::from_secs(15);
 
 use crate::git::{self, FetchAllOutcome, FetchOutcome};
 pub use crate::history::{
@@ -239,6 +242,7 @@ pub enum Action {
         group: Option<GroupId>,
     },
     ClearContainerDiscovery,
+    ScanUnscannedDirty,
     ClearMessage,
 }
 
@@ -362,6 +366,10 @@ pub struct Workspace {
     pub discovered_nested: BTreeMap<WorktreeId, Vec<DiscoveredNestedRepo>>,
     pub scanning_nested: BTreeSet<WorktreeId>,
     scanned_nested: BTreeSet<(WorktreeId, u64)>,
+    background_dirty_queue: VecDeque<WorktreeId>,
+    background_dirty_queued: BTreeSet<WorktreeId>,
+    background_dirty_in_flight: BTreeSet<WorktreeId>,
+    last_background_dirty_sweep: Option<Instant>,
     pub container_discovery: Option<ContainerDiscovery>,
     pub selected: Option<WorktreeId>,
     pub active_linked: Option<ActiveLinkedWorktree>,
@@ -460,6 +468,10 @@ impl Workspace {
                 discovered_nested: BTreeMap::new(),
                 scanning_nested: BTreeSet::new(),
                 scanned_nested: BTreeSet::new(),
+                background_dirty_queue: VecDeque::new(),
+                background_dirty_queued: BTreeSet::new(),
+                background_dirty_in_flight: BTreeSet::new(),
+                last_background_dirty_sweep: None,
                 container_discovery: None,
                 selected: None,
                 active_linked: None,
@@ -519,6 +531,10 @@ impl Workspace {
             },
             events,
         )
+    }
+
+    pub fn is_background_dirty_scanning(&self) -> bool {
+        !self.background_dirty_queue.is_empty() || !self.background_dirty_in_flight.is_empty()
     }
 
     pub fn repo(&self, id: WorktreeId) -> Option<&RepoRow> {
@@ -800,6 +816,7 @@ impl Workspace {
         let visible = self.visible_worktree_ids();
         let selected = self.selected;
         let mut to_check = Vec::new();
+        let mut collapsed_dirty = Vec::new();
         for row in &mut self.repos {
             let id = row.target.id;
             if visible.contains(&id) {
@@ -807,6 +824,9 @@ impl Workspace {
             } else {
                 row.stale = true;
                 row.dirty_stale = true;
+                if Some(id) != selected {
+                    collapsed_dirty.push(id);
+                }
             }
         }
         // Prioritize the currently selected worktree first so its status settles immediately.
@@ -821,6 +841,14 @@ impl Workspace {
             if Some(id) != selected {
                 self.start_dirty_check(id);
             }
+        }
+        if !collapsed_dirty.is_empty()
+            && self
+                .last_background_dirty_sweep
+                .is_none_or(|prev| prev.elapsed() >= BACKGROUND_DIRTY_REFRESH_COOLDOWN)
+        {
+            self.last_background_dirty_sweep = Some(Instant::now());
+            self.enqueue_background_dirty(collapsed_dirty, true);
         }
     }
 
@@ -1360,6 +1388,15 @@ impl Workspace {
             Action::ClearContainerDiscovery => {
                 self.container_discovery = None;
             }
+            Action::ScanUnscannedDirty => {
+                let ids: Vec<WorktreeId> = self
+                    .repos
+                    .iter()
+                    .filter(|r| Some(r.target.id) != self.selected && r.is_dirty_unscanned())
+                    .map(|r| r.target.id)
+                    .collect();
+                self.enqueue_background_dirty(ids, true);
+            }
             Action::ClearMessage => self.clear_daily_message(),
         }
     }
@@ -1638,8 +1675,22 @@ impl Workspace {
         for id in &reads {
             self.start_status(*id);
         }
-        // 低并发独立后台池仅立即扫描展开可见仓库的本地改动数；折叠组内的仓库标为 `dirty_stale`，
-        // 待用户展开分组/父仓时按需补扫，避免百级仓库冷启动风暴；当前选中仓由 `load_working_changes` 喂数。
+        {
+            let repos = &self.repos;
+            let has_repo =
+                |id: &WorktreeId| repos.binary_search_by_key(id, |r| r.target.id).is_ok();
+            self.background_dirty_queue.retain(has_repo);
+            self.background_dirty_queued.retain(has_repo);
+            self.background_dirty_in_flight.retain(|id| {
+                repos
+                    .binary_search_by_key(id, |r| r.target.id)
+                    .ok()
+                    .is_some_and(|idx| repos[idx].is_dirty_loading())
+            });
+        }
+        // 低并发独立后台池先立即扫描展开可见仓库，折叠组/折叠子仓进入 2 并发节流滑窗自动后台补扫，
+        // 既避免冷启动风暴又让所有仓库的改动数最终自动准确；当前选中仓由 `load_working_changes` 喂数。
+        let mut background_reads = Vec::new();
         for id in reads {
             if Some(id) == selected {
                 continue;
@@ -1648,8 +1699,10 @@ impl Workspace {
                 self.start_dirty_check(id);
             } else if let Some(row) = self.repo_mut(id) {
                 row.dirty_stale = true;
+                background_reads.push(id);
             }
         }
+        self.enqueue_background_dirty(background_reads, false);
         self.bump_board_version();
         // Trigger low-priority async nested scan once per visible top-level worktree revision so
         // collapsed groups never saturate the scan pool ahead of interactive drops or scans.

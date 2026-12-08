@@ -26,12 +26,22 @@ const AUTO_DIVERGED_NESTED_CAP: usize = 20;
 const FILTERED_NESTED_VISIBLE_LIMIT: usize = 30;
 const NESTED_EXPAND_STEP: usize = 30;
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum RepoFilterMode {
+    #[default]
+    All,
+    Dirty,
+    Diverged,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum SidebarRow {
     GroupHeader {
         group_id: Option<GroupId>,
         group_index: usize,
         visible_member_count: usize,
+        total_member_count: usize,
+        filtering: bool,
         changed: usize,
         uncertain: usize,
         expanded: bool,
@@ -46,6 +56,10 @@ pub(super) enum SidebarRow {
         nested_diverged: usize,
         nested_dirty: usize,
         nested_expanded: bool,
+        matched_self: bool,
+        filtered_child_matches: usize,
+        filter_mode: RepoFilterMode,
+        filtering: bool,
     },
     ScanningNested {
         parent_id: WorktreeId,
@@ -65,6 +79,7 @@ pub(super) enum SidebarRow {
         remaining: usize,
         is_expanded_beyond_default: bool,
     },
+    BackgroundDirtyScanning,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,7 +88,8 @@ struct SidebarCacheKey {
     selected: Option<WorktreeId>,
     preferred_group: Option<Option<GroupId>>,
     query: String,
-    diverged_only: bool,
+    filter_mode: RepoFilterMode,
+    background_dirty_scanning: bool,
     nested_limits_version: u64,
     repo_order_version: u64,
 }
@@ -90,9 +106,13 @@ pub(super) struct SidebarBoardCache {
     key: Option<SidebarCacheKey>,
     pub(super) rows: Vec<SidebarRow>,
     pub(super) total_repos: usize,
+    pub(super) top_level_repos: usize,
+    pub(super) nested_repos: usize,
     pub(super) diverged_repos: usize,
     pub(super) dirty_repos: usize,
+    pub(super) dirty_has_conflicts: bool,
     pub(super) actionable_repos: usize,
+    pub(super) unscanned_dirty_repos: usize,
     pub(super) matched_repo_count: usize,
     pub(super) filtered_empty: bool,
     pub(super) has_query: bool,
@@ -101,23 +121,20 @@ pub(super) struct SidebarBoardCache {
 
 struct RepoFilter {
     tokens: Vec<String>,
-    diverged_only: bool,
+    mode: RepoFilterMode,
 }
 
 impl RepoFilter {
-    fn new(raw_query: &str, diverged_only: bool) -> Self {
+    fn new(raw_query: &str, mode: RepoFilterMode) -> Self {
         let tokens = raw_query
             .split_whitespace()
             .map(str::to_lowercase)
             .collect();
-        Self {
-            tokens,
-            diverged_only,
-        }
+        Self { tokens, mode }
     }
 
     fn is_active(&self) -> bool {
-        !self.tokens.is_empty() || self.diverged_only
+        !self.tokens.is_empty() || self.mode != RepoFilterMode::All
     }
 
     fn has_query(&self) -> bool {
@@ -125,8 +142,18 @@ impl RepoFilter {
     }
 
     fn matches(&self, repo: &RepoRow) -> bool {
-        if self.diverged_only && !repo_is_actionable(repo) {
-            return false;
+        match self.mode {
+            RepoFilterMode::All => {}
+            RepoFilterMode::Dirty => {
+                if !repo_is_dirty(repo) {
+                    return false;
+                }
+            }
+            RepoFilterMode::Diverged => {
+                if !repo_is_live_diverged(repo) {
+                    return false;
+                }
+            }
         }
         repo_matches_tokens(repo, &self.tokens)
     }
@@ -135,6 +162,10 @@ impl RepoFilter {
 fn repo_is_diverged(repo: &RepoRow) -> bool {
     repo.counts
         .is_some_and(|counts| counts.behind > 0 || counts.ahead > 0)
+}
+
+fn repo_is_live_diverged(repo: &RepoRow) -> bool {
+    !repo.historical && repo_is_diverged(repo)
 }
 
 fn repo_is_dirty(repo: &RepoRow) -> bool {
@@ -468,7 +499,8 @@ impl DesktopView {
             selected: self.workspace.selected,
             preferred_group: self.preferred_group,
             query: raw_query,
-            diverged_only: self.repo_filter_diverged_only,
+            filter_mode: self.repo_filter_mode,
+            background_dirty_scanning: self.workspace.is_background_dirty_scanning(),
             nested_limits_version: self.nested_limits_version,
             repo_order_version: self.repo_order_version,
         };
@@ -476,30 +508,58 @@ impl DesktopView {
             return;
         }
         let filter_changed = self.sidebar_board_cache.key.as_ref().is_none_or(|prev| {
-            prev.query != next_key.query || prev.diverged_only != next_key.diverged_only
+            prev.query != next_key.query || prev.filter_mode != next_key.filter_mode
         });
 
         let total_repos = self.workspace.repos.len();
+        let mut is_nested_child = vec![false; total_repos];
+        for nested in self.workspace.nested.values() {
+            for &child_id in &nested.children {
+                if let Ok(idx) = self
+                    .workspace
+                    .repos
+                    .binary_search_by_key(&child_id, |r| r.target.id)
+                {
+                    is_nested_child[idx] = true;
+                }
+            }
+        }
+
+        let selected = self.workspace.selected;
+        let mut top_level_repos = 0usize;
+        let mut nested_repos = 0usize;
         let mut diverged_repos = 0usize;
         let mut dirty_repos = 0usize;
+        let mut dirty_has_conflicts = false;
         let mut actionable_repos = 0usize;
-        for r in &self.workspace.repos {
-            let is_live_diverged = r
-                .counts
-                .is_some_and(|c| (c.behind > 0 || c.ahead > 0) && !r.historical);
+        let mut unscanned_dirty_repos = 0usize;
+        for (idx, r) in self.workspace.repos.iter().enumerate() {
+            let is_nested = is_nested_child[idx];
+            if is_nested {
+                nested_repos += 1;
+            } else {
+                top_level_repos += 1;
+            }
+            let is_live_diverged = repo_is_live_diverged(r);
             let is_dirty = repo_is_dirty(r);
             if is_live_diverged {
                 diverged_repos += 1;
             }
             if is_dirty {
                 dirty_repos += 1;
+                if r.local_changes.is_some_and(|c| c.has_conflicts) {
+                    dirty_has_conflicts = true;
+                }
             }
             if is_live_diverged || is_dirty {
                 actionable_repos += 1;
             }
+            if Some(r.target.id) != selected && r.is_dirty_unscanned() {
+                unscanned_dirty_repos += 1;
+            }
         }
 
-        let filter = RepoFilter::new(&next_key.query, next_key.diverged_only);
+        let filter = RepoFilter::new(&next_key.query, next_key.filter_mode);
         let filtering = filter.is_active();
         let has_query = filter.has_query();
 
@@ -529,7 +589,6 @@ impl DesktopView {
                 .is_some_and(|idx| matched_flags[idx])
         };
 
-        let selected = self.workspace.selected;
         let visible_group = selected.and_then(|id| {
             let mut expanded = self.workspace.groups.iter().filter(|group| {
                 (filtering || group.expanded)
@@ -553,6 +612,7 @@ impl DesktopView {
             if group.id.is_none() && group.members.is_empty() {
                 continue;
             }
+            let total_member_count = group.members.len();
             let mut visible_members: Vec<WorktreeId> = if !filtering {
                 group.members.clone()
             } else {
@@ -603,6 +663,8 @@ impl DesktopView {
                 group_id: group.id,
                 group_index,
                 visible_member_count: visible_members.len(),
+                total_member_count,
+                filtering,
                 changed,
                 uncertain,
                 expanded,
@@ -622,28 +684,53 @@ impl DesktopView {
                     .nested
                     .get(&member_id)
                     .filter(|n| !n.children.is_empty());
-                let (nested_total, nested_diverged, nested_dirty, nested_expanded) = match nested {
-                    Some(n) => {
-                        let mut diverged = 0usize;
-                        let mut dirty = 0usize;
-                        for &child_id in &n.children {
-                            if let Some(child) = self.workspace.repo(child_id) {
-                                if child
-                                    .counts
-                                    .filter(|_| child.issue.is_none() && !child.historical)
-                                    .is_some_and(|c| c.behind > 0 || c.ahead > 0)
-                                {
-                                    diverged += 1;
-                                }
-                                if repo_is_dirty(child) {
-                                    dirty += 1;
+                let (nested_total, nested_diverged, nested_dirty, nested_expanded_raw) =
+                    match nested {
+                        Some(n) => {
+                            let mut diverged = 0usize;
+                            let mut dirty = 0usize;
+                            for &child_id in &n.children {
+                                if let Some(child) = self.workspace.repo(child_id) {
+                                    if child
+                                        .counts
+                                        .filter(|_| child.issue.is_none() && !child.historical)
+                                        .is_some_and(|c| c.behind > 0 || c.ahead > 0)
+                                    {
+                                        diverged += 1;
+                                    }
+                                    if repo_is_dirty(child) {
+                                        dirty += 1;
+                                    }
                                 }
                             }
+                            (n.children.len(), diverged, dirty, n.expanded)
                         }
-                        (n.children.len(), diverged, dirty, n.expanded)
-                    }
-                    None => (0, 0, 0, false),
+                        None => (0, 0, 0, false),
+                    };
+
+                let all_children: Vec<&RepoRow> = nested
+                    .map(|n| {
+                        n.children
+                            .iter()
+                            .filter_map(|&child_id| self.workspace.repo(child_id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let matched_children: Vec<&RepoRow> = if filtering && nested.is_some() {
+                    all_children
+                        .iter()
+                        .copied()
+                        .filter(|child| repo_matches(child.target.id))
+                        .collect()
+                } else {
+                    Vec::new()
                 };
+                let show_filtered_children = filtering && !matched_children.is_empty();
+                let should_show_children =
+                    nested.is_some() && (show_filtered_children || nested_expanded_raw);
+                let matched_self = repo_matches(member_id);
+                let filtered_child_matches = matched_children.len();
+
                 let row_selected =
                     self.workspace.selected == Some(member_id) && visible_group == Some(group.id);
                 rows.push(SidebarRow::Repo {
@@ -654,7 +741,11 @@ impl DesktopView {
                     nested_total,
                     nested_diverged,
                     nested_dirty,
-                    nested_expanded,
+                    nested_expanded: should_show_children,
+                    matched_self,
+                    filtered_child_matches,
+                    filter_mode: next_key.filter_mode,
+                    filtering,
                 });
 
                 if self.workspace.scanning_nested.contains(&member_id) {
@@ -675,102 +766,92 @@ impl DesktopView {
                     });
                 }
 
-                if let Some(nested) = nested {
-                    let all_children: Vec<&RepoRow> = nested
-                        .children
-                        .iter()
-                        .filter_map(|&child_id| self.workspace.repo(child_id))
-                        .collect();
-                    let matched_children: Vec<&RepoRow> = if filtering {
-                        all_children
-                            .iter()
-                            .copied()
-                            .filter(|child| repo_matches(child.target.id))
-                            .collect()
+                if should_show_children {
+                    let mut sorted_children = if show_filtered_children {
+                        matched_children
                     } else {
-                        Vec::new()
+                        all_children
                     };
-                    let show_filtered_children = filtering && !matched_children.is_empty();
-                    let should_show_children = show_filtered_children || nested.expanded;
+                    let custom_order = self
+                        .nested_repo_order
+                        .get(&member_id.get())
+                        .map(Vec::as_slice);
+                    sort_nested_children(&mut sorted_children, custom_order);
 
-                    if should_show_children {
-                        let mut sorted_children = if show_filtered_children {
-                            matched_children
-                        } else {
-                            all_children
-                        };
-                        let custom_order = self
-                            .nested_repo_order
-                            .get(&member_id.get())
-                            .map(Vec::as_slice);
-                        sort_nested_children(&mut sorted_children, custom_order);
-
-                        let total_children = sorted_children.len();
-                        let diverged_count = sorted_children
+                    let total_children = sorted_children.len();
+                    let diverged_count = sorted_children
+                        .iter()
+                        .filter(|child| repo_is_actionable(child))
+                        .count();
+                    let custom_pinned_count = custom_order.map_or(0, |ids| {
+                        sorted_children
                             .iter()
-                            .filter(|child| repo_is_actionable(child))
-                            .count();
-                        let custom_pinned_count = custom_order.map_or(0, |ids| {
-                            sorted_children
-                                .iter()
-                                .filter(|child| {
-                                    !repo_is_actionable(child)
-                                        && ids.contains(&child.target.id.get())
-                                })
-                                .count()
+                            .filter(|child| {
+                                !repo_is_actionable(child) && ids.contains(&child.target.id.get())
+                            })
+                            .count()
+                    });
+                    let default_limit = if show_filtered_children {
+                        FILTERED_NESTED_VISIBLE_LIMIT
+                    } else {
+                        DEFAULT_NESTED_VISIBLE_LIMIT.max(
+                            (diverged_count + custom_pinned_count).min(AUTO_DIVERGED_NESTED_CAP),
+                        )
+                    };
+                    let current_limit = self
+                        .nested_visible_limits
+                        .get(&member_id)
+                        .copied()
+                        .map_or(default_limit, |saved| saved.max(default_limit));
+                    let visible_children = select_visible_nested_children(
+                        &sorted_children,
+                        current_limit,
+                        self.workspace.selected,
+                    );
+                    let remaining = total_children.saturating_sub(visible_children.len());
+                    let is_expanded_beyond_default =
+                        total_children > default_limit && current_limit > default_limit;
+
+                    for child in visible_children {
+                        let child_id = child.target.id;
+                        let child_selected = self.workspace.selected == Some(child_id)
+                            && visible_group == Some(group.id);
+                        rows.push(SidebarRow::Repo {
+                            id: child_id,
+                            group: group.id,
+                            nested_parent: Some(member_id),
+                            selected: child_selected,
+                            nested_total: 0,
+                            nested_diverged: 0,
+                            nested_dirty: 0,
+                            nested_expanded: false,
+                            matched_self: repo_matches(child_id),
+                            filtered_child_matches: 0,
+                            filter_mode: next_key.filter_mode,
+                            filtering,
                         });
-                        let default_limit = if show_filtered_children {
-                            FILTERED_NESTED_VISIBLE_LIMIT
-                        } else {
-                            DEFAULT_NESTED_VISIBLE_LIMIT.max(
-                                (diverged_count + custom_pinned_count)
-                                    .min(AUTO_DIVERGED_NESTED_CAP),
-                            )
-                        };
-                        let current_limit = self
-                            .nested_visible_limits
-                            .get(&member_id)
-                            .copied()
-                            .map_or(default_limit, |saved| saved.max(default_limit));
-                        let visible_children = select_visible_nested_children(
-                            &sorted_children,
+                    }
+
+                    if remaining > 0 || is_expanded_beyond_default {
+                        rows.push(SidebarRow::NestedControls {
+                            parent_id: member_id,
+                            group: group.id,
+                            total_children,
+                            default_limit,
                             current_limit,
-                            self.workspace.selected,
-                        );
-                        let remaining = total_children.saturating_sub(visible_children.len());
-                        let is_expanded_beyond_default =
-                            total_children > default_limit && current_limit > default_limit;
-
-                        for child in visible_children {
-                            let child_id = child.target.id;
-                            let child_selected = self.workspace.selected == Some(child_id)
-                                && visible_group == Some(group.id);
-                            rows.push(SidebarRow::Repo {
-                                id: child_id,
-                                group: group.id,
-                                nested_parent: Some(member_id),
-                                selected: child_selected,
-                                nested_total: 0,
-                                nested_diverged: 0,
-                                nested_dirty: 0,
-                                nested_expanded: false,
-                            });
-                        }
-
-                        if remaining > 0 || is_expanded_beyond_default {
-                            rows.push(SidebarRow::NestedControls {
-                                parent_id: member_id,
-                                group: group.id,
-                                total_children,
-                                default_limit,
-                                current_limit,
-                                remaining,
-                                is_expanded_beyond_default,
-                            });
-                        }
+                            remaining,
+                            is_expanded_beyond_default,
+                        });
                     }
                 }
             }
+        }
+
+        if next_key.filter_mode == RepoFilterMode::Dirty
+            && visible_group_count > 0
+            && next_key.background_dirty_scanning
+        {
+            rows.push(SidebarRow::BackgroundDirtyScanning);
         }
 
         let old_rows = &self.sidebar_board_cache.rows;
@@ -801,9 +882,13 @@ impl DesktopView {
         self.sidebar_board_cache.key = Some(next_key);
         self.sidebar_board_cache.rows = rows;
         self.sidebar_board_cache.total_repos = total_repos;
+        self.sidebar_board_cache.top_level_repos = top_level_repos;
+        self.sidebar_board_cache.nested_repos = nested_repos;
         self.sidebar_board_cache.diverged_repos = diverged_repos;
         self.sidebar_board_cache.dirty_repos = dirty_repos;
+        self.sidebar_board_cache.dirty_has_conflicts = dirty_has_conflicts;
         self.sidebar_board_cache.actionable_repos = actionable_repos;
+        self.sidebar_board_cache.unscanned_dirty_repos = unscanned_dirty_repos;
         self.sidebar_board_cache.matched_repo_count = matched_repo_count;
         self.sidebar_board_cache.filtered_empty =
             filtering && visible_group_count == 0 && total_repos > 0;
@@ -1174,7 +1259,7 @@ impl DesktopView {
                 )
             })
             .child(match panel {
-                Panel::Repositories => self.repositories(viewport_height, cx),
+                Panel::Repositories => self.repositories(width, viewport_height, cx),
                 Panel::ProjectFiles => self.project_files(cx),
                 Panel::Commit => self.commit_panel(cx),
                 Panel::Worktrees => self.worktrees_panel(cx),
@@ -1182,121 +1267,56 @@ impl DesktopView {
             })
     }
 
-    fn repositories(&self, viewport_height: Pixels, cx: &mut Context<Self>) -> Div {
+    fn repositories(&self, width: Pixels, viewport_height: Pixels, cx: &mut Context<Self>) -> Div {
         let cache = &self.sidebar_board_cache;
         let total_repos = cache.total_repos;
+        let top_level_repos = cache.top_level_repos;
+        let nested_repos = cache.nested_repos;
         let diverged_repos = cache.diverged_repos;
         let dirty_repos = cache.dirty_repos;
-        let actionable_repos = cache.actionable_repos;
+        let dirty_has_conflicts = cache.dirty_has_conflicts;
         let has_query = cache.has_query;
         let matched_repo_count = cache.matched_repo_count;
         let filtered_empty = cache.filtered_empty;
-        let diverged_filter_active = self.repo_filter_diverged_only;
+        let filter_mode = self.repo_filter_mode;
+        let filtering = has_query || filter_mode != RepoFilterMode::All;
 
-        let summary_pill: Option<AnyElement> = if total_repos == 0 {
-            None
-        } else if actionable_repos > 0 || diverged_filter_active {
-            let suffix = if dirty_repos > 0 && diverged_repos == 0 {
-                tr("有改动", "modified")
-            } else if dirty_repos > 0 {
-                tr("待处理", "active")
-            } else {
-                tr("待同步", "to sync")
-            };
-            let label = if diverged_filter_active {
-                format!("✓ {actionable_repos} {suffix}")
-            } else {
-                format!("{actionable_repos} {suffix}")
-            };
-            let tip = if diverged_filter_active {
-                tr(
-                    "正在仅显示待同步或有本地改动的仓库，点击恢复显示全部",
-                    "Showing modified or diverged repositories only — click to show all",
-                )
-                .to_owned()
-            } else {
-                let mut detail = Vec::new();
-                if diverged_repos > 0 {
-                    detail.push(if is_zh() {
-                        format!("{diverged_repos} 个待推送/待拉取")
-                    } else {
-                        format!("{diverged_repos} to pull/push")
-                    });
-                }
-                if dirty_repos > 0 {
-                    detail.push(if is_zh() {
-                        format!("{dirty_repos} 个有本地改动")
-                    } else {
-                        format!("{dirty_repos} with local changes")
-                    });
-                }
+        let summary_label: Option<AnyElement> = (total_repos > 0).then(|| {
+            let label = if filtering {
                 if is_zh() {
-                    format!("点击仅筛选活跃仓库（{}）", detail.join(" · "))
+                    format!("命中 {matched_repo_count} 项")
                 } else {
-                    format!("Click to filter active repos ({})", detail.join(" · "))
+                    format!("{matched_repo_count} shown")
                 }
-            };
-            let (bg, border, fg) = if diverged_filter_active {
-                (
-                    theme().primary_bg,
-                    theme().primary_border,
-                    theme().primary_text,
-                )
-            } else {
-                (theme().brand_bg, theme().brand_border, theme().brand_text)
-            };
-            Some(
-                div()
-                    .id("toggle-diverged-repo-filter")
-                    .role(Role::Button)
-                    .aria_selected(diverged_filter_active)
-                    .tab_index(0)
-                    .flex_shrink_0()
-                    .px(px(6.5))
-                    .py(px(1.5))
-                    .rounded(px(999.))
-                    .bg(rgb(bg))
-                    .border_1()
-                    .border_color(rgb(border))
-                    .text_size(rems(0.68))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(fg))
-                    .hover(move |s| {
-                        s.bg(rgb(if diverged_filter_active {
-                            theme().primary_hover
-                        } else {
-                            theme().active
-                        }))
-                    })
-                    .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                        view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
-                    }))
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.repo_filter_diverged_only = !view.repo_filter_diverged_only;
-                        cx.notify();
-                    }))
-                    .child(label)
-                    .into_any_element(),
-            )
-        } else {
-            let label = if has_query {
-                format!("{matched_repo_count} / {total_repos}")
             } else if is_zh() {
-                format!("{total_repos} 仓库")
-            } else if total_repos == 1 {
+                format!("{top_level_repos} 仓库")
+            } else if top_level_repos == 1 {
                 "1 repo".to_owned()
             } else {
-                format!("{total_repos} repos")
+                format!("{top_level_repos} repos")
             };
-            Some(
-                div()
-                    .pr(px(4.))
-                    .text_size(rems(0.72))
-                    .text_color(rgb(theme().subtle))
-                    .child(label)
-                    .into_any_element(),
-            )
-        };
+            let tip = if nested_repos > 0 {
+                if is_zh() {
+                    format!("共 {top_level_repos} 个仓库 · 含 {nested_repos} 个子仓库")
+                } else {
+                    format!("{top_level_repos} repositories · {nested_repos} sub-repos")
+                }
+            } else if is_zh() {
+                format!("共 {top_level_repos} 个仓库")
+            } else {
+                format!("{top_level_repos} repositories")
+            };
+            div()
+                .id("repo-summary-label")
+                .pr(px(4.))
+                .text_size(rems(0.70))
+                .text_color(rgb(theme().subtle))
+                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                    view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
+                }))
+                .child(label)
+                .into_any_element()
+        });
 
         let drawer_shown = self.show_branches_drawer && !self.show_branches_panel;
         let toolbar = div()
@@ -1350,7 +1370,7 @@ impl DesktopView {
                 )
             })
             .child(div().flex_1())
-            .children(summary_pill);
+            .children(summary_label);
 
         let search_bar = (total_repos > 0).then(|| {
             div()
@@ -1413,6 +1433,180 @@ impl DesktopView {
                 )
         });
 
+        let scale = self.ui_scale as f32 / 100.;
+        let show_filter_dots = f32::from(width) >= 240. * scale;
+        let filter_bar = (total_repos > 0).then(|| {
+            let dirty_tip = if dirty_repos > 0 {
+                if is_zh() {
+                    format!("仅显示工作区有未提交改动的仓库（{dirty_repos} 个）")
+                } else {
+                    format!("Show repositories with local changes ({dirty_repos})")
+                }
+            } else {
+                tr(
+                    "筛选工作区有未提交改动的仓库",
+                    "Filter repositories with local changes",
+                )
+                .to_owned()
+            };
+            let diverged_tip = if diverged_repos > 0 {
+                if is_zh() {
+                    format!("仅显示待推送或待拉取的仓库（{diverged_repos} 个）")
+                } else {
+                    format!("Show repositories to push or pull ({diverged_repos})")
+                }
+            } else {
+                tr(
+                    "筛选待推送或待拉取的仓库",
+                    "Filter repositories to push or pull",
+                )
+                .to_owned()
+            };
+            let all_tip = tr("显示全部仓库与分组", "Show all repositories").to_owned();
+
+            let (dirty_active_bg, dirty_active_border, dirty_fg) = if dirty_has_conflicts {
+                (theme().danger_bg, theme().danger_border, theme().error)
+            } else {
+                (theme().accent_bg, theme().accent_border, theme().link)
+            };
+
+            let seg_item = |id: &'static str,
+                            target_mode: RepoFilterMode,
+                            label: &'static str,
+                            count: usize,
+                            dot_color: Option<u32>,
+                            active_style: (u32, u32, u32),
+                            tip: String| {
+                let active = filter_mode == target_mode;
+                let (active_bg, active_border, active_fg) = active_style;
+                let has_items = count > 0;
+                let text_fg = if active {
+                    active_fg
+                } else if target_mode == RepoFilterMode::All || has_items {
+                    theme().muted
+                } else {
+                    theme().subtle
+                };
+                div()
+                    .id(id)
+                    .role(Role::Tab)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .tab_index(0)
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(3.5))
+                    .border_1()
+                    .border_color(if active {
+                        rgb(active_border).into()
+                    } else {
+                        transparent_black()
+                    })
+                    .bg(rgb(if active { active_bg } else { theme().chrome }))
+                    .text_size(rems(0.69))
+                    .line_height(rems(0.95))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(rgb(text_fg))
+                    .hover(move |s| {
+                        s.bg(rgb(if active { active_bg } else { theme().hover }))
+                            .text_color(rgb(if active { active_fg } else { theme().text }))
+                    })
+                    .focus_visible(|s| s.border_color(rgb(theme().brand)))
+                    .tooltip(tooltip(tip.clone()))
+                    .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                        view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
+                    }))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        if target_mode == RepoFilterMode::Dirty
+                            && view.sidebar_board_cache.unscanned_dirty_repos > 0
+                        {
+                            view.dispatch(Action::ScanUnscannedDirty, cx);
+                        }
+                        if view.repo_filter_mode != target_mode {
+                            view.repo_filter_mode = target_mode;
+                            cx.notify();
+                        }
+                    }))
+                    .when_some(
+                        dot_color.filter(|_| has_items && show_filter_dots),
+                        |row, c| {
+                            row.child(
+                                div()
+                                    .size(px(4.5))
+                                    .flex_shrink_0()
+                                    .rounded(px(999.))
+                                    .bg(rgb(c)),
+                            )
+                        },
+                    )
+                    .child(elide(label))
+                    .when(has_items, |row| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(rems(0.64))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(if active {
+                                    active_fg
+                                } else {
+                                    dot_color.unwrap_or(theme().subtle)
+                                }))
+                                .child(format_badge_count(count)),
+                        )
+                    })
+            };
+
+            div().px(px(6.)).pb(px(4.)).flex_shrink_0().child(
+                div()
+                    .h(px(24.))
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme().chrome))
+                    .border_1()
+                    .border_color(rgb(theme().border))
+                    .flex()
+                    .items_center()
+                    .child(seg_item(
+                        "repo-filter-all",
+                        RepoFilterMode::All,
+                        tr("全部", "All"),
+                        0,
+                        None,
+                        (theme().select_soft, theme().border_strong, theme().text),
+                        all_tip,
+                    ))
+                    .child(seg_item(
+                        "repo-filter-dirty",
+                        RepoFilterMode::Dirty,
+                        tr("有改动", "Changes"),
+                        dirty_repos,
+                        Some(dirty_fg),
+                        (dirty_active_bg, dirty_active_border, dirty_fg),
+                        dirty_tip,
+                    ))
+                    .child(seg_item(
+                        "repo-filter-diverged",
+                        RepoFilterMode::Diverged,
+                        tr("待同步", "Sync"),
+                        diverged_repos,
+                        Some(theme().brand),
+                        (theme().brand_bg, theme().brand_border, theme().brand_text),
+                        diverged_tip,
+                    )),
+            )
+        });
+
         let selected = self.workspace.selected;
         let has_rows = !cache.rows.is_empty();
         let weak_view = cx.weak_entity();
@@ -1452,27 +1646,59 @@ impl DesktopView {
                 )
             })
             .when(filtered_empty, |list| {
+                let title = if filter_mode == RepoFilterMode::Dirty && !has_query {
+                    if self.workspace.is_background_dirty_scanning() {
+                        tr(
+                            "正在检查仓库及折叠子仓改动…",
+                            "Checking repositories and sub-repos for local changes…",
+                        )
+                    } else {
+                        tr("所有仓库均无未提交改动", "No uncommitted local changes")
+                    }
+                } else if filter_mode == RepoFilterMode::Diverged && !has_query {
+                    tr(
+                        "当前没有待推送或待拉取的仓库",
+                        "No repositories to push or pull",
+                    )
+                } else {
+                    tr(
+                        "没有匹配当前筛选条件的仓库或子仓库",
+                        "No repositories or sub-repos match the current filter",
+                    )
+                };
                 list.child(
                     div()
                         .flex()
                         .flex_col()
                         .items_start()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .py(px(14.))
                         .px(px(7.))
-                        .child(div().text_color(rgb(theme().subtle)).child(tr(
-                            "没有匹配当前筛选条件的仓库或子仓库",
-                            "No repositories or sub-repos match the current filter",
-                        )))
                         .child(
-                            text_button("reset-repo-filter", tr("清除筛选", "Clear Filter"), false)
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.repo_filter_diverged_only = false;
-                                    view.repo_filter
-                                        .update(cx, |field, cx| field.clear(window, cx));
-                                    cx.notify();
-                                })),
-                        ),
+                            div()
+                                .text_size(rems(0.78))
+                                .text_color(rgb(theme().muted))
+                                .child(title),
+                        )
+                        .when(has_query, |col| {
+                            col.child(
+                                div().pt(px(2.)).child(
+                                    text_button(
+                                        "reset-repo-filter",
+                                        tr("清除筛选", "Clear Filter"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
+                                            view.repo_filter_mode = RepoFilterMode::All;
+                                            view.repo_filter
+                                                .update(cx, |field, cx| field.clear(window, cx));
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                            )
+                        }),
                 )
             })
             .when(!self.workspace.ready, |list| {
@@ -1694,6 +1920,7 @@ impl DesktopView {
             .min_h_0()
             .child(toolbar)
             .children(search_bar)
+            .children(filter_bar)
             .children(batch_fetch_banner)
             .child(board)
             .when(drawer_shown, |col| {
@@ -1720,6 +1947,8 @@ impl DesktopView {
                 group_id,
                 group_index,
                 visible_member_count,
+                total_member_count,
+                filtering,
                 changed,
                 uncertain,
                 expanded,
@@ -1732,6 +1961,8 @@ impl DesktopView {
                     group,
                     group_id,
                     visible_member_count,
+                    total_member_count,
+                    filtering,
                     changed,
                     uncertain,
                     expanded,
@@ -1749,6 +1980,10 @@ impl DesktopView {
                 nested_diverged,
                 nested_dirty,
                 nested_expanded,
+                matched_self,
+                filtered_child_matches,
+                filter_mode,
+                filtering,
             } => {
                 let Some(repo) = self.workspace.repo(id) else {
                     return div().into_any_element();
@@ -1762,6 +1997,10 @@ impl DesktopView {
                     nested_diverged,
                     nested_dirty,
                     nested_expanded,
+                    matched_self,
+                    filtered_child_matches,
+                    filter_mode,
+                    filtering,
                     entity,
                     window,
                 )
@@ -1826,7 +2065,36 @@ impl DesktopView {
                 entity,
                 window,
             ),
+            SidebarRow::BackgroundDirtyScanning => self.render_background_dirty_scanning_row(),
         }
+    }
+
+    fn render_background_dirty_scanning_row(&self) -> AnyElement {
+        div()
+            .id("repo-background-dirty-scanning")
+            .w_full()
+            .mt(px(4.))
+            .mb(px(2.))
+            .px(px(8.))
+            .py(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .min_w_0()
+            .child(
+                div()
+                    .size(px(4.5))
+                    .flex_shrink_0()
+                    .rounded(px(999.))
+                    .bg(rgb(theme().brand)),
+            )
+            .child(
+                elide(tr("正在检查折叠子仓…", "Checking collapsed sub-repos…"))
+                    .flex_1()
+                    .text_size(rems(0.67))
+                    .text_color(rgb(theme().subtle)),
+            )
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1835,6 +2103,8 @@ impl DesktopView {
         group: &GroupView,
         id: Option<GroupId>,
         visible_member_count: usize,
+        total_member_count: usize,
+        filtering: bool,
         changed: usize,
         uncertain: usize,
         expanded: bool,
@@ -1848,7 +2118,17 @@ impl DesktopView {
         } else {
             group.name.clone()
         };
-        let mut summary = if is_zh() {
+        let mut summary = if filtering {
+            if is_zh() {
+                format!(
+                    "筛选命中 {visible_member_count}/{total_member_count} 个仓库 · {changed} 个有差异"
+                )
+            } else {
+                format!(
+                    "{visible_member_count}/{total_member_count} matched repos · {changed} diverged"
+                )
+            }
+        } else if is_zh() {
             format!("{visible_member_count} 个仓库 · {changed} 个有差异")
         } else {
             format!("{visible_member_count} repos · {changed} diverged")
@@ -1864,6 +2144,11 @@ impl DesktopView {
             Icon::ChevronDown
         } else {
             Icon::ChevronRight
+        };
+        let count_text = if filtering {
+            format!("{visible_member_count}/{total_member_count}")
+        } else {
+            visible_member_count.to_string()
         };
         let toggle = div()
             .id(("toggle-group", group_key))
@@ -1894,8 +2179,12 @@ impl DesktopView {
                 div()
                     .flex_shrink_0()
                     .text_size(rems(0.7))
-                    .text_color(rgb(theme().subtle))
-                    .child(visible_member_count.to_string()),
+                    .text_color(rgb(if filtering {
+                        theme().muted
+                    } else {
+                        theme().subtle
+                    }))
+                    .child(count_text),
             )
             .when(changed > 0, |row| {
                 let badge = if is_zh() {
@@ -2607,6 +2896,10 @@ impl DesktopView {
         nested_diverged: usize,
         nested_dirty: usize,
         nested_expanded: bool,
+        matched_self: bool,
+        filtered_child_matches: usize,
+        filter_mode: RepoFilterMode,
+        filtering: bool,
         entity: &gpui::Entity<Self>,
         window: &mut Window,
     ) -> AnyElement {
@@ -2733,6 +3026,17 @@ impl DesktopView {
                 )
             };
             let count_text = format_badge_count(changes.files);
+            let badge_text = if changes.has_conflicts {
+                if is_zh() {
+                    format!("{count_text} 冲突")
+                } else {
+                    format!("{count_text}!")
+                }
+            } else if is_zh() {
+                format!("{count_text} 改")
+            } else {
+                format!("{count_text}M")
+            };
             let tip = if changes.has_conflicts {
                 if is_zh() {
                     format!(
@@ -2784,7 +3088,7 @@ impl DesktopView {
                         .rounded(px(999.))
                         .bg(rgb(dot)),
                 )
-                .child(count_text)
+                .child(badge_text)
         });
 
         let sync_badges = repo
@@ -2904,7 +3208,15 @@ impl DesktopView {
         let drag_name = repo.name.clone();
         let drag_path = repo.target.root.clone();
         let has_nested_children = nested_summary.is_some();
-        let single_line = nested_parent.is_some() || (nested_summary.is_none() && !repo.historical);
+        let is_container_only = filtering && !matched_self && filtered_child_matches > 0;
+        let single_line = !sidebar_repo_uses_two_lines(
+            nested_parent,
+            nested_total,
+            filtering,
+            filter_mode,
+            matched_self,
+            filtered_child_matches,
+        ) && !repo.historical;
 
         let base_row = div()
             .id(("repository", row_key))
@@ -3123,7 +3435,7 @@ impl DesktopView {
             return row_el.into_any_element();
         }
 
-        // 含子仓库胶囊或历史缓存状态的仓库行
+        // 含子仓库胶囊、历史缓存状态或筛选命中说明的仓库行
         let mut name = div().flex().min_w_0().flex_1().gap(px(4.)).items_center();
         if let Some((expanded, _, _, _)) = &nested_summary {
             let arrow = if *expanded {
@@ -3160,6 +3472,8 @@ impl DesktopView {
                 },
                 if selected {
                     theme().brand_text
+                } else if is_container_only {
+                    theme().subtle
                 } else {
                     theme().muted
                 },
@@ -3172,7 +3486,11 @@ impl DesktopView {
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(rgb(theme().text)),
+                    .text_color(rgb(if is_container_only && !selected {
+                        theme().muted
+                    } else {
+                        theme().text
+                    })),
             );
 
         let first = div()
@@ -3265,12 +3583,100 @@ impl DesktopView {
         } else {
             px(18.)
         };
+        let filter_reason: Option<(String, u32, bool)> = if is_container_only {
+            let text = match filter_mode {
+                RepoFilterMode::Dirty => {
+                    if is_zh() {
+                        format!("· 含 {filtered_child_matches} 个有改动子仓")
+                    } else {
+                        format!("· {filtered_child_matches} modified sub-repo(s)")
+                    }
+                }
+                RepoFilterMode::Diverged => {
+                    if is_zh() {
+                        format!("· 含 {filtered_child_matches} 个待同步子仓")
+                    } else {
+                        format!("· {filtered_child_matches} sub-repo(s) to sync")
+                    }
+                }
+                RepoFilterMode::All => {
+                    if is_zh() {
+                        format!("· 命中 {filtered_child_matches} 个子仓")
+                    } else {
+                        format!("· {filtered_child_matches} matching sub-repo(s)")
+                    }
+                }
+            };
+            let fg = if filter_mode == RepoFilterMode::Dirty {
+                theme().link
+            } else {
+                theme().brand_text
+            };
+            Some((text, fg, false))
+        } else if filtering && filter_mode == RepoFilterMode::Dirty {
+            repo.local_changes.filter(|c| c.files > 0).map(|changes| {
+                let text = if changes.has_conflicts {
+                    if is_zh() {
+                        format!("· {} 个文件改动（含冲突）", changes.files)
+                    } else {
+                        format!("· {} file(s) changed (conflicts)", changes.files)
+                    }
+                } else if is_zh() {
+                    format!("· {} 个文件改动", changes.files)
+                } else {
+                    format!("· {} file(s) changed", changes.files)
+                };
+                let fg = if changes.has_conflicts {
+                    theme().error
+                } else {
+                    theme().link
+                };
+                (text, fg, true)
+            })
+        } else if filtering
+            && filter_mode == RepoFilterMode::Diverged
+            && repo_is_live_diverged(repo)
+        {
+            repo.counts.map(|c| {
+                let text = match (c.behind > 0, c.ahead > 0) {
+                    (true, true) => {
+                        if is_zh() {
+                            format!("· 待拉取 {} · 待推送 {}", c.behind, c.ahead)
+                        } else {
+                            format!("· {} pull · {} push", c.behind, c.ahead)
+                        }
+                    }
+                    (true, false) => {
+                        if is_zh() {
+                            format!("· 待拉取 {}", c.behind)
+                        } else {
+                            format!("· {} to pull", c.behind)
+                        }
+                    }
+                    (false, true) => {
+                        if is_zh() {
+                            format!("· 待推送 {}", c.ahead)
+                        } else {
+                            format!("· {} to push", c.ahead)
+                        }
+                    }
+                    (false, false) => String::new(),
+                };
+                (text, theme().brand_text, false)
+            })
+        } else {
+            None
+        };
+        let visible_status_label = status_label.filter(|_| {
+            filter_reason.is_none() || is_transient_status || repo_has_blocking_issue(repo)
+        });
         let second =
             div()
                 .flex()
                 .ml(branch_indent)
                 .items_center()
                 .min_w_0()
+                .overflow_hidden()
                 .gap(px(5.))
                 .child(
                     elide(branch_label)
@@ -3281,7 +3687,32 @@ impl DesktopView {
                             theme().subtle
                         })),
                 )
-                .children(status_label.map(|status| {
+                .children(filter_reason.map(|(reason, fg, jump_commit)| {
+                    if jump_commit {
+                        div()
+                            .id(("repo-reason-commit", row_key))
+                            .flex_shrink_0()
+                            .text_size(rems(0.68))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(fg))
+                            .hover(|s| s.underline())
+                            .on_click(window.listener_for(entity, move |view, _, window, cx| {
+                                cx.stop_propagation();
+                                view.select_repo(id, Some(group), window, cx);
+                                view.dispatch(Action::ShowPanel(Panel::Commit), cx);
+                            }))
+                            .child(reason)
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .text_size(rems(0.68))
+                            .text_color(rgb(fg))
+                            .child(reason)
+                            .into_any_element()
+                    }
+                }))
+                .children(visible_status_label.map(|status| {
                     div()
                         .flex_shrink_0()
                         .flex()
@@ -3780,6 +4211,21 @@ impl DesktopView {
     }
 }
 
+fn sidebar_repo_uses_two_lines(
+    nested_parent: Option<WorktreeId>,
+    nested_total: usize,
+    filtering: bool,
+    filter_mode: RepoFilterMode,
+    matched_self: bool,
+    filtered_child_matches: usize,
+) -> bool {
+    nested_parent.is_none()
+        && (nested_total > 0
+            || (filtering
+                && (filter_mode != RepoFilterMode::All
+                    || (!matched_self && filtered_child_matches > 0))))
+}
+
 fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
     match (a, b) {
         (
@@ -3792,6 +4238,10 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
                 group: ga,
                 nested_parent: pa,
                 nested_total: ta,
+                matched_self: msa,
+                filtered_child_matches: fca,
+                filter_mode: ma,
+                filtering: fa,
                 ..
             },
             SidebarRow::Repo {
@@ -3799,9 +4249,19 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
                 group: gb,
                 nested_parent: pb,
                 nested_total: tb,
+                matched_self: msb,
+                filtered_child_matches: fcb,
+                filter_mode: mb,
+                filtering: fb,
                 ..
             },
-        ) => ia == ib && ga == gb && pa == pb && (*ta > 0) == (*tb > 0),
+        ) => {
+            ia == ib
+                && ga == gb
+                && pa == pb
+                && sidebar_repo_uses_two_lines(*pa, *ta, *fa, *ma, *msa, *fca)
+                    == sidebar_repo_uses_two_lines(*pb, *tb, *fb, *mb, *msb, *fcb)
+        }
         (
             SidebarRow::ScanningNested {
                 parent_id: pa,
@@ -3836,6 +4296,7 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
                 ..
             },
         ) => pa == pb && ga == gb,
+        (SidebarRow::BackgroundDirtyScanning, SidebarRow::BackgroundDirtyScanning) => true,
         _ => false,
     }
 }
@@ -4080,14 +4541,14 @@ mod tests {
             None,
         );
 
-        let query = RepoFilter::new("projects base", false);
+        let query = RepoFilter::new("projects base", RepoFilterMode::All);
         assert!(query.matches(&auth));
         assert!(query.matches(&skin));
 
-        let branch_only = RepoFilter::new("31.34", false);
+        let branch_only = RepoFilter::new("31.34", RepoFilterMode::All);
         assert!(!branch_only.matches(&auth));
 
-        let diverged_query = RepoFilter::new("base", true);
+        let diverged_query = RepoFilter::new("base", RepoFilterMode::Diverged);
         assert!(diverged_query.matches(&auth));
         assert!(!diverged_query.matches(&skin));
     }
@@ -4135,10 +4596,148 @@ mod tests {
             vec!["z-local-edit", "m-diverged", "b-pinned", "a-clean"]
         );
 
-        let active_filter = RepoFilter::new("", true);
-        assert!(active_filter.matches(&z_dirty));
-        assert!(active_filter.matches(&m_diverged));
-        assert!(!active_filter.matches(&a_clean));
+        let dirty_filter = RepoFilter::new("", RepoFilterMode::Dirty);
+        assert!(dirty_filter.matches(&z_dirty));
+        assert!(!dirty_filter.matches(&m_diverged));
+        assert!(!dirty_filter.matches(&a_clean));
+
+        let diverged_filter = RepoFilter::new("", RepoFilterMode::Diverged);
+        assert!(!diverged_filter.matches(&z_dirty));
+        assert!(diverged_filter.matches(&m_diverged));
+        assert!(!diverged_filter.matches(&a_clean));
+    }
+
+    #[test]
+    fn repo_filter_dirty_and_diverged_modes_stay_isolated_and_skip_historical() {
+        let mut dirty_only = fake_repo(1, "dirty-only", "main", None, None);
+        dirty_only.local_changes = Some(githalo::git::LocalChangesCount {
+            files: 4,
+            has_conflicts: false,
+        });
+
+        let live_diverged = fake_repo(
+            2,
+            "live-diverged",
+            "main",
+            Some(SyncCounts {
+                ahead: 2,
+                behind: 0,
+            }),
+            None,
+        );
+
+        let mut historical_diverged = fake_repo(
+            3,
+            "cached-diverged",
+            "main",
+            Some(SyncCounts {
+                ahead: 1,
+                behind: 1,
+            }),
+            None,
+        );
+        historical_diverged.historical = true;
+
+        let mut both_historical_and_dirty = fake_repo(
+            4,
+            "dirty-with-cached-sync",
+            "main",
+            Some(SyncCounts {
+                ahead: 1,
+                behind: 0,
+            }),
+            None,
+        );
+        both_historical_and_dirty.historical = true;
+        both_historical_and_dirty.local_changes = Some(githalo::git::LocalChangesCount {
+            files: 1,
+            has_conflicts: true,
+        });
+
+        let dirty_mode = RepoFilter::new("", RepoFilterMode::Dirty);
+        assert!(dirty_mode.matches(&dirty_only));
+        assert!(!dirty_mode.matches(&live_diverged));
+        assert!(!dirty_mode.matches(&historical_diverged));
+        assert!(dirty_mode.matches(&both_historical_and_dirty));
+
+        let diverged_mode = RepoFilter::new("", RepoFilterMode::Diverged);
+        assert!(!diverged_mode.matches(&dirty_only));
+        assert!(diverged_mode.matches(&live_diverged));
+        assert!(!diverged_mode.matches(&historical_diverged));
+        assert!(!diverged_mode.matches(&both_historical_and_dirty));
+    }
+
+    #[test]
+    fn sidebar_row_same_slot_detects_height_changes_for_filter_rows_and_footer() {
+        let id = WorktreeId::new(10).unwrap();
+        let parent_id = WorktreeId::new(1).unwrap();
+
+        let top_all = SidebarRow::Repo {
+            id,
+            group: None,
+            nested_parent: None,
+            selected: false,
+            nested_total: 0,
+            nested_diverged: 0,
+            nested_dirty: 0,
+            nested_expanded: false,
+            matched_self: true,
+            filtered_child_matches: 0,
+            filter_mode: RepoFilterMode::All,
+            filtering: false,
+        };
+        let top_dirty = SidebarRow::Repo {
+            id,
+            group: None,
+            nested_parent: None,
+            selected: false,
+            nested_total: 0,
+            nested_diverged: 0,
+            nested_dirty: 0,
+            nested_expanded: false,
+            matched_self: true,
+            filtered_child_matches: 0,
+            filter_mode: RepoFilterMode::Dirty,
+            filtering: true,
+        };
+        assert!(!sidebar_row_same_slot(&top_all, &top_dirty));
+
+        let child_all = SidebarRow::Repo {
+            id,
+            group: None,
+            nested_parent: Some(parent_id),
+            selected: false,
+            nested_total: 0,
+            nested_diverged: 0,
+            nested_dirty: 0,
+            nested_expanded: false,
+            matched_self: true,
+            filtered_child_matches: 0,
+            filter_mode: RepoFilterMode::All,
+            filtering: false,
+        };
+        let child_dirty = SidebarRow::Repo {
+            id,
+            group: None,
+            nested_parent: Some(parent_id),
+            selected: false,
+            nested_total: 0,
+            nested_diverged: 0,
+            nested_dirty: 0,
+            nested_expanded: false,
+            matched_self: true,
+            filtered_child_matches: 0,
+            filter_mode: RepoFilterMode::Dirty,
+            filtering: true,
+        };
+        assert!(sidebar_row_same_slot(&child_all, &child_dirty));
+
+        let bg_scanning = SidebarRow::BackgroundDirtyScanning;
+        assert!(sidebar_row_same_slot(
+            &bg_scanning,
+            &SidebarRow::BackgroundDirtyScanning
+        ));
+        assert!(!sidebar_row_same_slot(&top_dirty, &bg_scanning));
     }
 
     #[test]
