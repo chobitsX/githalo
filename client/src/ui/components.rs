@@ -435,6 +435,8 @@ pub(super) enum Icon {
     HeadTag,
     HistoryClock,
     ListTree,
+    Maximize,
+    Minimize,
     Minus,
     More,
     PanelBottom,
@@ -623,6 +625,20 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                     draw(&[(5.5, 8.0), (13.2, 8.0)]);
                     draw(&[(5.5, 12.0), (13.2, 12.0)]);
                     &[(3.0, 8.0), (3.0, 12.0)]
+                }
+                Icon::Maximize => {
+                    draw(&[(9.2, 2.8), (13.2, 2.8), (13.2, 6.8)]);
+                    draw(&[(13.2, 2.8), (9.0, 7.0)]);
+                    draw(&[(6.8, 13.2), (2.8, 13.2), (2.8, 9.2)]);
+                    draw(&[(2.8, 13.2), (7.0, 9.0)]);
+                    &[]
+                }
+                Icon::Minimize => {
+                    draw(&[(9.2, 2.8), (9.2, 6.8), (13.2, 6.8)]);
+                    draw(&[(9.2, 6.8), (13.5, 2.5)]);
+                    draw(&[(6.8, 13.2), (6.8, 9.2), (2.8, 9.2)]);
+                    draw(&[(6.8, 9.2), (2.5, 13.5)]);
+                    &[]
                 }
                 Icon::Minus => {
                     draw(&[(3., 8.), (13., 8.)]);

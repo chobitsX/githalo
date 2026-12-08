@@ -28,6 +28,7 @@ pub enum DailyAction {
         path: PathBuf,
     },
     CloseChange,
+    SetDiffFullContext(bool),
     UpdateIndex {
         diff: Arc<ChangeDiff>,
         hunks: Vec<usize>,
@@ -119,6 +120,7 @@ pub struct DailyState {
     pub changes: Option<Arc<ChangesSnapshot>>,
     pub selection: Option<(DiffSide, PathBuf)>,
     pub diff: Option<Arc<ChangeDiff>>,
+    pub diff_full_context: bool,
     pub branches: Option<Arc<BranchSnapshot>>,
     pub changes_loading: bool,
     pub diff_loading: bool,
@@ -306,12 +308,13 @@ impl Workspace {
         }
         self.daily.selection = Some(selection);
         self.daily.diff_loading = true;
+        let full_context = self.daily.diff_full_context;
         let serial = self.next_id();
         self.daily.diff_request = serial;
         self.runtime.detail.run(move || {
             event(DailyEvent::Diff(
                 serial,
-                staging::diff(&snapshot, side, &file),
+                staging::diff_with_context(&snapshot, side, &file, full_context),
             ))
         });
     }
@@ -489,6 +492,16 @@ impl Workspace {
                 path,
             } => self.open_change(snapshot, side, path),
             DailyAction::CloseChange => self.close_change(),
+            DailyAction::SetDiffFullContext(full) => {
+                if self.daily.diff_full_context != full {
+                    self.daily.diff_full_context = full;
+                    if let (Some(snapshot), Some((side, path))) =
+                        (self.daily.changes.clone(), self.daily.selection.clone())
+                    {
+                        self.open_change(snapshot, side, path);
+                    }
+                }
+            }
             DailyAction::LoadBranches => self.load_branches(),
             DailyAction::CancelReview => self.cancel_review(),
             DailyAction::UpdateIndex { diff, hunks } => {

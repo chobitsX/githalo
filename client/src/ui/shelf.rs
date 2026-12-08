@@ -7,16 +7,16 @@ use githalo::shelf::{ShelfEntry, ShelfSnapshot};
 use githalo::workspace::{Action, Panel, ShelfAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, Context, Div, Entity, Focusable, FontWeight, Pixels, Role, Toggled,
+    AnyElement, Context, Div, Entity, Focusable, FontWeight, Pixels, Role, ScrollStrategy, Toggled,
     UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
 use super::components::*;
 use super::daily::check_indicator;
-use super::history::{DiffSyntaxJob, ParsedPatch, render_patch_view};
+use super::history::{DiffSyntaxJob, ExpandOmittedFn, ParsedPatch, render_patch_view_with_options};
 use super::operations::review_detail;
 use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item};
-use super::{Confirm, DesktopView, StashSubTab, TextField};
+use super::{Confirm, DesktopView, FullscreenDiffSource, StashSubTab, TextField};
 
 #[derive(Default)]
 pub(super) struct ShelfUi {
@@ -27,6 +27,7 @@ pub(super) struct ShelfUi {
     files_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     patch: Option<(Arc<str>, Rc<ParsedPatch>)>,
+    diff_block_idx: usize,
 }
 
 impl ShelfUi {
@@ -89,6 +90,7 @@ impl DesktopView {
             (None, None) => {}
             (diff, _) => {
                 self.shelf_ui.diff_scroll = UniformListScrollHandle::new();
+                self.shelf_ui.diff_block_idx = 0;
                 if let Some(d) = diff {
                     let (patch, job) = ParsedPatch::new_async(d);
                     let patch = Rc::new(patch);
@@ -99,6 +101,61 @@ impl DesktopView {
                 }
             }
         }
+        self.apply_pending_fullscreen_scroll(FullscreenDiffSource::Shelf);
+    }
+
+    pub(super) fn scroll_fullscreen_shelf_diff_to_line(&mut self, target_line: usize) {
+        if self.workspace.shelves.diff_loading {
+            return;
+        }
+        if let Some((_, patch)) = self.shelf_ui.patch.as_ref()
+            && let Some(row) = patch.row_for_new_line(target_line, self.diff_side_by_side, true)
+        {
+            self.shelf_ui
+                .diff_scroll
+                .scroll_to_item(row, ScrollStrategy::Center);
+            self.fullscreen_pending_line = None;
+        }
+    }
+
+    fn jump_shelf_diff_block(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some((_, patch)) = self.shelf_ui.patch.as_ref() else {
+            return;
+        };
+        let count = if self.diff_side_by_side {
+            patch.diff_blocks.len()
+        } else {
+            patch.unified_block_rows.len()
+        };
+        if count == 0 {
+            return;
+        }
+        let next = if delta < 0 {
+            if self.shelf_ui.diff_block_idx == 0 {
+                count - 1
+            } else {
+                (self.shelf_ui.diff_block_idx - 1).min(count - 1)
+            }
+        } else {
+            (self.shelf_ui.diff_block_idx + 1) % count
+        };
+        self.shelf_ui.diff_block_idx = next;
+        let visible_row = if self.diff_side_by_side {
+            patch
+                .visible_diff_blocks
+                .get(next)
+                .map(|b| b.start_row)
+                .unwrap_or_else(|| {
+                    let raw = patch.diff_blocks[next].start_row;
+                    patch.visible_split_rows.binary_search(&raw).unwrap_or(raw)
+                })
+        } else {
+            patch.unified_block_rows[next]
+        };
+        self.shelf_ui
+            .diff_scroll
+            .scroll_to_item(visible_row, ScrollStrategy::Center);
+        cx.notify();
     }
 
     pub(super) fn dispatch_shelf(&mut self, action: ShelfAction, cx: &mut Context<Self>) {
@@ -534,13 +591,29 @@ impl DesktopView {
         let content = if state.diff_loading {
             empty(tr("正在读取 Shelf 补丁…", "Loading Shelf patch…")).into_any_element()
         } else if let Some((_, patch)) = self.shelf_ui.patch.clone() {
-            render_patch_view(
+            let weak = cx.entity().downgrade();
+            let on_expand_omitted: ExpandOmittedFn = Rc::new(
+                move |line: usize, window: &mut Window, app: &mut gpui::App| {
+                    let _ = weak.update(app, |view, cx| {
+                        view.enter_fullscreen_diff(
+                            FullscreenDiffSource::Shelf,
+                            false,
+                            Some(line),
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            );
+            render_patch_view_with_options(
                 "shelf-patch-lines",
                 patch,
                 self.diff_side_by_side,
                 &self.shelf_ui.diff_scroll,
                 tr("变更前（Before）", "Before"),
                 tr("Shelf 补丁", "Shelved"),
+                None,
+                Some(on_expand_omitted),
             )
         } else {
             empty(tr(
@@ -630,7 +703,26 @@ impl DesktopView {
                     .border_y_1()
                     .border_color(rgb(theme().border))
                     .child(elide(title).flex_1())
-                    .child(self.diff_mode_toggle("shelf-diff-mode", cx)),
+                    .child(self.diff_mode_toggle("shelf-diff-mode", cx))
+                    .child(
+                        icon_button(
+                            "fullscreen-shelf-diff",
+                            Icon::Maximize,
+                            tr("全屏查看补丁对比", "Fullscreen Patch Diff"),
+                        )
+                        .size(px(23.))
+                        .when(state.selected_file.is_some(), |btn| {
+                            btn.on_click(cx.listener(|view, _, window, cx| {
+                                view.enter_fullscreen_diff(
+                                    FullscreenDiffSource::Shelf,
+                                    false,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    ),
             )
             .child(if let Some(err) = &state.error {
                 workspace_empty(
@@ -654,6 +746,229 @@ impl DesktopView {
             } else {
                 content
             })
+    }
+
+    pub(super) fn render_fullscreen_shelf_diff(&self, cx: &mut Context<Self>) -> Div {
+        let state = &self.workspace.shelves;
+        let (Some(entry), Some(file)) = (state.selected.clone(), state.selected_file.clone())
+        else {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(theme().panel))
+                .child(
+                    self.fullscreen_header_shell()
+                        .child(
+                            self.fullscreen_drag_region().child(
+                                elide(tr("Shelf 补丁对比", "Shelf Patch Diff"))
+                                    .flex_1()
+                                    .min_w_0(),
+                            ),
+                        )
+                        .child(self.fullscreen_exit_button(cx)),
+                )
+                .child(empty(tr("未选择 Shelf 文件", "No shelf file selected")));
+        };
+        let count = self.shelf_ui.checked_files.len();
+        let writable = self.daily_can_write() && !state.loading && count > 0;
+        let label = if is_zh() {
+            format!("恢复所选文件（{count}）…")
+        } else {
+            format!("Restore selected ({count})…")
+        };
+        let current_idx = entry.files.iter().position(|f| f == &file);
+        let prev_file = current_idx
+            .filter(|&i| i > 0)
+            .and_then(|i| entry.files.get(i - 1))
+            .cloned();
+        let next_file = current_idx.and_then(|i| entry.files.get(i + 1)).cloned();
+        let counter = current_idx.map(|i| format!("{} / {}", i + 1, entry.files.len()));
+        let diff_count = self.shelf_ui.patch.as_ref().map_or(0, |(_, p)| {
+            if self.diff_side_by_side {
+                p.diff_blocks.len()
+            } else {
+                p.unified_block_rows.len()
+            }
+        });
+
+        let header = self
+            .fullscreen_header_shell()
+            .child(
+                command_button("fs-shelf-prev-diff", "↑", false, diff_count > 0)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(|view, _, _, cx| {
+                            view.jump_shelf_diff_block(-1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                command_button("fs-shelf-next-diff", "↓", false, diff_count > 0)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(|view, _, _, cx| {
+                            view.jump_shelf_diff_block(1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .mx(px(2.))
+                    .bg(rgb(theme().border)),
+            )
+            .child(
+                command_button("fs-shelf-prev-file", "←", false, prev_file.is_some())
+                    .h(px(23.))
+                    .px(px(7.))
+                    .tooltip(tooltip(tr("上一个文件", "Previous file").to_owned()))
+                    .when_some(prev_file, |btn, prev| {
+                        let e = entry.clone();
+                        btn.on_click(cx.listener(move |view, _, _, cx| {
+                            view.dispatch_shelf(
+                                ShelfAction::SelectFile {
+                                    entry: e.clone(),
+                                    file: prev.clone(),
+                                },
+                                cx,
+                            );
+                        }))
+                    }),
+            )
+            .when_some(counter, |bar, text| {
+                bar.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme().subtle))
+                        .child(text),
+                )
+            })
+            .child(
+                command_button("fs-shelf-next-file", "→", false, next_file.is_some())
+                    .h(px(23.))
+                    .px(px(7.))
+                    .tooltip(tooltip(tr("下一个文件", "Next file").to_owned()))
+                    .when_some(next_file, |btn, next| {
+                        let e = entry.clone();
+                        btn.on_click(cx.listener(move |view, _, _, cx| {
+                            view.dispatch_shelf(
+                                ShelfAction::SelectFile {
+                                    entry: e.clone(),
+                                    file: next.clone(),
+                                },
+                                cx,
+                            );
+                        }))
+                    }),
+            )
+            .child(
+                self.fullscreen_drag_region()
+                    .child(pill(
+                        entry.name.clone(),
+                        theme().brand_bg,
+                        theme().brand_border,
+                        theme().brand_text,
+                    ))
+                    .child(
+                        elide(file.path.display().to_string())
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM),
+                    ),
+            )
+            .child(self.diff_mode_toggle("fs-shelf-diff-mode", cx))
+            .child(
+                command_button("fs-unshelve-selected", label, true, writable)
+                    .h(px(23.))
+                    .when(writable, |b| {
+                        b.on_click(cx.listener(|v, _, w, cx| {
+                            if let (Some(snapshot), Some(entry)) = (
+                                v.shelf_snapshot().cloned(),
+                                v.workspace.shelves.selected.clone(),
+                            ) {
+                                let partial = v.shelf_ui.checked_files.len() < entry.files.len();
+                                let paths = v.shelf_ui.checked_files.iter().cloned().collect();
+                                v.open_confirmation(
+                                    Dialog::Unshelve(UnshelveDialog {
+                                        snapshot,
+                                        entry,
+                                        paths,
+                                        keep_entry: partial,
+                                    }),
+                                    w,
+                                    cx,
+                                )
+                            }
+                        }))
+                    }),
+            )
+            .child(
+                icon_button(
+                    "fs-shelf-more",
+                    Icon::More,
+                    tr("更多 Shelf 操作", "More shelf actions"),
+                )
+                .size(px(23.))
+                .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
+                    v.open_menu(MenuKind::ShelfActions, e.position(), w, cx)
+                })),
+            )
+            .child(self.fullscreen_exit_button(cx));
+
+        let body = if let Some(err) = &state.error {
+            workspace_empty(
+                Icon::File,
+                tr("无法读取文件补丁", "Could not load patch"),
+                err.clone(),
+            )
+            .child(
+                text_button("fs-retry-shelf-file", tr("重试", "Retry"), false).on_click(
+                    cx.listener(|v, _, _, cx| {
+                        if let (Some(entry), Some(file)) = (
+                            v.workspace.shelves.selected.clone(),
+                            v.workspace.shelves.selected_file.clone(),
+                        ) {
+                            v.dispatch_shelf(ShelfAction::SelectFile { entry, file }, cx);
+                        }
+                    }),
+                ),
+            )
+            .into_any_element()
+        } else if state.diff_loading {
+            empty(tr("正在读取 Shelf 补丁…", "Loading Shelf patch…")).into_any_element()
+        } else if let Some((_, patch)) = self.shelf_ui.patch.clone() {
+            render_patch_view_with_options(
+                "fullscreen-shelf-patch-lines",
+                patch,
+                self.diff_side_by_side,
+                &self.shelf_ui.diff_scroll,
+                tr("变更前（Before）", "Before"),
+                tr("Shelf 补丁", "Shelved"),
+                None,
+                None,
+            )
+        } else {
+            empty(tr(
+                "选择 Shelf 文件后预览补丁 Diff",
+                "Select a Shelf file to preview its Diff",
+            ))
+            .into_any_element()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme().panel))
+            .child(header)
+            .child(body)
     }
 
     pub(super) fn shelve_dialog(&self, form: &ShelveForm, cx: &mut Context<Self>) -> Div {

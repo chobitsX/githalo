@@ -10,8 +10,13 @@ use std::{
 use super::{ChangeHunk, command_error, io_error};
 
 const PREVIEW_LIMIT: usize = 512 * 1024;
+pub(super) const FULL_PREVIEW_LIMIT: usize = 4 * 1024 * 1024;
 
 pub(super) fn diff_args(command: &mut Command) {
+    diff_args_with_context(command, false);
+}
+
+pub(super) fn diff_args_with_context(command: &mut Command, full_context: bool) {
     command
         .args(["-c", "diff.suppressBlankEmpty=false", "diff"])
         .args([
@@ -25,7 +30,11 @@ pub(super) fn diff_args(command: &mut Command) {
             "--diff-algorithm=myers",
             "--no-indent-heuristic",
             "--inter-hunk-context=0",
-            "--unified=3",
+            if full_context {
+                "--unified=999999"
+            } else {
+                "--unified=3"
+            },
             "--submodule=short",
             "--ignore-submodules=none",
         ]);
@@ -36,9 +45,18 @@ pub(super) struct Preview {
     bytes: Arc<[u8]>,
     length: u64,
     fingerprint: u64,
+    limit: usize,
 }
 
 pub(super) fn read_preview(command: &mut Command, no_index: bool) -> Result<Preview, String> {
+    read_preview_with_limit(command, no_index, PREVIEW_LIMIT)
+}
+
+pub(super) fn read_preview_with_limit(
+    command: &mut Command,
+    no_index: bool,
+    limit: usize,
+) -> Result<Preview, String> {
     let task = "无法读取文件差异";
     let mut child = command
         .stdout(Stdio::piped())
@@ -47,7 +65,7 @@ pub(super) fn read_preview(command: &mut Command, no_index: bool) -> Result<Prev
         .map_err(io_error)?;
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let (preview, output) = std::thread::scope(|scope| {
-        let reader = scope.spawn(move || capture(&mut stdout));
+        let reader = scope.spawn(move || capture(&mut stdout, limit));
         let output = child.wait_with_output().map_err(io_error);
         (reader.join().expect("Git diff reader"), output)
     });
@@ -62,10 +80,10 @@ pub(super) fn read_preview(command: &mut Command, no_index: bool) -> Result<Prev
 }
 
 pub(super) fn plain(text: String) -> Result<Preview, String> {
-    capture(&mut text.as_bytes())
+    capture(&mut text.as_bytes(), PREVIEW_LIMIT)
 }
 
-fn capture(input: &mut impl Read) -> Result<Preview, String> {
+fn capture(input: &mut impl Read, limit: usize) -> Result<Preview, String> {
     let mut bytes = Vec::new();
     let mut fingerprint = DefaultHasher::new();
     let mut length = 0;
@@ -86,13 +104,14 @@ fn capture(input: &mut impl Read) -> Result<Preview, String> {
         }
         fingerprint.write(&buffer[..read]);
         length += read as u64;
-        let visible = read.min(PREVIEW_LIMIT.saturating_sub(bytes.len()));
+        let visible = read.min(limit.saturating_sub(bytes.len()));
         bytes.extend_from_slice(&buffer[..visible]);
     }
     Ok(Preview {
         bytes: bytes.into(),
         length,
         fingerprint: fingerprint.finish(),
+        limit,
     })
 }
 
@@ -100,7 +119,11 @@ impl Preview {
     pub(super) fn text(&self) -> String {
         let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
         if self.truncated() {
-            text.push_str("\n… 差异较大，仅预览前 512 KiB …");
+            if self.limit >= FULL_PREVIEW_LIMIT {
+                text.push_str("\n… 差异较大，仅预览前 4 MiB …");
+            } else {
+                text.push_str("\n… 差异较大，仅预览前 512 KiB …");
+            }
         }
         text
     }

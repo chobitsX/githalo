@@ -108,6 +108,7 @@ pub struct ChangeDiff {
     pub file: FileChange,
     pub text: String,
     pub hunks: Vec<ChangeHunk>,
+    pub full_context: bool,
     identity: RepoIdentity,
     patch: patch::Preview,
 }
@@ -132,6 +133,15 @@ pub fn diff(
     side: DiffSide,
     file: &FileChange,
 ) -> Result<ChangeDiff, String> {
+    diff_with_context(snapshot, side, file, false)
+}
+
+pub fn diff_with_context(
+    snapshot: &ChangesSnapshot,
+    side: DiffSide,
+    file: &FileChange,
+    full_context: bool,
+) -> Result<ChangeDiff, String> {
     if !snapshot.files(side).contains(file) {
         return Err(STALE_DIFF.into());
     }
@@ -139,7 +149,7 @@ pub fn diff(
     repo.verify_identity(&snapshot.identity)?;
     let current = repo.changes_for_file(None, file)?;
     check_head(&snapshot.head, &current.head)?;
-    let result = repo.diff(None, &current, side, file)?;
+    let result = repo.diff_with_context(None, &current, side, file, full_context)?;
     repo.check_head(&snapshot.head)?;
     Ok(result)
 }
@@ -594,18 +604,24 @@ impl<'a> Repo<'a> {
         parse_status(self, &data)
     }
 
-    fn diff(
+    fn diff_with_context(
         &self,
         index: Index<'_>,
         snapshot: &ChangesSnapshot,
         side: DiffSide,
         file: &FileChange,
+        full_context: bool,
     ) -> Result<ChangeDiff, String> {
         if !snapshot.files(side).contains(file) {
             return Err(STALE_DIFF.into());
         }
         let mut command = self.command(index);
-        patch::diff_args(&mut command);
+        patch::diff_args_with_context(&mut command, full_context);
+        let limit = if full_context {
+            patch::FULL_PREVIEW_LIMIT
+        } else {
+            512 * 1024
+        };
         let patch = if matches!(file.kind, ChangeKind::Untracked)
             && file.path.as_os_str().as_encoded_bytes().ends_with(b"/")
         {
@@ -624,7 +640,7 @@ impl<'a> Repo<'a> {
             command
                 .args(["--no-index", "--", "/dev/null"])
                 .arg(&file.path);
-            patch::read_preview(&mut command, true)?
+            patch::read_preview_with_limit(&mut command, true, limit)?
         } else {
             match side {
                 DiffSide::Staged => {
@@ -647,7 +663,7 @@ impl<'a> Repo<'a> {
                 })
                 .arg("--")
                 .args(file.paths());
-            patch::read_preview(&mut command, false)?
+            patch::read_preview_with_limit(&mut command, false, limit)?
         };
         let (text, hunks) = patch.describe(matches!(file.kind, ChangeKind::Modified));
         Ok(ChangeDiff {
@@ -657,6 +673,7 @@ impl<'a> Repo<'a> {
             file: file.clone(),
             text,
             hunks,
+            full_context,
             identity: self.identity.clone(),
             patch,
         })
@@ -674,7 +691,8 @@ impl<'a> Repo<'a> {
         }
         self.verify_identity(&shown.identity)?;
         check_head(&shown.head, &snapshot.head)?;
-        let current = self.diff(index, snapshot, shown.side, &shown.file)?;
+        let current =
+            self.diff_with_context(index, snapshot, shown.side, &shown.file, shown.full_context)?;
         if current != *shown {
             return Err(STALE_DIFF.into());
         }

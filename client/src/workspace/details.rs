@@ -403,10 +403,15 @@ impl Workspace {
         } else {
             return;
         };
+        let same_target =
+            self.selected_file.as_deref() == Some(path) && self.selected_file_parent.is_none();
         self.selected_file = Some(path.to_owned());
         self.selected_file_parent = None;
-        self.diff = None;
+        if !same_target {
+            self.diff = None;
+        }
         self.diff_loading = true;
+        let full_context = self.diff_full_context;
         let tag = self.next_id();
         self.patch_request = tag;
         self.latest_patch_request.store(tag, Ordering::Relaxed);
@@ -417,7 +422,12 @@ impl Workspace {
             }
             Event::Patch(
                 tag,
-                history::file_diff_for_commits(&target.root, &oids, &file),
+                history::file_diff_for_commits_with_context(
+                    &target.root,
+                    &oids,
+                    &file,
+                    full_context,
+                ),
             )
         });
     }
@@ -438,10 +448,15 @@ impl Workspace {
         else {
             return;
         };
+        let same_target = self.selected_file.as_deref() == Some(path)
+            && self.selected_file_parent.as_deref() == Some(parent_oid);
         self.selected_file = Some(path.to_owned());
         self.selected_file_parent = Some(parent_oid.to_owned());
-        self.diff = None;
+        if !same_target {
+            self.diff = None;
+        }
         self.diff_loading = true;
+        let full_context = self.diff_full_context;
         let tag = self.next_id();
         self.patch_request = tag;
         self.latest_patch_request.store(tag, Ordering::Relaxed);
@@ -453,7 +468,13 @@ impl Workspace {
             }
             Event::Patch(
                 tag,
-                history::file_diff_to_parent(&target.root, &parent, &oid, &file),
+                history::file_diff_to_parent_with_context(
+                    &target.root,
+                    &parent,
+                    &oid,
+                    &file,
+                    full_context,
+                ),
             )
         });
     }

@@ -18,6 +18,7 @@ use gpui::{
     UniformListScrollHandle, Window, div, prelude::*, px, rems, rgb, uniform_list,
 };
 
+use super::FullscreenDiffSource;
 use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
 use super::file_viewer::reveal_in_file_manager;
@@ -984,6 +985,25 @@ impl DesktopView {
             }
         } else {
             self.daily_ui.last_pruned_snapshot = None;
+        }
+        self.apply_pending_fullscreen_scroll(FullscreenDiffSource::Working);
+    }
+
+    pub(super) fn scroll_fullscreen_working_diff_to_line(&mut self, target_line: usize) {
+        if self.workspace.daily.diff_loading {
+            return;
+        }
+        if let Some(patch) = self.daily_ui.patch.as_ref()
+            && let Some(row) = patch.patch.row_for_new_line(
+                target_line,
+                self.diff_side_by_side,
+                self.workspace.daily.diff_full_context,
+            )
+        {
+            self.daily_ui
+                .patch_scroll
+                .scroll_to_item(row, ScrollStrategy::Center);
+            self.fullscreen_pending_line = None;
         }
     }
 
@@ -3623,7 +3643,7 @@ impl DesktopView {
             .child(div().flex_1())
             .children(patch.map(|patch| self.working_patch_commands(patch, cx)));
         let content = match patch {
-            _ if state.diff_loading => {
+            _ if state.diff_loading && patch.is_none() => {
                 empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
             }
             Some(patch) if !patch.patch.lines.is_empty() => self.working_patch_list(patch, cx),
@@ -3632,6 +3652,9 @@ impl DesktopView {
                 "No displayable text diff for this file",
             ))
             .into_any_element(),
+            _ if state.diff_loading => {
+                empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
+            }
             None => empty(tr("暂未读取到文件差异", "Diff unavailable")).into_any_element(),
         };
         div()
@@ -3645,9 +3668,317 @@ impl DesktopView {
                     tr("工作区 Diff", "Working tree diff"),
                     format!("{}  ·  {path_display}", side_label(*side)),
                 )
-                .child(self.diff_mode_toggle("working-diff-mode", cx)),
+                .child(self.diff_context_toggle(
+                    "working-diff-context",
+                    self.workspace.daily.diff_full_context,
+                    true,
+                    None,
+                    |view, full, cx| {
+                        view.dispatch(Action::Daily(DailyAction::SetDiffFullContext(full)), cx);
+                    },
+                    cx,
+                ))
+                .child(self.diff_mode_toggle("working-diff-mode", cx))
+                .child(
+                    icon_button(
+                        "fullscreen-working-diff",
+                        Icon::Maximize,
+                        tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
+                    )
+                    .size(px(24.))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.enter_fullscreen_diff(
+                            FullscreenDiffSource::Working,
+                            true,
+                            None,
+                            window,
+                            cx,
+                        );
+                    })),
+                ),
             )
             .child(toolbar)
+            .child(content)
+    }
+
+    pub(super) fn render_fullscreen_working_diff(&self, cx: &mut Context<Self>) -> Div {
+        let Some((side, path)) = self.workspace.daily.selection.clone() else {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(theme().panel))
+                .child(
+                    self.fullscreen_header_shell()
+                        .child(
+                            self.fullscreen_drag_region().child(
+                                elide(tr("工作区 Diff", "Working Tree Diff"))
+                                    .flex_1()
+                                    .min_w_0(),
+                            ),
+                        )
+                        .child(self.fullscreen_exit_button(cx)),
+                )
+                .child(empty(tr(
+                    "未选择工作区变更文件",
+                    "No working-tree file selected",
+                )));
+        };
+        let state = &self.workspace.daily;
+        let patch = self.daily_ui.patch.as_ref();
+        let path_display = patch.map_or_else(
+            || path.to_string_lossy().into_owned(),
+            |p| path_label(&p.diff.file),
+        );
+        let side_files = state.changes.as_ref().map(|snap| match side {
+            DiffSide::Staged => &snap.staged,
+            DiffSide::Unstaged => &snap.unstaged,
+        });
+        let current_idx = side_files.and_then(|files| files.iter().position(|f| f.path == path));
+        let prev_path = current_idx
+            .filter(|&i| i > 0)
+            .and_then(|i| side_files.and_then(|files| files.get(i - 1)))
+            .map(|f| f.path.clone());
+        let next_path = current_idx
+            .and_then(|i| side_files.and_then(|files| files.get(i + 1)))
+            .map(|f| f.path.clone());
+        let counter =
+            current_idx.and_then(|i| side_files.map(|f| format!("{} / {}", i + 1, f.len())));
+        let nav_snapshot = state.changes.clone();
+
+        let diff_count = patch.map_or(0, |p| {
+            if self.diff_side_by_side {
+                if self.workspace.daily.diff_full_context {
+                    p.patch.visible_diff_blocks.len()
+                } else {
+                    p.patch.diff_blocks.len()
+                }
+            } else {
+                p.patch.unified_block_rows.len()
+            }
+        });
+        let diff_count_label = (diff_count > 0).then(|| {
+            if is_zh() {
+                format!("{diff_count} 处差异")
+            } else if diff_count == 1 {
+                "1 difference".to_owned()
+            } else {
+                format!("{diff_count} differences")
+            }
+        });
+        let undo_count = self
+            .daily_ui
+            .local_undo_target
+            .as_ref()
+            .filter(|(wt, p)| {
+                self.active_worktree() == Some(wt)
+                    && self
+                        .workspace
+                        .daily
+                        .selection
+                        .as_ref()
+                        .is_some_and(|(_, sel)| sel == p)
+            })
+            .map_or(0, |_| self.daily_ui.local_undo_stack.len());
+        let undo_enabled = undo_count > 0
+            && self.daily_can_write()
+            && !self.daily_ui.applying_block
+            && !state.diff_loading;
+
+        let header = self
+            .fullscreen_header_shell()
+            .child(
+                command_button("fs-working-prev-diff", "↑", false, diff_count > 0)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(|view, _, _, cx| {
+                            view.jump_working_diff_block(-1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                command_button("fs-working-next-diff", "↓", false, diff_count > 0)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(|view, _, _, cx| {
+                            view.jump_working_diff_block(1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .mx(px(2.))
+                    .bg(rgb(theme().border)),
+            )
+            .child(
+                command_button(
+                    "fs-working-prev-file",
+                    "←",
+                    false,
+                    prev_path.is_some() && nav_snapshot.is_some(),
+                )
+                .h(px(23.))
+                .px(px(7.))
+                .tooltip(tooltip(tr("上一个文件", "Previous file").to_owned()))
+                .when_some(
+                    prev_path.zip(nav_snapshot.clone()),
+                    |btn, (prev, snap)| {
+                        btn.on_click(cx.listener(move |view, _, _, cx| {
+                            view.dispatch_daily(
+                                DailyAction::OpenChange {
+                                    snapshot: snap.clone(),
+                                    side,
+                                    path: prev.clone(),
+                                },
+                                cx,
+                            );
+                        }))
+                    },
+                ),
+            )
+            .when_some(counter, |bar, text| {
+                bar.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme().subtle))
+                        .child(text),
+                )
+            })
+            .child(
+                command_button(
+                    "fs-working-next-file",
+                    "→",
+                    false,
+                    next_path.is_some() && nav_snapshot.is_some(),
+                )
+                .h(px(23.))
+                .px(px(7.))
+                .tooltip(tooltip(tr("下一个文件", "Next file").to_owned()))
+                .when_some(next_path.zip(nav_snapshot), |btn, (next, snap)| {
+                    btn.on_click(cx.listener(move |view, _, _, cx| {
+                        view.dispatch_daily(
+                            DailyAction::OpenChange {
+                                snapshot: snap.clone(),
+                                side,
+                                path: next.clone(),
+                            },
+                            cx,
+                        );
+                    }))
+                }),
+            )
+            .child(
+                self.fullscreen_drag_region()
+                    .child(pill(
+                        side_label(side),
+                        if side == DiffSide::Staged {
+                            theme().brand_bg
+                        } else {
+                            theme().accent_bg
+                        },
+                        if side == DiffSide::Staged {
+                            theme().brand_border
+                        } else {
+                            theme().accent_border
+                        },
+                        if side == DiffSide::Staged {
+                            theme().brand_text
+                        } else {
+                            theme().link
+                        },
+                    ))
+                    .child(
+                        elide(path_display)
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .when(state.diff_loading, |bar| {
+                        bar.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle))
+                                .child(tr("加载中…", "Loading…")),
+                        )
+                    })
+                    .when_some(diff_count_label, |bar, lbl| {
+                        bar.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme().muted))
+                                .child(lbl),
+                        )
+                    }),
+            )
+            .when(undo_count > 0, |bar| {
+                let undo_label = if is_zh() {
+                    format!("撤销 ({undo_count})")
+                } else {
+                    format!("Undo ({undo_count})")
+                };
+                bar.child(
+                    command_button("fs-working-diff-undo", undo_label, false, undo_enabled)
+                        .h(px(23.))
+                        .tooltip(tooltip(
+                            tr(
+                                "撤销上一次还原的本地差异块",
+                                "Undo last reverted local diff block",
+                            )
+                            .to_owned(),
+                        ))
+                        .when(undo_enabled, |btn| {
+                            btn.on_click(cx.listener(|view, _, _, cx| {
+                                view.undo_working_diff_block(cx);
+                            }))
+                        }),
+                )
+            })
+            .child(self.diff_context_toggle(
+                "fs-working-diff-context",
+                self.workspace.daily.diff_full_context,
+                true,
+                None,
+                |view, full, cx| {
+                    view.dispatch(Action::Daily(DailyAction::SetDiffFullContext(full)), cx);
+                },
+                cx,
+            ))
+            .child(self.diff_mode_toggle("fs-working-diff-mode", cx))
+            .children(patch.map(|p| self.working_patch_commands(p, cx)))
+            .child(self.fullscreen_exit_button(cx));
+
+        let content = match patch {
+            _ if state.diff_loading && patch.is_none() => {
+                empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
+            }
+            Some(patch) if !patch.patch.lines.is_empty() => self.working_patch_list(patch, cx),
+            Some(_) => empty(tr(
+                "此文件没有可显示的文本差异",
+                "No displayable text diff for this file",
+            ))
+            .into_any_element(),
+            _ if state.diff_loading => {
+                empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
+            }
+            None => empty(tr("暂未读取到文件差异", "Diff unavailable")).into_any_element(),
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme().panel))
+            .child(header)
             .child(content)
     }
 
@@ -3914,7 +4245,11 @@ impl DesktopView {
             return;
         };
         let total = if self.diff_side_by_side {
-            patch.patch.diff_blocks.len()
+            if self.workspace.daily.diff_full_context {
+                patch.patch.visible_diff_blocks.len()
+            } else {
+                patch.patch.diff_blocks.len()
+            }
         } else {
             patch.patch.unified_block_rows.len()
         };
@@ -3928,7 +4263,15 @@ impl DesktopView {
         };
         self.daily_ui.diff_block_idx = next;
         let target_row = if self.diff_side_by_side {
-            patch.patch.diff_blocks.get(next).map(|b| b.start_row)
+            if self.workspace.daily.diff_full_context {
+                patch
+                    .patch
+                    .visible_diff_blocks
+                    .get(next)
+                    .map(|b| b.start_row)
+            } else {
+                patch.patch.diff_blocks.get(next).map(|b| b.start_row)
+            }
         } else {
             patch.patch.unified_block_rows.get(next).copied()
         };
@@ -4136,6 +4479,7 @@ impl DesktopView {
     fn working_patch_list(&self, patch: &WorkingPatch, cx: &mut Context<Self>) -> AnyElement {
         let block_actions = self.working_diff_block_actions(patch, cx);
         if self.diff_side_by_side {
+            let full_context = self.workspace.daily.diff_full_context;
             let (left_label, right_label) = match patch.diff.side {
                 DiffSide::Staged => (
                     tr("HEAD（上次提交）", "HEAD"),
@@ -4153,6 +4497,11 @@ impl DesktopView {
                 .map_or(SplitActionColumns::NONE, DiffBlockActions::columns)
                 .center_width();
             let list_actions = block_actions.clone();
+            let row_count = if full_context {
+                patch.patch.visible_split_rows.len()
+            } else {
+                patch.patch.split_rows.len()
+            };
             let container = div()
                 .flex()
                 .flex_col()
@@ -4175,7 +4524,7 @@ impl DesktopView {
                         .child(
                             uniform_list(
                                 "working-patch-split-lines",
-                                patch.patch.split_rows.len(),
+                                row_count,
                                 cx.processor(move |view, range: Range<usize>, _, cx| {
                                     let Some(patch) = view.daily_ui.patch.as_ref() else {
                                         return Vec::new();
@@ -4183,9 +4532,15 @@ impl DesktopView {
                                     let scroll_x = patch.patch.h_scroll.offset();
                                     let syntax_guard = patch.patch.borrow_syntax();
                                     range
-                                        .filter_map(|index| {
+                                        .filter_map(|vis_or_raw| {
+                                            let index = if full_context {
+                                                *patch.patch.visible_split_rows.get(vis_or_raw)?
+                                            } else {
+                                                vis_or_raw
+                                            };
                                             let row = patch.patch.split_rows.get(index)?;
-                                            if let Some(id) = patch.split_headers.get(&index)
+                                            if !full_context
+                                                && let Some(id) = patch.split_headers.get(&index)
                                                 && let SplitDiffRow::Banner { text, .. } = row
                                             {
                                                 Some(view.hunk_row(patch, *id, text.as_ref(), cx))
@@ -4216,11 +4571,16 @@ impl DesktopView {
                             .min_h_0()
                             .min_w_0(),
                         )
-                        .child(diff_overview_ruler(&patch.patch, ruler_scroll, false)),
+                        .child(diff_overview_ruler(
+                            &patch.patch,
+                            ruler_scroll,
+                            full_context,
+                        )),
                 )
                 .children(split_horizontal_scrollbar_with_center(&h_scroll, center_w));
             return attach_split_hscroll_handlers(container, h_scroll).into_any_element();
         }
+        let full_context = self.workspace.daily.diff_full_context;
         uniform_list(
             "working-patch-lines",
             patch.patch.lines.len(),
@@ -4232,21 +4592,23 @@ impl DesktopView {
                 range
                     .filter_map(|index| {
                         let line = patch.patch.lines.get(index)?;
-                        Some(if let Some(id) = patch.headers.get(&index) {
-                            view.hunk_row(patch, *id, line.text.as_ref(), cx)
-                        } else {
-                            let block_start = patch
-                                .patch
-                                .unified_block_starts
-                                .get(index)
-                                .copied()
-                                .flatten();
-                            let spans = syntax_guard
-                                .as_ref()
-                                .map_or(&[][..], |s| s.unified_at(index));
-                            line.row_with_actions(spans, block_start, block_actions.as_ref())
-                                .into_any_element()
-                        })
+                        Some(
+                            if !full_context && let Some(id) = patch.headers.get(&index) {
+                                view.hunk_row(patch, *id, line.text.as_ref(), cx)
+                            } else {
+                                let block_start = patch
+                                    .patch
+                                    .unified_block_starts
+                                    .get(index)
+                                    .copied()
+                                    .flatten();
+                                let spans = syntax_guard
+                                    .as_ref()
+                                    .map_or(&[][..], |s| s.unified_at(index));
+                                line.row_with_actions(spans, block_start, block_actions.as_ref())
+                                    .into_any_element()
+                            },
+                        )
                     })
                     .collect::<Vec<_>>()
             }),
@@ -4274,7 +4636,11 @@ impl DesktopView {
             Toggled::False
         };
         let diff = patch.diff.clone();
+        let target_line = patch.diff.hunks.get(id).map(|h| h.new_start);
         let label = format!("{} {}  {title}", tr("变更块", "Hunk"), id + 1);
+        let t = theme();
+        let can_fullscreen_hunk =
+            !self.workspace.daily.diff_full_context && target_line.is_some_and(|l| l > 0);
         div()
             .id(("working-hunk", id))
             .role(Role::CheckBox)
@@ -4283,22 +4649,60 @@ impl DesktopView {
             .tab_index(0)
             .w_full()
             .h(rems(1.375))
+            .overflow_hidden()
             .px(px(9.))
             .flex()
             .items_center()
             .gap(px(6.))
-            .bg(rgb(if selected {
-                theme().active
-            } else {
-                theme().diff_hunk_bg
-            }))
-            .text_color(rgb(theme().link))
+            .bg(rgb(if selected { t.active } else { t.diff_hunk_bg }))
+            .text_color(rgb(t.link))
             .text_size(rems(0.76))
             .whitespace_nowrap()
-            .hover(|row| row.bg(rgb(theme().active)))
-            .focus_visible(|row| row.bg(rgb(theme().active)))
+            .hover(move |row| row.bg(rgb(t.active)))
+            .focus_visible(move |row| row.bg(rgb(t.active)))
             .child(check_indicator(selected))
-            .child(label)
+            .child(elide(label).flex_1().min_w_0())
+            .when(can_fullscreen_hunk, |row| {
+                row.child(
+                    div()
+                        .id(("working-hunk-fullscreen", id))
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .h(px(17.))
+                        .px(px(7.))
+                        .rounded(px(999.))
+                        .bg(rgb(t.card))
+                        .border_1()
+                        .border_color(rgb(t.border_strong))
+                        .text_size(px(10.))
+                        .text_color(rgb(t.brand_text))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .tooltip(tooltip(
+                            tr(
+                                "点击全屏查看完整文件对比",
+                                "Click to view full file comparison in fullscreen",
+                            )
+                            .to_owned(),
+                        ))
+                        .hover(move |s| s.bg(rgb(t.brand_bg)).border_color(rgb(t.brand_border)))
+                        .child(icon_sized(Icon::Maximize, t.brand_text, 10.))
+                        .child(tr("全屏全文", "Full File"))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            cx.stop_propagation();
+                            view.enter_fullscreen_diff(
+                                FullscreenDiffSource::Working,
+                                true,
+                                target_line,
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
             .on_click(cx.listener(move |view, _, _, cx| {
                 if same_arc(view.workspace.daily.diff.as_ref(), Some(&diff))
                     && !view.daily_ui.selected_hunks.remove(&id)

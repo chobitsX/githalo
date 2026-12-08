@@ -2611,22 +2611,359 @@ impl DesktopView {
         side_by_side: bool,
         list_id: &'static str,
         path: Option<&Path>,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.workspace.diff_loading {
+        if self.workspace.diff_loading && self.history_details.patch_ref().is_none() {
             empty(tr("正在读取 Diff…", "Loading Diff…")).into_any_element()
         } else if let Some(patch) = self.history_details.patch.clone() {
             let (left_label, right_label) = self.commit_diff_column_labels(path);
-            render_patch_view(
+            let on_expand_omitted: Option<ExpandOmittedFn> = (!self.workspace.diff_full_context)
+                .then(|| {
+                    let weak = cx.entity().downgrade();
+                    let can_full = self.workspace.selected_commits.len() <= 1
+                        || self.workspace.changes_contiguous;
+                    Rc::new(
+                        move |line: usize, window: &mut Window, app: &mut gpui::App| {
+                            let _ = weak.update(app, |view, cx| {
+                                view.enter_fullscreen_diff(
+                                    super::FullscreenDiffSource::Commit,
+                                    can_full,
+                                    Some(line),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    ) as ExpandOmittedFn
+                });
+            render_patch_view_with_options(
                 list_id,
                 patch,
                 side_by_side,
                 &self.diff_scroll,
                 &left_label,
                 &right_label,
+                None,
+                on_expand_omitted,
             )
+        } else if self.workspace.diff_loading {
+            empty(tr("正在读取 Diff…", "Loading Diff…")).into_any_element()
         } else {
             empty(tr("此文件没有文本差异", "No text diff for this file")).into_any_element()
         }
+    }
+
+    pub(super) fn render_fullscreen_commit_diff(&self, cx: &mut Context<Self>) -> Div {
+        let Some(path) = self.workspace.selected_file.clone() else {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(theme().panel))
+                .child(
+                    self.fullscreen_header_shell()
+                        .child(
+                            self.fullscreen_drag_region().child(
+                                elide(tr("提交文件对比", "Commit File Diff"))
+                                    .flex_1()
+                                    .min_w_0(),
+                            ),
+                        )
+                        .child(self.fullscreen_exit_button(cx)),
+                )
+                .child(empty(tr("未选择变更文件", "No file selected")));
+        };
+        let path_label = path.to_string_lossy().into_owned();
+        let selected_parent = self.workspace.selected_file_parent.clone();
+        let files: &[ChangedFile] = selected_parent
+            .as_deref()
+            .and_then(|parent_oid| {
+                self.workspace
+                    .parent_changes
+                    .iter()
+                    .find(|g| g.parent_oid == parent_oid)
+                    .map(|g| g.files.as_slice())
+            })
+            .unwrap_or(&self.workspace.changes);
+        let current_idx = files.iter().position(|f| f.path == path);
+        let prev_path = current_idx
+            .filter(|&i| i > 0)
+            .and_then(|i| files.get(i - 1))
+            .map(|f| f.path.clone());
+        let next_path = current_idx
+            .and_then(|i| files.get(i + 1))
+            .map(|f| f.path.clone());
+        let status_badge = current_idx
+            .and_then(|i| files.get(i))
+            .map(|f| f.status.clone());
+        let counter = current_idx.map(|i| format!("{} / {}", i + 1, files.len()));
+        let prev_parent = selected_parent.clone();
+        let next_parent = selected_parent.clone();
+        let inspect_path = path.clone();
+        let inspect_rev = self
+            .workspace
+            .selected_commit
+            .clone()
+            .unwrap_or_else(|| "HEAD".to_owned());
+        let multi_count = self.workspace.selected_commits.len();
+        let can_full_context = multi_count <= 1 || self.workspace.changes_contiguous;
+        let multi_badge = (multi_count > 1).then(|| {
+            if self.workspace.changes_contiguous {
+                if is_zh() {
+                    format!("{multi_count} 条提交净变更")
+                } else {
+                    format!("{multi_count} commits · net")
+                }
+            } else if is_zh() {
+                format!("{multi_count} 条提交聚合")
+            } else {
+                format!("{multi_count} commits · combined")
+            }
+        });
+        let diff_count = self.history_details.patch.as_ref().map_or(0, |p| {
+            if self.diff_side_by_side {
+                p.diff_blocks.len()
+            } else {
+                p.unified_block_rows.len()
+            }
+        });
+        let diff_count_label = (diff_count > 0).then(|| {
+            if is_zh() {
+                format!("{diff_count} 处差异")
+            } else if diff_count == 1 {
+                "1 difference".to_owned()
+            } else {
+                format!("{diff_count} differences")
+            }
+        });
+
+        let header = self
+            .fullscreen_header_shell()
+            .child(
+                command_button("fs-commit-prev-diff", "↑", false, diff_count > 0)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(|view, _, _, cx| {
+                            view.jump_commit_diff_block(-1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                command_button("fs-commit-next-diff", "↓", false, diff_count > 0)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(|view, _, _, cx| {
+                            view.jump_commit_diff_block(1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(14.))
+                    .mx(px(2.))
+                    .bg(rgb(theme().border)),
+            )
+            .child(
+                command_button("fs-commit-prev-file", "←", false, prev_path.is_some())
+                    .h(px(23.))
+                    .px(px(7.))
+                    .tooltip(tooltip(
+                        tr("上一个变更文件", "Previous changed file").to_owned(),
+                    ))
+                    .when_some(prev_path, |btn, prev| {
+                        btn.on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(parent_oid) = prev_parent.clone() {
+                                view.dispatch(
+                                    Action::SelectParentFile {
+                                        parent_oid,
+                                        path: prev.clone(),
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                view.dispatch(Action::SelectFile(prev.clone()), cx);
+                            }
+                        }))
+                    }),
+            )
+            .when_some(counter, |bar, text| {
+                bar.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme().subtle))
+                        .child(text),
+                )
+            })
+            .child(
+                command_button("fs-commit-next-file", "→", false, next_path.is_some())
+                    .h(px(23.))
+                    .px(px(7.))
+                    .tooltip(tooltip(
+                        tr("下一个变更文件", "Next changed file").to_owned(),
+                    ))
+                    .when_some(next_path, |btn, next| {
+                        btn.on_click(cx.listener(move |view, _, _, cx| {
+                            if let Some(parent_oid) = next_parent.clone() {
+                                view.dispatch(
+                                    Action::SelectParentFile {
+                                        parent_oid,
+                                        path: next.clone(),
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                view.dispatch(Action::SelectFile(next.clone()), cx);
+                            }
+                        }))
+                    }),
+            )
+            .child(
+                self.fullscreen_drag_region()
+                    .when_some(status_badge, |bar, status| {
+                        bar.child(pill(
+                            status,
+                            theme().accent_bg,
+                            theme().accent_border,
+                            theme().link,
+                        ))
+                    })
+                    .when_some(multi_badge, |bar, badge| {
+                        bar.child(pill(
+                            badge,
+                            theme().brand_bg,
+                            theme().brand_border,
+                            theme().brand_text,
+                        ))
+                    })
+                    .child(
+                        div()
+                            .id("fs-commit-diff-path")
+                            .min_w_0()
+                            .flex_1()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(elide(path_label)),
+                    )
+                    .when(self.workspace.diff_loading, |bar| {
+                        bar.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle))
+                                .child(tr("加载中…", "Loading…")),
+                        )
+                    })
+                    .when_some(diff_count_label, |bar, lbl| {
+                        bar.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme().muted))
+                                .child(lbl),
+                        )
+                    }),
+            )
+            .child(self.diff_context_toggle(
+                "fs-commit-diff-context",
+                self.workspace.diff_full_context,
+                can_full_context,
+                Some(tr(
+                    "非连续多提交聚合补丁暂不支持完整文件上下文",
+                    "Full-file context is unavailable for non-contiguous combined commits",
+                )),
+                |view, full, cx| {
+                    view.dispatch(Action::SetDiffFullContext(full), cx);
+                },
+                cx,
+            ))
+            .child(self.diff_mode_toggle("fs-commit-diff-mode", cx))
+            .when_some(self.active_worktree().cloned(), |bar, wt| {
+                let cmp_oids = self.active_selected_commit_oids();
+                let cmp_parent = self.workspace.selected_file_parent.clone();
+                let cmp_file = self
+                    .workspace
+                    .changes
+                    .iter()
+                    .find(|f| f.path == path)
+                    .cloned()
+                    .unwrap_or_else(|| ChangedFile {
+                        path: path.clone(),
+                        status: "M".to_owned(),
+                        previous_path: None,
+                    });
+                let keep_full = self.workspace.diff_full_context;
+                bar.child(
+                    command_button(
+                        "fs-commit-compare-local",
+                        tr("与本地比较", "Compare with Local"),
+                        false,
+                        !cmp_oids.is_empty(),
+                    )
+                    .h(px(23.))
+                    .px(px(7.))
+                    .text_size(px(11.))
+                    .when(!cmp_oids.is_empty(), |btn| {
+                        btn.on_click(cx.listener(move |view, _, window, cx| {
+                            view.open_local_compare_tab(
+                                wt.clone(),
+                                cmp_oids.clone(),
+                                cmp_file.clone(),
+                                false,
+                                cmp_parent.clone(),
+                                cx,
+                            );
+                            if let Some(tab_id) = view.custom_tabs.active_id {
+                                view.enter_fullscreen_diff(
+                                    super::FullscreenDiffSource::CustomTab(tab_id),
+                                    keep_full,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }))
+                    }),
+                )
+            })
+            .child(
+                command_button(
+                    "fs-commit-inspect-file",
+                    tr("历史 / Blame", "History / Blame"),
+                    false,
+                    true,
+                )
+                .h(px(23.))
+                .px(px(7.))
+                .text_size(px(11.))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.open_file_inspect_dialog(
+                        inspect_rev.clone(),
+                        inspect_path.clone(),
+                        window,
+                        cx,
+                    );
+                })),
+            )
+            .child(self.fullscreen_exit_button(cx));
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme().panel))
+            .child(header)
+            .child(self.render_commit_patch_body(
+                self.diff_side_by_side,
+                "fullscreen-commit-patch-lines",
+                Some(&path),
+                cx,
+            ))
     }
 
     fn expanded_commit_patch(&self, path: &Path, cx: &mut Context<Self>) -> Div {
@@ -2827,6 +3164,19 @@ impl DesktopView {
                                 .child(lbl),
                         )
                     })
+                    .child(self.diff_context_toggle(
+                        "expanded-commit-diff-context",
+                        self.workspace.diff_full_context,
+                        multi_count <= 1 || self.workspace.changes_contiguous,
+                        Some(tr(
+                            "非连续多提交聚合补丁暂不支持完整文件上下文",
+                            "Full-file context is unavailable for non-contiguous combined commits",
+                        )),
+                        |view, full, cx| {
+                            view.dispatch(Action::SetDiffFullContext(full), cx);
+                        },
+                        cx,
+                    ))
                     .child(self.diff_mode_toggle("expanded-commit-diff-mode", cx))
                     .when_some(self.active_worktree().cloned(), |bar, wt| {
                         let cmp_oids = self.active_selected_commit_oids();
@@ -2905,6 +3255,25 @@ impl DesktopView {
                     )
                     .child(
                         icon_button(
+                            "expanded-fullscreen-diff",
+                            Icon::Maximize,
+                            tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
+                        )
+                        .size(px(23.))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            let can_full = view.workspace.selected_commits.len() <= 1
+                                || view.workspace.changes_contiguous;
+                            view.enter_fullscreen_diff(
+                                super::FullscreenDiffSource::Commit,
+                                can_full,
+                                None,
+                                window,
+                                cx,
+                            );
+                        })),
+                    )
+                    .child(
+                        icon_button(
                             "close-expanded-diff",
                             Icon::Close,
                             tr("关闭 Diff", "Close Diff"),
@@ -2916,13 +3285,14 @@ impl DesktopView {
                 self.diff_side_by_side,
                 "expanded-patch-lines",
                 Some(path),
+                cx,
             ))
     }
 
     fn patch(&self, path: &Path, top_border: bool, cx: &mut Context<Self>) -> Div {
         let path_label = path.to_string_lossy().into_owned();
         let patch =
-            self.render_commit_patch_body(self.diff_side_by_side, "patch-lines", Some(path));
+            self.render_commit_patch_body(self.diff_side_by_side, "patch-lines", Some(path), cx);
         div()
             .flex()
             .flex_col()
@@ -2966,6 +3336,25 @@ impl DesktopView {
                                 view.focus.focus(window, cx);
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        icon_button(
+                            "fullscreen-commit-diff",
+                            Icon::Maximize,
+                            tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
+                        )
+                        .size(px(22.))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            let can_full = view.workspace.selected_commits.len() <= 1
+                                || view.workspace.changes_contiguous;
+                            view.enter_fullscreen_diff(
+                                super::FullscreenDiffSource::Commit,
+                                can_full,
+                                None,
+                                window,
+                                cx,
+                            );
+                        })),
                     )
                     .when_some(self.active_worktree().cloned(), |bar, wt| {
                         let cmp_oids = self.active_selected_commit_oids();
@@ -3482,6 +3871,7 @@ struct DetailSelection {
     parent_groups_len: usize,
     changes_loading: bool,
     diff_loading: bool,
+    diff_full_context: bool,
 }
 
 pub(super) struct HistoryScrollReset {
@@ -3555,6 +3945,7 @@ impl HistoryDetails {
                 parent_groups_len: workspace.parent_changes.len(),
                 changes_loading: workspace.changes_loading,
                 diff_loading: workspace.diff_loading,
+                diff_full_context: workspace.diff_full_context,
             },
             &workspace.changes,
             &workspace.parent_changes,
@@ -3600,7 +3991,10 @@ impl HistoryDetails {
             self.changes.replace_files(files, parent_groups);
         }
         let mut pending_job = None;
-        if file || self.selection.diff_loading != selection.diff_loading {
+        if file
+            || self.selection.diff_loading != selection.diff_loading
+            || self.selection.diff_full_context != selection.diff_full_context
+        {
             self.patch = diff.filter(|diff| !diff.is_empty()).map(|diff| {
                 let (patch, job) = ParsedPatch::for_path_async(diff, selection.file.as_deref());
                 if async_highlight {
@@ -3778,6 +4172,7 @@ pub(super) struct SplitRowMeta {
     pub(super) is_first: bool,
     pub(super) is_last: bool,
     pub(super) omitted_hint: Option<SharedString>,
+    pub(super) omitted_target_line: Option<usize>,
 }
 
 pub(super) const SPLIT_ACTION_COL_W: f32 = 26.0;
@@ -3810,6 +4205,7 @@ impl SplitActionColumns {
 }
 
 pub(super) type DiffBlockCallback = Rc<dyn Fn(usize, bool, &mut Window, &mut gpui::App)>;
+pub(super) type ExpandOmittedFn = Rc<dyn Fn(usize, &mut Window, &mut gpui::App)>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DiffActionTone {
@@ -4178,6 +4574,61 @@ pub(super) struct ParsedPatch {
 }
 
 impl ParsedPatch {
+    /// 根据新文件 1-based 行号定位 `uniform_list` 中对应的行索引（找不到更大/相等行号时回退末行）。
+    pub(super) fn row_for_new_line(
+        &self,
+        target_line: usize,
+        side_by_side: bool,
+        use_visible_rows: bool,
+    ) -> Option<usize> {
+        if target_line == 0 {
+            return None;
+        }
+        if side_by_side {
+            if use_visible_rows {
+                if self.visible_split_rows.is_empty() {
+                    return None;
+                }
+                for (vis_idx, &raw_idx) in self.visible_split_rows.iter().enumerate() {
+                    if let Some(SplitDiffRow::Pair { left, right }) = self.split_rows.get(raw_idx)
+                        && (right.line_no.is_some_and(|n| n >= target_line)
+                            || (right.line_no.is_none()
+                                && left.line_no.is_some_and(|n| n >= target_line)))
+                    {
+                        return Some(vis_idx);
+                    }
+                }
+                Some(self.visible_split_rows.len().saturating_sub(1))
+            } else {
+                if self.split_rows.is_empty() {
+                    return None;
+                }
+                for (raw_idx, row) in self.split_rows.iter().enumerate() {
+                    if let SplitDiffRow::Pair { left, right } = row
+                        && (right.line_no.is_some_and(|n| n >= target_line)
+                            || (right.line_no.is_none()
+                                && left.line_no.is_some_and(|n| n >= target_line)))
+                    {
+                        return Some(raw_idx);
+                    }
+                }
+                Some(self.split_rows.len().saturating_sub(1))
+            }
+        } else {
+            if self.lines.is_empty() {
+                return None;
+            }
+            for (idx, line) in self.lines.iter().enumerate() {
+                if line.new.is_some_and(|n| n >= target_line)
+                    || (line.new.is_none() && line.old.is_some_and(|n| n >= target_line))
+                {
+                    return Some(idx);
+                }
+            }
+            Some(self.lines.len().saturating_sub(1))
+        }
+    }
+
     pub(super) fn borrow_syntax(&self) -> Ref<'_, Option<PatchSyntax>> {
         self.syntax.borrow()
     }
@@ -4246,6 +4697,7 @@ pub(super) struct DiffLine {
     new: Option<usize>,
     pub(super) text: SharedString,
     tone: DiffLineTone,
+    omitted_target_line: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -4392,6 +4844,9 @@ impl SplitCell {
             .items_center()
             .px(px(10.))
             .bg(rgb(bg))
+            .when(self.kind == SplitCellKind::Empty, |cell| {
+                cell.child(empty_hatch_overlay())
+            })
             .when_some(empty_anchor_color, |cell, col| {
                 cell.child(
                     div()
@@ -4420,6 +4875,35 @@ impl SplitCell {
             },
         }
     }
+}
+
+/// 空缺对齐单元格的 45° 柔和斜线底纹（单次 `paint_path` 绘制，视口内零分配卡顿）。
+fn empty_hatch_overlay() -> gpui::Canvas<()> {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            let w = f32::from(bounds.size.width);
+            let h = f32::from(bounds.size.height);
+            if w <= 1.0 || h <= 1.0 {
+                return;
+            }
+            let hatch_rgba = ((theme().border & 0x00ff_ffff) << 8) | 0x6b;
+            let mut stroke = PathBuilder::stroke(px(1.0));
+            let step = 10.0;
+            let mut x = 0.0;
+            while x <= w + h {
+                stroke.move_to(point(bounds.left() + px(x - h), bounds.bottom()));
+                stroke.line_to(point(bounds.left() + px(x), bounds.top()));
+                x += step;
+            }
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, rgba(hatch_rgba));
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full()
 }
 
 /// Smooth ease-in-out S-curve inverse: maps normalized vertical progress `u` in `[0, 1]`
@@ -4573,6 +5057,18 @@ impl SplitDiffRow {
         right_syntax: &[SyntaxSpan],
         actions: Option<&DiffBlockActions>,
     ) -> Div {
+        self.render_modern_full(meta, scroll_x, left_syntax, right_syntax, actions, None)
+    }
+
+    pub(super) fn render_modern_full(
+        &self,
+        meta: Option<&SplitRowMeta>,
+        scroll_x: f32,
+        left_syntax: &[SyntaxSpan],
+        right_syntax: &[SyntaxSpan],
+        actions: Option<&DiffBlockActions>,
+        on_expand_omitted: Option<&ExpandOmittedFn>,
+    ) -> Div {
         // CRITICAL: Every item in GPUI's `uniform_list` MUST share the exact same fixed row height (`DIFF_ROW_HEIGHT`),
         // because `uniform_list` measures item 0 to compute stride for all rows.
         let base = div()
@@ -4592,16 +5088,69 @@ impl SplitDiffRow {
                 tone,
                 hunk_order,
             } => {
-                if hunk_order.is_some() {
+                if let Some(order) = *hunk_order {
                     let hint = meta
                         .and_then(|m| m.omitted_hint.as_ref())
                         .cloned()
                         .unwrap_or_else(|| text.clone());
+                    let target_line = meta.and_then(|m| m.omitted_target_line);
                     let display = if hint.is_empty() {
                         SharedString::from(tr("· 文件起始", "· Start of file"))
                     } else {
                         hint
                     };
+                    let t = theme();
+                    let pill_el: AnyElement =
+                        if let (Some(line), Some(cb)) = (target_line, on_expand_omitted.cloned()) {
+                            div()
+                                .id(("omitted-expand", order))
+                                .role(Role::Button)
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .tooltip(tooltip(
+                                    tr(
+                                        "点击全屏查看完整文件对比",
+                                        "Click to view full file comparison in fullscreen",
+                                    )
+                                    .to_owned(),
+                                ))
+                                .flex_shrink_0()
+                                .max_w(px(460.))
+                                .overflow_hidden()
+                                .px(px(8.))
+                                .rounded(px(999.))
+                                .bg(rgb(t.card))
+                                .border_1()
+                                .border_color(rgb(t.border_strong))
+                                .text_size(px(10.5))
+                                .text_color(rgb(t.muted))
+                                .flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .hover(move |s| {
+                                    s.bg(rgb(t.brand_bg))
+                                        .border_color(rgb(t.brand_border))
+                                        .text_color(rgb(t.brand_text))
+                                })
+                                .child(icon_sized(Icon::Maximize, t.brand_text, 10.5))
+                                .child(elide(display))
+                                .on_click(move |_, window, cx| cb(line, window, cx))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex_shrink_0()
+                                .max_w(px(420.))
+                                .overflow_hidden()
+                                .px(px(8.))
+                                .rounded(px(999.))
+                                .bg(rgb(t.card))
+                                .border_1()
+                                .border_color(rgb(t.border))
+                                .text_size(px(10.5))
+                                .text_color(rgb(t.muted))
+                                .child(elide(display))
+                                .into_any_element()
+                        };
                     return div()
                         .flex()
                         .items_center()
@@ -4612,23 +5161,10 @@ impl SplitDiffRow {
                         .whitespace_nowrap()
                         .px(px(12.))
                         .gap(px(10.))
-                        .bg(rgb(theme().diff_hunk_bg))
-                        .child(div().flex_1().h(px(1.)).bg(rgb(theme().border)))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .max_w(px(420.))
-                                .overflow_hidden()
-                                .px(px(8.))
-                                .rounded(px(999.))
-                                .bg(rgb(theme().card))
-                                .border_1()
-                                .border_color(rgb(theme().border))
-                                .text_size(px(10.5))
-                                .text_color(rgb(theme().muted))
-                                .child(elide(display)),
-                        )
-                        .child(div().flex_1().h(px(1.)).bg(rgb(theme().border)));
+                        .bg(rgb(t.diff_hunk_bg))
+                        .child(div().flex_1().h(px(1.)).bg(rgb(t.border)))
+                        .child(pill_el)
+                        .child(div().flex_1().h(px(1.)).bg(rgb(t.border)));
                 }
                 let (color, background) = tone.colors();
                 base.px(px(12.))
@@ -5102,26 +5638,8 @@ pub(super) fn diff_overview_ruler(
         })
 }
 
-pub(super) fn render_patch_view(
-    list_id: &'static str,
-    patch: Rc<ParsedPatch>,
-    side_by_side: bool,
-    scroll: &gpui::UniformListScrollHandle,
-    left_label: &str,
-    right_label: &str,
-) -> AnyElement {
-    render_patch_view_with_actions(
-        list_id,
-        patch,
-        side_by_side,
-        scroll,
-        left_label,
-        right_label,
-        None,
-    )
-}
-
-pub(super) fn render_patch_view_with_actions(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_patch_view_with_options(
     list_id: &'static str,
     patch: Rc<ParsedPatch>,
     side_by_side: bool,
@@ -5129,6 +5647,7 @@ pub(super) fn render_patch_view_with_actions(
     left_label: &str,
     right_label: &str,
     actions: Option<DiffBlockActions>,
+    on_expand_omitted: Option<ExpandOmittedFn>,
 ) -> AnyElement {
     if side_by_side {
         let count = patch.visible_split_rows.len();
@@ -5171,12 +5690,13 @@ pub(super) fn render_patch_view_with_actions(
                                     let (left_syntax, right_syntax) = syntax_guard
                                         .as_ref()
                                         .map_or((&[][..], &[][..]), |s| s.split_at(raw_idx));
-                                    Some(row.render_modern_with_actions(
+                                    Some(row.render_modern_full(
                                         meta,
                                         scroll_x,
                                         left_syntax,
                                         right_syntax,
                                         actions.as_ref(),
+                                        on_expand_omitted.as_ref(),
                                     ))
                                 })
                                 .collect::<Vec<_>>()
@@ -5202,7 +5722,13 @@ pub(super) fn render_patch_view_with_actions(
                     let spans = syntax_guard
                         .as_ref()
                         .map_or(&[][..], |s| s.unified_at(index));
-                    Some(line.row_with_actions(spans, block_start, actions.as_ref()))
+                    Some(line.row_with_options(
+                        spans,
+                        block_start,
+                        actions.as_ref(),
+                        index,
+                        on_expand_omitted.as_ref(),
+                    ))
                 })
                 .collect::<Vec<_>>()
         })
@@ -5236,6 +5762,17 @@ impl DiffLine {
         syntax: &[SyntaxSpan],
         block_start: Option<(usize, DiffBlockKind)>,
         actions: Option<&DiffBlockActions>,
+    ) -> Div {
+        self.row_with_options(syntax, block_start, actions, 0, None)
+    }
+
+    pub(super) fn row_with_options(
+        &self,
+        syntax: &[SyntaxSpan],
+        block_start: Option<(usize, DiffBlockKind)>,
+        actions: Option<&DiffBlockActions>,
+        row_index: usize,
+        on_expand_omitted: Option<&ExpandOmittedFn>,
     ) -> Div {
         let (color, background) = self.tone.colors();
         let number = |value: Option<usize>| {
@@ -5295,6 +5832,43 @@ impl DiffLine {
             }
             slot
         });
+        let expand_pill = (self.tone == DiffLineTone::Hunk)
+            .then(|| {
+                let target_line = self.omitted_target_line?;
+                let cb = on_expand_omitted.cloned()?;
+                let t = theme();
+                Some(
+                    div()
+                        .id(("unified-omitted-expand", row_index))
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .h(px(17.))
+                        .px(px(7.))
+                        .rounded(px(999.))
+                        .bg(rgb(t.card))
+                        .border_1()
+                        .border_color(rgb(t.border_strong))
+                        .text_size(px(10.))
+                        .text_color(rgb(t.brand_text))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .tooltip(tooltip(
+                            tr(
+                                "点击全屏查看完整文件对比",
+                                "Click to view full file comparison in fullscreen",
+                            )
+                            .to_owned(),
+                        ))
+                        .hover(move |s| s.bg(rgb(t.brand_bg)).border_color(rgb(t.brand_border)))
+                        .child(icon_sized(Icon::Maximize, t.brand_text, 10.))
+                        .child(tr("全屏全文", "Full File"))
+                        .on_click(move |_, window, cx| cb(target_line, window, cx)),
+                )
+            })
+            .flatten();
         div()
             .flex()
             .items_center()
@@ -5310,6 +5884,7 @@ impl DiffLine {
             .children(action_gutter)
             .child(number(self.old))
             .child(number(self.new))
+            .children(expand_pill)
             .child(
                 div()
                     .flex_shrink_0()
@@ -5477,12 +6052,14 @@ impl ParsedPatch {
             added.clear();
         };
 
+        let mut prev_unified_new: Option<usize> = None;
         let lines: Vec<DiffLine> = diff
             .lines()
             .enumerate()
             .map(|(index, line)| {
                 let mut old = None;
                 let mut new = None;
+                let mut omitted_target_line = None;
                 let text = format_diff_display_line(line);
                 let tone = if line.starts_with("@@ ") {
                     flush_block(
@@ -5494,6 +6071,16 @@ impl ParsedPatch {
                         current_hunk_id,
                     );
                     hunk = hunk_range(line);
+                    if let Some((_, new_start, _, _)) = hunk {
+                        let omitted = match prev_unified_new {
+                            Some(prev) if new_start > prev + 1 => new_start - prev - 1,
+                            None if new_start > 1 => new_start - 1,
+                            _ => 0,
+                        };
+                        if omitted > 0 {
+                            omitted_target_line = Some(new_start);
+                        }
+                    }
                     let order = hunk_order;
                     hunk_order += 1;
                     current_hunk_id += 1;
@@ -5612,6 +6199,9 @@ impl ParsedPatch {
                         DiffLineTone::Meta
                     }
                 };
+                if let Some(n) = new {
+                    prev_unified_new = Some(n);
+                }
                 let columns = text.chars().count();
                 if columns >= max_columns {
                     max_columns = columns;
@@ -5622,6 +6212,7 @@ impl ParsedPatch {
                     new,
                     tone,
                     text: text.into(),
+                    omitted_target_line,
                 }
             })
             .collect();
@@ -5819,6 +6410,7 @@ fn compute_split_diff_meta(
                     let label = if omitted == 0 && context.is_none() {
                         String::new()
                     } else if omitted > 0 {
+                        meta[idx].omitted_target_line = Some(new_start);
                         let base = if is_zh() {
                             format!("⋮  省略 {omitted} 行未变更上下文")
                         } else if omitted == 1 {
@@ -6586,5 +7178,80 @@ mod tests {
             assert_eq!(*u_idx, idx);
             assert_eq!(*u_kind, patch.diff_blocks[idx].kind);
         }
+    }
+
+    #[test]
+    fn omitted_target_lines_and_row_lookup_work_across_full_and_compact_diffs() {
+        let compact = concat!(
+            "diff --git a/demo.rs b/demo.rs\n",
+            "--- a/demo.rs\n",
+            "+++ b/demo.rs\n",
+            "@@ -10,3 +10,3 @@ fn alpha()\n",
+            " ctx10\n",
+            "-old11\n",
+            "+new11\n",
+            " ctx12\n",
+            "@@ -30,3 +30,3 @@ fn beta()\n",
+            " ctx30\n",
+            "-old31\n",
+            "+new31\n",
+            " ctx32\n",
+        );
+        let compact_patch = ParsedPatch::for_path(compact, Some(Path::new("demo.rs")));
+        let omitted_split_lines: Vec<usize> = compact_patch
+            .split_meta
+            .iter()
+            .filter_map(|m| m.omitted_target_line)
+            .collect();
+        assert_eq!(omitted_split_lines, vec![10, 30]);
+
+        let omitted_unified_lines: Vec<usize> = compact_patch
+            .lines
+            .iter()
+            .filter_map(|l| l.omitted_target_line)
+            .collect();
+        assert_eq!(omitted_unified_lines, vec![10, 30]);
+
+        let full = concat!(
+            "diff --git a/demo.rs b/demo.rs\n",
+            "--- a/demo.rs\n",
+            "+++ b/demo.rs\n",
+            "@@ -1,6 +1,6 @@\n",
+            " line1\n",
+            " line2\n",
+            "-old3\n",
+            "+new3\n",
+            " line4\n",
+            " line5\n",
+            " line6\n",
+        );
+        let full_patch = ParsedPatch::for_path(full, Some(Path::new("demo.rs")));
+        // 顶行 `@@ -1,6 +1,6 @@` 在 visible_split_rows 中被隐藏，第 0 行即为源码第 1 行。
+        let first_vis = full_patch.visible_split_rows[0];
+        assert!(matches!(
+            full_patch.split_rows[first_vis],
+            SplitDiffRow::Pair { ref right, .. } if right.line_no == Some(1)
+        ));
+        assert!(
+            full_patch
+                .split_meta
+                .iter()
+                .all(|m| m.omitted_target_line.is_none())
+        );
+
+        let split_vis_row = full_patch.row_for_new_line(4, true, true).unwrap();
+        let raw_idx = full_patch.visible_split_rows[split_vis_row];
+        assert!(matches!(
+            full_patch.split_rows[raw_idx],
+            SplitDiffRow::Pair { ref right, .. } if right.line_no == Some(4)
+        ));
+
+        let unified_row = full_patch.row_for_new_line(4, false, false).unwrap();
+        assert_eq!(full_patch.lines[unified_row].new, Some(4));
+        // 超出总行数的目标行回退末行。
+        assert_eq!(
+            full_patch.row_for_new_line(999, true, true),
+            Some(full_patch.visible_split_rows.len() - 1)
+        );
     }
 }

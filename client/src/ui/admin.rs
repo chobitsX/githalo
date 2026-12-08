@@ -2416,6 +2416,13 @@ impl DesktopView {
                 .into_any_element(),
         };
 
+        let selected_compare_file = data.and_then(|d| d.selected_file.clone());
+        let fs_target = dialog.target.clone();
+        let fs_from = dialog.from_oid.clone();
+        let fs_to = dialog.to_oid.clone();
+        let fs_from_label = from_short.clone();
+        let fs_to_label = to_short.clone();
+
         div()
             .flex()
             .flex_col()
@@ -2445,7 +2452,54 @@ impl DesktopView {
                         theme().accent_bg,
                         theme().accent_border,
                         theme().link,
-                    )),
+                    ))
+                    .child(div().flex_1())
+                    .when_some(selected_compare_file, |bar, cmp_file| {
+                        bar.child(
+                            command_button(
+                                "compare-revisions-fullscreen",
+                                tr("全屏全文对比", "Fullscreen Full-File"),
+                                true,
+                                true,
+                            )
+                            .h(px(23.))
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.close_overlay(window, cx);
+                                    if to_wt {
+                                        view.open_local_compare_tab(
+                                            fs_target.clone(),
+                                            vec![fs_from.clone()],
+                                            cmp_file.clone(),
+                                            false,
+                                            None,
+                                            cx,
+                                        );
+                                        if let Some(tab_id) = view.custom_tabs.active_id {
+                                            view.enter_fullscreen_diff(
+                                                super::FullscreenDiffSource::CustomTab(tab_id),
+                                                true,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    } else {
+                                        view.open_compare_revisions_fullscreen_tab(
+                                            fs_target.clone(),
+                                            fs_from.clone(),
+                                            fs_to.clone(),
+                                            fs_from_label.clone(),
+                                            fs_to_label.clone(),
+                                            cmp_file.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }
+                                },
+                            )),
+                        )
+                    }),
             )
             .child(body)
             .child(

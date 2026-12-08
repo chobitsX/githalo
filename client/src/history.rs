@@ -11,6 +11,8 @@ use crate::project_files::{MAX_PREVIEW_BYTES, ProjectFileContent};
 
 pub const RECENT_LIMIT: usize = 200;
 const PATCH_LIMIT: u64 = 512 * 1024;
+/// 完整上下文文件对比（`--unified=999999`）的单次最大预览字节上限，防止巨型压缩文件耗尽内存或阻塞。
+pub const FULL_FILE_PATCH_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommitRefKind {
@@ -735,11 +737,21 @@ pub fn file_diff_for_commits(
     oids: &[String],
     file: &ChangedFile,
 ) -> Result<String, String> {
+    file_diff_for_commits_with_context(root, oids, file, false)
+}
+
+/// 与 `file_diff_for_commits` 相同，当 `full_context` 为 `true` 时拉取完整文件上下文（`--unified=999999`，上限 4 MiB）。
+pub fn file_diff_for_commits_with_context(
+    root: &Path,
+    oids: &[String],
+    file: &ChangedFile,
+    full_context: bool,
+) -> Result<String, String> {
     if oids.is_empty() {
         return Ok(String::new());
     }
     if oids.len() == 1 {
-        return file_diff(root, &oids[0], file);
+        return file_diff_with_context(root, &oids[0], file, full_context);
     }
     let meta = read_commit_meta_batch(root, oids, false)?;
     let oldest = oids.last().expect("at least two oids");
@@ -747,9 +759,9 @@ pub fn file_diff_for_commits(
     if let Some(base) = contiguous_range_base(root, oids, oldest_parent)? {
         let mut cmd = diff_tree(root);
         cmd.args([&base, &oids[0]]);
-        return file_diff_from(&mut cmd, file);
+        return file_diff_from_with_context(&mut cmd, file, full_context);
     }
-    // Single-process batch patch for the selected file across all non-contiguous commits.
+    // 非连续多提交聚合（每个提交各自独立输出补丁，不适用单一旧/新整文件上下文）。
     let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents, false);
     let mut cmd = read_command(root);
     cmd.args([
@@ -768,7 +780,7 @@ pub fn file_diff_for_commits(
         "--format=commit %h",
         "--stdin",
     ]);
-    let raw = file_diff_from_with_stdin(&mut cmd, file, Some(&stdin_data))?;
+    let raw = file_diff_from_with_stdin(&mut cmd, file, Some(&stdin_data), false)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -819,7 +831,16 @@ fn parse_name_status_z(data: &[u8]) -> Result<Vec<ChangedFile>, String> {
 }
 
 pub fn file_diff(root: &Path, oid: &str, file: &ChangedFile) -> Result<String, String> {
-    file_diff_from(&mut comparison(root, oid)?, file)
+    file_diff_with_context(root, oid, file, false)
+}
+
+pub fn file_diff_with_context(
+    root: &Path,
+    oid: &str,
+    file: &ChangedFile,
+    full_context: bool,
+) -> Result<String, String> {
+    file_diff_from_with_context(&mut comparison(root, oid)?, file, full_context)
 }
 
 // A literal Git path also matches its descendants. Escape the first byte of the basename
@@ -849,16 +870,33 @@ fn file_pathspec(path: &Path) -> Result<OsString, String> {
 }
 
 pub(crate) fn file_diff_from(cmd: &mut Command, file: &ChangedFile) -> Result<String, String> {
-    file_diff_from_with_stdin(cmd, file, None)
+    file_diff_from_with_context(cmd, file, false)
+}
+
+pub(crate) fn file_diff_from_with_context(
+    cmd: &mut Command,
+    file: &ChangedFile,
+    full_context: bool,
+) -> Result<String, String> {
+    file_diff_from_with_stdin(cmd, file, None, full_context)
 }
 
 fn file_diff_from_with_stdin(
     cmd: &mut Command,
     file: &ChangedFile,
     stdin_input: Option<&[u8]>,
+    full_context: bool,
 ) -> Result<String, String> {
-    cmd.env_remove("GIT_LITERAL_PATHSPECS")
-        .args(["--patch", "--"]);
+    cmd.env_remove("GIT_LITERAL_PATHSPECS").arg("--patch");
+    if full_context {
+        cmd.arg("--unified=999999");
+    }
+    cmd.arg("--");
+    let limit = if full_context {
+        FULL_FILE_PATCH_LIMIT
+    } else {
+        PATCH_LIMIT
+    };
     if let Some(old) = &file.previous_path {
         cmd.arg(file_pathspec(old)?);
     }
@@ -886,8 +924,8 @@ fn file_diff_from_with_stdin(
             error
         });
         let mut output = Vec::new();
-        let read = stdout.take(PATCH_LIMIT + 1).read_to_end(&mut output);
-        let truncated = output.len() as u64 > PATCH_LIMIT;
+        let read = stdout.take(limit + 1).read_to_end(&mut output);
+        let truncated = output.len() as u64 > limit;
         if truncated || read.is_err() {
             let _ = child.kill();
         }
@@ -900,8 +938,13 @@ fn file_diff_from_with_stdin(
     });
     let (status, truncated, mut data) = result.map_err(|e| e.to_string())?;
     if truncated {
-        data.truncate(PATCH_LIMIT as usize);
-        data.extend_from_slice("\n… 差异较大，仅预览前 512 KiB …".as_bytes());
+        data.truncate(limit as usize);
+        let notice = if full_context {
+            "\n… 差异较大，仅预览前 4 MiB …"
+        } else {
+            "\n… 差异较大，仅预览前 512 KiB …"
+        };
+        data.extend_from_slice(notice.as_bytes());
     } else if !status.success() {
         return Err(String::from_utf8_lossy(&error).trim().to_owned());
     }
@@ -1109,12 +1152,22 @@ pub fn compare_file_diff(
     to_oid: &str,
     file: &ChangedFile,
 ) -> Result<String, String> {
+    compare_file_diff_with_context(root, from_oid, to_oid, file, false)
+}
+
+pub fn compare_file_diff_with_context(
+    root: &Path,
+    from_oid: &str,
+    to_oid: &str,
+    file: &ChangedFile,
+    full_context: bool,
+) -> Result<String, String> {
     if !is_oid(from_oid.as_bytes()) || !is_oid(to_oid.as_bytes()) {
         return Err("无效的比较提交 ID".into());
     }
     let mut cmd = diff_tree(root);
     cmd.args([from_oid, to_oid]);
-    file_diff_from(&mut cmd, file)
+    file_diff_from_with_context(&mut cmd, file, full_context)
 }
 
 fn diff_working_tree_cmd(root: &Path, from_oid: &str) -> Result<Command, String> {
@@ -1203,12 +1256,22 @@ pub fn file_diff_to_parent(
     oid: &str,
     file: &ChangedFile,
 ) -> Result<String, String> {
+    file_diff_to_parent_with_context(root, parent_oid, oid, file, false)
+}
+
+pub fn file_diff_to_parent_with_context(
+    root: &Path,
+    parent_oid: &str,
+    oid: &str,
+    file: &ChangedFile,
+    full_context: bool,
+) -> Result<String, String> {
     if !is_oid(parent_oid.as_bytes()) || !is_oid(oid.as_bytes()) {
         return Err("无效的提交 ID".into());
     }
     let mut cmd = diff_tree(root);
     cmd.args([parent_oid, oid]);
-    file_diff_from(&mut cmd, file)
+    file_diff_from_with_context(&mut cmd, file, full_context)
 }
 
 /// Load aggregated changed files with optional per-parent groups for merge commits.
@@ -1367,6 +1430,7 @@ fn run_no_index_diff(
     right: &Path,
     display_left: &str,
     display_right: &str,
+    full_context: bool,
 ) -> Result<String, String> {
     let mut cmd = read_command(root);
     cmd.args([
@@ -1379,12 +1443,20 @@ fn run_no_index_diff(
         "--no-textconv",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-        "--",
-    ])
-    .arg(crate::platform::git_path(left))
-    .arg(crate::platform::git_path(right))
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    ]);
+    if full_context {
+        cmd.arg("--unified=999999");
+    }
+    cmd.arg("--")
+        .arg(crate::platform::git_path(left))
+        .arg(crate::platform::git_path(right))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let limit = if full_context {
+        FULL_FILE_PATCH_LIMIT
+    } else {
+        PATCH_LIMIT
+    };
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");
@@ -1395,8 +1467,8 @@ fn run_no_index_diff(
             buf
         });
         let mut out = Vec::new();
-        let read = stdout.take(PATCH_LIMIT + 1).read_to_end(&mut out);
-        let truncated = out.len() as u64 > PATCH_LIMIT;
+        let read = stdout.take(limit + 1).read_to_end(&mut out);
+        let truncated = out.len() as u64 > limit;
         if truncated || read.is_err() {
             let _ = child.kill();
         }
@@ -1407,8 +1479,13 @@ fn run_no_index_diff(
     let (status, truncated, mut data) = res.map_err(|e| e.to_string())?;
     // `git diff --no-index` exits 0 when identical and 1 when differences exist.
     if truncated {
-        data.truncate(PATCH_LIMIT as usize);
-        data.extend_from_slice("\n… 差异较大，仅预览前 512 KiB …".as_bytes());
+        data.truncate(limit as usize);
+        let notice = if full_context {
+            "\n… 差异较大，仅预览前 4 MiB …"
+        } else {
+            "\n… 差异较大，仅预览前 512 KiB …"
+        };
+        data.extend_from_slice(notice.as_bytes());
     } else if !matches!(status.code(), Some(0 | 1)) {
         return Err(String::from_utf8_lossy(&err).trim().to_owned());
     }
@@ -1456,6 +1533,17 @@ pub fn diff_commit_file_with_local(
     file: &ChangedFile,
     use_before: bool,
     explicit_parent: Option<&str>,
+) -> Result<LocalCompareDiff, String> {
+    diff_commit_file_with_local_with_context(root, oids, file, use_before, explicit_parent, false)
+}
+
+pub fn diff_commit_file_with_local_with_context(
+    root: &Path,
+    oids: &[String],
+    file: &ChangedFile,
+    use_before: bool,
+    explicit_parent: Option<&str>,
+    full_context: bool,
 ) -> Result<LocalCompareDiff, String> {
     if oids.is_empty() {
         return Err("未选择提交".into());
@@ -1545,7 +1633,7 @@ pub fn diff_commit_file_with_local(
             status: "M".to_owned(),
             previous_path: None,
         };
-        file_diff_from(&mut cmd, &probe)?
+        file_diff_from_with_context(&mut cmd, &probe, full_context)?
     } else if !left_exists && right_exists {
         run_no_index_diff(
             root,
@@ -1553,6 +1641,7 @@ pub fn diff_commit_file_with_local(
             &abs_local,
             &left_path.display().to_string(),
             &local_path.display().to_string(),
+            full_context,
         )?
     } else {
         // Rename where disk only has the other path: materialize the blob to a secure temp file with 2 MiB cap.
@@ -1576,6 +1665,7 @@ pub fn diff_commit_file_with_local(
             right_arg,
             &left_path.display().to_string(),
             &local_path.display().to_string(),
+            full_context,
         )?
     };
 

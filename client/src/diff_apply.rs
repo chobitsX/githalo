@@ -10,8 +10,8 @@ use std::{
     path::{Component, Path},
 };
 
-/// Truncation sentinel appended by `history.rs` and `staging/patch.rs` when a diff exceeds 512 KiB.
-const TRUNCATED_MARKER: &str = "… 差异较大，仅预览前 512 KiB …";
+/// Truncation sentinel prefix appended by `history.rs` and `staging/patch.rs` when a diff exceeds the preview limit.
+const TRUNCATED_MARKER_PREFIX: &str = "… 差异较大，仅预览前 ";
 
 /// Semantic kind of a contiguous changed block inside a unified diff.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,7 +53,7 @@ pub struct ApplyBlockOutcome {
 
 /// Quick check whether a raw unified diff text supports byte-safe single-block application.
 pub fn is_diff_applicable(raw_diff: &str) -> bool {
-    if raw_diff.trim().is_empty() || raw_diff.contains(TRUNCATED_MARKER) {
+    if raw_diff.trim().is_empty() || raw_diff.contains(TRUNCATED_MARKER_PREFIX) {
         return false;
     }
     let mut file_headers = 0usize;
@@ -722,10 +722,56 @@ mod tests {
             .expect_err("must reject stale content");
         assert!(err.contains("变化"));
 
-        let truncated = format!("{diff}\n{TRUNCATED_MARKER}");
+        let truncated = format!("{diff}\n… 差异较大，仅预览前 512 KiB …");
         assert!(!is_diff_applicable(&truncated));
+        let truncated_full = format!("{diff}\n… 差异较大，仅预览前 4 MiB …");
+        assert!(!is_diff_applicable(&truncated_full));
         assert!(!is_diff_applicable(
             "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
         ));
+    }
+
+    #[test]
+    fn full_context_patch_parses_and_applies_scattered_blocks_accurately() {
+        let diff = concat!(
+            "diff --git a/sample.rs b/sample.rs\n",
+            "--- a/sample.rs\n",
+            "+++ b/sample.rs\n",
+            "@@ -1,8 +1,9 @@\n",
+            " line 1\n",
+            "-line 2 old\n",
+            "+line 2 new\n",
+            " line 3\n",
+            " line 4\n",
+            " line 5\n",
+            "+line 5b added\n",
+            " line 6\n",
+            " line 7\n",
+            " line 8\n",
+        );
+        assert!(is_diff_applicable(diff));
+        let blocks = parse_diff_blocks(diff);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].kind, DiffBlockKind::Modified);
+        assert_eq!(blocks[0].old_offset, 1);
+        assert_eq!(blocks[0].new_offset, 1);
+        assert_eq!(blocks[1].kind, DiffBlockKind::Added);
+        assert_eq!(blocks[1].old_offset, 5);
+        assert_eq!(blocks[1].new_offset, 5);
+
+        let right =
+            "line 1\nline 2 new\nline 3\nline 4\nline 5\nline 5b added\nline 6\nline 7\nline 8\n";
+        let reverted_second = apply_diff_block_to_bytes(right.as_bytes(), diff, 1, false).unwrap();
+        assert_eq!(
+            String::from_utf8(reverted_second).unwrap(),
+            "line 1\nline 2 new\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n"
+        );
+
+        let left = "line 1\nline 2 old\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n";
+        let staged_second = apply_diff_block_to_left_bytes(left.as_bytes(), diff, 1).unwrap();
+        assert_eq!(
+            String::from_utf8(staged_second).unwrap(),
+            "line 1\nline 2 old\nline 3\nline 4\nline 5\nline 5b added\nline 6\nline 7\nline 8\n"
+        );
     }
 }

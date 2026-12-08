@@ -19,11 +19,11 @@ use super::components::*;
 use super::file_icons::file_type_icon;
 use super::file_viewer::reveal_in_file_manager;
 use super::history::{
-    DiffActionTone, DiffBlockActions, DiffBlockKind, ParsedPatch, render_patch_view,
-    render_patch_view_with_actions,
+    DiffActionTone, DiffBlockActions, DiffBlockKind, ExpandOmittedFn, ParsedPatch,
+    render_patch_view_with_options,
 };
 use super::overlay::{Dialog, Overlay, dialog_heading, menu_rule, record_menu_height};
-use super::{Confirm, DesktopView, TextField};
+use super::{Confirm, DesktopView, FullscreenDiffSource, TextField};
 
 const MAX_LOCAL_DIFF_UNDO_STEPS: usize = 20;
 const MAX_LOCAL_DIFF_UNDO_BYTES: usize = 5 * 1024 * 1024;
@@ -109,6 +109,8 @@ pub(super) enum CustomMainTabKind {
         raw_diff: Option<String>,
         diff_applicable: bool,
         local_file_exists: bool,
+        full_context: bool,
+        request_seq: u64,
         patch: Option<Rc<ParsedPatch>>,
         diff_block_idx: usize,
         scroll: UniformListScrollHandle,
@@ -1247,6 +1249,8 @@ impl DesktopView {
                 raw_diff: None,
                 diff_applicable: false,
                 local_file_exists: false,
+                full_context: false,
+                request_seq: 0,
                 patch: None,
                 diff_block_idx: 0,
                 scroll: UniformListScrollHandle::new(),
@@ -1267,8 +1271,142 @@ impl DesktopView {
         self.load_commit_diff_tab_async(id, target, oids, file, parent_oid, cx);
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_compare_revisions_fullscreen_tab(
+        &mut self,
+        target: WorktreeTarget,
+        from_oid: String,
+        to_oid: String,
+        from_label: String,
+        to_label: String,
+        file: ChangedFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = format!(
+            "cmp:{}:{}:{}:{}",
+            target.id.get(),
+            from_oid,
+            to_oid,
+            file.path.display()
+        );
+        if let Some(existing) = self.custom_tabs.tabs.iter().find(|t| t.key == key) {
+            let id = existing.id;
+            self.deactivate_other_main_panes(cx);
+            self.custom_tabs.active_id = Some(id);
+            self.enter_fullscreen_diff(FullscreenDiffSource::CustomTab(id), true, None, window, cx);
+            return;
+        }
+
+        let name = file_name(&file.path);
+        let title = format!("{name} ({from_label}→{to_label})");
+        let tooltip = format!("Diff {} · {from_label} → {to_label}", file.path.display());
+        let left_path = file
+            .previous_path
+            .as_deref()
+            .unwrap_or(&file.path)
+            .display()
+            .to_string();
+        let left_label = format!("{from_label}  {left_path}");
+        let right_label = format!("{to_label}  {}", file.path.display());
+        let badge = format!("{from_label} → {to_label}");
+
+        let id = self.custom_tabs.alloc_id();
+        let tab = CustomMainTab {
+            id,
+            key,
+            title,
+            tooltip,
+            kind: CustomMainTabKind::Diff {
+                path: file.path.clone(),
+                left_label,
+                right_label,
+                badge,
+                loading: true,
+                applying_block: false,
+                error: None,
+                empty_notice: None,
+                raw_diff: None,
+                diff_applicable: false,
+                local_file_exists: false,
+                full_context: true,
+                request_seq: 0,
+                patch: None,
+                diff_block_idx: 0,
+                scroll: UniformListScrollHandle::new(),
+                undo_stack: Vec::new(),
+                source: Box::new(DiffTabSource::CommitFile {
+                    target: target.clone(),
+                    oids: vec![to_oid.clone()],
+                    file: file.clone(),
+                    parent_oid: Some(from_oid.clone()),
+                }),
+            },
+        };
+        self.custom_tabs.push_tab(tab);
+        self.deactivate_other_main_panes(cx);
+        self.custom_tabs.active_id = Some(id);
+        self.load_commit_diff_tab_async(id, target, vec![to_oid], file, Some(from_oid), cx);
+        self.enter_fullscreen_diff(FullscreenDiffSource::CustomTab(id), true, None, window, cx);
+    }
+
+    pub(super) fn custom_diff_tab_full_context(&self, tab_id: u64) -> bool {
+        self.custom_tabs
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| {
+                matches!(
+                    t.kind,
+                    CustomMainTabKind::Diff {
+                        full_context: true,
+                        ..
+                    }
+                )
+            })
+    }
+
+    pub(super) fn set_custom_diff_full_context(
+        &mut self,
+        tab_id: u64,
+        next_full: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let changed = if let Some(tab) = self.custom_tabs.find_mut(tab_id)
+            && let CustomMainTabKind::Diff { full_context, .. } = &mut tab.kind
+            && *full_context != next_full
+        {
+            *full_context = next_full;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.refresh_custom_diff_tab(tab_id, cx);
+        }
+    }
+
+    pub(super) fn scroll_fullscreen_custom_diff_to_line(
+        &mut self,
+        tab_id: u64,
+        target_line: usize,
+    ) {
+        if let Some(tab) = self.custom_tabs.tabs.iter().find(|t| t.id == tab_id)
+            && let CustomMainTabKind::Diff {
+                loading: false,
+                patch: Some(patch),
+                scroll,
+                ..
+            } = &tab.kind
+            && let Some(row) = patch.row_for_new_line(target_line, self.diff_side_by_side, true)
+        {
+            scroll.scroll_to_item(row, ScrollStrategy::Center);
+            self.fullscreen_pending_line = None;
+        }
+    }
+
     fn load_commit_diff_tab_async(
-        &self,
+        &mut self,
         tab_id: u64,
         target: WorktreeTarget,
         oids: Vec<String>,
@@ -1276,6 +1414,20 @@ impl DesktopView {
         parent_oid: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let Some((req, full_context)) = self.custom_tabs.find_mut(tab_id).and_then(|tab| {
+            let CustomMainTabKind::Diff {
+                full_context,
+                request_seq,
+                ..
+            } = &mut tab.kind
+            else {
+                return None;
+            };
+            *request_seq = request_seq.wrapping_add(1);
+            Some((*request_seq, *full_context))
+        }) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             let root = target.root.clone();
             let result = cx
@@ -1284,15 +1436,27 @@ impl DesktopView {
                     if let Some(p_oid) = parent_oid.as_deref()
                         && let Some(oid) = oids.first()
                     {
-                        history::file_diff_to_parent(&root, p_oid, oid, &file)
+                        history::file_diff_to_parent_with_context(
+                            &root,
+                            p_oid,
+                            oid,
+                            &file,
+                            full_context,
+                        )
                     } else {
-                        history::file_diff_for_commits(&root, &oids, &file)
+                        history::file_diff_for_commits_with_context(
+                            &root,
+                            &oids,
+                            &file,
+                            full_context,
+                        )
                     }
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
                 let mut highlight_job = None;
+                let mut matched_request = false;
                 if let Some(tab) = view.custom_tabs.find_mut(tab_id)
                     && let CustomMainTabKind::Diff {
                         path,
@@ -1300,11 +1464,14 @@ impl DesktopView {
                         error,
                         empty_notice,
                         raw_diff,
+                        request_seq,
                         patch,
                         diff_block_idx,
                         ..
                     } = &mut tab.kind
+                    && *request_seq == req
                 {
+                    matched_request = true;
                     *loading = false;
                     *diff_block_idx = 0;
                     match result {
@@ -1335,6 +1502,9 @@ impl DesktopView {
                 }
                 if let Some((rc, job)) = highlight_job {
                     view.schedule_patch_highlight(&rc, job, cx);
+                }
+                if matched_request {
+                    view.apply_pending_fullscreen_scroll(FullscreenDiffSource::CustomTab(tab_id));
                 }
                 cx.notify();
             });
@@ -1416,6 +1586,8 @@ impl DesktopView {
                 raw_diff: None,
                 diff_applicable: false,
                 local_file_exists: false,
+                full_context: false,
+                request_seq: 0,
                 patch: None,
                 diff_block_idx: 0,
                 scroll: UniformListScrollHandle::new(),
@@ -1441,7 +1613,7 @@ impl DesktopView {
 
     #[allow(clippy::too_many_arguments)]
     fn load_local_compare_tab_async(
-        &self,
+        &mut self,
         tab_id: u64,
         target: WorktreeTarget,
         oids: Vec<String>,
@@ -1450,23 +1622,39 @@ impl DesktopView {
         parent_oid: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        let Some((req, full_context)) = self.custom_tabs.find_mut(tab_id).and_then(|tab| {
+            let CustomMainTabKind::Diff {
+                full_context,
+                request_seq,
+                ..
+            } = &mut tab.kind
+            else {
+                return None;
+            };
+            *request_seq = request_seq.wrapping_add(1);
+            Some((*request_seq, *full_context))
+        }) else {
+            return;
+        };
         cx.spawn(async move |this, cx| {
             let root = target.root.clone();
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    history::diff_commit_file_with_local(
+                    history::diff_commit_file_with_local_with_context(
                         &root,
                         &oids,
                         &file,
                         use_before,
                         parent_oid.as_deref(),
+                        full_context,
                     )
                 })
                 .await;
 
             let _ = this.update(cx, |view, cx| {
                 let mut highlight_job = None;
+                let mut matched_request = false;
                 if let Some(tab) = view.custom_tabs.find_mut(tab_id)
                     && let CustomMainTabKind::Diff {
                         path,
@@ -1479,12 +1667,15 @@ impl DesktopView {
                         raw_diff,
                         diff_applicable,
                         local_file_exists,
+                        request_seq,
                         patch,
                         diff_block_idx,
                         source,
                         ..
                     } = &mut tab.kind
+                    && *request_seq == req
                 {
+                    matched_request = true;
                     *loading = false;
                     *applying_block = false;
                     *diff_block_idx = 0;
@@ -1550,6 +1741,9 @@ impl DesktopView {
                 }
                 if let Some((rc, job)) = highlight_job {
                     view.schedule_patch_highlight(&rc, job, cx);
+                }
+                if matched_request {
+                    view.apply_pending_fullscreen_scroll(FullscreenDiffSource::CustomTab(tab_id));
                 }
                 cx.notify();
             });
@@ -2004,6 +2198,7 @@ impl DesktopView {
                 empty_notice,
                 diff_applicable,
                 local_file_exists,
+                full_context,
                 patch,
                 scroll,
                 undo_stack,
@@ -2041,6 +2236,12 @@ impl DesktopView {
                         *local_file_exists,
                     )),
                     DiffTabSource::CommitFile { .. } => None,
+                };
+                let can_full_context = match source.as_ref() {
+                    DiffTabSource::LocalCompare { .. } => true,
+                    DiffTabSource::CommitFile { oids, .. } => {
+                        oids.len() <= 1 || self.workspace.changes_contiguous
+                    }
                 };
                 let can_apply_blocks = local_actions.is_some() && *diff_applicable;
                 let writable = self.daily_can_write();
@@ -2195,6 +2396,16 @@ impl DesktopView {
                             )
                         })
                     })
+                    .child(self.diff_context_toggle(
+                        "custom-diff-context",
+                        *full_context,
+                        can_full_context,
+                        None,
+                        move |view, next, cx| {
+                            view.set_custom_diff_full_context(tab_id, next, cx);
+                        },
+                        cx,
+                    ))
                     .child(
                         command_button(
                             "custom-diff-toggle-mode",
@@ -2216,6 +2427,25 @@ impl DesktopView {
                     )
                     .child(
                         icon_button(
+                            "custom-diff-fullscreen",
+                            Icon::Maximize,
+                            tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
+                        )
+                        .size(px(23.))
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.enter_fullscreen_diff(
+                                    FullscreenDiffSource::CustomTab(tab_id),
+                                    can_full_context,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    )
+                    .child(
+                        icon_button(
                             "custom-diff-close-btn",
                             Icon::Close,
                             tr("关闭标签页", "Close tab"),
@@ -2227,61 +2457,23 @@ impl DesktopView {
                         })),
                     );
 
-                let body: AnyElement = if *loading {
-                    empty(tr("正在计算差异…", "Computing diff…")).into_any_element()
-                } else if let Some(err) = error {
-                    empty(err.clone()).into_any_element()
-                } else if let Some(parsed) = patch.clone() {
-                    if can_apply_blocks {
-                        let weak = cx.entity().downgrade();
-                        let on_apply = Rc::new(
-                            move |block_idx: usize,
-                                  append: bool,
-                                  _window: &mut Window,
-                                  cx: &mut gpui::App| {
-                                let _ = weak.update(cx, |view, cx| {
-                                    view.apply_custom_diff_block(tab_id, block_idx, append, cx);
-                                });
-                            },
-                        );
-                        render_patch_view_with_actions(
-                            "custom-tab-diff-list",
-                            parsed,
-                            self.diff_side_by_side,
-                            scroll,
-                            left_label,
-                            right_label,
-                            Some(DiffBlockActions {
-                                id_prefix: "local-cmp-blk",
-                                disabled: !writable || *applying_block,
-                                left_to_right: Some(on_apply),
-                                left_icon: Icon::DiffApplyRight,
-                                left_tone: DiffActionTone::ApplyToLocal,
-                                left_tooltip: local_compare_apply_tooltip,
-                                right_to_left: None,
-                                right_icon: Icon::DiffApplyLeft,
-                                right_tone: DiffActionTone::Stage,
-                                right_tooltip: empty_diff_tooltip,
-                            }),
-                        )
-                    } else {
-                        render_patch_view(
-                            "custom-tab-diff-list",
-                            parsed,
-                            self.diff_side_by_side,
-                            scroll,
-                            left_label,
-                            right_label,
-                        )
-                    }
-                } else {
-                    empty(
-                        empty_notice
-                            .clone()
-                            .unwrap_or_else(|| tr("没有差异", "No differences").to_owned()),
-                    )
-                    .into_any_element()
-                };
+                let body = self.render_custom_diff_body(
+                    tab_id,
+                    "custom-tab-diff-list",
+                    *loading,
+                    error,
+                    empty_notice,
+                    patch,
+                    *full_context,
+                    can_full_context,
+                    can_apply_blocks,
+                    *applying_block,
+                    writable,
+                    left_label,
+                    right_label,
+                    scroll,
+                    cx,
+                );
 
                 div()
                     .flex()
@@ -2524,6 +2716,373 @@ impl DesktopView {
             scroll.scroll_to_item(visible_row, ScrollStrategy::Center);
             cx.notify();
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_custom_diff_body(
+        &self,
+        tab_id: u64,
+        list_id: &'static str,
+        loading: bool,
+        error: &Option<String>,
+        empty_notice: &Option<String>,
+        patch: &Option<Rc<ParsedPatch>>,
+        full_context: bool,
+        can_full_context: bool,
+        can_apply_blocks: bool,
+        applying_block: bool,
+        writable: bool,
+        left_label: &str,
+        right_label: &str,
+        scroll: &UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if loading && patch.is_none() {
+            empty(tr("正在计算差异…", "Computing diff…")).into_any_element()
+        } else if let Some(err) = error {
+            empty(err.clone()).into_any_element()
+        } else if let Some(parsed) = patch.clone() {
+            let on_expand_omitted: Option<ExpandOmittedFn> = (!full_context).then(|| {
+                let weak = cx.entity().downgrade();
+                Rc::new(
+                    move |line: usize, window: &mut Window, app: &mut gpui::App| {
+                        let _ = weak.update(app, |view, cx| {
+                            view.enter_fullscreen_diff(
+                                FullscreenDiffSource::CustomTab(tab_id),
+                                can_full_context,
+                                Some(line),
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                ) as ExpandOmittedFn
+            });
+            let actions = if can_apply_blocks {
+                let weak = cx.entity().downgrade();
+                let on_apply = Rc::new(
+                    move |block_idx: usize,
+                          append: bool,
+                          _window: &mut Window,
+                          cx: &mut gpui::App| {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.apply_custom_diff_block(tab_id, block_idx, append, cx);
+                        });
+                    },
+                );
+                Some(DiffBlockActions {
+                    id_prefix: "local-cmp-blk",
+                    disabled: !writable || applying_block,
+                    left_to_right: Some(on_apply),
+                    left_icon: Icon::DiffApplyRight,
+                    left_tone: DiffActionTone::ApplyToLocal,
+                    left_tooltip: local_compare_apply_tooltip,
+                    right_to_left: None,
+                    right_icon: Icon::DiffApplyLeft,
+                    right_tone: DiffActionTone::Stage,
+                    right_tooltip: empty_diff_tooltip,
+                })
+            } else {
+                None
+            };
+            render_patch_view_with_options(
+                list_id,
+                parsed,
+                self.diff_side_by_side,
+                scroll,
+                left_label,
+                right_label,
+                actions,
+                on_expand_omitted,
+            )
+        } else if loading {
+            empty(tr("正在计算差异…", "Computing diff…")).into_any_element()
+        } else {
+            empty(
+                empty_notice
+                    .clone()
+                    .unwrap_or_else(|| tr("没有差异", "No differences").to_owned()),
+            )
+            .into_any_element()
+        }
+    }
+
+    pub(super) fn render_fullscreen_custom_diff(&self, tab_id: u64, cx: &mut Context<Self>) -> Div {
+        let Some(tab) = self.custom_tabs.tabs.iter().find(|t| t.id == tab_id) else {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(theme().panel))
+                .child(
+                    self.fullscreen_header_shell()
+                        .child(
+                            self.fullscreen_drag_region()
+                                .child(elide(tr("文件对比", "File Diff")).flex_1().min_w_0()),
+                        )
+                        .child(self.fullscreen_exit_button(cx)),
+                )
+                .child(empty(tr("对比标签页已关闭", "Diff tab is closed")));
+        };
+        let CustomMainTabKind::Diff {
+            path,
+            left_label,
+            right_label,
+            badge,
+            loading,
+            applying_block,
+            error,
+            empty_notice,
+            diff_applicable,
+            local_file_exists,
+            full_context,
+            patch,
+            scroll,
+            undo_stack,
+            source,
+            ..
+        } = &tab.kind
+        else {
+            return div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(rgb(theme().panel))
+                .child(
+                    self.fullscreen_header_shell()
+                        .child(
+                            self.fullscreen_drag_region()
+                                .child(elide(tr("文件对比", "File Diff")).flex_1().min_w_0()),
+                        )
+                        .child(self.fullscreen_exit_button(cx)),
+                )
+                .child(empty(tr("不支持全屏的标签页类型", "Unsupported tab kind")));
+        };
+        let diff_count = patch.as_ref().map_or(0, |p| {
+            if self.diff_side_by_side {
+                p.diff_blocks.len()
+            } else {
+                p.unified_block_rows.len()
+            }
+        });
+        let diff_count_label = (diff_count > 0).then(|| {
+            if is_zh() {
+                format!("{diff_count} 处差异")
+            } else if diff_count == 1 {
+                "1 difference".to_owned()
+            } else {
+                format!("{diff_count} differences")
+            }
+        });
+        let undo_count = undo_stack.len();
+        let local_actions = match source.as_ref() {
+            DiffTabSource::LocalCompare {
+                target,
+                local_path,
+                left_oid,
+                ..
+            } => Some((
+                target.clone(),
+                local_path.clone(),
+                left_oid.clone(),
+                *local_file_exists,
+            )),
+            DiffTabSource::CommitFile { .. } => None,
+        };
+        let can_full_context = match source.as_ref() {
+            DiffTabSource::LocalCompare { .. } => true,
+            DiffTabSource::CommitFile { oids, .. } => {
+                oids.len() <= 1 || self.workspace.changes_contiguous
+            }
+        };
+        let can_apply_blocks = local_actions.is_some() && *diff_applicable;
+        let writable = self.daily_can_write();
+        let refresh_enabled = !*loading && !*applying_block;
+        let undo_enabled = undo_count > 0 && writable && refresh_enabled;
+
+        let header = self
+            .fullscreen_header_shell()
+            .child(
+                command_button("fs-custom-diff-prev", "↑", false, diff_count > 0)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(move |view, _, _, cx| {
+                            view.jump_custom_diff_block(tab_id, -1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                command_button("fs-custom-diff-next", "↓", false, diff_count > 0)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                    .when(diff_count > 0, |btn| {
+                        btn.on_click(cx.listener(move |view, _, _, cx| {
+                            view.jump_custom_diff_block(tab_id, 1, cx);
+                        }))
+                    }),
+            )
+            .child(
+                self.fullscreen_drag_region()
+                    .child(pill(
+                        badge.clone(),
+                        theme().brand_bg,
+                        theme().brand_border,
+                        theme().brand_text,
+                    ))
+                    .child(
+                        elide(path.display().to_string())
+                            .flex_1()
+                            .min_w_0()
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .when(*loading, |bar| {
+                        bar.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle))
+                                .child(tr("加载中…", "Loading…")),
+                        )
+                    })
+                    .when_some(diff_count_label, |bar, lbl| {
+                        bar.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .text_size(px(11.5))
+                                .text_color(rgb(theme().muted))
+                                .child(lbl),
+                        )
+                    }),
+            )
+            .when(undo_count > 0, |bar| {
+                let undo_label = if is_zh() {
+                    format!("撤销 ({undo_count})")
+                } else {
+                    format!("Undo ({undo_count})")
+                };
+                bar.child(
+                    command_button("fs-custom-diff-undo", undo_label, false, undo_enabled)
+                        .h(px(23.))
+                        .tooltip(tooltip(
+                            tr(
+                                "撤销上一次应用到本地文件的差异块",
+                                "Undo last applied diff block on local file",
+                            )
+                            .to_owned(),
+                        ))
+                        .when(undo_enabled, |btn| {
+                            btn.on_click(cx.listener(move |view, _, _, cx| {
+                                view.undo_custom_diff_block(tab_id, cx);
+                            }))
+                        }),
+                )
+            })
+            .child(
+                command_button(
+                    "fs-custom-diff-refresh",
+                    tr("刷新", "Refresh"),
+                    false,
+                    refresh_enabled,
+                )
+                .h(px(23.))
+                .when(refresh_enabled, |btn| {
+                    btn.on_click(cx.listener(move |view, _, _, cx| {
+                        view.refresh_custom_diff_tab(tab_id, cx);
+                    }))
+                }),
+            )
+            .when_some(local_actions, |bar, (target, local_p, left_oid, exists)| {
+                let edit_p = local_p.clone();
+                let restore_t = target.clone();
+                let restore_oid = left_oid.clone();
+                let restore_file = ChangedFile {
+                    path: local_p,
+                    status: "M".to_owned(),
+                    previous_path: None,
+                };
+                bar.when(exists, |b| {
+                    b.child(
+                        command_button(
+                            "fs-custom-diff-edit-local",
+                            tr("编辑本地", "Edit Local"),
+                            false,
+                            true,
+                        )
+                        .h(px(23.))
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.exit_fullscreen_diff(window, cx);
+                                view.custom_tabs.active_id = None;
+                                view.open_project_file_tab(edit_p.clone(), true, window, cx);
+                            },
+                        )),
+                    )
+                })
+                .when_some(restore_oid, |b, oid| {
+                    b.child(
+                        command_button(
+                            "fs-custom-diff-restore-rev",
+                            tr("恢复此版本", "Get Version"),
+                            false,
+                            writable,
+                        )
+                        .h(px(23.))
+                        .when(writable, |btn| {
+                            btn.on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_get_from_revision_dialog(
+                                    restore_t.clone(),
+                                    oid.clone(),
+                                    vec![restore_file.clone()],
+                                    window,
+                                    cx,
+                                );
+                            }))
+                        }),
+                    )
+                })
+            })
+            .child(self.diff_context_toggle(
+                "fs-custom-diff-context",
+                *full_context,
+                can_full_context,
+                None,
+                move |view, next, cx| {
+                    view.set_custom_diff_full_context(tab_id, next, cx);
+                },
+                cx,
+            ))
+            .child(self.diff_mode_toggle("fs-custom-diff-mode", cx))
+            .child(self.fullscreen_exit_button(cx));
+
+        let body = self.render_custom_diff_body(
+            tab_id,
+            "fullscreen-custom-tab-diff-list",
+            *loading,
+            error,
+            empty_notice,
+            patch,
+            *full_context,
+            can_full_context,
+            can_apply_blocks,
+            *applying_block,
+            writable,
+            left_label,
+            right_label,
+            scroll,
+            cx,
+        );
+
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(rgb(theme().panel))
+            .child(header)
+            .child(body)
     }
 
     // -------------------------------------------------------------------------

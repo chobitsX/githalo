@@ -48,6 +48,7 @@ mod worktrees;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -60,12 +61,13 @@ use githalo::i18n::{
 use githalo::project_files;
 use githalo::theme::{self as app_theme, ThemeMode, ThemePreference};
 use githalo::workspace::{
-    Action, AutoFetchConfig, DailyAction, GroupId, Panel, Workspace, WorktreeId, database_path,
+    Action, AutoFetchConfig, DailyAction, GroupId, Panel, StashAction, Workspace, WorktreeId,
+    database_path,
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, Pixels, Role,
+    FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, Pixels, Role, ScrollStrategy,
     UniformListScrollHandle, Window, WindowAppearance, actions, div, prelude::*, px, rems, rgb,
 };
 
@@ -260,6 +262,15 @@ pub fn bind_keys(cx: &mut App) {
     app_menu::set_menus(cx, app_menu::AppMenuState::default());
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FullscreenDiffSource {
+    Commit,
+    Working,
+    Stash,
+    Shelf,
+    CustomTab(u64),
+}
+
 pub struct DesktopView {
     workspace: Workspace,
     focus: FocusHandle,
@@ -337,6 +348,9 @@ pub struct DesktopView {
     pub(super) markdown_show_toc: bool,
     pub(super) commit_diff_expanded: bool,
     pub(super) commit_diff_block_idx: usize,
+    pub(super) fullscreen_diff: Option<FullscreenDiffSource>,
+    pub(super) fullscreen_restore_full_context: Option<bool>,
+    pub(super) fullscreen_pending_line: Option<usize>,
     pub(super) commit_refs_expanded: bool,
     pub(super) multi_commit_details_expanded: bool,
     pub(super) multi_commit_details_height: Pixels,
@@ -590,6 +604,9 @@ impl DesktopView {
             markdown_show_toc: prefs.markdown_show_toc,
             commit_diff_expanded: false,
             commit_diff_block_idx: 0,
+            fullscreen_diff: None,
+            fullscreen_restore_full_context: None,
+            fullscreen_pending_line: None,
             commit_refs_expanded: false,
             multi_commit_details_expanded: false,
             multi_commit_details_height: px(220.),
@@ -943,6 +960,298 @@ impl DesktopView {
             )
     }
 
+    pub(super) fn diff_context_toggle(
+        &self,
+        id: &'static str,
+        full_context: bool,
+        enabled: bool,
+        disabled_tip: Option<&'static str>,
+        on_change: impl Fn(&mut Self, bool, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let on_change = Rc::new(on_change);
+        let on_full = on_change.clone();
+        let on_changes = on_change;
+        let t = theme();
+        let mut group = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(t.border))
+            .bg(rgb(t.chrome))
+            .p(px(1.5))
+            .when(!enabled, |row| row.opacity(0.45));
+        let full_btn = div()
+            .id((id, 0usize))
+            .role(Role::Button)
+            .aria_selected(full_context && enabled)
+            .aria_label(tr("完整代码", "Full File"))
+            .tab_index(0)
+            .h(rems(1.375))
+            .px(px(8.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .text_size(rems(0.75))
+            .bg(rgb(if full_context && enabled {
+                t.brand_bg
+            } else {
+                t.chrome
+            }))
+            .text_color(rgb(if full_context && enabled {
+                t.brand_text
+            } else {
+                t.subtle
+            }))
+            .when(full_context && enabled, |s| {
+                s.font_weight(FontWeight::MEDIUM)
+            })
+            .when(enabled, |btn| {
+                btn.tooltip(tooltip(
+                    tr(
+                        "展示文件完整源码与上下文",
+                        "Show full file contents with complete context",
+                    )
+                    .to_owned(),
+                ))
+                .hover(move |s| s.text_color(rgb(t.text)))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    on_full(view, true, cx);
+                }))
+            })
+            .when(!enabled, |btn| {
+                btn.when_some(disabled_tip, |b, tip| b.tooltip(tooltip(tip.to_owned())))
+            })
+            .child(tr("完整代码", "Full File"));
+        let changes_btn = div()
+            .id((id, 1usize))
+            .role(Role::Button)
+            .aria_selected(!full_context || !enabled)
+            .aria_label(tr("仅看差异", "Changes Only"))
+            .tab_index(0)
+            .h(rems(1.375))
+            .px(px(8.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .text_size(rems(0.75))
+            .bg(rgb(if !full_context || !enabled {
+                t.select_soft
+            } else {
+                t.chrome
+            }))
+            .text_color(rgb(if !full_context || !enabled {
+                t.text
+            } else {
+                t.subtle
+            }))
+            .when(!full_context || !enabled, |s| {
+                s.font_weight(FontWeight::MEDIUM)
+            })
+            .when(enabled, |btn| {
+                btn.tooltip(tooltip(
+                    tr(
+                        "仅展示差异代码块及附近 3 行上下文",
+                        "Show only changed hunks with compact 3-line context",
+                    )
+                    .to_owned(),
+                ))
+                .hover(move |s| s.text_color(rgb(t.text)))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    on_changes(view, false, cx);
+                }))
+            })
+            .child(tr("仅看差异", "Changes"));
+        group = group.child(full_btn).child(changes_btn);
+        group
+    }
+
+    pub(super) fn fullscreen_header_shell(&self) -> Div {
+        div()
+            .h(rems(toolbar::TITLEBAR_HEIGHT))
+            .flex_shrink_0()
+            .pl(px(toolbar::TITLEBAR_LEFT))
+            .pr(px(toolbar::TITLEBAR_RIGHT))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .bg(rgb(theme().chrome))
+            .border_b_1()
+            .border_color(rgb(theme().border))
+    }
+
+    pub(super) fn fullscreen_drag_region(&self) -> Div {
+        div()
+            .flex_1()
+            .h_full()
+            .min_w(px(32.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if cfg!(target_os = "macos") {
+                    if event.click_count == 2 {
+                        window.titlebar_double_click();
+                    } else {
+                        window.start_window_move();
+                    }
+                }
+            })
+    }
+
+    pub(super) fn fullscreen_exit_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let t = theme();
+        div()
+            .id("exit-fullscreen-diff")
+            .role(Role::Button)
+            .aria_label(tr("退出全屏", "Exit Fullscreen"))
+            .tab_index(0)
+            .tooltip(tooltip(
+                tr("退出全屏 (Esc)", "Exit Fullscreen (Esc)").to_owned(),
+            ))
+            .h(px(24.))
+            .px(px(8.))
+            .gap(px(5.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(t.border_strong))
+            .bg(rgb(t.card))
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(t.text))
+            .hover(move |s| s.bg(rgb(t.hover)))
+            .focus_visible(move |s| s.border_color(rgb(t.brand)))
+            .child(icon_sized(Icon::Minimize, t.muted, 13.))
+            .child(tr("退出全屏", "Exit Fullscreen"))
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.exit_fullscreen_diff(window, cx);
+            }))
+    }
+
+    fn source_current_full_context(&self, source: FullscreenDiffSource) -> bool {
+        match source {
+            FullscreenDiffSource::Commit => self.workspace.diff_full_context,
+            FullscreenDiffSource::Working => self.workspace.daily.diff_full_context,
+            FullscreenDiffSource::Stash => self.workspace.stashes.diff_full_context,
+            FullscreenDiffSource::Shelf => false,
+            FullscreenDiffSource::CustomTab(tab_id) => self.custom_diff_tab_full_context(tab_id),
+        }
+    }
+
+    fn set_fullscreen_source_full_context(
+        &mut self,
+        source: FullscreenDiffSource,
+        full_context: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match source {
+            FullscreenDiffSource::Commit => {
+                self.dispatch(Action::SetDiffFullContext(full_context), cx);
+            }
+            FullscreenDiffSource::Working => {
+                self.dispatch(
+                    Action::Daily(DailyAction::SetDiffFullContext(full_context)),
+                    cx,
+                );
+            }
+            FullscreenDiffSource::Stash => {
+                self.dispatch(
+                    Action::Stash(Box::new(StashAction::SetDiffFullContext(full_context))),
+                    cx,
+                );
+            }
+            FullscreenDiffSource::Shelf => {}
+            FullscreenDiffSource::CustomTab(tab_id) => {
+                self.set_custom_diff_full_context(tab_id, full_context, cx);
+            }
+        }
+    }
+
+    pub(super) fn enter_fullscreen_diff(
+        &mut self,
+        source: FullscreenDiffSource,
+        full_context: bool,
+        target_line: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prev_full = self.source_current_full_context(source);
+        if self.fullscreen_diff.is_none() {
+            self.fullscreen_restore_full_context = Some(prev_full);
+        }
+        self.fullscreen_diff = Some(source);
+        self.fullscreen_pending_line = target_line;
+        if prev_full != full_context {
+            self.set_fullscreen_source_full_context(source, full_context, cx);
+        } else {
+            self.apply_pending_fullscreen_scroll(source);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn exit_fullscreen_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.fullscreen_diff.take();
+        let restore = self.fullscreen_restore_full_context.take();
+        self.fullscreen_pending_line = None;
+        if let (Some(src), Some(false)) = (source, restore) {
+            self.set_fullscreen_source_full_context(src, false, cx);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn apply_pending_fullscreen_scroll(&mut self, source: FullscreenDiffSource) {
+        if self.fullscreen_diff != Some(source) {
+            return;
+        }
+        let Some(target_line) = self.fullscreen_pending_line else {
+            return;
+        };
+        match source {
+            FullscreenDiffSource::Commit => {
+                if !self.workspace.diff_loading
+                    && let Some(patch) = self.history_details.patch_ref()
+                    && let Some(row) =
+                        patch.row_for_new_line(target_line, self.diff_side_by_side, true)
+                {
+                    self.diff_scroll.scroll_to_item(row, ScrollStrategy::Center);
+                    self.fullscreen_pending_line = None;
+                }
+            }
+            FullscreenDiffSource::Working => {
+                self.scroll_fullscreen_working_diff_to_line(target_line);
+            }
+            FullscreenDiffSource::Stash => {
+                self.scroll_fullscreen_stash_diff_to_line(target_line);
+            }
+            FullscreenDiffSource::Shelf => {
+                self.scroll_fullscreen_shelf_diff_to_line(target_line);
+            }
+            FullscreenDiffSource::CustomTab(tab_id) => {
+                self.scroll_fullscreen_custom_diff_to_line(tab_id, target_line);
+            }
+        }
+    }
+
+    fn render_fullscreen_diff(&self, source: FullscreenDiffSource, cx: &mut Context<Self>) -> Div {
+        match source {
+            FullscreenDiffSource::Commit => self.render_fullscreen_commit_diff(cx),
+            FullscreenDiffSource::Working => self.render_fullscreen_working_diff(cx),
+            FullscreenDiffSource::Stash => self.render_fullscreen_stash_diff(cx),
+            FullscreenDiffSource::Shelf => self.render_fullscreen_shelf_diff(cx),
+            FullscreenDiffSource::CustomTab(tab_id) => {
+                self.render_fullscreen_custom_diff(tab_id, cx)
+            }
+        }
+    }
+
     pub(super) fn set_theme(
         &mut self,
         pref: ThemePreference,
@@ -1197,6 +1506,7 @@ impl DesktopView {
             self.diff_scroll = UniformListScrollHandle::new();
             self.commit_diff_block_idx = 0;
         }
+        self.apply_pending_fullscreen_scroll(FullscreenDiffSource::Commit);
     }
 
     fn select_repo(
@@ -1231,6 +1541,9 @@ impl DesktopView {
         let previous = self.workspace.selected;
         if previous != Some(id) {
             self.commit_diff_expanded = false;
+            self.fullscreen_diff = None;
+            self.fullscreen_restore_full_context = None;
+            self.fullscreen_pending_line = None;
             self.pending_open_new_branch = false;
             self.pending_open_stash_save = false;
             self.custom_tabs.clear();
@@ -1296,6 +1609,9 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         self.commit_diff_expanded = false;
+        self.fullscreen_diff = None;
+        self.fullscreen_restore_full_context = None;
+        self.fullscreen_pending_line = None;
         self.pending_open_new_branch = false;
         self.pending_open_stash_save = false;
         self.custom_tabs.clear();
@@ -2683,6 +2999,8 @@ impl Render for DesktopView {
                     if !view.cancel_admin_removal(cx) {
                         view.close_overlay(window, cx);
                     }
+                } else if view.fullscreen_diff.is_some() {
+                    view.exit_fullscreen_diff(window, cx);
                 } else if view.compact_history_details
                     && !view.task_workspace_active
                     && view.workspace.active_project_file.is_none()
@@ -2791,7 +3109,8 @@ impl Render for DesktopView {
                     view.toggle_markdown_preview(window, cx);
                 }
             }));
-        self.attach_menu_actions(root, cx)
+        let root = self
+            .attach_menu_actions(root, cx)
             .on_mouse_move(
                 cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
                     if let Some((origin, width)) = view.sidebar_drag {
@@ -2873,28 +3192,32 @@ impl Render for DesktopView {
                     }
                     view.file_viewer_ui.markdown_split_drag = None;
                 }),
-            )
-            .child(self.titlebar(cx))
-            .children(self.remote_progress_banner())
-            .child(if self.workspace.ready && self.workspace.repos.is_empty() {
-                self.first_workspace(cx).into_any_element()
-            } else {
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(rgb(theme().border))
-                    .child(self.rail(cx))
-                    .when(self.sidebar_visible, |this| {
-                        this.child(self.sidebar(sidebar_width, viewport_height, cx))
-                            .child(self.sash(sidebar_width, cx))
-                    })
-                    .child(self.history(available, viewport_height, cx))
-                    .into_any_element()
-            })
-            .child(self.status_bar(cx))
-            .children(self.render_overlay(window, cx))
+            );
+        let root = if let Some(source) = self.fullscreen_diff {
+            root.child(self.render_fullscreen_diff(source, cx))
+        } else {
+            root.child(self.titlebar(cx))
+                .children(self.remote_progress_banner())
+                .child(if self.workspace.ready && self.workspace.repos.is_empty() {
+                    self.first_workspace(cx).into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .border_t_1()
+                        .border_color(rgb(theme().border))
+                        .child(self.rail(cx))
+                        .when(self.sidebar_visible, |this| {
+                            this.child(self.sidebar(sidebar_width, viewport_height, cx))
+                                .child(self.sash(sidebar_width, cx))
+                        })
+                        .child(self.history(available, viewport_height, cx))
+                        .into_any_element()
+                })
+                .child(self.status_bar(cx))
+        };
+        root.children(self.render_overlay(window, cx))
     }
 }
 

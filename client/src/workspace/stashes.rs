@@ -18,6 +18,7 @@ pub enum StashAction {
         file: StashFile,
     },
     CloseDiff,
+    SetDiffFullContext(bool),
     Save {
         snapshot: Arc<StashSnapshot>,
         options: StashSaveOptions,
@@ -40,6 +41,7 @@ pub struct StashState {
     pub files: Vec<StashFile>,
     pub selected_file: Option<StashFile>,
     pub diff: Option<Arc<str>>,
+    pub diff_full_context: bool,
     pub loading: bool,
     pub files_loading: bool,
     pub diff_loading: bool,
@@ -160,15 +162,20 @@ impl Workspace {
         {
             return;
         }
-        self.close_stash_diff();
-        self.stashes.selected_file = Some(file.clone());
+        let same_target = self.stashes.selected_file.as_ref() == Some(&file);
+        self.stashes.diff_request = self.next_id();
         self.stashes.diff_loading = true;
+        self.stashes.selected_file = Some(file.clone());
+        if !same_target {
+            self.stashes.diff = None;
+        }
         self.stashes.error = None;
+        let full_context = self.stashes.diff_full_context;
         let request = self.stashes.diff_request;
         self.runtime.detail.run(move || {
             Event::Stash(Box::new(StashEvent::Diff(
                 request,
-                stash::diff(&target, &entry, &file),
+                stash::diff_with_context(&target, &entry, &file, full_context),
             )))
         });
     }
@@ -177,6 +184,17 @@ impl Workspace {
         match action {
             StashAction::Reload => self.load_stashes(),
             StashAction::CloseDiff => self.close_stash_diff(),
+            StashAction::SetDiffFullContext(full) => {
+                if self.stashes.diff_full_context != full {
+                    self.stashes.diff_full_context = full;
+                    if let (Some(entry), Some(file)) = (
+                        self.stashes.selected.clone(),
+                        self.stashes.selected_file.clone(),
+                    ) {
+                        self.open_stash_file(entry, file);
+                    }
+                }
+            }
             StashAction::SelectEntry { snapshot, entry } => {
                 if self.current_stash_snapshot(&snapshot) && snapshot.entries().contains(&entry) {
                     self.read_stash_files(Some(entry), false);

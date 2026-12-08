@@ -465,3 +465,113 @@ fn containing_refs_lists_head_local_branches_and_tags_for_a_commit() {
     assert_eq!(tip_refs[0].name, "release/31.41");
     assert_eq!(tip_refs[0].kind, CommitRefKind::Head);
 }
+
+#[test]
+fn full_context_diff_returns_entire_file_and_supports_staging_single_block() {
+    use githalo::staging::{self, DiffSide};
+    use githalo::worktree::{WorktreeId, WorktreeTarget};
+
+    let directory = tempdir().unwrap();
+    let root = directory.path().join("full-context-repo");
+    fs::create_dir_all(&root).unwrap();
+    run_git(&root, &["init", "-b", "main"]);
+    run_git(&root, &["config", "user.name", "Tester"]);
+    run_git(&root, &["config", "user.email", "tester@example.com"]);
+
+    let base_lines: Vec<String> = (1..=30).map(|i| format!("line {i:02}")).collect();
+    fs::write(root.join("big.txt"), format!("{}\n", base_lines.join("\n"))).unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-m", "base 30 lines"]);
+
+    let mut commit_lines = base_lines.clone();
+    commit_lines[3] = "line 04 commit-edit".to_owned();
+    commit_lines[25] = "line 26 commit-edit".to_owned();
+    fs::write(
+        root.join("big.txt"),
+        format!("{}\n", commit_lines.join("\n")),
+    )
+    .unwrap();
+    run_git(&root, &["add", "."]);
+    run_git(&root, &["commit", "-m", "two distant edits"]);
+    let head_oid = run_git(&root, &["rev-parse", "HEAD"]);
+    let file = ChangedFile {
+        path: PathBuf::from("big.txt"),
+        status: "M".to_owned(),
+        previous_path: None,
+    };
+
+    let compact = history::file_diff_for_commits_with_context(
+        &root,
+        std::slice::from_ref(&head_oid),
+        &file,
+        false,
+    )
+    .unwrap();
+    assert!(!compact.contains(" line 15"));
+    assert_eq!(compact.lines().filter(|l| l.starts_with("@@ ")).count(), 2);
+
+    let full =
+        history::file_diff_for_commits_with_context(&root, &[head_oid], &file, true).unwrap();
+    assert!(full.contains(" line 01"));
+    assert!(full.contains(" line 15"));
+    assert!(full.contains(" line 30"));
+    assert_eq!(full.lines().filter(|l| l.starts_with("@@ ")).count(), 1);
+
+    // 工作区再做两处分散修改，校验全上下文获取和按块暂存并发确认（confirm_diff）
+    let mut work_lines = commit_lines;
+    work_lines[1] = "line 02 work-edit".to_owned();
+    work_lines[27] = "line 28 work-edit".to_owned();
+    fs::write(root.join("big.txt"), format!("{}\n", work_lines.join("\n"))).unwrap();
+
+    let target = WorktreeTarget {
+        id: WorktreeId::new(1).unwrap(),
+        root: root.canonicalize().unwrap(),
+        path_revision: 1,
+    };
+    let snap = staging::changes(&target).unwrap();
+    let work_file = snap
+        .unstaged
+        .iter()
+        .find(|f| f.path == Path::new("big.txt"))
+        .unwrap()
+        .clone();
+
+    let compact_work =
+        staging::diff_with_context(&snap, DiffSide::Unstaged, &work_file, false).unwrap();
+    assert!(!compact_work.full_context);
+    assert!(!compact_work.text.contains(" line 15"));
+
+    let full_work =
+        staging::diff_with_context(&snap, DiffSide::Unstaged, &work_file, true).unwrap();
+    assert!(full_work.full_context);
+    assert!(full_work.text.contains(" line 01"));
+    assert!(full_work.text.contains(" line 15"));
+    assert!(full_work.text.contains(" line 30"));
+
+    // 仅暂存第 2 个修改块（line 28），confirm_diff 须正常识别 full_context 并精准写入暂存区
+    staging::apply_diff_block_to_index(&target, &full_work, 1, false).unwrap();
+
+    let after = staging::changes(&target).unwrap();
+    let staged_entry = after
+        .staged
+        .iter()
+        .find(|f| f.path == Path::new("big.txt"))
+        .expect("line 28 staged")
+        .clone();
+    let unstaged_entry = after
+        .unstaged
+        .iter()
+        .find(|f| f.path == Path::new("big.txt"))
+        .expect("line 02 remains unstaged")
+        .clone();
+
+    let staged_diff =
+        staging::diff_with_context(&after, DiffSide::Staged, &staged_entry, false).unwrap();
+    assert!(staged_diff.text.contains("+line 28 work-edit"));
+    assert!(!staged_diff.text.contains("+line 02 work-edit"));
+
+    let remaining_unstaged =
+        staging::diff_with_context(&after, DiffSide::Unstaged, &unstaged_entry, false).unwrap();
+    assert!(remaining_unstaged.text.contains("+line 02 work-edit"));
+    assert!(!remaining_unstaged.text.contains("+line 28 work-edit"));
+}

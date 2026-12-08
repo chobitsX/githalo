@@ -17,7 +17,7 @@ use syntect::util::LinesWithEndings;
 /// Cap full-file syntax highlighting at 8,000 lines so huge logs/dumps stay instant.
 const MAX_HIGHLIGHT_LINES: usize = 8_000;
 /// Cap per-stream diff highlighting lines so massive patches stay responsive.
-const MAX_DIFF_HIGHLIGHT_LINES: usize = 3_000;
+const MAX_DIFF_HIGHLIGHT_LINES: usize = 5_000;
 /// Cap per-line tokenizing at 4 KiB so minified single-line bundles never stall regex engines.
 const MAX_LINE_BYTES: usize = 4_096;
 /// Reset `syntect`'s parser when scope nesting exceeds this depth; `syntect` 5.3 can enter

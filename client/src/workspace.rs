@@ -223,6 +223,7 @@ pub enum Action {
         path: PathBuf,
     },
     CloseDiff,
+    SetDiffFullContext(bool),
     ToggleDir(PathBuf),
     ExpandProjectDir(PathBuf),
     ReloadProjectTree,
@@ -421,6 +422,7 @@ pub struct Workspace {
     pub selected_file: Option<PathBuf>,
     pub selected_file_parent: Option<String>,
     pub diff: Option<String>,
+    pub diff_full_context: bool,
     pub tree: Vec<ProjectEntry>,
     pub tree_version: u64,
     pub project_git_status: BTreeMap<PathBuf, FileGitStatus>,
@@ -529,6 +531,7 @@ impl Workspace {
                 selected_file: None,
                 selected_file_parent: None,
                 diff: None,
+                diff_full_context: false,
                 tree: vec![],
                 tree_version: 0,
                 project_git_status: BTreeMap::new(),
@@ -1283,6 +1286,18 @@ impl Workspace {
                 self.select_parent_file(&parent_oid, &path);
             }
             Action::CloseDiff => self.close_diff(),
+            Action::SetDiffFullContext(full) => {
+                if self.diff_full_context != full {
+                    self.diff_full_context = full;
+                    if let Some(path) = self.selected_file.clone() {
+                        if let Some(parent_oid) = self.selected_file_parent.clone() {
+                            self.select_parent_file(&parent_oid, &path);
+                        } else {
+                            self.select_file(&path);
+                        }
+                    }
+                }
+            }
             Action::ToggleDir(path) => self.toggle_dir(&path),
             Action::ExpandProjectDir(path) => self.expand_project_dir(&path),
             Action::ReloadProjectTree => self.reload_tree(),
