@@ -1,5 +1,6 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 use githalo::git;
@@ -2552,19 +2553,7 @@ fn open_in_terminal(dir: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let clean = githalo::platform::shell_path(dir);
-        Command::new("cmd")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["/C", "start", "", "cmd", "/K", "cd", "/d"])
-            .arg(&clean)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("Failed to launch terminal ({e})"))
+        githalo::platform::open_terminal(dir)
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {

@@ -9,6 +9,78 @@ use githalo::{
 };
 
 #[test]
+fn custom_git_routes_windows_paths_and_child_repositories_without_affecting_siblings() {
+    use githalo::git_env::{
+        effective_override_for, probe_git_executable, resolve_git_executable,
+        set_test_repo_override,
+    };
+    use githalo::worktree::SyncStatus;
+
+    struct OverrideGuard(std::path::PathBuf);
+    impl Drop for OverrideGuard {
+        fn drop(&mut self) {
+            set_test_repo_override(&self.0, None);
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let parent =
+        repo_admin::init_repository(&temp.path().join("研发 & repo"), Some("main")).unwrap();
+    let child = repo_admin::init_repository(&parent.join("child"), Some("main")).unwrap();
+    let sibling =
+        repo_admin::init_repository(&temp.path().join("研发 & repo2"), Some("main")).unwrap();
+    let target = |root: &Path| WorktreeTarget {
+        id: WorktreeId::new(1).unwrap(),
+        root: root.to_owned(),
+        path_revision: 1,
+    };
+    let _guard = OverrideGuard(parent.clone());
+
+    // A broken explicit Git must fail for this repository and its children,
+    // instead of silently falling back to the Git on PATH.
+    set_test_repo_override(&parent, Some(&temp.path().join("missing/git.exe")));
+    for root in [&parent, &child] {
+        let snapshot = githalo::git::read_sync(&target(root));
+        assert!(
+            matches!(
+                snapshot.status,
+                SyncStatus::WorktreeUnavailable { .. } | SyncStatus::ReadFailed { .. }
+            ),
+            "a missing configured Git unexpectedly succeeded: {:?}",
+            snapshot.status
+        );
+    }
+    assert!(matches!(
+        githalo::git::read_sync(&target(&sibling)).status,
+        SyncStatus::UnbornBranch { .. }
+    ));
+
+    let real_git = probe_git_executable("").unwrap().executable;
+    let resolved = resolve_git_executable(real_git.parent().unwrap().to_str().unwrap())
+        .unwrap()
+        .unwrap();
+    set_test_repo_override(&parent, Some(&resolved));
+    assert!(!effective_override_for(&parent).unwrap().inherited);
+    assert!(effective_override_for(&child).unwrap().inherited);
+    assert!(effective_override_for(&sibling).is_none());
+    for root in [&parent, &child] {
+        let differently_cased = std::path::PathBuf::from(root.to_str().unwrap().to_uppercase());
+        assert_eq!(
+            effective_override_for(&differently_cased),
+            effective_override_for(root)
+        );
+        // WorktreeTarget requires a canonical root; casing aliases are accepted
+        // by routing, while repository identity checks retain their exact root.
+        let snapshot = githalo::git::read_sync(&target(root));
+        assert!(
+            matches!(snapshot.status, SyncStatus::UnbornBranch { .. }),
+            "custom Git failed for {root:?}: {:?}",
+            snapshot.status
+        );
+    }
+}
+
+#[test]
 fn long_unicode_file_stages_crlf_and_preserves_working_bytes() {
     let temp = tempfile::tempdir().unwrap();
     let location = temp.path().join("研发 & O'Brien [工作树]");
