@@ -7,6 +7,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use githalo::code_style;
+use githalo::history::{
+    format_commit_detail_time, format_commit_exact_datetime, format_commit_time,
+};
 use githalo::i18n::{CommitDetailsPosition, DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT, is_zh, tr};
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::workspace::{
@@ -37,6 +40,10 @@ enum SummaryMode {
     Standard,
     Fill,
 }
+
+const LOG_SHOW_DATE_MIN_WIDTH: f32 = 440.;
+const LOG_SHOW_AUTHOR_MIN_WIDTH: f32 = 620.;
+const LOG_DATE_COL_REMS: f32 = 7.25;
 
 impl DesktopView {
     pub(super) fn history(
@@ -969,7 +976,7 @@ impl DesktopView {
                         .child(tr("图谱", "Graph")),
                 )
                 .child(div().flex_1().min_w_0().child(tr("提交说明", "Subject")))
-                .when(width >= px(590.), |r| {
+                .when(width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH), |r| {
                     r.child(
                         div()
                             .w(px(118.))
@@ -977,11 +984,12 @@ impl DesktopView {
                             .child(tr("作者", "Author")),
                     )
                 })
-                .when(width >= px(410.), |r| {
+                .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |r| {
                     r.child(
                         div()
-                            .w(px(78.))
+                            .w(rems(LOG_DATE_COL_REMS))
                             .flex_shrink_0()
+                            .whitespace_nowrap()
                             .text_align(TextAlign::Right)
                             .child(tr("时间", "When")),
                     )
@@ -1017,7 +1025,7 @@ impl DesktopView {
             }
         } else {
             let view = cx.weak_entity();
-            let today_days = current_epoch_days();
+            let now = chrono::Local::now();
             uniform_list("commit-list", count, move |range, window, cx| {
                 let Some(entity) = view.upgrade() else {
                     return Vec::new();
@@ -1046,7 +1054,7 @@ impl DesktopView {
                                     "{}，{}，{}",
                                     subject(commit),
                                     commit.author,
-                                    commit.date
+                                    format_commit_exact_datetime(commit)
                                 ))
                                 .aria_selected(selected)
                                 .tab_index(0)
@@ -1063,7 +1071,7 @@ impl DesktopView {
                                 })
                                 .focus_visible(|s| s.bg(rgb(theme().active)))
                                 .child(graph::cell(graph_row, graph_width, natural_width))
-                                .child(commit_columns(commit, width, today_days))
+                                .child(commit_columns(commit, source, width, &now))
                                 .on_click(window.listener_for(
                                     &entity,
                                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -1700,7 +1708,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let count = commits.len();
-        let today_days = current_epoch_days();
+        let now = chrono::Local::now();
         let owned_commits: Rc<Vec<Commit>> =
             Rc::new(commits.iter().map(|c| (*c).clone()).collect());
         let weak_view = cx.weak_entity();
@@ -1715,12 +1723,7 @@ impl DesktopView {
                     let copy_oid = commit.oid.clone();
                     let focus_oid = commit.oid.clone();
                     let short = short_oid(&oid).to_owned();
-                    let rel = format_relative_date(&commit.date, today_days);
-                    let date_display = if rel != commit.date {
-                        format!("{} · {rel}", commit.date)
-                    } else {
-                        commit.date.clone()
-                    };
+                    let date_display = format_commit_time(commit, &now);
                     Some(
                         div()
                             .id(("multi-commit-card", idx))
@@ -2199,12 +2202,7 @@ impl DesktopView {
             .join("  ");
         let can_pick = self.can_start_cherry_pick();
         let writable = self.daily_can_write();
-        let rel_date = format_relative_date(&commit.date, current_epoch_days());
-        let date_display = if rel_date != commit.date {
-            format!("{} · {rel_date}", commit.date)
-        } else {
-            commit.date.clone()
-        };
+        let date_display = format_commit_detail_time(commit, &chrono::Local::now());
 
         let meta = |name: &'static str, value: AnyElement| {
             div()
@@ -3493,13 +3491,17 @@ fn log_entry() -> Div {
         .gap(px(8.))
 }
 
-fn commit_columns(commit: &Commit, width: Pixels, today_days: Option<i64>) -> impl IntoElement {
+fn commit_columns(
+    commit: &Commit,
+    row_id: usize,
+    width: Pixels,
+    now: &chrono::DateTime<chrono::Local>,
+) -> impl IntoElement {
     let max_refs = usize::from(width >= px(445.));
     let extra_refs = commit.refs.len().saturating_sub(max_refs);
     let subj_view = render_styled_subject(subject(commit));
-    let rel = today_days
-        .map(|today| format_relative_date(&commit.date, Some(today)))
-        .unwrap_or_else(|| commit.date.clone());
+    let time_label = format_commit_time(commit, now);
+    let exact_time = format_commit_exact_datetime(commit);
 
     div()
         .flex()
@@ -3533,7 +3535,7 @@ fn commit_columns(commit: &Commit, width: Pixels, today_days: Option<i64>) -> im
                     })
                 }),
         )
-        .when(width >= px(590.), |row| {
+        .when(width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH), |row| {
             row.child(
                 div()
                     .w(px(118.))
@@ -3551,15 +3553,18 @@ fn commit_columns(commit: &Commit, width: Pixels, today_days: Option<i64>) -> im
                     ),
             )
         })
-        .when(width >= px(410.), |row| {
+        .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |row| {
             row.child(
                 div()
-                    .w(px(78.))
+                    .id(("commit-time", row_id))
+                    .w(rems(LOG_DATE_COL_REMS))
                     .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_align(TextAlign::Right)
                     .text_size(rems(0.74))
                     .text_color(rgb(theme().subtle))
-                    .child(rel),
+                    .tooltip(tooltip(exact_time))
+                    .child(time_label),
             )
         })
 }
@@ -3648,54 +3653,6 @@ fn extract_initials(author: &str) -> String {
         }
         (Some(a), _) => a.to_string(),
         (None, _) => "?".to_owned(),
-    }
-}
-
-fn current_epoch_days() -> Option<i64> {
-    let local = chrono::Local::now().date_naive();
-    Some(
-        local
-            .signed_duration_since(chrono::NaiveDate::from_ymd_opt(1970, 1, 1)?)
-            .num_days(),
-    )
-}
-
-fn parse_ymd_days(ymd: &str) -> Option<i64> {
-    let mut it = ymd.trim().split('-');
-    let y: i64 = it.next()?.parse().ok()?;
-    let m: i64 = it.next()?.parse().ok()?;
-    let d: i64 = it.next()?.parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    // Howard Hinnant's civil-from-days inverse
-    let y_adj = y - i64::from(m <= 2);
-    let era = y_adj.div_euclid(400);
-    let yoe = y_adj - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + doe - 719_468)
-}
-
-fn format_relative_date(date: &str, today_days: Option<i64>) -> String {
-    let (Some(today), Some(commit_day)) = (today_days, parse_ymd_days(date)) else {
-        return date.to_owned();
-    };
-    let diff = today - commit_day;
-    if diff < 0 {
-        date.to_owned()
-    } else if diff == 0 {
-        tr("今天", "Today").to_owned()
-    } else if diff == 1 {
-        tr("昨天", "Yesterday").to_owned()
-    } else if diff < 7 {
-        if is_zh() {
-            format!("{diff} 天前")
-        } else {
-            format!("{diff}d ago")
-        }
-    } else {
-        date.to_owned()
     }
 }
 

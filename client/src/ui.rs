@@ -706,6 +706,7 @@ impl DesktopView {
         view.refresh_app_menus(cx);
         view.schedule_auto_update_check(cx);
         view.restart_auto_fetch_loop(cx);
+        view.start_relative_time_ticker(cx);
         view
     }
 
@@ -837,6 +838,40 @@ impl DesktopView {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;
+            }
+        })
+        .detach();
+    }
+
+    fn start_relative_time_ticker(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |view, cx| {
+            let mut last_date = chrono::Local::now().date_naive();
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(60))
+                    .await;
+                let keep_going = view
+                    .update(cx, |view, cx| {
+                        if !view.window_active {
+                            return;
+                        }
+                        let now = chrono::Local::now();
+                        let today = now.date_naive();
+                        let crossed_midnight = today != last_date;
+                        last_date = today;
+                        let has_recent_minute_commit =
+                            view.workspace.commits.iter().take(32).any(|c| {
+                                c.timestamp
+                                    .is_some_and(|ts| (0..3720).contains(&(now.timestamp() - ts)))
+                            });
+                        if crossed_midnight || has_recent_minute_commit {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
             }
         })
         .detach();

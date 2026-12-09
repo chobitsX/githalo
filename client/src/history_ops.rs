@@ -856,7 +856,7 @@ impl Checkout {
                 "--no-show-signature",
                 "--no-color",
                 "-z",
-                "--format=%H%x00%P%x00%an%x00%as%x00%s",
+                crate::history::COMMIT_LOG_FORMAT,
                 oid,
                 "--",
             ]),
@@ -878,6 +878,7 @@ impl Checkout {
         let parents = next()?.split_whitespace().map(String::from).collect();
         let author = next()?;
         let date = next()?;
+        let timestamp = next()?.trim().parse::<i64>().ok();
         let subject = next()?;
         Ok(Commit {
             oid: resolved_oid,
@@ -885,6 +886,7 @@ impl Checkout {
             subject,
             author,
             date,
+            timestamp,
             refs: Vec::new(),
         })
     }

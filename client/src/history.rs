@@ -13,6 +13,8 @@ pub const RECENT_LIMIT: usize = 200;
 const PATCH_LIMIT: u64 = 512 * 1024;
 /// 完整上下文文件对比（`--unified=999999`）的单次最大预览字节上限，防止巨型压缩文件耗尽内存或阻塞。
 pub const FULL_FILE_PATCH_LIMIT: u64 = 4 * 1024 * 1024;
+/// 统一 `git log` 输出格式：OID / 父节点 / 作者 / 短日期（搜索兼容） / 作者 Unix 时间戳 / 标题。
+pub const COMMIT_LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%s";
 
 /// Diff 查询参数（完整上下文与忽略空白变更）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -42,7 +44,172 @@ pub struct Commit {
     pub subject: String,
     pub author: String,
     pub date: String,
+    /// 提交作者 Unix 时间戳（秒，来自 Git `%at`；缺省时回退到 `date`）。
+    pub timestamp: Option<i64>,
     pub refs: Vec<CommitRef>,
+}
+
+fn format_fallback_relative_label(
+    fallback_date: &str,
+    today: chrono::NaiveDate,
+    zh: bool,
+) -> Option<String> {
+    let commit_date = chrono::NaiveDate::parse_from_str(fallback_date.trim(), "%Y-%m-%d").ok()?;
+    let diff = today.signed_duration_since(commit_date).num_days();
+    if diff == 0 {
+        Some(if zh { "今天" } else { "Today" }.to_owned())
+    } else if diff == 1 {
+        Some(if zh { "昨天" } else { "Yesterday" }.to_owned())
+    } else if (2..7).contains(&diff) {
+        Some(if zh {
+            format!("{diff} 天前")
+        } else {
+            format!("{diff}d ago")
+        })
+    } else {
+        None
+    }
+}
+
+fn format_minutes_ago(mins: i64, zh: bool) -> String {
+    if zh {
+        format!("{mins} 分钟前")
+    } else if mins == 1 {
+        "1 minute ago".to_owned()
+    } else {
+        format!("{mins} minutes ago")
+    }
+}
+
+/// 根据给定当前时间与语言，将提交时间戳格式化为分档精细时间文本：
+/// `刚刚` / `N 分钟前` / `今天 HH:MM` / `昨天 HH:MM` / `YYYY-MM-DD HH:MM`。
+pub fn format_commit_time_with_now<Tz: chrono::TimeZone>(
+    timestamp: Option<i64>,
+    fallback_date: &str,
+    now: &chrono::DateTime<Tz>,
+    zh: bool,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if let Some(ts) = timestamp
+        && let Some(utc) = chrono::DateTime::from_timestamp(ts, 0)
+    {
+        let dt = utc.with_timezone(&now.timezone());
+        let elapsed_secs = now.timestamp() - ts;
+        let day_diff = now
+            .date_naive()
+            .signed_duration_since(dt.date_naive())
+            .num_days();
+        if (0..60).contains(&elapsed_secs) {
+            return if zh { "刚刚" } else { "Just now" }.to_owned();
+        } else if (60..3600).contains(&elapsed_secs) {
+            return format_minutes_ago(elapsed_secs / 60, zh);
+        } else if elapsed_secs >= 3600 && day_diff == 0 {
+            return if zh {
+                format!("今天 {}", dt.format("%H:%M"))
+            } else {
+                format!("Today {}", dt.format("%H:%M"))
+            };
+        } else if elapsed_secs >= 3600 && day_diff == 1 {
+            return if zh {
+                format!("昨天 {}", dt.format("%H:%M"))
+            } else {
+                format!("Yesterday {}", dt.format("%H:%M"))
+            };
+        } else {
+            return dt.format("%Y-%m-%d %H:%M").to_string();
+        }
+    }
+    format_fallback_relative_label(fallback_date, now.date_naive(), zh)
+        .unwrap_or_else(|| fallback_date.to_owned())
+}
+
+/// 使用当前界面语言与本地时区格式化提交的列表显示时间。
+pub fn format_commit_time(commit: &Commit, now: &chrono::DateTime<chrono::Local>) -> String {
+    format_commit_time_with_now(commit.timestamp, &commit.date, now, crate::i18n::is_zh())
+}
+
+/// 在指定时区下格式化完整秒级日期时间（`YYYY-MM-DD HH:MM:SS`），用于悬停提示与无障碍文本。
+pub fn format_commit_exact_datetime_with_tz<Tz: chrono::TimeZone>(
+    timestamp: Option<i64>,
+    fallback_date: &str,
+    tz: &Tz,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if let Some(ts) = timestamp
+        && let Some(utc) = chrono::DateTime::from_timestamp(ts, 0)
+    {
+        return utc
+            .with_timezone(tz)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+    }
+    fallback_date.to_owned()
+}
+
+/// 使用本地时区格式化提交的完整秒级日期时间。
+pub fn format_commit_exact_datetime(commit: &Commit) -> String {
+    format_commit_exact_datetime_with_tz(commit.timestamp, &commit.date, &chrono::Local)
+}
+
+/// 格式化为紧凑的日期时间（`YYYY-MM-DD HH:MM`），适合弹窗/下拉历史条目。
+pub fn format_commit_short_datetime(commit: &Commit) -> String {
+    if let Some(ts) = commit.timestamp
+        && let Some(utc) = chrono::DateTime::from_timestamp(ts, 0)
+    {
+        return utc
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+    }
+    commit.date.clone()
+}
+
+/// 格式化提交详情面板中的完整时间（完整秒级时间配简洁相对标签，不重复时分）。
+pub fn format_commit_detail_time_with_now<Tz: chrono::TimeZone>(
+    timestamp: Option<i64>,
+    fallback_date: &str,
+    now: &chrono::DateTime<Tz>,
+    zh: bool,
+) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    if let Some(ts) = timestamp
+        && let Some(utc) = chrono::DateTime::from_timestamp(ts, 0)
+    {
+        let dt = utc.with_timezone(&now.timezone());
+        let exact = dt.format("%Y-%m-%d %H:%M:%S");
+        let elapsed_secs = now.timestamp() - ts;
+        let day_diff = now
+            .date_naive()
+            .signed_duration_since(dt.date_naive())
+            .num_days();
+        return if (0..60).contains(&elapsed_secs) {
+            format!("{exact} · {}", if zh { "刚刚" } else { "Just now" })
+        } else if (60..3600).contains(&elapsed_secs) {
+            format!("{exact} · {}", format_minutes_ago(elapsed_secs / 60, zh))
+        } else if elapsed_secs >= 3600 && day_diff == 0 {
+            format!("{exact} · {}", if zh { "今天" } else { "Today" })
+        } else if elapsed_secs >= 3600 && day_diff == 1 {
+            format!("{exact} · {}", if zh { "昨天" } else { "Yesterday" })
+        } else {
+            exact.to_string()
+        };
+    }
+    if let Some(rel) = format_fallback_relative_label(fallback_date, now.date_naive(), zh) {
+        format!("{fallback_date} · {rel}")
+    } else {
+        fallback_date.to_owned()
+    }
+}
+
+/// 使用当前界面语言与本地时区格式化提交详情面板的时间文本。
+pub fn format_commit_detail_time(commit: &Commit, now: &chrono::DateTime<chrono::Local>) -> String {
+    format_commit_detail_time_with_now(commit.timestamp, &commit.date, now, crate::i18n::is_zh())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -154,7 +321,7 @@ pub fn recent_for_branch(
         "-z",
     ])
     .arg(format!("--max-count={limit}"))
-    .arg("--format=%H%x00%P%x00%an%x00%as%x00%s");
+    .arg(COMMIT_LOG_FORMAT);
 
     if let Some(reference) = branch_ref.map(str::trim).filter(|s| !s.is_empty()) {
         let verified = read_command(root)
@@ -215,6 +382,7 @@ pub fn recent_for_branch(
             parents: next()?.split_whitespace().map(String::from).collect(),
             author: next()?,
             date: next()?,
+            timestamp: next()?.trim().parse::<i64>().ok(),
             subject: next()?,
             refs,
         });
@@ -1031,7 +1199,7 @@ pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<C
         "--no-color",
         "-z",
         "--max-count=150",
-        "--format=%H%x00%P%x00%an%x00%as%x00%s",
+        COMMIT_LOG_FORMAT,
         revision,
         "--",
     ])
@@ -1053,6 +1221,7 @@ pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<C
             parents: next()?.split_whitespace().map(String::from).collect(),
             author: next()?,
             date: next()?,
+            timestamp: next()?.trim().parse::<i64>().ok(),
             subject: next()?,
             refs: Vec::new(),
         });
@@ -1979,5 +2148,237 @@ mod tests {
             ignored.trim().is_empty(),
             "expected empty patch when ignoring whitespace, got: {ignored}"
         );
+    }
+
+    #[test]
+    fn formats_commit_time_with_fine_granularity_in_zh_and_en() {
+        let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T13:48:30+08:00")
+            .unwrap()
+            .with_timezone(&offset);
+        let ts_of = |rfc3339: &str| {
+            Some(
+                chrono::DateTime::parse_from_rfc3339(rfc3339)
+                    .unwrap()
+                    .timestamp(),
+            )
+        };
+
+        // 20 秒前 -> 刚刚 / Just now
+        let secs_20 = ts_of("2026-12-09T13:48:10+08:00");
+        assert_eq!(
+            format_commit_time_with_now(secs_20, "2026-12-09", &now, true),
+            "刚刚"
+        );
+        assert_eq!(
+            format_commit_time_with_now(secs_20, "2026-12-09", &now, false),
+            "Just now"
+        );
+
+        // 1 分钟前（英文单数）
+        let min_1 = ts_of("2026-12-09T13:47:10+08:00");
+        assert_eq!(
+            format_commit_time_with_now(min_1, "2026-12-09", &now, true),
+            "1 分钟前"
+        );
+        assert_eq!(
+            format_commit_time_with_now(min_1, "2026-12-09", &now, false),
+            "1 minute ago"
+        );
+
+        // 49 分钟前 & 59 分钟前边界
+        let mins_49 = ts_of("2026-12-09T12:59:30+08:00");
+        assert_eq!(
+            format_commit_time_with_now(mins_49, "2026-12-09", &now, true),
+            "49 分钟前"
+        );
+        assert_eq!(
+            format_commit_time_with_now(mins_49, "2026-12-09", &now, false),
+            "49 minutes ago"
+        );
+        let mins_59 = ts_of("2026-12-09T12:48:31+08:00");
+        assert_eq!(
+            format_commit_time_with_now(mins_59, "2026-12-09", &now, true),
+            "59 分钟前"
+        );
+        assert_eq!(
+            format_commit_time_with_now(mins_59, "2026-12-09", &now, false),
+            "59 minutes ago"
+        );
+
+        // 跨午夜 20 分钟前：优先以秒级相对分钟展示
+        let midnight_now = chrono::DateTime::parse_from_rfc3339("2026-12-09T00:15:00+08:00")
+            .unwrap()
+            .with_timezone(&offset);
+        let prev_night = ts_of("2026-12-08T23:55:00+08:00");
+        assert_eq!(
+            format_commit_time_with_now(prev_night, "2026-12-08", &midnight_now, true),
+            "20 分钟前"
+        );
+        assert_eq!(
+            format_commit_time_with_now(prev_night, "2026-12-08", &midnight_now, false),
+            "20 minutes ago"
+        );
+
+        // 今天早些时候（>= 1 小时）
+        let today_earlier = ts_of("2026-12-09T12:14:05+08:00");
+        assert_eq!(
+            format_commit_time_with_now(today_earlier, "2026-12-09", &now, true),
+            "今天 12:14"
+        );
+        assert_eq!(
+            format_commit_time_with_now(today_earlier, "2026-12-09", &now, false),
+            "Today 12:14"
+        );
+
+        // 昨天
+        let yesterday = ts_of("2026-12-08T18:05:51+08:00");
+        assert_eq!(
+            format_commit_time_with_now(yesterday, "2026-12-08", &now, true),
+            "昨天 18:05"
+        );
+        assert_eq!(
+            format_commit_time_with_now(yesterday, "2026-12-08", &now, false),
+            "Yesterday 18:05"
+        );
+
+        // 2 天前与去年
+        let two_days_ago = ts_of("2026-12-07T18:01:00+08:00");
+        assert_eq!(
+            format_commit_time_with_now(two_days_ago, "2026-12-07", &now, true),
+            "2026-12-07 18:01"
+        );
+        assert_eq!(
+            format_commit_time_with_now(two_days_ago, "2026-12-07", &now, false),
+            "2026-12-07 18:01"
+        );
+        let last_year = ts_of("2025-11-03T09:05:12+08:00");
+        assert_eq!(
+            format_commit_time_with_now(last_year, "2025-11-03", &now, true),
+            "2025-11-03 09:05"
+        );
+
+        // 未来时间戳直接展示完整年月时分
+        let future = ts_of("2026-12-09T14:20:00+08:00");
+        assert_eq!(
+            format_commit_time_with_now(future, "2026-12-09", &now, true),
+            "2026-12-09 14:20"
+        );
+
+        // 缺省 timestamp 时降级
+        assert_eq!(
+            format_commit_time_with_now(None, "2026-12-09", &now, true),
+            "今天"
+        );
+        assert_eq!(
+            format_commit_time_with_now(None, "2026-12-08", &now, false),
+            "Yesterday"
+        );
+        assert_eq!(
+            format_commit_time_with_now(None, "2026-12-07", &now, true),
+            "2 天前"
+        );
+        assert_eq!(
+            format_commit_time_with_now(None, "2026-11-01", &now, false),
+            "2026-11-01"
+        );
+    }
+
+    #[test]
+    fn formats_commit_detail_time_without_redundant_clock() {
+        let offset = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-09T13:48:30+08:00")
+            .unwrap()
+            .with_timezone(&offset);
+        let ts_of = |rfc3339: &str| {
+            Some(
+                chrono::DateTime::parse_from_rfc3339(rfc3339)
+                    .unwrap()
+                    .timestamp(),
+            )
+        };
+
+        assert_eq!(
+            format_commit_detail_time_with_now(
+                ts_of("2026-12-09T13:48:10+08:00"),
+                "2026-12-09",
+                &now,
+                true
+            ),
+            "2026-12-09 13:48:10 · 刚刚"
+        );
+        assert_eq!(
+            format_commit_detail_time_with_now(
+                ts_of("2026-12-09T12:59:30+08:00"),
+                "2026-12-09",
+                &now,
+                false
+            ),
+            "2026-12-09 12:59:30 · 49 minutes ago"
+        );
+        assert_eq!(
+            format_commit_detail_time_with_now(
+                ts_of("2026-12-09T12:14:05+08:00"),
+                "2026-12-09",
+                &now,
+                true
+            ),
+            "2026-12-09 12:14:05 · 今天"
+        );
+        assert_eq!(
+            format_commit_detail_time_with_now(
+                ts_of("2026-12-08T18:05:51+08:00"),
+                "2026-12-08",
+                &now,
+                false
+            ),
+            "2026-12-08 18:05:51 · Yesterday"
+        );
+        assert_eq!(
+            format_commit_detail_time_with_now(
+                ts_of("2026-12-07T18:01:00+08:00"),
+                "2026-12-07",
+                &now,
+                true
+            ),
+            "2026-12-07 18:01:00"
+        );
+        assert_eq!(
+            format_commit_exact_datetime_with_tz(
+                ts_of("2026-12-07T18:01:09+08:00"),
+                "2026-12-07",
+                &offset
+            ),
+            "2026-12-07 18:01:09"
+        );
+    }
+
+    #[test]
+    fn recent_and_file_history_populate_commit_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-b", "main"]);
+        run_git(root, &["config", "user.name", "GitHalo Tester"]);
+        run_git(root, &["config", "user.email", "tester@githalo.dev"]);
+
+        fs::write(root.join("note.txt"), "hello\n").unwrap();
+        run_git(root, &["add", "note.txt"]);
+        run_git(root, &["commit", "-m", "initial commit"]);
+
+        let commits = recent(root).unwrap();
+        assert_eq!(commits.len(), 1);
+        let ts = commits[0]
+            .timestamp
+            .expect("recent() must populate Commit.timestamp");
+        let utc_date = chrono::DateTime::from_timestamp(ts, 0)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d")
+            .to_string();
+        assert_eq!(utc_date, commits[0].date);
+
+        let file_commits = file_history(root, Path::new("note.txt")).unwrap();
+        assert_eq!(file_commits.len(), 1);
+        assert_eq!(file_commits[0].timestamp, Some(ts));
     }
 }

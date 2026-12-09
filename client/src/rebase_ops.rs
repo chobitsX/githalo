@@ -766,7 +766,7 @@ impl Checkout {
                 "--no-show-signature",
                 "--no-color",
                 "-z",
-                "--format=%H%x00%P%x00%an%x00%as%x00%s",
+                crate::history::COMMIT_LOG_FORMAT,
                 oid,
                 "--",
             ]),
@@ -790,6 +790,7 @@ impl Checkout {
             parents: next()?.split_whitespace().map(String::from).collect(),
             author: next()?,
             date: next()?,
+            timestamp: next()?.trim().parse::<i64>().ok(),
             subject: next()?,
             refs: Vec::new(),
         })
@@ -808,7 +809,7 @@ impl Checkout {
             "--no-show-signature",
             "--no-color",
             "-z",
-            "--format=%H%x00%P%x00%an%x00%as%x00%s",
+            crate::history::COMMIT_LOG_FORMAT,
         ]);
         match base_oid {
             Some(base) => {
@@ -837,6 +838,7 @@ impl Checkout {
                 parents: next()?.split_whitespace().map(String::from).collect(),
                 author: next()?,
                 date: next()?,
+                timestamp: next()?.trim().parse::<i64>().ok(),
                 subject: next()?,
                 refs: Vec::new(),
             });

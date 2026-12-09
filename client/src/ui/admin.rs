@@ -1812,6 +1812,7 @@ impl DesktopView {
                     let file_path = dialog.path.clone();
                     let target_wt = dialog.target.clone();
                     let weak_view = cx.entity().downgrade();
+                    let now = chrono::Local::now();
 
                     let list = uniform_list(
                         "file-inspect-history-list",
@@ -1918,7 +1919,9 @@ impl DesktopView {
                                                             )
                                                             .child(c.author.clone())
                                                             .child("·")
-                                                            .child(c.date.clone()),
+                                                            .child(githalo::history::format_commit_time(
+                                                                c, &now,
+                                                            )),
                                                     ),
                                             )
                                             .child(

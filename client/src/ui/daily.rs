@@ -3432,7 +3432,7 @@ impl DesktopView {
                 let meta = format!(
                     "{} · {}",
                     commit.oid.get(..7).unwrap_or(&commit.oid),
-                    commit.date
+                    githalo::history::format_commit_short_datetime(commit)
                 );
                 messages.push((subj.to_owned(), Some(meta)));
             }
