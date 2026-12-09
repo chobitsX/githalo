@@ -1293,8 +1293,9 @@ pub fn infer_repo_dir_name(url: &str) -> Option<String> {
     if raw_segment.eq_ignore_ascii_case(".git") {
         return None;
     }
+    // Compare the ASCII suffix as bytes; a name without it may end in multibyte text.
     let stem = if raw_segment.len() > 4
-        && raw_segment[raw_segment.len() - 4..].eq_ignore_ascii_case(".git")
+        && raw_segment.as_bytes()[raw_segment.len() - 4..].eq_ignore_ascii_case(b".git")
     {
         &raw_segment[..raw_segment.len() - 4]
     } else {
@@ -1396,6 +1397,32 @@ mod tests {
         assert_eq!(infer_repo_dir_name("https://github.com/org/.git"), None);
         assert_eq!(infer_repo_dir_name("https://github.com/org/.."), None);
         assert_eq!(infer_repo_dir_name("D:"), None);
+    }
+
+    #[test]
+    fn infers_unicode_repo_names_without_splitting_utf8_characters() {
+        for name in ["中文仓库", "仓库", "ééé", "repo🚀", "中a"] {
+            for source in [
+                format!(r"D:\repos\{name}"),
+                format!("https://example.com/team/{name}"),
+                format!("git@example.com:team/{name}"),
+                format!("file:///D:/repos/{name}"),
+            ] {
+                for suffix in ["", ".git", ".GiT"] {
+                    let input = format!("{source}{suffix}");
+                    assert_eq!(
+                        infer_repo_dir_name(&input),
+                        Some(name.to_owned()),
+                        "{input}"
+                    );
+                    assert_eq!(
+                        build_default_clone_destination(r"D:\克隆目录", &input),
+                        Some(format!(r"D:\克隆目录\{name}")),
+                        "{input}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
