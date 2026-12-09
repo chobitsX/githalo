@@ -1242,3 +1242,233 @@ fn operation_failure(task: &str, output: &Output) -> String {
     }
     failure(task, output)
 }
+
+fn is_windows_drive_prefix(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn is_valid_repo_dir_segment(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+}
+
+/// 从 Git 远端 URL 或本地路径中安全推断默认克隆目录名。
+///
+/// 仅在存在明确仓库路径段（不会把纯域名如 `https://github.com` 误当仓库名）且目录名安全时返回 `Some`。
+pub fn infer_repo_dir_name(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_query = trimmed.split(['?', '#']).next()?.trim();
+    let cleaned = without_query.trim_end_matches(['/', '\\']);
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let raw_segment = if let Some((scheme, rest)) = cleaned.split_once("://") {
+        if scheme.eq_ignore_ascii_case("file") {
+            rest.split(['/', '\\']).rfind(|s| !s.is_empty())?
+        } else {
+            let (_, path_part) = rest.split_once('/')?;
+            path_part.split(['/', '\\']).rfind(|s| !s.is_empty())?
+        }
+    } else if !is_windows_drive_prefix(cleaned)
+        && let Some((_, path_part)) = cleaned.split_once(':')
+    {
+        let path_part = path_part.trim_end_matches(['/', '\\']);
+        if path_part.is_empty() {
+            return None;
+        }
+        path_part.split(['/', '\\']).rfind(|s| !s.is_empty())?
+    } else {
+        cleaned.split(['/', '\\']).rfind(|s| !s.is_empty())?
+    };
+
+    if raw_segment.eq_ignore_ascii_case(".git") {
+        return None;
+    }
+    let stem = if raw_segment.len() > 4
+        && raw_segment[raw_segment.len() - 4..].eq_ignore_ascii_case(".git")
+    {
+        &raw_segment[..raw_segment.len() - 4]
+    } else {
+        raw_segment
+    };
+    let decoded = stem.replace("%20", " ");
+    let name = decoded.trim();
+    is_valid_repo_dir_segment(name).then(|| name.to_owned())
+}
+
+/// 按基础目录原有的路径分隔符风格拼接目标仓库路径，避免产生双斜杠。
+pub fn join_clone_destination(base_dir: &str, repo_name: &str) -> Option<String> {
+    let base = base_dir.trim();
+    let repo = repo_name.trim();
+    if base.is_empty() || repo.is_empty() {
+        return None;
+    }
+    let sep = if base.contains('\\') || is_windows_drive_prefix(base) {
+        '\\'
+    } else if base.contains('/') {
+        '/'
+    } else {
+        std::path::MAIN_SEPARATOR
+    };
+    if base == "/" {
+        return Some(format!("/{repo}"));
+    }
+    let trimmed = base.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return Some(format!("/{repo}"));
+    }
+    Some(format!("{trimmed}{sep}{repo}"))
+}
+
+/// 结合「默认本地仓库目录」与输入的仓库 URL 构造完整默认克隆目标路径。
+pub fn build_default_clone_destination(default_dir: &str, url: &str) -> Option<String> {
+    let repo_name = infer_repo_dir_name(url)?;
+    join_clone_destination(default_dir, &repo_name)
+}
+
+/// 当用户在克隆对话框中通过目录选择器选择目录时，若选中的是非空父目录且URL可解析出仓库名，
+/// 则自动在其下追加仓库名；若所选目录为空或与仓库名同名，则直接使用该目录。
+pub fn resolve_picked_clone_destination(picked_dir: &Path, url: &str) -> PathBuf {
+    if let Some(repo_name) = infer_repo_dir_name(url) {
+        let same_tail = picked_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(&repo_name));
+        let non_empty = fs::read_dir(picked_dir)
+            .ok()
+            .and_then(|mut it| it.next())
+            .is_some();
+        if !same_tail && non_empty {
+            return picked_dir.join(repo_name);
+        }
+    }
+    picked_dir.to_path_buf()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn infers_repo_dir_name_across_url_variants() {
+        assert_eq!(
+            infer_repo_dir_name("https://gitee.com/853103174/cqrs-tpl.git"),
+            Some("cqrs-tpl".to_owned())
+        );
+        assert_eq!(
+            infer_repo_dir_name("https://github.com/chobitsX/githalo/"),
+            Some("githalo".to_owned())
+        );
+        assert_eq!(
+            infer_repo_dir_name("https://github.com/org/my%20repo.GIT?ref=main#top"),
+            Some("my repo".to_owned())
+        );
+        assert_eq!(
+            infer_repo_dir_name("git@github.com:chobitsX/githalo.git"),
+            Some("githalo".to_owned())
+        );
+        assert_eq!(
+            infer_repo_dir_name("ssh://git@host:2222/team/sub/my-app.git"),
+            Some("my-app".to_owned())
+        );
+        assert_eq!(
+            infer_repo_dir_name("file:///D:/repos/demo.git"),
+            Some("demo".to_owned())
+        );
+        assert_eq!(
+            infer_repo_dir_name(r"D:\repos\demo"),
+            Some("demo".to_owned())
+        );
+
+        assert_eq!(infer_repo_dir_name(""), None);
+        assert_eq!(infer_repo_dir_name("https://github.com"), None);
+        assert_eq!(infer_repo_dir_name("https://github.com/"), None);
+        assert_eq!(infer_repo_dir_name("git@github.com:"), None);
+        assert_eq!(infer_repo_dir_name("https://github.com/org/.git"), None);
+        assert_eq!(infer_repo_dir_name("https://github.com/org/.."), None);
+        assert_eq!(infer_repo_dir_name("D:"), None);
+    }
+
+    #[test]
+    fn joins_and_builds_default_clone_destination_cleanly() {
+        assert_eq!(
+            build_default_clone_destination(
+                r"D:\workspace",
+                "https://gitee.com/853103174/cqrs-tpl.git"
+            ),
+            Some(r"D:\workspace\cqrs-tpl".to_owned())
+        );
+        assert_eq!(
+            build_default_clone_destination(
+                r"D:\workspace\",
+                "https://gitee.com/853103174/cqrs-tpl.git"
+            ),
+            Some(r"D:\workspace\cqrs-tpl".to_owned())
+        );
+        assert_eq!(
+            build_default_clone_destination(r"D:\", "https://gitee.com/853103174/cqrs-tpl.git"),
+            Some(r"D:\cqrs-tpl".to_owned())
+        );
+        assert_eq!(
+            build_default_clone_destination(
+                "/Users/dev/code/",
+                "git@github.com:chobitsX/githalo.git"
+            ),
+            Some("/Users/dev/code/githalo".to_owned())
+        );
+        assert_eq!(
+            build_default_clone_destination("/", "git@github.com:chobitsX/githalo.git"),
+            Some("/githalo".to_owned())
+        );
+        assert_eq!(
+            build_default_clone_destination("", "https://github.com/chobitsX/githalo.git"),
+            None
+        );
+        assert_eq!(
+            build_default_clone_destination(r"D:\workspace", "https://github.com"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolve_picked_clone_destination_appends_repo_for_non_empty_parent_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let empty_dir = temp.path().join("empty-target");
+        fs::create_dir(&empty_dir).unwrap();
+        assert_eq!(
+            resolve_picked_clone_destination(&empty_dir, "https://github.com/chobitsX/githalo.git"),
+            empty_dir
+        );
+
+        let workspace_dir = temp.path().join("workspace");
+        fs::create_dir(&workspace_dir).unwrap();
+        fs::create_dir(workspace_dir.join("existing-repo")).unwrap();
+        assert_eq!(
+            resolve_picked_clone_destination(
+                &workspace_dir,
+                "https://github.com/chobitsX/githalo.git"
+            ),
+            workspace_dir.join("githalo")
+        );
+
+        let same_name_dir = temp.path().join("GitHalo");
+        fs::create_dir(&same_name_dir).unwrap();
+        fs::write(same_name_dir.join("README.md"), b"hi").unwrap();
+        assert_eq!(
+            resolve_picked_clone_destination(
+                &same_name_dir,
+                "https://github.com/chobitsX/githalo.git"
+            ),
+            same_name_dir
+        );
+    }
+}

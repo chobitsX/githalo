@@ -389,6 +389,7 @@ pub struct DesktopView {
     auto_fetch_generation: u64,
     pub(super) git_path: String,
     pub(super) repo_git_paths: BTreeMap<String, String>,
+    pub(super) default_clone_dir: String,
     pub(super) git_probe_seq: u64,
     pub(super) git_probing: bool,
     pub(super) git_probe_cache: Option<Result<githalo::git_env::GitProbeResult, String>>,
@@ -689,6 +690,7 @@ impl DesktopView {
             auto_fetch_generation: 0,
             git_path: prefs.git_path,
             repo_git_paths: prefs.repo_git_paths,
+            default_clone_dir: prefs.default_clone_dir,
             git_probe_seq: 0,
             git_probing: false,
             git_probe_cache: None,
@@ -784,6 +786,7 @@ impl DesktopView {
             nested_repo_order: self.nested_repo_order.clone(),
             git_path: self.git_path.clone(),
             repo_git_paths: self.repo_git_paths.clone(),
+            default_clone_dir: self.default_clone_dir.clone(),
         };
         enqueue_save_preferences(prefs);
     }

@@ -457,6 +457,8 @@ pub struct AppPreferences {
     pub git_path: String,
     /// 按项目根路径配置的独立 Git 覆盖映射（`repo_root -> git_path_or_dir`）。
     pub repo_git_paths: BTreeMap<String, String>,
+    /// 默认本地仓库根目录（克隆远程仓库时用于自动补全完整目标路径）。
+    pub default_clone_dir: String,
 }
 
 /// Allowed UI zoom percentage presets (90% .. 130%).
@@ -522,6 +524,7 @@ impl Default for AppPreferences {
             nested_repo_order: BTreeMap::new(),
             git_path: String::new(),
             repo_git_paths: BTreeMap::new(),
+            default_clone_dir: String::new(),
         }
     }
 }
@@ -664,6 +667,9 @@ impl AppPreferences {
                 "git_path" => {
                     prefs.git_path = decode_pref_value(value.trim());
                 }
+                "default_clone_dir" => {
+                    prefs.default_clone_dir = decode_pref_value(value.trim());
+                }
                 "repo_git_override" => {
                     if let Some((repo_raw, git_raw)) = value.trim().split_once('|') {
                         let repo = decode_pref_value(repo_raw);
@@ -715,7 +721,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\nshow_commit_details={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\nshow_commit_details={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -756,6 +762,7 @@ impl AppPreferences {
             self.last_update_check_epoch,
             self.skipped_update_version,
             encode_pref_value(self.git_path.trim()),
+            encode_pref_value(self.default_clone_dir.trim()),
         );
         if !self.recent_repos.is_empty() {
             let ids = self
@@ -954,6 +961,7 @@ mod tests {
             nested_repo_order,
             git_path: "/usr/local/git/bin".to_owned(),
             repo_git_paths,
+            default_clone_dir: r"D:\workspace\我的项目".to_owned(),
         };
         saved.save(&path).unwrap();
         assert_eq!(AppPreferences::load(&path), saved);
@@ -1029,6 +1037,7 @@ mod tests {
         );
         assert!(loaded.git_path.is_empty());
         assert!(loaded.repo_git_paths.is_empty());
+        assert!(loaded.default_clone_dir.is_empty());
         assert_eq!(loaded.code_font_size, DEFAULT_CODE_FONT_SIZE);
         assert_eq!(loaded.code_line_height, CodeLineHeight::Default);
         assert!(loaded.code_font_family.is_empty());

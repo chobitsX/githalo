@@ -53,6 +53,10 @@ pub(super) struct CloneRepoForm {
     pub(super) url_input: Entity<TextField>,
     pub(super) dest_input: Entity<TextField>,
     pub(super) branch_input: Entity<TextField>,
+    /// 最近一次由默认目录自动填入 `dest_input` 的文本，用于区分自动同步与手动修改。
+    pub(super) last_auto_dest: Option<String>,
+    /// 用户是否已手动编辑或浏览指定目标目录；为 true 时不再随 URL 变动覆写。
+    pub(super) dest_customized: bool,
     pub(super) error: Option<SharedString>,
 }
 
@@ -401,6 +405,8 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let default_dir = self.default_clone_dir.trim().to_owned();
+        let last_auto_dest = (!default_dir.is_empty()).then(|| default_dir.clone());
         let url_input = cx.new(|cx| {
             TextField::new(
                 tr(
@@ -418,7 +424,7 @@ impl DesktopView {
                     "目标空目录路径（绝对路径）",
                     "Empty destination directory (absolute path)",
                 ),
-                String::new(),
+                default_dir,
                 false,
                 cx,
             )
@@ -434,18 +440,155 @@ impl DesktopView {
                 cx,
             )
         });
+        cx.subscribe(&url_input, |view, field, _: &text_field::Changed, cx| {
+            view.sync_clone_destination_from_url(&field, cx);
+        })
+        .detach();
+        cx.subscribe(&dest_input, |view, field, _: &text_field::Changed, cx| {
+            view.handle_clone_destination_edited(&field, cx);
+        })
+        .detach();
         self.open_confirmation(
             Dialog::CloneRepo(CloneRepoForm {
                 group,
                 url_input: url_input.clone(),
                 dest_input,
                 branch_input,
+                last_auto_dest,
+                dest_customized: false,
                 error: None,
             }),
             window,
             cx,
         );
         url_input.focus_handle(cx).focus(window, cx);
+    }
+
+    fn handle_clone_destination_edited(
+        &mut self,
+        field: &Entity<TextField>,
+        cx: &mut Context<Self>,
+    ) {
+        let current = field.read(cx).text().to_owned();
+        let Some(Overlay::Dialog(Dialog::CloneRepo(form))) = &mut self.overlay else {
+            return;
+        };
+        if form.dest_input != *field {
+            return;
+        }
+        if form.last_auto_dest.as_deref() == Some(current.as_str()) {
+            return;
+        }
+        if current.trim().is_empty() {
+            form.dest_customized = false;
+            form.last_auto_dest = None;
+        } else {
+            form.dest_customized = true;
+        }
+    }
+
+    fn sync_clone_destination_from_url(
+        &mut self,
+        field: &Entity<TextField>,
+        cx: &mut Context<Self>,
+    ) {
+        let default_dir = self.default_clone_dir.trim().to_owned();
+        if default_dir.is_empty() {
+            return;
+        }
+        let url = field.read(cx).text().trim().to_owned();
+        let Some(Overlay::Dialog(Dialog::CloneRepo(form))) = &mut self.overlay else {
+            return;
+        };
+        if form.url_input != *field || form.dest_customized {
+            return;
+        }
+        let next_dest = githalo::repo_admin::build_default_clone_destination(&default_dir, &url)
+            .unwrap_or(default_dir);
+        if form.dest_input.read(cx).text() == next_dest {
+            form.last_auto_dest = Some(next_dest);
+            return;
+        }
+        let dest_input = form.dest_input.clone();
+        form.last_auto_dest = Some(next_dest.clone());
+        dest_input.update(cx, |dest, cx| dest.set_text(next_dest, cx));
+    }
+
+    fn browse_clone_destination(&mut self, cx: &mut Context<Self>) {
+        if self.path_prompt_open {
+            return;
+        }
+        self.path_prompt_open = true;
+        self.suppress_activation_reload(Duration::from_secs(2));
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr("选择克隆目标目录", "Select Clone Destination").into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = prompt.await;
+            let _ = view.update(cx, |view, cx| {
+                view.path_prompt_open = false;
+                view.suppress_activation_reload(Duration::from_millis(1500));
+                if let Ok(Ok(Some(paths))) = result
+                    && let Some(picked) = paths.into_iter().next()
+                {
+                    let url = if let Some(Overlay::Dialog(Dialog::CloneRepo(form))) = &view.overlay
+                    {
+                        form.url_input.read(cx).text().trim().to_owned()
+                    } else {
+                        String::new()
+                    };
+                    if let Some(Overlay::Dialog(Dialog::CloneRepo(form))) = &mut view.overlay {
+                        let resolved =
+                            githalo::repo_admin::resolve_picked_clone_destination(&picked, &url);
+                        let dest_input = form.dest_input.clone();
+                        form.dest_customized = true;
+                        form.last_auto_dest = None;
+                        form.error = None;
+                        dest_input.update(cx, |field, cx| {
+                            field.set_text(resolved.to_string_lossy().into_owned(), cx);
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn browse_init_directory(&mut self, cx: &mut Context<Self>) {
+        if self.path_prompt_open {
+            return;
+        }
+        self.path_prompt_open = true;
+        self.suppress_activation_reload(Duration::from_secs(2));
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr("选择新仓库目录", "Select Repository Directory").into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = prompt.await;
+            let _ = view.update(cx, |view, cx| {
+                view.path_prompt_open = false;
+                view.suppress_activation_reload(Duration::from_millis(1500));
+                if let Ok(Ok(Some(paths))) = result
+                    && let Some(picked) = paths.into_iter().next()
+                    && let Some(Overlay::Dialog(Dialog::InitRepo(form))) = &mut view.overlay
+                {
+                    let dir_input = form.dir_input.clone();
+                    form.error = None;
+                    dir_input.update(cx, |field, cx| {
+                        field.set_text(picked.to_string_lossy().into_owned(), cx);
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_init_dialog(
@@ -527,6 +670,7 @@ impl DesktopView {
 
     pub(super) fn clone_repo_dialog(&self, form: &CloneRepoForm, cx: &mut Context<Self>) -> Div {
         let enabled = !self.workspace.repo_ops.admin_busy;
+        let has_default_dir = !self.default_clone_dir.trim().is_empty();
         div()
             .key_context("GroupNameDialog")
             .flex()
@@ -546,11 +690,55 @@ impl DesktopView {
             .child(form.url_input.clone())
             .child(
                 div()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(tr("本地目标目录", "Destination directory")),
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr("本地目标目录", "Destination directory")),
+                    )
+                    .when(has_default_dir && !form.dest_customized, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle))
+                                .child(tr(
+                                    "已按默认仓库目录自动补全",
+                                    "Auto-filled from default directory",
+                                )),
+                        )
+                    }),
             )
-            .child(form.dest_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().min_w_0().child(form.dest_input.clone()))
+                    .child(
+                        text_button("clone-browse-dest", tr("浏览…", "Browse…"), false)
+                            .when(!enabled, |btn| btn.opacity(0.5))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if !view.workspace.repo_ops.admin_busy {
+                                    view.browse_clone_destination(cx);
+                                }
+                            })),
+                    ),
+            )
+            .when(!has_default_dir, |col| {
+                col.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme().subtle))
+                        .child(tr(
+                            "提示：可在「偏好设置 → Git 设置」中配置默认本地仓库目录",
+                            "Tip: Set a default repository directory in Settings → Git",
+                        )),
+                )
+            })
             .child(
                 div()
                     .text_size(px(12.))
@@ -626,7 +814,22 @@ impl DesktopView {
                     .font_weight(FontWeight::MEDIUM)
                     .child(tr("仓库目录", "Repository directory")),
             )
-            .child(form.dir_input.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_1().min_w_0().child(form.dir_input.clone()))
+                    .child(
+                        text_button("init-browse-dir", tr("浏览…", "Browse…"), false)
+                            .when(!enabled, |btn| btn.opacity(0.5))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if !view.workspace.repo_ops.admin_busy {
+                                    view.browse_init_directory(cx);
+                                }
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .text_size(px(12.))
@@ -3476,8 +3679,8 @@ impl DesktopView {
             SettingsSection::General => (
                 tr("Git 设置", "Git Settings"),
                 tr(
-                    "配置拉取策略、自动获取远端更新及 Git 安装目录",
-                    "Configure pull strategy, automatic fetch, and Git executables",
+                    "配置拉取策略、自动获取、默认仓库目录及 Git 安装路径",
+                    "Configure pull strategy, auto-fetch, default repository directory, and Git executables",
                 ),
             ),
             SettingsSection::Updates => (
@@ -4913,7 +5116,169 @@ impl DesktopView {
                             })),
                     ),
             )
+            .child(self.settings_default_clone_dir_section(cx))
             .child(self.settings_git_paths_section(cx))
+    }
+
+    fn browse_default_clone_dir(&mut self, cx: &mut Context<Self>) {
+        if self.path_prompt_open {
+            return;
+        }
+        self.path_prompt_open = true;
+        self.suppress_activation_reload(Duration::from_secs(2));
+        let prompt = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                tr(
+                    "选择默认本地仓库目录",
+                    "Select Default Local Repository Directory",
+                )
+                .into(),
+            ),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = prompt.await;
+            let _ = view.update(cx, |view, cx| {
+                view.path_prompt_open = false;
+                view.suppress_activation_reload(Duration::from_millis(1500));
+                if let Ok(Ok(Some(paths))) = result
+                    && let Some(picked) = paths.into_iter().next()
+                {
+                    view.default_clone_dir = picked.to_string_lossy().into_owned();
+                    view.save_preferences();
+                    view.notice = Some(if is_zh() {
+                        format!("已设置默认本地仓库目录：{}", view.default_clone_dir)
+                    } else {
+                        format!(
+                            "Default local repository directory set to {}",
+                            view.default_clone_dir
+                        )
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_default_clone_dir(&mut self, cx: &mut Context<Self>) {
+        if !self.default_clone_dir.is_empty() {
+            self.default_clone_dir.clear();
+            self.save_preferences();
+            self.notice = Some(
+                tr(
+                    "已清除默认本地仓库目录",
+                    "Default local repository directory cleared",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+        }
+    }
+
+    fn settings_default_clone_dir_section(&self, cx: &mut Context<Self>) -> Div {
+        let trimmed = self.default_clone_dir.trim();
+        let has_default = !trimmed.is_empty();
+        let path_label = if has_default {
+            trimmed.to_owned()
+        } else {
+            tr(
+                "未设置（克隆远程仓库时手动填写或浏览选择目录）",
+                "Not set (enter or browse destination manually when cloning)",
+            )
+            .to_owned()
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(settings_section_label(tr(
+                "默认本地仓库目录",
+                "DEFAULT REPOSITORY DIRECTORY",
+            )))
+            .child(
+                settings_card().child(
+                    div()
+                        .px(px(14.))
+                        .py(px(11.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme().text))
+                                        .child(tr(
+                                            "默认本地仓库目录",
+                                            "Default Local Repository Directory",
+                                        )),
+                                )
+                                .child(
+                                    elide(path_label)
+                                        .when(has_default, |el| el.font_family(mono_font()))
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(if has_default {
+                                            theme().text
+                                        } else {
+                                            theme().subtle
+                                        })),
+                                )
+                                .when(has_default, |col| {
+                                    col.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .line_height(px(15.))
+                                            .text_color(rgb(theme().subtle))
+                                            .child(tr(
+                                                "克隆远程仓库时自动补全为「默认目录 / 仓库名」",
+                                                "Automatically fills Destination as <default dir>/<repo name> when cloning",
+                                            )),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .when(has_default, |row| {
+                                    row.child(
+                                        text_button(
+                                            "settings-clear-default-clone-dir",
+                                            tr("清除", "Clear"),
+                                            false,
+                                        )
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.clear_default_clone_dir(cx);
+                                        })),
+                                    )
+                                })
+                                .child(
+                                    text_button(
+                                        "settings-browse-default-clone-dir",
+                                        tr("选择目录…", "Choose Folder…"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.browse_default_clone_dir(cx);
+                                    })),
+                                ),
+                        ),
+                ),
+            )
     }
 
     fn settings_git_paths_section(&self, cx: &mut Context<Self>) -> Div {

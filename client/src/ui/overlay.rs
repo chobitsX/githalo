@@ -706,6 +706,27 @@ impl Render for PopupMenuWindow {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathPromptLaunchMode {
+    Immediate,
+    NextFrame,
+    WaitMainWindowActive,
+}
+
+fn path_prompt_launch_mode(
+    had_overlay: bool,
+    had_popup_window: bool,
+    main_window_active: bool,
+) -> PathPromptLaunchMode {
+    if had_popup_window || !main_window_active {
+        PathPromptLaunchMode::WaitMainWindowActive
+    } else if had_overlay {
+        PathPromptLaunchMode::NextFrame
+    } else {
+        PathPromptLaunchMode::Immediate
+    }
+}
+
 impl DesktopView {
     /// Hide the currently visible popup menu immediately (reusing the native panel on macOS for
     /// instant zero-ghosting re-opening).
@@ -785,6 +806,14 @@ impl DesktopView {
                         && let Some(popup) = view.popup_menu
                     {
                         let _ = popup.update(cx, |_, _, cx| cx.notify());
+                    }
+                    // 当外部弹出菜单项打开主窗口对话框且并未切入异步目录选择器时，恢复主窗口前台激活态，
+                    // 防止关闭 PopUp 窗口后焦点残留在即将销毁的临时窗口上。
+                    if !view.popup_menu_visible
+                        && !view.path_prompt_open
+                        && !main_window.is_window_active()
+                    {
+                        main_window.activate_window();
                     }
                 });
             });
@@ -1146,22 +1175,76 @@ impl DesktopView {
         if self.path_prompt_open {
             return;
         }
-        let had_overlay_or_popup = self.overlay.is_some() || self.popup_menu_visible;
-        if had_overlay_or_popup {
+        let had_overlay = self.overlay.is_some();
+        let had_popup_window =
+            self.popup_menu_visible || (!cfg!(target_os = "macos") && self.popup_menu.is_some());
+        let main_window_active = window.is_window_active();
+        let main_handle = self.main_window.unwrap_or_else(|| window.window_handle());
+        let launch_mode =
+            path_prompt_launch_mode(had_overlay, had_popup_window, main_window_active);
+
+        if had_overlay || had_popup_window {
             self.close_overlay(window, cx);
         }
         self.path_prompt_open = true;
         self.suppress_activation_reload(Duration::from_secs(2));
         self.notice = None;
-        if had_overlay_or_popup {
-            let weak = cx.entity().downgrade();
-            window.on_next_frame(move |_, cx| {
-                let _ = weak.update(cx, |view, cx| {
-                    view.launch_path_prompt(operation, cx);
+
+        match launch_mode {
+            PathPromptLaunchMode::Immediate => {
+                self.launch_path_prompt(operation, cx);
+            }
+            PathPromptLaunchMode::NextFrame => {
+                let weak = cx.entity().downgrade();
+                window.on_next_frame(move |_, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.launch_path_prompt(operation, cx);
+                    });
                 });
-            });
-        } else {
-            self.launch_path_prompt(operation, cx);
+            }
+            PathPromptLaunchMode::WaitMainWindowActive => {
+                // 在 Windows 上，外部 `WindowKind::PopUp` 窗口关闭后需等主窗口真正重新成为操作系统前台活动窗口，
+                // 否则 `GetActiveWindow()` 可能命中刚关闭 `dialog_owner` 的弹窗或返回 NULL，导致原生目录选择器闪退。
+                if !window.is_window_active() {
+                    window.activate_window();
+                }
+                cx.spawn(async move |view, cx| {
+                    for attempt in 0..16 {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(16))
+                            .await;
+                        let popup_closed = view
+                            .read_with(cx, |v, _| {
+                                !v.popup_menu_visible
+                                    && (cfg!(target_os = "macos") || v.popup_menu.is_none())
+                            })
+                            .unwrap_or(true);
+                        let Ok(main_active) =
+                            cx.update_window(main_handle, |_, w, _| w.is_window_active())
+                        else {
+                            let _ = view.update(cx, |view, cx| {
+                                view.path_prompt_open = false;
+                                cx.notify();
+                            });
+                            return;
+                        };
+                        if popup_closed && main_active {
+                            break;
+                        }
+                        if popup_closed && !main_active && attempt == 1 {
+                            let _ = cx.update_window(main_handle, |_, w, _| {
+                                if !w.is_window_active() {
+                                    w.activate_window();
+                                }
+                            });
+                        }
+                    }
+                    let _ = view.update(cx, |view, cx| {
+                        view.launch_path_prompt(operation, cx);
+                    });
+                })
+                .detach();
+            }
         }
     }
 
@@ -1200,8 +1283,22 @@ impl DesktopView {
                         PathOperation::Add(_) => {}
                     },
                     Ok(Ok(None)) => {}
-                    Ok(Err(error)) => view.notice = Some(format!("目录选择失败：{error}")),
-                    Err(_) => view.notice = Some("目录选择器已关闭，请重试".into()),
+                    Ok(Err(error)) => {
+                        view.notice = Some(if is_zh() {
+                            format!("目录选择失败：{error}")
+                        } else {
+                            format!("Failed to select directory: {error}")
+                        });
+                    }
+                    Err(_) => {
+                        view.notice = Some(
+                            tr(
+                                "目录选择器已关闭，请重试",
+                                "Directory picker closed, please try again",
+                            )
+                            .into(),
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -3141,5 +3238,29 @@ mod tests {
             parent_viewport,
             overflowing
         ));
+    }
+
+    #[test]
+    fn path_prompt_launch_mode_waits_for_main_window_after_popup_or_inactive() {
+        assert_eq!(
+            path_prompt_launch_mode(false, false, true),
+            PathPromptLaunchMode::Immediate
+        );
+        assert_eq!(
+            path_prompt_launch_mode(true, false, true),
+            PathPromptLaunchMode::NextFrame
+        );
+        assert_eq!(
+            path_prompt_launch_mode(false, true, true),
+            PathPromptLaunchMode::WaitMainWindowActive
+        );
+        assert_eq!(
+            path_prompt_launch_mode(true, true, false),
+            PathPromptLaunchMode::WaitMainWindowActive
+        );
+        assert_eq!(
+            path_prompt_launch_mode(false, false, false),
+            PathPromptLaunchMode::WaitMainWindowActive
+        );
     }
 }
