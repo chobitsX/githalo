@@ -107,6 +107,8 @@ pub(super) struct ThemePalette {
     pub editor_blame_author: u32,
     pub editor_blame_palette: [u32; 6],
     pub scrollbar_thumb_rgba: u32,
+    pub code_whitespace_rgba: u32,
+    pub code_trailing_ws_rgba: u32,
 
     // 提交图谱与作者头像
     pub graph_colors: [u32; 8],
@@ -230,6 +232,8 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     editor_blame_author: 0xb7bdc8,
     editor_blame_palette: [0x4c8dff, 0x4391c9, 0x3b8698, 0x5a73b8, 0x4d6b7d, 0x435368],
     scrollbar_thumb_rgba: 0x8e96a844,
+    code_whitespace_rgba: 0x8c95a848,
+    code_trailing_ws_rgba: 0xe89b5238,
 
     graph_colors: [
         0x5ed6be, // 品牌青绿（主干）
@@ -361,6 +365,8 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     editor_blame_author: 0x4a5568,
     editor_blame_palette: [0x2563eb, 0x0284c7, 0x0d9488, 0x4f46e5, 0x64748b, 0x94a3b8],
     scrollbar_thumb_rgba: 0x4755693d,
+    code_whitespace_rgba: 0x5a647848,
+    code_trailing_ws_rgba: 0xd96b272e,
 
     graph_colors: [
         0x0f9d88, // 翡翠青绿（主干）

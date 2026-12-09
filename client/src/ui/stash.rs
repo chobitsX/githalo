@@ -79,6 +79,15 @@ impl StashReview {
 }
 
 impl DesktopView {
+    pub(super) fn rebuild_stash_patch_for_tab_size(&mut self, cx: &mut Context<Self>) {
+        if let Some((diff, _)) = self.stash_ui.patch.take() {
+            let (patch, job) = ParsedPatch::new_async(&diff);
+            let patch = Rc::new(patch);
+            self.schedule_patch_highlight(&patch, job, cx);
+            self.stash_ui.patch = Some((diff, patch));
+        }
+    }
+
     pub(super) fn sync_stash_view(&mut self, cx: &mut Context<Self>) {
         let worktree = self.active_worktree();
         if self.stash_ui.worktree.as_ref() != worktree {
@@ -92,8 +101,16 @@ impl DesktopView {
         }
 
         let diff = self.workspace.stashes.diff.as_ref();
+        let current_tab = githalo::code_style::tab_size();
         match (diff, self.stash_ui.patch.as_ref()) {
-            (Some(diff), Some((previous, _))) if Arc::ptr_eq(diff, previous) => {}
+            (Some(diff), Some((previous, patch)))
+                if Arc::ptr_eq(diff, previous) && patch.tab_size == current_tab => {}
+            (Some(diff), Some((previous, _))) if Arc::ptr_eq(diff, previous) => {
+                let (patch, job) = ParsedPatch::new_async(diff);
+                let patch = Rc::new(patch);
+                self.schedule_patch_highlight(&patch, job, cx);
+                self.stash_ui.patch = Some((diff.clone(), patch));
+            }
             (None, None) => {}
             (diff, _) => {
                 self.stash_ui.diff_scroll = UniformListScrollHandle::new();
@@ -559,6 +576,8 @@ impl DesktopView {
             self.stash_diff_list(patch.clone(), cx)
         } else if state.diff_loading {
             empty(tr("正在读取 Stash Diff…", "Loading stash diff…")).into_any_element()
+        } else if state.selected_file.is_some() && self.diff_ignore_whitespace {
+            self.diff_ignored_whitespace_empty("stash-diff-ws-empty", cx)
         } else if state.selected_file.is_some() {
             empty(tr("暂无可显示的文本差异", "No displayable text diff")).into_any_element()
         } else {
@@ -622,6 +641,7 @@ impl DesktopView {
                             r.child(div().text_color(rgb(theme().muted)).child(part))
                         })
                     })
+                    .child(self.diff_whitespace_controls("stash-diff-ws", true, cx))
                     .child(self.diff_context_toggle(
                         "stash-diff-context",
                         self.workspace.stashes.diff_full_context,
@@ -814,6 +834,7 @@ impl DesktopView {
                             )
                         }),
                 )
+                .child(self.diff_whitespace_controls("fs-stash-diff-ws", true, cx))
                 .child(self.diff_context_toggle(
                     "fs-stash-diff-context",
                     self.workspace.stashes.diff_full_context,
@@ -873,6 +894,8 @@ impl DesktopView {
             self.stash_diff_list(patch.clone(), cx)
         } else if state.diff_loading {
             empty(tr("正在读取 Stash Diff…", "Loading stash diff…")).into_any_element()
+        } else if self.diff_ignore_whitespace && state.selected_file.is_some() {
+            self.diff_ignored_whitespace_empty("fs-stash-diff-ws-empty", cx)
         } else {
             empty(tr("暂无可显示的文本差异", "No displayable text diff")).into_any_element()
         };

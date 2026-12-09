@@ -12,6 +12,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use crate::branch_ops::PullStrategy;
+use crate::code_style::{
+    CodeLineHeight, CodeStyleSnapshot, DEFAULT_CODE_FONT_SIZE, DEFAULT_TAB_SIZE,
+    normalize_code_font_size, normalize_tab_size,
+};
 use crate::theme::ThemePreference;
 
 /// Active display locale.
@@ -388,6 +392,26 @@ pub struct AppPreferences {
     pub language: LanguagePreference,
     pub theme: ThemePreference,
     pub ui_scale: u16,
+    /// 全局代码字号（px，范围 10..=22，默认 13）。
+    pub code_font_size: u16,
+    /// 代码与 Diff 行距密度档位。
+    pub code_line_height: CodeLineHeight,
+    /// 自定义代码等宽字体名称（空串表示跟随平台默认字体）。
+    pub code_font_family: String,
+    /// Tab 缩进宽度（2 / 4 / 8，默认 4）。
+    pub code_tab_size: u8,
+    /// Diff 查看时是否全局忽略空白字符变更（`--ignore-all-space`）。
+    pub diff_ignore_whitespace: bool,
+    /// 是否在 Diff 与内置编辑器中可视化显示空白字符与行尾空白。
+    pub diff_show_whitespace: bool,
+    /// 内置代码编辑器默认是否开启软换行。
+    pub editor_soft_wrap: bool,
+    /// 内置代码编辑器默认是否显示行号。
+    pub editor_show_line_numbers: bool,
+    /// 内置代码编辑器默认是否显示 Git 行变更标记。
+    pub editor_show_git_markers: bool,
+    /// 内置代码编辑器默认是否开启行内 Git Blame。
+    pub editor_show_inline_blame: bool,
     pub pull_strategy: PullStrategy,
     pub show_commit_details: bool,
     /// 提交详情面板停靠位置（右侧或底部，默认右侧）。
@@ -457,6 +481,16 @@ impl Default for AppPreferences {
             language: LanguagePreference::System,
             theme: ThemePreference::System,
             ui_scale: 100,
+            code_font_size: DEFAULT_CODE_FONT_SIZE,
+            code_line_height: CodeLineHeight::Default,
+            code_font_family: String::new(),
+            code_tab_size: DEFAULT_TAB_SIZE,
+            diff_ignore_whitespace: false,
+            diff_show_whitespace: false,
+            editor_soft_wrap: false,
+            editor_show_line_numbers: true,
+            editor_show_git_markers: true,
+            editor_show_inline_blame: false,
             pull_strategy: PullStrategy::FastForwardOnly,
             show_commit_details: true,
             commit_details_position: CommitDetailsPosition::Right,
@@ -493,6 +527,21 @@ impl Default for AppPreferences {
 }
 
 impl AppPreferences {
+    /// 构造与当前偏好一致的代码排版快照，供启动时或保存前同步至全局原子状态。
+    pub fn code_style_snapshot(&self) -> CodeStyleSnapshot {
+        CodeStyleSnapshot {
+            font_size: normalize_code_font_size(self.code_font_size),
+            line_height: self.code_line_height,
+            font_family: self.code_font_family.trim().to_owned(),
+            tab_size: normalize_tab_size(self.code_tab_size),
+            show_whitespace: self.diff_show_whitespace,
+            editor_soft_wrap: self.editor_soft_wrap,
+            editor_show_line_numbers: self.editor_show_line_numbers,
+            editor_show_git_markers: self.editor_show_git_markers,
+            editor_show_inline_blame: self.editor_show_inline_blame,
+        }
+    }
+
     pub fn default_path() -> PathBuf {
         let mut path = crate::workspace::database_path();
         path.set_file_name("preferences.ini");
@@ -523,6 +572,28 @@ impl AppPreferences {
                         prefs.ui_scale = normalize_ui_scale(parsed);
                     }
                 }
+                "code_font_size" => {
+                    if let Ok(parsed) = value.trim().parse::<u16>() {
+                        prefs.code_font_size = normalize_code_font_size(parsed);
+                    }
+                }
+                "code_line_height" => {
+                    prefs.code_line_height = CodeLineHeight::from_key(value);
+                }
+                "code_font_family" => {
+                    prefs.code_font_family = decode_pref_value(value.trim());
+                }
+                "code_tab_size" => {
+                    if let Ok(parsed) = value.trim().parse::<u8>() {
+                        prefs.code_tab_size = normalize_tab_size(parsed);
+                    }
+                }
+                "diff_ignore_whitespace" => prefs.diff_ignore_whitespace = parse_bool(value),
+                "diff_show_whitespace" => prefs.diff_show_whitespace = parse_bool(value),
+                "editor_soft_wrap" => prefs.editor_soft_wrap = parse_bool(value),
+                "editor_show_line_numbers" => prefs.editor_show_line_numbers = parse_bool(value),
+                "editor_show_git_markers" => prefs.editor_show_git_markers = parse_bool(value),
+                "editor_show_inline_blame" => prefs.editor_show_inline_blame = parse_bool(value),
                 "pull_strategy" => {
                     prefs.pull_strategy = match value.trim().to_ascii_lowercase().as_str() {
                         "merge" => PullStrategy::Merge,
@@ -644,10 +715,20 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\npull_strategy={}\nshow_commit_details={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\nshow_commit_details={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
+            normalize_code_font_size(self.code_font_size),
+            self.code_line_height.as_key(),
+            encode_pref_value(self.code_font_family.trim()),
+            normalize_tab_size(self.code_tab_size),
+            self.diff_ignore_whitespace,
+            self.diff_show_whitespace,
+            self.editor_soft_wrap,
+            self.editor_show_line_numbers,
+            self.editor_show_git_markers,
+            self.editor_show_inline_blame,
             pull_key,
             self.show_commit_details,
             self.commit_details_position.as_key(),
@@ -832,6 +913,16 @@ mod tests {
             language: LanguagePreference::EnUs,
             theme: ThemePreference::Light,
             ui_scale: 110,
+            code_font_size: 16,
+            code_line_height: CodeLineHeight::Relaxed,
+            code_font_family: "Fira Code".to_owned(),
+            code_tab_size: 2,
+            diff_ignore_whitespace: true,
+            diff_show_whitespace: true,
+            editor_soft_wrap: true,
+            editor_show_line_numbers: false,
+            editor_show_git_markers: false,
+            editor_show_inline_blame: true,
             pull_strategy: PullStrategy::Rebase,
             show_commit_details: false,
             commit_details_position: CommitDetailsPosition::Bottom,
@@ -938,6 +1029,16 @@ mod tests {
         );
         assert!(loaded.git_path.is_empty());
         assert!(loaded.repo_git_paths.is_empty());
+        assert_eq!(loaded.code_font_size, DEFAULT_CODE_FONT_SIZE);
+        assert_eq!(loaded.code_line_height, CodeLineHeight::Default);
+        assert!(loaded.code_font_family.is_empty());
+        assert_eq!(loaded.code_tab_size, DEFAULT_TAB_SIZE);
+        assert!(!loaded.diff_ignore_whitespace);
+        assert!(!loaded.diff_show_whitespace);
+        assert!(!loaded.editor_soft_wrap);
+        assert!(loaded.editor_show_line_numbers);
+        assert!(loaded.editor_show_git_markers);
+        assert!(!loaded.editor_show_inline_blame);
     }
 
     #[test]

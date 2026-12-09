@@ -729,6 +729,77 @@ impl WorkingPatch {
 }
 
 impl DesktopView {
+    pub(super) fn rebuild_daily_patches_for_tab_size(&mut self, cx: &mut Context<Self>) {
+        if let Some(existing) = self.daily_ui.patch.as_ref() {
+            let diff = existing.diff.clone();
+            let (working, job) = WorkingPatch::new_async(diff);
+            self.schedule_patch_highlight(&working.patch, job, cx);
+            self.daily_ui.patch = Some(working);
+        }
+        if let Some(review) = self.workspace.daily.review.as_ref()
+            && let ReviewKind::Commit { preview, .. } = &review.kind
+        {
+            let (patch, job) = ParsedPatch::new_async(&preview.text);
+            let patch = Rc::new(patch);
+            self.schedule_patch_highlight(&patch, job, cx);
+            self.daily_ui.review_patch = Some((review.id, patch));
+        }
+    }
+
+    fn working_ignore_whitespace_banner(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = theme();
+        div()
+            .id(id)
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .px(rems(1.))
+            .py(px(5.))
+            .bg(rgb(t.diff_hunk_bg))
+            .border_b_1()
+            .border_color(rgb(t.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(icon_sized(Icon::Compare, t.warning, 13.))
+                    .child(
+                        elide(tr(
+                            "已开启「忽略空白」，当前仅支持整文件暂存 / 取消暂存（按块与按行操作已禁用）",
+                            "Ignore whitespace is active — only whole-file stage/unstage is available (hunk & line actions are disabled)",
+                        ))
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.text)),
+                    ),
+            )
+            .child(
+                command_button(
+                    if id == "fs-working-ignore-ws-banner" {
+                        "fs-working-disable-ignore-ws"
+                    } else {
+                        "working-disable-ignore-ws"
+                    },
+                    tr("关闭忽略空白", "Show whitespace diffs"),
+                    false,
+                    true,
+                )
+                .h(px(22.))
+                .text_size(px(11.))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.set_diff_ignore_whitespace(false, cx);
+                })),
+            )
+    }
+
     pub(super) fn commit_options(&self) -> CommitOptions {
         CommitOptions {
             sign_off: self.commit_sign_off,
@@ -929,7 +1000,13 @@ impl DesktopView {
         }
         let diff = self.workspace.daily.diff.as_ref();
         let previous = self.daily_ui.patch.as_ref().map(|patch| &patch.diff);
-        if !same_arc(previous, diff) {
+        let current_tab = githalo::code_style::tab_size();
+        let tab_stale = self
+            .daily_ui
+            .patch
+            .as_ref()
+            .is_some_and(|patch| patch.patch.tab_size != current_tab);
+        if !same_arc(previous, diff) || tab_stale {
             let same_file_and_side = match (previous, diff) {
                 (Some(prev), Some(next)) => {
                     prev.worktree == next.worktree
@@ -946,7 +1023,7 @@ impl DesktopView {
                 self.daily_ui.patch = None;
             }
             self.daily_ui.selected_hunks.clear();
-            if !same_file_and_side {
+            if !same_file_and_side && !tab_stale {
                 self.daily_ui.diff_block_idx = 0;
                 self.daily_ui.patch_scroll = UniformListScrollHandle::new();
             }
@@ -966,8 +1043,13 @@ impl DesktopView {
             }
         }
         let review = self.workspace.daily.review.as_ref();
-        if self.daily_ui.review_patch.as_ref().map(|(id, _)| *id) != review.map(|review| review.id)
-        {
+        let review_stale = match (self.daily_ui.review_patch.as_ref(), review) {
+            (Some((id, patch)), Some(rev)) => *id != rev.id || patch.tab_size != current_tab,
+            (None, Some(rev)) => matches!(rev.kind, ReviewKind::Commit { .. }),
+            (Some(_), None) => true,
+            (None, None) => false,
+        };
+        if review_stale {
             self.daily_ui.review_patch = review.and_then(|review| match &review.kind {
                 ReviewKind::Commit { preview, .. } => {
                     let (patch, job) = ParsedPatch::new_async(&preview.text);
@@ -3647,11 +3729,16 @@ impl DesktopView {
             })
             .child(div().flex_1())
             .children(patch.map(|patch| self.working_patch_commands(patch, cx)));
+        let show_ws_banner =
+            patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
             _ if state.diff_loading && patch.is_none() => {
                 empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
             }
             Some(patch) if !patch.patch.lines.is_empty() => self.working_patch_list(patch, cx),
+            Some(patch) if patch.diff.ignore_whitespace || state.diff_ignore_whitespace => {
+                self.diff_ignored_whitespace_empty("working-diff-ws-empty", cx)
+            }
             Some(_) => empty(tr(
                 "此文件没有可显示的文本差异",
                 "No displayable text diff for this file",
@@ -3673,6 +3760,7 @@ impl DesktopView {
                     tr("工作区 Diff", "Working tree diff"),
                     format!("{}  ·  {path_display}", side_label(*side)),
                 )
+                .child(self.diff_whitespace_controls("working-diff-ws", true, cx))
                 .child(self.diff_context_toggle(
                     "working-diff-context",
                     self.workspace.daily.diff_full_context,
@@ -3703,6 +3791,9 @@ impl DesktopView {
                 ),
             )
             .child(toolbar)
+            .when(show_ws_banner, |panel| {
+                panel.child(self.working_ignore_whitespace_banner("working-ignore-ws-banner", cx))
+            })
             .child(content)
     }
 
@@ -3946,6 +4037,7 @@ impl DesktopView {
                         }),
                 )
             })
+            .child(self.diff_whitespace_controls("fs-working-diff-ws", true, cx))
             .child(self.diff_context_toggle(
                 "fs-working-diff-context",
                 self.workspace.daily.diff_full_context,
@@ -3959,11 +4051,16 @@ impl DesktopView {
             .child(self.diff_mode_toggle("fs-working-diff-mode", cx))
             .children(patch.map(|p| self.working_patch_commands(p, cx)));
 
+        let show_ws_banner =
+            patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
             _ if state.diff_loading && patch.is_none() => {
                 empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
             }
             Some(patch) if !patch.patch.lines.is_empty() => self.working_patch_list(patch, cx),
+            Some(patch) if patch.diff.ignore_whitespace || state.diff_ignore_whitespace => {
+                self.diff_ignored_whitespace_empty("fs-working-diff-ws-empty", cx)
+            }
             Some(_) => empty(tr(
                 "此文件没有可显示的文本差异",
                 "No displayable text diff for this file",
@@ -3981,6 +4078,10 @@ impl DesktopView {
             .size_full()
             .bg(rgb(theme().panel))
             .child(header)
+            .when(show_ws_banner, |panel| {
+                panel
+                    .child(self.working_ignore_whitespace_banner("fs-working-ignore-ws-banner", cx))
+            })
             .child(content)
     }
 
@@ -3989,7 +4090,12 @@ impl DesktopView {
             && !self.workspace.daily.diff_loading
             && !self.workspace.daily.changes_loading;
         let diff = &patch.diff;
-        let hunks = self.daily_ui.selected_hunks.len();
+        let ignore_ws = diff.ignore_whitespace || self.workspace.daily.diff_ignore_whitespace;
+        let hunks = if ignore_ws {
+            0
+        } else {
+            self.daily_ui.selected_hunks.len()
+        };
         let update = if diff.side == DiffSide::Staged {
             tr("取消暂存", "Unstage")
         } else {
@@ -4046,7 +4152,13 @@ impl DesktopView {
                                     draft_key(&update_diff.worktree),
                                     std::slice::from_ref(&update_diff.file.path),
                                 );
-                                let hunks = view.daily_ui.selected_hunks.iter().copied().collect();
+                                let hunks = if update_diff.ignore_whitespace
+                                    || view.workspace.daily.diff_ignore_whitespace
+                                {
+                                    Vec::new()
+                                } else {
+                                    view.daily_ui.selected_hunks.iter().copied().collect()
+                                };
                                 view.dispatch_daily(
                                     DailyAction::UpdateIndex {
                                         diff: update_diff.clone(),
@@ -4151,7 +4263,10 @@ impl DesktopView {
         ) {
             return None;
         }
-        if !patch.applicable {
+        if !patch.applicable
+            || diff.ignore_whitespace
+            || self.workspace.daily.diff_ignore_whitespace
+        {
             return None;
         }
         let disabled = !self.daily_can_write()
@@ -4294,6 +4409,8 @@ impl DesktopView {
     ) {
         if !self.daily_can_write()
             || self.daily_ui.applying_block
+            || diff.ignore_whitespace
+            || self.workspace.daily.diff_ignore_whitespace
             || !same_arc(self.workspace.daily.diff.as_ref(), Some(&diff))
         {
             return;
@@ -4426,6 +4543,8 @@ impl DesktopView {
     ) {
         if !self.daily_can_write()
             || self.daily_ui.applying_block
+            || diff.ignore_whitespace
+            || self.workspace.daily.diff_ignore_whitespace
             || !same_arc(self.workspace.daily.diff.as_ref(), Some(&diff))
         {
             return;
@@ -4676,7 +4795,8 @@ impl DesktopView {
         title: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let selected = self.daily_ui.selected_hunks.contains(&id);
+        let ignore_ws = patch.diff.ignore_whitespace || self.workspace.daily.diff_ignore_whitespace;
+        let selected = !ignore_ws && self.daily_ui.selected_hunks.contains(&id);
         let toggled = if selected {
             Toggled::True
         } else {
@@ -4695,7 +4815,7 @@ impl DesktopView {
             .aria_toggled(toggled)
             .tab_index(0)
             .w_full()
-            .h(rems(1.375))
+            .h(px(githalo::code_style::row_height_px()))
             .overflow_hidden()
             .px(px(9.))
             .flex()
@@ -4703,11 +4823,24 @@ impl DesktopView {
             .gap(px(6.))
             .bg(rgb(if selected { t.active } else { t.diff_hunk_bg }))
             .text_color(rgb(t.link))
-            .text_size(rems(0.76))
+            .text_size(px(
+                (githalo::code_style::font_size_px() * 0.92).clamp(11.0, 16.0)
+            ))
             .whitespace_nowrap()
-            .hover(move |row| row.bg(rgb(t.active)))
-            .focus_visible(move |row| row.bg(rgb(t.active)))
-            .child(check_indicator(selected))
+            .when(!ignore_ws, |row| {
+                row.hover(move |r| r.bg(rgb(t.active)))
+                    .focus_visible(move |r| r.bg(rgb(t.active)))
+                    .child(check_indicator(selected))
+            })
+            .when(ignore_ws, |row| {
+                row.opacity(0.68).tooltip(tooltip(
+                    tr(
+                        "已开启忽略空白，暂不可勾选变更块；关闭后可恢复按块操作",
+                        "Hunk selection is disabled while Ignore Whitespace is active",
+                    )
+                    .to_owned(),
+                ))
+            })
             .child(elide(label).flex_1().min_w_0())
             .when(can_fullscreen_hunk, |row| {
                 row.child(
@@ -4750,14 +4883,16 @@ impl DesktopView {
                         })),
                 )
             })
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if same_arc(view.workspace.daily.diff.as_ref(), Some(&diff))
-                    && !view.daily_ui.selected_hunks.remove(&id)
-                {
-                    view.daily_ui.selected_hunks.insert(id);
-                }
-                cx.notify();
-            }))
+            .when(!ignore_ws, |row| {
+                row.on_click(cx.listener(move |view, _, _, cx| {
+                    if same_arc(view.workspace.daily.diff.as_ref(), Some(&diff))
+                        && !view.daily_ui.selected_hunks.remove(&id)
+                    {
+                        view.daily_ui.selected_hunks.insert(id);
+                    }
+                    cx.notify();
+                }))
+            })
             .into_any_element()
     }
 

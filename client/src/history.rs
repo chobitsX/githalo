@@ -14,6 +14,13 @@ const PATCH_LIMIT: u64 = 512 * 1024;
 /// 完整上下文文件对比（`--unified=999999`）的单次最大预览字节上限，防止巨型压缩文件耗尽内存或阻塞。
 pub const FULL_FILE_PATCH_LIMIT: u64 = 4 * 1024 * 1024;
 
+/// Diff 查询参数（完整上下文与忽略空白变更）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct DiffQueryOptions {
+    pub full_context: bool,
+    pub ignore_whitespace: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CommitRefKind {
     Head,
@@ -747,11 +754,29 @@ pub fn file_diff_for_commits_with_context(
     file: &ChangedFile,
     full_context: bool,
 ) -> Result<String, String> {
+    file_diff_for_commits_with_options(
+        root,
+        oids,
+        file,
+        DiffQueryOptions {
+            full_context,
+            ignore_whitespace: false,
+        },
+    )
+}
+
+/// 按给定 [`DiffQueryOptions`] 读取一个或多个连续/非连续提交的文件差异。
+pub fn file_diff_for_commits_with_options(
+    root: &Path,
+    oids: &[String],
+    file: &ChangedFile,
+    options: DiffQueryOptions,
+) -> Result<String, String> {
     if oids.is_empty() {
         return Ok(String::new());
     }
     if oids.len() == 1 {
-        return file_diff_with_context(root, &oids[0], file, full_context);
+        return file_diff_with_options(root, &oids[0], file, options);
     }
     let meta = read_commit_meta_batch(root, oids, false)?;
     let oldest = oids.last().expect("at least two oids");
@@ -759,7 +784,7 @@ pub fn file_diff_for_commits_with_context(
     if let Some(base) = contiguous_range_base(root, oids, oldest_parent)? {
         let mut cmd = diff_tree(root);
         cmd.args([&base, &oids[0]]);
-        return file_diff_from_with_context(&mut cmd, file, full_context);
+        return file_diff_from_with_options(&mut cmd, file, options);
     }
     // 非连续多提交聚合（每个提交各自独立输出补丁，不适用单一旧/新整文件上下文）。
     let stdin_data = build_diff_tree_stdin(oids, &meta.first_parents, false);
@@ -780,7 +805,15 @@ pub fn file_diff_for_commits_with_context(
         "--format=commit %h",
         "--stdin",
     ]);
-    let raw = file_diff_from_with_stdin(&mut cmd, file, Some(&stdin_data), false)?;
+    let raw = file_diff_from_with_stdin(
+        &mut cmd,
+        file,
+        Some(&stdin_data),
+        DiffQueryOptions {
+            full_context: false,
+            ignore_whitespace: options.ignore_whitespace,
+        },
+    )?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(String::new());
@@ -840,7 +873,24 @@ pub fn file_diff_with_context(
     file: &ChangedFile,
     full_context: bool,
 ) -> Result<String, String> {
-    file_diff_from_with_context(&mut comparison(root, oid)?, file, full_context)
+    file_diff_with_options(
+        root,
+        oid,
+        file,
+        DiffQueryOptions {
+            full_context,
+            ignore_whitespace: false,
+        },
+    )
+}
+
+pub fn file_diff_with_options(
+    root: &Path,
+    oid: &str,
+    file: &ChangedFile,
+    options: DiffQueryOptions,
+) -> Result<String, String> {
+    file_diff_from_with_options(&mut comparison(root, oid)?, file, options)
 }
 
 // A literal Git path also matches its descendants. Escape the first byte of the basename
@@ -869,30 +919,29 @@ fn file_pathspec(path: &Path) -> Result<OsString, String> {
     os_string(&spec)
 }
 
-pub(crate) fn file_diff_from(cmd: &mut Command, file: &ChangedFile) -> Result<String, String> {
-    file_diff_from_with_context(cmd, file, false)
-}
-
-pub(crate) fn file_diff_from_with_context(
+pub(crate) fn file_diff_from_with_options(
     cmd: &mut Command,
     file: &ChangedFile,
-    full_context: bool,
+    options: DiffQueryOptions,
 ) -> Result<String, String> {
-    file_diff_from_with_stdin(cmd, file, None, full_context)
+    file_diff_from_with_stdin(cmd, file, None, options)
 }
 
 fn file_diff_from_with_stdin(
     cmd: &mut Command,
     file: &ChangedFile,
     stdin_input: Option<&[u8]>,
-    full_context: bool,
+    options: DiffQueryOptions,
 ) -> Result<String, String> {
     cmd.env_remove("GIT_LITERAL_PATHSPECS").arg("--patch");
-    if full_context {
+    if options.full_context {
         cmd.arg("--unified=999999");
     }
+    if options.ignore_whitespace {
+        cmd.arg("--ignore-all-space");
+    }
     cmd.arg("--");
-    let limit = if full_context {
+    let limit = if options.full_context {
         FULL_FILE_PATCH_LIMIT
     } else {
         PATCH_LIMIT
@@ -939,7 +988,7 @@ fn file_diff_from_with_stdin(
     let (status, truncated, mut data) = result.map_err(|e| e.to_string())?;
     if truncated {
         data.truncate(limit as usize);
-        let notice = if full_context {
+        let notice = if options.full_context {
             "\n… 差异较大，仅预览前 4 MiB …"
         } else {
             "\n… 差异较大，仅预览前 512 KiB …"
@@ -1162,12 +1211,31 @@ pub fn compare_file_diff_with_context(
     file: &ChangedFile,
     full_context: bool,
 ) -> Result<String, String> {
+    compare_file_diff_with_options(
+        root,
+        from_oid,
+        to_oid,
+        file,
+        DiffQueryOptions {
+            full_context,
+            ignore_whitespace: false,
+        },
+    )
+}
+
+pub fn compare_file_diff_with_options(
+    root: &Path,
+    from_oid: &str,
+    to_oid: &str,
+    file: &ChangedFile,
+    options: DiffQueryOptions,
+) -> Result<String, String> {
     if !is_oid(from_oid.as_bytes()) || !is_oid(to_oid.as_bytes()) {
         return Err("无效的比较提交 ID".into());
     }
     let mut cmd = diff_tree(root);
     cmd.args([from_oid, to_oid]);
-    file_diff_from_with_context(&mut cmd, file, full_context)
+    file_diff_from_with_options(&mut cmd, file, options)
 }
 
 fn diff_working_tree_cmd(root: &Path, from_oid: &str) -> Result<Command, String> {
@@ -1203,8 +1271,17 @@ pub fn compare_working_tree_file_diff(
     from_oid: &str,
     file: &ChangedFile,
 ) -> Result<String, String> {
+    compare_working_tree_file_diff_with_options(root, from_oid, file, DiffQueryOptions::default())
+}
+
+pub fn compare_working_tree_file_diff_with_options(
+    root: &Path,
+    from_oid: &str,
+    file: &ChangedFile,
+    options: DiffQueryOptions,
+) -> Result<String, String> {
     let mut cmd = diff_working_tree_cmd(root, from_oid)?;
-    file_diff_from(&mut cmd, file)
+    file_diff_from_with_options(&mut cmd, file, options)
 }
 
 /// Return all parents of `oid` in stored commit header order.
@@ -1266,12 +1343,31 @@ pub fn file_diff_to_parent_with_context(
     file: &ChangedFile,
     full_context: bool,
 ) -> Result<String, String> {
+    file_diff_to_parent_with_options(
+        root,
+        parent_oid,
+        oid,
+        file,
+        DiffQueryOptions {
+            full_context,
+            ignore_whitespace: false,
+        },
+    )
+}
+
+pub fn file_diff_to_parent_with_options(
+    root: &Path,
+    parent_oid: &str,
+    oid: &str,
+    file: &ChangedFile,
+    options: DiffQueryOptions,
+) -> Result<String, String> {
     if !is_oid(parent_oid.as_bytes()) || !is_oid(oid.as_bytes()) {
         return Err("无效的提交 ID".into());
     }
     let mut cmd = diff_tree(root);
     cmd.args([parent_oid, oid]);
-    file_diff_from_with_context(&mut cmd, file, full_context)
+    file_diff_from_with_options(&mut cmd, file, options)
 }
 
 /// Load aggregated changed files with optional per-parent groups for merge commits.
@@ -1430,7 +1526,7 @@ fn run_no_index_diff(
     right: &Path,
     display_left: &str,
     display_right: &str,
-    full_context: bool,
+    options: DiffQueryOptions,
 ) -> Result<String, String> {
     let mut cmd = read_command(root);
     cmd.args([
@@ -1444,15 +1540,18 @@ fn run_no_index_diff(
         "--src-prefix=a/",
         "--dst-prefix=b/",
     ]);
-    if full_context {
+    if options.full_context {
         cmd.arg("--unified=999999");
+    }
+    if options.ignore_whitespace {
+        cmd.arg("--ignore-all-space");
     }
     cmd.arg("--")
         .arg(crate::platform::git_path(left))
         .arg(crate::platform::git_path(right))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let limit = if full_context {
+    let limit = if options.full_context {
         FULL_FILE_PATCH_LIMIT
     } else {
         PATCH_LIMIT
@@ -1480,7 +1579,7 @@ fn run_no_index_diff(
     // `git diff --no-index` exits 0 when identical and 1 when differences exist.
     if truncated {
         data.truncate(limit as usize);
-        let notice = if full_context {
+        let notice = if options.full_context {
             "\n… 差异较大，仅预览前 4 MiB …"
         } else {
             "\n… 差异较大，仅预览前 512 KiB …"
@@ -1544,6 +1643,27 @@ pub fn diff_commit_file_with_local_with_context(
     use_before: bool,
     explicit_parent: Option<&str>,
     full_context: bool,
+) -> Result<LocalCompareDiff, String> {
+    diff_commit_file_with_local_with_options(
+        root,
+        oids,
+        file,
+        use_before,
+        explicit_parent,
+        DiffQueryOptions {
+            full_context,
+            ignore_whitespace: false,
+        },
+    )
+}
+
+pub fn diff_commit_file_with_local_with_options(
+    root: &Path,
+    oids: &[String],
+    file: &ChangedFile,
+    use_before: bool,
+    explicit_parent: Option<&str>,
+    options: DiffQueryOptions,
 ) -> Result<LocalCompareDiff, String> {
     if oids.is_empty() {
         return Err("未选择提交".into());
@@ -1633,7 +1753,7 @@ pub fn diff_commit_file_with_local_with_context(
             status: "M".to_owned(),
             previous_path: None,
         };
-        file_diff_from_with_context(&mut cmd, &probe, full_context)?
+        file_diff_from_with_options(&mut cmd, &probe, options)?
     } else if !left_exists && right_exists {
         run_no_index_diff(
             root,
@@ -1641,7 +1761,7 @@ pub fn diff_commit_file_with_local_with_context(
             &abs_local,
             &left_path.display().to_string(),
             &local_path.display().to_string(),
-            full_context,
+            options,
         )?
     } else {
         // Rename where disk only has the other path: materialize the blob to a secure temp file with 2 MiB cap.
@@ -1665,7 +1785,7 @@ pub fn diff_commit_file_with_local_with_context(
             right_arg,
             &left_path.display().to_string(),
             &local_path.display().to_string(),
-            full_context,
+            options,
         )?
     };
 
@@ -1783,4 +1903,81 @@ pub(crate) fn build_files_patch_ordered(
     }
     let data = run_with_stdin(&mut cmd, &stdin_data)?;
     Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    #[test]
+    fn ignore_whitespace_hides_indentation_only_commit_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init", "-b", "main"]);
+        run_git(root, &["config", "user.name", "GitHalo Tester"]);
+        run_git(root, &["config", "user.email", "tester@githalo.dev"]);
+
+        fs::write(root.join("code.rs"), "fn main() {\n    let a = 1;\n}\n").unwrap();
+        run_git(root, &["add", "code.rs"]);
+        run_git(root, &["commit", "-m", "init"]);
+
+        // 仅变更缩进空格，不改实际逻辑。
+        fs::write(
+            root.join("code.rs"),
+            "fn main() {\n        let  a  =  1;\n}\n",
+        )
+        .unwrap();
+        run_git(root, &["add", "code.rs"]);
+        run_git(root, &["commit", "-m", "reformat spaces"]);
+        let oid = run_git(root, &["rev-parse", "HEAD"]);
+
+        let file = ChangedFile {
+            path: PathBuf::from("code.rs"),
+            status: "M".to_owned(),
+            previous_path: None,
+        };
+        let normal = file_diff_with_options(
+            root,
+            &oid,
+            &file,
+            DiffQueryOptions {
+                full_context: false,
+                ignore_whitespace: false,
+            },
+        )
+        .unwrap();
+        assert!(normal.contains("let a = 1;"));
+        assert!(normal.contains("let  a  =  1;"));
+
+        let ignored = file_diff_with_options(
+            root,
+            &oid,
+            &file,
+            DiffQueryOptions {
+                full_context: false,
+                ignore_whitespace: true,
+            },
+        )
+        .unwrap();
+        assert!(
+            ignored.trim().is_empty(),
+            "expected empty patch when ignoring whitespace, got: {ignored}"
+        );
+    }
 }

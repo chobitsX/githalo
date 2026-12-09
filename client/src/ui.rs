@@ -53,6 +53,10 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use githalo::branch_ops::{PullStrategy, RemoteOperation};
+use githalo::code_style::{
+    self, CodeLineHeight, CodeStyleSnapshot, DEFAULT_CODE_FONT_SIZE, DEFAULT_TAB_SIZE,
+    MAX_CODE_FONT_SIZE, MIN_CODE_FONT_SIZE, normalize_code_font_size, normalize_tab_size,
+};
 use githalo::i18n::{
     self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode,
     CommitDetailsPosition, LanguagePreference, MarkdownViewMode, is_zh,
@@ -328,6 +332,17 @@ pub struct DesktopView {
     pub(super) language_pref: LanguagePreference,
     pub(super) theme_pref: ThemePreference,
     pub(super) ui_scale: u16,
+    pub(super) code_font_size: u16,
+    pub(super) code_line_height: CodeLineHeight,
+    pub(super) code_font_family: String,
+    pub(super) code_tab_size: u8,
+    pub(super) diff_ignore_whitespace: bool,
+    pub(super) diff_show_whitespace: bool,
+    pub(super) editor_soft_wrap: bool,
+    pub(super) editor_show_line_numbers: bool,
+    pub(super) editor_show_git_markers: bool,
+    pub(super) editor_show_inline_blame: bool,
+    pub(super) monospace_fonts_cache: Option<Vec<String>>,
     pub(super) default_pull_strategy: PullStrategy,
     pub(super) show_commit_details: bool,
     pub(super) commit_details_position: CommitDetailsPosition,
@@ -380,6 +395,8 @@ pub struct DesktopView {
     pub(super) last_update_check_epoch: u64,
     pub(super) skipped_update_version: String,
     app_update: updater_ui::AppUpdateState,
+    pub(super) update_toast_dismissed: bool,
+    pub(super) update_toast_dismissed_version: Option<String>,
     last_activation_reload: Option<Instant>,
     suppress_activation_reload_until: Option<Instant>,
     last_handled_conflict_seq: u64,
@@ -428,8 +445,12 @@ impl DesktopView {
         app_theme::set_theme(resolved_theme);
         let ui_scale = normalize_ui_scale(prefs.ui_scale);
         window.set_rem_size(px(16. * (ui_scale as f32 / 100.)));
+        code_style::apply_code_style(&prefs.code_style_snapshot());
         let (mut workspace, updates) = Workspace::new(database_path());
         workspace.show_changes_to_parents = prefs.show_changes_to_parents;
+        workspace.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
+        workspace.daily.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
+        workspace.stashes.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
         workspace.dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
             interval: prefs.auto_fetch_interval,
             scope: prefs.auto_fetch_scope,
@@ -515,6 +536,7 @@ impl DesktopView {
                             cx,
                         );
                     }
+                    view.maybe_auto_check_updates(cx);
                 }
             }
         })
@@ -608,6 +630,17 @@ impl DesktopView {
             language_pref: prefs.language,
             theme_pref: prefs.theme,
             ui_scale,
+            code_font_size: normalize_code_font_size(prefs.code_font_size),
+            code_line_height: prefs.code_line_height,
+            code_font_family: prefs.code_font_family,
+            code_tab_size: normalize_tab_size(prefs.code_tab_size),
+            diff_ignore_whitespace: prefs.diff_ignore_whitespace,
+            diff_show_whitespace: prefs.diff_show_whitespace,
+            editor_soft_wrap: prefs.editor_soft_wrap,
+            editor_show_line_numbers: prefs.editor_show_line_numbers,
+            editor_show_git_markers: prefs.editor_show_git_markers,
+            editor_show_inline_blame: prefs.editor_show_inline_blame,
+            monospace_fonts_cache: None,
             default_pull_strategy: prefs.pull_strategy,
             show_commit_details: prefs.show_commit_details,
             commit_details_position: prefs.commit_details_position,
@@ -662,6 +695,8 @@ impl DesktopView {
             last_update_check_epoch: prefs.last_update_check_epoch,
             skipped_update_version: prefs.skipped_update_version,
             app_update: updater_ui::AppUpdateState::Idle,
+            update_toast_dismissed: false,
+            update_toast_dismissed_version: None,
             last_activation_reload: Some(Instant::now()),
             suppress_activation_reload_until: None,
             last_handled_conflict_seq: 0,
@@ -706,6 +741,16 @@ impl DesktopView {
             language: self.language_pref,
             theme: self.theme_pref,
             ui_scale: self.ui_scale,
+            code_font_size: normalize_code_font_size(self.code_font_size),
+            code_line_height: self.code_line_height,
+            code_font_family: self.code_font_family.clone(),
+            code_tab_size: normalize_tab_size(self.code_tab_size),
+            diff_ignore_whitespace: self.diff_ignore_whitespace,
+            diff_show_whitespace: self.diff_show_whitespace,
+            editor_soft_wrap: self.editor_soft_wrap,
+            editor_show_line_numbers: self.editor_show_line_numbers,
+            editor_show_git_markers: self.editor_show_git_markers,
+            editor_show_inline_blame: self.editor_show_inline_blame,
             pull_strategy: self.default_pull_strategy,
             show_commit_details: self.show_commit_details,
             commit_details_position: self.commit_details_position,
@@ -883,6 +928,218 @@ impl DesktopView {
             self.diff_side_by_side = side_by_side;
             self.save_preferences();
             self.refresh_app_menus(cx);
+            cx.notify();
+        }
+    }
+
+    fn sync_code_style_global(&self) {
+        code_style::apply_code_style(&CodeStyleSnapshot {
+            font_size: self.code_font_size,
+            line_height: self.code_line_height,
+            font_family: self.code_font_family.clone(),
+            tab_size: self.code_tab_size,
+            show_whitespace: self.diff_show_whitespace,
+            editor_soft_wrap: self.editor_soft_wrap,
+            editor_show_line_numbers: self.editor_show_line_numbers,
+            editor_show_git_markers: self.editor_show_git_markers,
+            editor_show_inline_blame: self.editor_show_inline_blame,
+        });
+    }
+
+    fn notify_code_views_style_changed(&mut self, cx: &mut Context<Self>) {
+        self.file_viewer_ui.invalidate_editor_layouts(cx);
+        self.custom_tabs.invalidate_editor_layouts(cx);
+        self.file_viewer_ui.remeasure_previews(cx);
+    }
+
+    pub(super) fn ensure_monospace_fonts_cached(&mut self, window: &Window) {
+        if self.monospace_fonts_cache.is_none() {
+            let all = window.text_system().all_font_names();
+            self.monospace_fonts_cache = Some(code_style::filter_monospace_fonts(&all));
+        }
+    }
+
+    pub(super) fn set_code_font_size(&mut self, size: u16, cx: &mut Context<Self>) {
+        let normalized = normalize_code_font_size(size);
+        if self.code_font_size != normalized {
+            self.code_font_size = normalized;
+            self.sync_code_style_global();
+            self.notify_code_views_style_changed(cx);
+            self.save_preferences();
+            self.refresh_app_menus(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn step_code_font_size(&mut self, delta: i16, cx: &mut Context<Self>) {
+        let next = (self.code_font_size as i16 + delta)
+            .clamp(MIN_CODE_FONT_SIZE as i16, MAX_CODE_FONT_SIZE as i16) as u16;
+        self.set_code_font_size(next, cx);
+    }
+
+    pub(super) fn set_code_line_height(&mut self, lh: CodeLineHeight, cx: &mut Context<Self>) {
+        if self.code_line_height != lh {
+            self.code_line_height = lh;
+            self.sync_code_style_global();
+            self.notify_code_views_style_changed(cx);
+            self.save_preferences();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_code_font_family(&mut self, family: String, cx: &mut Context<Self>) {
+        let trimmed = family.trim().to_owned();
+        if self.code_font_family != trimmed {
+            self.code_font_family = trimmed;
+            self.sync_code_style_global();
+            self.notify_code_views_style_changed(cx);
+            self.save_preferences();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_code_tab_size(&mut self, tab_size: u8, cx: &mut Context<Self>) {
+        let normalized = normalize_tab_size(tab_size);
+        if self.code_tab_size != normalized {
+            self.code_tab_size = normalized;
+            self.sync_code_style_global();
+            self.rebuild_active_patches_for_tab_size(cx);
+            self.notify_code_views_style_changed(cx);
+            self.save_preferences();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn reset_code_typography(&mut self, cx: &mut Context<Self>) {
+        let tab_changed = self.code_tab_size != DEFAULT_TAB_SIZE;
+        self.code_font_size = DEFAULT_CODE_FONT_SIZE;
+        self.code_line_height = CodeLineHeight::Default;
+        self.code_font_family.clear();
+        self.code_tab_size = DEFAULT_TAB_SIZE;
+        self.sync_code_style_global();
+        if tab_changed {
+            self.rebuild_active_patches_for_tab_size(cx);
+        }
+        self.notify_code_views_style_changed(cx);
+        self.save_preferences();
+        self.refresh_app_menus(cx);
+        cx.notify();
+    }
+
+    fn rebuild_active_patches_for_tab_size(&mut self, cx: &mut Context<Self>) {
+        self.sync_history_view(cx);
+        self.rebuild_daily_patches_for_tab_size(cx);
+        self.rebuild_stash_patch_for_tab_size(cx);
+        self.rebuild_shelf_patch_for_tab_size(cx);
+        self.rebuild_custom_diff_patches_for_tab_size(cx);
+    }
+
+    pub(super) fn set_diff_ignore_whitespace(&mut self, ignore: bool, cx: &mut Context<Self>) {
+        if self.diff_ignore_whitespace != ignore {
+            self.diff_ignore_whitespace = ignore;
+            self.dispatch(Action::SetDiffIgnoreWhitespace(ignore), cx);
+            self.refresh_all_custom_diff_tabs(cx);
+            self.save_preferences();
+            self.refresh_app_menus(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_diff_show_whitespace(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.diff_show_whitespace != show {
+            self.diff_show_whitespace = show;
+            self.sync_code_style_global();
+            self.notify_code_views_style_changed(cx);
+            self.save_preferences();
+            self.refresh_app_menus(cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn record_editor_default_soft_wrap(&mut self, on: bool) {
+        if self.editor_soft_wrap != on {
+            self.editor_soft_wrap = on;
+            self.sync_code_style_global();
+            self.save_preferences();
+        }
+    }
+
+    pub(super) fn record_editor_default_line_numbers(&mut self, on: bool) {
+        if self.editor_show_line_numbers != on {
+            self.editor_show_line_numbers = on;
+            self.sync_code_style_global();
+            self.save_preferences();
+        }
+    }
+
+    pub(super) fn record_editor_default_git_markers(&mut self, on: bool) {
+        if self.editor_show_git_markers != on {
+            self.editor_show_git_markers = on;
+            self.sync_code_style_global();
+            self.save_preferences();
+        }
+    }
+
+    pub(super) fn record_editor_default_inline_blame(&mut self, on: bool) {
+        if self.editor_show_inline_blame != on {
+            self.editor_show_inline_blame = on;
+            self.sync_code_style_global();
+            self.save_preferences();
+        }
+    }
+
+    pub(super) fn set_editor_default_soft_wrap(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.editor_soft_wrap != on {
+            self.editor_soft_wrap = on;
+            self.sync_code_style_global();
+            self.file_viewer_ui.set_editors_soft_wrap(on, cx);
+            self.custom_tabs.set_editors_soft_wrap(on, cx);
+            self.save_preferences();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_editor_default_line_numbers(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.editor_show_line_numbers != on {
+            self.editor_show_line_numbers = on;
+            self.sync_code_style_global();
+            self.file_viewer_ui.set_editors_line_numbers(on, cx);
+            self.custom_tabs.set_editors_line_numbers(on, cx);
+            self.save_preferences();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_editor_default_git_markers(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.editor_show_git_markers != on {
+            self.editor_show_git_markers = on;
+            self.sync_code_style_global();
+            self.file_viewer_ui.set_editors_git_markers(on, cx);
+            self.custom_tabs.set_editors_git_markers(on, cx);
+            self.save_preferences();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn set_editor_default_inline_blame(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.editor_show_inline_blame != on {
+            self.editor_show_inline_blame = on;
+            self.sync_code_style_global();
+            let paths = self.file_viewer_ui.set_editors_inline_blame(on, cx);
+            if on {
+                for path in paths {
+                    let needs_load = self
+                        .workspace
+                        .open_project_files
+                        .iter()
+                        .find(|f| f.path == path)
+                        .is_some_and(|f| f.inline_blame.is_none() && !f.inline_blame_loading);
+                    if needs_load {
+                        self.dispatch(Action::LoadProjectFileBlame(path), cx);
+                    }
+                }
+            }
+            self.save_preferences();
             cx.notify();
         }
     }
@@ -1107,6 +1364,122 @@ impl DesktopView {
             .child(tr("仅看差异", "Changes"));
         group = group.child(full_btn).child(changes_btn);
         group
+    }
+
+    pub(super) fn diff_whitespace_controls(
+        &self,
+        id: &'static str,
+        allow_ignore_ws: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = theme();
+        let ignore_on = self.diff_ignore_whitespace;
+        let show_on = self.diff_show_whitespace;
+        let mut group = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(t.border))
+            .bg(rgb(t.chrome))
+            .p(px(1.5))
+            .gap(px(1.5));
+
+        if allow_ignore_ws {
+            group = group.child(
+                div()
+                    .id((id, 0usize))
+                    .role(Role::Button)
+                    .aria_selected(ignore_on)
+                    .aria_label(tr("忽略空白变更", "Ignore Whitespace Changes"))
+                    .tab_index(0)
+                    .h(rems(1.375))
+                    .px(px(7.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .text_size(rems(0.75))
+                    .bg(rgb(if ignore_on { t.brand_bg } else { t.chrome }))
+                    .text_color(rgb(if ignore_on { t.brand_text } else { t.subtle }))
+                    .when(ignore_on, |s| s.font_weight(FontWeight::MEDIUM))
+                    .tooltip(tooltip(
+                        tr(
+                            "忽略空格、制表符与缩进变化（--ignore-all-space）",
+                            "Ignore all whitespace and indentation changes (--ignore-all-space)",
+                        )
+                        .to_owned(),
+                    ))
+                    .hover(move |s| s.text_color(rgb(t.text)))
+                    .child(tr("忽略空白", "Ignore WS"))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.set_diff_ignore_whitespace(!view.diff_ignore_whitespace, cx);
+                    })),
+            );
+        }
+
+        group.child(
+            div()
+                .id((id, 1usize))
+                .role(Role::Button)
+                .aria_selected(show_on)
+                .aria_label(tr("显示空白字符", "Show Whitespace Characters"))
+                .tab_index(0)
+                .h(rems(1.375))
+                .px(px(7.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .text_size(rems(0.75))
+                .bg(rgb(if show_on { t.brand_bg } else { t.chrome }))
+                .text_color(rgb(if show_on { t.brand_text } else { t.subtle }))
+                .when(show_on, |s| s.font_weight(FontWeight::MEDIUM))
+                .tooltip(tooltip(
+                    tr(
+                        "可视化显示空格（·）、制表符（→）与行尾空白",
+                        "Visualize spaces (·), tabs (→), and trailing whitespace",
+                    )
+                    .to_owned(),
+                ))
+                .hover(move |s| s.text_color(rgb(t.text)))
+                .child(tr("空白符", "WS"))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.set_diff_show_whitespace(!view.diff_show_whitespace, cx);
+                })),
+        )
+    }
+
+    pub(super) fn diff_ignored_whitespace_empty(
+        &self,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.))
+            .px(px(24.))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .text_color(rgb(theme().muted))
+                    .child(tr(
+                        "此文件仅包含空白字符或缩进变更（已开启「忽略空白」）",
+                        "Only whitespace or indentation changes in this file (Ignore Whitespace is active)",
+                    )),
+            )
+            .child(
+                text_button((id, 0usize), tr("显示全部差异", "Show All Changes"), true).on_click(
+                    cx.listener(|view, _, _, cx| {
+                        view.set_diff_ignore_whitespace(false, cx);
+                    }),
+                ),
+            )
+            .into_any_element()
     }
 
     pub(super) fn fullscreen_header_shell(&self, cx: &mut Context<Self>) -> Div {
@@ -3146,6 +3519,7 @@ impl DesktopView {
                         )
                     })
             }))
+            .children(self.render_status_bar_update_pill(cx))
     }
 }
 
@@ -3443,6 +3817,7 @@ impl Render for DesktopView {
                         .into_any_element()
                 })
                 .child(self.status_bar(cx))
+                .children(self.render_update_toast(cx))
         };
         root.children(self.render_overlay(window, cx))
     }

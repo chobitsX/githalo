@@ -62,6 +62,15 @@ pub(super) struct DeleteShelfDialog {
 }
 
 impl DesktopView {
+    pub(super) fn rebuild_shelf_patch_for_tab_size(&mut self, cx: &mut Context<Self>) {
+        if let Some((diff, _)) = self.shelf_ui.patch.take() {
+            let (patch, job) = ParsedPatch::new_async(&diff);
+            let patch = Rc::new(patch);
+            self.schedule_patch_highlight(&patch, job, cx);
+            self.shelf_ui.patch = Some((diff, patch));
+        }
+    }
+
     pub(super) fn sync_shelf_view(&mut self, cx: &mut Context<Self>) {
         let worktree = self.active_worktree();
         if self.shelf_ui.worktree.as_ref() != worktree {
@@ -89,8 +98,16 @@ impl DesktopView {
             self.shelf_ui.files_scroll = UniformListScrollHandle::new();
         }
         let diff = self.workspace.shelves.diff.as_ref();
+        let current_tab = githalo::code_style::tab_size();
         match (diff, self.shelf_ui.patch.as_ref()) {
-            (Some(diff), Some((prev, _))) if Arc::ptr_eq(diff, prev) => {}
+            (Some(diff), Some((prev, patch)))
+                if Arc::ptr_eq(diff, prev) && patch.tab_size == current_tab => {}
+            (Some(diff), Some((prev, _))) if Arc::ptr_eq(diff, prev) => {
+                let (patch, job) = ParsedPatch::new_async(diff);
+                let patch = Rc::new(patch);
+                self.schedule_patch_highlight(&patch, job, cx);
+                self.shelf_ui.patch = Some((diff.clone(), patch));
+            }
             (None, None) => {}
             (diff, _) => {
                 self.shelf_ui.diff_scroll = UniformListScrollHandle::new();
@@ -708,6 +725,7 @@ impl DesktopView {
                     .border_y_1()
                     .border_color(rgb(theme().border))
                     .child(elide(title).flex_1())
+                    .child(self.diff_whitespace_controls("shelf-diff-ws", false, cx))
                     .child(self.diff_mode_toggle("shelf-diff-mode", cx))
                     .child(
                         icon_button(
@@ -886,6 +904,7 @@ impl DesktopView {
                             .font_weight(FontWeight::MEDIUM),
                     ),
             )
+            .child(self.diff_whitespace_controls("fs-shelf-diff-ws", false, cx))
             .child(self.diff_mode_toggle("fs-shelf-diff-mode", cx))
             .child(
                 command_button("fs-unshelve-selected", label, true, writable)

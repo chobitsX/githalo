@@ -7,6 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use githalo::branch_ops::PullStrategy;
+use githalo::code_style::{
+    self, CodeLineHeight, DEFAULT_CODE_FONT_SIZE, DEFAULT_TAB_SIZE, MAX_CODE_FONT_SIZE,
+    MIN_CODE_FONT_SIZE,
+};
 use githalo::git_env::{
     GitBinarySettings, GitProbeResult, effective_override_for, probe_git_executable,
     resolve_git_executable,
@@ -28,7 +32,7 @@ use gpui::{
 
 use super::components::*;
 use super::file_icons::file_type_icon;
-use super::history::mono_font;
+use super::history::{code_font, mono_font};
 use super::operations::review_detail;
 use super::overlay::{Dialog, Overlay, dialog_heading};
 use super::{Confirm, DesktopView, TextField, text_field};
@@ -37,6 +41,7 @@ use super::{Confirm, DesktopView, TextField, text_field};
 pub(super) enum SettingsSection {
     #[default]
     Appearance,
+    CodeAndDiff,
     General,
     Updates,
     Workspace,
@@ -1220,7 +1225,7 @@ impl DesktopView {
                         )
                         .child(
                             div()
-                                .w(px(52.))
+                                .w(px(githalo::code_style::diff_gutter_num_width_px() + 12.0))
                                 .pr(px(8.))
                                 .flex_shrink_0()
                                 .border_l_1()
@@ -1442,7 +1447,7 @@ impl DesktopView {
                                     Some(
                                         div()
                                             .id(("blame-row", raw_idx))
-                                            .h(px(22.))
+                                            .h(px(githalo::code_style::row_height_px()))
                                             .w_full()
                                             .flex()
                                             .items_center()
@@ -1524,7 +1529,7 @@ impl DesktopView {
                                             // Line number gutter
                                             .child(
                                                 div()
-                                                    .w(px(52.))
+                                                    .w(px(githalo::code_style::diff_gutter_num_width_px() + 12.0))
                                                     .h_full()
                                                     .pr(px(8.))
                                                     .flex_shrink_0()
@@ -1536,7 +1541,7 @@ impl DesktopView {
                                                     .border_r_1()
                                                     .border_color(rgb(t.editor_gutter_border))
                                                     .font_family(mono_font())
-                                                    .text_size(px(11.))
+                                                    .text_size(px(githalo::code_style::diff_gutter_font_size_px()))
                                                     .text_color(rgb(t.editor_line_num))
                                                     .child(row.line_no_str.clone()),
                                             )
@@ -1550,8 +1555,8 @@ impl DesktopView {
                                                     .flex()
                                                     .items_center()
                                                     .overflow_hidden()
-                                                    .font_family(mono_font())
-                                                    .text_size(px(12.))
+                                                    .font_family(super::history::code_font())
+                                                    .text_size(px(githalo::code_style::font_size_px()))
                                                     .text_color(rgb(t.text))
                                                     .child(code_el),
                                             )
@@ -2355,7 +2360,7 @@ impl DesktopView {
                                 };
                                 Some(
                                     div()
-                                        .h(px(18.))
+                                        .h(px(githalo::code_style::row_height_px()))
                                         .px(px(6.))
                                         .whitespace_nowrap()
                                         .overflow_hidden()
@@ -2390,9 +2395,9 @@ impl DesktopView {
                     .border_1()
                     .border_color(rgb(theme().border))
                     .p(px(6.))
-                    .font_family(crate::ui::history::mono_font())
-                    .text_size(px(11.5))
-                    .line_height(px(18.))
+                    .font_family(super::history::code_font())
+                    .text_size(px(githalo::code_style::font_size_px()))
+                    .line_height(px(githalo::code_style::row_height_px()))
                     .child(right_content);
 
                 div()
@@ -2829,7 +2834,20 @@ impl DesktopView {
 
     pub(super) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.refresh_global_git_probe(cx);
+        if self.settings_section == SettingsSection::CodeAndDiff {
+            self.ensure_monospace_fonts_cached(window);
+        }
         self.open_confirmation(Dialog::Settings, window, cx);
+    }
+
+    pub(super) fn open_code_diff_settings_dialog(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_section = SettingsSection::CodeAndDiff;
+        self.ensure_monospace_fonts_cached(window);
+        self.open_settings_dialog(window, cx);
     }
 
     /// 后台异步探测当前全局 Git 版本，避免在设置页 render 热路径阻塞主线程。
@@ -3414,6 +3432,11 @@ impl DesktopView {
                 tr("外观与语言", "Appearance & language"),
             ),
             (
+                SettingsSection::CodeAndDiff,
+                Icon::Compare,
+                tr("代码与差异", "Code & Diff"),
+            ),
+            (
                 SettingsSection::General,
                 Icon::Branch,
                 tr("Git 设置", "Git"),
@@ -3443,6 +3466,13 @@ impl DesktopView {
                     "Choose a theme, interface scale and display language",
                 ),
             ),
+            SettingsSection::CodeAndDiff => (
+                tr("代码与差异", "Code & Diff"),
+                tr(
+                    "统一配置代码字体、字号、行距、Tab 宽度、Diff 行为与编辑器默认项",
+                    "Configure code typography, tab width, diff behavior & editor defaults",
+                ),
+            ),
             SettingsSection::General => (
                 tr("Git 设置", "Git Settings"),
                 tr(
@@ -3457,8 +3487,8 @@ impl DesktopView {
             SettingsSection::Workspace => (
                 tr("工作区与面板布局", "Workspace & Layout"),
                 tr(
-                    "自定义侧边栏分支抽屉、日志分栏及默认差异对比方式",
-                    "Customize branch panels, commit details, and default diff layout",
+                    "自定义侧边栏分支抽屉、日志分栏及提交详情位置",
+                    "Customize branch panels and commit details layout",
                 ),
             ),
             SettingsSection::Shortcuts => (
@@ -3575,8 +3605,11 @@ impl DesktopView {
                                     },
                                 ))
                                 .child(elide(label))
-                                .on_click(cx.listener(move |view, _, _, cx| {
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     view.settings_section = section;
+                                    if section == SettingsSection::CodeAndDiff {
+                                        view.ensure_monospace_fonts_cached(window);
+                                    }
                                     if section == SettingsSection::General
                                         && view.git_probe_cache.is_none()
                                         && !view.git_probing
@@ -3624,6 +3657,7 @@ impl DesktopView {
 
         let body_content: AnyElement = match active_section {
             SettingsSection::Appearance => self.settings_appearance_pane(cx).into_any_element(),
+            SettingsSection::CodeAndDiff => self.settings_code_diff_pane(cx).into_any_element(),
             SettingsSection::General => self.settings_general_pane(cx).into_any_element(),
             SettingsSection::Updates => self.settings_updates_pane(cx).into_any_element(),
             SettingsSection::Workspace => self.settings_workspace_pane(cx).into_any_element(),
@@ -3823,6 +3857,786 @@ impl DesktopView {
                     }))
                     .into_any_element(),
             ))
+    }
+
+    fn settings_code_diff_pane(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let active_font = code_font();
+        let font_px = code_style::font_size_px();
+        let row_h = code_style::row_height_px();
+        let gutter_w = code_style::diff_gutter_num_width_px();
+        let tab_spaces = usize::from(self.code_tab_size);
+        let show_ws = self.diff_show_whitespace;
+        let ws_rgba = gpui::rgba(t.code_whitespace_rgba);
+        let trailing_rgba = gpui::rgba(t.code_trailing_ws_rgba);
+        let line_height_label = match self.code_line_height {
+            CodeLineHeight::Compact => tr("紧凑 1.45×", "Compact 1.45×"),
+            CodeLineHeight::Default => tr("标准 1.60×", "Standard 1.60×"),
+            CodeLineHeight::Relaxed => tr("舒展 1.75×", "Relaxed 1.75×"),
+        };
+        let font_summary = if self.code_font_family.trim().is_empty() {
+            tr("系统默认等宽", "System Mono").to_owned()
+        } else {
+            self.code_font_family.clone()
+        };
+        let typo_modified = self.code_font_size != DEFAULT_CODE_FONT_SIZE
+            || self.code_line_height != CodeLineHeight::Default
+            || !self.code_font_family.trim().is_empty()
+            || self.code_tab_size != DEFAULT_TAB_SIZE;
+
+        let indent_text = if show_ws {
+            format!("→{}", "\u{00A0}".repeat(tab_spaces.saturating_sub(1)))
+        } else {
+            "\u{00A0}".repeat(tab_spaces)
+        };
+        let sp = if show_ws { "·" } else { "\u{00A0}" };
+
+        let preview_row = |line_no: &'static str,
+                           marker: &'static str,
+                           bg: u32,
+                           gutter_bg: u32,
+                           marker_fg: u32,
+                           content: Div| {
+            div()
+                .w_full()
+                .h(px(row_h))
+                .bg(rgb(bg))
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w(px(gutter_w))
+                        .h_full()
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .bg(rgb(gutter_bg))
+                        .border_r_1()
+                        .border_color(rgb(t.border))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .font_family(active_font.clone())
+                        .text_size(px((font_px - 1.5).max(9.0)))
+                        .text_color(rgb(t.subtle))
+                        .child(line_no),
+                )
+                .child(
+                    div()
+                        .w(px(18.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family(active_font.clone())
+                        .text_size(px(font_px))
+                        .text_color(rgb(marker_fg))
+                        .child(marker),
+                )
+                .child(
+                    content
+                        .flex_1()
+                        .min_w_0()
+                        .pr(px(10.))
+                        .font_family(active_font.clone())
+                        .text_size(px(font_px))
+                        .whitespace_nowrap(),
+                )
+        };
+
+        let ws_span = |text: String| div().text_color(ws_rgba).whitespace_nowrap().child(text);
+        let code_span = |text: &'static str, fg: u32| div().text_color(rgb(fg)).child(text);
+        let emph_span = |text: &'static str, fg: u32, emph_bg: u32| {
+            div()
+                .rounded(px(2.))
+                .bg(rgb(emph_bg))
+                .text_color(rgb(fg))
+                .child(text)
+        };
+
+        let preview_box = div()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(t.border))
+            .bg(rgb(t.panel))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(preview_row(
+                "11",
+                " ",
+                t.panel,
+                t.diff_gutter_bg,
+                t.subtle,
+                div()
+                    .flex()
+                    .items_center()
+                    .child(code_span("pub", t.link))
+                    .child(ws_span(sp.to_owned()))
+                    .child(code_span("fn", t.link))
+                    .child(ws_span(sp.to_owned()))
+                    .child(code_span("render_diff(tab:", t.text))
+                    .child(ws_span(sp.to_owned()))
+                    .child(code_span("u8)", t.text))
+                    .child(ws_span(sp.to_owned()))
+                    .child(code_span("{", t.muted)),
+            ))
+            .child(preview_row(
+                "12",
+                "−",
+                t.diff_removed_bg,
+                t.diff_removed_gutter_bg,
+                t.diff_removed_fg,
+                div()
+                    .flex()
+                    .items_center()
+                    .child(ws_span(indent_text.clone()))
+                    .child(code_span("let", t.diff_removed_fg))
+                    .child(ws_span(sp.to_owned()))
+                    .child(code_span("gap", t.diff_removed_fg))
+                    .child(ws_span(sp.to_owned()))
+                    .child(code_span("=", t.diff_removed_fg))
+                    .child(ws_span(sp.to_owned()))
+                    .child(emph_span(
+                        "old_gap",
+                        t.diff_removed_fg,
+                        t.diff_removed_word_bg,
+                    ))
+                    .child(code_span("(tab);", t.diff_removed_fg)),
+            ))
+            .child(preview_row(
+                "12",
+                "+",
+                t.diff_added_bg,
+                t.diff_added_gutter_bg,
+                t.diff_added_fg,
+                div()
+                    .flex()
+                    .items_center()
+                    .child(ws_span(indent_text))
+                    .child(code_span("let", t.diff_added_fg))
+                    .child(ws_span(sp.to_owned()))
+                    .child(code_span("gap", t.diff_added_fg))
+                    .child(ws_span(sp.to_owned()))
+                    .child(code_span("=", t.diff_added_fg))
+                    .child(ws_span(sp.to_owned()))
+                    .child(emph_span(
+                        "line_height",
+                        t.diff_added_fg,
+                        t.diff_added_word_bg,
+                    ))
+                    .child(code_span("(tab);", t.diff_added_fg))
+                    .child(
+                        div()
+                            .when(show_ws, |s| s.bg(trailing_rgba).rounded(px(2.)))
+                            .text_color(ws_rgba)
+                            .whitespace_nowrap()
+                            .child(if show_ws { "··" } else { "\u{00A0}\u{00A0}" }),
+                    ),
+            ))
+            .child(preview_row(
+                "13",
+                " ",
+                t.panel,
+                t.diff_gutter_bg,
+                t.subtle,
+                div().flex().items_center().child(code_span("}", t.muted)),
+            ));
+
+        let size_presets = [12u16, 14, 16, 18];
+        let line_heights = [
+            (CodeLineHeight::Compact, tr("紧凑 1.45×", "Compact 1.45×")),
+            (CodeLineHeight::Default, tr("标准 1.60×", "Standard 1.60×")),
+            (CodeLineHeight::Relaxed, tr("舒展 1.75×", "Relaxed 1.75×")),
+        ];
+        let tab_sizes = [2u8, 4, 8];
+
+        let mut font_choices: Vec<String> = self.monospace_fonts_cache.clone().unwrap_or_default();
+        let selected_font = self.code_font_family.trim();
+        if !selected_font.is_empty()
+            && !font_choices
+                .iter()
+                .any(|f| f.eq_ignore_ascii_case(selected_font))
+        {
+            font_choices.insert(0, selected_font.to_owned());
+        }
+
+        let font_shortcut_badge = if cfg!(target_os = "macos") {
+            "⌥⌘= / - / 0"
+        } else {
+            "Ctrl+Alt+= / - / 0"
+        };
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(settings_section_label(tr("实时预览", "LIVE PREVIEW")))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        elide(format!(
+                                            "{}px · {line_height_label} · Tab {tab_spaces} · {font_summary}",
+                                            self.code_font_size
+                                        ))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(t.subtle)),
+                                    )
+                                    .child(
+                                        command_button(
+                                            "settings-code-reset",
+                                            tr("重置排版", "Reset"),
+                                            false,
+                                            typo_modified,
+                                        )
+                                        .h(px(21.))
+                                        .text_size(px(11.))
+                                        .when(typo_modified, |btn| {
+                                            btn.on_click(cx.listener(|view, _, _, cx| {
+                                                view.reset_code_typography(cx);
+                                            }))
+                                        }),
+                                    ),
+                            ),
+                    )
+                    .child(preview_box),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(settings_section_label(tr("代码排版", "CODE TYPOGRAPHY")))
+                    .child(
+                        settings_card()
+                            .child(
+                                div()
+                                    .px(px(14.))
+                                    .py(px(11.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(rgb(t.text))
+                                                                    .child(tr("代码字号", "Code Font Size")),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .px(px(5.))
+                                                                    .py(px(1.))
+                                                                    .rounded(px(4.))
+                                                                    .bg(rgb(t.panel))
+                                                                    .border_1()
+                                                                    .border_color(rgb(t.border))
+                                                                    .font_family(mono_font())
+                                                                    .text_size(px(10.))
+                                                                    .text_color(rgb(t.muted))
+                                                                    .child(font_shortcut_badge),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(t.subtle))
+                                                            .child(tr(
+                                                                "统一作用于 Diff 对比、内置编辑器、Blame 注释与冲突预览",
+                                                                "Applies across diffs, built-in editor, blame & conflict previews",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        command_button(
+                                                            "settings-code-font-dec",
+                                                            "−",
+                                                            false,
+                                                            self.code_font_size > MIN_CODE_FONT_SIZE,
+                                                        )
+                                                        .aria_label(tr("减小代码字号", "Decrease code font size"))
+                                                        .when(
+                                                            self.code_font_size > MIN_CODE_FONT_SIZE,
+                                                            |b| {
+                                                                b.on_click(cx.listener(|v, _, _, cx| {
+                                                                    v.step_code_font_size(-1, cx);
+                                                                }))
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        text_button(
+                                                            "settings-code-font-reset",
+                                                            format!("{}px", self.code_font_size),
+                                                            false,
+                                                        )
+                                                        .tooltip(tooltip(
+                                                            tr(
+                                                                "点击重置为默认 13px",
+                                                                "Reset to default 13px",
+                                                            )
+                                                            .to_owned(),
+                                                        ))
+                                                        .on_click(cx.listener(|v, _, _, cx| {
+                                                            v.set_code_font_size(
+                                                                DEFAULT_CODE_FONT_SIZE,
+                                                                cx,
+                                                            );
+                                                        })),
+                                                    )
+                                                    .child(
+                                                        command_button(
+                                                            "settings-code-font-inc",
+                                                            "+",
+                                                            false,
+                                                            self.code_font_size < MAX_CODE_FONT_SIZE,
+                                                        )
+                                                        .aria_label(tr("增大代码字号", "Increase code font size"))
+                                                        .when(
+                                                            self.code_font_size < MAX_CODE_FONT_SIZE,
+                                                            |b| {
+                                                                b.on_click(cx.listener(|v, _, _, cx| {
+                                                                    v.step_code_font_size(1, cx);
+                                                                }))
+                                                            },
+                                                        ),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(t.muted))
+                                                    .child(tr("常用字号:", "Presets:")),
+                                            )
+                                            .children(size_presets.into_iter().enumerate().map(
+                                                |(i, sz)| {
+                                                    let active = self.code_font_size == sz;
+                                                    text_button(
+                                                        ("settings-code-font-preset", i),
+                                                        format!("{sz}px"),
+                                                        active,
+                                                    )
+                                                    .h(px(22.))
+                                                    .px(px(8.))
+                                                    .text_size(px(11.))
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        v.set_code_font_size(sz, cx);
+                                                    }))
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .border_t_1()
+                                    .border_color(rgb(t.border))
+                                    .px(px(14.))
+                                    .py(px(11.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child(tr("行距密度", "Line Height")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(t.subtle))
+                                                    .child(tr(
+                                                        "同步调整 Diff 与编辑器行高",
+                                                        "Controls vertical rhythm across diff and editor rows",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(t.sidebar_bg))
+                                            .p(px(3.))
+                                            .children(line_heights.into_iter().enumerate().map(
+                                                |(i, (lh, label))| {
+                                                    text_button(
+                                                        ("settings-code-lh", i),
+                                                        label,
+                                                        self.code_line_height == lh,
+                                                    )
+                                                    .h(px(23.))
+                                                    .text_size(px(11.))
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        v.set_code_line_height(lh, cx);
+                                                    }))
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .border_t_1()
+                                    .border_color(rgb(t.border))
+                                    .px(px(14.))
+                                    .py(px(11.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(t.text))
+                                                    .child(tr("Tab 缩进宽度", "Tab Width")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(t.subtle))
+                                                    .child(tr(
+                                                        "Diff 制表符视觉展开与编辑器默认缩进宽度",
+                                                        "Visual tab stop width in diffs and default editor indent",
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(3.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(t.sidebar_bg))
+                                            .p(px(3.))
+                                            .children(tab_sizes.into_iter().enumerate().map(
+                                                |(i, sz)| {
+                                                    let label = if is_zh() {
+                                                        format!("{sz} 空格")
+                                                    } else {
+                                                        format!("{sz} spaces")
+                                                    };
+                                                    text_button(
+                                                        ("settings-code-tab", i),
+                                                        label,
+                                                        self.code_tab_size == sz,
+                                                    )
+                                                    .h(px(23.))
+                                                    .text_size(px(11.))
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        v.set_code_tab_size(sz, cx);
+                                                    }))
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .border_t_1()
+                                    .border_color(rgb(t.border))
+                                    .px(px(14.))
+                                    .py(px(11.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(rgb(t.text))
+                                                            .child(tr("代码等宽字体", "Code Font Family")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(t.subtle))
+                                                            .child(tr(
+                                                                "自动筛选本机已安装的编程与等宽字体，可实时预览字形",
+                                                                "Installed monospace fonts detected on this system",
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(pill(
+                                                font_summary,
+                                                t.panel,
+                                                t.border,
+                                                t.muted,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-code-font-list")
+                                            .max_h(px(148.))
+                                            .overflow_y_scroll()
+                                            .p(px(6.))
+                                            .rounded(px(6.))
+                                            .bg(rgb(t.panel))
+                                            .border_1()
+                                            .border_color(rgb(t.border))
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(5.))
+                                            .child(
+                                                text_button(
+                                                    "settings-code-font-system",
+                                                    tr("跟随系统默认", "System Default"),
+                                                    self.code_font_family.trim().is_empty(),
+                                                )
+                                                .h(px(24.))
+                                                .px(px(8.))
+                                                .text_size(px(11.5))
+                                                .on_click(cx.listener(|v, _, _, cx| {
+                                                    v.set_code_font_family(String::new(), cx);
+                                                })),
+                                            )
+                                            .children(font_choices.into_iter().enumerate().map(
+                                                |(i, family)| {
+                                                    let active = self
+                                                        .code_font_family
+                                                        .trim()
+                                                        .eq_ignore_ascii_case(&family);
+                                                    let next_family = family.clone();
+                                                    text_button(
+                                                        ("settings-code-font-opt", i),
+                                                        family.clone(),
+                                                        active,
+                                                    )
+                                                    .h(px(24.))
+                                                    .px(px(8.))
+                                                    .font_family(SharedString::from(family))
+                                                    .text_size(px(11.5))
+                                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                                        v.set_code_font_family(
+                                                            next_family.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(settings_section_label(tr("差异对比视图", "DIFF VIEWER")))
+                    .child(
+                        settings_card()
+                            .child(settings_toggle_row(
+                                "settings-toggle-split-diff",
+                                tr(
+                                    "默认左右并排对比（Side-by-Side）",
+                                    "Side-by-Side Diff by Default",
+                                ),
+                                tr(
+                                    "并排对比变更并启用词级行内差异高亮；关闭则使用统一视图",
+                                    "Compare old and new side by side with inline word highlights",
+                                ),
+                                None,
+                                self.diff_side_by_side,
+                                false,
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_diff_side_by_side(!view.diff_side_by_side, cx);
+                                }),
+                            ))
+                            .child(settings_toggle_row(
+                                "settings-toggle-ignore-ws",
+                                tr(
+                                    "忽略空白字符变更",
+                                    "Ignore Whitespace Changes",
+                                ),
+                                tr(
+                                    "过滤纯缩进、空格或换行空白差异；工作区启用时仅允许整文件暂存/取消暂存",
+                                    "Hide whitespace-only diffs; working tree stages whole files while active",
+                                ),
+                                None,
+                                self.diff_ignore_whitespace,
+                                true,
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_diff_ignore_whitespace(
+                                        !view.diff_ignore_whitespace,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(settings_toggle_row(
+                                "settings-toggle-show-ws",
+                                tr("显示空白字符", "Show Whitespace Characters"),
+                                tr(
+                                    "在 Diff 与代码编辑器中以淡色圆点和箭头标记空格、Tab 及行尾空白，不影响复制与保存",
+                                    "Render subtle markers for spaces, tabs & trailing spaces without affecting copy/save",
+                                ),
+                                None,
+                                self.diff_show_whitespace,
+                                true,
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_diff_show_whitespace(!view.diff_show_whitespace, cx);
+                                }),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(settings_section_label(tr(
+                        "内置编辑器默认偏好",
+                        "CODE EDITOR DEFAULTS",
+                    )))
+                    .child(
+                        settings_card()
+                            .child(settings_toggle_row(
+                                "settings-ed-soft-wrap",
+                                tr("默认自动折行（Soft Wrap）", "Soft Wrap by Default"),
+                                tr(
+                                    "长代码行自动按视口宽度折行，也可在编辑器状态栏单独切换",
+                                    "Wrap long lines to the editor viewport width by default",
+                                ),
+                                None,
+                                self.editor_soft_wrap,
+                                false,
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_editor_default_soft_wrap(!view.editor_soft_wrap, cx);
+                                }),
+                            ))
+                            .child(settings_toggle_row(
+                                "settings-ed-line-numbers",
+                                tr("默认显示行号", "Show Line Numbers by Default"),
+                                tr(
+                                    "在内置代码编辑器左侧边栏显示代码行号",
+                                    "Show line numbers in the code editor gutter by default",
+                                ),
+                                None,
+                                self.editor_show_line_numbers,
+                                true,
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_editor_default_line_numbers(
+                                        !view.editor_show_line_numbers,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(settings_toggle_row(
+                                "settings-ed-git-markers",
+                                tr("默认显示 Git 行变更标记", "Show Git Gutter Markers"),
+                                tr(
+                                    "在编辑区行号旁标示相对 HEAD 的新增、修改与删除标记",
+                                    "Show added, modified & deleted line indicators against HEAD",
+                                ),
+                                None,
+                                self.editor_show_git_markers,
+                                true,
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_editor_default_git_markers(
+                                        !view.editor_show_git_markers,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(settings_toggle_row(
+                                "settings-ed-inline-blame",
+                                tr(
+                                    "默认开启行内 Git Blame",
+                                    "Inline Git Blame by Default",
+                                ),
+                                tr(
+                                    "在光标所在行行尾显示最近提交作者、时间与摘要",
+                                    "Show inline commit author, relative time & summary on the active line",
+                                ),
+                                None,
+                                self.editor_show_inline_blame,
+                                true,
+                                cx.listener(|view, _, _, cx| {
+                                    view.set_editor_default_inline_blame(
+                                        !view.editor_show_inline_blame,
+                                        cx,
+                                    );
+                                }),
+                            )),
+                    ),
+            )
     }
 
     fn settings_general_pane(&self, cx: &mut Context<Self>) -> Div {
@@ -4621,31 +5435,6 @@ impl DesktopView {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(settings_section_label(tr("差异对比视图", "DIFF VIEWER")))
-                    .child(settings_card().child(settings_toggle_row(
-                        "settings-toggle-split-diff",
-                        tr(
-                            "默认左右并排对比（Side-by-Side）",
-                            "Side-by-Side Diff by Default",
-                        ),
-                        tr(
-                            "并排对比变更并启用词级行内差异高亮；关闭则使用统一视图",
-                            "Compare old and new side by side with inline word highlights",
-                        ),
-                        None,
-                        self.diff_side_by_side,
-                        false,
-                        cx.listener(|view, _, _, cx| {
-                            view.set_diff_side_by_side(!view.diff_side_by_side, cx);
-                        }),
-                    )
-                    .rounded(px(7.)))),
-            )
     }
 
     fn settings_shortcuts_pane(&self) -> Div {
@@ -4658,6 +5447,11 @@ impl DesktopView {
             "⇧"
         } else {
             "Shift"
+        };
+        let opt = if cfg!(target_os = "macos") {
+            "⌥"
+        } else {
+            "Alt"
         };
 
         let nav_shortcuts: Vec<(Vec<&'static str>, &'static str)> = vec![
@@ -4685,6 +5479,13 @@ impl DesktopView {
                 tr(
                     "放大 / 缩小界面比例（0 重置）",
                     "Zoom Interface In / Out (0 Reset)",
+                ),
+            ),
+            (
+                vec![opt, m, "=", "/", "-"],
+                tr(
+                    "增大 / 减小代码字号（0 重置）",
+                    "Increase / Decrease Code Font Size (0 Reset)",
                 ),
             ),
             (

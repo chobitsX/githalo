@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
+use githalo::code_style;
 use githalo::i18n::{CommitDetailsPosition, DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT, is_zh, tr};
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::workspace::{
@@ -13,11 +14,12 @@ use githalo::workspace::{
     WorktreeId,
 };
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Div, FontStyle,
-    FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla, ListHorizontalSizingBehavior,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Role,
-    ScrollStrategy, ScrollWheelEvent, SharedString, StyledText, TextAlign, TextLayout, Window,
-    canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size, uniform_list,
+    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div,
+    FontStyle, FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
+    ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, Role, ScrollStrategy, ScrollWheelEvent, SharedString, StyledText,
+    TextAlign, TextLayout, Window, canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size,
+    uniform_list,
 };
 
 use super::DesktopView;
@@ -2616,7 +2618,12 @@ impl DesktopView {
     ) -> AnyElement {
         if self.workspace.diff_loading && self.history_details.patch_ref().is_none() {
             empty(tr("正在读取 Diff…", "Loading Diff…")).into_any_element()
-        } else if let Some(patch) = self.history_details.patch.clone() {
+        } else if let Some(patch) = self
+            .history_details
+            .patch
+            .clone()
+            .filter(|patch| !patch.lines.is_empty())
+        {
             let (left_label, right_label) = self.commit_diff_column_labels(path);
             let on_expand_omitted: Option<ExpandOmittedFn> = (!self.workspace.diff_full_context)
                 .then(|| {
@@ -2650,6 +2657,8 @@ impl DesktopView {
             )
         } else if self.workspace.diff_loading {
             empty(tr("正在读取 Diff…", "Loading Diff…")).into_any_element()
+        } else if self.diff_ignore_whitespace && self.workspace.selected_file.is_some() {
+            self.diff_ignored_whitespace_empty("commit-diff-ws-empty", cx)
         } else {
             empty(tr("此文件没有文本差异", "No text diff for this file")).into_any_element()
         }
@@ -2869,6 +2878,7 @@ impl DesktopView {
                         )
                     }),
             )
+            .child(self.diff_whitespace_controls("fs-commit-diff-ws", true, cx))
             .child(self.diff_context_toggle(
                 "fs-commit-diff-context",
                 self.workspace.diff_full_context,
@@ -3163,6 +3173,7 @@ impl DesktopView {
                                 .child(lbl),
                         )
                     })
+                    .child(self.diff_whitespace_controls("expanded-commit-diff-ws", true, cx))
                     .child(self.diff_context_toggle(
                         "expanded-commit-diff-context",
                         self.workspace.diff_full_context,
@@ -3393,6 +3404,7 @@ impl DesktopView {
                             }),
                         )
                     })
+                    .child(self.diff_whitespace_controls("preview-commit-diff-ws", true, cx))
                     .child(
                         command_button(
                             "preview-diff-mode",
@@ -3871,6 +3883,8 @@ struct DetailSelection {
     changes_loading: bool,
     diff_loading: bool,
     diff_full_context: bool,
+    diff_ignore_whitespace: bool,
+    tab_size: u8,
 }
 
 pub(super) struct HistoryScrollReset {
@@ -3949,6 +3963,8 @@ impl HistoryDetails {
                 changes_loading: workspace.changes_loading,
                 diff_loading: workspace.diff_loading,
                 diff_full_context: workspace.diff_full_context,
+                diff_ignore_whitespace: workspace.diff_ignore_whitespace,
+                tab_size: code_style::tab_size(),
             },
             &workspace.changes,
             &workspace.parent_changes,
@@ -3997,9 +4013,20 @@ impl HistoryDetails {
         if file
             || self.selection.diff_loading != selection.diff_loading
             || self.selection.diff_full_context != selection.diff_full_context
+            || self.selection.diff_ignore_whitespace != selection.diff_ignore_whitespace
+            || self.selection.tab_size != selection.tab_size
         {
+            let tab_sz = if selection.tab_size == 0 {
+                code_style::tab_size()
+            } else {
+                selection.tab_size
+            };
             self.patch = diff.filter(|diff| !diff.is_empty()).map(|diff| {
-                let (patch, job) = ParsedPatch::for_path_async(diff, selection.file.as_deref());
+                let (patch, job) = ParsedPatch::for_path_async_with_tab_size(
+                    diff,
+                    selection.file.as_deref(),
+                    tab_sz,
+                );
                 if async_highlight {
                     pending_job = job;
                 } else if let Some(job) = job {
@@ -4162,8 +4189,6 @@ pub(super) enum DiffBlockKind {
     Removed,
 }
 
-const DIFF_ROW_HEIGHT: f32 = 1.375;
-
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(super) struct SplitRowMeta {
     pub(super) block_index: Option<usize>,
@@ -4192,8 +4217,9 @@ impl SplitActionColumns {
         right_to_left: false,
     };
 
-    pub(super) const fn center_width(self) -> f32 {
-        102.0
+    pub(super) fn center_width(self) -> f32 {
+        code_style::diff_gutter_num_width_px() * 2.0
+            + 22.0
             + if self.left_to_right {
                 SPLIT_ACTION_COL_W
             } else {
@@ -4331,7 +4357,7 @@ pub(super) struct DiffBlockMark {
 struct SplitHScrollState {
     offset_x: f32,
     pane_width: f32,
-    max_content_px: f32,
+    max_cols: usize,
     /// `(origin_mouse_x, start_offset_x, track_width)` while dragging a horizontal scrollbar thumb.
     drag: Option<(f32, f32, f32)>,
 }
@@ -4341,13 +4367,18 @@ struct SplitHScrollState {
 pub(super) struct SplitHScroll(Rc<RefCell<SplitHScrollState>>);
 
 impl SplitHScroll {
-    fn new(max_content_px: f32) -> Self {
+    fn new(max_cols: usize) -> Self {
         Self(Rc::new(RefCell::new(SplitHScrollState {
             offset_x: 0.0,
             pane_width: 0.0,
-            max_content_px,
+            max_cols,
             drag: None,
         })))
+    }
+
+    #[inline]
+    fn content_px(max_cols: usize) -> f32 {
+        max_cols as f32 * code_style::mono_char_width_px() + 36.0
     }
 
     pub(super) fn set_pane_width(&self, width: f32) {
@@ -4355,14 +4386,14 @@ impl SplitHScroll {
         let next = width.max(40.0);
         if (s.pane_width - next).abs() > 0.5 {
             s.pane_width = next;
-            let max = (s.max_content_px - s.pane_width).max(0.0);
+            let max = (Self::content_px(s.max_cols) - s.pane_width).max(0.0);
             s.offset_x = s.offset_x.clamp(0.0, max);
         }
     }
 
     pub(super) fn offset(&self) -> f32 {
         let s = self.0.borrow();
-        let max = (s.max_content_px - s.pane_width.max(40.0)).max(0.0);
+        let max = (Self::content_px(s.max_cols) - s.pane_width.max(40.0)).max(0.0);
         s.offset_x.clamp(0.0, max)
     }
 
@@ -4371,14 +4402,15 @@ impl SplitHScroll {
         if s.pane_width <= 0.0 {
             return 0.0;
         }
-        (s.max_content_px - s.pane_width).max(0.0)
+        (Self::content_px(s.max_cols) - s.pane_width).max(0.0)
     }
 
     pub(super) fn metrics(&self) -> (f32, f32, f32) {
         let s = self.0.borrow();
         let pane = s.pane_width.max(1.0);
-        let max = (s.max_content_px - pane).max(0.0);
-        (s.offset_x.clamp(0.0, max), max, s.max_content_px.max(pane))
+        let content = Self::content_px(s.max_cols);
+        let max = (content - pane).max(0.0);
+        (s.offset_x.clamp(0.0, max), max, content.max(pane))
     }
 
     pub(super) fn scroll_by(&self, delta_x: f32) -> bool {
@@ -4386,7 +4418,7 @@ impl SplitHScroll {
         if s.pane_width <= 0.0 {
             return false;
         }
-        let max = (s.max_content_px - s.pane_width).max(0.0);
+        let max = (Self::content_px(s.max_cols) - s.pane_width).max(0.0);
         if max <= 0.5 {
             return false;
         }
@@ -4402,11 +4434,12 @@ impl SplitHScroll {
     pub(super) fn begin_drag(&self, mouse_x: f32, track_left: f32, track_width: f32) -> bool {
         let mut s = self.0.borrow_mut();
         let pane = s.pane_width.max(1.0);
-        let max = (s.max_content_px - pane).max(0.0);
+        let content_raw = Self::content_px(s.max_cols);
+        let max = (content_raw - pane).max(0.0);
         if max <= 0.5 || track_width <= 1.0 {
             return false;
         }
-        let content = s.max_content_px.max(pane);
+        let content = content_raw.max(pane);
         let thumb_w = ((pane / content) * track_width).clamp(32.0, track_width);
         let travel = (track_width - thumb_w).max(1.0);
         let thumb_left = track_left + (s.offset_x / max) * travel;
@@ -4426,7 +4459,7 @@ impl SplitHScroll {
             return false;
         };
         let pane = s.pane_width.max(1.0);
-        let max = (s.max_content_px - pane).max(0.0);
+        let max = (Self::content_px(s.max_cols) - pane).max(0.0);
         if max <= 0.5 || travel <= 0.5 {
             return false;
         }
@@ -5202,6 +5235,7 @@ pub(super) struct ParsedPatch {
     pub(super) h_scroll: SplitHScroll,
     pub(super) v_scroll: DiffVScroll,
     pub(super) selection: DiffSelection,
+    pub(super) tab_size: u8,
     /// Populated asynchronously by a background `DiffSyntaxJob` (supports in-place re-highlighting on theme switch).
     pub(super) syntax: Rc<RefCell<Option<PatchSyntax>>>,
     syntax_gen: Rc<Cell<u64>>,
@@ -5525,6 +5559,7 @@ pub(super) struct DiffLine {
     old: Option<usize>,
     new: Option<usize>,
     pub(super) text: SharedString,
+    pub(super) tab_ranges: Vec<Range<usize>>,
     tone: DiffLineTone,
     omitted_target_line: Option<usize>,
 }
@@ -5544,6 +5579,7 @@ pub(super) struct SplitCell {
     pub(super) prefix: SharedString,
     pub(super) changed: SharedString,
     pub(super) suffix: SharedString,
+    pub(super) tab_ranges: Vec<Range<usize>>,
 }
 
 impl SplitCell {
@@ -5554,16 +5590,23 @@ impl SplitCell {
             prefix: SharedString::default(),
             changed: SharedString::default(),
             suffix: SharedString::default(),
+            tab_ranges: Vec::new(),
         }
     }
 
-    fn plain(line_no: Option<usize>, kind: SplitCellKind, text: String) -> Self {
+    fn plain(
+        line_no: Option<usize>,
+        kind: SplitCellKind,
+        text: String,
+        tab_ranges: Vec<Range<usize>>,
+    ) -> Self {
         Self {
             line_no,
             kind,
             prefix: text.into(),
             changed: SharedString::default(),
             suffix: SharedString::default(),
+            tab_ranges,
         }
     }
 
@@ -5573,6 +5616,7 @@ impl SplitCell {
         prefix: String,
         changed: String,
         suffix: String,
+        tab_ranges: Vec<Range<usize>>,
     ) -> Self {
         Self {
             line_no,
@@ -5580,6 +5624,7 @@ impl SplitCell {
             prefix: prefix.into(),
             changed: changed.into(),
             suffix: suffix.into(),
+            tab_ranges,
         }
     }
 
@@ -5650,6 +5695,9 @@ impl SplitCell {
             .ml(px(-scroll_x))
             .whitespace_nowrap()
             .text_color(rgb(fg));
+        let show_ws = code_style::show_whitespace();
+        let ws_text = (show_ws && self.kind != SplitCellKind::Empty && !full.is_empty())
+            .then(|| SharedString::from(full.clone()));
         let mut tracked_layout: Option<TextLayout> = None;
         if self.kind != SplitCellKind::Empty && !full.is_empty() {
             let changed_range = (!self.changed.is_empty())
@@ -5673,7 +5721,7 @@ impl SplitCell {
             code = code.child(
                 div()
                     .w(px(6.))
-                    .h(rems(1.15))
+                    .h(px((code_style::row_height_px() * 0.82).round()))
                     .rounded(px(2.))
                     .bg(rgb(t.editor_selection_bg)),
             );
@@ -5683,6 +5731,7 @@ impl SplitCell {
             .then_some(selection)
             .flatten()
             .cloned();
+        let ws_tab_ranges = ws_text.as_ref().map(|_| self.tab_ranges.clone());
         let pane = div()
             .flex_1()
             .min_w_0()
@@ -5711,24 +5760,56 @@ impl SplitCell {
                 )
             })
             .child(code);
-        pane.when_some(reg_selection, |cell, sel| {
-            cell.child(
+        if reg_selection.is_some() || (ws_text.is_some() && tracked_layout.is_some()) {
+            pane.child(
                 canvas(
                     |_, _, _| (),
-                    move |bounds, _, _, _| {
-                        sel.push_visible_row(VisibleDiffTextRow {
-                            row: row_idx,
-                            side,
-                            pane_bounds: bounds,
-                            layout: tracked_layout.clone(),
-                            text_len,
-                        });
+                    move |bounds, _, window, _| {
+                        if let Some(ref sel) = reg_selection {
+                            sel.push_visible_row(VisibleDiffTextRow {
+                                row: row_idx,
+                                side,
+                                pane_bounds: bounds,
+                                layout: tracked_layout.clone(),
+                                text_len,
+                            });
+                        }
+                        if let (Some(text), Some(tabs), Some(layout)) =
+                            (&ws_text, &ws_tab_ranges, &tracked_layout)
+                        {
+                            let mid_y = bounds.center().y;
+                            let scan_start = layout
+                                .index_for_position(point(bounds.left() - px(16.), mid_y))
+                                .unwrap_or_else(|e| e)
+                                .min(text.len());
+                            let scan_end = layout
+                                .index_for_position(point(bounds.right() + px(16.), mid_y))
+                                .unwrap_or_else(|e| e)
+                                .min(text.len());
+                            paint_whitespace_markers(
+                                window,
+                                bounds,
+                                bounds.size.height,
+                                text.as_ref(),
+                                0,
+                                tabs,
+                                scan_start,
+                                scan_end,
+                                |byte| {
+                                    layout
+                                        .position_for_index(byte)
+                                        .map(|p| point(p.x, bounds.top()))
+                                },
+                            );
+                        }
                     },
                 )
                 .absolute()
                 .inset_0(),
             )
-        })
+        } else {
+            pane
+        }
     }
 
     fn gutter_colors(&self, block_kind: Option<DiffBlockKind>) -> (u32, u32) {
@@ -5954,18 +6035,22 @@ impl SplitDiffRow {
         row_idx: usize,
         selection: Option<&DiffSelection>,
     ) -> Div {
-        // CRITICAL: Every item in GPUI's `uniform_list` MUST share the exact same fixed row height (`DIFF_ROW_HEIGHT`),
+        // CRITICAL: Every item in GPUI's `uniform_list` MUST share the exact same fixed row height (`row_h`),
         // because `uniform_list` measures item 0 to compute stride for all rows.
+        let row_h = code_style::row_height_px();
+        let font_sz = code_style::font_size_px();
+        let num_w = code_style::diff_gutter_num_width_px();
+        let num_sz = code_style::diff_gutter_font_size_px();
         let base = div()
             .flex()
             .items_center()
             .w_full()
             .min_w_0()
-            .h(rems(DIFF_ROW_HEIGHT))
+            .h(px(row_h))
             .overflow_hidden()
-            .font_family(mono_font())
-            .text_size(rems(0.78))
-            .line_height(rems(1.22))
+            .font_family(code_font())
+            .text_size(px(font_sz))
+            .line_height(px(row_h))
             .whitespace_nowrap();
         match self {
             Self::Banner {
@@ -6041,7 +6126,7 @@ impl SplitDiffRow {
                         .items_center()
                         .w_full()
                         .min_w_0()
-                        .h(rems(DIFF_ROW_HEIGHT))
+                        .h(px(row_h))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .px(px(12.))
@@ -6170,7 +6255,7 @@ impl SplitDiffRow {
                         .children(left_action_slot)
                         .child(
                             div()
-                                .w(px(40.))
+                                .w(px(num_w))
                                 .h_full()
                                 .relative()
                                 .flex_shrink_0()
@@ -6179,7 +6264,7 @@ impl SplitDiffRow {
                                 .justify_end()
                                 .pr(px(6.))
                                 .bg(rgb(left_g_bg))
-                                .text_size(rems(0.72))
+                                .text_size(px(num_sz))
                                 .text_color(rgb(left_g_fg))
                                 .when_some(left_anchor, |g, col| {
                                     g.child(
@@ -6197,7 +6282,7 @@ impl SplitDiffRow {
                         .child(center_connector_canvas(left.kind, right.kind, meta))
                         .child(
                             div()
-                                .w(px(40.))
+                                .w(px(num_w))
                                 .h_full()
                                 .relative()
                                 .flex_shrink_0()
@@ -6206,7 +6291,7 @@ impl SplitDiffRow {
                                 .justify_end()
                                 .pr(px(6.))
                                 .bg(rgb(right_g_bg))
-                                .text_size(rems(0.72))
+                                .text_size(px(num_sz))
                                 .text_color(rgb(right_g_fg))
                                 .when_some(right_anchor, |g, col| {
                                     g.child(
@@ -6889,13 +6974,201 @@ pub(super) fn render_patch_view_with_options(
 }
 
 pub(super) fn mono_font() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Menlo"
-    } else if cfg!(target_os = "windows") {
-        "Consolas"
-    } else {
-        "DejaVu Sans Mono"
+    code_style::default_mono_font()
+}
+
+/// 当前生效的代码阅读字体（跟随偏好设置，未配置时回退平台默认等宽字体）。
+pub(super) fn code_font() -> SharedString {
+    SharedString::from(code_style::font_family())
+}
+
+fn paint_tab_arrow(
+    window: &mut Window,
+    x0: Pixels,
+    x1: Pixels,
+    cy: Pixels,
+    font_px: f32,
+    color: Hsla,
+) {
+    let pad = px(2.5);
+    let sx = (x0 + pad).min(x1 - px(2.));
+    let ex = (x1 - pad).max(sx + px(2.));
+    let head = px((font_px * 0.20).clamp(2.2, 3.6));
+    let mut pb = PathBuilder::stroke(px(1.1));
+    pb.move_to(point(sx, cy));
+    pb.line_to(point(ex, cy));
+    pb.move_to(point(ex - head, cy - head * 0.75));
+    pb.line_to(point(ex, cy));
+    pb.line_to(point(ex - head, cy + head * 0.75));
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
     }
+}
+
+/// 在可见视口内绘制空白字符指示（空格居中圆点、制表符淡箭头、行尾空白柔和底色），
+/// 不修改任何底层文本与字节偏移，保证选区复制与语法高亮零污染。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_whitespace_markers(
+    window: &mut Window,
+    clip_bounds: Bounds<Pixels>,
+    line_height: Pixels,
+    text: &str,
+    skip_prefix_bytes: usize,
+    tab_ranges: &[Range<usize>],
+    scan_start_byte: usize,
+    scan_end_byte: usize,
+    pos_at: impl Fn(usize) -> Option<Point<Pixels>>,
+) {
+    if text.len() <= skip_prefix_bytes {
+        return;
+    }
+    let t = theme();
+    let ws_color: Hsla = rgba(t.code_whitespace_rgba).into();
+    let trailing_bg: Hsla = rgba(t.code_trailing_ws_rgba).into();
+    let font_px = code_style::font_size_px();
+    let dot_d = (font_px * 0.16).clamp(1.8, 2.8);
+
+    let mut scan_start = clamp_char_boundary(text, scan_start_byte).max(skip_prefix_bytes);
+    if let Some(tab) = tab_ranges
+        .iter()
+        .find(|r| r.start < scan_start && scan_start < r.end)
+    {
+        scan_start = tab.start.max(skip_prefix_bytes);
+    }
+    let scan_end = clamp_char_boundary(text, scan_end_byte).min(text.len());
+
+    let trailing_start = text[skip_prefix_bytes..]
+        .trim_end_matches([' ', '\t'])
+        .len()
+        + skip_prefix_bytes;
+
+    window.with_content_mask(
+        Some(ContentMask {
+            bounds: clip_bounds,
+        }),
+        |window| {
+            if trailing_start < text.len()
+                && let (Some(p0), Some(p1)) = (pos_at(trailing_start), pos_at(text.len()))
+            {
+                if (p0.y - p1.y).abs() < px(1.0) {
+                    let left = p0.x.max(clip_bounds.left());
+                    let right = p1.x.min(clip_bounds.right());
+                    if right > left {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(left, p0.y + px(1.)),
+                                size(right - left, (line_height - px(2.)).max(px(2.))),
+                            ),
+                            trailing_bg,
+                        ));
+                    }
+                } else {
+                    let first_left = p0.x.max(clip_bounds.left());
+                    if clip_bounds.right() > first_left {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(first_left, p0.y + px(1.)),
+                                size(
+                                    clip_bounds.right() - first_left,
+                                    (line_height - px(2.)).max(px(2.)),
+                                ),
+                            ),
+                            trailing_bg,
+                        ));
+                    }
+                    let last_right = p1.x.min(clip_bounds.right());
+                    if last_right > clip_bounds.left() {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(clip_bounds.left(), p1.y + px(1.)),
+                                size(
+                                    last_right - clip_bounds.left(),
+                                    (line_height - px(2.)).max(px(2.)),
+                                ),
+                            ),
+                            trailing_bg,
+                        ));
+                    }
+                }
+            }
+
+            let mut tab_cursor = tab_ranges.partition_point(|r| r.end <= scan_start);
+            let bytes = text.as_bytes();
+            let mut i = scan_start;
+            while i < scan_end && i < bytes.len() {
+                if let Some(tab) = tab_ranges.get(tab_cursor)
+                    && tab.start == i
+                {
+                    let end = tab.end.min(bytes.len());
+                    tab_cursor += 1;
+                    if let (Some(p0), Some(p1)) = (pos_at(i), pos_at(end))
+                        && (p0.y - p1.y).abs() < px(1.0)
+                    {
+                        if p0.x > clip_bounds.right() + px(4.) {
+                            break;
+                        }
+                        if p1.x >= clip_bounds.left() - px(4.) && p1.x > p0.x + px(2.) {
+                            paint_tab_arrow(
+                                window,
+                                p0.x,
+                                p1.x,
+                                p0.y + line_height * 0.5,
+                                font_px,
+                                ws_color,
+                            );
+                        }
+                    }
+                    i = end;
+                    continue;
+                }
+
+                let b = bytes[i];
+                if b == b'\t' {
+                    if let (Some(p0), Some(p1)) = (pos_at(i), pos_at(i + 1))
+                        && (p0.y - p1.y).abs() < px(1.0)
+                    {
+                        if p0.x > clip_bounds.right() + px(4.) {
+                            break;
+                        }
+                        if p1.x >= clip_bounds.left() - px(4.) && p1.x > p0.x + px(2.) {
+                            paint_tab_arrow(
+                                window,
+                                p0.x,
+                                p1.x,
+                                p0.y + line_height * 0.5,
+                                font_px,
+                                ws_color,
+                            );
+                        }
+                    }
+                    i += 1;
+                } else if b == b' ' {
+                    if let (Some(p0), Some(p1)) = (pos_at(i), pos_at(i + 1))
+                        && (p0.y - p1.y).abs() < px(1.0)
+                    {
+                        if p0.x > clip_bounds.right() + px(4.) {
+                            break;
+                        }
+                        if p1.x >= clip_bounds.left() - px(4.) && p1.x > p0.x {
+                            let dx = (p0.x + p1.x) * 0.5 - px(dot_d * 0.5);
+                            let dy = p0.y + line_height * 0.5 - px(dot_d * 0.5);
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(point(dx, dy), size(px(dot_d), px(dot_d))),
+                                    ws_color,
+                                )
+                                .corner_radii(gpui::Corners::all(px(999.))),
+                            );
+                        }
+                    }
+                    i += 1;
+                } else {
+                    let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+                    i += ch_len;
+                }
+            }
+        },
+    );
 }
 
 impl DiffLine {
@@ -6921,11 +7194,16 @@ impl DiffLine {
         on_expand_omitted: Option<&ExpandOmittedFn>,
         selection: Option<&DiffSelection>,
     ) -> Div {
+        let row_h = code_style::row_height_px();
+        let font_sz = code_style::font_size_px();
+        let num_w = code_style::unified_gutter_num_width_px();
+        let num_sz = code_style::diff_gutter_font_size_px();
         let (color, background) = self.tone.colors();
         let number = |value: Option<usize>| {
             div()
-                .w(px(41.))
+                .w(px(num_w))
                 .flex_shrink_0()
+                .text_size(px(num_sz))
                 .text_align(TextAlign::Right)
                 .text_color(rgb(theme().subtle))
                 .child(value.map_or_else(String::new, |number| number.to_string()))
@@ -7020,13 +7298,13 @@ impl DiffLine {
             .flex()
             .items_center()
             .w_full()
-            .h(rems(1.375))
+            .h(px(row_h))
             .gap(px(4.))
             .pr(px(12.))
             .bg(rgb(background))
-            .font_family(mono_font())
-            .text_size(rems(0.78))
-            .line_height(rems(1.2))
+            .font_family(code_font())
+            .text_size(px(font_sz))
+            .line_height(px(row_h))
             .whitespace_nowrap()
             .children(action_gutter)
             .child(number(self.old))
@@ -7073,7 +7351,7 @@ impl DiffLine {
                 } else if in_empty_line_sel {
                     div()
                         .w(px(6.))
-                        .h(rems(1.15))
+                        .h(px((row_h * 0.82).round()))
                         .rounded(px(2.))
                         .bg(rgb(theme().editor_selection_bg))
                         .into_any_element()
@@ -7081,6 +7359,12 @@ impl DiffLine {
                     div().into_any_element()
                 };
                 let reg_selection = is_code.then_some(selection).flatten().cloned();
+                let show_ws = is_code
+                    && code_style::show_whitespace()
+                    && !self.text.is_empty()
+                    && tracked_layout.is_some();
+                let ws_text = show_ws.then(|| self.text.clone());
+                let ws_tabs = show_ws.then(|| self.tab_ranges.clone());
                 div()
                     .relative()
                     .flex_1()
@@ -7092,18 +7376,57 @@ impl DiffLine {
                     .text_color(rgb(color))
                     .when(is_code, |d| d.cursor(CursorStyle::IBeam))
                     .child(content_el)
-                    .when_some(reg_selection, |d, sel| {
+                    .when(reg_selection.is_some() || show_ws, |d| {
                         d.child(
                             canvas(
                                 |_, _, _| (),
-                                move |bounds, _, _, _| {
-                                    sel.push_visible_row(VisibleDiffTextRow {
-                                        row: row_index,
-                                        side: DiffSelectionSide::Unified,
-                                        pane_bounds: bounds,
-                                        layout: tracked_layout.clone(),
-                                        text_len,
-                                    });
+                                move |bounds, _, window, _| {
+                                    if let Some(ref sel) = reg_selection {
+                                        sel.push_visible_row(VisibleDiffTextRow {
+                                            row: row_index,
+                                            side: DiffSelectionSide::Unified,
+                                            pane_bounds: bounds,
+                                            layout: tracked_layout.clone(),
+                                            text_len,
+                                        });
+                                    }
+                                    if let (Some(text), Some(tabs), Some(layout)) =
+                                        (&ws_text, &ws_tabs, &tracked_layout)
+                                    {
+                                        let raw = text.as_ref();
+                                        let skip_prefix =
+                                            usize::from(raw.starts_with(['+', '-', ' ']));
+                                        let mid_y = bounds.center().y;
+                                        let scan_start = layout
+                                            .index_for_position(point(
+                                                bounds.left() - px(16.),
+                                                mid_y,
+                                            ))
+                                            .unwrap_or_else(|e| e)
+                                            .min(raw.len());
+                                        let scan_end = layout
+                                            .index_for_position(point(
+                                                bounds.right() + px(16.),
+                                                mid_y,
+                                            ))
+                                            .unwrap_or_else(|e| e)
+                                            .min(raw.len());
+                                        paint_whitespace_markers(
+                                            window,
+                                            bounds,
+                                            bounds.size.height,
+                                            raw,
+                                            skip_prefix,
+                                            tabs,
+                                            scan_start,
+                                            scan_end,
+                                            |byte| {
+                                                layout
+                                                    .position_for_index(byte)
+                                                    .map(|p| point(p.x, bounds.top()))
+                                            },
+                                        );
+                                    }
                                 },
                             )
                             .absolute()
@@ -7119,7 +7442,12 @@ const MAX_DIFF_DISPLAY_BYTES: usize = 4_096;
 /// Skip character-level inline word diff on lines longer than this threshold.
 const MAX_INLINE_DIFF_BYTES: usize = 2_048;
 
-fn format_diff_display_line(line: &str) -> String {
+fn format_diff_display_line(
+    line: &str,
+    tab_size: usize,
+    is_unified_code: bool,
+) -> (String, Vec<Range<usize>>) {
+    let tab_width = tab_size.clamp(1, 16);
     let truncated_input = line.len() > MAX_DIFF_DISPLAY_BYTES;
     let slice = if truncated_input {
         let mut end = MAX_DIFF_DISPLAY_BYTES;
@@ -7130,21 +7458,48 @@ fn format_diff_display_line(line: &str) -> String {
     } else {
         line
     };
-    let expanded = if slice.contains('\t') {
-        slice.replace('\t', "    ")
-    } else {
-        slice.to_owned()
-    };
-    if !truncated_input && expanded.len() <= MAX_DIFF_DISPLAY_BYTES {
-        return expanded;
+    if !truncated_input && !slice.contains('\t') {
+        return (slice.to_owned(), Vec::new());
     }
-    let mut end = expanded.len().min(MAX_DIFF_DISPLAY_BYTES);
-    while end > 0 && !expanded.is_char_boundary(end) {
+
+    let mut out = String::with_capacity(slice.len() + 16);
+    let mut tab_ranges = Vec::new();
+    let mut chars = slice.char_indices().peekable();
+    let mut col = 0usize;
+    if is_unified_code
+        && let Some((_, prefix)) = chars.peek().copied()
+        && matches!(prefix, '+' | '-' | ' ')
+    {
+        out.push(prefix);
+        chars.next();
+    }
+    for (_, ch) in chars {
+        if ch == '\t' {
+            let spaces = tab_width - (col % tab_width);
+            let start = out.len();
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            let end = out.len();
+            tab_ranges.push(start..end);
+            col += spaces;
+        } else {
+            out.push(ch);
+            col += 1;
+        }
+    }
+
+    if !truncated_input && out.len() <= MAX_DIFF_DISPLAY_BYTES {
+        return (out, tab_ranges);
+    }
+    let mut end = out.len().min(MAX_DIFF_DISPLAY_BYTES);
+    while end > 0 && !out.is_char_boundary(end) {
         end -= 1;
     }
-    let mut out = expanded[..end].to_owned();
+    tab_ranges.retain(|r| r.end <= end);
+    out.truncate(end);
     out.push_str(" …");
-    out
+    (out, tab_ranges)
 }
 
 struct SplitSyntaxRowMeta {
@@ -7166,7 +7521,16 @@ impl ParsedPatch {
 
     #[cfg(test)]
     pub(super) fn for_path(diff: &str, initial_path: Option<&Path>) -> Self {
-        let (patch, job) = Self::for_path_async(diff, initial_path);
+        Self::for_path_with_tab_size(diff, initial_path, code_style::DEFAULT_TAB_SIZE)
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_path_with_tab_size(
+        diff: &str,
+        initial_path: Option<&Path>,
+        tab_size: u8,
+    ) -> Self {
+        let (patch, job) = Self::for_path_async_with_tab_size(diff, initial_path, tab_size);
         if let Some(job) = job {
             *patch.syntax.borrow_mut() = Some(job.run());
         }
@@ -7179,19 +7543,30 @@ impl ParsedPatch {
         diff: &str,
         initial_path: Option<&Path>,
     ) -> (Self, Option<DiffSyntaxJob>) {
+        Self::for_path_async_with_tab_size(diff, initial_path, code_style::tab_size())
+    }
+
+    pub(super) fn for_path_async_with_tab_size(
+        diff: &str,
+        initial_path: Option<&Path>,
+        tab_size: u8,
+    ) -> (Self, Option<DiffSyntaxJob>) {
+        let normalized_tab = code_style::normalize_tab_size(tab_size);
+        let tab_width = usize::from(normalized_tab);
         let mut longest = None;
         let mut max_columns = 0;
         let mut hunk: Option<(usize, usize, usize, usize)> = None;
         let mut split_rows = Vec::new();
         let mut split_syntax_meta: Vec<SplitSyntaxRowMeta> = Vec::new();
-        let mut pending_removed: Vec<(Option<usize>, String, usize)> = Vec::new();
-        let mut pending_added: Vec<(Option<usize>, String, usize)> = Vec::new();
+        type PendingSplitCell = (Option<usize>, String, Vec<Range<usize>>, usize);
+        let mut pending_removed: Vec<PendingSplitCell> = Vec::new();
+        let mut pending_added: Vec<PendingSplitCell> = Vec::new();
         let mut hunk_order: usize = 0;
         let mut current_hunk_id: usize = 0;
         let mut current_path: Option<PathBuf> = initial_path.map(Path::to_path_buf);
 
-        let flush_block = |removed: &mut Vec<(Option<usize>, String, usize)>,
-                           added: &mut Vec<(Option<usize>, String, usize)>,
+        let flush_block = |removed: &mut Vec<PendingSplitCell>,
+                           added: &mut Vec<PendingSplitCell>,
                            rows: &mut Vec<SplitDiffRow>,
                            syntax_meta: &mut Vec<SplitSyntaxRowMeta>,
                            path: &Option<PathBuf>,
@@ -7199,7 +7574,10 @@ impl ParsedPatch {
             let count = removed.len().max(added.len());
             for i in 0..count {
                 match (removed.get(i), added.get(i)) {
-                    (Some((old_no, old_text, old_uidx)), Some((new_no, new_text, new_uidx))) => {
+                    (
+                        Some((old_no, old_text, old_tabs, old_uidx)),
+                        Some((new_no, new_text, new_tabs, new_uidx)),
+                    ) => {
                         let ((lp, lc, ls), (rp, rc, rs)) = inline_diff_spans(old_text, new_text);
                         rows.push(SplitDiffRow::Pair {
                             left: SplitCell::highlighted(
@@ -7208,6 +7586,7 @@ impl ParsedPatch {
                                 lp,
                                 lc,
                                 ls,
+                                old_tabs.clone(),
                             ),
                             right: SplitCell::highlighted(
                                 *new_no,
@@ -7215,6 +7594,7 @@ impl ParsedPatch {
                                 rp,
                                 rc,
                                 rs,
+                                new_tabs.clone(),
                             ),
                         });
                         syntax_meta.push(SplitSyntaxRowMeta {
@@ -7224,12 +7604,13 @@ impl ParsedPatch {
                             right_unified: Some(*new_uidx),
                         });
                     }
-                    (Some((old_no, old_text, old_uidx)), None) => {
+                    (Some((old_no, old_text, old_tabs, old_uidx)), None) => {
                         rows.push(SplitDiffRow::Pair {
                             left: SplitCell::plain(
                                 *old_no,
                                 SplitCellKind::Removed,
                                 old_text.clone(),
+                                old_tabs.clone(),
                             ),
                             right: SplitCell::empty(),
                         });
@@ -7240,13 +7621,14 @@ impl ParsedPatch {
                             right_unified: None,
                         });
                     }
-                    (None, Some((new_no, new_text, new_uidx))) => {
+                    (None, Some((new_no, new_text, new_tabs, new_uidx))) => {
                         rows.push(SplitDiffRow::Pair {
                             left: SplitCell::empty(),
                             right: SplitCell::plain(
                                 *new_no,
                                 SplitCellKind::Added,
                                 new_text.clone(),
+                                new_tabs.clone(),
                             ),
                         });
                         syntax_meta.push(SplitSyntaxRowMeta {
@@ -7271,7 +7653,12 @@ impl ParsedPatch {
                 let mut old = None;
                 let mut new = None;
                 let mut omitted_target_line = None;
-                let text = format_diff_display_line(line);
+                let is_unified_code = hunk.is_some()
+                    && line
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|b| matches!(b, b'+' | b'-' | b' '));
+                let (text, tab_ranges) = format_diff_display_line(line, tab_width, is_unified_code);
                 let tone = if line.starts_with("@@ ") {
                     flush_block(
                         &mut pending_removed,
@@ -7322,7 +7709,7 @@ impl ParsedPatch {
                     if *old_left == 0 && *new_left == 0 {
                         hunk = None;
                     }
-                    let stripped = strip_diff_prefix(&text);
+                    let (stripped, stripped_tabs) = strip_diff_prefix_with_tabs(&text, &tab_ranges);
                     match (old.is_some(), new.is_some()) {
                         (true, false) => {
                             if !pending_added.is_empty() {
@@ -7335,11 +7722,11 @@ impl ParsedPatch {
                                     current_hunk_id,
                                 );
                             }
-                            pending_removed.push((old, stripped, index));
+                            pending_removed.push((old, stripped, stripped_tabs, index));
                             DiffLineTone::Removed
                         }
                         (false, true) => {
-                            pending_added.push((new, stripped, index));
+                            pending_added.push((new, stripped, stripped_tabs, index));
                             DiffLineTone::Added
                         }
                         _ => {
@@ -7361,8 +7748,14 @@ impl ParsedPatch {
                                         old,
                                         SplitCellKind::Context,
                                         stripped.clone(),
+                                        stripped_tabs.clone(),
                                     ),
-                                    right: SplitCell::plain(new, SplitCellKind::Context, stripped),
+                                    right: SplitCell::plain(
+                                        new,
+                                        SplitCellKind::Context,
+                                        stripped,
+                                        stripped_tabs,
+                                    ),
                                 });
                                 split_syntax_meta.push(SplitSyntaxRowMeta {
                                     path: current_path.clone(),
@@ -7423,6 +7816,7 @@ impl ParsedPatch {
                     new,
                     tone,
                     text: text.into(),
+                    tab_ranges,
                     omitted_target_line,
                 }
             })
@@ -7446,7 +7840,6 @@ impl ParsedPatch {
             .filter_map(|(row, entry)| entry.map(|_| row))
             .collect();
         let max_cols = max_split_visual_cols(&split_rows);
-        let max_content_px = max_cols as f32 * 8.2 + 36.0;
 
         let syntax_template = (!template.batches.is_empty()).then(|| Arc::new(template));
         let pending_job = syntax_template.as_ref().map(|tpl| DiffSyntaxJob {
@@ -7465,9 +7858,10 @@ impl ParsedPatch {
             visible_split_rows,
             diff_blocks,
             visible_diff_blocks,
-            h_scroll: SplitHScroll::new(max_content_px),
+            h_scroll: SplitHScroll::new(max_cols),
             v_scroll: DiffVScroll::default(),
             selection: DiffSelection::default(),
+            tab_size: normalized_tab,
             syntax: Rc::new(RefCell::new(None)),
             syntax_gen: Rc::new(Cell::new(0)),
             syntax_template,
@@ -7901,6 +8295,21 @@ fn strip_diff_prefix(line: &str) -> String {
     line.strip_prefix(['+', '-', ' '])
         .unwrap_or(line)
         .to_owned()
+}
+
+fn strip_diff_prefix_with_tabs(
+    line: &str,
+    tab_ranges: &[Range<usize>],
+) -> (String, Vec<Range<usize>>) {
+    if line.starts_with(['+', '-', ' ']) {
+        let shifted = tab_ranges
+            .iter()
+            .filter_map(|r| (r.start >= 1).then_some((r.start - 1)..(r.end - 1)))
+            .collect();
+        (line[1..].to_owned(), shifted)
+    } else {
+        (line.to_owned(), tab_ranges.to_vec())
+    }
 }
 
 type HighlightSegments = (String, String, String);
@@ -8758,5 +9167,56 @@ mod tests {
             cursor = range.end;
         }
         assert_eq!(cursor, text.len());
+    }
+
+    #[test]
+    fn tab_size_expands_tabs_and_records_ranges_while_copy_stays_clean() {
+        let diff = "diff --git a/tab.rs b/tab.rs\n--- a/tab.rs\n+++ b/tab.rs\n@@ -1,1 +1,2 @@\n \tfn a() {}\n+\tlet\tx = 1;  \n";
+
+        let p2 = ParsedPatch::for_path_with_tab_size(diff, Some(Path::new("tab.rs")), 2);
+        assert_eq!(p2.tab_size, 2);
+        assert_eq!(
+            p2.text_for_row(DiffSelectionSide::SplitRight, 1).as_deref(),
+            Some("  fn a() {}")
+        );
+        assert_eq!(
+            p2.text_for_row(DiffSelectionSide::SplitRight, 2).as_deref(),
+            Some("  let x = 1;  ")
+        );
+        let SplitDiffRow::Pair { right, .. } = &p2.split_rows[2] else {
+            panic!("expected split pair row");
+        };
+        assert_eq!(right.tab_ranges, vec![0..2, 5..6]);
+        // Unified 行首前导 `+` 之后从列 0 计算制表位，对应字节平移 +1。
+        assert_eq!(p2.lines[5].tab_ranges, vec![1..3, 6..7]);
+
+        let p8 = ParsedPatch::for_path_with_tab_size(diff, Some(Path::new("tab.rs")), 8);
+        assert_eq!(p8.tab_size, 8);
+        assert_eq!(
+            p8.text_for_row(DiffSelectionSide::SplitRight, 2).as_deref(),
+            Some("        let     x = 1;  ")
+        );
+
+        // 即使全局开启空白符可视化，选中复制文本也绝不包含装饰圆点或箭头。
+        let _guard = code_style::test_lock();
+        let mut snap = code_style::CodeStyleSnapshot {
+            show_whitespace: true,
+            ..Default::default()
+        };
+        code_style::apply_code_style(&snap);
+        assert!(p2.select_all_for_side(DiffSelectionSide::SplitRight));
+        let copied = p2.selected_text().unwrap();
+        assert!(!copied.contains('·'));
+        assert!(!copied.contains('→'));
+        assert_eq!(copied, "  fn a() {}\n  let x = 1;  ");
+
+        // 字号增大时 SplitHScroll 的最大滚动距离同步扩大，无需重建 ParsedPatch。
+        p2.h_scroll.set_pane_width(60.0);
+        let max_at_13 = p2.h_scroll.max_scroll();
+        snap.font_size = 20;
+        code_style::apply_code_style(&snap);
+        let max_at_20 = p2.h_scroll.max_scroll();
+        assert!(max_at_20 > max_at_13);
+        code_style::apply_code_style(&code_style::CodeStyleSnapshot::default());
     }
 }
