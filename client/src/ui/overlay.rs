@@ -2907,6 +2907,142 @@ pub(super) fn dialog_heading(title: impl Into<SharedString>) -> gpui::Div {
 mod tests {
     use super::*;
 
+    /// Run alone on an interactive Windows desktop, with --ignored --test-threads=1.
+    /// Real native windows are required: the test platform cannot model dialog ownership.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and native folder dialogs"]
+    fn native_repo_picker_survives_popup_dismissal() {
+        use std::sync::Mutex;
+        use std::time::Duration;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow,
+        };
+
+        let profile = tempfile::tempdir().unwrap();
+        let previous_db = std::env::var_os("GITHALO_DB");
+        // This ignored native test must run alone; no other test may read the environment.
+        unsafe { std::env::set_var("GITHALO_DB", profile.path().join("workspace.sqlite3")) };
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let recorded = results.clone();
+        gpui_platform::application()
+            .with_quit_mode(gpui::QuitMode::Explicit)
+            .run(move |cx| {
+                let background = cx.background_executor().clone();
+                cx.spawn(async move |cx| {
+                    for (label, kind, floating) in [
+                        ("sidebar inline menu", MenuKind::Add, false),
+                        ("group inline menu", MenuKind::Group(None), false),
+                        ("sidebar floating menu", MenuKind::Add, true),
+                        ("group floating menu", MenuKind::Group(None), true),
+                    ] {
+                        let handle = cx
+                            .update(|cx| {
+                                let options = WindowOptions {
+                                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                        point(px(100.), px(100.)),
+                                        size(px(740.), px(500.)),
+                                    ))),
+                                    ..Default::default()
+                                };
+                                cx.open_window(options, |window, cx| {
+                                    cx.new(|cx| DesktopView::new(window, cx))
+                                })
+                            })
+                            .unwrap();
+                        handle
+                            .update(cx, |_, window, _| window.activate_window())
+                            .unwrap();
+                        background.timer(Duration::from_millis(300)).await;
+                        let main_hwnd = unsafe { GetForegroundWindow() } as usize;
+                        handle
+                            .update(cx, |view, window, cx| {
+                                let x = if floating {
+                                    window.viewport_size().width - px(10.)
+                                } else {
+                                    px(40.)
+                                };
+                                view.open_menu(kind, point(x, px(40.)), window, cx);
+                            })
+                            .unwrap();
+                        background.timer(Duration::from_millis(300)).await;
+                        let popup = handle.update(cx, |view, _, _| view.popup_menu).unwrap();
+                        let menu_was_ready = if floating {
+                            popup.is_some_and(|popup| {
+                                popup
+                                    .update(cx, |_, window, _| window.is_window_active())
+                                    .unwrap_or(false)
+                            })
+                        } else {
+                            handle
+                                .update(cx, |view, window, _| {
+                                    matches!(view.overlay, Some(Overlay::Menu { .. }))
+                                        && window.is_window_active()
+                                })
+                                .unwrap()
+                        };
+                        // Exactly the callback used by both popup menu items. The native
+                        // popup must still be active when the main-window callback runs.
+                        handle
+                            .update(cx, |view, window, cx| {
+                                view.select_path(PathOperation::Add(None), window, cx);
+                            })
+                            .unwrap();
+                        background.timer(Duration::from_millis(700)).await;
+                        let prompt_pending = handle
+                            .update(cx, |view, _, _| view.path_prompt_open)
+                            .unwrap();
+                        let foreground = unsafe { GetForegroundWindow() };
+                        let owner = unsafe { GetWindow(foreground, GW_OWNER) } as usize;
+                        let mut class = [0u16; 32];
+                        let class_len = unsafe {
+                            GetClassNameW(foreground, class.as_mut_ptr(), class.len() as i32)
+                        } as usize;
+                        let is_native_dialog =
+                            String::from_utf16_lossy(&class[..class_len]) == "#32770";
+                        eprintln!(
+                            "{label}: menu_ready={menu_was_ready}, pending={prompt_pending}, class={}, main={main_hwnd:#x}, foreground={:#x}, owner={owner:#x}",
+                            String::from_utf16_lossy(&class[..class_len]),
+                            foreground as usize,
+                        );
+                        recorded.lock().unwrap().push((
+                            label,
+                            menu_was_ready,
+                            prompt_pending && is_native_dialog && owner == main_hwnd,
+                        ));
+                        // Closing our test owner also cancels its native dialog.
+                        handle
+                            .update(cx, |view, window, cx| {
+                                view.destroy_popup_menu(cx);
+                                window.remove_window();
+                            })
+                            .unwrap();
+                        background.timer(Duration::from_millis(300)).await;
+                    }
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        unsafe {
+            match previous_db {
+                Some(previous) => std::env::set_var("GITHALO_DB", previous),
+                None => std::env::remove_var("GITHALO_DB"),
+            }
+        }
+        let results = results.lock().unwrap();
+        assert_eq!(results.len(), 4);
+        for (label, menu_was_ready, dialog_survived) in results.iter() {
+            assert!(
+                menu_was_ready,
+                "{label}: menu was not ready before selecting"
+            );
+            assert!(
+                dialog_survived,
+                "{label}: native picker lost its main-window owner"
+            );
+        }
+    }
+
     #[test]
     fn popup_menu_extends_beyond_main_window_and_clamps_to_screen_visible_bounds() {
         let display = Bounds::new(point(px(0.), px(25.)), size(px(1920.), px(1055.)));
