@@ -1045,7 +1045,6 @@ impl DesktopView {
                         };
                         let oid = commit.oid.clone();
                         let context_oid = commit.oid.clone();
-                        let graph_row = graph.as_ref().map(|g| g.rows[source].clone());
                         Some(
                             log_entry()
                                 .id(("commit", source))
@@ -1070,7 +1069,7 @@ impl DesktopView {
                                     }))
                                 })
                                 .focus_visible(|s| s.bg(rgb(theme().active)))
-                                .child(graph::cell(graph_row, graph_width, natural_width))
+                                .child(graph::cell(graph.clone(), source, graph_width))
                                 .child(commit_columns(commit, source, width, &now))
                                 .on_click(window.listener_for(
                                     &entity,

@@ -1,8 +1,7 @@
 use githalo::theme as app_theme;
 use gpui::{
     AnyElement, App, Bounds, Context, Div, ElementId, FontWeight, Hsla, PathBuilder, Pixels, Point,
-    Role, SharedString, Stateful, Window, canvas, div, fill, point, prelude::*, px, rems, rgb,
-    size,
+    Role, SharedString, Stateful, Window, canvas, div, point, prelude::*, px, rems, rgb, size,
 };
 
 /// 完整语义化主题调色板，覆盖深色（冷石板暗色）与浅色（冷白石板）双套视觉体系。
@@ -1265,13 +1264,6 @@ impl Render for Tooltip {
 pub(super) fn tooltip(content: String) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
     let content: SharedString = content.into();
     move |_, cx| cx.new(|_| Tooltip(content.clone())).into()
-}
-
-pub(super) fn gutter_line(window: &mut Window, x: Pixels, top: Pixels, height: Pixels, color: u32) {
-    window.paint_quad(fill(
-        Bounds::new(point(x, top), size(px(1.6), height)),
-        rgb(color),
-    ));
 }
 
 pub(super) fn optional_icon(kind: Option<Icon>, color: u32) -> AnyElement {
