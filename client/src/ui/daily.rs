@@ -23,7 +23,8 @@ use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
 use super::file_viewer::reveal_in_file_manager;
 use super::history::{
-    DiffActionTone, DiffBlockActions, DiffBlockKind, ParsedPatch, SplitActionColumns, SplitDiffRow,
+    DiffActionTone, DiffBlockActions, DiffBlockKind, DiffRulerMode, ParsedPatch,
+    SplitActionColumns, SplitDiffRow, attach_diff_selection_handlers,
     attach_split_hscroll_handlers, diff_overview_ruler, split_column_header_with_center,
     split_horizontal_scrollbar_with_center,
 };
@@ -644,7 +645,11 @@ impl DailyUi {
     }
 
     pub(super) fn working_patch_ref(&self) -> Option<&ParsedPatch> {
-        self.patch.as_ref().map(|p| &p.patch)
+        self.patch.as_ref().map(|p| p.patch.as_ref())
+    }
+
+    pub(super) fn working_patch_rc(&self) -> Option<Rc<ParsedPatch>> {
+        self.patch.as_ref().map(|p| p.patch.clone())
     }
 }
 
@@ -680,7 +685,7 @@ impl Default for DailyUi {
 
 struct WorkingPatch {
     diff: Arc<ChangeDiff>,
-    patch: ParsedPatch,
+    patch: Rc<ParsedPatch>,
     applicable: bool,
     headers: BTreeMap<usize, usize>,
     split_headers: BTreeMap<usize, usize>,
@@ -713,7 +718,7 @@ impl WorkingPatch {
         (
             Self {
                 diff,
-                patch,
+                patch: Rc::new(patch),
                 applicable,
                 headers,
                 split_headers,
@@ -3709,15 +3714,13 @@ impl DesktopView {
                 .size_full()
                 .bg(rgb(theme().panel))
                 .child(
-                    self.fullscreen_header_shell()
-                        .child(
-                            self.fullscreen_drag_region().child(
-                                elide(tr("工作区 Diff", "Working Tree Diff"))
-                                    .flex_1()
-                                    .min_w_0(),
-                            ),
-                        )
-                        .child(self.fullscreen_exit_button(cx)),
+                    self.fullscreen_header_shell(cx).child(
+                        self.fullscreen_drag_region().child(
+                            elide(tr("工作区 Diff", "Working Tree Diff"))
+                                .flex_1()
+                                .min_w_0(),
+                        ),
+                    ),
                 )
                 .child(empty(tr(
                     "未选择工作区变更文件",
@@ -3786,7 +3789,7 @@ impl DesktopView {
             && !state.diff_loading;
 
         let header = self
-            .fullscreen_header_shell()
+            .fullscreen_header_shell(cx)
             .child(
                 command_button("fs-working-prev-diff", "↑", false, diff_count > 0)
                     .h(px(23.))
@@ -3954,8 +3957,7 @@ impl DesktopView {
                 cx,
             ))
             .child(self.diff_mode_toggle("fs-working-diff-mode", cx))
-            .children(patch.map(|p| self.working_patch_commands(p, cx)))
-            .child(self.fullscreen_exit_button(cx));
+            .children(patch.map(|p| self.working_patch_commands(p, cx)));
 
         let content = match patch {
             _ if state.diff_loading && patch.is_none() => {
@@ -4491,6 +4493,9 @@ impl DesktopView {
                 ),
             };
             let ruler_scroll = self.daily_ui.patch_scroll.clone();
+            let sel_patch = patch.patch.clone();
+            let sel_scroll = self.daily_ui.patch_scroll.clone();
+            let selection_host = Some(self.diff_selection_host(cx));
             let h_scroll = patch.patch.h_scroll.clone();
             let center_w = block_actions
                 .as_ref()
@@ -4502,6 +4507,56 @@ impl DesktopView {
             } else {
                 patch.patch.split_rows.len()
             };
+            let list_wrap = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(
+                uniform_list(
+                    "working-patch-split-lines",
+                    row_count,
+                    cx.processor(move |view, range: Range<usize>, _, cx| {
+                        let Some(patch) = view.daily_ui.patch.as_ref() else {
+                            return Vec::new();
+                        };
+                        let scroll_x = patch.patch.h_scroll.offset();
+                        let syntax_guard = patch.patch.borrow_syntax();
+                        range
+                            .filter_map(|vis_or_raw| {
+                                let index = if full_context {
+                                    *patch.patch.visible_split_rows.get(vis_or_raw)?
+                                } else {
+                                    vis_or_raw
+                                };
+                                let row = patch.patch.split_rows.get(index)?;
+                                if !full_context
+                                    && let Some(id) = patch.split_headers.get(&index)
+                                    && let SplitDiffRow::Banner { text, .. } = row
+                                {
+                                    Some(view.hunk_row(patch, *id, text.as_ref(), cx))
+                                } else {
+                                    let meta = patch.patch.split_meta.get(index);
+                                    let (left_syntax, right_syntax) = syntax_guard
+                                        .as_ref()
+                                        .map_or((&[][..], &[][..]), |s| s.split_at(index));
+                                    Some(
+                                        row.render_modern_with_actions(
+                                            meta,
+                                            scroll_x,
+                                            left_syntax,
+                                            right_syntax,
+                                            list_actions.as_ref(),
+                                            index,
+                                            Some(&patch.patch.selection),
+                                        )
+                                        .into_any_element(),
+                                    )
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.daily_ui.patch_scroll)
+                .flex_1()
+                .min_h_0()
+                .min_w_0(),
+            );
             let container = div()
                 .flex()
                 .flex_col()
@@ -4521,105 +4576,97 @@ impl DesktopView {
                         .flex_1()
                         .min_h_0()
                         .min_w_0()
-                        .child(
-                            uniform_list(
-                                "working-patch-split-lines",
-                                row_count,
-                                cx.processor(move |view, range: Range<usize>, _, cx| {
-                                    let Some(patch) = view.daily_ui.patch.as_ref() else {
-                                        return Vec::new();
-                                    };
-                                    let scroll_x = patch.patch.h_scroll.offset();
-                                    let syntax_guard = patch.patch.borrow_syntax();
-                                    range
-                                        .filter_map(|vis_or_raw| {
-                                            let index = if full_context {
-                                                *patch.patch.visible_split_rows.get(vis_or_raw)?
-                                            } else {
-                                                vis_or_raw
-                                            };
-                                            let row = patch.patch.split_rows.get(index)?;
-                                            if !full_context
-                                                && let Some(id) = patch.split_headers.get(&index)
-                                                && let SplitDiffRow::Banner { text, .. } = row
-                                            {
-                                                Some(view.hunk_row(patch, *id, text.as_ref(), cx))
-                                            } else {
-                                                let meta = patch.patch.split_meta.get(index);
-                                                let (left_syntax, right_syntax) = syntax_guard
-                                                    .as_ref()
-                                                    .map_or((&[][..], &[][..]), |s| {
-                                                        s.split_at(index)
-                                                    });
-                                                Some(
-                                                    row.render_modern_with_actions(
-                                                        meta,
-                                                        scroll_x,
-                                                        left_syntax,
-                                                        right_syntax,
-                                                        list_actions.as_ref(),
-                                                    )
-                                                    .into_any_element(),
-                                                )
-                                            }
-                                        })
-                                        .collect::<Vec<_>>()
-                                }),
-                            )
-                            .track_scroll(&self.daily_ui.patch_scroll)
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0(),
-                        )
+                        .child(attach_diff_selection_handlers(
+                            list_wrap,
+                            sel_patch,
+                            sel_scroll,
+                            selection_host,
+                            true,
+                        ))
                         .child(diff_overview_ruler(
                             &patch.patch,
                             ruler_scroll,
-                            full_context,
+                            if full_context {
+                                DiffRulerMode::SplitVisible
+                            } else {
+                                DiffRulerMode::SplitAll
+                            },
                         )),
                 )
                 .children(split_horizontal_scrollbar_with_center(&h_scroll, center_w));
             return attach_split_hscroll_handlers(container, h_scroll).into_any_element();
         }
         let full_context = self.workspace.daily.diff_full_context;
-        uniform_list(
-            "working-patch-lines",
-            patch.patch.lines.len(),
-            cx.processor(move |view, range: Range<usize>, _, cx| {
-                let Some(patch) = view.daily_ui.patch.as_ref() else {
-                    return Vec::new();
-                };
-                let syntax_guard = patch.patch.borrow_syntax();
-                range
-                    .filter_map(|index| {
-                        let line = patch.patch.lines.get(index)?;
-                        Some(
-                            if !full_context && let Some(id) = patch.headers.get(&index) {
-                                view.hunk_row(patch, *id, line.text.as_ref(), cx)
-                            } else {
-                                let block_start = patch
-                                    .patch
-                                    .unified_block_starts
-                                    .get(index)
-                                    .copied()
-                                    .flatten();
-                                let spans = syntax_guard
-                                    .as_ref()
-                                    .map_or(&[][..], |s| s.unified_at(index));
-                                line.row_with_actions(spans, block_start, block_actions.as_ref())
+        let ruler_scroll = self.daily_ui.patch_scroll.clone();
+        let sel_patch = patch.patch.clone();
+        let sel_scroll = self.daily_ui.patch_scroll.clone();
+        let selection_host = Some(self.diff_selection_host(cx));
+        let list_wrap = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(
+            uniform_list(
+                "working-patch-lines",
+                patch.patch.lines.len(),
+                cx.processor(move |view, range: Range<usize>, _, cx| {
+                    let Some(patch) = view.daily_ui.patch.as_ref() else {
+                        return Vec::new();
+                    };
+                    let syntax_guard = patch.patch.borrow_syntax();
+                    range
+                        .filter_map(|index| {
+                            let line = patch.patch.lines.get(index)?;
+                            Some(
+                                if !full_context && let Some(id) = patch.headers.get(&index) {
+                                    view.hunk_row(patch, *id, line.text.as_ref(), cx)
+                                } else {
+                                    let block_start = patch
+                                        .patch
+                                        .unified_block_starts
+                                        .get(index)
+                                        .copied()
+                                        .flatten();
+                                    let spans = syntax_guard
+                                        .as_ref()
+                                        .map_or(&[][..], |s| s.unified_at(index));
+                                    line.row_with_options(
+                                        spans,
+                                        block_start,
+                                        block_actions.as_ref(),
+                                        index,
+                                        None,
+                                        Some(&patch.patch.selection),
+                                    )
                                     .into_any_element()
-                            },
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .with_width_from_item(patch.patch.longest)
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .track_scroll(&self.daily_ui.patch_scroll)
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .into_any_element()
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .with_width_from_item(patch.patch.longest)
+            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+            .track_scroll(&self.daily_ui.patch_scroll)
+            .flex_1()
+            .min_h_0()
+            .min_w_0(),
+        );
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .bg(rgb(theme().panel))
+            .child(attach_diff_selection_handlers(
+                list_wrap,
+                sel_patch,
+                sel_scroll,
+                selection_host,
+                false,
+            ))
+            .child(diff_overview_ruler(
+                &patch.patch,
+                ruler_scroll,
+                DiffRulerMode::Unified,
+            ))
+            .into_any_element()
     }
 
     fn hunk_row(

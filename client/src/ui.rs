@@ -48,14 +48,14 @@ mod worktrees;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use githalo::branch_ops::{PullStrategy, RemoteOperation};
 use githalo::i18n::{
     self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode,
-    CommitDetailsPosition, LanguagePreference, MarkdownViewMode,
+    CommitDetailsPosition, LanguagePreference, MarkdownViewMode, is_zh,
     normalize_commit_details_bottom_height, normalize_ui_scale, tr,
 };
 use githalo::project_files;
@@ -67,8 +67,9 @@ use githalo::workspace::{
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, CursorStyle, Div, Entity, FocusHandle, Focusable,
-    FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, Pixels, Role, ScrollStrategy,
-    UniformListScrollHandle, Window, WindowAppearance, actions, div, prelude::*, px, rems, rgb,
+    FontWeight, KeyBinding, ListAlignment, ListState, MouseButton, Pixels, Point, Role,
+    ScrollStrategy, UniformListScrollHandle, Window, WindowAppearance, actions, div, prelude::*,
+    px, rems, rgb,
 };
 
 use components::*;
@@ -116,6 +117,8 @@ actions!(
         ShowSelectedDiff,
         EditSelectedSource,
         ToggleMarkdownPreview,
+        DiffCopy,
+        DiffSelectAll,
         Quit
     ]
 );
@@ -256,6 +259,8 @@ pub fn bind_keys(cx: &mut App) {
             ToggleMarkdownPreview,
             Some("GitClient"),
         ),
+        KeyBinding::new(&format!("{mod_key}-c"), DiffCopy, Some("GitClient")),
+        KeyBinding::new(&format!("{mod_key}-a"), DiffSelectAll, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}-q"), Quit, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
@@ -351,6 +356,7 @@ pub struct DesktopView {
     pub(super) fullscreen_diff: Option<FullscreenDiffSource>,
     pub(super) fullscreen_restore_full_context: Option<bool>,
     pub(super) fullscreen_pending_line: Option<usize>,
+    active_diff_patch: Option<Weak<history::ParsedPatch>>,
     pub(super) commit_refs_expanded: bool,
     pub(super) multi_commit_details_expanded: bool,
     pub(super) multi_commit_details_height: Pixels,
@@ -498,6 +504,10 @@ impl DesktopView {
                 return true;
             };
             view.update(cx, |view, cx| {
+                if !view.allow_window_close && view.fullscreen_diff.is_some() {
+                    view.exit_fullscreen_diff(window, cx);
+                    return false;
+                }
                 if !view.allow_window_close && view.file_viewer_ui.has_dirty_editors(cx) {
                     view.open_confirmation(
                         Dialog::UnsavedChanges(PendingDirtyAction::CloseWindow),
@@ -607,6 +617,7 @@ impl DesktopView {
             fullscreen_diff: None,
             fullscreen_restore_full_context: None,
             fullscreen_pending_line: None,
+            active_diff_patch: None,
             commit_refs_expanded: false,
             multi_commit_details_expanded: false,
             multi_commit_details_height: px(220.),
@@ -1068,7 +1079,7 @@ impl DesktopView {
         group
     }
 
-    pub(super) fn fullscreen_header_shell(&self) -> Div {
+    pub(super) fn fullscreen_header_shell(&self, cx: &mut Context<Self>) -> Div {
         div()
             .h(rems(toolbar::TITLEBAR_HEIGHT))
             .flex_shrink_0()
@@ -1080,6 +1091,8 @@ impl DesktopView {
             .bg(rgb(theme().chrome))
             .border_b_1()
             .border_color(rgb(theme().border))
+            .child(self.fullscreen_back_button(cx))
+            .child(vertical_rule())
     }
 
     pub(super) fn fullscreen_drag_region(&self) -> Div {
@@ -1102,19 +1115,24 @@ impl DesktopView {
             })
     }
 
-    pub(super) fn fullscreen_exit_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn fullscreen_back_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let t = theme();
         div()
             .id("exit-fullscreen-diff")
             .role(Role::Button)
-            .aria_label(tr("退出全屏", "Exit Fullscreen"))
+            .aria_label(tr("返回", "Back"))
             .tab_index(0)
             .tooltip(tooltip(
-                tr("退出全屏 (Esc)", "Exit Fullscreen (Esc)").to_owned(),
+                tr(
+                    "返回主界面 · 退出全屏 (Esc)",
+                    "Back to main view · Exit Fullscreen (Esc)",
+                )
+                .to_owned(),
             ))
-            .h(px(24.))
-            .px(px(8.))
-            .gap(px(5.))
+            .h(px(23.))
+            .pl(px(5.))
+            .pr(px(8.))
+            .gap(px(3.))
             .flex()
             .flex_shrink_0()
             .items_center()
@@ -1127,8 +1145,8 @@ impl DesktopView {
             .text_color(rgb(t.text))
             .hover(move |s| s.bg(rgb(t.hover)))
             .focus_visible(move |s| s.border_color(rgb(t.brand)))
-            .child(icon_sized(Icon::Minimize, t.muted, 13.))
-            .child(tr("退出全屏", "Exit Fullscreen"))
+            .child(icon_sized(Icon::ChevronLeft, t.muted, 13.))
+            .child(tr("返回", "Back"))
             .on_click(cx.listener(|view, _, window, cx| {
                 view.exit_fullscreen_diff(window, cx);
             }))
@@ -1250,6 +1268,175 @@ impl DesktopView {
                 self.render_fullscreen_custom_diff(tab_id, cx)
             }
         }
+    }
+
+    fn diff_selection_host(&self, cx: &mut Context<Self>) -> history::DiffSelectionHost {
+        let activate_view = cx.entity().downgrade();
+        let menu_view = cx.entity().downgrade();
+        history::DiffSelectionHost {
+            on_activate: Rc::new(move |patch, window, app| {
+                let _ = activate_view.update(app, |view, cx| {
+                    view.activate_diff_patch(patch, window, cx);
+                });
+            }),
+            on_context_menu: Rc::new(move |patch, side, clicked_row, anchor, window, app| {
+                let _ = menu_view.update(app, |view, cx| {
+                    view.open_diff_text_menu(patch, side, clicked_row, anchor, window, cx);
+                });
+            }),
+        }
+    }
+
+    fn activate_diff_patch(
+        &mut self,
+        patch: &Rc<history::ParsedPatch>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prev) = self.active_diff_patch.as_ref().and_then(Weak::upgrade)
+            && !Rc::ptr_eq(&prev, patch)
+        {
+            prev.selection.clear();
+        }
+        self.active_diff_patch = Some(Rc::downgrade(patch));
+        self.focus.focus(window, cx);
+    }
+
+    fn custom_diff_patch_by_id(&self, tab_id: u64) -> Option<Rc<history::ParsedPatch>> {
+        self.custom_tabs
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|tab| match &tab.kind {
+                change_menu::CustomMainTabKind::Diff { patch, .. } => patch.clone(),
+                change_menu::CustomMainTabKind::RepoVersion { .. } => None,
+            })
+    }
+
+    fn resolve_active_diff_patch(&self) -> Option<Rc<history::ParsedPatch>> {
+        if let Some(source) = self.fullscreen_diff {
+            return match source {
+                FullscreenDiffSource::Commit => self.history_details.patch_rc(),
+                FullscreenDiffSource::Working => self.daily_ui.working_patch_rc(),
+                FullscreenDiffSource::Stash => self.stash_ui.patch_rc(),
+                FullscreenDiffSource::Shelf => self.shelf_ui.patch_rc(),
+                FullscreenDiffSource::CustomTab(tab_id) => self.custom_diff_patch_by_id(tab_id),
+            };
+        }
+        if let Some(active_id) = self.custom_tabs.active_id {
+            return self.custom_diff_patch_by_id(active_id);
+        }
+        let candidates = [
+            self.history_details.patch_rc(),
+            self.daily_ui.working_patch_rc(),
+            self.stash_ui.patch_rc(),
+            self.shelf_ui.patch_rc(),
+        ];
+        if let Some(active) = self.active_diff_patch.as_ref().and_then(Weak::upgrade)
+            && candidates
+                .iter()
+                .flatten()
+                .any(|cand| Rc::ptr_eq(cand, &active))
+        {
+            return Some(active);
+        }
+        match self.workspace.panel {
+            Panel::Commit => self.daily_ui.working_patch_rc(),
+            Panel::Stash => match self.stash_sub_tab {
+                StashSubTab::Stash => self.stash_ui.patch_rc(),
+                StashSubTab::Shelf => self.shelf_ui.patch_rc(),
+            },
+            _ => self.history_details.patch_rc(),
+        }
+    }
+
+    pub(super) fn copy_diff_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        let line_count = text.split('\n').count();
+        self.notice = Some(if line_count > 1 {
+            if is_zh() {
+                format!("已复制 {line_count} 行代码")
+            } else {
+                format!("Copied {line_count} lines")
+            }
+        } else {
+            tr("已复制选中代码", "Copied selection").to_owned()
+        });
+        cx.notify();
+    }
+
+    pub(super) fn try_copy_diff_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(patch) = self.resolve_active_diff_patch() else {
+            return false;
+        };
+        if let Some(text) = patch.selected_text() {
+            self.copy_diff_text_to_clipboard(text, cx);
+            return true;
+        }
+        if let Some((side, row)) = patch.selection.caret_row()
+            && let Some(line) = patch.code_line_at(side, row)
+        {
+            self.copy_diff_text_to_clipboard(line, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn try_select_all_diff(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(patch) = self.resolve_active_diff_patch() else {
+            return false;
+        };
+        let preferred_side = if !self.diff_side_by_side {
+            history::DiffSelectionSide::Unified
+        } else {
+            patch
+                .selection
+                .active_side()
+                .filter(|s| {
+                    matches!(
+                        s,
+                        history::DiffSelectionSide::SplitLeft
+                            | history::DiffSelectionSide::SplitRight
+                    )
+                })
+                .unwrap_or(history::DiffSelectionSide::SplitRight)
+        };
+        if patch.select_all_for_side(preferred_side) {
+            cx.notify();
+            return true;
+        }
+        if self.diff_side_by_side
+            && preferred_side == history::DiffSelectionSide::SplitRight
+            && patch.select_all_for_side(history::DiffSelectionSide::SplitLeft)
+        {
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn open_diff_text_menu(
+        &mut self,
+        patch: Rc<history::ParsedPatch>,
+        side: history::DiffSelectionSide,
+        clicked_row: Option<usize>,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() {
+            return;
+        }
+        self.open_menu(
+            MenuKind::DiffText {
+                patch,
+                side,
+                clicked_row,
+            },
+            anchor,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn set_theme(
@@ -3062,6 +3249,16 @@ impl Render for DesktopView {
             .on_action(cx.listener(|view, _: &EditSelectedSource, window, cx| {
                 if view.overlay.is_none() {
                     view.trigger_selected_change_edit_source(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &DiffCopy, window, cx| {
+                if view.overlay.is_none() && view.focus.is_focused(window) {
+                    view.try_copy_diff_selection(cx);
+                }
+            }))
+            .on_action(cx.listener(|view, _: &DiffSelectAll, window, cx| {
+                if view.overlay.is_none() && view.focus.is_focused(window) {
+                    view.try_select_all_diff(cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &OpenCommandPalette, window, cx| {

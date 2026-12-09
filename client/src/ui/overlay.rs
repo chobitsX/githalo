@@ -40,6 +40,7 @@ use super::daily::WorkingChangeMenuTarget;
 use super::file_viewer::{
     DeleteProjectEntryDialog, GutterHunkPreviewDialog, ProjectEntryForm, ProjectEntryMenuTarget,
 };
+use super::history::{DiffSelectionSide, ParsedPatch};
 use super::nested::AdoptNestedDialog;
 use super::operations::{BranchForm, ReviewDialog, SetUpstreamForm};
 use super::rebase::{InteractiveRebaseDialog, RebaseDialog};
@@ -60,6 +61,11 @@ pub(super) enum MenuKind {
     WorkingDiffActions,
     StashActions,
     ShelfActions,
+    DiffText {
+        patch: Rc<ParsedPatch>,
+        side: DiffSelectionSide,
+        clicked_row: Option<usize>,
+    },
     WorktreeItem(LinkedWorktreeInfo),
     Branches,
     BranchActions {
@@ -241,6 +247,7 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
         MenuKind::CommitChangedFile(_) => 308.,
         MenuKind::CommitChangedDir(_) => 300.,
         MenuKind::WorktreeItem(_) => 280.,
+        MenuKind::DiffText { .. } => 228.,
         _ => 242.,
     }
 }
@@ -1254,6 +1261,11 @@ impl DesktopView {
             MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),
             MenuKind::StashActions => self.stash_operation_items(cx),
             MenuKind::ShelfActions => self.shelf_operation_items(cx),
+            MenuKind::DiffText {
+                patch,
+                side,
+                clicked_row,
+            } => self.diff_text_menu_items(patch, *side, *clicked_row, cx),
             MenuKind::WorktreeItem(wt) => self.worktree_item_menu_items(wt, cx),
             MenuKind::Branches => self.branch_menu_items(cx),
             MenuKind::BranchActions {
@@ -2630,6 +2642,132 @@ pub(super) fn menu_rule() -> AnyElement {
         .h(px(1.))
         .bg(rgb(theme().border))
         .into_any_element()
+}
+
+impl DesktopView {
+    fn diff_text_menu_items(
+        &self,
+        patch: &Rc<ParsedPatch>,
+        side: DiffSelectionSide,
+        clicked_row: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut items = Vec::new();
+        let has_sel = patch.selection.has_selection();
+        let copy_key = format!("{}C", primary_key!());
+        let select_all_key = format!("{}A", primary_key!());
+
+        if has_sel {
+            let p = patch.clone();
+            items.push(menu_item(
+                "diff-copy-selection",
+                format!("{} ({copy_key})", tr("复制", "Copy")),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    if let Some(text) = p.selected_text() {
+                        view.copy_diff_text_to_clipboard(text, cx);
+                    }
+                    view.close_overlay(window, cx);
+                },
+            ));
+        }
+
+        if let Some(line_code) = clicked_row.and_then(|r| patch.code_line_at(side, r)) {
+            items.push(menu_item(
+                "diff-copy-line",
+                tr("复制此行代码", "Copy This Line"),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    view.copy_diff_text_to_clipboard(line_code.clone(), cx);
+                    view.close_overlay(window, cx);
+                },
+            ));
+        }
+
+        if !items.is_empty() {
+            items.push(menu_rule());
+        }
+
+        match side {
+            DiffSelectionSide::SplitLeft | DiffSelectionSide::SplitRight => {
+                let p_left = patch.clone();
+                let left_label = if side == DiffSelectionSide::SplitLeft {
+                    format!(
+                        "{} ({select_all_key})",
+                        tr("全选左侧代码", "Select All Left")
+                    )
+                } else {
+                    tr("全选左侧代码", "Select All Left").to_owned()
+                };
+                items.push(menu_item(
+                    "diff-select-all-left",
+                    left_label,
+                    None,
+                    cx,
+                    move |view, _, window, cx| {
+                        p_left.select_all_for_side(DiffSelectionSide::SplitLeft);
+                        view.close_overlay(window, cx);
+                        cx.notify();
+                    },
+                ));
+
+                let p_right = patch.clone();
+                let right_label = if side == DiffSelectionSide::SplitRight {
+                    format!(
+                        "{} ({select_all_key})",
+                        tr("全选右侧代码", "Select All Right")
+                    )
+                } else {
+                    tr("全选右侧代码", "Select All Right").to_owned()
+                };
+                items.push(menu_item(
+                    "diff-select-all-right",
+                    right_label,
+                    None,
+                    cx,
+                    move |view, _, window, cx| {
+                        p_right.select_all_for_side(DiffSelectionSide::SplitRight);
+                        view.close_overlay(window, cx);
+                        cx.notify();
+                    },
+                ));
+            }
+            DiffSelectionSide::Unified => {
+                let p_all = patch.clone();
+                items.push(menu_item(
+                    "diff-select-all-unified",
+                    format!("{} ({select_all_key})", tr("全选代码", "Select All Code")),
+                    None,
+                    cx,
+                    move |view, _, window, cx| {
+                        p_all.select_all_for_side(DiffSelectionSide::Unified);
+                        view.close_overlay(window, cx);
+                        cx.notify();
+                    },
+                ));
+            }
+        }
+
+        if has_sel {
+            let p_clear = patch.clone();
+            items.push(menu_rule());
+            items.push(menu_item(
+                "diff-clear-selection",
+                tr("清除选区", "Clear Selection"),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    p_clear.selection.clear();
+                    view.close_overlay(window, cx);
+                    cx.notify();
+                },
+            ));
+        }
+
+        items
+    }
 }
 
 pub(super) fn popup_shadow() -> Vec<BoxShadow> {

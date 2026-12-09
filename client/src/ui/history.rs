@@ -14,8 +14,9 @@ use githalo::workspace::{
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, DispatchPhase, Div, FontStyle,
-    FontWeight, HighlightStyle, Hsla, ListHorizontalSizingBehavior, MouseButton, PathBuilder,
-    Pixels, Role, ScrollStrategy, ScrollWheelEvent, SharedString, StyledText, TextAlign, Window,
+    FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla, ListHorizontalSizingBehavior,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Role,
+    ScrollStrategy, ScrollWheelEvent, SharedString, StyledText, TextAlign, TextLayout, Window,
     canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size, uniform_list,
 };
 
@@ -2645,6 +2646,7 @@ impl DesktopView {
                 &right_label,
                 None,
                 on_expand_omitted,
+                Some(self.diff_selection_host(cx)),
             )
         } else if self.workspace.diff_loading {
             empty(tr("正在读取 Diff…", "Loading Diff…")).into_any_element()
@@ -2661,15 +2663,13 @@ impl DesktopView {
                 .size_full()
                 .bg(rgb(theme().panel))
                 .child(
-                    self.fullscreen_header_shell()
-                        .child(
-                            self.fullscreen_drag_region().child(
-                                elide(tr("提交文件对比", "Commit File Diff"))
-                                    .flex_1()
-                                    .min_w_0(),
-                            ),
-                        )
-                        .child(self.fullscreen_exit_button(cx)),
+                    self.fullscreen_header_shell(cx).child(
+                        self.fullscreen_drag_region().child(
+                            elide(tr("提交文件对比", "Commit File Diff"))
+                                .flex_1()
+                                .min_w_0(),
+                        ),
+                    ),
                 )
                 .child(empty(tr("未选择变更文件", "No file selected")));
         };
@@ -2738,7 +2738,7 @@ impl DesktopView {
         });
 
         let header = self
-            .fullscreen_header_shell()
+            .fullscreen_header_shell(cx)
             .child(
                 command_button("fs-commit-prev-diff", "↑", false, diff_count > 0)
                     .h(px(23.))
@@ -2949,8 +2949,7 @@ impl DesktopView {
                         cx,
                     );
                 })),
-            )
-            .child(self.fullscreen_exit_button(cx));
+            );
 
         div()
             .flex()
@@ -3923,6 +3922,10 @@ impl HistoryDetails {
         self.patch.as_deref()
     }
 
+    pub(super) fn patch_rc(&self) -> Option<Rc<ParsedPatch>> {
+        self.patch.clone()
+    }
+
     pub(super) fn update_async(
         &mut self,
         workspace: &Workspace,
@@ -4441,6 +4444,634 @@ impl SplitHScroll {
     }
 }
 
+pub(super) const DIFF_VSCROLL_WIDTH: f32 = 14.0;
+const VSCROLL_PAD_Y: f32 = 2.0;
+const VSCROLL_MIN_THUMB: f32 = 28.0;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum DiffRulerMode {
+    SplitVisible,
+    SplitAll,
+    Unified,
+}
+
+/// 根据滚动状态与轨道尺寸计算纵向滑块的 `(offset_y, thumb_h, travel)`。
+fn compute_vscroll_thumb_geometry(
+    scroll_y: f32,
+    max_y: f32,
+    viewport_h: f32,
+    track_h: f32,
+) -> Option<(f32, f32, f32)> {
+    let usable_h = track_h - VSCROLL_PAD_Y * 2.0;
+    if max_y <= 0.5 || usable_h <= 4.0 {
+        return None;
+    }
+    let vp = viewport_h.max(1.0);
+    let content_h = (vp + max_y).max(vp + 1.0);
+    let min_thumb = VSCROLL_MIN_THUMB.min(usable_h);
+    let thumb_h = ((vp / content_h) * usable_h).clamp(min_thumb, usable_h);
+    let travel = (usable_h - thumb_h).max(0.0);
+    let progress = (scroll_y / max_y).clamp(0.0, 1.0);
+    let thumb_offset_y = VSCROLL_PAD_Y + progress * travel;
+    Some((thumb_offset_y, thumb_h, travel))
+}
+
+fn diff_vscroll_thumb_rgba(hovered: bool, dragging: bool) -> u32 {
+    let alpha = if dragging {
+        0xb8
+    } else if hovered {
+        0x8c
+    } else {
+        0x66
+    };
+    (theme().scrollbar_thumb_rgba & 0xFFFF_FF00) | alpha
+}
+
+fn read_vscroll_metrics(
+    scroll: &gpui::UniformListScrollHandle,
+    track_h: f32,
+) -> (f32, f32, f32, f32) {
+    let state = scroll.0.borrow();
+    let max_y = f32::from(state.base_handle.max_offset().y).max(0.0);
+    let viewport_h = state
+        .last_item_size
+        .map_or(track_h, |s| f32::from(s.item.height))
+        .max(1.0);
+    let content_h = state
+        .last_item_size
+        .map_or(viewport_h + max_y, |s| f32::from(s.contents.height))
+        .max(viewport_h);
+    let scroll_y = (-f32::from(state.base_handle.offset().y)).clamp(0.0, max_y);
+    (scroll_y, max_y, viewport_h, content_h)
+}
+
+#[derive(Default)]
+struct DiffVScrollState {
+    track_bounds: Option<Bounds<Pixels>>,
+    hovered: bool,
+    /// `(origin_mouse_y, start_scroll_y, travel)` while dragging the vertical scrollbar thumb.
+    drag: Option<(f32, f32, f32)>,
+}
+
+/// 跨帧持久化的 Diff 纵向滚动条拖拽与悬停状态。
+#[derive(Clone, Default)]
+pub(super) struct DiffVScroll(Rc<RefCell<DiffVScrollState>>);
+
+impl DiffVScroll {
+    fn set_track_bounds(&self, bounds: Bounds<Pixels>) {
+        self.0.borrow_mut().track_bounds = Some(bounds);
+    }
+
+    fn hovered(&self) -> bool {
+        self.0.borrow().hovered
+    }
+
+    fn set_hovered(&self, hovered: bool) -> bool {
+        let mut s = self.0.borrow_mut();
+        if s.hovered != hovered {
+            s.hovered = hovered;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.0.borrow().drag.is_some()
+    }
+
+    fn apply_scroll_y(scroll: &gpui::UniformListScrollHandle, next_y: f32) -> bool {
+        let mut state = scroll.0.borrow_mut();
+        let max_y = f32::from(state.base_handle.max_offset().y).max(0.0);
+        if max_y <= 0.5 {
+            return false;
+        }
+        let cur = state.base_handle.offset();
+        let cur_y = (-f32::from(cur.y)).clamp(0.0, max_y);
+        let target_y = next_y.clamp(0.0, max_y);
+        // 清除延时滚动请求，防止列表重排时覆盖当前拖拽偏移。
+        state.deferred_scroll_to_item = None;
+        if (target_y - cur_y).abs() <= 0.1 {
+            return false;
+        }
+        state.base_handle.set_offset(point(cur.x, px(-target_y)));
+        true
+    }
+
+    fn begin_drag(
+        &self,
+        scroll: &gpui::UniformListScrollHandle,
+        mouse_y: f32,
+        total_rows: usize,
+        blocks: &[DiffBlockMark],
+    ) -> bool {
+        let Some(bounds) = self.0.borrow().track_bounds else {
+            return false;
+        };
+        let track_top = f32::from(bounds.top());
+        let track_h = f32::from(bounds.size.height).max(1.0);
+        let (scroll_y, max_y, viewport_h, content_h) = read_vscroll_metrics(scroll, track_h);
+        let Some((thumb_offset_y, thumb_h, travel)) =
+            compute_vscroll_thumb_geometry(scroll_y, max_y, viewport_h, track_h)
+        else {
+            return false;
+        };
+
+        let thumb_top = track_top + thumb_offset_y;
+        let thumb_bottom = thumb_top + thumb_h;
+        if mouse_y >= thumb_top - 1.0 && mouse_y <= thumb_bottom + 1.0 {
+            self.0.borrow_mut().drag = Some((mouse_y, scroll_y, travel.max(1.0)));
+            return true;
+        }
+
+        // 点击在滑块外时，优先吸附附近差异块居中定位，否则将滑块中点跳转到点击位置。
+        let rows = total_rows.max(1);
+        let rel = ((mouse_y - track_top) / track_h).clamp(0.0, 1.0);
+        let target_row = ((rel * rows as f32) as usize).min(rows.saturating_sub(1));
+        let snapped = blocks
+            .iter()
+            .min_by_key(|b| {
+                if target_row >= b.start_row && target_row <= b.end_row {
+                    0
+                } else if target_row < b.start_row {
+                    b.start_row - target_row
+                } else {
+                    target_row - b.end_row
+                }
+            })
+            .filter(|b| target_row.abs_diff(b.start_row) <= 4)
+            .map(|b| b.start_row);
+
+        let desired_y = if let Some(snapped_row) = snapped {
+            let row_h = content_h / rows as f32;
+            ((snapped_row as f32 + 0.5) * row_h - viewport_h * 0.5).clamp(0.0, max_y)
+        } else if travel > 0.5 {
+            let desired_top =
+                (mouse_y - track_top - VSCROLL_PAD_Y - thumb_h * 0.5).clamp(0.0, travel);
+            (desired_top / travel) * max_y
+        } else {
+            0.0
+        };
+
+        Self::apply_scroll_y(scroll, desired_y);
+        self.0.borrow_mut().drag = Some((mouse_y, desired_y, travel.max(1.0)));
+        true
+    }
+
+    fn update_drag(&self, scroll: &gpui::UniformListScrollHandle, mouse_y: f32) -> bool {
+        let Some((origin_y, start_y, travel)) = self.0.borrow().drag else {
+            return false;
+        };
+        let max_y = f32::from(scroll.0.borrow().base_handle.max_offset().y).max(0.0);
+        if max_y <= 0.5 || travel <= 0.5 {
+            return false;
+        }
+        let next_y = start_y + ((mouse_y - origin_y) / travel) * max_y;
+        Self::apply_scroll_y(scroll, next_y)
+    }
+
+    fn end_drag(&self) -> bool {
+        let mut s = self.0.borrow_mut();
+        s.drag.take().is_some()
+    }
+}
+
+/// Diff 文本选区所属侧别：左右对比严禁跨栏混选，统一视图自成一侧。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum DiffSelectionSide {
+    SplitLeft,
+    SplitRight,
+    Unified,
+}
+
+/// Diff 视图内的有序文本位置（行索引 + 行内 UTF-8 字节偏移）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct DiffTextPos {
+    pub(super) row: usize,
+    pub(super) byte: usize,
+}
+
+impl Ord for DiffTextPos {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.row.cmp(&other.row).then(self.byte.cmp(&other.byte))
+    }
+}
+
+impl PartialOrd for DiffTextPos {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum DiffDragMode {
+    #[default]
+    Char,
+    Word,
+    Line,
+}
+
+struct VisibleDiffTextRow {
+    row: usize,
+    side: DiffSelectionSide,
+    pane_bounds: Bounds<Pixels>,
+    layout: Option<TextLayout>,
+    text_len: usize,
+}
+
+type DiffActivateFn = Rc<dyn Fn(&Rc<ParsedPatch>, &mut Window, &mut App)>;
+type DiffContextMenuFn = Rc<
+    dyn Fn(Rc<ParsedPatch>, DiffSelectionSide, Option<usize>, Point<Pixels>, &mut Window, &mut App),
+>;
+
+/// 连接 `ParsedPatch` 选区交互与外层视图焦点、剪贴板和右键菜单的回调句柄。
+#[derive(Clone)]
+pub(super) struct DiffSelectionHost {
+    pub(super) on_activate: DiffActivateFn,
+    pub(super) on_context_menu: DiffContextMenuFn,
+}
+
+/// 确保字节偏移落在合法 UTF-8 字符边界上，防止中文或多字节符号切片越界。
+fn clamp_char_boundary(s: &str, idx: usize) -> usize {
+    let mut out = idx.min(s.len());
+    while out > 0 && !s.is_char_boundary(out) {
+        out -= 1;
+    }
+    out
+}
+
+/// 在给定字节位置附近按标识符/空白/标点类别扩展词边界，供双击选词使用。
+fn diff_word_bounds_at(text: &str, byte_offset: usize) -> (usize, usize) {
+    if text.is_empty() {
+        return (0, 0);
+    }
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    enum WordKind {
+        Ident,
+        Space,
+        Punct,
+    }
+    let kind_of = |c: char| {
+        if c.is_alphanumeric() || c == '_' {
+            WordKind::Ident
+        } else if c.is_whitespace() {
+            WordKind::Space
+        } else {
+            WordKind::Punct
+        }
+    };
+    let mut pos = clamp_char_boundary(text, byte_offset);
+    if pos >= text.len()
+        && let Some((last_idx, _)) = text.char_indices().next_back()
+    {
+        pos = last_idx;
+    }
+    let Some(cur_ch) = text[pos..].chars().next() else {
+        return (0, 0);
+    };
+    let target = kind_of(cur_ch);
+    let mut start = pos;
+    for (idx, ch) in text[..pos].char_indices().rev() {
+        if kind_of(ch) == target {
+            start = idx;
+        } else {
+            break;
+        }
+    }
+    let tail_start = pos + cur_ch.len_utf8();
+    let mut end = tail_start;
+    for (rel_idx, ch) in text[tail_start..].char_indices() {
+        if kind_of(ch) == target {
+            end = tail_start + rel_idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+#[derive(Default)]
+struct DiffSelectionState {
+    side: Option<DiffSelectionSide>,
+    anchor: Option<DiffTextPos>,
+    head: Option<DiffTextPos>,
+    dragging: bool,
+    drag_mode: DiffDragMode,
+    anchor_word: Option<(usize, usize)>,
+    list_bounds: Option<Bounds<Pixels>>,
+    visible_rows: Vec<VisibleDiffTextRow>,
+}
+
+/// 跨帧持久化的 Diff 视图文本选区与可见行布局注册表。
+#[derive(Clone, Default)]
+pub(super) struct DiffSelection(Rc<RefCell<DiffSelectionState>>);
+
+impl DiffSelection {
+    fn begin_paint_frame(&self, list_bounds: Bounds<Pixels>) {
+        let mut s = self.0.borrow_mut();
+        s.list_bounds = Some(list_bounds);
+        s.visible_rows.clear();
+    }
+
+    fn push_visible_row(&self, entry: VisibleDiffTextRow) {
+        self.0.borrow_mut().visible_rows.push(entry);
+    }
+
+    pub(super) fn normalized(&self) -> Option<(DiffSelectionSide, DiffTextPos, DiffTextPos)> {
+        let s = self.0.borrow();
+        let side = s.side?;
+        let anchor = s.anchor?;
+        let head = s.head?;
+        if anchor <= head {
+            Some((side, anchor, head))
+        } else {
+            Some((side, head, anchor))
+        }
+    }
+
+    pub(super) fn has_selection(&self) -> bool {
+        self.normalized()
+            .is_some_and(|(_, start, end)| start != end)
+    }
+
+    pub(super) fn active_side(&self) -> Option<DiffSelectionSide> {
+        self.0.borrow().side
+    }
+
+    pub(super) fn caret_row(&self) -> Option<(DiffSelectionSide, usize)> {
+        let s = self.0.borrow();
+        Some((s.side?, s.head?.row))
+    }
+
+    fn is_dragging(&self) -> bool {
+        self.0.borrow().dragging
+    }
+
+    fn list_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.0.borrow().list_bounds
+    }
+
+    pub(super) fn clear(&self) -> bool {
+        let mut s = self.0.borrow_mut();
+        let had = s.anchor.is_some() || s.head.is_some() || s.dragging;
+        s.anchor = None;
+        s.head = None;
+        s.dragging = false;
+        s.anchor_word = None;
+        had
+    }
+
+    fn end_drag(&self) -> bool {
+        let mut s = self.0.borrow_mut();
+        let was = s.dragging;
+        s.dragging = false;
+        was
+    }
+
+    pub(super) fn set_range(
+        &self,
+        side: DiffSelectionSide,
+        anchor: DiffTextPos,
+        head: DiffTextPos,
+    ) {
+        let mut s = self.0.borrow_mut();
+        s.side = Some(side);
+        s.anchor = Some(anchor);
+        s.head = Some(head);
+        s.dragging = false;
+        s.drag_mode = DiffDragMode::Char;
+        s.anchor_word = None;
+    }
+
+    fn row_selection_range(
+        &self,
+        side: DiffSelectionSide,
+        row: usize,
+        text_len: usize,
+    ) -> (Option<Range<usize>>, bool) {
+        let Some((sel_side, start, end)) = self.normalized() else {
+            return (None, false);
+        };
+        if sel_side != side || start == end || row < start.row || row > end.row {
+            return (None, false);
+        }
+        if text_len == 0 {
+            return (None, true);
+        }
+        let s = if row == start.row {
+            start.byte.min(text_len)
+        } else {
+            0
+        };
+        let e = if row == end.row {
+            end.byte.min(text_len)
+        } else {
+            text_len
+        };
+        if s < e {
+            (Some(s..e), false)
+        } else {
+            (None, false)
+        }
+    }
+
+    fn hit_test(
+        &self,
+        pos: Point<Pixels>,
+        lock_side: Option<DiffSelectionSide>,
+    ) -> Option<(DiffSelectionSide, DiffTextPos)> {
+        let s = self.0.borrow();
+        if let Some(target_side) = lock_side {
+            let matching: Vec<&VisibleDiffTextRow> = s
+                .visible_rows
+                .iter()
+                .filter(|r| r.side == target_side)
+                .collect();
+            if matching.is_empty() {
+                return None;
+            }
+            if let Some(exact) = matching
+                .iter()
+                .find(|r| pos.y >= r.pane_bounds.top() && pos.y <= r.pane_bounds.bottom())
+            {
+                let byte = Self::byte_in_row(exact, pos.x);
+                return Some((
+                    target_side,
+                    DiffTextPos {
+                        row: exact.row,
+                        byte,
+                    },
+                ));
+            }
+            // 超出当前可见行顶部或底部时，分别收口到最顶行行首或最底行行尾。
+            let top_row = matching.iter().min_by_key(|r| r.row).copied()?;
+            let bottom_row = matching.iter().max_by_key(|r| r.row).copied()?;
+            if pos.y < top_row.pane_bounds.top() {
+                return Some((
+                    target_side,
+                    DiffTextPos {
+                        row: top_row.row,
+                        byte: 0,
+                    },
+                ));
+            }
+            if pos.y > bottom_row.pane_bounds.bottom() {
+                return Some((
+                    target_side,
+                    DiffTextPos {
+                        row: bottom_row.row,
+                        byte: bottom_row.text_len,
+                    },
+                ));
+            }
+            let closest = matching.into_iter().min_by(|a, b| {
+                let da = (f32::from(a.pane_bounds.center().y) - f32::from(pos.y)).abs();
+                let db = (f32::from(b.pane_bounds.center().y) - f32::from(pos.y)).abs();
+                da.total_cmp(&db)
+            })?;
+            let byte = Self::byte_in_row(closest, pos.x);
+            return Some((
+                target_side,
+                DiffTextPos {
+                    row: closest.row,
+                    byte,
+                },
+            ));
+        }
+
+        let entry = s
+            .visible_rows
+            .iter()
+            .find(|r| r.pane_bounds.contains(&pos))?;
+        let byte = Self::byte_in_row(entry, pos.x);
+        Some((
+            entry.side,
+            DiffTextPos {
+                row: entry.row,
+                byte,
+            },
+        ))
+    }
+
+    fn byte_in_row(entry: &VisibleDiffTextRow, mouse_x: Pixels) -> usize {
+        if entry.text_len == 0 {
+            return 0;
+        }
+        let Some(ref layout) = entry.layout else {
+            return 0;
+        };
+        let row_y = entry.pane_bounds.center().y;
+        let idx = layout
+            .index_for_position(point(mouse_x, row_y))
+            .unwrap_or_else(|e| e);
+        idx.min(entry.text_len)
+    }
+
+    fn contains_hit(&self, side: DiffSelectionSide, pos: DiffTextPos) -> bool {
+        self.normalized()
+            .is_some_and(|(s, start, end)| s == side && start < end && pos >= start && pos <= end)
+    }
+
+    fn apply_mouse_down(
+        &self,
+        patch: &ParsedPatch,
+        side: DiffSelectionSide,
+        pos: DiffTextPos,
+        click_count: usize,
+        shift: bool,
+    ) {
+        let mut s = self.0.borrow_mut();
+        if shift && s.side == Some(side) && s.anchor.is_some() {
+            s.head = Some(pos);
+            s.dragging = true;
+            s.drag_mode = DiffDragMode::Char;
+            return;
+        }
+        s.side = Some(side);
+        s.dragging = true;
+        if click_count >= 3 {
+            let row_len = patch.text_for_row(side, pos.row).map_or(0, |t| t.len());
+            s.drag_mode = DiffDragMode::Line;
+            s.anchor_word = None;
+            s.anchor = Some(DiffTextPos {
+                row: pos.row,
+                byte: 0,
+            });
+            s.head = Some(DiffTextPos {
+                row: pos.row,
+                byte: row_len,
+            });
+        } else if click_count == 2 {
+            let row_text = patch.text_for_row(side, pos.row).unwrap_or_default();
+            let (ws, we) = diff_word_bounds_at(&row_text, pos.byte);
+            s.drag_mode = DiffDragMode::Word;
+            s.anchor_word = Some((ws, we));
+            s.anchor = Some(DiffTextPos {
+                row: pos.row,
+                byte: ws,
+            });
+            s.head = Some(DiffTextPos {
+                row: pos.row,
+                byte: we,
+            });
+        } else {
+            s.drag_mode = DiffDragMode::Char;
+            s.anchor_word = None;
+            s.anchor = Some(pos);
+            s.head = Some(pos);
+        }
+    }
+
+    fn apply_mouse_drag(&self, patch: &ParsedPatch, pos: DiffTextPos) -> bool {
+        let mut s = self.0.borrow_mut();
+        let (Some(side), Some(mut anchor)) = (s.side, s.anchor) else {
+            return false;
+        };
+        let next_head = match s.drag_mode {
+            DiffDragMode::Char => pos,
+            DiffDragMode::Line => {
+                let target_len = patch.text_for_row(side, pos.row).map_or(0, |t| t.len());
+                let anchor_len = patch.text_for_row(side, anchor.row).map_or(0, |t| t.len());
+                if pos.row >= anchor.row {
+                    anchor.byte = 0;
+                    DiffTextPos {
+                        row: pos.row,
+                        byte: target_len,
+                    }
+                } else {
+                    anchor.byte = anchor_len;
+                    DiffTextPos {
+                        row: pos.row,
+                        byte: 0,
+                    }
+                }
+            }
+            DiffDragMode::Word => {
+                let row_text = patch.text_for_row(side, pos.row).unwrap_or_default();
+                let (ws, we) = diff_word_bounds_at(&row_text, pos.byte);
+                let (aw_s, aw_e) = s.anchor_word.unwrap_or((anchor.byte, anchor.byte));
+                if pos.row > anchor.row || (pos.row == anchor.row && pos.byte >= aw_s) {
+                    anchor.byte = aw_s;
+                    DiffTextPos {
+                        row: pos.row,
+                        byte: we,
+                    }
+                } else {
+                    anchor.byte = aw_e;
+                    DiffTextPos {
+                        row: pos.row,
+                        byte: ws,
+                    }
+                }
+            }
+        };
+        let changed = s.anchor != Some(anchor) || s.head != Some(next_head);
+        s.anchor = Some(anchor);
+        s.head = Some(next_head);
+        changed
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PatchSyntax {
     unified: Vec<Vec<SyntaxSpan>>,
@@ -4559,6 +5190,8 @@ pub(super) struct ParsedPatch {
     pub(super) unified_block_starts: Vec<Option<(usize, DiffBlockKind)>>,
     /// Precomputed unified line indices of every contiguous diff block for O(1) ↑/↓ navigation.
     pub(super) unified_block_rows: Vec<usize>,
+    /// 统一视图下每个差异块的行范围，供右侧缩略标尺与点击跳转使用。
+    pub(super) unified_diff_blocks: Vec<DiffBlockMark>,
     pub(super) split_rows: Vec<SplitDiffRow>,
     pub(super) split_meta: Vec<SplitRowMeta>,
     /// Indices into `split_rows` for read-only split view (omits redundant `@@ -1,... @@` top banner).
@@ -4567,6 +5200,8 @@ pub(super) struct ParsedPatch {
     /// Precomputed block ranges mapped into `visible_split_rows` indices.
     pub(super) visible_diff_blocks: Vec<DiffBlockMark>,
     pub(super) h_scroll: SplitHScroll,
+    pub(super) v_scroll: DiffVScroll,
+    pub(super) selection: DiffSelection,
     /// Populated asynchronously by a background `DiffSyntaxJob` (supports in-place re-highlighting on theme switch).
     pub(super) syntax: Rc<RefCell<Option<PatchSyntax>>>,
     syntax_gen: Rc<Cell<u64>>,
@@ -4627,6 +5262,200 @@ impl ParsedPatch {
             }
             Some(self.lines.len().saturating_sub(1))
         }
+    }
+
+    /// 获取指定侧与行索引对应的显示原文；对对齐占位空行、Hunk 与文件头返回 `None`。
+    pub(super) fn text_for_row(&self, side: DiffSelectionSide, row: usize) -> Option<String> {
+        match side {
+            DiffSelectionSide::SplitLeft => match self.split_rows.get(row)? {
+                SplitDiffRow::Pair { left, .. } if left.kind != SplitCellKind::Empty => {
+                    Some(left.full_code())
+                }
+                _ => None,
+            },
+            DiffSelectionSide::SplitRight => match self.split_rows.get(row)? {
+                SplitDiffRow::Pair { right, .. } if right.kind != SplitCellKind::Empty => {
+                    Some(right.full_code())
+                }
+                _ => None,
+            },
+            DiffSelectionSide::Unified => self
+                .lines
+                .get(row)
+                .filter(|line| {
+                    !matches!(
+                        line.tone,
+                        DiffLineTone::Hunk | DiffLineTone::Meta | DiffLineTone::Subtle
+                    )
+                })
+                .map(|line| line.text.to_string()),
+        }
+    }
+
+    /// 获取指定侧与行索引对应的纯净代码行内容（Unified 视图会自动剥离 `+`/`-`/` ` 前导符）。
+    pub(super) fn code_line_at(&self, side: DiffSelectionSide, row: usize) -> Option<String> {
+        match side {
+            DiffSelectionSide::SplitLeft | DiffSelectionSide::SplitRight => {
+                self.text_for_row(side, row)
+            }
+            DiffSelectionSide::Unified => self
+                .text_for_row(side, row)
+                .map(|raw| strip_diff_prefix(&raw)),
+        }
+    }
+
+    /// 提取当前活跃选区内的纯文本内容（自动过滤对齐占位空行及 Unified 行首差异标记）。
+    pub(super) fn selected_text(&self) -> Option<String> {
+        let (side, start, end) = self.selection.normalized()?;
+        if start == end {
+            return None;
+        }
+        let mut out_lines: Vec<String> = Vec::new();
+        match side {
+            DiffSelectionSide::SplitLeft | DiffSelectionSide::SplitRight => {
+                if start.row == end.row {
+                    let text = self.text_for_row(side, start.row)?;
+                    let s = clamp_char_boundary(&text, start.byte);
+                    let e = clamp_char_boundary(&text, end.byte);
+                    if s < e {
+                        return Some(text[s..e].to_owned());
+                    }
+                    return None;
+                }
+                for row in start.row..=end.row {
+                    let Some(text) = self.text_for_row(side, row) else {
+                        continue;
+                    };
+                    let s = if row == start.row {
+                        clamp_char_boundary(&text, start.byte)
+                    } else {
+                        0
+                    };
+                    let e = if row == end.row {
+                        clamp_char_boundary(&text, end.byte)
+                    } else {
+                        text.len()
+                    };
+                    if row == start.row {
+                        if text.is_empty() || s < e {
+                            out_lines.push(text[s..e].to_owned());
+                        }
+                    } else if row == end.row {
+                        if e > 0 {
+                            out_lines.push(text[s..e].to_owned());
+                        }
+                    } else {
+                        out_lines.push(text);
+                    }
+                }
+            }
+            DiffSelectionSide::Unified => {
+                if start.row == end.row {
+                    let line = self.lines.get(start.row)?;
+                    if matches!(
+                        line.tone,
+                        DiffLineTone::Hunk | DiffLineTone::Meta | DiffLineTone::Subtle
+                    ) {
+                        return None;
+                    }
+                    let raw = line.text.as_ref();
+                    let prefix_off = if matches!(
+                        line.tone,
+                        DiffLineTone::Added | DiffLineTone::Removed | DiffLineTone::Context
+                    ) && raw.starts_with(['+', '-', ' '])
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    let mut s = clamp_char_boundary(raw, start.byte);
+                    let e = clamp_char_boundary(raw, end.byte);
+                    if s < prefix_off && e > prefix_off {
+                        s = prefix_off;
+                    }
+                    if s < e {
+                        return Some(raw[s..e].to_owned());
+                    }
+                    return None;
+                }
+                for row in start.row..=end.row {
+                    let Some(line) = self.lines.get(row) else {
+                        continue;
+                    };
+                    if matches!(
+                        line.tone,
+                        DiffLineTone::Hunk | DiffLineTone::Meta | DiffLineTone::Subtle
+                    ) {
+                        continue;
+                    }
+                    let raw = line.text.as_ref();
+                    let prefix_off = if matches!(
+                        line.tone,
+                        DiffLineTone::Added | DiffLineTone::Removed | DiffLineTone::Context
+                    ) && raw.starts_with(['+', '-', ' '])
+                    {
+                        1
+                    } else {
+                        0
+                    };
+                    let s = if row == start.row {
+                        clamp_char_boundary(raw, start.byte).max(prefix_off)
+                    } else {
+                        prefix_off
+                    };
+                    let e = if row == end.row {
+                        clamp_char_boundary(raw, end.byte)
+                    } else {
+                        raw.len()
+                    };
+                    if row == start.row {
+                        if raw[prefix_off..].is_empty() || s < e {
+                            out_lines.push(raw[s..e].to_owned());
+                        }
+                    } else if row == end.row {
+                        if e > prefix_off {
+                            out_lines.push(raw[s..e].to_owned());
+                        }
+                    } else {
+                        out_lines.push(raw[prefix_off..].to_owned());
+                    }
+                }
+            }
+        }
+        (!out_lines.is_empty()).then(|| out_lines.join("\n"))
+    }
+
+    /// 选中指定侧的全部有效代码行（供 `Cmd/Ctrl + A` 或右键全选使用）。
+    pub(super) fn select_all_for_side(&self, side: DiffSelectionSide) -> bool {
+        let row_count = match side {
+            DiffSelectionSide::SplitLeft | DiffSelectionSide::SplitRight => self.split_rows.len(),
+            DiffSelectionSide::Unified => self.lines.len(),
+        };
+        let mut first: Option<usize> = None;
+        let mut last: Option<(usize, usize)> = None;
+        for row in 0..row_count {
+            if let Some(text) = self.text_for_row(side, row) {
+                if first.is_none() {
+                    first = Some(row);
+                }
+                last = Some((row, text.len()));
+            }
+        }
+        let (Some(first_row), Some((last_row, last_len))) = (first, last) else {
+            return false;
+        };
+        self.selection.set_range(
+            side,
+            DiffTextPos {
+                row: first_row,
+                byte: 0,
+            },
+            DiffTextPos {
+                row: last_row,
+                byte: last_len,
+            },
+        );
+        true
     }
 
     pub(super) fn borrow_syntax(&self) -> Ref<'_, Option<PatchSyntax>> {
@@ -4763,12 +5592,16 @@ impl SplitCell {
         s
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_code_pane(
         &self,
         block_kind: Option<DiffBlockKind>,
         meta: Option<&SplitRowMeta>,
         scroll_x: f32,
         syntax: &[SyntaxSpan],
+        row_idx: usize,
+        side: DiffSelectionSide,
+        selection: Option<&DiffSelection>,
     ) -> Div {
         let t = theme();
         let is_first = meta.is_some_and(|m| m.is_first);
@@ -4801,6 +5634,15 @@ impl SplitCell {
             },
         };
         let fg = t.text;
+        let full = self.full_code();
+        let text_len = full.len();
+        let (sel_range, in_empty_line_sel) = if self.kind != SplitCellKind::Empty {
+            selection
+                .map(|sel| sel.row_selection_range(side, row_idx, text_len))
+                .unwrap_or((None, false))
+        } else {
+            (None, false)
+        };
         let mut code = div()
             .flex()
             .items_center()
@@ -4808,33 +5650,40 @@ impl SplitCell {
             .ml(px(-scroll_x))
             .whitespace_nowrap()
             .text_color(rgb(fg));
-        if !syntax.is_empty() {
-            let full = self.full_code();
-            if !full.is_empty() {
-                let changed_range = (!self.changed.is_empty())
-                    .then_some(self.prefix.len()..self.prefix.len() + self.changed.len());
-                let highlights =
-                    merge_diff_highlights(&full, syntax, changed_range, highlight_bg, fg);
-                code = code.child(StyledText::new(full).with_highlights(highlights));
-            }
-        } else {
-            if !self.prefix.is_empty() {
-                code = code.child(div().flex_shrink_0().child(self.prefix.clone()));
-            }
-            if !self.changed.is_empty() {
-                code = code.child(
-                    div()
-                        .flex_shrink_0()
-                        .rounded(px(2.))
-                        .bg(rgb(highlight_bg))
-                        .child(self.changed.clone()),
+        let mut tracked_layout: Option<TextLayout> = None;
+        if self.kind != SplitCellKind::Empty && !full.is_empty() {
+            let changed_range = (!self.changed.is_empty())
+                .then_some(self.prefix.len()..self.prefix.len() + self.changed.len());
+            let styled = if !syntax.is_empty() || changed_range.is_some() || sel_range.is_some() {
+                let highlights = merge_diff_highlights(
+                    &full,
+                    syntax,
+                    changed_range,
+                    sel_range,
+                    highlight_bg,
+                    fg,
                 );
-            }
-            if !self.suffix.is_empty() {
-                code = code.child(div().flex_shrink_0().child(self.suffix.clone()));
-            }
+                StyledText::new(full).with_highlights(highlights)
+            } else {
+                StyledText::new(full)
+            };
+            tracked_layout = Some(styled.layout().clone());
+            code = code.child(styled);
+        } else if in_empty_line_sel {
+            code = code.child(
+                div()
+                    .w(px(6.))
+                    .h(rems(1.15))
+                    .rounded(px(2.))
+                    .bg(rgb(t.editor_selection_bg)),
+            );
         }
-        div()
+
+        let reg_selection = (self.kind != SplitCellKind::Empty)
+            .then_some(selection)
+            .flatten()
+            .cloned();
+        let pane = div()
             .flex_1()
             .min_w_0()
             .h_full()
@@ -4844,6 +5693,9 @@ impl SplitCell {
             .items_center()
             .px(px(10.))
             .bg(rgb(bg))
+            .when(self.kind != SplitCellKind::Empty, |cell| {
+                cell.cursor(CursorStyle::IBeam)
+            })
             .when(self.kind == SplitCellKind::Empty, |cell| {
                 cell.child(empty_hatch_overlay())
             })
@@ -4858,7 +5710,25 @@ impl SplitCell {
                         .bg(rgb(col)),
                 )
             })
-            .child(code)
+            .child(code);
+        pane.when_some(reg_selection, |cell, sel| {
+            cell.child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, _, _| {
+                        sel.push_visible_row(VisibleDiffTextRow {
+                            row: row_idx,
+                            side,
+                            pane_bounds: bounds,
+                            layout: tracked_layout.clone(),
+                            text_len,
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        })
     }
 
     fn gutter_colors(&self, block_kind: Option<DiffBlockKind>) -> (u32, u32) {
@@ -5046,9 +5916,10 @@ impl SplitDiffRow {
         left_syntax: &[SyntaxSpan],
         right_syntax: &[SyntaxSpan],
     ) -> Div {
-        self.render_modern_with_actions(meta, scroll_x, left_syntax, right_syntax, None)
+        self.render_modern_with_actions(meta, scroll_x, left_syntax, right_syntax, None, 0, None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_modern_with_actions(
         &self,
         meta: Option<&SplitRowMeta>,
@@ -5056,10 +5927,22 @@ impl SplitDiffRow {
         left_syntax: &[SyntaxSpan],
         right_syntax: &[SyntaxSpan],
         actions: Option<&DiffBlockActions>,
+        row_idx: usize,
+        selection: Option<&DiffSelection>,
     ) -> Div {
-        self.render_modern_full(meta, scroll_x, left_syntax, right_syntax, actions, None)
+        self.render_modern_full(
+            meta,
+            scroll_x,
+            left_syntax,
+            right_syntax,
+            actions,
+            None,
+            row_idx,
+            selection,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn render_modern_full(
         &self,
         meta: Option<&SplitRowMeta>,
@@ -5068,6 +5951,8 @@ impl SplitDiffRow {
         right_syntax: &[SyntaxSpan],
         actions: Option<&DiffBlockActions>,
         on_expand_omitted: Option<&ExpandOmittedFn>,
+        row_idx: usize,
+        selection: Option<&DiffSelection>,
     ) -> Div {
         // CRITICAL: Every item in GPUI's `uniform_list` MUST share the exact same fixed row height (`DIFF_ROW_HEIGHT`),
         // because `uniform_list` measures item 0 to compute stride for all rows.
@@ -5265,76 +6150,88 @@ impl SplitDiffRow {
                     None
                 };
 
-                base.child(left.render_code_pane(block_kind, meta, scroll_x, left_syntax))
-                    .child(
-                        div()
-                            .w(px(center_w))
-                            .h_full()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .bg(rgb(theme().diff_gutter_bg))
-                            .children(left_action_slot)
-                            .child(
-                                div()
-                                    .w(px(40.))
-                                    .h_full()
-                                    .relative()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .pr(px(6.))
-                                    .bg(rgb(left_g_bg))
-                                    .text_size(rems(0.72))
-                                    .text_color(rgb(left_g_fg))
-                                    .when_some(left_anchor, |g, col| {
-                                        g.child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .right_0()
-                                                .h(px(1.5))
-                                                .bg(rgb(col)),
-                                        )
-                                    })
-                                    .child(
-                                        left.line_no.map_or_else(String::new, |n| n.to_string()),
-                                    ),
-                            )
-                            .child(center_connector_canvas(left.kind, right.kind, meta))
-                            .child(
-                                div()
-                                    .w(px(40.))
-                                    .h_full()
-                                    .relative()
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .pr(px(6.))
-                                    .bg(rgb(right_g_bg))
-                                    .text_size(rems(0.72))
-                                    .text_color(rgb(right_g_fg))
-                                    .when_some(right_anchor, |g, col| {
-                                        g.child(
-                                            div()
-                                                .absolute()
-                                                .top_0()
-                                                .left_0()
-                                                .right_0()
-                                                .h(px(1.5))
-                                                .bg(rgb(col)),
-                                        )
-                                    })
-                                    .child(
-                                        right.line_no.map_or_else(String::new, |n| n.to_string()),
-                                    ),
-                            )
-                            .children(right_action_slot),
-                    )
-                    .child(right.render_code_pane(block_kind, meta, scroll_x, right_syntax))
+                base.child(left.render_code_pane(
+                    block_kind,
+                    meta,
+                    scroll_x,
+                    left_syntax,
+                    row_idx,
+                    DiffSelectionSide::SplitLeft,
+                    selection,
+                ))
+                .child(
+                    div()
+                        .w(px(center_w))
+                        .h_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .bg(rgb(theme().diff_gutter_bg))
+                        .children(left_action_slot)
+                        .child(
+                            div()
+                                .w(px(40.))
+                                .h_full()
+                                .relative()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .pr(px(6.))
+                                .bg(rgb(left_g_bg))
+                                .text_size(rems(0.72))
+                                .text_color(rgb(left_g_fg))
+                                .when_some(left_anchor, |g, col| {
+                                    g.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .right_0()
+                                            .h(px(1.5))
+                                            .bg(rgb(col)),
+                                    )
+                                })
+                                .child(left.line_no.map_or_else(String::new, |n| n.to_string())),
+                        )
+                        .child(center_connector_canvas(left.kind, right.kind, meta))
+                        .child(
+                            div()
+                                .w(px(40.))
+                                .h_full()
+                                .relative()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .pr(px(6.))
+                                .bg(rgb(right_g_bg))
+                                .text_size(rems(0.72))
+                                .text_color(rgb(right_g_fg))
+                                .when_some(right_anchor, |g, col| {
+                                    g.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .right_0()
+                                            .h(px(1.5))
+                                            .bg(rgb(col)),
+                                    )
+                                })
+                                .child(right.line_no.map_or_else(String::new, |n| n.to_string())),
+                        )
+                        .children(right_action_slot),
+                )
+                .child(right.render_code_pane(
+                    block_kind,
+                    meta,
+                    scroll_x,
+                    right_syntax,
+                    row_idx,
+                    DiffSelectionSide::SplitRight,
+                    selection,
+                ))
             }
         }
     }
@@ -5375,7 +6272,8 @@ pub(super) fn split_column_header_with_center(
                 canvas(
                     move |bounds, window, _| {
                         let pane_w =
-                            ((f32::from(bounds.size.width) - center_w - 12.0) * 0.5).max(80.0);
+                            ((f32::from(bounds.size.width) - center_w - DIFF_VSCROLL_WIDTH) * 0.5)
+                                .max(80.0);
                         let prev_max = hs.max_scroll();
                         hs.set_pane_width(pane_w);
                         if (prev_max > 0.5) != (hs.max_scroll() > 0.5) {
@@ -5417,7 +6315,7 @@ pub(super) fn split_column_header_with_center(
         )
         .child(
             div()
-                .w(px(12.))
+                .w(px(DIFF_VSCROLL_WIDTH))
                 .h_full()
                 .flex_shrink_0()
                 .bg(rgb(theme().sidebar_bg)),
@@ -5496,7 +6394,7 @@ pub(super) fn split_horizontal_scrollbar_with_center(
             .child(make_track("split-hscroll-left", h_scroll.clone()))
             .child(div().w(px(center_w)).h_full().flex_shrink_0())
             .child(make_track("split-hscroll-right", h_scroll.clone()))
-            .child(div().w(px(12.)).h_full().flex_shrink_0()),
+            .child(div().w(px(DIFF_VSCROLL_WIDTH)).h_full().flex_shrink_0()),
     )
 }
 
@@ -5558,27 +6456,29 @@ pub(super) fn attach_split_hscroll_handlers(container: Div, h_scroll: SplitHScro
 pub(super) fn diff_overview_ruler(
     patch: &ParsedPatch,
     scroll: gpui::UniformListScrollHandle,
-    use_visible_rows: bool,
+    mode: DiffRulerMode,
 ) -> impl IntoElement {
-    let total_rows = if use_visible_rows {
-        patch.visible_split_rows.len().max(1)
-    } else {
-        patch.split_rows.len().max(1)
+    let total_rows = match mode {
+        DiffRulerMode::SplitVisible => patch.visible_split_rows.len().max(1),
+        DiffRulerMode::SplitAll => patch.split_rows.len().max(1),
+        DiffRulerMode::Unified => patch.lines.len().max(1),
     };
-    let visible_blocks: Vec<DiffBlockMark> = if use_visible_rows {
-        patch.visible_diff_blocks.clone()
-    } else {
-        patch.diff_blocks.clone()
+    let visible_blocks: Vec<DiffBlockMark> = match mode {
+        DiffRulerMode::SplitVisible => patch.visible_diff_blocks.clone(),
+        DiffRulerMode::SplitAll => patch.diff_blocks.clone(),
+        DiffRulerMode::Unified => patch.unified_diff_blocks.clone(),
     };
     let click_blocks = visible_blocks.clone();
-    let click_scroll = scroll;
-    let last_bounds: std::rc::Rc<std::cell::Cell<Option<Bounds<Pixels>>>> =
-        std::rc::Rc::new(std::cell::Cell::new(None));
-    let paint_bounds = last_bounds.clone();
+    let v_scroll = patch.v_scroll.clone();
+    let prepaint_vscroll = v_scroll.clone();
+    let paint_vscroll = v_scroll.clone();
+    let paint_scroll = scroll.clone();
+    let down_vscroll = v_scroll;
+    let down_scroll = scroll;
 
     div()
         .id("diff-overview-ruler")
-        .w(px(12.))
+        .w(px(DIFF_VSCROLL_WIDTH))
         .h_full()
         .flex_shrink_0()
         .bg(rgb(theme().panel))
@@ -5587,15 +6487,15 @@ pub(super) fn diff_overview_ruler(
         .child(
             canvas(
                 move |bounds, _, _| {
-                    paint_bounds.set(Some(bounds));
+                    prepaint_vscroll.set_track_bounds(bounds);
                 },
                 move |bounds, _, window, _| {
                     let t = theme();
-                    let h = f32::from(bounds.size.height).max(1.);
+                    let track_h = f32::from(bounds.size.height).max(1.);
                     let total = total_rows as f32;
                     for block in &visible_blocks {
-                        let y_start = (block.start_row as f32 / total) * h;
-                        let y_end = ((block.end_row + 1) as f32 / total) * h;
+                        let y_start = (block.start_row as f32 / total) * track_h;
+                        let y_end = ((block.end_row + 1) as f32 / total) * track_h;
                         let bar_h = (y_end - y_start).max(3.5);
                         let color = match block.kind {
                             DiffBlockKind::Modified => t.diff_ruler_modified,
@@ -5610,32 +6510,237 @@ pub(super) fn diff_overview_ruler(
                             rgb(color),
                         ));
                     }
+
+                    // 绘制半透明纵向滚动滑块，可与底层差异色条同时辨识。
+                    let (scroll_y, max_y, viewport_h, _) =
+                        read_vscroll_metrics(&paint_scroll, track_h);
+                    let dragging = paint_vscroll.is_dragging();
+                    let hovered = paint_vscroll.hovered();
+                    if let Some((thumb_offset_y, thumb_h, _)) =
+                        compute_vscroll_thumb_geometry(scroll_y, max_y, viewport_h, track_h)
+                    {
+                        let thumb_w = (f32::from(bounds.size.width) - 6.0).clamp(6.0, 8.0);
+                        let thumb_x = f32::from(bounds.left())
+                            + (f32::from(bounds.size.width) - thumb_w) * 0.5;
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    point(px(thumb_x), bounds.top() + px(thumb_offset_y)),
+                                    size(px(thumb_w), px(thumb_h)),
+                                ),
+                                rgba(diff_vscroll_thumb_rgba(hovered, dragging)),
+                            )
+                            .corner_radii(gpui::Corners::all(px(thumb_w * 0.5))),
+                        );
+                    }
+
+                    // 窗口级监听鼠标移动与释放，确保拖出 14px 轨道边界后仍持续平滑跟手。
+                    let move_vscroll = paint_vscroll.clone();
+                    let move_scroll = paint_scroll.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble {
+                            return;
+                        }
+                        if move_vscroll.is_dragging() {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                if move_vscroll.end_drag() {
+                                    window.refresh();
+                                }
+                                return;
+                            }
+                            if move_vscroll.update_drag(&move_scroll, f32::from(event.position.y)) {
+                                window.refresh();
+                            }
+                            cx.stop_propagation();
+                        } else {
+                            let inside = bounds.contains(&event.position);
+                            if move_vscroll.set_hovered(inside) {
+                                window.refresh();
+                            }
+                        }
+                    });
+
+                    let up_vscroll = paint_vscroll.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Left
+                            && up_vscroll.end_drag()
+                        {
+                            window.refresh();
+                        }
+                    });
                 },
             )
             .size_full(),
         )
-        .on_mouse_down(MouseButton::Left, move |event, _, _| {
-            let Some(bounds) = last_bounds.get() else {
-                return;
-            };
-            let h = f32::from(bounds.size.height).max(1.);
-            let rel = ((f32::from(event.position.y - bounds.top())) / h).clamp(0., 1.);
-            let target_row = ((rel * total_rows as f32) as usize).min(total_rows.saturating_sub(1));
-            let snapped = click_blocks
-                .iter()
-                .min_by_key(|b| {
-                    if target_row >= b.start_row && target_row <= b.end_row {
-                        0
-                    } else if target_row < b.start_row {
-                        b.start_row - target_row
-                    } else {
-                        target_row - b.end_row
-                    }
-                })
-                .filter(|b| target_row.abs_diff(b.start_row) <= 4)
-                .map_or(target_row, |b| b.start_row);
-            click_scroll.scroll_to_item(snapped, ScrollStrategy::Center);
+        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
+            if down_vscroll.begin_drag(
+                &down_scroll,
+                f32::from(event.position.y),
+                total_rows,
+                &click_blocks,
+            ) {
+                window.refresh();
+            }
+            cx.stop_propagation();
         })
+}
+
+/// 为虚拟化 Diff 列表接入鼠标划选（含分侧隔离、双击选词、三击选行、Shift 扩展、边缘自动滚屏及右键复制菜单）。
+pub(super) fn attach_diff_selection_handlers(
+    list_wrap: Div,
+    patch: Rc<ParsedPatch>,
+    scroll: gpui::UniformListScrollHandle,
+    host: Option<DiffSelectionHost>,
+    is_split: bool,
+) -> Div {
+    let begin_sel = patch.selection.clone();
+    let event_patch = patch;
+    let event_scroll = scroll;
+    div()
+        .relative()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, _, _| {
+                    begin_sel.begin_paint_frame(bounds);
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
+        .child(list_wrap)
+        .child(
+            canvas(
+                |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                move |bounds, hitbox: Hitbox, window, _| {
+                    let down_patch = event_patch.clone();
+                    let down_host = host.clone();
+                    let down_hitbox = hitbox.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble
+                            || !bounds.contains(&event.position)
+                            || !down_hitbox.is_hovered(window)
+                        {
+                            return;
+                        }
+                        match event.button {
+                            MouseButton::Left => {
+                                if let Some((side, pos)) =
+                                    down_patch.selection.hit_test(event.position, None)
+                                {
+                                    if let Some(h) = &down_host {
+                                        (h.on_activate)(&down_patch, window, cx);
+                                    }
+                                    down_patch.selection.apply_mouse_down(
+                                        &down_patch,
+                                        side,
+                                        pos,
+                                        event.click_count,
+                                        event.modifiers.shift,
+                                    );
+                                    window.refresh();
+                                    cx.stop_propagation();
+                                } else if down_patch.selection.clear() {
+                                    window.refresh();
+                                }
+                            }
+                            MouseButton::Right => {
+                                let hit = down_patch.selection.hit_test(event.position, None);
+                                let fallback_side = if is_split {
+                                    if event.position.x <= bounds.center().x {
+                                        DiffSelectionSide::SplitLeft
+                                    } else {
+                                        DiffSelectionSide::SplitRight
+                                    }
+                                } else {
+                                    DiffSelectionSide::Unified
+                                };
+                                let (side, clicked_row) = match hit {
+                                    Some((s, pos)) => (s, Some(pos.row)),
+                                    None => (fallback_side, None),
+                                };
+                                if let Some(h) = &down_host {
+                                    (h.on_activate)(&down_patch, window, cx);
+                                    (h.on_context_menu)(
+                                        down_patch.clone(),
+                                        side,
+                                        clicked_row,
+                                        event.position,
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                } else if let Some((s, pos)) = hit
+                                    && !down_patch.selection.contains_hit(s, pos)
+                                {
+                                    down_patch.selection.clear();
+                                    window.refresh();
+                                }
+                            }
+                            _ => {}
+                        }
+                    });
+
+                    let move_patch = event_patch.clone();
+                    let move_scroll = event_scroll.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble || !move_patch.selection.is_dragging() {
+                            return;
+                        }
+                        if event.pressed_button != Some(MouseButton::Left) {
+                            move_patch.selection.end_drag();
+                            return;
+                        }
+                        let mut changed = false;
+                        if let Some(list_bounds) = move_patch.selection.list_bounds() {
+                            let track_h = f32::from(list_bounds.size.height).max(1.0);
+                            let (cur_y, max_y, _, _) = read_vscroll_metrics(&move_scroll, track_h);
+                            if max_y > 0.5 {
+                                if event.position.y < list_bounds.top() {
+                                    let delta = (f32::from(list_bounds.top() - event.position.y)
+                                        * 0.4)
+                                        .clamp(8.0, 36.0);
+                                    changed |=
+                                        DiffVScroll::apply_scroll_y(&move_scroll, cur_y - delta);
+                                } else if event.position.y > list_bounds.bottom() {
+                                    let delta =
+                                        (f32::from(event.position.y - list_bounds.bottom()) * 0.4)
+                                            .clamp(8.0, 36.0);
+                                    changed |=
+                                        DiffVScroll::apply_scroll_y(&move_scroll, cur_y + delta);
+                                }
+                            }
+                        }
+                        if let Some(active_side) = move_patch.selection.active_side()
+                            && let Some((_, pos)) = move_patch
+                                .selection
+                                .hit_test(event.position, Some(active_side))
+                        {
+                            changed |= move_patch.selection.apply_mouse_drag(&move_patch, pos);
+                        }
+                        if changed {
+                            window.refresh();
+                        }
+                        cx.stop_propagation();
+                    });
+
+                    let up_patch = event_patch.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, _| {
+                        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
+                            up_patch.selection.end_drag();
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5648,17 +6753,50 @@ pub(super) fn render_patch_view_with_options(
     right_label: &str,
     actions: Option<DiffBlockActions>,
     on_expand_omitted: Option<ExpandOmittedFn>,
+    selection_host: Option<DiffSelectionHost>,
 ) -> AnyElement {
     if side_by_side {
         let count = patch.visible_split_rows.len();
         let ruler_patch = patch.clone();
         let ruler_scroll = scroll.clone();
+        let sel_patch = patch.clone();
+        let sel_scroll = scroll.clone();
         let h_scroll = patch.h_scroll.clone();
         let list_h_scroll = h_scroll.clone();
         let center_w = actions
             .as_ref()
             .map_or(SplitActionColumns::NONE, DiffBlockActions::columns)
             .center_width();
+        let list_wrap = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(
+            uniform_list(list_id, count, move |range, _, _| {
+                let scroll_x = list_h_scroll.offset();
+                let syntax_guard = patch.borrow_syntax();
+                range
+                    .filter_map(|visible_idx| {
+                        let raw_idx = *patch.visible_split_rows.get(visible_idx)?;
+                        let row = patch.split_rows.get(raw_idx)?;
+                        let meta = patch.split_meta.get(raw_idx);
+                        let (left_syntax, right_syntax) = syntax_guard
+                            .as_ref()
+                            .map_or((&[][..], &[][..]), |s| s.split_at(raw_idx));
+                        Some(row.render_modern_full(
+                            meta,
+                            scroll_x,
+                            left_syntax,
+                            right_syntax,
+                            actions.as_ref(),
+                            on_expand_omitted.as_ref(),
+                            raw_idx,
+                            Some(&patch.selection),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .track_scroll(scroll)
+            .flex_1()
+            .min_h_0()
+            .min_w_0(),
+        );
         let container = div()
             .flex()
             .flex_col()
@@ -5678,67 +6816,75 @@ pub(super) fn render_patch_view_with_options(
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .child(
-                        uniform_list(list_id, count, move |range, _, _| {
-                            let scroll_x = list_h_scroll.offset();
-                            let syntax_guard = patch.borrow_syntax();
-                            range
-                                .filter_map(|visible_idx| {
-                                    let raw_idx = *patch.visible_split_rows.get(visible_idx)?;
-                                    let row = patch.split_rows.get(raw_idx)?;
-                                    let meta = patch.split_meta.get(raw_idx);
-                                    let (left_syntax, right_syntax) = syntax_guard
-                                        .as_ref()
-                                        .map_or((&[][..], &[][..]), |s| s.split_at(raw_idx));
-                                    Some(row.render_modern_full(
-                                        meta,
-                                        scroll_x,
-                                        left_syntax,
-                                        right_syntax,
-                                        actions.as_ref(),
-                                        on_expand_omitted.as_ref(),
-                                    ))
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .track_scroll(scroll)
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0(),
-                    )
-                    .child(diff_overview_ruler(&ruler_patch, ruler_scroll, true)),
+                    .child(attach_diff_selection_handlers(
+                        list_wrap,
+                        sel_patch,
+                        sel_scroll,
+                        selection_host,
+                        true,
+                    ))
+                    .child(diff_overview_ruler(
+                        &ruler_patch,
+                        ruler_scroll,
+                        DiffRulerMode::SplitVisible,
+                    )),
             )
             .children(split_horizontal_scrollbar_with_center(&h_scroll, center_w));
         attach_split_hscroll_handlers(container, h_scroll).into_any_element()
     } else {
         let count = patch.lines.len();
         let longest = patch.longest;
-        uniform_list(list_id, count, move |range, _, _| {
-            let syntax_guard = patch.borrow_syntax();
-            range
-                .filter_map(|index| {
-                    let line = patch.lines.get(index)?;
-                    let block_start = patch.unified_block_starts.get(index).copied().flatten();
-                    let spans = syntax_guard
-                        .as_ref()
-                        .map_or(&[][..], |s| s.unified_at(index));
-                    Some(line.row_with_options(
-                        spans,
-                        block_start,
-                        actions.as_ref(),
-                        index,
-                        on_expand_omitted.as_ref(),
-                    ))
-                })
-                .collect::<Vec<_>>()
-        })
-        .with_width_from_item(longest)
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .track_scroll(scroll)
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .into_any_element()
+        let ruler_patch = patch.clone();
+        let ruler_scroll = scroll.clone();
+        let sel_patch = patch.clone();
+        let sel_scroll = scroll.clone();
+        let list_wrap = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(
+            uniform_list(list_id, count, move |range, _, _| {
+                let syntax_guard = patch.borrow_syntax();
+                range
+                    .filter_map(|index| {
+                        let line = patch.lines.get(index)?;
+                        let block_start = patch.unified_block_starts.get(index).copied().flatten();
+                        let spans = syntax_guard
+                            .as_ref()
+                            .map_or(&[][..], |s| s.unified_at(index));
+                        Some(line.row_with_options(
+                            spans,
+                            block_start,
+                            actions.as_ref(),
+                            index,
+                            on_expand_omitted.as_ref(),
+                            Some(&patch.selection),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .with_width_from_item(longest)
+            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+            .track_scroll(scroll)
+            .flex_1()
+            .min_h_0()
+            .min_w_0(),
+        );
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .bg(rgb(theme().panel))
+            .child(attach_diff_selection_handlers(
+                list_wrap,
+                sel_patch,
+                sel_scroll,
+                selection_host,
+                false,
+            ))
+            .child(diff_overview_ruler(
+                &ruler_patch,
+                ruler_scroll,
+                DiffRulerMode::Unified,
+            ))
+            .into_any_element()
     }
 }
 
@@ -5763,7 +6909,7 @@ impl DiffLine {
         block_start: Option<(usize, DiffBlockKind)>,
         actions: Option<&DiffBlockActions>,
     ) -> Div {
-        self.row_with_options(syntax, block_start, actions, 0, None)
+        self.row_with_options(syntax, block_start, actions, 0, None, None)
     }
 
     pub(super) fn row_with_options(
@@ -5773,6 +6919,7 @@ impl DiffLine {
         actions: Option<&DiffBlockActions>,
         row_index: usize,
         on_expand_omitted: Option<&ExpandOmittedFn>,
+        selection: Option<&DiffSelection>,
     ) -> Div {
         let (color, background) = self.tone.colors();
         let number = |value: Option<usize>| {
@@ -5885,21 +7032,85 @@ impl DiffLine {
             .child(number(self.old))
             .child(number(self.new))
             .children(expand_pill)
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .pl(px(6.))
-                    .text_color(rgb(color))
-                    .child(if syntax.is_empty() {
+            .child({
+                let is_code = !matches!(
+                    self.tone,
+                    DiffLineTone::Hunk | DiffLineTone::Meta | DiffLineTone::Subtle
+                );
+                let text_len = self.text.len();
+                let (sel_range, in_empty_line_sel) = if is_code {
+                    selection
+                        .map(|sel| {
+                            sel.row_selection_range(DiffSelectionSide::Unified, row_index, text_len)
+                        })
+                        .unwrap_or((None, false))
+                } else {
+                    (None, false)
+                };
+                let mut tracked_layout: Option<TextLayout> = None;
+                let content_el: AnyElement = if !is_code {
+                    if syntax.is_empty() {
                         self.text.clone().into_any_element()
                     } else {
-                        let highlights =
-                            merge_diff_highlights(&self.text, syntax, None, background, color);
+                        let highlights = merge_diff_highlights(
+                            &self.text, syntax, None, None, background, color,
+                        );
                         StyledText::new(self.text.clone())
                             .with_highlights(highlights)
                             .into_any_element()
-                    }),
-            )
+                    }
+                } else if !self.text.is_empty() {
+                    let styled = if !syntax.is_empty() || sel_range.is_some() {
+                        let highlights = merge_diff_highlights(
+                            &self.text, syntax, None, sel_range, background, color,
+                        );
+                        StyledText::new(self.text.clone()).with_highlights(highlights)
+                    } else {
+                        StyledText::new(self.text.clone())
+                    };
+                    tracked_layout = Some(styled.layout().clone());
+                    styled.into_any_element()
+                } else if in_empty_line_sel {
+                    div()
+                        .w(px(6.))
+                        .h(rems(1.15))
+                        .rounded(px(2.))
+                        .bg(rgb(theme().editor_selection_bg))
+                        .into_any_element()
+                } else {
+                    div().into_any_element()
+                };
+                let reg_selection = is_code.then_some(selection).flatten().cloned();
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .pl(px(6.))
+                    .text_color(rgb(color))
+                    .when(is_code, |d| d.cursor(CursorStyle::IBeam))
+                    .child(content_el)
+                    .when_some(reg_selection, |d, sel| {
+                        d.child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, _, _, _| {
+                                    sel.push_visible_row(VisibleDiffTextRow {
+                                        row: row_index,
+                                        side: DiffSelectionSide::Unified,
+                                        pane_bounds: bounds,
+                                        layout: tracked_layout.clone(),
+                                        text_len,
+                                    });
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                    })
+            })
     }
 }
 
@@ -6228,7 +7439,7 @@ impl ParsedPatch {
         let template = build_diff_syntax_template(&lines, &split_rows, &split_syntax_meta);
         let (split_meta, visible_split_rows, diff_blocks, visible_diff_blocks) =
             compute_split_diff_meta(&split_rows);
-        let unified_block_starts = compute_unified_block_starts(&lines);
+        let (unified_block_starts, unified_diff_blocks) = compute_unified_block_starts(&lines);
         let unified_block_rows: Vec<usize> = unified_block_starts
             .iter()
             .enumerate()
@@ -6248,12 +7459,15 @@ impl ParsedPatch {
             longest,
             unified_block_starts,
             unified_block_rows,
+            unified_diff_blocks,
             split_rows,
             split_meta,
             visible_split_rows,
             diff_blocks,
             visible_diff_blocks,
             h_scroll: SplitHScroll::new(max_content_px),
+            v_scroll: DiffVScroll::default(),
+            selection: DiffSelection::default(),
             syntax: Rc::new(RefCell::new(None)),
             syntax_gen: Rc::new(Cell::new(0)),
             syntax_template,
@@ -6281,8 +7495,11 @@ fn max_split_visual_cols(split_rows: &[SplitDiffRow]) -> usize {
     max_cols
 }
 
-fn compute_unified_block_starts(lines: &[DiffLine]) -> Vec<Option<(usize, DiffBlockKind)>> {
+fn compute_unified_block_starts(
+    lines: &[DiffLine],
+) -> (Vec<Option<(usize, DiffBlockKind)>>, Vec<DiffBlockMark>) {
     let mut starts = vec![None; lines.len()];
+    let mut blocks = Vec::new();
     let mut block_idx = 0usize;
     let mut i = 0usize;
     while i < lines.len() {
@@ -6291,16 +7508,19 @@ fn compute_unified_block_starts(lines: &[DiffLine]) -> Vec<Option<(usize, DiffBl
             continue;
         }
         let first = i;
+        let mut last = i;
         let mut has_removed = false;
         let mut has_added = false;
         while i < lines.len() {
             match lines[i].tone {
                 DiffLineTone::Removed => {
                     has_removed = true;
+                    last = i;
                     i += 1;
                 }
                 DiffLineTone::Added => {
                     has_added = true;
+                    last = i;
                     i += 1;
                 }
                 DiffLineTone::Subtle => {
@@ -6316,9 +7536,14 @@ fn compute_unified_block_starts(lines: &[DiffLine]) -> Vec<Option<(usize, DiffBl
             _ => DiffBlockKind::Removed,
         };
         starts[first] = Some((block_idx, kind));
+        blocks.push(DiffBlockMark {
+            start_row: first,
+            end_row: last,
+            kind,
+        });
         block_idx += 1;
     }
-    starts
+    (starts, blocks)
 }
 
 fn compute_split_diff_meta(
@@ -6582,11 +7807,13 @@ fn build_diff_syntax_template(
 }
 
 /// Merge `syntect` foreground syntax spans with optional inline word-diff background highlight,
-/// guaranteeing sorted, non-overlapping ranges on valid UTF-8 char boundaries.
+/// Merge syntax colors, optional inline changed-word highlight, and active text selection
+/// into flat highlight runs, guaranteeing sorted, non-overlapping ranges on valid UTF-8 boundaries.
 fn merge_diff_highlights(
     text: &str,
     syntax_spans: &[SyntaxSpan],
     changed_range: Option<Range<usize>>,
+    selection_range: Option<Range<usize>>,
     highlight_bg: u32,
     fallback_fg: u32,
 ) -> Vec<(Range<usize>, HighlightStyle)> {
@@ -6594,7 +7821,7 @@ fn merge_diff_highlights(
     if len == 0 {
         return Vec::new();
     }
-    let mut cuts = Vec::with_capacity(syntax_spans.len() * 2 + 4);
+    let mut cuts = Vec::with_capacity(syntax_spans.len() * 2 + 6);
     cuts.push(0);
     cuts.push(len);
     for span in syntax_spans {
@@ -6613,9 +7840,18 @@ fn merge_diff_highlights(
             cuts.push(e);
         }
     }
+    if let Some(ref r) = selection_range {
+        let s = clamp_char_boundary(text, r.start);
+        let e = clamp_char_boundary(text, r.end);
+        if s < e {
+            cuts.push(s);
+            cuts.push(e);
+        }
+    }
     cuts.sort_unstable();
     cuts.dedup();
 
+    let sel_bg = theme().editor_selection_bg;
     let mut out = Vec::with_capacity(cuts.len().saturating_sub(1));
     let mut span_cursor = 0usize;
     for win in cuts.windows(2) {
@@ -6629,13 +7865,23 @@ fn merge_diff_highlights(
         let span = syntax_spans
             .get(span_cursor)
             .filter(|s| s.start <= a && b <= s.end);
+        let in_selected = selection_range
+            .as_ref()
+            .is_some_and(|r| r.start <= a && b <= r.end);
         let in_changed = changed_range
             .as_ref()
             .is_some_and(|r| r.start <= a && b <= r.end);
         let fg = span.map_or(fallback_fg, |s| s.color);
+        let bg = if in_selected {
+            Some(rgb(sel_bg).into())
+        } else if in_changed {
+            Some(rgb(highlight_bg).into())
+        } else {
+            None
+        };
         let mut style = HighlightStyle {
             color: Some(rgb(fg).into()),
-            background_color: in_changed.then(|| rgb(highlight_bg).into()),
+            background_color: bg,
             ..Default::default()
         };
         if let Some(s) = span {
@@ -6979,6 +8225,7 @@ mod tests {
                     &right.full_code(),
                     &right_syntax,
                     None,
+                    None,
                     theme().diff_added_word_bg,
                     theme().diff_added_fg,
                 );
@@ -7253,5 +8500,263 @@ mod tests {
             full_patch.row_for_new_line(999, true, true),
             Some(full_patch.visible_split_rows.len() - 1)
         );
+    }
+
+    #[test]
+    fn vertical_scrollbar_geometry_and_unified_blocks_are_consistent() {
+        // 不可滚动时不绘制滑块。
+        assert_eq!(compute_vscroll_thumb_geometry(0.0, 0.0, 400.0, 400.0), None);
+
+        // 标准比例、顶底边界与行程映射。
+        let (top_y, thumb_h, travel) =
+            compute_vscroll_thumb_geometry(0.0, 1200.0, 400.0, 404.0).unwrap();
+        assert!((top_y - VSCROLL_PAD_Y).abs() < 1e-3);
+        assert!((thumb_h - 100.0).abs() < 1e-3);
+        assert!((travel - 300.0).abs() < 1e-3);
+
+        let (bot_y, bot_h, _) =
+            compute_vscroll_thumb_geometry(1200.0, 1200.0, 400.0, 404.0).unwrap();
+        assert!((bot_h - 100.0).abs() < 1e-3);
+        assert!((bot_y - (404.0 - VSCROLL_PAD_Y - 100.0)).abs() < 1e-3);
+
+        // 超大文件强制保留最小可抓握高度。
+        let (_, min_h, _) = compute_vscroll_thumb_geometry(0.0, 500_000.0, 800.0, 800.0).unwrap();
+        assert!((min_h - VSCROLL_MIN_THUMB).abs() < 1e-3);
+
+        // Unified 标尺块覆盖修改、新增、删除三类差异，并与起始行索引一一对应。
+        let raw = concat!(
+            "diff --git a/demo.rs b/demo.rs\n",
+            "--- a/demo.rs\n",
+            "+++ b/demo.rs\n",
+            "@@ -1,8 +1,8 @@\n",
+            " ctx1\n",
+            "-old2\n",
+            "+new2a\n",
+            "+new2b\n",
+            " ctx3\n",
+            "+added4\n",
+            " ctx5\n",
+            "-removed6\n",
+            " ctx7\n",
+        );
+        let patch = ParsedPatch::for_path(raw, Some(Path::new("demo.rs")));
+        assert_eq!(patch.unified_diff_blocks.len(), 3);
+        assert_eq!(
+            patch
+                .unified_diff_blocks
+                .iter()
+                .map(|b| b.kind)
+                .collect::<Vec<_>>(),
+            vec![
+                DiffBlockKind::Modified,
+                DiffBlockKind::Added,
+                DiffBlockKind::Removed,
+            ]
+        );
+        assert_eq!(
+            patch
+                .unified_diff_blocks
+                .iter()
+                .map(|b| b.start_row)
+                .collect::<Vec<_>>(),
+            patch.unified_block_rows
+        );
+        assert!(patch.unified_diff_blocks[0].end_row > patch.unified_diff_blocks[0].start_row);
+    }
+
+    #[test]
+    fn diff_text_selection_and_copy_extraction_work_across_modes() {
+        let raw = concat!(
+            "diff --git a/demo.rs b/demo.rs\n",
+            "--- a/demo.rs\n",
+            "+++ b/demo.rs\n",
+            "@@ -1,4 +1,6 @@\n",
+            " let header = \"标题\";\n",
+            "-let old_val = 1;\n",
+            "+let new_val = \"你好世界\";\n",
+            "+let extra_one = 2;\n",
+            "+let extra_two = 3;\n",
+            " let tail = 9;\n",
+        );
+        let patch = ParsedPatch::for_path(raw, Some(Path::new("demo.rs")));
+
+        // 1. 分侧选区：左栏跨过对侧新增的 2 行 Empty 对齐占位，复制时自动过滤空行且正确切分 UTF-8。
+        let split_first = patch.visible_split_rows[0];
+        let split_last = *patch.visible_split_rows.last().unwrap();
+        let right_end = patch
+            .text_for_row(DiffSelectionSide::SplitRight, split_last)
+            .unwrap()
+            .len();
+        patch.selection.set_range(
+            DiffSelectionSide::SplitLeft,
+            DiffTextPos {
+                row: split_first,
+                byte: 0,
+            },
+            DiffTextPos {
+                row: split_last,
+                byte: patch
+                    .text_for_row(DiffSelectionSide::SplitLeft, split_last)
+                    .unwrap()
+                    .len(),
+            },
+        );
+        assert_eq!(
+            patch.selected_text().as_deref(),
+            Some("let header = \"标题\";\nlet old_val = 1;\nlet tail = 9;")
+        );
+
+        // 反向全选右侧（anchor > head）也应按顺序完整提取。
+        patch.selection.set_range(
+            DiffSelectionSide::SplitRight,
+            DiffTextPos {
+                row: split_last,
+                byte: right_end,
+            },
+            DiffTextPos {
+                row: split_first,
+                byte: 0,
+            },
+        );
+        assert_eq!(
+            patch.selected_text().as_deref(),
+            Some(
+                "let header = \"标题\";\nlet new_val = \"你好世界\";\nlet extra_one = 2;\nlet extra_two = 3;\nlet tail = 9;"
+            )
+        );
+
+        // 右侧选中包含中文的单行局部切片。
+        let chinese_row = patch
+            .visible_split_rows
+            .iter()
+            .copied()
+            .find(|&r| {
+                patch
+                    .text_for_row(DiffSelectionSide::SplitRight, r)
+                    .is_some_and(|t| t.contains("你好世界"))
+            })
+            .unwrap();
+        let line_str = patch
+            .text_for_row(DiffSelectionSide::SplitRight, chinese_row)
+            .unwrap();
+        let cn_start = line_str.find("你好").unwrap();
+        let cn_end = cn_start + "你好世界".len();
+        patch.selection.set_range(
+            DiffSelectionSide::SplitRight,
+            DiffTextPos {
+                row: chinese_row,
+                byte: cn_start,
+            },
+            DiffTextPos {
+                row: chinese_row,
+                byte: cn_end,
+            },
+        );
+        assert_eq!(patch.selected_text().as_deref(), Some("你好世界"));
+
+        // 2. Unified 单行部分选、单行从头选与跨多行选（跳过 diff 头与行首 `+`/`-`/` ` 标记）。
+        let u_first_code = patch
+            .lines
+            .iter()
+            .position(|l| l.text.as_ref() == " let header = \"标题\";")
+            .unwrap();
+        let u_last_code = patch.lines.len() - 1;
+        // 从第 0 字节开始选中整行：自动剥离前导 `' '`。
+        patch.selection.set_range(
+            DiffSelectionSide::Unified,
+            DiffTextPos {
+                row: u_first_code,
+                byte: 0,
+            },
+            DiffTextPos {
+                row: u_first_code,
+                byte: patch.lines[u_first_code].text.len(),
+            },
+        );
+        assert_eq!(
+            patch.selected_text().as_deref(),
+            Some("let header = \"标题\";")
+        );
+
+        // 单行行中子串提取：保留精确切片。
+        let header_pos = patch.lines[u_first_code].text.find("header").unwrap();
+        patch.selection.set_range(
+            DiffSelectionSide::Unified,
+            DiffTextPos {
+                row: u_first_code,
+                byte: header_pos,
+            },
+            DiffTextPos {
+                row: u_first_code,
+                byte: header_pos + "header".len(),
+            },
+        );
+        assert_eq!(patch.selected_text().as_deref(), Some("header"));
+
+        // 全选 Unified。
+        assert!(patch.select_all_for_side(DiffSelectionSide::Unified));
+        assert_eq!(
+            patch.selected_text().as_deref(),
+            Some(
+                "let header = \"标题\";\nlet old_val = 1;\nlet new_val = \"你好世界\";\nlet extra_one = 2;\nlet extra_two = 3;\nlet tail = 9;"
+            )
+        );
+        assert!(u_last_code > u_first_code);
+
+        // 全选左右侧并验证 Empty 跳过。
+        assert!(patch.select_all_for_side(DiffSelectionSide::SplitLeft));
+        assert_eq!(
+            patch.selected_text().as_deref(),
+            Some("let header = \"标题\";\nlet old_val = 1;\nlet tail = 9;")
+        );
+
+        // 3. 分词边界检测（英文、中文、空白与标点）。
+        let sample = "let 值_one = 42;";
+        assert_eq!(
+            &sample[diff_word_bounds_at(sample, 1).0..diff_word_bounds_at(sample, 1).1],
+            "let"
+        );
+        let cn_idx = sample.find("值_one").unwrap();
+        assert_eq!(
+            &sample[diff_word_bounds_at(sample, cn_idx).0..diff_word_bounds_at(sample, cn_idx).1],
+            "值_one"
+        );
+        let eq_idx = sample.find('=').unwrap();
+        assert_eq!(
+            &sample[diff_word_bounds_at(sample, eq_idx).0..diff_word_bounds_at(sample, eq_idx).1],
+            "="
+        );
+
+        // 4. 选区与语法/词差异高亮融合：有序不重叠且选区背景优先。
+        let text = "fn demo_fn()";
+        let spans = vec![SyntaxSpan {
+            start: 0,
+            end: 2,
+            color: 0xff0000,
+            bold: true,
+            italic: false,
+        }];
+        let runs = merge_diff_highlights(
+            text,
+            &spans,
+            Some(3..10),
+            Some(1..8),
+            theme().diff_added_word_bg,
+            theme().text,
+        );
+        let mut cursor = 0usize;
+        for (range, style) in &runs {
+            assert_eq!(range.start, cursor);
+            assert!(range.end > range.start);
+            assert!(text.is_char_boundary(range.start) && text.is_char_boundary(range.end));
+            if range.start >= 1 && range.end <= 8 {
+                assert_eq!(
+                    style.background_color,
+                    Some(rgb(theme().editor_selection_bg).into())
+                );
+            }
+            cursor = range.end;
+        }
+        assert_eq!(cursor, text.len());
     }
 }

@@ -2794,6 +2794,7 @@ impl DesktopView {
                 right_label,
                 actions,
                 on_expand_omitted,
+                Some(self.diff_selection_host(cx)),
             )
         } else if loading {
             empty(tr("正在计算差异…", "Computing diff…")).into_any_element()
@@ -2815,12 +2816,10 @@ impl DesktopView {
                 .size_full()
                 .bg(rgb(theme().panel))
                 .child(
-                    self.fullscreen_header_shell()
-                        .child(
-                            self.fullscreen_drag_region()
-                                .child(elide(tr("文件对比", "File Diff")).flex_1().min_w_0()),
-                        )
-                        .child(self.fullscreen_exit_button(cx)),
+                    self.fullscreen_header_shell(cx).child(
+                        self.fullscreen_drag_region()
+                            .child(elide(tr("文件对比", "File Diff")).flex_1().min_w_0()),
+                    ),
                 )
                 .child(empty(tr("对比标签页已关闭", "Diff tab is closed")));
         };
@@ -2849,12 +2848,10 @@ impl DesktopView {
                 .size_full()
                 .bg(rgb(theme().panel))
                 .child(
-                    self.fullscreen_header_shell()
-                        .child(
-                            self.fullscreen_drag_region()
-                                .child(elide(tr("文件对比", "File Diff")).flex_1().min_w_0()),
-                        )
-                        .child(self.fullscreen_exit_button(cx)),
+                    self.fullscreen_header_shell(cx).child(
+                        self.fullscreen_drag_region()
+                            .child(elide(tr("文件对比", "File Diff")).flex_1().min_w_0()),
+                    ),
                 )
                 .child(empty(tr("不支持全屏的标签页类型", "Unsupported tab kind")));
         };
@@ -2901,7 +2898,7 @@ impl DesktopView {
         let undo_enabled = undo_count > 0 && writable && refresh_enabled;
 
         let header = self
-            .fullscreen_header_shell()
+            .fullscreen_header_shell(cx)
             .child(
                 command_button("fs-custom-diff-prev", "↑", false, diff_count > 0)
                     .h(px(23.))
@@ -3055,8 +3052,7 @@ impl DesktopView {
                 },
                 cx,
             ))
-            .child(self.diff_mode_toggle("fs-custom-diff-mode", cx))
-            .child(self.fullscreen_exit_button(cx));
+            .child(self.diff_mode_toggle("fs-custom-diff-mode", cx));
 
         let body = self.render_custom_diff_body(
             tab_id,

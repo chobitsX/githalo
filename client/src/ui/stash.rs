@@ -33,6 +33,10 @@ pub(super) struct StashUi {
 }
 
 impl StashUi {
+    pub(super) fn patch_rc(&self) -> Option<Rc<ParsedPatch>> {
+        self.patch.as_ref().map(|(_, p)| p.clone())
+    }
+
     pub(super) fn rehighlight_patch(&self) -> Option<(Rc<ParsedPatch>, DiffSyntaxJob)> {
         let (_, patch) = self.patch.as_ref()?;
         let job = patch.prepare_rehighlight()?;
@@ -679,13 +683,10 @@ impl DesktopView {
                 .size_full()
                 .bg(rgb(theme().panel))
                 .child(
-                    self.fullscreen_header_shell()
-                        .child(
-                            self.fullscreen_drag_region().child(
-                                elide(tr("Stash 补丁对比", "Stash Diff")).flex_1().min_w_0(),
-                            ),
-                        )
-                        .child(self.fullscreen_exit_button(cx)),
+                    self.fullscreen_header_shell(cx).child(
+                        self.fullscreen_drag_region()
+                            .child(elide(tr("Stash 补丁对比", "Stash Diff")).flex_1().min_w_0()),
+                    ),
                 )
                 .child(empty(tr("未选择 Stash 文件", "No stash file selected")));
         };
@@ -708,7 +709,7 @@ impl DesktopView {
             }
         });
         let header =
-            self.fullscreen_header_shell()
+            self.fullscreen_header_shell(cx)
                 .child(
                     command_button("fs-stash-prev-diff", "↑", false, diff_count > 0)
                         .h(px(23.))
@@ -851,8 +852,7 @@ impl DesktopView {
                     .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
                         v.open_menu(MenuKind::StashActions, e.position(), w, cx)
                     })),
-                )
-                .child(self.fullscreen_exit_button(cx));
+                );
 
         let body = if let Some(error) = &state.error {
             workspace_empty(
@@ -1040,6 +1040,7 @@ impl DesktopView {
             tr("Stash 改动", "Stashed"),
             None,
             on_expand_omitted,
+            Some(self.diff_selection_host(cx)),
         )
     }
 
