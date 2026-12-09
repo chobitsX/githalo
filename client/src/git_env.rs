@@ -165,10 +165,14 @@ pub(crate) fn command_for_path(path: Option<&Path>) -> Command {
     match resolved {
         Some(exe) => {
             let mut cmd = crate::platform::background_command(&exe);
-            prepend_exe_dir_to_path(&mut cmd, &exe);
+            apply_git_path(&mut cmd, exe.parent());
             cmd
         }
-        None => crate::platform::background_command("git"),
+        None => {
+            let mut cmd = crate::platform::background_command("git");
+            apply_git_path(&mut cmd, None);
+            cmd
+        }
     }
 }
 
@@ -252,9 +256,8 @@ pub fn probe_git_executable(raw: &str) -> Result<GitProbeResult, String> {
     let program = resolved.clone().unwrap_or_else(|| PathBuf::from("git"));
 
     let mut cmd = crate::platform::background_command(&program);
-    if !is_system_default {
-        prepend_exe_dir_to_path(&mut cmd, &program);
-    }
+    let prepend_dir = (!is_system_default).then(|| program.parent()).flatten();
+    apply_git_path(&mut cmd, prepend_dir);
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ASKPASS", "")
         .env("SSH_ASKPASS", "")
@@ -461,32 +464,91 @@ fn validate_executable_file(path: &Path, meta: &fs::Metadata) -> Result<(), Stri
     Ok(())
 }
 
-fn prepend_exe_dir_to_path(cmd: &mut Command, exe: &Path) {
-    let Some(dir) = exe.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return;
-    };
-    let existing = std::env::var_os("PATH");
-    let mut paths = Vec::new();
-    paths.push(dir.to_path_buf());
-    if let Some(ref current) = existing {
+static FALLBACK_PATH_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+/// 返回平台常见的补充工具目录（仅探测一次并过滤实际存在的目录），
+/// 解决 macOS / Linux GUI 进程继承精简 `PATH` 导致找不到 `git-lfs` 等子工具的问题。
+fn fallback_path_dirs() -> &'static [PathBuf] {
+    FALLBACK_PATH_DIRS
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let mut candidates: Vec<PathBuf> = [
+                "/opt/homebrew/bin",
+                "/opt/homebrew/sbin",
+                "/usr/local/bin",
+                "/usr/local/sbin",
+                "/opt/local/bin",
+                "/opt/local/sbin",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+
+            #[cfg(all(unix, not(target_os = "macos")))]
+            let mut candidates: Vec<PathBuf> = vec![PathBuf::from("/usr/local/bin")];
+
+            #[cfg(unix)]
+            if let Some(home) = dirs::home_dir() {
+                candidates.push(home.join(".local/bin"));
+            }
+
+            #[cfg(not(unix))]
+            let candidates: Vec<PathBuf> = Vec::new();
+
+            candidates.into_iter().filter(|dir| dir.is_dir()).collect()
+        })
+        .as_slice()
+}
+
+/// 构造子进程 `PATH`：优先前置显式 Git 所在目录，保留现有 `PATH` 顺序，
+/// 并在末尾补充缺失的平台工具目录；若无需变更则返回 `None`。
+fn build_git_path(
+    existing: Option<&OsStr>,
+    prepend_dir: Option<&Path>,
+    fallback_dirs: &[PathBuf],
+) -> Option<OsString> {
+    let prepend = prepend_dir.filter(|p| !p.as_os_str().is_empty());
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut changed = false;
+
+    if let Some(dir) = prepend {
+        paths.push(dir.to_path_buf());
+        changed = true;
+    }
+
+    if let Some(current) = existing {
         for item in std::env::split_paths(current) {
-            if item != dir {
+            if !item.as_os_str().is_empty() && !paths.iter().any(|seen| seen == &item) {
                 paths.push(item);
             }
         }
     }
-    if let Ok(joined) = std::env::join_paths(paths) {
+
+    for dir in fallback_dirs {
+        if !dir.as_os_str().is_empty() && !paths.iter().any(|seen| seen == dir) {
+            paths.push(dir.clone());
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    std::env::join_paths(paths).ok()
+}
+
+fn apply_git_path(cmd: &mut Command, prepend_dir: Option<&Path>) {
+    let existing = std::env::var_os("PATH");
+    if let Some(joined) = build_git_path(existing.as_deref(), prepend_dir, fallback_path_dirs()) {
         cmd.env("PATH", joined);
     }
 }
 
 fn locate_system_git() -> Option<PathBuf> {
     let locator = if cfg!(windows) { "where" } else { "which" };
-    let output = crate::platform::background_command(locator)
-        .arg("git")
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+    let mut cmd = crate::platform::background_command(locator);
+    apply_git_path(&mut cmd, None);
+    let output = cmd.arg("git").stdin(Stdio::null()).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -604,6 +666,51 @@ mod tests {
             res.version_line
                 .to_ascii_lowercase()
                 .contains("git version")
+        );
+    }
+
+    #[test]
+    fn build_git_path_appends_missing_fallbacks_without_overriding_existing_order() {
+        let existing = std::env::join_paths([Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+        let fallbacks = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/local/bin"),
+            PathBuf::from("/usr/bin"),
+        ];
+
+        // 默认系统 Git：保留原 PATH 顺序，仅在末尾追加缺失的平台工具目录（如 Homebrew）。
+        let augmented = build_git_path(Some(&existing), None, &fallbacks).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&augmented).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
+        );
+
+        // 所有补充目录均已存在且无前置目录时返回 None，避免重复覆盖 PATH。
+        assert!(build_git_path(Some(&augmented), None, &fallbacks).is_none());
+
+        // 指定自定义 Git 目录时前置该目录，同时仍保留补充目录。
+        let with_prepend = build_git_path(
+            Some(&existing),
+            Some(Path::new("/custom/git/bin")),
+            &fallbacks,
+        )
+        .unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&with_prepend).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/custom/git/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/local/bin"),
+            ]
         );
     }
 }
