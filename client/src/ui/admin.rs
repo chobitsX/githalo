@@ -3025,6 +3025,11 @@ impl DesktopView {
     }
 
     fn browse_git_path(&mut self, pick_file: bool, cx: &mut Context<Self>) {
+        if self.path_prompt_open {
+            return;
+        }
+        self.path_prompt_open = true;
+        self.suppress_activation_reload(Duration::from_secs(2));
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: pick_file,
             directories: !pick_file,
@@ -3039,19 +3044,20 @@ impl DesktopView {
             ),
         });
         cx.spawn(async move |view, cx| {
-            let Ok(Ok(Some(paths))) = prompt.await else {
-                return;
-            };
-            let Some(picked) = paths.into_iter().next() else {
-                return;
-            };
+            let result = prompt.await;
             let _ = view.update(cx, |view, cx| {
-                if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut view.overlay {
+                view.path_prompt_open = false;
+                view.suppress_activation_reload(Duration::from_millis(1500));
+                if let Ok(Ok(Some(paths))) = result
+                    && let Some(picked) = paths.into_iter().next()
+                    && let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut view.overlay
+                {
                     let text = picked.to_string_lossy().into_owned();
                     d.path_input
                         .update(cx, |field, cx| field.set_text(text, cx));
                     view.schedule_git_path_dialog_probe(0, cx);
                 }
+                cx.notify();
             });
         })
         .detach();

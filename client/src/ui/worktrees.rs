@@ -2,6 +2,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use githalo::git;
 use githalo::i18n::{is_zh, tr};
@@ -937,6 +938,7 @@ impl DesktopView {
             return;
         }
         self.path_prompt_open = true;
+        self.suppress_activation_reload(Duration::from_secs(2));
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -947,6 +949,7 @@ impl DesktopView {
             let result = prompt.await;
             let _ = view.update(cx, |view, cx| {
                 view.path_prompt_open = false;
+                view.suppress_activation_reload(Duration::from_millis(1500));
                 if let Ok(Ok(Some(paths))) = result
                     && let Some(picked) = paths.into_iter().next()
                     && let Some(Overlay::Dialog(Dialog::CreateWorktree(form))) = &mut view.overlay

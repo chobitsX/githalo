@@ -381,7 +381,24 @@ pub struct DesktopView {
     pub(super) skipped_update_version: String,
     app_update: updater_ui::AppUpdateState,
     last_activation_reload: Option<Instant>,
+    suppress_activation_reload_until: Option<Instant>,
     last_handled_conflict_seq: u64,
+}
+
+fn should_reload_on_window_activation(
+    now: Instant,
+    last_reload: Option<Instant>,
+    suppress_until: Option<Instant>,
+    path_prompt_open: bool,
+    popup_menu_visible: bool,
+) -> bool {
+    if path_prompt_open || popup_menu_visible {
+        return false;
+    }
+    if suppress_until.is_some_and(|until| now < until) {
+        return false;
+    }
+    last_reload.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(3))
 }
 
 fn theme_mode_from_appearance(appearance: WindowAppearance) -> ThemeMode {
@@ -478,11 +495,15 @@ impl DesktopView {
         cx.observe_window_activation(window, |view, window, cx| {
             let active = window.is_window_active();
             view.window_active = active;
-            if active && !view.path_prompt_open {
+            if active {
                 let now = Instant::now();
-                let should_reload = view
-                    .last_activation_reload
-                    .is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(3));
+                let should_reload = should_reload_on_window_activation(
+                    now,
+                    view.last_activation_reload,
+                    view.suppress_activation_reload_until,
+                    view.path_prompt_open,
+                    view.popup_menu_visible,
+                );
                 if should_reload {
                     view.last_activation_reload = Some(now);
                     view.dispatch(Action::RefreshActive, cx);
@@ -642,12 +663,21 @@ impl DesktopView {
             skipped_update_version: prefs.skipped_update_version,
             app_update: updater_ui::AppUpdateState::Idle,
             last_activation_reload: Some(Instant::now()),
+            suppress_activation_reload_until: None,
             last_handled_conflict_seq: 0,
         };
         view.refresh_app_menus(cx);
         view.schedule_auto_update_check(cx);
         view.restart_auto_fetch_loop(cx);
         view
+    }
+
+    pub(super) fn suppress_activation_reload(&mut self, duration: Duration) {
+        let until = Instant::now() + duration;
+        self.suppress_activation_reload_until = Some(
+            self.suppress_activation_reload_until
+                .map_or(until, |prev| prev.max(until)),
+        );
     }
 
     pub(super) fn set_hovered_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
@@ -3498,7 +3528,9 @@ fn format_remote_action_tip(
 
 #[cfg(test)]
 mod tests {
-    use super::format_sync_badge_count;
+    use std::time::{Duration, Instant};
+
+    use super::{format_sync_badge_count, should_reload_on_window_activation};
 
     #[test]
     fn sync_badge_hides_zero_and_caps_large_counts() {
@@ -3506,5 +3538,54 @@ mod tests {
         assert_eq!(format_sync_badge_count(1).as_deref(), Some("1"));
         assert_eq!(format_sync_badge_count(999).as_deref(), Some("999"));
         assert_eq!(format_sync_badge_count(1000).as_deref(), Some("999+"));
+    }
+
+    #[test]
+    fn window_activation_reload_respects_suppression_and_cooldown() {
+        let base = Instant::now();
+        let after_cooldown = base + Duration::from_secs(5);
+
+        assert!(!should_reload_on_window_activation(
+            after_cooldown,
+            Some(base),
+            None,
+            true,
+            false,
+        ));
+        assert!(!should_reload_on_window_activation(
+            after_cooldown,
+            Some(base),
+            None,
+            false,
+            true,
+        ));
+        assert!(!should_reload_on_window_activation(
+            after_cooldown,
+            Some(base),
+            Some(after_cooldown + Duration::from_millis(500)),
+            false,
+            false,
+        ));
+        assert!(!should_reload_on_window_activation(
+            base + Duration::from_secs(2),
+            Some(base),
+            None,
+            false,
+            false,
+        ));
+        assert!(should_reload_on_window_activation(
+            after_cooldown,
+            Some(base),
+            Some(after_cooldown - Duration::from_millis(1)),
+            false,
+            false,
+        ));
+        assert!(should_reload_on_window_activation(
+            after_cooldown,
+            None,
+            None,
+            false,
+            false,
+        ));
     }
 }

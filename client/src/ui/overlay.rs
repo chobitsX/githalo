@@ -3,6 +3,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use githalo::branch_ops::BranchSnapshot;
 use githalo::history_ops::RevertStatus;
@@ -300,6 +301,20 @@ fn compute_popup_menu_bounds(
     Bounds::new(point(x, y), size(win_w, win_h))
 }
 
+fn menu_fits_in_parent_window(
+    parent_origin: Point<Pixels>,
+    parent_viewport: Size<Pixels>,
+    popup_bounds: Bounds<Pixels>,
+) -> bool {
+    let margin = px(4.);
+    let local_x = popup_bounds.origin.x - parent_origin.x;
+    let local_y = popup_bounds.origin.y - parent_origin.y;
+    local_x >= margin
+        && local_y >= margin
+        && local_x + popup_bounds.size.width <= parent_viewport.width - margin
+        && local_y + popup_bounds.size.height <= parent_viewport.height - margin
+}
+
 /// Low-level AppKit helpers for `WindowKind::PopUp` on macOS:
 /// - Disables macOS's ~180 ms `NSWindowAnimationBehaviorUtilityWindow` fade-out ghosting.
 /// - Allows instant `orderOut:` hiding and single-window `setFrame:display:` + `makeKeyAndOrderFront:`
@@ -364,6 +379,18 @@ mod mac_popup {
         unsafe { f(obj, s) }
     }
 
+    unsafe fn msg_usize(obj: Id, s: Sel) -> usize {
+        let f: unsafe extern "C" fn(Id, Sel) -> usize =
+            unsafe { transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s) }
+    }
+
+    unsafe fn msg_id_usize(obj: Id, s: Sel, arg: usize) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+            unsafe { transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, arg) }
+    }
+
     unsafe fn msg_void_isize(obj: Id, s: Sel, arg: isize) {
         let f: unsafe extern "C" fn(Id, Sel, isize) =
             unsafe { transmute(objc_msgSend as *const ()) };
@@ -372,6 +399,12 @@ mod mac_popup {
 
     unsafe fn msg_void_id(obj: Id, s: Sel, arg: Id) {
         let f: unsafe extern "C" fn(Id, Sel, Id) = unsafe { transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, arg) }
+    }
+
+    unsafe fn msg_void_point(obj: Id, s: Sel, arg: NSPoint) {
+        let f: unsafe extern "C" fn(Id, Sel, NSPoint) =
+            unsafe { transmute(objc_msgSend as *const ()) };
         unsafe { f(obj, s, arg) }
     }
 
@@ -420,20 +453,32 @@ mod mac_popup {
             if app.is_null() {
                 return None;
             }
-            let win = msg_id(app, sel(b"keyWindow\0"));
-            if win.is_null() {
+            let key_win = msg_id(app, sel(b"keyWindow\0"));
+            if !key_win.is_null() && msg_isize(key_win, sel(b"level\0")) == NS_POPUP_WINDOW_LEVEL {
+                msg_void_isize(
+                    key_win,
+                    sel(b"setAnimationBehavior:\0"),
+                    NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
+                );
+                return Some(key_win as usize);
+            }
+            let windows = msg_id(app, sel(b"windows\0"));
+            if windows.is_null() {
                 return None;
             }
-            let level = msg_isize(win, sel(b"level\0"));
-            if level != NS_POPUP_WINDOW_LEVEL {
-                return None;
+            let count = msg_usize(windows, sel(b"count\0"));
+            for i in (0..count).rev() {
+                let win = msg_id_usize(windows, sel(b"objectAtIndex:\0"), i);
+                if !win.is_null() && msg_isize(win, sel(b"level\0")) == NS_POPUP_WINDOW_LEVEL {
+                    msg_void_isize(
+                        win,
+                        sel(b"setAnimationBehavior:\0"),
+                        NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
+                    );
+                    return Some(win as usize);
+                }
             }
-            msg_void_isize(
-                win,
-                sel(b"setAnimationBehavior:\0"),
-                NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
-            );
-            Some(win as usize)
+            None
         }
     }
 
@@ -502,7 +547,12 @@ mod mac_popup {
                 sel(b"setAnimationBehavior:\0"),
                 NS_WINDOW_ANIMATION_BEHAVIOR_NONE,
             );
-            msg_void_rect_bool(win, sel(b"setFrame:display:\0"), rect, 0);
+            let cur_frame = msg_rect(win, sel(b"frame\0"));
+            if (cur_frame.size.width - w).abs() < 0.5 && (cur_frame.size.height - h).abs() < 0.5 {
+                msg_void_point(win, sel(b"setFrameOrigin:\0"), NSPoint { x, y });
+            } else {
+                msg_void_rect_bool(win, sel(b"setFrame:display:\0"), rect, 0);
+            }
             msg_void_id(win, sel(b"makeKeyAndOrderFront:\0"), std::ptr::null_mut());
         }
     }
@@ -575,6 +625,9 @@ impl PopupMenuWindow {
                 if let Some(parent) = parent_weak.upgrade() {
                     let ns_to_hide = parent.update(cx, |view, cx| {
                         if view.popup_menu_seq == expected_seq {
+                            if view.popup_menu_visible {
+                                view.suppress_activation_reload(Duration::from_millis(1500));
+                            }
                             view.popup_menu_visible = false;
                             cx.notify();
                             view.popup_ns_window
@@ -602,6 +655,9 @@ impl PopupMenuWindow {
                                 .as_ref()
                                 .is_some_and(|h| gpui::AnyWindowHandle::from(*h) == this_handle)
                         {
+                            if view.popup_menu_visible {
+                                view.suppress_activation_reload(Duration::from_millis(1500));
+                            }
                             view.popup_menu = None;
                             view.popup_menu_visible = false;
                             cx.notify();
@@ -654,6 +710,9 @@ impl DesktopView {
     /// Hide the currently visible popup menu immediately (reusing the native panel on macOS for
     /// instant zero-ghosting re-opening).
     pub(super) fn close_popup_menu(&mut self, cx: &mut Context<Self>) {
+        if self.popup_menu_visible {
+            self.suppress_activation_reload(Duration::from_millis(1500));
+        }
         self.popup_menu_seq = self.popup_menu_seq.wrapping_add(1);
         self.popup_menu_visible = false;
 
@@ -759,6 +818,33 @@ impl DesktopView {
         self.remember_focus(window, cx);
         if matches!(self.overlay, Some(Overlay::Menu { .. })) {
             self.overlay = None;
+            cx.notify();
+        }
+
+        let menu_size = self.measure_menu_size(&kind, cx);
+        let parent_bounds = window.bounds();
+        let viewport = window.viewport_size();
+        let display = window.display(cx);
+        let display_id = display.as_ref().map(|d| d.id());
+        let display_visible = display
+            .as_ref()
+            .map(|d| d.visible_bounds())
+            .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))));
+        let popup_bounds =
+            compute_popup_menu_bounds(parent_bounds.origin, anchor, menu_size, display_visible);
+
+        if menu_fits_in_parent_window(parent_bounds.origin, viewport, popup_bounds) {
+            if self.popup_menu_visible {
+                self.close_popup_menu(cx);
+            }
+            let local_anchor = popup_bounds.origin - parent_bounds.origin;
+            self.overlay = Some(Overlay::Menu {
+                kind,
+                anchor: local_anchor,
+            });
+            self.overlay_focus.focus(window, cx);
+            cx.notify();
+            return;
         }
 
         // Immediately hide any previously visible popup with zero fade-out before opening/moving.
@@ -768,17 +854,6 @@ impl DesktopView {
         }
         #[cfg(not(target_os = "macos"))]
         self.close_popup_menu(cx);
-
-        let menu_size = self.measure_menu_size(&kind, cx);
-        let parent_bounds = window.bounds();
-        let display = window.display(cx);
-        let display_id = display.as_ref().map(|d| d.id());
-        let display_visible = display
-            .as_ref()
-            .map(|d| d.visible_bounds())
-            .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))));
-        let popup_bounds =
-            compute_popup_menu_bounds(parent_bounds.origin, anchor, menu_size, display_visible);
 
         let seq = self.popup_menu_seq.wrapping_add(1);
         self.popup_menu_seq = seq;
@@ -829,7 +904,20 @@ impl DesktopView {
                 });
             }
 
-            let _ = existing_handle;
+            if let Some(stale) = existing_handle {
+                parent_entity.update(cx, |view, _| {
+                    if view.popup_menu == Some(stale) {
+                        view.popup_menu = None;
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        view.popup_ns_window = None;
+                    }
+                });
+                let _ = stale.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
             let popup_kind = kind.clone();
             let opened = cx.open_window(
                 WindowOptions {
@@ -1058,11 +1146,26 @@ impl DesktopView {
         if self.path_prompt_open {
             return;
         }
-        if self.overlay.is_some() {
+        let had_overlay_or_popup = self.overlay.is_some() || self.popup_menu_visible;
+        if had_overlay_or_popup {
             self.close_overlay(window, cx);
         }
         self.path_prompt_open = true;
+        self.suppress_activation_reload(Duration::from_secs(2));
         self.notice = None;
+        if had_overlay_or_popup {
+            let weak = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    view.launch_path_prompt(operation, cx);
+                });
+            });
+        } else {
+            self.launch_path_prompt(operation, cx);
+        }
+    }
+
+    fn launch_path_prompt(&mut self, operation: PathOperation, cx: &mut Context<Self>) {
         let prompt = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1083,6 +1186,7 @@ impl DesktopView {
             let result = prompt.await;
             let _ = view.update(cx, |view, cx| {
                 view.path_prompt_open = false;
+                view.suppress_activation_reload(Duration::from_millis(1500));
                 match result {
                     Ok(Ok(Some(paths))) => match operation {
                         PathOperation::Add(group) if !paths.is_empty() => {
@@ -1177,16 +1281,28 @@ impl DesktopView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let backdrop = div().absolute().inset_0().occlude().on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|view, _, window, cx| {
-                view.close_overlay(window, cx);
-                cx.stop_propagation();
-            }),
-        );
+        let backdrop = div()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    cx.stop_propagation();
+                }),
+            );
         let overlay = match self.overlay.as_ref()? {
             Overlay::Menu { kind, anchor } => {
                 let items = self.menu_items(kind, cx);
+                let scale = (self.ui_scale as f32 / 100.0).max(1.0);
                 div()
                     .absolute()
                     .inset_0()
@@ -1202,14 +1318,14 @@ impl DesktopView {
                                     .track_focus(&self.overlay_focus)
                                     .tab_group()
                                     .occlude()
-                                    .w(px(menu_width_px(kind)))
+                                    .w(px(menu_width_px(kind) * scale))
                                     .max_h(window.viewport_size().height - px(24.))
                                     .overflow_y_scroll()
                                     .p(px(4.))
                                     .bg(rgb(theme().popup))
                                     .border_1()
-                                    .border_color(rgb(theme().border))
-                                    .rounded(px(7.))
+                                    .border_color(rgb(theme().border_strong))
+                                    .rounded(px(8.))
                                     .shadow(popup_shadow())
                                     .children(items),
                             ),
@@ -2826,5 +2942,68 @@ mod tests {
         );
         assert!(bottom_edge.origin.y >= px(33.));
         assert!(bottom_edge.origin.y + bottom_edge.size.height <= px(1072.));
+    }
+
+    #[test]
+    fn menu_fits_in_parent_window_prefers_in_window_for_interior_and_maximized_menus() {
+        let display = Bounds::new(point(px(0.), px(25.)), size(px(1920.), px(1055.)));
+        let parent_origin = point(px(100.), px(60.));
+        let parent_viewport = size(px(1200.), px(800.));
+
+        // `+` button in the sidebar toolbar: completely inside main window -> in-window overlay.
+        let add_menu = compute_popup_menu_bounds(
+            parent_origin,
+            point(px(64.), px(96.)),
+            size(px(242.), px(140.)),
+            display,
+        );
+        assert!(menu_fits_in_parent_window(
+            parent_origin,
+            parent_viewport,
+            add_menu
+        ));
+
+        // Middle of the main window: also fits inside -> in-window overlay.
+        let center_menu = compute_popup_menu_bounds(
+            parent_origin,
+            point(px(520.), px(320.)),
+            size(px(280.), px(260.)),
+            display,
+        );
+        assert!(menu_fits_in_parent_window(
+            parent_origin,
+            parent_viewport,
+            center_menu
+        ));
+
+        // Maximized window near the screen right edge: `compute_popup_menu_bounds` flips left,
+        // keeping the menu inside the maximized window -> in-window overlay.
+        let max_origin = point(px(0.), px(25.));
+        let max_viewport = size(px(1920.), px(1055.));
+        let flipped_inside = compute_popup_menu_bounds(
+            max_origin,
+            point(px(1840.), px(200.)),
+            size(px(308.), px(300.)),
+            display,
+        );
+        assert!(menu_fits_in_parent_window(
+            max_origin,
+            max_viewport,
+            flipped_inside
+        ));
+
+        // Small window near the right edge: menu extends beyond the main window onto the desktop
+        // -> native floating PopUp window.
+        let overflowing = compute_popup_menu_bounds(
+            parent_origin,
+            point(px(1120.), px(400.)),
+            size(px(308.), px(320.)),
+            display,
+        );
+        assert!(!menu_fits_in_parent_window(
+            parent_origin,
+            parent_viewport,
+            overflowing
+        ));
     }
 }
