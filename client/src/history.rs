@@ -1716,8 +1716,8 @@ fn run_no_index_diff(
         cmd.arg("--ignore-all-space");
     }
     cmd.arg("--")
-        .arg(crate::platform::git_path(left))
-        .arg(crate::platform::git_path(right))
+        .arg(crate::platform::git_path_for(root, left))
+        .arg(crate::platform::git_path_for(root, right))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let limit = if options.full_context {

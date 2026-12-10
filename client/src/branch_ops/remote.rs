@@ -1410,21 +1410,29 @@ fn pin_endpoint(command: &mut Command, preview: &RemotePreview, endpoint: &Remot
 
 fn command_config(command: &mut Command, entries: &[(&OsStr, &OsStr)]) {
     command.env("GIT_CONFIG_COUNT", entries.len().to_string());
+    let mut extra_vars = Vec::with_capacity(entries.len() * 2);
     for (index, (key, value)) in entries.iter().enumerate() {
-        command.env(format!("GIT_CONFIG_KEY_{index}"), key);
-        command.env(format!("GIT_CONFIG_VALUE_{index}"), value);
+        let key_var = format!("GIT_CONFIG_KEY_{index}");
+        let val_var = format!("GIT_CONFIG_VALUE_{index}");
+        command.env(&key_var, key);
+        command.env(&val_var, value);
+        extra_vars.push(key_var);
+        extra_vars.push(val_var);
     }
+    crate::wsl::append_wslenv(command, &extra_vars);
 }
 
 fn use_stored_history(command: &mut Command) {
     // Local replacement refs and grafts can make diverged commits appear
     // related. Fast-forward checks must use the parents stored in the objects.
+    let null_device = if cfg!(windows) && !crate::wsl::is_wsl_command(command) {
+        "NUL"
+    } else {
+        "/dev/null"
+    };
     command
         .env("GIT_NO_REPLACE_OBJECTS", "1")
-        .env(
-            "GIT_GRAFT_FILE",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
+        .env("GIT_GRAFT_FILE", null_device)
         .args(["-c", "advice.graftFileDeprecated=false"]);
 }
 

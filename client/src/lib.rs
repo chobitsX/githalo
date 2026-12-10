@@ -26,3 +26,4 @@ pub mod theme;
 pub mod updater;
 pub mod workspace;
 pub mod worktree;
+pub mod wsl;

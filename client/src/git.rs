@@ -237,7 +237,7 @@ pub struct FetchAllOutcome {
 /// Resolve a selected directory to the canonical root of its Git worktree.
 pub fn discover(path: &Path) -> Result<PathBuf, String> {
     let path = canonicalize(path)?;
-    worktree_root(&mut git_command(&path))
+    worktree_root(&path, &mut git_command(&path))
         .map_err(|reason| crate::platform::root_error(&path, reason))
 }
 
@@ -298,7 +298,7 @@ pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String
     let mut command = read_command(root);
     command
         .arg("--work-tree")
-        .arg(root)
+        .arg(crate::platform::git_path(root))
         .args([
             "status",
             "--porcelain=v1",
@@ -452,12 +452,21 @@ fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
             "无法访问 Git 工作树",
         )?;
         if let Some(lines) = split_exact_lines::<3>(&output) {
-            let actual_root = canonicalize(&PathBuf::from(os_string(lines[0])?))?;
+            let actual_root = canonicalize(&crate::platform::resolve_git_output_path(
+                root,
+                &os_string(lines[0])?,
+            ))?;
             if actual_root != root {
                 return Err(format!("工作树根目录已变更为 {}", actual_root.display()));
             }
-            let common_dir = canonicalize(&PathBuf::from(os_string(lines[1])?))?;
-            let git_dir = canonicalize(&PathBuf::from(os_string(lines[2])?))?;
+            let common_dir = canonicalize(&crate::platform::resolve_git_output_path(
+                root,
+                &os_string(lines[1])?,
+            ))?;
+            let git_dir = canonicalize(&crate::platform::resolve_git_output_path(
+                root,
+                &os_string(lines[2])?,
+            ))?;
             return Ok(ResolvedRepoDirs {
                 git_dir,
                 common_dir,
@@ -467,14 +476,20 @@ fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
 
     // Fallback for exotic paths containing newline characters.
     verify_root(root)?;
-    let common_dir = canonical_path(&checked(
-        read_command(root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
-        "无法读取 Git 公共目录",
-    )?)?;
-    let git_dir = canonical_path(&checked(
-        read_command(root).args(["rev-parse", "--absolute-git-dir"]),
-        "无法读取工作树的 Git 目录",
-    )?)?;
+    let common_dir = canonical_path_for(
+        root,
+        &checked(
+            read_command(root).args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+            "无法读取 Git 公共目录",
+        )?,
+    )?;
+    let git_dir = canonical_path_for(
+        root,
+        &checked(
+            read_command(root).args(["rev-parse", "--absolute-git-dir"]),
+            "无法读取工作树的 Git 目录",
+        )?,
+    )?;
     Ok(ResolvedRepoDirs {
         git_dir,
         common_dir,
@@ -800,7 +815,9 @@ pub(crate) fn worktree_command(root: &Path, git_dir: &Path) -> Command {
 fn git_command(path: &Path) -> Command {
     let mut command = crate::git_env::command_for_path(Some(path));
     #[cfg(windows)]
-    command.args(["-c", "core.longpaths=true"]);
+    if !crate::wsl::is_wsl_path(path) {
+        command.args(["-c", "core.longpaths=true"]);
+    }
     for variable in [
         "GIT_ALTERNATE_OBJECT_DIRECTORIES",
         "GIT_ATTR_SOURCE",
@@ -848,12 +865,12 @@ fn git_command(path: &Path) -> Command {
     command
 }
 
-fn worktree_root(command: &mut Command) -> Result<PathBuf, String> {
+fn worktree_root(context_path: &Path, command: &mut Command) -> Result<PathBuf, String> {
     let output = checked(
         command.args(["rev-parse", "--show-toplevel"]),
         "无法访问 Git 工作树",
     )?;
-    canonical_path(&output)
+    canonical_path_for(context_path, &output)
 }
 
 pub(crate) fn verify_root(root: &Path) -> Result<(), String> {
@@ -894,12 +911,20 @@ pub(crate) fn worktree_and_common(root: &Path) -> Result<(WorktreeIdentity, Path
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
         };
-        fs::File::options()
+        let handle_id = fs::File::options()
             .access_mode(FILE_READ_ATTRIBUTES)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(&resolved.git_dir)
-            .and_then(|file| crate::platform::file_id(&file))
-            .map_err(|e| format!("无法辨识 Git 目录（{e}）"))?
+            .and_then(|file| crate::platform::file_id(&file));
+        match handle_id {
+            Ok(id) => id,
+            // 部分 Windows WSL2 9P 驱动版本可能不支持目录句柄 GetFileInformationByHandle，
+            // 安全降级为规范化路径的稳定 64 位指纹，避免阻塞仓库打开。
+            Err(_) if crate::wsl::is_wsl_path(&resolved.git_dir) => {
+                (0, stable_path_fingerprint(&resolved.git_dir))
+            }
+            Err(e) => return Err(format!("无法辨识 Git 目录（{e}）")),
+        }
     };
     Ok((
         WorktreeIdentity {
@@ -911,9 +936,20 @@ pub(crate) fn worktree_and_common(root: &Path) -> Result<(WorktreeIdentity, Path
     ))
 }
 
-pub(crate) fn canonical_path(output: &[u8]) -> Result<PathBuf, String> {
-    let path = PathBuf::from(os_string(line_content(output)?)?);
+pub(crate) fn canonical_path_for(context_path: &Path, output: &[u8]) -> Result<PathBuf, String> {
+    let raw = os_string(line_content(output)?)?;
+    let path = crate::platform::resolve_git_output_path(context_path, &raw);
     canonicalize(&path)
+}
+
+#[cfg(windows)]
+fn stable_path_fingerprint(path: &Path) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in path.as_os_str().as_encoded_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn canonicalize(path: &Path) -> Result<PathBuf, String> {

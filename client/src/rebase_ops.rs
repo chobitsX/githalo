@@ -950,7 +950,8 @@ fn attach_rebase_editor(checkout: &Checkout, cmd: &mut Command) {
         .join(MSG_DIR_NAME)
         .join("editor.sh");
     if editor.is_file() {
-        cmd.env("GIT_EDITOR", shell_quote(&editor));
+        // 显式通过 `sh` 启动脚本，兼容 Windows 下向 WSL2 9P 写入脚本默认无 POSIX +x 权限位的场景。
+        cmd.env("GIT_EDITOR", format!("sh {}", shell_quote(&editor)));
     }
 }
 

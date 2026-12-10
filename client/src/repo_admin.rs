@@ -162,8 +162,8 @@ pub fn clone_repository(
         cmd.args(["--branch", branch]);
     }
     cmd.arg("--")
-        .arg(crate::platform::git_location(url))
-        .arg(crate::platform::git_path(destination));
+        .arg(crate::platform::git_location_for(destination, url))
+        .arg(crate::platform::git_path_for(destination, destination));
     let output = run(&mut cmd)?;
     if !output.status.success() {
         return Err(crate::platform::root_error(
@@ -247,7 +247,7 @@ pub fn add_remote(target: &WorktreeTarget, name: &str, url: &str) -> Result<(), 
     let output = run(checkout
         .command()
         .args(["remote", "add", "--", name])
-        .arg(crate::platform::git_location(url)))?;
+        .arg(crate::platform::git_location_for(&target.root, url)))?;
     if !output.status.success() {
         return Err(operation_failure("添加远端失败", &output));
     }
@@ -270,7 +270,7 @@ pub fn set_remote_url(
     let output = run(checkout
         .command()
         .args(["remote", "set-url", "--", name])
-        .arg(crate::platform::git_location(fetch_url)))?;
+        .arg(crate::platform::git_location_for(&target.root, fetch_url)))?;
     if !output.status.success() {
         return Err(operation_failure("更新远端地址失败", &output));
     }
@@ -281,7 +281,7 @@ pub fn set_remote_url(
         let output = run(checkout
             .command()
             .args(["remote", "set-url", "--push", "--", name])
-            .arg(crate::platform::git_location(push)))?;
+            .arg(crate::platform::git_location_for(&target.root, push)))?;
         if !output.status.success() {
             return Err(operation_failure("更新远端推送地址失败", &output));
         }
@@ -312,7 +312,7 @@ pub fn list_worktrees(target: &WorktreeTarget) -> Result<Vec<LinkedWorktreeInfo>
             .args(["worktree", "list", "--porcelain", "-z"]),
         "无法读取工作树列表",
     )?;
-    parse_worktrees_porcelain(&data)
+    parse_worktrees_porcelain(&target.root, &data)
 }
 
 /// Create a new linked Git worktree at `path`.
@@ -340,7 +340,7 @@ pub fn add_worktree(
         cmd.args(["-b", branch]);
     }
     cmd.arg("--")
-        .arg(crate::platform::git_path(path))
+        .arg(crate::platform::git_path_for(&target.root, path))
         .arg(target_ref);
     let output = run(&mut cmd)?;
     if !output.status.success() {
@@ -361,7 +361,8 @@ pub fn lock_worktree(
     if let Some(reason) = reason.map(str::trim).filter(|r| !r.is_empty()) {
         cmd.args(["--reason", reason]);
     }
-    cmd.arg("--").arg(crate::platform::git_path(worktree_path));
+    cmd.arg("--")
+        .arg(crate::platform::git_path_for(&target.root, worktree_path));
     let output = run(&mut cmd)?;
     if !output.status.success() {
         return Err(operation_failure("锁定工作树失败", &output));
@@ -375,7 +376,7 @@ pub fn unlock_worktree(target: &WorktreeTarget, worktree_path: &Path) -> Result<
     let output = run(checkout
         .command()
         .args(["worktree", "unlock", "--"])
-        .arg(crate::platform::git_path(worktree_path)))?;
+        .arg(crate::platform::git_path_for(&target.root, worktree_path)))?;
     if !output.status.success() {
         return Err(operation_failure("解锁工作树失败", &output));
     }
@@ -404,7 +405,8 @@ pub fn remove_worktree(
     if force {
         cmd.arg("--force");
     }
-    cmd.arg("--").arg(crate::platform::git_path(worktree_path));
+    cmd.arg("--")
+        .arg(crate::platform::git_path_for(&target.root, worktree_path));
     let output = run(&mut cmd)?;
     if !output.status.success() {
         return Err(operation_failure("删除关联工作树失败", &output));
@@ -970,7 +972,10 @@ pub fn prune_worktrees(target: &WorktreeTarget) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_worktrees_porcelain(data: &[u8]) -> Result<Vec<LinkedWorktreeInfo>, String> {
+fn parse_worktrees_porcelain(
+    context_root: &Path,
+    data: &[u8],
+) -> Result<Vec<LinkedWorktreeInfo>, String> {
     let mut result = Vec::new();
     let mut current: Option<LinkedWorktreeInfo> = None;
 
@@ -985,7 +990,8 @@ fn parse_worktrees_porcelain(data: &[u8]) -> Result<Vec<LinkedWorktreeInfo>, Str
             if let Some(item) = current.take() {
                 result.push(item);
             }
-            let path = PathBuf::from(os_string(raw_path)?);
+            let raw = os_string(raw_path)?;
+            let path = crate::platform::resolve_git_output_path(context_root, &raw);
             let canonical = path.canonicalize().unwrap_or(path);
             current = Some(LinkedWorktreeInfo {
                 path: canonical,
@@ -1194,7 +1200,9 @@ fn is_explicit_local_url(url: &str) -> bool {
 fn bare_git_command(allow_file_protocol: bool, target_path: Option<&Path>) -> Command {
     let mut cmd = crate::git_env::command_for_path(target_path);
     #[cfg(windows)]
-    cmd.args(["-c", "core.longpaths=true"]);
+    if !target_path.is_some_and(crate::wsl::is_wsl_path) {
+        cmd.args(["-c", "core.longpaths=true"]);
+    }
     for variable in [
         "GIT_DIR",
         "GIT_WORK_TREE",

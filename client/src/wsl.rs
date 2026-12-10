@@ -1,0 +1,697 @@
+//! Windows WSL2 路径解析、双向路径映射与 `wsl.exe` 命令桥接。
+//!
+//! - 所有路径识别与映射均为纯内存词法操作，零磁盘 I/O、零子进程，对非 WSL 仓库热路径零开销。
+//! - 逻辑本身与宿主机操作系统解耦，可在 macOS / Linux / Windows 上运行完整单元测试。
+
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// WSL2 UNC 主机前缀风格（保留用户或系统规范化后的前缀，避免无谓变更）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WslUncHost {
+    /// Windows 11 及新版 WSL 默认：`\\wsl.localhost\<distro>\...`
+    WslLocalhost,
+    /// Windows 10 及兼容路径：`\\wsl$\<distro>\...`
+    WslDollar,
+}
+
+impl WslUncHost {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WslLocalhost => "wsl.localhost",
+            Self::WslDollar => "wsl$",
+        }
+    }
+}
+
+/// 解析自 Windows WSL2 UNC 路径的结构化目标。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WslPath {
+    pub host: WslUncHost,
+    pub distro: String,
+    /// 对应 WSL 发行版内的 POSIX 绝对路径（始终以 `/` 开头，根目录为 `"/"`）。
+    pub linux_path: String,
+}
+
+impl WslPath {
+    /// 将该 WSL 发行版内的某个 POSIX 绝对路径映射回 Windows UNC 路径（沿用当前 `host` 风格）。
+    pub fn to_windows_unc(&self, linux_abs_path: &str) -> PathBuf {
+        let normalized = normalize_linux_path(linux_abs_path);
+        let prefix = format!(r"\\{}\{}", self.host.as_str(), self.distro);
+        if normalized == "/" {
+            PathBuf::from(format!(r"{prefix}\"))
+        } else {
+            let suffix = normalized.trim_start_matches('/').replace('/', r"\");
+            PathBuf::from(format!(r"{prefix}\{suffix}"))
+        }
+    }
+}
+
+/// GitHalo 需要透传至 WSL Linux 侧的固定环境变量白名单（均附带 `/u` 标志：仅 Win32 → WSL 单向传递）。
+const BASE_WSLENV_VARS: &[&str] = &[
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_NO_LAZY_FETCH",
+    "GIT_OPTIONAL_LOCKS",
+    "GIT_TERMINAL_PROMPT",
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "SSH_ASKPASS_REQUIRE",
+    "GIT_SSH_COMMAND",
+    "LC_ALL",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_ATTR_SOURCE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+    "GIT_CONFIG_COUNT",
+    "GITHALO_ORIGINAL_HOOKS",
+    "GITHALO_COMMIT_REF",
+    "GITHALO_COMMIT_BRANCH",
+    "GITHALO_COMMIT_OLD",
+    "GITHALO_COMMIT_PARENT",
+    "GITHALO_COMMIT_TREE",
+    "GITHALO_POST_INDEX",
+    "GITHALO_COMMIT_PREPARED",
+    "GITHALO_COMMIT_RECEIPT",
+    "GITHALO_REF_TRANSACTION",
+];
+
+/// 解析路径是否为 Windows WSL2 UNC 路径。
+///
+/// 兼容全部常见形态（主机名大小写不敏感）：
+/// - `\\wsl.localhost\<distro>\...`
+/// - `\\wsl$\<distro>\...`
+/// - `\\?\UNC\wsl.localhost\<distro>\...`
+/// - `\\?\UNC\wsl$\<distro>\...`
+/// - `//wsl.localhost/<distro>/...`
+/// - `//wsl$/<distro>/...`
+pub fn parse_wsl_path(path: &Path) -> Option<WslPath> {
+    parse_wsl_path_str(path.to_str()?)
+}
+
+/// 从字符串解析 WSL2 UNC 路径。
+pub fn parse_wsl_path_str(raw: &str) -> Option<WslPath> {
+    let trimmed = raw.trim();
+    let rest = strip_prefix_ignore_ascii_case(trimmed, r"\\?\UNC\")
+        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, r"//?/UNC/"))
+        .or_else(|| trimmed.strip_prefix(r"\\"))
+        .or_else(|| trimmed.strip_prefix("//"))?;
+
+    let mut segments = rest.split(['\\', '/']);
+    let host_raw = segments.next()?;
+    let host = if host_raw.eq_ignore_ascii_case("wsl.localhost") {
+        WslUncHost::WslLocalhost
+    } else if host_raw.eq_ignore_ascii_case("wsl$") {
+        WslUncHost::WslDollar
+    } else {
+        return None;
+    };
+
+    let distro = segments.next()?.trim();
+    if distro.is_empty() || distro == "." || distro == ".." {
+        return None;
+    }
+
+    let mut linux = String::new();
+    for seg in segments {
+        if seg.is_empty() {
+            continue;
+        }
+        linux.push('/');
+        linux.push_str(seg);
+    }
+    if linux.is_empty() {
+        linux.push('/');
+    }
+
+    Some(WslPath {
+        host,
+        distro: distro.to_owned(),
+        linux_path: linux,
+    })
+}
+
+/// 快速判断路径是否位于 WSL2 发行版中。
+pub fn is_wsl_path(path: &Path) -> bool {
+    parse_wsl_path(path).is_some()
+}
+
+/// 判断原始字符串是否为 WSL 内可直接执行的 Linux 路径（或指向同一发行版的 WSL UNC 路径），
+/// 并规范化为发行版内的 POSIX 路径。
+///
+/// 返回 `Err` 表示明显是 Windows 盘符 / `.exe` 路径或跨发行版路径，不宜直接传给该 WSL 发行版。
+pub fn resolve_wsl_git_program(distro: &str, raw: &str) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    if let Some(wsl) = parse_wsl_path_str(trimmed) {
+        if !wsl.distro.eq_ignore_ascii_case(distro) {
+            return Err(if crate::i18n::is_zh() {
+                format!(
+                    "所选 Git 位于另一个 WSL 发行版（{}），与当前仓库所属发行版（{}）不一致",
+                    wsl.distro, distro
+                )
+            } else {
+                format!(
+                    "Selected Git belongs to a different WSL distribution ({}) than this repository ({})",
+                    wsl.distro, distro
+                )
+            });
+        }
+        return Ok(Some(wsl.linux_path));
+    }
+
+    if trimmed.starts_with('/') {
+        return Ok(Some(normalize_linux_path(trimmed)));
+    }
+
+    if is_windows_drive_or_exe(trimmed) {
+        return Err(if crate::i18n::is_zh() {
+            format!(
+                "WSL2（{distro}）仓库不能使用 Windows 版 Git，请填写发行版内的 Linux 路径（如 /usr/bin/git）或留空以自动使用默认 git"
+            )
+        } else {
+            format!(
+                "WSL2 ({distro}) repositories cannot use a Windows Git binary. Enter a Linux path inside the distribution (e.g. /usr/bin/git) or leave empty to use the default git"
+            )
+        });
+    }
+
+    // 允许用户填写发行版内的命令名或相对路径（例如 `git`、`~/bin/git`）
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// 将任意路径转换为指定 WSL 发行版内可消费的路径参数：
+/// - 同发行版 WSL UNC 路径 → POSIX 绝对路径（`/home/...`）；
+/// - Windows 盘符路径（`C:\...` / `\\?\C:\...`）→ `/mnt/c/...`；
+/// - 相对路径 → 统一转为 `/` 分隔符；
+/// - 已是 POSIX 绝对路径 → 原样返回。
+pub fn to_wsl_arg_path(target_distro: &str, path: &Path) -> OsString {
+    let Some(raw) = path.to_str() else {
+        return path.as_os_str().to_os_string();
+    };
+    OsString::from(to_wsl_arg_str(target_distro, raw))
+}
+
+/// 将字符串路径转换为指定 WSL 发行版内可消费的 POSIX 路径。
+pub fn to_wsl_arg_str(target_distro: &str, raw: &str) -> String {
+    if let Some(wsl) = parse_wsl_path_str(raw)
+        && wsl.distro.eq_ignore_ascii_case(target_distro)
+    {
+        return wsl.linux_path;
+    }
+
+    if let Some(mnt) = windows_drive_to_wsl_mnt(raw) {
+        return mnt;
+    }
+
+    if raw.starts_with('/') {
+        return raw.to_owned();
+    }
+
+    raw.replace('\\', "/")
+}
+
+/// 将可能为远端 URL 或本地路径的 `location` 转换为适合指定 WSL 发行版 `git` 的参数。
+///
+/// 远端 URL（`https://`、`ssh://`、`git@host:...` 等）保持原样；
+/// Windows UNC / 盘符路径转为 WSL POSIX 路径。
+pub fn to_wsl_location(target_distro: &str, value: &str) -> OsString {
+    let trimmed = value.trim();
+    if trimmed.contains("://") && strip_prefix_ignore_ascii_case(trimmed, "file://").is_none() {
+        return OsString::from(value);
+    }
+    if let Some(wsl) = parse_wsl_path_str(trimmed)
+        && wsl.distro.eq_ignore_ascii_case(target_distro)
+    {
+        return OsString::from(wsl.linux_path);
+    }
+    if let Some(mnt) = windows_drive_to_wsl_mnt(trimmed) {
+        return OsString::from(mnt);
+    }
+    OsString::from(value)
+}
+
+/// 将 WSL 内 `git` 输出的 POSIX 路径转换回 Windows 可通过 `std::fs` 访问的 UNC 路径。
+///
+/// 若输出本身不是以 `/` 开头的绝对路径（例如相对路径 `.git/hooks`），则原样返回相对 `PathBuf`。
+pub fn from_wsl_output_path(context: &WslPath, raw_output: &str) -> PathBuf {
+    let trimmed = raw_output.trim_end_matches(['\r', '\n']);
+    if trimmed.starts_with('/') {
+        context.to_windows_unc(trimmed)
+    } else {
+        PathBuf::from(trimmed.replace('/', r"\"))
+    }
+}
+
+/// 将 Windows 盘符路径（`C:\foo\bar`、`C:/foo/bar`、`\\?\C:\foo\bar`）转换为 `/mnt/c/foo/bar`。
+pub fn windows_drive_to_wsl_mnt(raw: &str) -> Option<String> {
+    let stripped = strip_prefix_ignore_ascii_case(raw, r"\\?\")
+        .or_else(|| strip_prefix_ignore_ascii_case(raw, "//?/"))
+        .unwrap_or(raw);
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 2 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return None;
+    }
+    // 排除 `c:relative` 这种无根目录分隔符的畸形路径，仅匹配 `C:` / `C:\...` / `C:/...`
+    if bytes.len() > 2 && bytes[2] != b'\\' && bytes[2] != b'/' {
+        return None;
+    }
+    let drive = (bytes[0] as char).to_ascii_lowercase();
+    let rest = stripped[2..].trim_start_matches(['\\', '/']);
+    if rest.is_empty() {
+        Some(format!("/mnt/{drive}"))
+    } else {
+        let joined = rest.replace('\\', "/");
+        let cleaned = joined.trim_end_matches('/');
+        if cleaned.is_empty() {
+            Some(format!("/mnt/{drive}"))
+        } else {
+            Some(format!("/mnt/{drive}/{cleaned}"))
+        }
+    }
+}
+
+/// 构造干净且安全的初始 `WSLENV` 字符串。
+///
+/// - 保留用户环境里非冲突条目（过滤掉 `GIT_*` / `GITHALO_*` / `PATH` / `LC_ALL` 避免污染隔离）；
+/// - 追加 GitHalo 固定白名单（均附带 `/u` 标志，仅从 Win32 单向透传至 WSL）。
+pub fn build_base_wslenv(existing: Option<&str>) -> String {
+    let mut entries: Vec<String> = Vec::new();
+    let mut seen_upper: Vec<String> = Vec::new();
+
+    if let Some(current) = existing {
+        for raw_entry in current.split(':').filter(|s| !s.is_empty()) {
+            let name = raw_entry.split('/').next().unwrap_or("");
+            if name.is_empty() || is_managed_or_conflicting_env(name) {
+                continue;
+            }
+            let key = name.to_ascii_uppercase();
+            if !seen_upper.contains(&key) {
+                seen_upper.push(key);
+                entries.push(raw_entry.to_owned());
+            }
+        }
+    }
+
+    for &var in BASE_WSLENV_VARS {
+        let key = var.to_ascii_uppercase();
+        if !seen_upper.contains(&key) {
+            seen_upper.push(key);
+            entries.push(format!("{var}/u"));
+        }
+    }
+
+    entries.join(":")
+}
+
+/// 向已经构造好的 `Command` 安全追加需要透传到 WSL 的动态环境变量名（如 `GIT_CONFIG_KEY_0`）。
+///
+/// 仅当该命令本身已启用了 `WSLENV`（即确实是 WSL 桥接命令）时生效，对原生本地命令完全零开销。
+pub fn append_wslenv(cmd: &mut Command, extra_vars: &[String]) {
+    if extra_vars.is_empty() {
+        return;
+    }
+    let existing = cmd
+        .get_envs()
+        .find_map(|(k, v)| (k == OsStr::new("WSLENV")).then_some(v).flatten())
+        .and_then(|v| v.to_str())
+        .map(str::to_owned);
+    let Some(current) = existing else {
+        return;
+    };
+
+    let merged = merge_wslenv(&current, extra_vars);
+    cmd.env("WSLENV", merged);
+}
+
+/// 合并额外变量名至已有 `WSLENV`（去重，均带 `/u`）。
+pub fn merge_wslenv(current: &str, extra_vars: &[String]) -> String {
+    let mut entries: Vec<String> = current
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let mut seen_upper: Vec<String> = entries
+        .iter()
+        .map(|entry| entry.split('/').next().unwrap_or("").to_ascii_uppercase())
+        .collect();
+
+    for var in extra_vars {
+        let trimmed = var.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let key = trimmed.to_ascii_uppercase();
+        if !seen_upper.contains(&key) {
+            seen_upper.push(key);
+            entries.push(format!("{trimmed}/u"));
+        }
+    }
+    entries.join(":")
+}
+
+/// 判断命令是否由 `wsl_git_command` 构造（通过是否存在 `WSLENV` 标记判断）。
+pub fn is_wsl_command(cmd: &Command) -> bool {
+    cmd.get_envs()
+        .any(|(k, v)| k == OsStr::new("WSLENV") && v.is_some())
+}
+
+/// 构建在指定 WSL2 发行版中直接执行 Git 的无窗口后台命令。
+///
+/// 使用 `wsl.exe -d <distro> --cd / --exec <git_program>`：
+/// - `--cd /` 避免 `wsl.exe` 尝试将当前 Windows 工作目录翻译为 `/mnt/...` 带来的额外耗时或警告；
+/// - `--exec` 直接跳过 Linux login shell，无二次分词/注入风险，且启动延迟最低。
+pub fn wsl_git_command(distro: &str, git_program: Option<&str>) -> Command {
+    let mut cmd = crate::platform::background_command("wsl.exe");
+    let existing_wslenv = std::env::var("WSLENV").ok();
+    let base_wslenv = build_base_wslenv(existing_wslenv.as_deref());
+    let program = git_program
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("git");
+    cmd.env("WSLENV", base_wslenv)
+        .args(["-d", distro, "--cd", "/", "--exec", program]);
+    cmd
+}
+
+/// 在 Windows 上针对位于 WSL2 的临时脚本（例如 commit 事务 hooks）批量赋予 Linux 可执行权限 (`0700`)。
+///
+/// Windows 通过 9P UNC 写入的文件默认不带 POSIX `+x` 位，Linux `git` 会直接忽略无 `+x` 的 hook。
+/// 非 WSL 路径直接返回 `Ok(())`。
+pub fn chmod_executable_if_wsl(paths: &[PathBuf]) -> Result<(), String> {
+    let Some(first) = paths.first() else {
+        return Ok(());
+    };
+    let Some(wsl) = parse_wsl_path(first) else {
+        return Ok(());
+    };
+
+    let mut linux_paths = Vec::with_capacity(paths.len());
+    for path in paths {
+        let Some(item) = parse_wsl_path(path) else {
+            continue;
+        };
+        if item.distro.eq_ignore_ascii_case(&wsl.distro) {
+            linux_paths.push(item.linux_path);
+        }
+    }
+    if linux_paths.is_empty() {
+        return Ok(());
+    }
+
+    let mut cmd = crate::platform::background_command("wsl.exe");
+    cmd.args(["-d", &wsl.distro, "--cd", "/", "--exec", "chmod", "0700"])
+        .args(&linux_paths)
+        .stdin(Stdio::null());
+    let output = cmd
+        .output()
+        .map_err(|err| format!("无法在 WSL2 中设置脚本执行权限（{err}）"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            "无法在 WSL2 中设置脚本执行权限".into()
+        } else {
+            format!("无法在 WSL2 中设置脚本执行权限（{detail}）")
+        });
+    }
+    Ok(())
+}
+
+/// 在指定 WSL2 发行版中定位某个 Git 可执行文件的完整 Linux 路径（通过 `which`）。
+pub fn locate_wsl_git(distro: &str, program: &str) -> Option<String> {
+    if program.starts_with('/') {
+        return Some(normalize_linux_path(program));
+    }
+    let mut cmd = crate::platform::background_command("wsl.exe");
+    let output = cmd
+        .args(["-d", distro, "--cd", "/", "--exec", "which", program])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// 为 Windows 上的 WSL2 仓库构造交互式终端启动命令（直接打开对应发行版 Shell 并定位到目录）。
+#[cfg(windows)]
+pub fn wsl_terminal_command(wsl: &WslPath) -> Command {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
+
+    let mut cmd = Command::new("wsl.exe");
+    cmd.creation_flags(CREATE_NEW_CONSOLE)
+        .args(["-d", &wsl.distro, "--cd", &wsl.linux_path]);
+    cmd
+}
+
+fn normalize_linux_path(raw: &str) -> String {
+    let mut out = String::new();
+    for seg in raw.split('/').filter(|s| !s.is_empty()) {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'a str> {
+    if value.len() < prefix.len() || !value.is_char_boundary(prefix.len()) {
+        return None;
+    }
+    value[..prefix.len()]
+        .eq_ignore_ascii_case(prefix)
+        .then(|| &value[prefix.len()..])
+}
+
+fn is_windows_drive_or_exe(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let has_exe = raw.len() >= 4 && raw[raw.len() - 4..].eq_ignore_ascii_case(".exe");
+    let has_backslash = raw.contains('\\');
+    has_drive || has_exe || has_backslash
+}
+
+fn is_managed_or_conflicting_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper == "PATH"
+        || upper == "LC_ALL"
+        || upper == "WSLENV"
+        || upper.starts_with("GIT_")
+        || upper.starts_with("GITHALO_")
+        || upper.starts_with("SSH_ASKPASS")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_all_wsl_unc_variants_and_preserves_host_style() {
+        let cases = [
+            (
+                r"\\wsl.localhost\Ubuntu\home\alice\repo",
+                WslUncHost::WslLocalhost,
+                "Ubuntu",
+                "/home/alice/repo",
+            ),
+            (
+                r"\\WSL.LOCALHOST\Ubuntu-24.04\workspace\my app",
+                WslUncHost::WslLocalhost,
+                "Ubuntu-24.04",
+                "/workspace/my app",
+            ),
+            (
+                r"\\?\UNC\wsl.localhost\Debian\srv\git\demo",
+                WslUncHost::WslLocalhost,
+                "Debian",
+                "/srv/git/demo",
+            ),
+            (
+                r"\\wsl$\Ubuntu\home\bob\code",
+                WslUncHost::WslDollar,
+                "Ubuntu",
+                "/home/bob/code",
+            ),
+            (r"\\?\UNC\wsl$\Arch\", WslUncHost::WslDollar, "Arch", "/"),
+            (
+                "//wsl.localhost/Ubuntu/home/alice/repo/",
+                WslUncHost::WslLocalhost,
+                "Ubuntu",
+                "/home/alice/repo",
+            ),
+        ];
+
+        for (input, host, distro, linux) in cases {
+            let parsed = parse_wsl_path_str(input).expect(input);
+            assert_eq!(parsed.host, host, "host mismatch for {input}");
+            assert_eq!(parsed.distro, distro, "distro mismatch for {input}");
+            assert_eq!(parsed.linux_path, linux, "linux_path mismatch for {input}");
+        }
+
+        // 非 WSL 路径应返回 None
+        for non_wsl in [
+            r"C:\Users\alice\repo",
+            r"\\?\D:\code\repo",
+            r"\\fileserver\share\repo",
+            r"\\wsl.localhost",
+            r"\\wsl.localhost\",
+            "/Users/alice/repo",
+            "src/main.rs",
+        ] {
+            assert!(
+                parse_wsl_path_str(non_wsl).is_none(),
+                "should not parse as WSL: {non_wsl}"
+            );
+        }
+    }
+
+    #[test]
+    fn round_trips_wsl_output_paths_and_windows_drive_mounts() {
+        let ctx_localhost = parse_wsl_path_str(r"\\wsl.localhost\Ubuntu\home\alice\repo").unwrap();
+        assert_eq!(
+            from_wsl_output_path(&ctx_localhost, "/home/alice/repo/.git\n"),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git")
+        );
+        assert_eq!(
+            from_wsl_output_path(&ctx_localhost, "/"),
+            PathBuf::from(r"\\wsl.localhost\Ubuntu\")
+        );
+        assert_eq!(
+            from_wsl_output_path(&ctx_localhost, ".git/hooks\n"),
+            PathBuf::from(r".git\hooks")
+        );
+
+        let ctx_dollar = parse_wsl_path_str(r"\\wsl$\Debian\work\app").unwrap();
+        assert_eq!(
+            from_wsl_output_path(&ctx_dollar, "/work/app-wt"),
+            PathBuf::from(r"\\wsl$\Debian\work\app-wt")
+        );
+
+        assert_eq!(
+            to_wsl_arg_str("Ubuntu", r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\repo"),
+            "/home/alice/repo"
+        );
+        assert_eq!(
+            to_wsl_arg_str("Ubuntu", r"C:\Users\Alice\Temp\patch.diff"),
+            "/mnt/c/Users/Alice/Temp/patch.diff"
+        );
+        assert_eq!(
+            to_wsl_arg_str("Ubuntu", r"\\?\D:\repos\demo\"),
+            "/mnt/d/repos/demo"
+        );
+        assert_eq!(
+            to_wsl_arg_str("Ubuntu", r"src\ui\admin.rs"),
+            "src/ui/admin.rs"
+        );
+    }
+
+    #[test]
+    fn to_wsl_location_keeps_remote_urls_and_converts_local_paths() {
+        assert_eq!(
+            to_wsl_location("Ubuntu", "https://github.com/chobitsX/githalo.git"),
+            OsString::from("https://github.com/chobitsX/githalo.git")
+        );
+        assert_eq!(
+            to_wsl_location("Ubuntu", "git@github.com:chobitsX/githalo.git"),
+            OsString::from("git@github.com:chobitsX/githalo.git")
+        );
+        assert_eq!(
+            to_wsl_location("Ubuntu", r"\\wsl.localhost\Ubuntu\srv\origin.git"),
+            OsString::from("/srv/origin.git")
+        );
+        assert_eq!(
+            to_wsl_location("Ubuntu", r"D:\bare\origin.git"),
+            OsString::from("/mnt/d/bare/origin.git")
+        );
+    }
+
+    #[test]
+    fn resolve_wsl_git_program_validates_linux_and_rejects_windows_binaries() {
+        assert_eq!(resolve_wsl_git_program("Ubuntu", "").unwrap(), None);
+        assert_eq!(
+            resolve_wsl_git_program("Ubuntu", "/usr/local/bin/git").unwrap(),
+            Some("/usr/local/bin/git".to_owned())
+        );
+        assert_eq!(
+            resolve_wsl_git_program("Ubuntu", r"\\wsl.localhost\Ubuntu\usr\bin\git").unwrap(),
+            Some("/usr/bin/git".to_owned())
+        );
+        assert!(resolve_wsl_git_program("Ubuntu", r"C:\Program Files\Git\cmd\git.exe").is_err());
+        assert!(resolve_wsl_git_program("Ubuntu", r"\\wsl.localhost\Debian\usr\bin\git").is_err());
+    }
+
+    #[test]
+    fn build_and_merge_wslenv_filters_conflicting_git_vars_and_appends_dynamic_keys() {
+        let base = build_base_wslenv(Some("USERPROFILE/p:GIT_DIR/p:PATH/l:MY_CUSTOM_FLAG:LC_ALL"));
+        let parts: Vec<&str> = base.split(':').collect();
+        assert!(parts.contains(&"USERPROFILE/p"));
+        assert!(parts.contains(&"MY_CUSTOM_FLAG"));
+        assert!(!parts.iter().any(|p| p.starts_with("GIT_DIR")));
+        assert!(!parts.iter().any(|p| p.starts_with("PATH")));
+        assert!(parts.contains(&"GIT_TERMINAL_PROMPT/u"));
+        assert!(parts.contains(&"GIT_INDEX_FILE/u"));
+        assert!(parts.contains(&"GITHALO_COMMIT_RECEIPT/u"));
+
+        let merged = merge_wslenv(
+            &base,
+            &[
+                "GIT_CONFIG_KEY_0".to_owned(),
+                "GIT_CONFIG_VALUE_0".to_owned(),
+                "GIT_TERMINAL_PROMPT".to_owned(),
+            ],
+        );
+        assert!(merged.split(':').any(|p| p == "GIT_CONFIG_KEY_0/u"));
+        assert!(merged.split(':').any(|p| p == "GIT_CONFIG_VALUE_0/u"));
+        // 去重：GIT_TERMINAL_PROMPT/u 只应出现一次
+        assert_eq!(
+            merged
+                .split(':')
+                .filter(|p| p.starts_with("GIT_TERMINAL_PROMPT"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn wsl_git_command_uses_exec_without_shell_and_supports_dynamic_wslenv() {
+        let mut cmd = wsl_git_command("Ubuntu", Some("/usr/bin/git"));
+        assert!(is_wsl_command(&cmd));
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec!["-d", "Ubuntu", "--cd", "/", "--exec", "/usr/bin/git"]
+        );
+
+        append_wslenv(&mut cmd, &["GIT_CONFIG_KEY_0".to_owned()]);
+        let wslenv = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == OsStr::new("WSLENV")).then_some(v).flatten())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(wslenv.split(':').any(|p| p == "GIT_CONFIG_KEY_0/u"));
+    }
+}

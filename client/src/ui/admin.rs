@@ -13,7 +13,7 @@ use githalo::code_style::{
 };
 use githalo::git_env::{
     GitBinarySettings, GitProbeResult, effective_override_for, probe_git_executable,
-    resolve_git_executable,
+    probe_git_executable_for_repo, resolve_git_executable,
 };
 use githalo::history::ChangedFile;
 use githalo::i18n::{
@@ -3167,7 +3167,15 @@ impl DesktopView {
                 .unwrap_or_default(),
             None => self.git_path.clone(),
         };
-        let placeholder = if cfg!(windows) {
+        let is_wsl_repo = repo
+            .as_ref()
+            .is_some_and(|(_, _, root)| githalo::wsl::is_wsl_path(root));
+        let placeholder = if is_wsl_repo {
+            tr(
+                "输入 WSL2 内的 Linux Git 路径（如 /usr/bin/git）；留空自动使用发行版默认 git",
+                "Linux git path inside WSL2 (e.g. /usr/bin/git); empty uses distro default",
+            )
+        } else if cfg!(windows) {
             tr(
                 "输入 Git 安装目录（如 C:\\Program Files\\Git）或 git.exe 路径；留空使用默认",
                 "Git install dir (e.g. C:\\Program Files\\Git) or git.exe; empty for default",
@@ -3209,6 +3217,7 @@ impl DesktopView {
         dialog.probing = true;
         dialog.error = None;
         let raw = dialog.path_input.read(cx).text().to_owned();
+        let repo_root = dialog.repo.as_ref().map(|(_, _, root)| root.clone());
         cx.spawn(async move |view, cx| {
             if delay_ms > 0 {
                 cx.background_executor()
@@ -3230,7 +3239,8 @@ impl DesktopView {
             let _ = std::thread::Builder::new()
                 .name("githalo-git-dialog-probe".into())
                 .spawn(move || {
-                    let _ = tx.send_blocking(probe_git_executable(&raw));
+                    let _ =
+                        tx.send_blocking(probe_git_executable_for_repo(repo_root.as_deref(), &raw));
                 });
             let Ok(result) = rx.recv().await else {
                 return;
@@ -3292,6 +3302,11 @@ impl DesktopView {
         dialog: &GitPathConfigDialog,
         cx: &mut Context<Self>,
     ) -> Div {
+        let wsl_distro = dialog
+            .repo
+            .as_ref()
+            .and_then(|(_, _, root)| githalo::wsl::parse_wsl_path(root))
+            .map(|w| w.distro);
         let (title, subtitle) = match &dialog.repo {
             Some((_, name, root)) => (
                 if is_zh() {
@@ -3299,7 +3314,9 @@ impl DesktopView {
                 } else {
                     format!("Configure Git Version · {name}")
                 },
-                root.to_string_lossy().into_owned(),
+                githalo::platform::display_path(root)
+                    .to_string_lossy()
+                    .into_owned(),
             ),
             None => (
                 tr("配置全局默认 Git 目录", "Configure Default Git Path").to_owned(),
@@ -3328,6 +3345,18 @@ impl DesktopView {
                         eff.matched_repo_root, eff.configured_git_path
                     )
                 }),
+                _ if wsl_distro.is_some() => {
+                    let distro = wsl_distro.as_deref().unwrap_or("WSL2");
+                    Some(if is_zh() {
+                        format!(
+                            "当前仓库位于 WSL2（{distro}），留空将自动调用该发行版内置 Git（不跟随 Windows 全局 Git）"
+                        )
+                    } else {
+                        format!(
+                            "WSL2 ({distro}) repository: empty automatically uses the distribution's native git (does not inherit Windows global Git)"
+                        )
+                    })
+                }
                 _ => Some(if !self.git_path.trim().is_empty() {
                     if is_zh() {
                         format!("当前跟随全局默认 Git：{}", self.git_path)
@@ -3373,7 +3402,16 @@ impl DesktopView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme().brand_text))
                             .child(if info.is_system_default {
-                                if is_zh() {
+                                if let Some(distro) = wsl_distro.as_deref() {
+                                    if is_zh() {
+                                        format!(
+                                            "已检测到 WSL2（{distro}）默认：{}",
+                                            info.version_line
+                                        )
+                                    } else {
+                                        format!("WSL2 ({distro}) default: {}", info.version_line)
+                                    }
+                                } else if is_zh() {
                                     format!("已检测到系统默认：{}", info.version_line)
                                 } else {
                                     format!("System default: {}", info.version_line)
@@ -3507,7 +3545,11 @@ impl DesktopView {
                             text_button(
                                 "git-path-reset-default",
                                 if dialog.repo.is_some() {
-                                    tr("取消项目覆盖", "Use Global Default")
+                                    if wsl_distro.is_some() {
+                                        tr("使用 WSL2 默认", "Use WSL2 Default")
+                                    } else {
+                                        tr("取消项目覆盖", "Use Global Default")
+                                    }
                                 } else {
                                     tr("恢复系统默认", "Use System PATH")
                                 },
@@ -3573,7 +3615,14 @@ impl DesktopView {
             _ => None,
         };
         if !raw.is_empty() {
-            if let Err(err) = resolve_git_executable(&raw) {
+            let validation = if let Some((_, _, root)) = &repo
+                && let Some(wsl) = githalo::wsl::parse_wsl_path(root)
+            {
+                githalo::wsl::resolve_wsl_git_program(&wsl.distro, &raw).map(|_| ())
+            } else {
+                resolve_git_executable(&raw).map(|_| ())
+            };
+            if let Err(err) = validation {
                 if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut self.overlay {
                     d.error = Some(err.into());
                     cx.notify();
@@ -5525,10 +5574,17 @@ impl DesktopView {
                         .min_w_0()
                         .text_size(px(11.))
                         .text_color(rgb(theme().subtle))
-                        .child(tr(
-                            "也可在左侧仓库列表右键任意项目单独指定 Git 版本（子仓库自动继承父仓配置）",
-                            "Or right-click any repository in the sidebar to assign a project-specific Git (sub-repos inherit parent overrides)",
-                        )),
+                        .child(if cfg!(windows) {
+                            tr(
+                                "也可在左侧仓库列表右键任意项目单独指定 Git 版本（子仓库自动继承父仓配置）；WSL2 仓库（\\\\wsl.localhost\\...）会自动调用对应发行版内置 Git",
+                                "Or right-click any repository in the sidebar to assign a project-specific Git (sub-repos inherit parent overrides); WSL2 repositories (\\\\wsl.localhost\\...) automatically use the distro's native git",
+                            )
+                        } else {
+                            tr(
+                                "也可在左侧仓库列表右键任意项目单独指定 Git 版本（子仓库自动继承父仓配置）",
+                                "Or right-click any repository in the sidebar to assign a project-specific Git (sub-repos inherit parent overrides)",
+                            )
+                        }),
                 )
                 .when_some(active_repo, |row, (id, name, root)| {
                     let has_override = self.lookup_repo_git_override(&root).is_some();

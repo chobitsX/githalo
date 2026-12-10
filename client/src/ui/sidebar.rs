@@ -4416,7 +4416,11 @@ fn repo_hover_summary(repo: &RepoRow) -> String {
     if let Some(issue) = &repo.issue {
         parts.push(issue.clone());
     }
-    let root_str = repo.target.root.to_string_lossy();
+    if let Some(wsl) = githalo::wsl::parse_wsl_path(&repo.target.root) {
+        parts.push(format!("WSL2 ({})", wsl.distro));
+    }
+    let display_root = githalo::platform::display_path(&repo.target.root);
+    let root_str = display_root.to_string_lossy();
     parts.push(super::abbreviate_home_path(&root_str));
     parts.join("  ·  ")
 }

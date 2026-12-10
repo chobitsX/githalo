@@ -731,7 +731,10 @@ impl Repo<'_> {
                 .args(["config", "--path", "--get", "core.hooksPath"]))
             {
                 Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                    let raw = PathBuf::from(os_bytes(line(&out.stdout)?)?);
+                    let raw = crate::platform::resolve_git_output_path(
+                        &self.worktree.root,
+                        &os_bytes(line(&out.stdout)?)?,
+                    );
                     if raw.is_absolute() {
                         raw
                     } else {
@@ -744,9 +747,15 @@ impl Repo<'_> {
                             .args(["rev-parse", "--git-path", "hooks"]),
                         "无法读取 Git hooks 路径",
                     )?;
-                    self.worktree
-                        .root
-                        .join(PathBuf::from(os_bytes(line(&default_hooks)?)?))
+                    let resolved = crate::platform::resolve_git_output_path(
+                        &self.worktree.root,
+                        &os_bytes(line(&default_hooks)?)?,
+                    );
+                    if resolved.is_absolute() {
+                        resolved
+                    } else {
+                        self.worktree.root.join(resolved)
+                    }
                 }
             };
         let hooks = scratch.join("hooks");
@@ -761,13 +770,16 @@ impl Repo<'_> {
             .oid
             .clone()
             .unwrap_or_else(|| "0".repeat(plan.tree.len()));
+        let mut written_hooks = Vec::new();
         match fs::read_dir(&original_hooks) {
             Ok(entries) => {
                 for entry in entries {
                     let entry = entry.map_err(io_error)?;
                     let name = entry.file_name();
                     if name != "reference-transaction" && executable_hook(&entry.path())? {
-                        write_hook(&hooks.join(name), FORWARD_HOOK)?;
+                        let hook_path = hooks.join(name);
+                        write_hook(&hook_path, FORWARD_HOOK)?;
+                        written_hooks.push(hook_path);
                     }
                 }
             }
@@ -783,7 +795,11 @@ impl Repo<'_> {
                 ));
             }
         }
-        write_hook(&hooks.join("reference-transaction"), REFERENCE_HOOK)?;
+        let ref_hook_path = hooks.join("reference-transaction");
+        write_hook(&ref_hook_path, REFERENCE_HOOK)?;
+        written_hooks.push(ref_hook_path);
+        // 在 Windows 上向 WSL2 写入的脚本默认不含 POSIX +x 位，需一次性赋权以便 Linux Git 执行。
+        crate::wsl::chmod_executable_if_wsl(&written_hooks)?;
         let mut config = std::ffi::OsString::from("core.hooksPath=");
         config.push(crate::platform::git_path(&hooks));
         command
