@@ -77,7 +77,9 @@ Description: Native Git client for managing multiple repositories
  for groups of repositories in a single window.
 EOF
 
-filename="GitHalo-$version-linux-amd64.deb"
+# GitHub Releases normalizes tildes in asset filenames.
+asset_version=${version/\~/.}
+filename="GitHalo-$asset_version-linux-amd64.deb"
 dpkg-deb --root-owner-group --build "$root" "$scratch/$filename"
 (cd -- "$scratch" && sha256sum "$filename" > "$filename.sha256")
 mv -- "$scratch/$filename" "$scratch/$filename.sha256" "$output/"
