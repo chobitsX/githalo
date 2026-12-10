@@ -1,6 +1,7 @@
 //! Patch-based Shelf storage under `<git-common-dir>/githalo-shelf`: shelve selected files
 //! without touching `refs/stash`, preview per-file diffs, unshelve, and delete entries.
 
+use crate::wsl::GitCommandExt as _;
 use std::{
     fs,
     io::{Read, Write},
@@ -713,7 +714,7 @@ fn run_input(command: &mut Command, input: &[u8]) -> Result<Output, String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .git_spawn()
         .map_err(|e| format!("无法启动 Git（{e}）"))?;
     let mut stdin = child.stdin.take();
     let mut stdout_pipe = child.stdout.take();

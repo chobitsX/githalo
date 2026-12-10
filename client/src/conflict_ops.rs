@@ -1,5 +1,6 @@
 //! Three-way conflict inspection & resolution, working-tree file rollback, and commit amend.
 
+use crate::wsl::GitCommandExt as _;
 use std::{
     collections::BTreeSet,
     ffi::OsString,
@@ -917,7 +918,7 @@ impl Checkout {
             .args(["cat-file", "blob", oid])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .git_spawn()
             .map_err(|e| format!("无法读取 Git 对象内容（{e}）"))?;
         let mut buf = Vec::new();
         let cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
@@ -1078,7 +1079,7 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8], label: &str) -> Result<Output
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .git_spawn()
         .map_err(|e| format!("无法启动 {label}（{e}）"))?;
     let mut stdin = child.stdin.take();
     let mut stdout_pipe = child.stdout.take();

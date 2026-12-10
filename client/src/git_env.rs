@@ -5,6 +5,7 @@
 //! - 同时兼容用户填写 Git 安装根目录（如 `/opt/homebrew`、`C:\Program Files\Git`）、
 //!   `bin`/`cmd` 目录或直接指向 `git` / `git.exe` 可执行文件。
 
+use crate::wsl::GitCommandExt as _;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -377,7 +378,7 @@ pub fn probe_git_executable_for_repo(
         .stdin(Stdio::null())
         .arg("--version");
 
-    let output = cmd.output().map_err(|err| {
+    let output = cmd.git_output().map_err(|err| {
         if crate::i18n::is_zh() {
             format!("无法执行 Git（{err}）")
         } else {
@@ -439,7 +440,7 @@ fn probe_wsl_git_executable(distro: &str, raw: &str) -> Result<GitProbeResult, S
         .stdin(Stdio::null())
         .arg("--version");
 
-    let mut output = cmd.output().map_err(|err| {
+    let mut output = cmd.git_output().map_err(|err| {
         if crate::i18n::is_zh() {
             format!("无法在 WSL2（{distro}）中执行 Git（{err}）")
         } else {
@@ -753,7 +754,7 @@ fn locate_system_git() -> Option<PathBuf> {
     let locator = if cfg!(windows) { "where" } else { "which" };
     let mut cmd = crate::platform::background_command(locator);
     apply_git_path(&mut cmd, None);
-    let output = cmd.arg("git").stdin(Stdio::null()).output().ok()?;
+    let output = cmd.arg("git").stdin(Stdio::null()).git_output().ok()?;
     if !output.status.success() {
         return None;
     }

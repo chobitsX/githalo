@@ -1,3 +1,4 @@
+use crate::wsl::GitCommandExt as _;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -377,7 +378,7 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
     let in_head = read_command(root)
         .args(["cat-file", "-e"])
         .arg(&head_spec)
-        .output()
+        .git_output()
         .is_ok_and(|out| out.status.success());
 
     if !in_head {
@@ -422,7 +423,7 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
         .arg(pathspec)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .git_spawn()
         .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     let cap = (MAX_GUTTER_DIFF_BYTES as u64).saturating_add(1);
@@ -549,7 +550,7 @@ pub fn git_status_map(root: &Path) -> BTreeMap<PathBuf, FileGitStatus> {
         .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .git_spawn()
     else {
         return map;
     };

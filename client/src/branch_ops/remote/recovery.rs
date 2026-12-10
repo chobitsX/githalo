@@ -1,3 +1,4 @@
+use crate::wsl::GitCommandExt as _;
 use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hasher};
 use std::io::Read;
@@ -161,7 +162,7 @@ fn fingerprint(command: &mut Command) -> Result<(u64, u64), String> {
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .git_spawn()
         .map_err(|error| format!("无法核对本地变更（{error}）"))?;
     let mut stdout = child.stdout.take().expect("piped Git output");
     let (signature, output) = std::thread::scope(|scope| {

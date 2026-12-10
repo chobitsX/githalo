@@ -1,5 +1,6 @@
 //! Git commands scoped to a registered worktree.
 
+use crate::wsl::GitCommandExt as _;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
@@ -321,7 +322,7 @@ pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command
-        .spawn()
+        .git_spawn()
         .map_err(|err| format!("无法运行 Git（{err}）"))?;
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let stderr = child.stderr.take().expect("piped Git stderr");
@@ -1484,7 +1485,7 @@ pub(crate) fn is_oid(bytes: &[u8]) -> bool {
 
 pub(crate) fn run(command: &mut Command) -> Result<Output, String> {
     let mut output = command
-        .output()
+        .git_output()
         .map_err(|err| format!("无法运行 Git（{err}）"))?;
     if crate::wsl::is_wsl_command(command) {
         crate::wsl::normalize_failure_output(&mut output);

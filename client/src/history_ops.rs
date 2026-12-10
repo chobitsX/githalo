@@ -1,5 +1,6 @@
 //! History write operations: Undo Commit, Reset (Soft/Mixed/Hard/Keep), Revert with recovery, and Tags.
 
+use crate::wsl::GitCommandExt as _;
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
@@ -978,7 +979,7 @@ fn run_piped(cmd: &mut Command, stdin_bytes: &[u8]) -> Result<Output, String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().expect("piped Git stdin");
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");

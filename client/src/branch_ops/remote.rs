@@ -1,5 +1,6 @@
 //! Resolve configured targets and run the confirmed single-ref operation.
 
+use crate::wsl::GitCommandExt as _;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1259,7 +1260,7 @@ fn run_streaming_progress(
     on_progress: &mut dyn FnMut(RemoteProgress),
 ) -> Result<Output, String> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let mut child = command.git_spawn().map_err(|e| e.to_string())?;
     let mut stdout_pipe = child.stdout.take().expect("piped Git stdout");
     let mut stderr_pipe = child.stderr.take().expect("piped Git stderr");
 
