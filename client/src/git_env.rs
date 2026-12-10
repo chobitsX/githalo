@@ -55,9 +55,18 @@ struct CompiledOverrideEntry {
 }
 
 #[derive(Clone, Debug, Default)]
-struct CompiledGitRouting {
+pub struct CompiledGitRouting {
     default_executable: Option<PathBuf>,
     overrides: Vec<CompiledOverrideEntry>,
+}
+
+impl CompiledGitRouting {
+    pub fn apply(self) {
+        let mut guard = routing_lock()
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *guard = self;
+    }
 }
 
 static ROUTING: OnceLock<RwLock<CompiledGitRouting>> = OnceLock::new();
@@ -66,17 +75,22 @@ fn routing_lock() -> &'static RwLock<CompiledGitRouting> {
     ROUTING.get_or_init(|| RwLock::new(CompiledGitRouting::default()))
 }
 
-/// 将用户配置编译并刷新至进程内只读路由快照；仅在启动或设置保存时调用。
+/// Initialize the routing snapshot before serving repository requests.
 pub fn apply_settings(settings: &GitBinarySettings) {
+    compile_settings(settings).apply();
+}
+
+/// Resolve native executables and aliases away from the UI thread.
+pub fn compile_settings(settings: &GitBinarySettings) -> CompiledGitRouting {
     let default_executable = compile_configured_path(&settings.default_git_path);
     let mut overrides = Vec::new();
     for (repo_raw, git_raw) in &settings.repo_git_paths {
-        let repo_trimmed = repo_raw.trim();
-        if repo_trimmed.is_empty() {
+        if repo_raw.trim().is_empty() {
             continue;
         }
-        let executable = if let Some(wsl) = crate::wsl::parse_wsl_path_str(repo_trimmed) {
-            match crate::wsl::resolve_wsl_git_program(&wsl.distro, git_raw) {
+        let distro = crate::wsl::distro_for_path(Path::new(repo_raw));
+        let executable = if let Some(distro) = distro {
+            match crate::wsl::resolve_wsl_git_program(distro, git_raw) {
                 Ok(Some(linux_git)) => PathBuf::from(linux_git),
                 _ => continue,
             }
@@ -86,24 +100,32 @@ pub fn apply_settings(settings: &GitBinarySettings) {
             };
             exe
         };
-        let expanded_repo = expand_tilde(repo_trimmed);
+        let expanded_repo = expand_tilde(if distro.is_some() {
+            repo_raw
+        } else {
+            repo_raw.trim()
+        });
         let lexical_key = normalize_match_key(&expanded_repo);
         if !lexical_key.is_empty() {
             overrides.push(CompiledOverrideEntry {
                 match_key: lexical_key.clone(),
-                matched_repo_root: repo_trimmed.to_owned(),
+                matched_repo_root: repo_raw.clone(),
                 configured_git_path: git_raw.trim().to_owned(),
                 executable: executable.clone(),
             });
         }
         // 在 macOS `/var` -> `/private/var` 等符号链接目录场景下同时登记真实规范化键，
         // 使热路径零 I/O 词法匹配即可命中。
-        if let Ok(canonical_repo) = fs::canonicalize(&expanded_repo) {
+        // WSL registrations already store the canonical path. Opening the share
+        // here can start a stopped distribution just to compile preferences.
+        if distro.is_none()
+            && let Ok(canonical_repo) = fs::canonicalize(&expanded_repo)
+        {
             let canonical_key = normalize_match_key(&canonical_repo);
             if !canonical_key.is_empty() && canonical_key != lexical_key {
                 overrides.push(CompiledOverrideEntry {
                     match_key: canonical_key,
-                    matched_repo_root: repo_trimmed.to_owned(),
+                    matched_repo_root: repo_raw.clone(),
                     configured_git_path: git_raw.trim().to_owned(),
                     executable,
                 });
@@ -118,13 +140,10 @@ pub fn apply_settings(settings: &GitBinarySettings) {
             .then_with(|| a.matched_repo_root.cmp(&b.matched_repo_root))
     });
 
-    let mut guard = routing_lock()
-        .write()
-        .unwrap_or_else(|poison| poison.into_inner());
-    *guard = CompiledGitRouting {
+    CompiledGitRouting {
         default_executable,
         overrides,
-    };
+    }
 }
 
 /// 仅供集成测试使用：仅重置特定测试仓库的覆盖条目，保留其他条目以免干扰并发测试。
@@ -181,7 +200,7 @@ enum ResolvedGitTarget {
 #[cfg(any(windows, test))]
 fn resolve_git_target_from(routing: &CompiledGitRouting, path: Option<&Path>) -> ResolvedGitTarget {
     if let Some(target_path) = path
-        && let Some(wsl) = crate::wsl::parse_wsl_path(target_path)
+        && let Some(distro) = crate::wsl::distro_for_path(target_path)
     {
         // WSL2 仓库绝不继承 Windows 全局 default_executable（如 git.exe），
         // 仅应用针对该 WSL 仓库或父目录显式配置的 Linux Git 覆盖。
@@ -194,7 +213,7 @@ fn resolve_git_target_from(routing: &CompiledGitRouting, path: Option<&Path>) ->
                 .filter(|s| !s.is_empty())
         };
         return ResolvedGitTarget::Wsl {
-            distro: wsl.distro,
+            distro: distro.to_owned(),
             program: override_prog,
         };
     }
@@ -245,27 +264,35 @@ pub(crate) fn command_for_path(path: Option<&Path>) -> Command {
     }
 }
 
-/// 查询仓库路径是否命中直接配置或继承父仓库的 Git 覆盖（供设置弹窗展示继承关系）。
+/// Look up a registered worktree's override without touching the filesystem.
 pub fn effective_override_for(path: &Path) -> Option<EffectiveGitOverride> {
-    let query_key = normalize_match_key(path);
-    let canonical_key = fs::canonicalize(path).ok().map(|p| normalize_match_key(&p));
     let guard = routing_lock()
         .read()
         .unwrap_or_else(|poison| poison.into_inner());
-    let matched = find_matching_override(&guard.overrides, &query_key).or_else(|| {
-        canonical_key
-            .as_deref()
-            .and_then(|key| find_matching_override(&guard.overrides, key))
-    })?;
-    let inherited = matched.match_key != query_key
-        && canonical_key
-            .as_deref()
-            .is_none_or(|ck| matched.match_key != ck);
+    if guard.overrides.is_empty() {
+        return None;
+    }
+    let query_key = normalize_match_key(path);
+    let matched = find_matching_override(&guard.overrides, &query_key)?;
     Some(EffectiveGitOverride {
         matched_repo_root: matched.matched_repo_root.clone(),
         configured_git_path: matched.configured_git_path.clone(),
-        inherited,
+        inherited: matched.match_key != query_key,
     })
+}
+
+/// Return the preference keys for explicit overrides of this registered root.
+pub fn explicit_override_roots(path: &Path) -> Vec<String> {
+    let query_key = normalize_match_key(path);
+    let guard = routing_lock()
+        .read()
+        .unwrap_or_else(|poison| poison.into_inner());
+    guard
+        .overrides
+        .iter()
+        .filter(|entry| entry.match_key == query_key)
+        .map(|entry| entry.matched_repo_root.clone())
+        .collect()
 }
 
 /// 解析用户输入的 Git 安装目录或可执行文件路径。
@@ -331,10 +358,8 @@ pub fn probe_git_executable_for_repo(
     repo_root: Option<&Path>,
     raw: &str,
 ) -> Result<GitProbeResult, String> {
-    if let Some(root) = repo_root
-        && let Some(wsl) = crate::wsl::parse_wsl_path(root)
-    {
-        return probe_wsl_git_executable(&wsl.distro, raw);
+    if let Some(distro) = repo_root.and_then(crate::wsl::distro_for_path) {
+        return probe_wsl_git_executable(distro, raw);
     }
 
     let resolved = resolve_git_executable(raw)?;
@@ -972,6 +997,29 @@ mod tests {
         assert_eq!(
             resolve_git_target_from(&routing, Some(Path::new(r"D:\code\normal-repo"))),
             ResolvedGitTarget::Native(Some(PathBuf::from(r"C:\Program Files\Git\cmd\git.exe")))
+        );
+    }
+
+    #[test]
+    fn wsl_settings_keep_whitespace_significant_in_repository_keys() {
+        let repo = r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\repo ";
+        let routing = compile_settings(&GitBinarySettings {
+            repo_git_paths: BTreeMap::from([(repo.to_owned(), "/opt/git/bin/git".to_owned())]),
+            ..GitBinarySettings::default()
+        });
+        assert_eq!(
+            resolve_git_target_from(&routing, Some(Path::new(r"\\wsl$\Ubuntu\home\alice\repo "))),
+            ResolvedGitTarget::Wsl {
+                distro: "Ubuntu".to_owned(),
+                program: Some("/opt/git/bin/git".to_owned()),
+            }
+        );
+        assert_eq!(
+            resolve_git_target_from(&routing, Some(Path::new(r"\\wsl$\Ubuntu\home\alice\repo"))),
+            ResolvedGitTarget::Wsl {
+                distro: "Ubuntu".to_owned(),
+                program: None,
+            }
         );
     }
 }

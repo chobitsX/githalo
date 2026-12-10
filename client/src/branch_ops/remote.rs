@@ -409,7 +409,7 @@ fn checked_out_worktree_for_branch(
     let Some(os_path) = optional_os(raw_path)? else {
         return Ok(None);
     };
-    let path = PathBuf::from(os_path);
+    let path = crate::platform::resolve_git_output_path(&state.target.root, &os_path);
     Ok(Some(path.canonicalize().unwrap_or(path)))
 }
 

@@ -762,7 +762,7 @@ impl AppPreferences {
             self.last_update_check_epoch,
             self.skipped_update_version,
             encode_pref_value(self.git_path.trim()),
-            encode_pref_value(self.default_clone_dir.trim()),
+            encode_pref_value(&self.default_clone_dir),
         );
         if !self.recent_repos.is_empty() {
             let ids = self
@@ -786,9 +786,8 @@ impl AppPreferences {
             }
         }
         for (repo, git_path) in &self.repo_git_paths {
-            let repo = repo.trim();
             let git_path = git_path.trim();
-            if !repo.is_empty() && !git_path.is_empty() {
+            if !repo.trim().is_empty() && !git_path.is_empty() {
                 content.push_str(&format!(
                     "repo_git_override={}|{}\n",
                     encode_pref_value(repo),
@@ -806,6 +805,7 @@ fn encode_pref_value(raw: &str) -> String {
         match ch {
             '%' => out.push_str("%25"),
             '|' => out.push_str("%7C"),
+            ' ' => out.push_str("%20"),
             '\r' => out.push_str("%0D"),
             '\n' => out.push_str("%0A"),
             _ => out.push(ch),
@@ -822,6 +822,9 @@ fn decode_pref_value(raw: &str) -> String {
         let tail = &rest[pos..];
         if let Some(after) = tail.strip_prefix("%25") {
             out.push('%');
+            rest = after;
+        } else if let Some(after) = tail.strip_prefix("%20") {
+            out.push(' ');
             rest = after;
         } else if let Some(after) = tail.strip_prefix("%7C") {
             out.push('|');
@@ -917,6 +920,10 @@ mod tests {
             r"C:\Work\My Repo".to_owned(),
             r"D:\Tools\Git\cmd\git.exe".to_owned(),
         );
+        repo_git_paths.insert(
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\repo ".to_owned(),
+            "/usr/bin/git".to_owned(),
+        );
         let saved = AppPreferences {
             language: LanguagePreference::EnUs,
             theme: ThemePreference::Light,
@@ -962,7 +969,7 @@ mod tests {
             nested_repo_order,
             git_path: "/usr/local/git/bin".to_owned(),
             repo_git_paths,
-            default_clone_dir: r"D:\workspace\我的项目".to_owned(),
+            default_clone_dir: r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\work ".to_owned(),
         };
         saved.save(&path).unwrap();
         assert_eq!(AppPreferences::load(&path), saved);

@@ -142,6 +142,8 @@ pub fn clone_repository(
     if url.is_empty() || url.starts_with('-') {
         return Err("请输入有效的远端仓库地址".into());
     }
+    let destination = crate::platform::filesystem_path(destination);
+    let destination = &*destination;
     if destination.exists() {
         let mut entries = fs::read_dir(destination)
             .map_err(|e| format!("无法检查目标目录 {}（{e}）", destination.display()))?;
@@ -176,6 +178,8 @@ pub fn clone_repository(
 
 /// Initialize a new Git repository at `directory` and return the canonicalized worktree root.
 pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result<PathBuf, String> {
+    let directory = crate::platform::filesystem_path(directory);
+    let directory = &*directory;
     if directory.join(".git").exists() {
         return Err(format!(
             "目录 {} 已包含 .git，请直接添加为工作树",
@@ -192,7 +196,8 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
         }
         cmd.arg(format!("--initial-branch={branch}"));
     }
-    cmd.arg("--").arg(crate::platform::git_path(directory));
+    cmd.arg("--")
+        .arg(crate::platform::git_path_for(directory, directory));
     let output = run(&mut cmd)?;
     if !output.status.success() {
         return Err(crate::platform::root_error(
@@ -330,6 +335,9 @@ pub fn add_worktree(
     if path.as_os_str().is_empty() {
         return Err("请输入新工作树的目录路径".into());
     }
+    let destination = target.root.join(path);
+    #[cfg(windows)]
+    let destination = crate::wsl::worktree_destination(&target.root, destination)?;
     let checkout = Checkout::read(target)?;
     let mut cmd = checkout.command();
     cmd.arg("worktree").arg("add");
@@ -340,13 +348,19 @@ pub fn add_worktree(
         cmd.args(["-b", branch]);
     }
     cmd.arg("--")
-        .arg(crate::platform::git_path_for(&target.root, path))
+        .arg(crate::platform::git_path_for(&target.root, &destination))
         .arg(target_ref);
     let output = run(&mut cmd)?;
     if !output.status.success() {
         return Err(operation_failure("创建关联工作树失败", &output));
     }
-    git::discover(path)
+    git::discover(&destination).map_err(|error| {
+        let message = crate::i18n::tr(
+            "关联工作树已创建，但无法读取其位置",
+            "The linked worktree was created, but its location could not be read",
+        );
+        format!("{message}（{error}）")
+    })
 }
 
 /// Lock a linked worktree to prevent accidental pruning or removal.
@@ -1316,7 +1330,7 @@ pub fn infer_repo_dir_name(url: &str) -> Option<String> {
 
 /// 按基础目录原有的路径分隔符风格拼接目标仓库路径，避免产生双斜杠。
 pub fn join_clone_destination(base_dir: &str, repo_name: &str) -> Option<String> {
-    let base = base_dir.trim();
+    let base = crate::platform::repository_path_input(base_dir);
     let repo = repo_name.trim();
     if base.is_empty() || repo.is_empty() {
         return None;
@@ -1347,12 +1361,13 @@ pub fn build_default_clone_destination(default_dir: &str, url: &str) -> Option<S
 /// 当用户在克隆对话框中通过目录选择器选择目录时，若选中的是非空父目录且URL可解析出仓库名，
 /// 则自动在其下追加仓库名；若所选目录为空或与仓库名同名，则直接使用该目录。
 pub fn resolve_picked_clone_destination(picked_dir: &Path, url: &str) -> PathBuf {
+    let picked_dir = crate::platform::filesystem_path(picked_dir);
     if let Some(repo_name) = infer_repo_dir_name(url) {
         let same_tail = picked_dir
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|tail| tail.eq_ignore_ascii_case(&repo_name));
-        let non_empty = fs::read_dir(picked_dir)
+        let non_empty = fs::read_dir(&*picked_dir)
             .ok()
             .and_then(|mut it| it.next())
             .is_some();

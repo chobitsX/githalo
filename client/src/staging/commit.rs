@@ -800,14 +800,15 @@ impl Repo<'_> {
         written_hooks.push(ref_hook_path);
         // 在 Windows 上向 WSL2 写入的脚本默认不含 POSIX +x 位，需一次性赋权以便 Linux Git 执行。
         crate::wsl::chmod_executable_if_wsl(&written_hooks)?;
+        let root = &self.worktree.root;
         let mut config = std::ffi::OsString::from("core.hooksPath=");
-        config.push(crate::platform::git_path(&hooks));
+        config.push(crate::platform::git_path_for(root, &hooks));
         command
             .args(["-c"])
             .arg(config)
             .env(
                 "GITHALO_ORIGINAL_HOOKS",
-                crate::platform::git_path(&original_hooks),
+                crate::platform::git_path_for(root, &original_hooks),
             )
             .env("GITHALO_COMMIT_REF", &primary_ref)
             .env(
@@ -822,19 +823,19 @@ impl Repo<'_> {
             .env("GITHALO_COMMIT_TREE", &plan.tree)
             .env(
                 "GITHALO_POST_INDEX",
-                crate::platform::git_path(&plan.remaining),
+                crate::platform::git_path_for(root, &plan.remaining),
             )
             .env(
                 "GITHALO_COMMIT_PREPARED",
-                crate::platform::git_path(&guard.prepared),
+                crate::platform::git_path_for(root, &guard.prepared),
             )
             .env(
                 "GITHALO_COMMIT_RECEIPT",
-                crate::platform::git_path(&guard.committed),
+                crate::platform::git_path_for(root, &guard.committed),
             )
             .env(
                 "GITHALO_REF_TRANSACTION",
-                crate::platform::git_path(&transaction),
+                crate::platform::git_path_for(root, &transaction),
             );
         Ok(guard)
     }

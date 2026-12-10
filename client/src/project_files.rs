@@ -365,15 +365,9 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
     }
 
     // Check if the file is tracked in HEAD using exact path bytes (no UTF-8 lossy conversion).
+    let pathspec = crate::platform::git_path(relative);
     let mut head_spec = OsString::from("HEAD:");
-    #[cfg(unix)]
-    {
-        head_spec.push(relative.as_os_str());
-    }
-    #[cfg(not(unix))]
-    {
-        head_spec.push(relative.to_string_lossy().replace('\\', "/"));
-    }
+    head_spec.push(&pathspec);
     let in_head = read_command(root)
         .args(["cat-file", "-e"])
         .arg(&head_spec)
@@ -419,7 +413,7 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
             "HEAD",
             "--",
         ])
-        .arg(relative)
+        .arg(pathspec)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()

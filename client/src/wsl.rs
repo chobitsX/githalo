@@ -38,7 +38,8 @@ impl WslPath {
     /// 将该 WSL 发行版内的某个 POSIX 绝对路径映射回 Windows UNC 路径（沿用当前 `host` 风格）。
     pub fn to_windows_unc(&self, linux_abs_path: &str) -> PathBuf {
         let normalized = normalize_linux_path(linux_abs_path);
-        let prefix = format!(r"\\{}\{}", self.host.as_str(), self.distro);
+        // Verbatim UNC keeps Win32 from normalizing valid Linux names on the way back.
+        let prefix = format!(r"\\?\UNC\{}\{}", self.host.as_str(), self.distro);
         if normalized == "/" {
             PathBuf::from(format!(r"{prefix}\"))
         } else {
@@ -99,14 +100,29 @@ pub fn parse_wsl_path(path: &Path) -> Option<WslPath> {
 
 /// 从字符串解析 WSL2 UNC 路径。
 pub fn parse_wsl_path_str(raw: &str) -> Option<WslPath> {
-    let trimmed = raw.trim();
-    let rest = strip_prefix_ignore_ascii_case(trimmed, r"\\?\UNC\")
-        .or_else(|| strip_prefix_ignore_ascii_case(trimmed, r"//?/UNC/"))
-        .or_else(|| trimmed.strip_prefix(r"\\"))
-        .or_else(|| trimmed.strip_prefix("//"))?;
+    let (host, distro, suffix) = wsl_unc_parts(raw)?;
+    let mut linux_path = String::new();
+    for part in suffix.split(['\\', '/']).filter(|part| !part.is_empty()) {
+        linux_path.push('/');
+        linux_path.push_str(part);
+    }
+    if linux_path.is_empty() {
+        linux_path.push('/');
+    }
+    Some(WslPath {
+        host,
+        distro: distro.to_owned(),
+        linux_path,
+    })
+}
 
-    let mut segments = rest.split(['\\', '/']);
-    let host_raw = segments.next()?;
+fn wsl_unc_parts(raw: &str) -> Option<(WslUncHost, &str, &str)> {
+    let rest = strip_prefix_ignore_ascii_case(raw, r"\\?\UNC\")
+        .or_else(|| strip_prefix_ignore_ascii_case(raw, "//?/UNC/"))
+        .or_else(|| raw.strip_prefix(r"\\"))
+        .or_else(|| raw.strip_prefix("//"))?;
+
+    let (host_raw, rest) = rest.split_once(['\\', '/'])?;
     let host = if host_raw.eq_ignore_ascii_case("wsl.localhost") {
         WslUncHost::WslLocalhost
     } else if host_raw.eq_ignore_ascii_case("wsl$") {
@@ -115,33 +131,21 @@ pub fn parse_wsl_path_str(raw: &str) -> Option<WslPath> {
         return None;
     };
 
-    let distro = segments.next()?.trim();
+    let (distro, suffix) = rest.split_once(['\\', '/']).unwrap_or((rest, ""));
     if distro.is_empty() || distro == "." || distro == ".." {
         return None;
     }
+    Some((host, distro, suffix))
+}
 
-    let mut linux = String::new();
-    for seg in segments {
-        if seg.is_empty() {
-            continue;
-        }
-        linux.push('/');
-        linux.push_str(seg);
-    }
-    if linux.is_empty() {
-        linux.push('/');
-    }
-
-    Some(WslPath {
-        host,
-        distro: distro.to_owned(),
-        linux_path: linux,
-    })
+pub(crate) fn distro_for_path(path: &Path) -> Option<&str> {
+    let (_, distro, _) = wsl_unc_parts(path.to_str()?)?;
+    Some(distro)
 }
 
 /// 快速判断路径是否位于 WSL2 发行版中。
 pub fn is_wsl_path(path: &Path) -> bool {
-    parse_wsl_path(path).is_some()
+    distro_for_path(path).is_some()
 }
 
 /// 判断原始字符串是否为 WSL 内可直接执行的 Linux 路径（或指向同一发行版的 WSL UNC 路径），
@@ -245,12 +249,12 @@ pub fn to_wsl_location(target_distro: &str, value: &str) -> OsString {
 /// 将 WSL 内 `git` 输出的 POSIX 路径转换回 Windows 可通过 `std::fs` 访问的 UNC 路径。
 ///
 /// 若输出本身不是以 `/` 开头的绝对路径（例如相对路径 `.git/hooks`），则原样返回相对 `PathBuf`。
-pub fn from_wsl_output_path(context: &WslPath, raw_output: &str) -> PathBuf {
-    let trimmed = raw_output.trim_end_matches(['\r', '\n']);
-    if trimmed.starts_with('/') {
-        context.to_windows_unc(trimmed)
+pub fn from_wsl_output_path(context: &WslPath, path: &str) -> PathBuf {
+    // The caller has already removed the record delimiter.
+    if path.starts_with('/') {
+        context.to_windows_unc(path)
     } else {
-        PathBuf::from(trimmed.replace('/', r"\"))
+        PathBuf::from(path.replace('/', r"\"))
     }
 }
 
@@ -373,16 +377,82 @@ pub fn is_wsl_command(cmd: &Command) -> bool {
 /// - `--cd /` 避免 `wsl.exe` 尝试将当前 Windows 工作目录翻译为 `/mnt/...` 带来的额外耗时或警告；
 /// - `--exec` 直接跳过 Linux login shell，无二次分词/注入风险，且启动延迟最低。
 pub fn wsl_git_command(distro: &str, git_program: Option<&str>) -> Command {
-    let mut cmd = crate::platform::background_command("wsl.exe");
     let existing_wslenv = std::env::var("WSLENV").ok();
     let base_wslenv = build_base_wslenv(existing_wslenv.as_deref());
     let program = git_program
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("git");
-    cmd.env("WSLENV", base_wslenv)
-        .args(["-d", distro, "--cd", "/", "--exec", program]);
+    let mut cmd = wsl_exec_command(distro, program);
+    cmd.env("WSLENV", base_wslenv);
     cmd
+}
+
+fn wsl_exec_command(distro: &str, program: &str) -> Command {
+    let mut cmd = crate::platform::background_command("wsl.exe");
+    cmd.args(["-d", distro, "--cd", "/", "--exec", program]);
+    cmd
+}
+
+/// Query Linux only when the Windows share cannot provide a file ID.
+#[cfg(windows)]
+pub(crate) fn directory_identity(path: &WslPath) -> Result<(u64, u64), String> {
+    let error = crate::i18n::tr(
+        "无法辨识 WSL Git 目录",
+        "Cannot identify the WSL Git directory",
+    );
+    let output = crate::git::checked(
+        wsl_exec_command(&path.distro, "stat")
+            .args(["-L", "-c", "%d %i", "--", &path.linux_path])
+            .stdin(Stdio::null()),
+        error,
+    )?;
+    parse_directory_identity(&output).ok_or_else(|| error.to_owned())
+}
+
+#[cfg(any(windows, test))]
+fn parse_directory_identity(output: &[u8]) -> Option<(u64, u64)> {
+    let mut fields = std::str::from_utf8(output).ok()?.split_ascii_whitespace();
+    let device = fields.next()?.parse().ok()?;
+    let inode = fields.next()?.parse().ok()?;
+    (inode != 0 && fields.next().is_none()).then_some((device, inode))
+}
+
+#[cfg(windows)]
+pub(crate) fn worktree_destination(root: &Path, destination: PathBuf) -> Result<PathBuf, String> {
+    match (parse_wsl_path(root), parse_wsl_path(&destination)) {
+        (None, None) => Ok(destination),
+        (Some(source), None) => mounted_path(&source, &destination),
+        (Some(source), Some(target)) if source.distro.eq_ignore_ascii_case(&target.distro) => {
+            Ok(source.to_windows_unc(&target.linux_path))
+        }
+        _ => Err(crate::i18n::tr(
+            "关联工作树应位于与源仓库相同的 Git 执行环境",
+            "The linked worktree must use the same Git environment as its source repository",
+        )
+        .into()),
+    }
+}
+
+/// Express a Windows mount in the same distribution used to run Git.
+#[cfg(windows)]
+fn mounted_path(context: &WslPath, windows_path: &Path) -> Result<PathBuf, String> {
+    let error = crate::i18n::tr(
+        "无法在 WSL 中访问目标路径",
+        "Cannot access the destination path in WSL",
+    );
+    let output = crate::git::checked(
+        wsl_exec_command(&context.distro, "wslpath")
+            .args(["-a", "-u"])
+            .arg(crate::platform::shell_path(windows_path))
+            .stdin(Stdio::null()),
+        error,
+    )?;
+    let path = std::str::from_utf8(output.strip_suffix(b"\n").unwrap_or(&output))
+        .ok()
+        .filter(|path| path.starts_with('/') && !path.contains('\0'))
+        .ok_or_else(|| error.to_owned())?;
+    Ok(context.to_windows_unc(path))
 }
 
 /// 在 Windows 上针对位于 WSL2 的临时脚本（例如 commit 事务 hooks）批量赋予 Linux 可执行权限 (`0700`)。
@@ -410,10 +480,8 @@ pub fn chmod_executable_if_wsl(paths: &[PathBuf]) -> Result<(), String> {
         return Ok(());
     }
 
-    let mut cmd = crate::platform::background_command("wsl.exe");
-    cmd.args(["-d", &wsl.distro, "--cd", "/", "--exec", "chmod", "0700"])
-        .args(&linux_paths)
-        .stdin(Stdio::null());
+    let mut cmd = wsl_exec_command(&wsl.distro, "chmod");
+    cmd.arg("0700").args(&linux_paths).stdin(Stdio::null());
     let output = cmd
         .output()
         .map_err(|err| format!("无法在 WSL2 中设置脚本执行权限（{err}）"))?;
@@ -434,9 +502,8 @@ pub fn locate_wsl_git(distro: &str, program: &str) -> Option<String> {
     if program.starts_with('/') {
         return Some(normalize_linux_path(program));
     }
-    let mut cmd = crate::platform::background_command("wsl.exe");
-    let output = cmd
-        .args(["-d", distro, "--cd", "/", "--exec", "which", program])
+    let output = wsl_exec_command(distro, "which")
+        .arg(program)
         .stdin(Stdio::null())
         .output()
         .ok()?;
@@ -486,7 +553,9 @@ fn strip_prefix_ignore_ascii_case<'a>(value: &'a str, prefix: &str) -> Option<&'
 fn is_windows_drive_or_exe(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let has_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    let has_exe = raw.len() >= 4 && raw[raw.len() - 4..].eq_ignore_ascii_case(".exe");
+    let has_exe = bytes
+        .last_chunk::<4>()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".exe"));
     let has_backslash = raw.contains('\\');
     has_drive || has_exe || has_backslash
 }
@@ -569,22 +638,22 @@ mod tests {
     fn round_trips_wsl_output_paths_and_windows_drive_mounts() {
         let ctx_localhost = parse_wsl_path_str(r"\\wsl.localhost\Ubuntu\home\alice\repo").unwrap();
         assert_eq!(
-            from_wsl_output_path(&ctx_localhost, "/home/alice/repo/.git\n"),
-            PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git")
+            from_wsl_output_path(&ctx_localhost, "/home/alice/repo/.git"),
+            PathBuf::from(r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\repo\.git")
         );
         assert_eq!(
             from_wsl_output_path(&ctx_localhost, "/"),
-            PathBuf::from(r"\\wsl.localhost\Ubuntu\")
+            PathBuf::from(r"\\?\UNC\wsl.localhost\Ubuntu\")
         );
         assert_eq!(
-            from_wsl_output_path(&ctx_localhost, ".git/hooks\n"),
+            from_wsl_output_path(&ctx_localhost, ".git/hooks"),
             PathBuf::from(r".git\hooks")
         );
 
         let ctx_dollar = parse_wsl_path_str(r"\\wsl$\Debian\work\app").unwrap();
         assert_eq!(
             from_wsl_output_path(&ctx_dollar, "/work/app-wt"),
-            PathBuf::from(r"\\wsl$\Debian\work\app-wt")
+            PathBuf::from(r"\\?\UNC\wsl$\Debian\work\app-wt")
         );
 
         assert_eq!(
@@ -602,6 +671,56 @@ mod tests {
         assert_eq!(
             to_wsl_arg_str("Ubuntu", r"src\ui\admin.rs"),
             "src/ui/admin.rs"
+        );
+    }
+
+    #[test]
+    fn round_trips_whitespace_in_repository_names() {
+        let original = Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\ demo ");
+        let context = parse_wsl_path(original).unwrap();
+        assert_eq!(context.linux_path, "/home/alice/ demo ");
+        assert_eq!(to_wsl_arg_path("Ubuntu", original), "/home/alice/ demo ");
+        assert_eq!(
+            from_wsl_output_path(&context, &context.linux_path),
+            original
+        );
+        assert_eq!(
+            from_wsl_output_path(&context, "/home/alice/demo\n"),
+            PathBuf::from("\\\\?\\UNC\\wsl.localhost\\Ubuntu\\home\\alice\\demo\n")
+        );
+    }
+
+    #[test]
+    fn directory_identity_requires_an_inode_from_stat() {
+        assert_eq!(
+            parse_directory_identity(b"2049 660233\n"),
+            Some((2049, 660233))
+        );
+        assert_eq!(parse_directory_identity(b"0 660234\n"), Some((0, 660234)));
+        for invalid in [b"2049 0\n".as_slice(), b"2049", b"2049 -1", b"2049 1 2"] {
+            assert_eq!(parse_directory_identity(invalid), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn linked_worktree_keeps_the_source_distribution_and_share_alias() {
+        let source = Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\repo");
+        assert_eq!(
+            worktree_destination(source, PathBuf::from(r"\\wsl$\Ubuntu\home\alice\linked "))
+                .unwrap(),
+            PathBuf::from(r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\linked ")
+        );
+        assert!(
+            worktree_destination(source, PathBuf::from(r"\\wsl$\Debian\home\alice\linked"))
+                .is_err()
+        );
+        assert!(
+            worktree_destination(
+                Path::new(r"C:\repo"),
+                PathBuf::from(r"\\wsl$\Ubuntu\home\alice\linked"),
+            )
+            .is_err()
         );
     }
 
@@ -638,6 +757,13 @@ mod tests {
         );
         assert!(resolve_wsl_git_program("Ubuntu", r"C:\Program Files\Git\cmd\git.exe").is_err());
         assert!(resolve_wsl_git_program("Ubuntu", r"\\wsl.localhost\Debian\usr\bin\git").is_err());
+        assert_eq!(
+            resolve_wsl_git_program("Ubuntu", "自定义")
+                .unwrap()
+                .as_deref(),
+            Some("自定义")
+        );
+        assert!(resolve_wsl_git_program("Ubuntu", "自定义.ExE").is_err());
     }
 
     #[test]

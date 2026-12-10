@@ -1203,7 +1203,7 @@ pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<C
         revision,
         "--",
     ])
-    .arg(path);
+    .arg(crate::platform::git_path(path));
     let data = run(&mut cmd)?;
     if data.is_empty() {
         return Ok(Vec::new());
@@ -1241,7 +1241,7 @@ pub fn file_blame(root: &Path, revision: &str, path: &Path) -> Result<Vec<BlameL
     verify_worktree_path(path)?;
     let mut cmd = read_command(root);
     cmd.args(["blame", "--porcelain", revision, "--"])
-        .arg(path)
+        .arg(crate::platform::git_path(path))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;

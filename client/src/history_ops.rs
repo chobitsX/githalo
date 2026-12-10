@@ -1270,8 +1270,11 @@ fn build_tree_without_selected_changes(
 
     let index_cmd = || {
         let mut cmd = checkout.write_command();
-        cmd.env("GIT_INDEX_FILE", crate::platform::git_path(&tmp_index))
-            .args(["-c", "core.splitIndex=false"]);
+        cmd.env(
+            "GIT_INDEX_FILE",
+            crate::platform::git_path_for(&checkout.worktree.root, &tmp_index),
+        )
+        .args(["-c", "core.splitIndex=false"]);
         cmd
     };
 

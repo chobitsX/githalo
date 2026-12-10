@@ -789,7 +789,13 @@ impl Checkout {
         theirs: &[u8],
         yours_first: bool,
     ) -> Result<Vec<u8>, String> {
-        let tmp = tempfile::tempdir().map_err(|e| format!("无法创建合并临时目录（{e}）"))?;
+        let root = &self.worktree.root;
+        let tmp = if cfg!(windows) && crate::wsl::is_wsl_path(root) {
+            tempfile::tempdir_in(&self.identity.git_dir)
+        } else {
+            tempfile::tempdir()
+        }
+        .map_err(|e| format!("无法创建合并临时目录（{e}）"))?;
         let base_p = tmp.path().join("base");
         let yours_p = tmp.path().join("yours");
         let theirs_p = tmp.path().join("theirs");
@@ -816,9 +822,9 @@ impl Checkout {
                 "-L",
                 "__GITHALO_CONFLICT_THEIRS__",
             ])
-            .arg(&yours_p)
-            .arg(&base_p)
-            .arg(&theirs_p))?;
+            .arg(crate::platform::git_path_for(root, &yours_p))
+            .arg(crate::platform::git_path_for(root, &base_p))
+            .arg(crate::platform::git_path_for(root, &theirs_p)))?;
         // `git merge-file` exits 0 on clean merge and 1..=127 on conflict count; >127 or negative is error.
         let code = out.status.code().unwrap_or(-1);
         if !(0..=127).contains(&code) {

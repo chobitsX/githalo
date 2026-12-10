@@ -16,15 +16,37 @@ pub(crate) fn background_command(program: impl AsRef<OsStr>) -> Command {
     command
 }
 
-/// Keep native canonical paths for filesystem identity. Git and its bundled
-/// POSIX shell expect drive or UNC paths, including in environment variables.
-/// For Windows WSL2 UNC paths, translate directly to the POSIX path inside the distro.
+/// Preserve trailing whitespace in Linux directory names entered as WSL paths.
+pub fn repository_path_input(value: &str) -> &str {
+    let path = value.trim_start();
+    if crate::wsl::is_wsl_path(Path::new(path)) {
+        path
+    } else {
+        path.trim_end()
+    }
+}
+
+pub(crate) fn filesystem_path(path: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        // An existing verbatim UNC path already bypasses Win32 name normalization.
+        if !matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimUNC(..))
+        ) && let Some(wsl) = crate::wsl::parse_wsl_path(path)
+        {
+            return Cow::Owned(wsl.to_windows_unc(&wsl.linux_path));
+        }
+    }
+    Cow::Borrowed(path)
+}
+
+/// Format paths for native Git. On Windows this also normalizes relative paths
+/// to use forward slashes, which Linux Git expects in pathspecs.
 pub fn git_path(path: &Path) -> Cow<'_, OsStr> {
     #[cfg(windows)]
     {
-        if let Some(wsl) = crate::wsl::parse_wsl_path(path) {
-            return Cow::Owned(std::ffi::OsString::from(wsl.linux_path));
-        }
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
         Cow::Owned(OsString::from_wide(&external_path(path, b'/')))
@@ -41,8 +63,8 @@ pub fn git_path(path: &Path) -> Cow<'_, OsStr> {
 pub fn git_path_for<'a>(context_path: &Path, path: &'a Path) -> Cow<'a, OsStr> {
     #[cfg(windows)]
     {
-        if let Some(wsl) = crate::wsl::parse_wsl_path(context_path) {
-            return Cow::Owned(crate::wsl::to_wsl_arg_path(&wsl.distro, path));
+        if let Some(distro) = crate::wsl::distro_for_path(context_path) {
+            return Cow::Owned(crate::wsl::to_wsl_arg_path(distro, path));
         }
     }
     #[cfg(not(windows))]
@@ -65,8 +87,8 @@ pub fn git_location(value: &str) -> Cow<'_, OsStr> {
 pub fn git_location_for<'a>(context_path: &Path, value: &'a str) -> Cow<'a, OsStr> {
     #[cfg(windows)]
     {
-        if let Some(wsl) = crate::wsl::parse_wsl_path(context_path) {
-            return Cow::Owned(crate::wsl::to_wsl_location(&wsl.distro, value));
+        if let Some(distro) = crate::wsl::distro_for_path(context_path) {
+            return Cow::Owned(crate::wsl::to_wsl_location(distro, value));
         }
     }
     #[cfg(not(windows))]
@@ -76,7 +98,7 @@ pub fn git_location_for<'a>(context_path: &Path, value: &'a str) -> Cow<'a, OsSt
 
 /// Map a filesystem path reported by a Git subprocess back into a host-accessible path.
 /// For Windows WSL2 repositories, POSIX absolute paths (e.g. `/home/alice/repo`) are mapped
-/// back to the matching Windows UNC path (`\\wsl.localhost\<distro>\home\alice\repo`).
+/// back to a verbatim UNC path in the same distribution.
 pub fn resolve_git_output_path(context_path: &Path, raw: &OsStr) -> std::path::PathBuf {
     #[cfg(windows)]
     {
@@ -303,9 +325,9 @@ mod tests {
             (r"\\server\share\repo", "//server/share/repo"),
             (
                 r"\\wsl.localhost\Ubuntu\home\alice\repo",
-                "/home/alice/repo",
+                "//wsl.localhost/Ubuntu/home/alice/repo",
             ),
-            (r"\\?\UNC\wsl$\Debian\srv\app", "/srv/app"),
+            (r"\\?\UNC\wsl$\Debian\srv\app", "//wsl$/Debian/srv/app"),
             (r"src\main.rs", "src/main.rs"),
         ] {
             assert_eq!(&*git_path(Path::new(input)), OsStr::new(expected));
@@ -313,12 +335,20 @@ mod tests {
 
         let wsl_ctx = Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo");
         assert_eq!(
+            &*filesystem_path(Path::new(r"\\wsl.localhost\Ubuntu\home\alice\repo ")),
+            Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\repo ")
+        );
+        assert_eq!(
+            &*git_path_for(wsl_ctx, wsl_ctx),
+            OsStr::new("/home/alice/repo")
+        );
+        assert_eq!(
             &*git_path_for(wsl_ctx, Path::new(r"D:\shared\patch.diff")),
             OsStr::new("/mnt/d/shared/patch.diff")
         );
         assert_eq!(
             resolve_git_output_path(wsl_ctx, OsStr::new("/home/alice/repo/.git")),
-            std::path::PathBuf::from(r"\\wsl.localhost\Ubuntu\home\alice\repo\.git")
+            std::path::PathBuf::from(r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\repo\.git")
         );
     }
 }

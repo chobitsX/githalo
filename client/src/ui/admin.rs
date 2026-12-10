@@ -12,8 +12,8 @@ use githalo::code_style::{
     MIN_CODE_FONT_SIZE,
 };
 use githalo::git_env::{
-    GitBinarySettings, GitProbeResult, effective_override_for, probe_git_executable,
-    probe_git_executable_for_repo, resolve_git_executable,
+    GitBinarySettings, GitProbeResult, compile_settings, effective_override_for,
+    explicit_override_roots, probe_git_executable, probe_git_executable_for_repo,
 };
 use githalo::history::ChangedFile;
 use githalo::i18n::{
@@ -774,7 +774,7 @@ impl DesktopView {
             return;
         }
         let url = form.url_input.read(cx).text().trim().to_owned();
-        let dest = form.dest_input.read(cx).text().trim().to_owned();
+        let dest = githalo::platform::repository_path_input(form.dest_input.read(cx).text());
         let branch = form.branch_input.read(cx).text().trim().to_owned();
         if url.is_empty() {
             form.error = Some(tr("请输入仓库地址", "Enter a repository URL").into());
@@ -861,7 +861,7 @@ impl DesktopView {
         if form.dir_input.read(cx).is_composing() || form.branch_input.read(cx).is_composing() {
             return;
         }
-        let dir = form.dir_input.read(cx).text().trim().to_owned();
+        let dir = githalo::platform::repository_path_input(form.dir_input.read(cx).text());
         let branch = form.branch_input.read(cx).text().trim().to_owned();
         if dir.is_empty() {
             form.error = Some(tr("请输入目标目录路径", "Enter a directory path").into());
@@ -3088,13 +3088,9 @@ impl DesktopView {
         if let Some(val) = self.repo_git_paths.get(direct.as_ref()) {
             return Some((direct.into_owned(), val.clone()));
         }
-        if let Ok(canon) = std::fs::canonicalize(root) {
-            let canon_str = canon.to_string_lossy();
-            if let Some(val) = self.repo_git_paths.get(canon_str.as_ref()) {
-                return Some((canon_str.into_owned(), val.clone()));
-            }
-        }
-        None
+        let explicit = effective_override_for(root).filter(|entry| !entry.inherited)?;
+        let value = self.repo_git_paths.get(&explicit.matched_repo_root)?;
+        Some((explicit.matched_repo_root, value.clone()))
     }
 
     fn remove_repo_git_override_keys(&mut self, root: &Path) -> bool {
@@ -3102,13 +3098,8 @@ impl DesktopView {
             .repo_git_paths
             .remove(root.to_string_lossy().as_ref())
             .is_some();
-        if let Ok(canon) = std::fs::canonicalize(root)
-            && self
-                .repo_git_paths
-                .remove(canon.to_string_lossy().as_ref())
-                .is_some()
-        {
-            removed = true;
+        for key in explicit_override_roots(root) {
+            removed |= self.repo_git_paths.remove(&key).is_some();
         }
         removed
     }
@@ -3118,11 +3109,26 @@ impl DesktopView {
             default_git_path: self.git_path.clone(),
             repo_git_paths: self.repo_git_paths.clone(),
         };
-        githalo::git_env::apply_settings(&settings);
+        self.git_settings_generation = self.git_settings_generation.wrapping_add(1);
+        let generation = self.git_settings_generation;
         self.save_preferences();
-        self.refresh_global_git_probe(cx);
-        self.notice = Some(notice);
-        self.dispatch(Action::Reload, cx);
+        let build = cx
+            .background_executor()
+            .spawn(async move { compile_settings(&settings) });
+        cx.spawn(async move |view, cx| {
+            let routing = build.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.git_settings_generation != generation {
+                    return;
+                }
+                routing.apply();
+                view.refresh_global_git_probe(cx);
+                view.notice = Some(notice);
+                view.dispatch(Action::Reload, cx);
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -3214,7 +3220,9 @@ impl DesktopView {
         };
         dialog.probe_seq = dialog.probe_seq.wrapping_add(1);
         let seq = dialog.probe_seq;
+        let input_id = dialog.path_input.entity_id();
         dialog.probing = true;
+        dialog.probe_result = None;
         dialog.error = None;
         let raw = dialog.path_input.read(cx).text().to_owned();
         let repo_root = dialog.repo.as_ref().map(|(_, _, root)| root.clone());
@@ -3228,7 +3236,8 @@ impl DesktopView {
                 .update(cx, |view, _| {
                     matches!(
                         &view.overlay,
-                        Some(Overlay::Dialog(Dialog::GitPathConfig(d))) if d.probe_seq == seq
+                        Some(Overlay::Dialog(Dialog::GitPathConfig(d)))
+                            if d.probe_seq == seq && d.path_input.entity_id() == input_id
                     )
                 })
                 .unwrap_or(false);
@@ -3242,15 +3251,21 @@ impl DesktopView {
                     let _ =
                         tx.send_blocking(probe_git_executable_for_repo(repo_root.as_deref(), &raw));
                 });
-            let Ok(result) = rx.recv().await else {
-                return;
-            };
+            let result = rx.recv().await.unwrap_or_else(|_| {
+                Err(tr(
+                    "无法完成 Git 版本检测",
+                    "Could not finish checking the Git version",
+                )
+                .into())
+            });
             let _ = view.update(cx, |view, cx| {
                 if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut view.overlay
                     && d.probe_seq == seq
+                    && d.path_input.entity_id() == input_id
                 {
                     d.probing = false;
                     d.probe_result = Some(result);
+                    d.error = None;
                     cx.notify();
                 }
             });
@@ -3607,31 +3622,28 @@ impl DesktopView {
         let Some(Overlay::Dialog(Dialog::GitPathConfig(dialog))) = &self.overlay else {
             return;
         };
-        let raw = dialog.path_input.read(cx).text().trim().to_owned();
+        let input = dialog.path_input.read(cx);
+        if input.is_composing() {
+            return;
+        }
+        let raw = input.text().trim().to_owned();
         let repo = dialog.repo.clone();
         let return_to_settings = dialog.return_to_settings;
-        let probe_err = match &dialog.probe_result {
-            Some(Err(err)) if !dialog.probing => Some(err.clone()),
-            _ => None,
-        };
         if !raw.is_empty() {
-            let validation = if let Some((_, _, root)) = &repo
-                && let Some(wsl) = githalo::wsl::parse_wsl_path(root)
-            {
-                githalo::wsl::resolve_wsl_git_program(&wsl.distro, &raw).map(|_| ())
-            } else {
-                resolve_git_executable(&raw).map(|_| ())
+            let error = match &dialog.probe_result {
+                Some(Ok(_)) => None,
+                Some(Err(error)) => Some(error.clone()),
+                None => Some(
+                    tr(
+                        "请等待 Git 版本检测完成",
+                        "Wait for the Git version check to finish",
+                    )
+                    .into(),
+                ),
             };
-            if let Err(err) = validation {
+            if let Some(error) = error {
                 if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut self.overlay {
-                    d.error = Some(err.into());
-                    cx.notify();
-                }
-                return;
-            }
-            if let Some(err) = probe_err {
-                if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut self.overlay {
-                    d.error = Some(err.into());
+                    d.error = Some(error.into());
                     cx.notify();
                 }
                 return;

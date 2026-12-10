@@ -532,8 +532,10 @@ impl<'a> Repo<'a> {
     fn command(&self, index: Index<'_>) -> Command {
         let mut cmd = git::read_command(&self.worktree.root);
         if let Some(index) = index {
-            cmd.args(["-c", "core.hooksPath=/dev/null"])
-                .env("GIT_INDEX_FILE", crate::platform::git_path(index));
+            cmd.args(["-c", "core.hooksPath=/dev/null"]).env(
+                "GIT_INDEX_FILE",
+                crate::platform::git_path_for(&self.worktree.root, index),
+            );
         }
         cmd
     }
