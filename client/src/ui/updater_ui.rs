@@ -955,7 +955,9 @@ impl DesktopView {
         let info = status_bar_pill_summary(&self.app_update)?;
         let t = theme();
         let (bg, border, fg, icon_color, dot_color, hover_bg, hover_border) = match info.tone {
-            UpdateTone::Checking => (t.card, t.border, t.muted, t.muted, t.brand, t.hover, t.brand),
+            UpdateTone::Checking => (
+                t.card, t.border, t.muted, t.muted, t.brand, t.hover, t.brand,
+            ),
             UpdateTone::Available => (
                 t.card,
                 t.border,
@@ -1144,10 +1146,9 @@ fn status_bar_pill_summary(state: &AppUpdateState) -> Option<StatusBarUpdatePill
         } => {
             let ratio = download_stage_progress_ratio(*stage, *percent);
             let label = match stage {
-                DownloadStage::Downloading => percent.map_or_else(
-                    || tr("下载中", "Updating").to_owned(),
-                    |p| format!("{p}%"),
-                ),
+                DownloadStage::Downloading => {
+                    percent.map_or_else(|| tr("下载中", "Updating").to_owned(), |p| format!("{p}%"))
+                }
                 DownloadStage::VerifyingChecksum => tr("校验中", "Verifying").to_owned(),
                 DownloadStage::ExtractingApp => tr("解压中", "Extracting").to_owned(),
                 DownloadStage::VerifyingSignature => tr("验签中", "Signing").to_owned(),
@@ -1290,8 +1291,7 @@ mod tests {
             .is_none()
         );
 
-        let checking =
-            status_bar_pill_summary(&AppUpdateState::Checking { manual: true }).unwrap();
+        let checking = status_bar_pill_summary(&AppUpdateState::Checking { manual: true }).unwrap();
         assert_eq!(checking.tone, UpdateTone::Checking);
         assert!(checking.label.is_some());
         assert!(!checking.show_dot);
