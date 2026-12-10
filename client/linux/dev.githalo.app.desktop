@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=GitHalo
+Comment=Manage Git repositories
+Comment[zh_CN]=管理 Git 仓库
+Exec=/usr/bin/githalo
+Icon=dev.githalo.app
+Terminal=false
+Categories=Development;RevisionControl;
+StartupWMClass=dev.githalo.app

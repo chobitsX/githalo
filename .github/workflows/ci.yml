@@ -61,6 +61,52 @@ jobs:
         working-directory: client
         run: cargo build --release --locked
 
+  linux-desktop:
+    name: Linux Desktop (amd64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential desktop-file-utils dpkg-dev jq pkg-config \
+            libfontconfig1-dev libfreetype-dev libwayland-dev libxcb1-dev libxkbcommon-x11-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client -> target
+      - name: Clippy and test (desktop)
+        working-directory: client
+        run: |
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked -- --test-threads=4
+      - name: Build DEB and checksum
+        env:
+          GITHALO_DEB_PREVIEW: ${{ github.run_number }}.${{ github.run_attempt }}
+        run: bash client/linux/package.sh "$RUNNER_TEMP/githalo-linux"
+      - name: Verify install on Ubuntu 24.04 and 26.04
+        working-directory: ${{ runner.temp }}/githalo-linux
+        run: |
+          sha256sum --check --strict ./*.deb.sha256
+          for ubuntu in 24.04 26.04; do
+            docker run --rm --volume "$PWD:/packages:ro" "ubuntu:$ubuntu" bash -euo pipefail -c '
+              apt-get update -qq
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+                desktop-file-utils /packages/GitHalo-*.deb
+              desktop-file-validate /usr/share/applications/dev.githalo.app.desktop
+              test -x /usr/bin/githalo
+              ldd /usr/bin/githalo | awk "/not found/ { print; missing = 1 } END { exit missing }"
+            '
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GitHalo-Linux-amd64
+          if-no-files-found: error
+          path: ${{ runner.temp }}/githalo-linux/*
+
   windows-desktop:
     name: Windows Desktop (x64)
     runs-on: windows-latest
