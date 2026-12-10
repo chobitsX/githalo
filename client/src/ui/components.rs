@@ -432,6 +432,7 @@ pub(super) enum Icon {
     DiffApplyRight,
     DiffRevert,
     Download,
+    DownloadTray,
     ExpandAll,
     Eye,
     File,
@@ -582,6 +583,12 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                 Icon::Download => {
                     draw(&[(8., 2.8), (8., 12.5)]);
                     draw(&[(4.5, 9.), (8., 12.6), (11.5, 9.)]);
+                    &[]
+                }
+                Icon::DownloadTray => {
+                    draw(&[(8., 2.5), (8., 10.2)]);
+                    draw(&[(5., 7.3), (8., 10.3), (11., 7.3)]);
+                    draw(&[(2.8, 10.5), (2.8, 13.0), (13.2, 13.0), (13.2, 10.5)]);
                     &[]
                 }
                 Icon::Upload => {

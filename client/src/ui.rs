@@ -396,8 +396,7 @@ pub struct DesktopView {
     pub(super) last_update_check_epoch: u64,
     pub(super) skipped_update_version: String,
     app_update: updater_ui::AppUpdateState,
-    pub(super) update_toast_dismissed: bool,
-    pub(super) update_toast_dismissed_version: Option<String>,
+    auto_update_generation: u64,
     last_activation_reload: Option<Instant>,
     suppress_activation_reload_until: Option<Instant>,
     last_handled_conflict_seq: u64,
@@ -697,14 +696,13 @@ impl DesktopView {
             last_update_check_epoch: prefs.last_update_check_epoch,
             skipped_update_version: prefs.skipped_update_version,
             app_update: updater_ui::AppUpdateState::Idle,
-            update_toast_dismissed: false,
-            update_toast_dismissed_version: None,
+            auto_update_generation: 0,
             last_activation_reload: Some(Instant::now()),
             suppress_activation_reload_until: None,
             last_handled_conflict_seq: 0,
         };
         view.refresh_app_menus(cx);
-        view.schedule_auto_update_check(cx);
+        view.restart_auto_update_loop(true, cx);
         view.restart_auto_fetch_loop(cx);
         view.start_relative_time_ticker(cx);
         view
@@ -3855,7 +3853,6 @@ impl Render for DesktopView {
                         .into_any_element()
                 })
                 .child(self.status_bar(cx))
-                .children(self.render_update_toast(cx))
         };
         root.children(self.render_overlay(window, cx))
     }

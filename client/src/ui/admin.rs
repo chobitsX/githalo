@@ -5576,8 +5576,8 @@ impl DesktopView {
                                 "settings-toggle-auto-updates",
                                 tr("自动检查新版本", "Automatically Check for Updates"),
                                 tr(
-                                    "启动后在后台静默检查可用更新，发现新版本时在顶栏轻提示",
-                                    "Silently check for available updates in the background on launch",
+                                    "启动后及运行期间每小时在后台静默检查更新，有新版本时在右下角显示下载提示图标",
+                                    "Silently check for updates on launch and every hour; show a compact download icon in the bottom-right status bar when available",
                                 ),
                                 None,
                                 self.auto_check_updates,
@@ -5585,6 +5585,7 @@ impl DesktopView {
                                 cx.listener(|view, _, _, cx| {
                                     view.auto_check_updates = !view.auto_check_updates;
                                     view.save_preferences();
+                                    view.restart_auto_update_loop(view.auto_check_updates, cx);
                                     cx.notify();
                                 }),
                             )

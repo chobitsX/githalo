@@ -443,7 +443,7 @@ pub struct AppPreferences {
     pub auto_fetch_interval: AutoFetchInterval,
     /// 后台静默自动获取远端更新的范围（默认仅当前选中仓库）。
     pub auto_fetch_scope: AutoFetchScope,
-    /// 上次自动检查更新的 Unix 秒时间戳（用于 6 小时冷却节流）。
+    /// 上次自动检查更新的 Unix 秒时间戳（用于 1 小时冷却节流）。
     pub last_update_check_epoch: u64,
     /// 用户主动选择「跳过此版本」的版本号（如 `0.8.1`）。
     pub skipped_update_version: String,
@@ -501,7 +501,7 @@ impl Default for AppPreferences {
             show_branches_panel: false,
             show_branches_drawer: true,
             branches_group_by_dir: true,
-            branches_show_tags: false,
+            branches_show_tags: true,
             branches_only_favorites: false,
             branches_click_mode: BranchClickMode::Filter,
             favorite_branches,
@@ -897,6 +897,7 @@ mod tests {
     fn preferences_round_trip_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.ini");
+        assert!(AppPreferences::default().branches_show_tags);
         assert_eq!(AppPreferences::load(&path), AppPreferences::default());
 
         let mut favorites = BTreeSet::new();
@@ -938,7 +939,7 @@ mod tests {
             show_branches_panel: true,
             show_branches_drawer: false,
             branches_group_by_dir: false,
-            branches_show_tags: true,
+            branches_show_tags: false,
             branches_only_favorites: true,
             branches_click_mode: BranchClickMode::Navigate,
             favorite_branches: favorites,
@@ -1048,6 +1049,7 @@ mod tests {
         assert!(loaded.editor_show_line_numbers);
         assert!(loaded.editor_show_git_markers);
         assert!(!loaded.editor_show_inline_blame);
+        assert!(loaded.branches_show_tags);
     }
 
     #[test]

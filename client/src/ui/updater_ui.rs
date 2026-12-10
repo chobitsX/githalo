@@ -6,9 +6,10 @@ use std::time::Duration;
 
 use githalo::i18n::{is_zh, tr};
 use githalo::updater::{
-    CheckUpdateOutcome, DownloadProgress, DownloadStage, InstallAction, PreparedUpdate,
-    RELEASES_PAGE_URL, ReleaseInfo, apply_prepared_update_and_relaunch, check_latest_release,
-    download_and_prepare_update, format_bytes, now_epoch_secs, should_auto_check,
+    AUTO_CHECK_INTERVAL_SECS, CheckUpdateOutcome, DownloadProgress, DownloadStage, InstallAction,
+    PreparedUpdate, RELEASES_PAGE_URL, ReleaseInfo, apply_prepared_update_and_relaunch,
+    check_latest_release, download_and_prepare_update, format_bytes, now_epoch_secs,
+    should_auto_check,
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, MouseButton, Role, Window, div, prelude::*, px, rgb,
@@ -16,13 +17,15 @@ use gpui::{
 
 use super::DesktopView;
 use super::components::*;
-use super::overlay::{Dialog, popup_shadow};
+use super::overlay::Dialog;
 
 #[derive(Clone, Debug, Default)]
 pub(super) enum AppUpdateState {
     #[default]
     Idle,
-    Checking,
+    Checking {
+        manual: bool,
+    },
     UpToDate {
         version: String,
     },
@@ -47,29 +50,58 @@ pub(super) enum AppUpdateState {
 }
 
 impl DesktopView {
-    /// 启动后延迟几秒在后台静默检查一次更新（不阻塞首屏，不重复骚扰）。
-    pub(super) fn schedule_auto_update_check(&self, cx: &mut Context<Self>) {
+    /// 启动或重启后台自动更新巡检循环：
+    /// 每次启动（或重新开启开关）延迟 4 秒后静默检测一次，随后运行期间每 1 小时按冷却期轮询。
+    pub(super) fn restart_auto_update_loop(
+        &mut self,
+        check_on_start: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.auto_update_generation = self.auto_update_generation.wrapping_add(1);
+        let generation = self.auto_update_generation;
         if !self.auto_check_updates {
-            return;
-        }
-        let now = now_epoch_secs();
-        if !should_auto_check(self.last_update_check_epoch, now) {
             return;
         }
         cx.spawn(async move |view, cx| {
             cx.background_executor().timer(Duration::from_secs(4)).await;
-            let _ = view.update(cx, |view, cx| {
-                if view.auto_check_updates && matches!(view.app_update, AppUpdateState::Idle) {
-                    view.start_update_check(false, cx);
+            if check_on_start {
+                let mut keep_going = false;
+                let updated = view.update(cx, |view, cx| {
+                    if view.auto_update_generation != generation || !view.auto_check_updates {
+                        return;
+                    }
+                    keep_going = true;
+                    if can_auto_check_in_state(&view.app_update) {
+                        view.start_update_check(false, cx);
+                    }
+                });
+                if updated.is_err() || !keep_going {
+                    return;
                 }
-            });
+            }
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(AUTO_CHECK_INTERVAL_SECS))
+                    .await;
+                let mut keep_going = false;
+                let updated = view.update(cx, |view, cx| {
+                    if view.auto_update_generation != generation || !view.auto_check_updates {
+                        return;
+                    }
+                    keep_going = true;
+                    view.maybe_auto_check_updates(cx);
+                });
+                if updated.is_err() || !keep_going {
+                    break;
+                }
+            }
         })
         .detach();
     }
 
-    /// 窗口切回前台时顺带检查 6 小时冷却期，长期驻留不重启也能按周期感知新版本。
+    /// 窗口切回前台或定时巡检唤醒时按 1 小时冷却期检查更新。
     pub(super) fn maybe_auto_check_updates(&mut self, cx: &mut Context<Self>) {
-        if !self.auto_check_updates || !matches!(self.app_update, AppUpdateState::Idle) {
+        if !self.auto_check_updates || !can_auto_check_in_state(&self.app_update) {
             return;
         }
         if should_auto_check(self.last_update_check_epoch, now_epoch_secs()) {
@@ -77,42 +109,16 @@ impl DesktopView {
         }
     }
 
-    /// 将右下角悬浮更新卡片收起至底部状态栏常驻胶囊；同一版本自动检查不再重复弹出。
-    pub(super) fn dismiss_update_toast(&mut self, cx: &mut Context<Self>) {
-        self.update_toast_dismissed = true;
-        if let AppUpdateState::Available { release } = &self.app_update {
-            self.update_toast_dismissed_version = Some(release.version.clone());
-        }
-        cx.notify();
-    }
-
-    /// 点击状态栏更新胶囊：若卡片已收起且无其他遮挡则原地重新展开卡片，否则打开完整更新弹窗。
-    pub(super) fn reopen_update_toast_or_dialog(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(self.app_update, AppUpdateState::Checking) {
-            self.open_update_dialog(window, cx);
-            return;
-        }
-        if self.update_toast_dismissed
-            && self.overlay.is_none()
-            && self.fullscreen_diff.is_none()
-            && should_show_update_toast(&self.app_update, false, false, false)
-        {
-            self.update_toast_dismissed = false;
-            cx.notify();
-        } else {
-            self.open_update_dialog(window, cx);
-        }
-    }
-
-    /// 打开更新弹窗并触发检查（供菜单栏「检查更新…」、命令面板、设置页调用）。
+    /// 打开更新弹窗并触发检查（供菜单栏「检查更新…」、命令面板、设置页、状态栏图标调用）。
     pub(super) fn open_update_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let AppUpdateState::Checking { manual } = &mut self.app_update {
+            *manual = true;
+        }
         let should_check = matches!(
             self.app_update,
-            AppUpdateState::Idle | AppUpdateState::UpToDate { .. } | AppUpdateState::Error { .. }
+            AppUpdateState::Idle
+                | AppUpdateState::UpToDate { .. }
+                | AppUpdateState::Error { release: None, .. }
         );
         self.open_confirmation(Dialog::AppUpdate, window, cx);
         if should_check {
@@ -124,11 +130,11 @@ impl DesktopView {
     pub(super) fn start_update_check(&mut self, manual: bool, cx: &mut Context<Self>) {
         if matches!(
             self.app_update,
-            AppUpdateState::Checking | AppUpdateState::Downloading { .. }
+            AppUpdateState::Checking { .. } | AppUpdateState::Downloading { .. }
         ) {
             return;
         }
-        self.app_update = AppUpdateState::Checking;
+        self.app_update = AppUpdateState::Checking { manual };
         cx.notify();
 
         let current = env!("CARGO_PKG_VERSION").to_owned();
@@ -146,30 +152,27 @@ impl DesktopView {
                 return;
             };
             let _ = view.update(cx, |view, cx| {
-                // 若期间已转入下载或就绪状态则丢弃旧检查结果。
-                if !matches!(view.app_update, AppUpdateState::Checking) {
+                // 若期间已转入下载或就绪状态则丢弃旧检查结果；同时读取最新的 manual 标记。
+                let AppUpdateState::Checking {
+                    manual: effective_manual,
+                } = view.app_update
+                else {
                     return;
-                }
+                };
                 match result {
                     Ok(CheckUpdateOutcome::Available(release)) => {
                         view.last_update_check_epoch = now_epoch_secs();
                         // 如果用户曾手动跳过此版本且本次为后台自动检测，静默保持 Idle 不打扰。
-                        if !manual && view.skipped_update_version == release.version {
+                        if !effective_manual && view.skipped_update_version == release.version {
                             view.app_update = AppUpdateState::Idle;
                         } else {
-                            if view.update_toast_dismissed_version.as_deref()
-                                != Some(release.version.as_str())
-                            {
-                                view.update_toast_dismissed = false;
-                                view.update_toast_dismissed_version = None;
-                            }
                             view.app_update = AppUpdateState::Available { release };
                         }
                         view.save_preferences();
                     }
                     Ok(CheckUpdateOutcome::UpToDate { latest, .. }) => {
                         view.last_update_check_epoch = now_epoch_secs();
-                        view.app_update = if manual {
+                        view.app_update = if effective_manual {
                             AppUpdateState::UpToDate { version: latest }
                         } else {
                             AppUpdateState::Idle
@@ -177,7 +180,7 @@ impl DesktopView {
                         view.save_preferences();
                     }
                     Err(message) => {
-                        view.app_update = if manual {
+                        view.app_update = if effective_manual {
                             AppUpdateState::Error {
                                 message,
                                 release: None,
@@ -199,8 +202,6 @@ impl DesktopView {
         if matches!(self.app_update, AppUpdateState::Downloading { .. }) {
             return;
         }
-        self.update_toast_dismissed = false;
-        self.update_toast_dismissed_version = None;
         let cancel = Arc::new(AtomicBool::new(false));
         self.app_update = AppUpdateState::Downloading {
             release: release.clone(),
@@ -259,8 +260,6 @@ impl DesktopView {
                             match *result {
                                 Ok(prepared) => {
                                     view.app_update = AppUpdateState::ReadyToRestart { prepared };
-                                    view.update_toast_dismissed = false;
-                                    view.update_toast_dismissed_version = None;
                                 }
                                 Err(err) => {
                                     if cancel.load(Ordering::Relaxed) {
@@ -272,7 +271,6 @@ impl DesktopView {
                                             message: err,
                                             release: Some(release.clone()),
                                         };
-                                        view.update_toast_dismissed = false;
                                     }
                                 }
                             }
@@ -310,8 +308,6 @@ impl DesktopView {
     ) {
         self.skipped_update_version = version;
         self.app_update = AppUpdateState::Idle;
-        self.update_toast_dismissed = false;
-        self.update_toast_dismissed_version = None;
         self.save_preferences();
         self.close_overlay(window, cx);
     }
@@ -437,7 +433,7 @@ impl DesktopView {
             );
 
         let body: Div = match &self.app_update {
-            AppUpdateState::Idle | AppUpdateState::Checking => div()
+            AppUpdateState::Idle | AppUpdateState::Checking { .. } => div()
                 .flex()
                 .flex_col()
                 .gap(px(14.))
@@ -657,7 +653,6 @@ impl DesktopView {
                                             false,
                                         )
                                         .on_click(cx.listener(|view, _, window, cx| {
-                                            view.dismiss_update_toast(cx);
                                             view.close_overlay(window, cx);
                                         })),
                                     )
@@ -789,7 +784,6 @@ impl DesktopView {
                                     true,
                                 )
                                 .on_click(cx.listener(|view, _, window, cx| {
-                                    view.dismiss_update_toast(cx);
                                     view.close_overlay(window, cx);
                                 })),
                             ),
@@ -860,7 +854,6 @@ impl DesktopView {
                             .child(
                                 text_button("update-restart-later", tr("稍后", "Later"), false)
                                     .on_click(cx.listener(|view, _, window, cx| {
-                                        view.dismiss_update_toast(cx);
                                         view.close_overlay(window, cx);
                                     })),
                             )
@@ -953,31 +946,87 @@ impl DesktopView {
             .child(body)
     }
 
-    /// 渲染主窗口右下角状态栏右侧常驻更新胶囊（带实时迷你进度条），
-    /// 即使折叠悬浮卡片也能随时把握下载进度并一键重展。
+    /// 渲染主窗口右下角无打扰更新提示图标与进度徽章：
+    /// 有新版本或就绪时仅显示下载托盘图标 + 提示小圆点，点击打开更新弹窗。
     pub(super) fn render_status_bar_update_pill(
         &self,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let info = status_bar_pill_summary(&self.app_update)?;
         let t = theme();
-        let (bg, border, fg, accent) = match info.tone {
-            UpdateTone::Neutral => (t.card, t.border, t.muted, t.brand),
-            UpdateTone::Brand => (t.brand_bg, t.brand_border, t.brand_text, t.brand),
-            UpdateTone::Success => (t.success_bg, t.success_border, t.success, t.success),
-            UpdateTone::Danger => (t.danger_bg, t.danger_border, t.error, t.error),
+        let (bg, border, fg, icon_color, dot_color, hover_bg, hover_border) = match info.tone {
+            UpdateTone::Checking => (t.card, t.border, t.muted, t.muted, t.brand, t.hover, t.brand),
+            UpdateTone::Available => (
+                t.card,
+                t.border,
+                t.muted,
+                t.muted,
+                t.warning,
+                t.hover,
+                t.border_strong,
+            ),
+            UpdateTone::Downloading => (
+                t.brand_bg,
+                t.brand_border,
+                t.brand_text,
+                t.brand_text,
+                t.brand,
+                t.brand_bg,
+                t.brand,
+            ),
+            UpdateTone::Ready => (
+                t.success_bg,
+                t.success_border,
+                t.success,
+                t.success,
+                t.success,
+                t.success_bg,
+                t.success,
+            ),
+            UpdateTone::Error => (
+                t.danger_bg,
+                t.danger_border,
+                t.error,
+                t.error,
+                t.error,
+                t.danger_bg,
+                t.error,
+            ),
         };
         let tip = info.tooltip.clone();
+        let h_pad = if info.label.is_some() { px(7.) } else { px(6.) };
+
+        let icon_badge = div()
+            .relative()
+            .size(px(15.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(icon_sized(Icon::DownloadTray, icon_color, 13.5))
+            .when(info.show_dot, |badge| {
+                badge.child(
+                    div()
+                        .absolute()
+                        .top(px(-1.))
+                        .right(px(-2.))
+                        .size(px(6.5))
+                        .rounded_full()
+                        .bg(rgb(dot_color))
+                        .border_1()
+                        .border_color(rgb(bg)),
+                )
+            });
 
         Some(
             div()
                 .id("status-bar-update-pill")
                 .role(Role::Button)
                 .tab_index(0)
+                .aria_label(tip.clone())
                 .cursor_pointer()
                 .flex_shrink_0()
-                .h(px(19.))
-                .px(px(8.))
+                .h(px(20.))
+                .px(h_pad)
                 .rounded(px(999.))
                 .bg(rgb(bg))
                 .border_1()
@@ -988,18 +1037,20 @@ impl DesktopView {
                 .text_size(px(10.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(fg))
-                .hover(move |s| s.border_color(rgb(accent)))
+                .hover(move |s| s.bg(rgb(hover_bg)).border_color(rgb(hover_border)))
                 .tooltip(tooltip(tip))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|view, _, window, cx| {
-                    view.reopen_update_toast_or_dialog(window, cx);
+                    view.open_update_dialog(window, cx);
                 }))
-                .child(div().size(px(5.)).rounded_full().bg(rgb(accent)))
-                .child(div().whitespace_nowrap().child(info.label))
+                .child(icon_badge)
+                .when_some(info.label, |pill_div, label| {
+                    pill_div.child(div().whitespace_nowrap().child(label))
+                })
                 .when_some(info.progress, |pill_div, ratio| {
                     pill_div.child(
                         div()
-                            .w(px(36.))
+                            .w(px(34.))
                             .h(px(4.))
                             .rounded(px(999.))
                             .bg(rgb(t.border_strong))
@@ -1009,589 +1060,10 @@ impl DesktopView {
                                     .h_full()
                                     .w(gpui::relative(ratio.clamp(0.0, 1.0)))
                                     .rounded(px(999.))
-                                    .bg(rgb(accent)),
+                                    .bg(rgb(dot_color)),
                             ),
                     )
                 })
-                .into_any_element(),
-        )
-    }
-
-    /// 渲染主窗口右下角非模态悬浮更新通知卡片，覆盖发现新版本、下载/校验进度、
-    /// 就绪重启更新及下载重试四阶段。
-    pub(super) fn render_update_toast(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !should_show_update_toast(
-            &self.app_update,
-            self.update_toast_dismissed,
-            self.overlay.is_some(),
-            self.fullscreen_diff.is_some(),
-        ) {
-            return None;
-        }
-        let t = theme();
-        let current_ver = env!("CARGO_PKG_VERSION");
-
-        let (accent_bar, content): (u32, Div) = match &self.app_update {
-            AppUpdateState::Available { release } => {
-                let release_dl = release.clone();
-                let release_skip = release.version.clone();
-                let open_url = release.html_url.clone();
-                let has_asset = release.asset_url.is_some();
-                let excerpt = release_notes_excerpt(&release.notes, 2, 110);
-                let subtitle = if !excerpt.is_empty() {
-                    excerpt
-                } else if let Some(sz) = release.asset_size {
-                    let sz_text = format_bytes(sz);
-                    if is_zh() {
-                        format!("安装包约 {sz_text}，可在后台下载并完成签名校验")
-                    } else {
-                        format!("Installer ~{sz_text}; downloads and verifies in background")
-                    }
-                } else {
-                    tr(
-                        "有可用的客户端新版本，可在后台下载并完成签名校验。",
-                        "A new version is available to download and verify in the background.",
-                    )
-                    .to_owned()
-                };
-
-                let card = div()
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(9.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(icon_sized(Icon::Download, t.brand, 14.))
-                                    .child(
-                                        elide(if is_zh() {
-                                            format!("发现新版本 v{}", release.version)
-                                        } else {
-                                            format!("Update v{} Available", release.version)
-                                        })
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(t.text)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(pill(
-                                        format!("v{current_ver} → v{}", release.version),
-                                        t.brand_bg,
-                                        t.brand_border,
-                                        t.brand_text,
-                                    ))
-                                    .child(
-                                        icon_button(
-                                            "update-toast-dismiss",
-                                            Icon::Close,
-                                            tr("收起至右下角状态栏", "Minimize to status bar"),
-                                        )
-                                        .size(px(20.))
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| {
-                                                view.dismiss_update_toast(cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.))
-                            .text_color(rgb(t.muted))
-                            .child(subtitle),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                text_button(
-                                    "update-toast-skip",
-                                    tr("跳过此版本", "Skip Version"),
-                                    false,
-                                )
-                                .h(px(23.))
-                                .px(px(7.))
-                                .text_size(px(11.))
-                                .on_click(cx.listener(
-                                    move |view, _, window, cx| {
-                                        view.skip_update_version(release_skip.clone(), window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        text_button(
-                                            "update-toast-details",
-                                            tr("详情", "Details"),
-                                            false,
-                                        )
-                                        .h(px(23.))
-                                        .px(px(8.))
-                                        .text_size(px(11.))
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.open_update_dialog(window, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(if has_asset {
-                                        text_button(
-                                            "update-toast-download",
-                                            tr("下载更新", "Update"),
-                                            true,
-                                        )
-                                        .h(px(23.))
-                                        .px(px(9.))
-                                        .text_size(px(11.))
-                                        .on_click(
-                                            cx.listener(move |view, _, _, cx| {
-                                                view.start_update_download(release_dl.clone(), cx);
-                                            }),
-                                        )
-                                    } else {
-                                        text_button(
-                                            "update-toast-manual",
-                                            tr("查看发布页 ↗", "Release Page ↗"),
-                                            true,
-                                        )
-                                        .h(px(23.))
-                                        .px(px(9.))
-                                        .text_size(px(11.))
-                                        .on_click(
-                                            cx.listener(move |_, _, _, cx| {
-                                                cx.open_url(&open_url);
-                                            }),
-                                        )
-                                    }),
-                            ),
-                    );
-                (t.brand, card)
-            }
-            AppUpdateState::Downloading {
-                release,
-                downloaded,
-                total,
-                percent,
-                stage,
-                ..
-            } => {
-                let ratio = download_stage_progress_ratio(*stage, *percent);
-                let pct_text = match stage {
-                    DownloadStage::Downloading => format!("{}%", percent.unwrap_or(0)),
-                    DownloadStage::VerifyingChecksum => "SHA-256".to_owned(),
-                    DownloadStage::ExtractingApp => tr("解压", "Extract").to_owned(),
-                    DownloadStage::VerifyingSignature => tr("验签", "Verify").to_owned(),
-                };
-                let title = match stage {
-                    DownloadStage::Downloading => {
-                        if is_zh() {
-                            format!("正在下载更新 v{}", release.version)
-                        } else {
-                            format!("Downloading v{}", release.version)
-                        }
-                    }
-                    DownloadStage::VerifyingChecksum => {
-                        tr("正在校验更新包完整性…", "Verifying package checksum…").to_owned()
-                    }
-                    DownloadStage::ExtractingApp => {
-                        tr("正在准备新版本应用…", "Extracting application bundle…").to_owned()
-                    }
-                    DownloadStage::VerifyingSignature => {
-                        tr("正在验证代码签名…", "Verifying application signature…").to_owned()
-                    }
-                };
-                let detail = match stage {
-                    DownloadStage::Downloading => match total {
-                        Some(tot) => {
-                            format!("{} / {}", format_bytes(*downloaded), format_bytes(*tot))
-                        }
-                        None => format_bytes(*downloaded),
-                    },
-                    _ => {
-                        if is_zh() {
-                            format!(
-                                "目标版本 GitHalo v{}，完成后可一键重启生效",
-                                release.version
-                            )
-                        } else {
-                            format!("Preparing GitHalo v{} for installation", release.version)
-                        }
-                    }
-                };
-
-                let card = div()
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(icon_sized(Icon::Refresh, t.brand, 13.5))
-                                    .child(
-                                        elide(title)
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(t.text)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .child(
-                                        div()
-                                            .font_family(crate::ui::history::mono_font())
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(t.brand_text))
-                                            .child(pct_text),
-                                    )
-                                    .child(
-                                        icon_button(
-                                            "update-toast-minimize-dl",
-                                            Icon::Close,
-                                            tr("收起至右下角状态栏", "Minimize to status bar"),
-                                        )
-                                        .size(px(20.))
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| {
-                                                view.dismiss_update_toast(cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .h(px(5.))
-                            .w_full()
-                            .rounded(px(999.))
-                            .bg(rgb(t.border))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(gpui::relative(ratio))
-                                    .rounded(px(999.))
-                                    .bg(rgb(t.brand)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                elide(detail)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(t.subtle)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        text_button(
-                                            "update-toast-cancel-dl",
-                                            tr("取消", "Cancel"),
-                                            false,
-                                        )
-                                        .h(px(22.))
-                                        .px(px(7.))
-                                        .text_size(px(11.))
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| {
-                                                view.cancel_update_download(cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        text_button(
-                                            "update-toast-dl-details",
-                                            tr("详情", "Details"),
-                                            false,
-                                        )
-                                        .h(px(22.))
-                                        .px(px(7.))
-                                        .text_size(px(11.))
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.open_update_dialog(window, cx);
-                                            }),
-                                        ),
-                                    ),
-                            ),
-                    );
-                (t.brand, card)
-            }
-            AppUpdateState::ReadyToRestart { prepared } => {
-                let in_place = prepared.can_in_place_restart();
-                let ver = &prepared.release.version;
-                let primary_label = if in_place {
-                    tr("立即重启更新", "Restart & Update")
-                } else {
-                    tr("打开更新包", "Open Package")
-                };
-                let desc = if in_place {
-                    tr(
-                        "已完成下载、SHA-256 校验与安全签名验证，重启客户端即可生效。",
-                        "Downloaded and verified. Restart GitHalo to finish updating.",
-                    )
-                } else {
-                    tr(
-                        "新版本更新包已就绪，点击下方按钮打开安装包。",
-                        "Update package is verified and ready to open.",
-                    )
-                };
-
-                let card = div()
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(9.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(div().size(px(7.)).rounded_full().bg(rgb(t.success)))
-                                    .child(
-                                        elide(if is_zh() {
-                                            format!("新版本 v{ver} 已准备就绪")
-                                        } else {
-                                            format!("GitHalo v{ver} Ready")
-                                        })
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(t.text)),
-                                    ),
-                            )
-                            .child(
-                                icon_button(
-                                    "update-toast-dismiss-ready",
-                                    Icon::Close,
-                                    tr("收起至右下角状态栏", "Minimize to status bar"),
-                                )
-                                .size(px(20.))
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        view.dismiss_update_toast(cx);
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.))
-                            .text_color(rgb(t.muted))
-                            .child(desc),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                text_button("update-toast-later", tr("稍后", "Later"), false)
-                                    .h(px(23.))
-                                    .px(px(8.))
-                                    .text_size(px(11.))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.dismiss_update_toast(cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        text_button(
-                                            "update-toast-ready-details",
-                                            tr("详情", "Details"),
-                                            false,
-                                        )
-                                        .h(px(23.))
-                                        .px(px(8.))
-                                        .text_size(px(11.))
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.open_update_dialog(window, cx);
-                                            }),
-                                        ),
-                                    )
-                                    .child(
-                                        text_button("update-toast-restart", primary_label, true)
-                                            .h(px(23.))
-                                            .px(px(9.))
-                                            .text_size(px(11.))
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.request_restart_update(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    );
-                (t.success, card)
-            }
-            AppUpdateState::Error {
-                message,
-                release: Some(rel),
-            } => {
-                let retry_rel = rel.clone();
-                let err_excerpt = release_notes_excerpt(message, 2, 110);
-                let card = div()
-                    .p(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(9.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.))
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(div().size(px(7.)).rounded_full().bg(rgb(t.error)))
-                                    .child(
-                                        elide(tr("更新下载失败", "Update Failed"))
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(t.error)),
-                                    ),
-                            )
-                            .child(
-                                icon_button(
-                                    "update-toast-dismiss-err",
-                                    Icon::Close,
-                                    tr("关闭提示", "Dismiss"),
-                                )
-                                .size(px(20.))
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| {
-                                        view.dismiss_update_toast(cx);
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(16.))
-                            .text_color(rgb(t.muted))
-                            .child(err_excerpt),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(6.))
-                            .child(
-                                text_button(
-                                    "update-toast-err-details",
-                                    tr("详情", "Details"),
-                                    false,
-                                )
-                                .h(px(23.))
-                                .px(px(8.))
-                                .text_size(px(11.))
-                                .on_click(cx.listener(
-                                    |view, _, window, cx| {
-                                        view.open_update_dialog(window, cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                text_button("update-toast-retry", tr("重试", "Retry"), true)
-                                    .h(px(23.))
-                                    .px(px(9.))
-                                    .text_size(px(11.))
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.start_update_download(retry_rel.clone(), cx);
-                                    })),
-                            ),
-                    );
-                (t.error, card)
-            }
-            _ => return None,
-        };
-
-        Some(
-            div()
-                .id("app-update-toast")
-                .absolute()
-                .right(px(14.))
-                .bottom(px(34.))
-                .w(px(336.))
-                .rounded(px(10.))
-                .bg(rgb(t.panel))
-                .border_1()
-                .border_color(rgb(t.border_strong))
-                .shadow(popup_shadow())
-                .overflow_hidden()
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().h(px(2.)).w_full().bg(rgb(accent_bar)))
-                .child(content)
                 .into_any_element(),
         )
     }
@@ -1599,38 +1071,28 @@ impl DesktopView {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum UpdateTone {
-    Neutral,
-    Brand,
-    Success,
-    Danger,
+    Checking,
+    Available,
+    Downloading,
+    Ready,
+    Error,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct StatusBarUpdatePill {
-    label: String,
+    label: Option<String>,
     tooltip: String,
     tone: UpdateTone,
+    show_dot: bool,
     progress: Option<f32>,
 }
 
-fn should_show_update_toast(
-    state: &AppUpdateState,
-    dismissed: bool,
-    has_overlay: bool,
-    fullscreen_diff: bool,
-) -> bool {
-    if dismissed || has_overlay || fullscreen_diff {
-        return false;
-    }
+fn can_auto_check_in_state(state: &AppUpdateState) -> bool {
     matches!(
         state,
-        AppUpdateState::Available { .. }
-            | AppUpdateState::Downloading { .. }
-            | AppUpdateState::ReadyToRestart { .. }
-            | AppUpdateState::Error {
-                release: Some(_),
-                ..
-            }
+        AppUpdateState::Idle
+            | AppUpdateState::UpToDate { .. }
+            | AppUpdateState::Error { release: None, .. }
     )
 }
 
@@ -1645,116 +1107,105 @@ fn download_stage_progress_ratio(stage: DownloadStage, percent: Option<u8>) -> f
 
 fn status_bar_pill_summary(state: &AppUpdateState) -> Option<StatusBarUpdatePill> {
     match state {
-        AppUpdateState::Idle | AppUpdateState::UpToDate { .. } => None,
-        AppUpdateState::Checking => Some(StatusBarUpdatePill {
-            label: tr("检查更新…", "Checking updates…").to_owned(),
+        AppUpdateState::Idle
+        | AppUpdateState::UpToDate { .. }
+        | AppUpdateState::Checking { manual: false }
+        | AppUpdateState::Error { release: None, .. } => None,
+        AppUpdateState::Checking { manual: true } => Some(StatusBarUpdatePill {
+            label: Some(tr("检查更新…", "Checking…").to_owned()),
             tooltip: tr(
                 "正在检查新版本，点击查看详情",
                 "Checking for updates — click for details",
             )
             .to_owned(),
-            tone: UpdateTone::Neutral,
+            tone: UpdateTone::Checking,
+            show_dot: false,
             progress: None,
         }),
         AppUpdateState::Available { release } => Some(StatusBarUpdatePill {
-            label: if is_zh() {
-                format!("可更新 v{}", release.version)
-            } else {
-                format!("Update v{}", release.version)
-            },
+            label: None,
             tooltip: if is_zh() {
-                format!("发现新版本 v{}，点击展开更新卡片", release.version)
+                format!("发现新版本 v{} · 点击查看更新", release.version)
             } else {
                 format!(
-                    "GitHalo v{} is available — click to open update prompt",
+                    "GitHalo v{} is available — click to view update",
                     release.version
                 )
             },
-            tone: UpdateTone::Brand,
+            tone: UpdateTone::Available,
+            show_dot: true,
             progress: None,
         }),
-        AppUpdateState::Downloading { percent, stage, .. } => {
+        AppUpdateState::Downloading {
+            release,
+            percent,
+            stage,
+            ..
+        } => {
             let ratio = download_stage_progress_ratio(*stage, *percent);
             let label = match stage {
                 DownloadStage::Downloading => percent.map_or_else(
-                    || tr("下载更新…", "Updating…").to_owned(),
-                    |p| format!("{} {p}%", tr("更新中", "Updating")),
+                    || tr("下载中", "Updating").to_owned(),
+                    |p| format!("{p}%"),
                 ),
-                DownloadStage::VerifyingChecksum => tr("校验更新…", "Verifying…").to_owned(),
-                DownloadStage::ExtractingApp => tr("解压更新…", "Extracting…").to_owned(),
-                DownloadStage::VerifyingSignature => tr("验签中…", "Signing…").to_owned(),
+                DownloadStage::VerifyingChecksum => tr("校验中", "Verifying").to_owned(),
+                DownloadStage::ExtractingApp => tr("解压中", "Extracting").to_owned(),
+                DownloadStage::VerifyingSignature => tr("验签中", "Signing").to_owned(),
+            };
+            let tooltip_text = if is_zh() {
+                format!("正在更新至 v{}（{label}）· 点击查看详情", release.version)
+            } else {
+                format!(
+                    "Updating to v{} ({label}) — click for details",
+                    release.version
+                )
             };
             Some(StatusBarUpdatePill {
-                label,
-                tooltip: tr(
-                    "更新在后台进行，点击展开进度卡片或查看详情",
-                    "Update in progress — click to expand progress",
-                )
-                .to_owned(),
-                tone: UpdateTone::Brand,
+                label: Some(label),
+                tooltip: tooltip_text,
+                tone: UpdateTone::Downloading,
+                show_dot: false,
                 progress: Some(ratio),
             })
         }
         AppUpdateState::ReadyToRestart { prepared } => {
             let ver = &prepared.release.version;
-            Some(StatusBarUpdatePill {
-                label: if prepared.can_in_place_restart() {
-                    format!("{} v{ver}", tr("重启更新", "Restart to Update"))
+            let tooltip_text = if prepared.can_in_place_restart() {
+                if is_zh() {
+                    format!("新版本 v{ver} 已就绪 · 点击重启并更新")
                 } else {
-                    format!("{} v{ver}", tr("更新就绪", "Update Ready"))
-                },
-                tooltip: tr(
-                    "新版本已下载并校验，点击立即安装或查看详情",
-                    "Update verified and ready — click to install",
-                )
-                .to_owned(),
-                tone: UpdateTone::Success,
+                    format!("GitHalo v{ver} ready — click to restart and update")
+                }
+            } else if is_zh() {
+                format!("新版本 v{ver} 已就绪 · 点击打开更新包")
+            } else {
+                format!("GitHalo v{ver} ready — click to open package")
+            };
+            Some(StatusBarUpdatePill {
+                label: None,
+                tooltip: tooltip_text,
+                tone: UpdateTone::Ready,
+                show_dot: true,
                 progress: None,
             })
         }
         AppUpdateState::Error {
-            release: Some(_), ..
-        } => Some(StatusBarUpdatePill {
-            label: tr("更新失败 · 重试", "Update Failed").to_owned(),
-            tooltip: tr(
-                "下载更新出错，点击查看详情或重试",
-                "Update failed — click to view details or retry",
-            )
-            .to_owned(),
-            tone: UpdateTone::Danger,
-            progress: None,
-        }),
-        AppUpdateState::Error { release: None, .. } => None,
-    }
-}
-
-fn release_notes_excerpt(notes: &str, max_lines: usize, max_chars: usize) -> String {
-    let mut parts = Vec::new();
-    for raw_line in notes.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
+            release: Some(release),
+            ..
+        } => {
+            let ver = &release.version;
+            Some(StatusBarUpdatePill {
+                label: None,
+                tooltip: if is_zh() {
+                    format!("v{ver} 更新下载失败 · 点击重试")
+                } else {
+                    format!("Failed to download v{ver} — click to retry")
+                },
+                tone: UpdateTone::Error,
+                show_dot: true,
+                progress: None,
+            })
         }
-        let cleaned = trimmed
-            .trim_start_matches('#')
-            .trim_start()
-            .trim_start_matches(['-', '*', '•'])
-            .trim();
-        if cleaned.is_empty() {
-            continue;
-        }
-        parts.push(cleaned);
-        if parts.len() >= max_lines {
-            break;
-        }
-    }
-    let joined = parts.join(" · ");
-    let total_chars = joined.chars().count();
-    if total_chars > max_chars && max_chars > 1 {
-        let truncated: String = joined.chars().take(max_chars - 1).collect();
-        format!("{truncated}…")
-    } else {
-        joined
     }
 }
 
@@ -1778,56 +1229,46 @@ mod tests {
     }
 
     #[test]
-    fn should_show_update_toast_respects_state_dismissed_and_blockers() {
+    fn can_auto_check_in_state_allows_idle_uptodate_and_check_error_only() {
         let rel = sample_release("1.0.0");
-        assert!(!should_show_update_toast(
-            &AppUpdateState::Idle,
-            false,
-            false,
-            false
-        ));
-        assert!(!should_show_update_toast(
-            &AppUpdateState::Checking,
-            false,
-            false,
-            false
-        ));
-        assert!(!should_show_update_toast(
-            &AppUpdateState::UpToDate {
-                version: "1.0.0".to_owned()
-            },
-            false,
-            false,
-            false
-        ));
-        assert!(!should_show_update_toast(
-            &AppUpdateState::Error {
-                message: "offline".to_owned(),
-                release: None,
-            },
-            false,
-            false,
-            false
-        ));
+        assert!(can_auto_check_in_state(&AppUpdateState::Idle));
+        assert!(can_auto_check_in_state(&AppUpdateState::UpToDate {
+            version: "1.0.0".to_owned(),
+        }));
+        assert!(can_auto_check_in_state(&AppUpdateState::Error {
+            message: "offline".to_owned(),
+            release: None,
+        }));
 
-        let available = AppUpdateState::Available {
+        assert!(!can_auto_check_in_state(&AppUpdateState::Checking {
+            manual: false,
+        }));
+        assert!(!can_auto_check_in_state(&AppUpdateState::Checking {
+            manual: true,
+        }));
+        assert!(!can_auto_check_in_state(&AppUpdateState::Available {
             release: rel.clone(),
-        };
-        assert!(should_show_update_toast(&available, false, false, false));
-        assert!(!should_show_update_toast(&available, true, false, false));
-        assert!(!should_show_update_toast(&available, false, true, false));
-        assert!(!should_show_update_toast(&available, false, false, true));
-
-        let err_with_release = AppUpdateState::Error {
-            message: "timeout".to_owned(),
+        }));
+        assert!(!can_auto_check_in_state(&AppUpdateState::Downloading {
+            release: rel.clone(),
+            downloaded: 10,
+            total: Some(100),
+            percent: Some(10),
+            stage: DownloadStage::Downloading,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }));
+        assert!(!can_auto_check_in_state(&AppUpdateState::ReadyToRestart {
+            prepared: PreparedUpdate {
+                release: rel.clone(),
+                package_path: std::path::PathBuf::from("/tmp/GitHalo.dmg"),
+                staged_app_path: None,
+                install_target: None,
+            },
+        }));
+        assert!(!can_auto_check_in_state(&AppUpdateState::Error {
+            message: "checksum mismatch".to_owned(),
             release: Some(rel),
-        };
-        assert!(should_show_update_toast(
-            &err_with_release,
-            false,
-            false,
-            false
-        ));
+        }));
     }
 
     #[test]
@@ -1840,17 +1281,30 @@ mod tests {
             })
             .is_none()
         );
+        assert!(status_bar_pill_summary(&AppUpdateState::Checking { manual: false }).is_none());
+        assert!(
+            status_bar_pill_summary(&AppUpdateState::Error {
+                message: "offline".to_owned(),
+                release: None,
+            })
+            .is_none()
+        );
 
-        let checking = status_bar_pill_summary(&AppUpdateState::Checking).unwrap();
-        assert_eq!(checking.tone, UpdateTone::Neutral);
+        let checking =
+            status_bar_pill_summary(&AppUpdateState::Checking { manual: true }).unwrap();
+        assert_eq!(checking.tone, UpdateTone::Checking);
+        assert!(checking.label.is_some());
+        assert!(!checking.show_dot);
         assert!(checking.progress.is_none());
 
         let available = status_bar_pill_summary(&AppUpdateState::Available {
             release: rel.clone(),
         })
         .unwrap();
-        assert_eq!(available.tone, UpdateTone::Brand);
-        assert!(available.label.contains("1.2.0"));
+        assert_eq!(available.tone, UpdateTone::Available);
+        assert!(available.label.is_none());
+        assert!(available.show_dot);
+        assert!(available.tooltip.contains("1.2.0"));
 
         let downloading = status_bar_pill_summary(&AppUpdateState::Downloading {
             release: rel.clone(),
@@ -1861,8 +1315,9 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         })
         .unwrap();
-        assert_eq!(downloading.tone, UpdateTone::Brand);
-        assert!(downloading.label.contains("42%"));
+        assert_eq!(downloading.tone, UpdateTone::Downloading);
+        assert_eq!(downloading.label.as_deref(), Some("42%"));
+        assert!(!downloading.show_dot);
         assert!((downloading.progress.unwrap() - 0.42).abs() < 0.001);
 
         let verifying = status_bar_pill_summary(&AppUpdateState::Downloading {
@@ -1874,25 +1329,31 @@ mod tests {
             cancel: Arc::new(AtomicBool::new(false)),
         })
         .unwrap();
+        assert_eq!(verifying.tone, UpdateTone::Downloading);
         assert!(verifying.progress.unwrap() > 0.95);
+
+        let ready = status_bar_pill_summary(&AppUpdateState::ReadyToRestart {
+            prepared: PreparedUpdate {
+                release: rel.clone(),
+                package_path: std::path::PathBuf::from("/tmp/GitHalo.dmg"),
+                staged_app_path: Some(std::path::PathBuf::from("/tmp/GitHalo.app")),
+                install_target: Some(std::path::PathBuf::from("/Applications/GitHalo.app")),
+            },
+        })
+        .unwrap();
+        assert_eq!(ready.tone, UpdateTone::Ready);
+        assert!(ready.label.is_none());
+        assert!(ready.show_dot);
+        assert!(ready.tooltip.contains("1.2.0"));
 
         let err_dl = status_bar_pill_summary(&AppUpdateState::Error {
             message: "checksum mismatch".to_owned(),
             release: Some(rel),
         })
         .unwrap();
-        assert_eq!(err_dl.tone, UpdateTone::Danger);
-    }
-
-    #[test]
-    fn release_notes_excerpt_cleans_markdown_and_truncates() {
-        let md = "\n## What's Changed\n- Custom code font\n* Faster startup\n- Extra line\n";
-        assert_eq!(
-            release_notes_excerpt(md, 2, 120),
-            "What's Changed · Custom code font"
-        );
-        let short = release_notes_excerpt(md, 2, 10);
-        assert!(short.ends_with('…'));
-        assert!(short.chars().count() <= 10);
+        assert_eq!(err_dl.tone, UpdateTone::Error);
+        assert!(err_dl.label.is_none());
+        assert!(err_dl.show_dot);
+        assert!(err_dl.tooltip.contains("1.2.0"));
     }
 }
