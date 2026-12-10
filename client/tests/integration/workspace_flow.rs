@@ -1867,7 +1867,11 @@ fn per_repo_git_path_override_isolates_and_inherits_across_subrepos() {
         root: repo_a.clone(),
         path_revision: 1,
     });
-    assert!(matches!(snap_a.status, SyncStatus::Branch { .. }));
+    assert!(
+        matches!(snap_a.status, SyncStatus::Branch { .. }),
+        "parent repository status: {:?}",
+        snap_a.status
+    );
     assert!(marker_a.exists());
 
     fs::remove_file(&marker_a).unwrap();
@@ -1876,7 +1880,11 @@ fn per_repo_git_path_override_isolates_and_inherits_across_subrepos() {
         root: sub_pkg.clone(),
         path_revision: 1,
     });
-    assert!(matches!(snap_sub.status, SyncStatus::Branch { .. }));
+    assert!(
+        matches!(snap_sub.status, SyncStatus::Branch { .. }),
+        "nested repository status: {:?}",
+        snap_sub.status
+    );
     assert!(marker_a.exists());
 
     // 未配置的独立仓库 repo_b 绝不触发 repo_a 的包装脚本。
@@ -1886,6 +1894,10 @@ fn per_repo_git_path_override_isolates_and_inherits_across_subrepos() {
         root: repo_b.clone(),
         path_revision: 1,
     });
-    assert!(matches!(snap_b.status, SyncStatus::Branch { .. }));
+    assert!(
+        matches!(snap_b.status, SyncStatus::Branch { .. }),
+        "independent repository status: {:?}",
+        snap_b.status
+    );
     assert!(!marker_a.exists());
 }
