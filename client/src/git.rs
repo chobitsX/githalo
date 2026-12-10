@@ -49,6 +49,11 @@ impl RepoStateStamp {
     /// Returns `true` only when every tracked `.git` file still matches the previous snapshot.
     /// Any error, missing file, reftable repo, or byte/metadata change returns `false`.
     pub fn is_unchanged(&self) -> bool {
+        // A disconnected WSL share can launch the system installer or block an
+        // I/O worker. Let the routed Git command check it before filesystem I/O.
+        if cfg!(windows) && crate::wsl::is_wsl_path(&self.root) {
+            return false;
+        }
         if fs::symlink_metadata(self.root.join(".git")).is_err() {
             return false;
         }
@@ -236,6 +241,10 @@ pub struct FetchAllOutcome {
 
 /// Resolve a selected directory to the canonical root of its Git worktree.
 pub fn discover(path: &Path) -> Result<PathBuf, String> {
+    if cfg!(windows) && crate::wsl::is_wsl_path(path) {
+        return worktree_root(path, &mut git_command(path))
+            .map_err(|reason| crate::platform::root_error(path, reason));
+    }
     let path = canonicalize(path)?;
     worktree_root(&path, &mut git_command(&path))
         .map_err(|reason| crate::platform::root_error(&path, reason))
@@ -292,7 +301,9 @@ const LOCAL_CHANGES_MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
 /// 极速统计工作树本地未提交改动数（单进程、免锁、不递归子模块、跳过重命名探测、流式限读防 OOM）。
 pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String> {
-    if fs::symlink_metadata(root).is_err() || fs::symlink_metadata(root.join(".git")).is_err() {
+    if !(cfg!(windows) && crate::wsl::is_wsl_path(root))
+        && (fs::symlink_metadata(root).is_err() || fs::symlink_metadata(root.join(".git")).is_err())
+    {
         return Err("无法访问 Git 工作树".into());
     }
     let mut command = read_command(root);
@@ -360,11 +371,14 @@ pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String
     let (status, stopped_early, bytes) =
         read_res.map_err(|err| format!("无法运行 Git（{err}）"))?;
     if !stopped_early && !status.success() {
-        let fake = Output {
+        let mut fake = Output {
             status,
-            stdout: Vec::new(),
+            stdout: bytes,
             stderr: err_bytes,
         };
+        if crate::wsl::is_wsl_command(&command) {
+            crate::wsl::normalize_failure_output(&mut fake);
+        }
         return Err(failure("无法读取工作区改动状态", &fake));
     }
     Ok(parse_porcelain_v1_z_counts(&bytes))
@@ -431,12 +445,15 @@ struct ResolvedRepoDirs {
 }
 
 fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
-    // Fast 0-process rejection when the worktree root or its `.git` anchor disappeared.
-    if fs::symlink_metadata(root).is_err() {
-        return Err(format!("无法访问 {}", root.display()));
-    }
-    if fs::symlink_metadata(root.join(".git")).is_err() {
-        return Err("无法访问 Git 工作树（缺少 .git）".into());
+    // Keep the zero-process native fast path. For WSL, run hidden Linux Git
+    // first: probing an unavailable UNC share can invoke the system installer.
+    if !(cfg!(windows) && crate::wsl::is_wsl_path(root)) {
+        if fs::symlink_metadata(root).is_err() {
+            return Err(format!("无法访问 {}", root.display()));
+        }
+        if fs::symlink_metadata(root.join(".git")).is_err() {
+            return Err("无法访问 Git 工作树（缺少 .git）".into());
+        }
     }
 
     let root_bytes = root.as_os_str().as_encoded_bytes();
@@ -1466,9 +1483,13 @@ pub(crate) fn is_oid(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn run(command: &mut Command) -> Result<Output, String> {
-    command
+    let mut output = command
         .output()
-        .map_err(|err| format!("无法运行 Git（{err}）"))
+        .map_err(|err| format!("无法运行 Git（{err}）"))?;
+    if crate::wsl::is_wsl_command(command) {
+        crate::wsl::normalize_failure_output(&mut output);
+    }
+    Ok(output)
 }
 
 pub(crate) fn checked(command: &mut Command, task: &str) -> Result<Vec<u8>, String> {

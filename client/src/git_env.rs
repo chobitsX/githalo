@@ -439,13 +439,14 @@ fn probe_wsl_git_executable(distro: &str, raw: &str) -> Result<GitProbeResult, S
         .stdin(Stdio::null())
         .arg("--version");
 
-    let output = cmd.output().map_err(|err| {
+    let mut output = cmd.output().map_err(|err| {
         if crate::i18n::is_zh() {
             format!("无法在 WSL2（{distro}）中执行 Git（{err}）")
         } else {
             format!("Failed to execute Git in WSL2 ({distro}) ({err})")
         }
     })?;
+    crate::wsl::normalize_failure_output(&mut output);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();

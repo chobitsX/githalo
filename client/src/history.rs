@@ -256,7 +256,7 @@ pub struct BlameLine {
 }
 
 fn run(cmd: &mut Command) -> Result<Vec<u8>, String> {
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    let out = crate::git::run(cmd)?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
     }
@@ -287,11 +287,18 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
         let status = read_res.and_then(|_| child.wait());
         (status, out, err)
     });
-    let status = status.map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(String::from_utf8_lossy(&err).trim().to_owned());
+    let mut output = std::process::Output {
+        status: status.map_err(|e| e.to_string())?,
+        stdout: out,
+        stderr: err,
+    };
+    if crate::wsl::is_wsl_command(cmd) {
+        crate::wsl::normalize_failure_output(&mut output);
     }
-    Ok(out)
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    Ok(output.stdout)
 }
 
 fn fields(data: &[u8]) -> impl Iterator<Item = &[u8]> {

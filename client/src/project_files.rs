@@ -80,6 +80,9 @@ fn is_git_dir_name(name: &std::ffi::OsStr) -> bool {
 }
 
 fn canonical_root(root: &Path) -> Result<PathBuf, String> {
+    if cfg!(windows) && crate::wsl::is_wsl_path(root) {
+        crate::git::verify_root(root)?;
+    }
     root.canonicalize()
         .map_err(|e| format!("无法访问仓库根目录 {}（{e}）", root.display()))
 }
@@ -163,6 +166,9 @@ fn resolve_existing_nofollow_leaf(root: &Path, relative: &Path) -> Result<PathBu
 
 pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, String> {
     validate_relative(relative, true)?;
+    if cfg!(windows) && crate::wsl::is_wsl_path(root) {
+        crate::git::verify_root(root)?;
+    }
     let dir = root.join(relative);
     let real = dir
         .canonicalize()

@@ -5,7 +5,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 /// WSL2 UNC 主机前缀风格（保留用户或系统规范化后的前缀，避免无谓变更）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -367,8 +367,56 @@ pub fn merge_wslenv(current: &str, extra_vars: &[String]) -> String {
 
 /// 判断命令是否由 `wsl_git_command` 构造（通过是否存在 `WSLENV` 标记判断）。
 pub fn is_wsl_command(cmd: &Command) -> bool {
-    cmd.get_envs()
-        .any(|(k, v)| k == OsStr::new("WSLENV") && v.is_some())
+    cmd.get_program().eq_ignore_ascii_case("wsl.exe")
+        || cmd
+            .get_envs()
+            .any(|(k, v)| k == OsStr::new("WSLENV") && v.is_some())
+}
+
+/// 仅用于 WSL 命令：启动器错误可能是 UTF-16，而 Linux Git 输出仍是 UTF-8。
+/// 只规范化失败诊断至 stderr，保留 stdout 的二进制 / NUL 分隔数据。
+pub(crate) fn normalize_failure_output(output: &mut Output) {
+    if output.status.success() {
+        return;
+    }
+    let stderr = decode_diagnostic(&output.stderr);
+    let detail = if stderr.trim().is_empty() {
+        decode_diagnostic(&output.stdout)
+    } else {
+        stderr
+    };
+    output.stderr = detail.into_bytes();
+}
+
+fn decode_diagnostic(bytes: &[u8]) -> String {
+    let (bytes, big_endian) = if let Some(rest) = bytes.strip_prefix(&[0xff, 0xfe]) {
+        (rest, false)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xfe, 0xff]) {
+        (rest, true)
+    } else {
+        // 无 BOM 的 wsl.exe 诊断带有 UTF-16LE ASCII 字符的交替 NUL。
+        // 普通 Linux UTF-8 错误（包括中文）直接保留。
+        let (pairs, remainder) = bytes.as_chunks::<2>();
+        let high_zeros = pairs.iter().filter(|pair| pair[1] == 0).count();
+        let low_zeros = pairs.iter().filter(|pair| pair[0] == 0).count();
+        if !remainder.is_empty() || high_zeros < 2 || high_zeros <= low_zeros {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        (bytes, false)
+    };
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if big_endian {
+                u16::from_be_bytes(*pair)
+            } else {
+                u16::from_le_bytes(*pair)
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
 }
 
 /// 构建在指定 WSL2 发行版中直接执行 Git 的无窗口后台命令。
@@ -482,9 +530,10 @@ pub fn chmod_executable_if_wsl(paths: &[PathBuf]) -> Result<(), String> {
 
     let mut cmd = wsl_exec_command(&wsl.distro, "chmod");
     cmd.arg("0700").args(&linux_paths).stdin(Stdio::null());
-    let output = cmd
+    let mut output = cmd
         .output()
         .map_err(|err| format!("无法在 WSL2 中设置脚本执行权限（{err}）"))?;
+    normalize_failure_output(&mut output);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
@@ -573,6 +622,74 @@ fn is_managed_or_conflicting_env(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn output_with_status(success: bool, stdout: Vec<u8>, stderr: Vec<u8>) -> Output {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        Output {
+            status: std::process::ExitStatus::from_raw(if success { 0 } else { 256 }),
+            stdout,
+            stderr,
+        }
+    }
+
+    #[test]
+    fn decodes_wsl_launcher_diagnostics_with_and_without_bom() {
+        let message = "未安装适用于 Linux 的 Windows 子系统。请运行 wsl.exe --install。\r\n";
+        let utf16: Vec<u8> = message.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut with_bom = vec![0xff, 0xfe];
+        with_bom.extend_from_slice(&utf16);
+        let mut big_endian = vec![0xfe, 0xff];
+        big_endian.extend(message.encode_utf16().flat_map(u16::to_be_bytes));
+        for encoded in [utf16, with_bom, big_endian] {
+            for on_stdout in [false, true] {
+                let mut output = if on_stdout {
+                    output_with_status(false, encoded.clone(), Vec::new())
+                } else {
+                    output_with_status(false, Vec::new(), encoded.clone())
+                };
+                let original_stdout = output.stdout.clone();
+                normalize_failure_output(&mut output);
+                assert_eq!(String::from_utf8(output.stderr).unwrap(), message);
+                assert_eq!(output.stdout, original_stdout);
+            }
+        }
+    }
+
+    #[test]
+    fn preserves_linux_utf8_diagnostics_and_prefers_stderr() {
+        for message in [
+            "fatal: not a git repository\n",
+            "fatal: 无法读取仓库 🦀\n",
+            "",
+        ] {
+            let mut output = output_with_status(false, Vec::new(), message.as_bytes().to_vec());
+            normalize_failure_output(&mut output);
+            assert_eq!(output.stderr, message.as_bytes());
+        }
+        let mut output =
+            output_with_status(false, b"other output".to_vec(), b"fatal: error".to_vec());
+        normalize_failure_output(&mut output);
+        assert_eq!(output.stderr, b"fatal: error");
+        let mut output = output_with_status(false, b"fatal: fallback".to_vec(), b" \r\n".to_vec());
+        normalize_failure_output(&mut output);
+        assert_eq!(output.stderr, b"fatal: fallback");
+    }
+
+    #[test]
+    fn leaves_successful_git_output_byte_for_byte_unchanged() {
+        let stdout = b"a\0b\0\xff\xfe\x80".to_vec();
+        let stderr: Vec<u8> = "warning: WSL\n"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut output = output_with_status(true, stdout.clone(), stderr.clone());
+        normalize_failure_output(&mut output);
+        assert_eq!(output.stdout, stdout);
+        assert_eq!(output.stderr, stderr);
+    }
 
     #[test]
     fn parses_all_wsl_unc_variants_and_preserves_host_style() {
@@ -764,6 +881,21 @@ mod tests {
             Some("自定义")
         );
         assert!(resolve_wsl_git_program("Ubuntu", "自定义.ExE").is_err());
+    }
+
+    #[test]
+    fn resolve_wsl_git_program_handles_unicode_without_panicking() {
+        for name in ["工具", "工具git", "é", "🦀git", "git工具"] {
+            for input in [name.to_owned(), format!("~/bin/{name}")] {
+                assert_eq!(
+                    resolve_wsl_git_program("Ubuntu", &input).unwrap(),
+                    Some(input)
+                );
+            }
+            for input in [format!(r"C:\{name}"), format!("{name}.ExE")] {
+                assert!(resolve_wsl_git_program("Ubuntu", &input).is_err());
+            }
+        }
     }
 
     #[test]
