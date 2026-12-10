@@ -466,6 +466,15 @@ fn validate_executable_file(path: &Path, meta: &fs::Metadata) -> Result<(), Stri
 
 static FALLBACK_PATH_DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
 
+#[cfg(unix)]
+const DEFAULT_UNIX_EXEC_PATH: &str = if cfg!(target_env = "musl") {
+    "/usr/local/bin:/bin:/usr/bin"
+} else if cfg!(target_env = "gnu") {
+    "/bin:/usr/bin"
+} else {
+    "/usr/bin:/bin"
+};
+
 /// 返回平台常见的补充工具目录（仅探测一次并过滤实际存在的目录），
 /// 解决 macOS / Linux GUI 进程继承精简 `PATH` 导致找不到 `git-lfs` 等子工具的问题。
 fn fallback_path_dirs() -> &'static [PathBuf] {
@@ -507,6 +516,10 @@ fn build_git_path(
     prepend_dir: Option<&Path>,
     fallback_dirs: &[PathBuf],
 ) -> Option<OsString> {
+    // 显式写入子进程 PATH 会覆盖 execvp 在 PATH 缺失时的默认搜索路径。
+    #[cfg(unix)]
+    let existing = existing.or(Some(OsStr::new(DEFAULT_UNIX_EXEC_PATH)));
+
     let prepend = prepend_dir.filter(|p| !p.as_os_str().is_empty());
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut changed = false;
@@ -667,6 +680,23 @@ mod tests {
                 .to_ascii_lowercase()
                 .contains("git version")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_git_path_keeps_default_search_paths_when_path_is_unset() {
+        let fallback = PathBuf::from("/example/helpers/bin");
+        let augmented = build_git_path(None, None, std::slice::from_ref(&fallback)).unwrap();
+        let paths: Vec<_> = std::env::split_paths(&augmented).collect();
+        let (last, system_dirs) = paths.split_last().unwrap();
+
+        assert_eq!(last, &fallback);
+        assert!(
+            system_dirs.contains(&PathBuf::from("/usr/bin")),
+            "{paths:?}"
+        );
+        assert!(system_dirs.contains(&PathBuf::from("/bin")), "{paths:?}");
+        assert!(build_git_path(None, None, &[]).is_none());
     }
 
     #[test]
