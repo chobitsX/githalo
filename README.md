@@ -215,15 +215,19 @@ In-app updates (**Check for Updates**) automatically match and verify the DMG fo
 
 ### Windows x64 & WSL2
 
-Download the **Windows x86_64 ZIP** from [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest), extract it to its own folder and open **GitHalo.exe**. Keep the files together. Git for Windows must be on PATH. Use **Ctrl+O** to open a repository and **Ctrl+Shift+P** for more actions. The workspace is stored in `%LOCALAPPDATA%\githalo`.
+Download **GitHalo-<version>-windows-x86_64-setup.exe** from [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest). The installer supports English and Simplified Chinese, installs for the current user without administrator rights, and lets you choose the destination. It adds a Start menu entry and an optional desktop shortcut. Uninstall from Windows Settings → Apps; repositories and preferences are preserved. Git for Windows must be on PATH. Use **Ctrl+O** to open a repository and **Ctrl+Shift+P** for more actions. The workspace is stored in `%LOCALAPPDATA%\githalo`.
+
+The **Windows x86_64 ZIP** remains available for portable use: extract it to its own folder and open **GitHalo.exe**, keeping all included DLLs together. Releases predating installer support only provide this ZIP.
 
 **Native WSL2 Repositories:** Add repositories located under `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...` directly from the folder picker or drag-and-drop. GitHalo automatically routes Git execution to Linux `git` inside that WSL2 distribution via windowless `wsl.exe --exec` (avoiding slow cross-9P Windows `git.exe` calls), opens WSL terminals in the Linux directory, and supports per-repo Linux Git binary overrides in Settings.
 
-To update, choose **Check for Updates**, then **Download Update**. After GitHalo verifies the ZIP against the published SHA-256, choose **Open Update Package**, extract it to a new folder and launch the new **GitHalo.exe**. Your repositories and preferences carry over.
+To update, choose **Check for Updates**, then **Download Update**. After GitHalo verifies the package against its published SHA-256, choose **Open Update Package** and follow the installer. Close GitHalo when prompted to replace running files. The installer reuses the previous installation directory. Releases with only a verified ZIP fall back to portable updates: extract to a new folder and launch **GitHalo.exe**. Your repositories and preferences carry over.
 
 Git for Windows can track files with long paths. Some installations cannot use a repository root longer than 260 characters. If Git reports this limit during clone or init, choose a shorter root such as `D:\repos`.
 
 To build a portable ZIP locally, run `.\client\windows\package.ps1` in an x64 Visual Studio Developer PowerShell with Rust, the C++ desktop tools and a Windows SDK installed. The script writes the ZIP and its SHA-256 file to the Cargo target directory under `packages`.
+
+To build both formats, install Inno Setup 7.1.1 and run `.\client\windows\package.ps1 -Installer -IsccPath 'C:\path\to\ISCC.exe'`. To package an existing ZIP without rebuilding Rust, use `.\client\windows\installer.ps1 -ArchivePath 'C:\path\to\GitHalo-<version>-windows-x86_64.zip' -IsccPath 'C:\path\to\ISCC.exe'`. Both formats include the required C++ runtime DLLs and a SHA-256 file. Windows packages currently have no Authenticode signature; Windows may display an unknown-publisher warning.
 
 ### Build & Run from Source
 

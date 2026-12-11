@@ -1,4 +1,8 @@
-param([string]$OutputDirectory)
+param(
+    [string]$OutputDirectory,
+    [switch]$Installer,
+    [string]$IsccPath
+)
 
 $ErrorActionPreference = 'Stop'
 $manifest = Join-Path $PSScriptRoot '..\Cargo.toml'
@@ -53,6 +57,9 @@ try {
     Move-Item -LiteralPath $tempZip -Destination $archive -Force
     [IO.File]::WriteAllText("$archive.sha256", "$hash  $filename`n", [Text.Encoding]::ASCII)
     Get-Item -LiteralPath $archive, "$archive.sha256"
+    if ($Installer) {
+        & (Join-Path $PSScriptRoot 'installer.ps1') -ArchivePath $archive -OutputDirectory $out -IsccPath $IsccPath
+    }
 } finally {
     if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip }
 }

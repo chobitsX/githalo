@@ -1755,6 +1755,8 @@ fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, St
         let mut fallback_dmg: Option<(String, String, Option<u64>)> = None;
         let mut sha_map: Vec<(String, String)> = Vec::new();
         let windows_archive = format!("githalo-{version}-windows-{arch}.zip");
+        let windows_installer = format!("githalo-{version}-windows-{arch}-setup.exe");
+        let mut windows_packages = Vec::new();
         for asset in assets {
             let Some(aname) = asset.get("name").and_then(JsonValue::as_str) else {
                 continue;
@@ -1767,10 +1769,11 @@ fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, St
             };
             let size = asset.get("size").and_then(JsonValue::as_u64);
             let lower = aname.to_ascii_lowercase();
-            if os == "windows" && matches!(arch, "x86_64" | "aarch64") && lower == windows_archive {
-                asset_name = Some(aname.to_owned());
-                asset_url = Some(url.to_owned());
-                asset_size = size;
+            if os == "windows"
+                && matches!(arch, "x86_64" | "aarch64")
+                && (lower == windows_archive || lower == windows_installer)
+            {
+                windows_packages.push((aname.to_owned(), url.to_owned(), size));
             } else if os == "macos" && lower.ends_with(".dmg") {
                 let is_arm64_dmg = lower.contains("arm64") || lower.contains("aarch64");
                 let is_x86_64_dmg =
@@ -1789,6 +1792,23 @@ fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, St
                 }
             } else if lower.ends_with(".sha256") {
                 sha_map.push((lower, url.to_owned()));
+            }
+        }
+        // Prefer the installer only when its own checksum is present. Older releases
+        // and releases with an incomplete installer pair can still use a verified ZIP.
+        if os == "windows" {
+            for expected in [&windows_installer, &windows_archive] {
+                if let Some((name, url, size)) = windows_packages.iter().find(|(name, _, _)| {
+                    name.eq_ignore_ascii_case(expected)
+                        && sha_map
+                            .iter()
+                            .any(|(sha, _)| sha == &format!("{expected}.sha256"))
+                }) {
+                    asset_name = Some(name.clone());
+                    asset_url = Some(url.clone());
+                    asset_size = *size;
+                    break;
+                }
             }
         }
         if asset_url.is_none()
@@ -1955,6 +1975,54 @@ mod tests {
         let old = json_with(&["GitHalo-0.8.0-windows-x86_64.zip", &checksum]);
         assert!(
             parse_release_for(&old, "windows", "x86_64")
+                .unwrap()
+                .asset_url
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn windows_update_prefers_verified_installer_and_falls_back_to_verified_zip() {
+        let setup = "GitHalo-0.9.0-windows-x86_64-setup.exe";
+        let zip = "GitHalo-0.9.0-windows-x86_64.zip";
+        let setup_sha = format!("{setup}.sha256");
+        let zip_sha = format!("{zip}.sha256");
+        let json_with = |names: &[&str]| {
+            let assets = names.iter().map(|name| format!(
+                r#"{{"name":"{name}","browser_download_url":"https://example.test/{name}"}}"#
+            )).collect::<Vec<_>>().join(",");
+            format!(r#"{{"tag_name":"v0.9.0","assets":[{assets}]}}"#)
+        };
+        for names in [
+            vec![setup, &setup_sha, zip, &zip_sha],
+            vec![&zip_sha, zip, &setup_sha, setup],
+        ] {
+            let chosen = parse_release_for(&json_with(&names), "windows", "x86_64").unwrap();
+            assert_eq!(chosen.asset_name.as_deref(), Some(setup));
+            assert!(chosen.sha256_url.unwrap().ends_with(&setup_sha));
+        }
+        let incomplete = json_with(&[setup, zip, &zip_sha]);
+        assert_eq!(
+            parse_release_for(&incomplete, "windows", "x86_64")
+                .unwrap()
+                .asset_name
+                .as_deref(),
+            Some(zip)
+        );
+        for names in [
+            vec![setup, &zip_sha],
+            vec!["GitHalo-0.9.0-windows-aarch64-setup.exe", &setup_sha],
+            vec!["GitHalo-0.8.0-windows-x86_64-setup.exe", &setup_sha],
+        ] {
+            assert!(
+                parse_release_for(&json_with(&names), "windows", "x86_64")
+                    .unwrap()
+                    .asset_url
+                    .is_none()
+            );
+        }
+        assert!(
+            parse_release_for(&json_with(&[setup, &setup_sha]), "linux", "x86_64")
                 .unwrap()
                 .asset_url
                 .is_none()
