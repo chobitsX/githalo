@@ -522,6 +522,12 @@ fn resolve_from_cache(path: Option<&Path>) -> Option<PathBuf> {
     guard.default_executable.clone()
 }
 
+pub(crate) fn match_key_starts_with(query_key: &[OsString], entry_key: &[OsString]) -> bool {
+    !entry_key.is_empty()
+        && query_key.len() >= entry_key.len()
+        && query_key[..entry_key.len()] == entry_key[..]
+}
+
 fn find_matching_override<'a>(
     entries: &'a [CompiledOverrideEntry],
     query_key: &[OsString],
@@ -529,11 +535,13 @@ fn find_matching_override<'a>(
     if query_key.is_empty() {
         return None;
     }
-    entries.iter().find(|entry| {
-        !entry.match_key.is_empty()
-            && query_key.len() >= entry.match_key.len()
-            && query_key[..entry.match_key.len()] == entry.match_key[..]
-    })
+    entries
+        .iter()
+        .find(|entry| match_key_starts_with(query_key, &entry.match_key))
+}
+
+pub(crate) fn path_match_key(path: &Path) -> Vec<OsString> {
+    normalize_match_key(path)
 }
 
 fn normalize_match_key(path: &Path) -> Vec<OsString> {
@@ -592,7 +600,7 @@ fn normalize_component(seg: &OsStr) -> OsString {
     }
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
+pub(crate) fn expand_tilde(raw: &str) -> PathBuf {
     if raw == "~"
         && let Some(home) = dirs::home_dir()
     {

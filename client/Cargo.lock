@@ -1857,6 +1857,7 @@ dependencies = [
  "dirs",
  "gpui",
  "gpui_platform",
+ "libc",
  "pulldown-cmark",
  "rusqlite",
  "sha2",

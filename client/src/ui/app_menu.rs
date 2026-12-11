@@ -91,6 +91,7 @@ actions!(
         TriggerFetch,
         MenuNewBranch,
         MenuManageRemotes,
+        MenuConfigureProxy,
         MenuManageWorktrees,
         MenuManageTags,
         MenuCreateTag,
@@ -409,6 +410,10 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
         MenuItem::action(
             tr("管理远端仓库 (Remotes)…", "Manage Remotes…"),
             MenuManageRemotes,
+        ),
+        MenuItem::action(
+            tr("配置项目代理…", "Configure Repository Proxy…"),
+            MenuConfigureProxy,
         ),
         MenuItem::action(
             tr("管理工作树 (Worktrees)…", "Manage Worktrees…"),
@@ -834,6 +839,16 @@ impl DesktopView {
                 && let Some(target) = view.active_worktree().cloned()
             {
                 view.open_remotes_dialog(target, window, cx);
+            }
+        }))
+        .on_action(cx.listener(|view, _: &MenuConfigureProxy, window, cx| {
+            if view.overlay.is_none()
+                && let Some(id) = view.workspace.selected
+                && let Some(repo) = view.workspace.repo(id)
+            {
+                let name = repo.name.clone();
+                let root = repo.target.root.clone();
+                view.open_proxy_dialog(Some((Some(id), name, root)), false, window, cx);
             }
         }))
         .on_action(cx.listener(|view, _: &MenuManageWorktrees, _, cx| {

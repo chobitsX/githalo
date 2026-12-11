@@ -78,6 +78,14 @@ impl WorktreeState {
     fn command(&self) -> Command {
         crate::git::worktree_command(&self.target.root, &self.identity.git_dir)
     }
+
+    fn remote_command(&self, remote: &OsStr) -> Command {
+        crate::git::worktree_command_for_remote(
+            &self.target.root,
+            &self.identity.git_dir,
+            Some(remote),
+        )
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -596,7 +604,7 @@ pub fn delete_remote_branch(
         return Err("远端名称与分支名称不能为空".into());
     }
     let state = WorktreeState::read(target)?;
-    let output = run(state.command().args([
+    let output = run(state.remote_command(OsStr::new(remote)).args([
         "-c",
         "http.lowSpeedLimit=1000",
         "-c",

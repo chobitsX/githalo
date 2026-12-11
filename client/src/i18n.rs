@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -457,6 +458,16 @@ pub struct AppPreferences {
     pub git_path: String,
     /// 按项目根路径配置的独立 Git 覆盖映射（`repo_root -> git_path_or_dir`）。
     pub repo_git_paths: BTreeMap<String, String>,
+    /// 全局网络代理模式。
+    pub proxy_mode: crate::proxy::GlobalProxyMode,
+    /// 全局自定义代理服务器地址。
+    pub proxy_url: String,
+    /// 全局代理绕过主机列表（`no_proxy`）。
+    pub proxy_no_proxy: String,
+    /// 是否将全局代理策略同步应用于应用内检查与下载更新。
+    pub proxy_apply_to_updates: bool,
+    /// 按项目根路径配置的独立代理覆盖映射（`repo_root -> RepoProxyRule`）。
+    pub repo_proxies: BTreeMap<String, crate::proxy::RepoProxyRule>,
     /// 默认本地仓库根目录（克隆远程仓库时用于自动补全完整目标路径）。
     pub default_clone_dir: String,
 }
@@ -524,6 +535,11 @@ impl Default for AppPreferences {
             nested_repo_order: BTreeMap::new(),
             git_path: String::new(),
             repo_git_paths: BTreeMap::new(),
+            proxy_mode: crate::proxy::GlobalProxyMode::System,
+            proxy_url: String::new(),
+            proxy_no_proxy: String::new(),
+            proxy_apply_to_updates: true,
+            repo_proxies: BTreeMap::new(),
             default_clone_dir: String::new(),
         }
     }
@@ -667,6 +683,18 @@ impl AppPreferences {
                 "git_path" => {
                     prefs.git_path = decode_pref_value(value.trim());
                 }
+                "proxy_mode" => {
+                    prefs.proxy_mode = crate::proxy::GlobalProxyMode::from_key(value);
+                }
+                "proxy_url" => {
+                    prefs.proxy_url = decode_pref_value(value.trim());
+                }
+                "proxy_no_proxy" => {
+                    prefs.proxy_no_proxy = decode_pref_value(value.trim());
+                }
+                "proxy_apply_to_updates" => {
+                    prefs.proxy_apply_to_updates = parse_bool(value);
+                }
                 "default_clone_dir" => {
                     prefs.default_clone_dir = decode_pref_value(value.trim());
                 }
@@ -676,6 +704,33 @@ impl AppPreferences {
                         let git = decode_pref_value(git_raw);
                         if !repo.is_empty() && !git.is_empty() {
                             prefs.repo_git_paths.insert(repo, git);
+                        }
+                    }
+                }
+                "repo_proxy_override" => {
+                    let mut parts = value.trim().splitn(3, '|');
+                    if let (Some(repo_raw), Some(mode_raw)) = (parts.next(), parts.next()) {
+                        let repo = decode_pref_value(repo_raw);
+                        if !repo.is_empty() {
+                            match mode_raw.trim().to_ascii_lowercase().as_str() {
+                                "direct" => {
+                                    prefs
+                                        .repo_proxies
+                                        .insert(repo, crate::proxy::RepoProxyRule::Direct);
+                                }
+                                "custom" => {
+                                    if let Some(url_raw) = parts.next() {
+                                        let url = decode_pref_value(url_raw);
+                                        if !url.is_empty() {
+                                            prefs.repo_proxies.insert(
+                                                repo,
+                                                crate::proxy::RepoProxyRule::Custom(url),
+                                            );
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -706,9 +761,11 @@ impl AppPreferences {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         let pull_key = match self.pull_strategy {
             PullStrategy::FastForwardOnly => "ff",
             PullStrategy::Merge => "merge",
@@ -721,7 +778,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\nshow_commit_details={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\ndefault_clone_dir={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\nshow_commit_details={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -762,6 +819,10 @@ impl AppPreferences {
             self.last_update_check_epoch,
             self.skipped_update_version,
             encode_pref_value(self.git_path.trim()),
+            self.proxy_mode.as_key(),
+            encode_pref_value(self.proxy_url.trim()),
+            encode_pref_value(self.proxy_no_proxy.trim()),
+            self.proxy_apply_to_updates,
             encode_pref_value(&self.default_clone_dir),
         );
         if !self.recent_repos.is_empty() {
@@ -795,7 +856,41 @@ impl AppPreferences {
                 ));
             }
         }
-        fs::write(path, content).map_err(|e| e.to_string())
+        for (repo, rule) in &self.repo_proxies {
+            if repo.trim().is_empty() {
+                continue;
+            }
+            match rule {
+                crate::proxy::RepoProxyRule::Direct => {
+                    content.push_str(&format!(
+                        "repo_proxy_override={}|direct\n",
+                        encode_pref_value(repo),
+                    ));
+                }
+                crate::proxy::RepoProxyRule::Custom(url) => {
+                    let url = url.trim();
+                    if !url.is_empty() {
+                        content.push_str(&format!(
+                            "repo_proxy_override={}|custom|{}\n",
+                            encode_pref_value(repo),
+                            encode_pref_value(url),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".preferences-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o600));
+        }
+        let mut file = builder.tempfile_in(parent).map_err(|e| e.to_string())?;
+        file.write_all(content.as_bytes())
+            .map_err(|e| e.to_string())?;
+        file.persist(path).map_err(|e| e.error.to_string())?;
+        Ok(())
     }
 }
 
@@ -924,6 +1019,15 @@ mod tests {
             r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\repo ".to_owned(),
             "/usr/bin/git".to_owned(),
         );
+        let mut repo_proxies = BTreeMap::new();
+        repo_proxies.insert(
+            "/Users/dev/项目 A|100%=test".to_owned(),
+            crate::proxy::RepoProxyRule::Custom("http://alice:p%ss|1@proxy.corp:8080".to_owned()),
+        );
+        repo_proxies.insert(
+            r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\repo ".to_owned(),
+            crate::proxy::RepoProxyRule::Direct,
+        );
         let saved = AppPreferences {
             language: LanguagePreference::EnUs,
             theme: ThemePreference::Light,
@@ -969,10 +1073,51 @@ mod tests {
             nested_repo_order,
             git_path: "/usr/local/git/bin".to_owned(),
             repo_git_paths,
+            proxy_mode: crate::proxy::GlobalProxyMode::Custom,
+            proxy_url: "socks5h://127.0.0.1:1080".to_owned(),
+            proxy_no_proxy: "localhost,127.0.0.1,.corp.local".to_owned(),
+            proxy_apply_to_updates: false,
+            repo_proxies,
             default_clone_dir: r"\\?\UNC\wsl.localhost\Ubuntu\home\alice\work ".to_owned(),
         };
         saved.save(&path).unwrap();
         assert_eq!(AppPreferences::load(&path), saved);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_preferences_replace_an_existing_file_with_private_permissions() {
+        use std::io::Read as _;
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        let old_contents = "proxy_mode=system\n";
+        fs::write(&path, old_contents).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut old_file = fs::File::open(&path).unwrap();
+
+        let preferences = AppPreferences {
+            proxy_mode: crate::proxy::GlobalProxyMode::Custom,
+            proxy_url: "http://test-user:example-password@127.0.0.1:7890".to_owned(),
+            ..AppPreferences::default()
+        };
+        preferences.save(&path).unwrap();
+
+        let mut original = String::new();
+        old_file.read_to_string(&mut original).unwrap();
+        assert_eq!(original, old_contents);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(AppPreferences::load(&path).proxy_url, preferences.proxy_url);
     }
 
     #[test]
@@ -1045,6 +1190,11 @@ mod tests {
         );
         assert!(loaded.git_path.is_empty());
         assert!(loaded.repo_git_paths.is_empty());
+        assert_eq!(loaded.proxy_mode, crate::proxy::GlobalProxyMode::System);
+        assert!(loaded.proxy_url.is_empty());
+        assert!(loaded.proxy_no_proxy.is_empty());
+        assert!(loaded.proxy_apply_to_updates);
+        assert!(loaded.repo_proxies.is_empty());
         assert!(loaded.default_clone_dir.is_empty());
         assert_eq!(loaded.code_font_size, DEFAULT_CODE_FONT_SIZE);
         assert_eq!(loaded.code_line_height, CodeLineHeight::Default);

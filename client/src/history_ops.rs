@@ -682,16 +682,18 @@ pub fn push_tag(target: &WorktreeTarget, remote: &str, name: &str) -> Result<(),
         "无法读取目标远端",
     )?;
     let refspec = format!("{full_ref}:{full_ref}");
-    let output = run(checkout.write_command().args([
-        "-c",
-        "http.lowSpeedLimit=1000",
-        "-c",
-        "http.lowSpeedTime=30",
-        "push",
-        "--",
-        remote,
-        &refspec,
-    ]))?;
+    let output = run(checkout
+        .write_command_for_remote(Some(OsStr::new(remote)))
+        .args([
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=30",
+            "push",
+            "--",
+            remote,
+            &refspec,
+        ]))?;
     if !output.status.success() {
         return Err(git::redact_urls_in_text(&operation_failure(
             "推送标签失败",
@@ -716,13 +718,22 @@ impl Checkout {
     }
 
     fn command(&self) -> Command {
-        let mut cmd = git::worktree_command(&self.worktree.root, &self.identity.git_dir);
+        self.command_for_remote(None)
+    }
+
+    fn command_for_remote(&self, remote: Option<&OsStr>) -> Command {
+        let mut cmd =
+            git::worktree_command_for_remote(&self.worktree.root, &self.identity.git_dir, remote);
         cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("LC_ALL", "C");
         cmd
     }
 
     fn write_command(&self) -> Command {
-        let mut cmd = self.command();
+        self.write_command_for_remote(None)
+    }
+
+    fn write_command_for_remote(&self, remote: Option<&OsStr>) -> Command {
+        let mut cmd = self.command_for_remote(remote);
         cmd.env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
             .args(["-c", "core.editor=true", "-c", "submodule.recurse=false"]);

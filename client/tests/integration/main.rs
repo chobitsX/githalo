@@ -13,6 +13,7 @@ mod diff_block_apply;
 mod git_sync;
 mod history_advanced;
 mod history_and_merge_ops;
+mod proxy_flow;
 mod rebase_ops;
 mod remote_and_upstream_ops;
 mod repo_admin_ops;

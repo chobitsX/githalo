@@ -180,26 +180,34 @@ impl Render for HoveredHintBar {
 }
 
 /// 串行后台偏好设置持久化通道：避免主线程磁盘阻塞，同时保证连续切换设置按序落盘。
-fn enqueue_save_preferences(prefs: AppPreferences) {
-    static TX: OnceLock<std::sync::mpsc::Sender<AppPreferences>> = OnceLock::new();
+fn enqueue_save_preferences(prefs: AppPreferences, completion: Option<PreferencesSaveCompletion>) {
+    static TX: OnceLock<std::sync::mpsc::Sender<PreferencesSaveRequest>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<AppPreferences>();
+        let (tx, rx) = std::sync::mpsc::channel::<PreferencesSaveRequest>();
         let _ = std::thread::Builder::new()
             .name("githalo-prefs-writer".into())
             .spawn(move || {
                 let path = AppPreferences::default_path();
-                while let Ok(mut latest) = rx.recv() {
+                while let Ok((mut latest, completion)) = rx.recv() {
+                    let mut completions: Vec<_> = completion.into_iter().collect();
                     // 合并同一时刻连续排队的设置写入，只落盘最新状态。
-                    while let Ok(next) = rx.try_recv() {
+                    while let Ok((next, completion)) = rx.try_recv() {
                         latest = next;
+                        completions.extend(completion);
                     }
-                    let _ = latest.save(&path);
+                    let result = latest.save(&path);
+                    for completion in completions {
+                        let _ = completion.try_send(result.clone());
+                    }
                 }
             });
         tx
     });
-    let _ = tx.send(prefs);
+    let _ = tx.send((prefs, completion));
 }
+
+type PreferencesSaveCompletion = async_channel::Sender<Result<(), String>>;
+type PreferencesSaveRequest = (AppPreferences, Option<PreferencesSaveCompletion>);
 
 pub fn bind_keys(cx: &mut App) {
     text_field::bind_keys(cx);
@@ -389,11 +397,20 @@ pub struct DesktopView {
     auto_fetch_generation: u64,
     pub(super) git_path: String,
     pub(super) repo_git_paths: BTreeMap<String, String>,
+    pub(super) proxy_mode: githalo::proxy::GlobalProxyMode,
+    pub(super) proxy_url: String,
+    pub(super) proxy_no_proxy: String,
+    pub(super) proxy_apply_to_updates: bool,
+    pub(super) repo_proxies: BTreeMap<String, githalo::proxy::RepoProxyRule>,
+    repo_proxy_roots: Vec<String>,
+    repo_proxy_scroll: UniformListScrollHandle,
     pub(super) default_clone_dir: String,
     git_settings_generation: u64,
+    proxy_settings_generation: u64,
     pub(super) git_probe_seq: u64,
     pub(super) git_probing: bool,
     pub(super) git_probe_cache: Option<Result<githalo::git_env::GitProbeResult, String>>,
+    pub(super) proxy_inspect_seq: u64,
     pub(super) last_update_check_epoch: u64,
     pub(super) skipped_update_version: String,
     app_update: updater_ui::AppUpdateState,
@@ -505,6 +522,7 @@ impl DesktopView {
                         view.preview_first_task_file();
                         view.sync_rebase_dialog(cx);
                         view.sync_worktree_sync_dialog(cx);
+                        view.sync_cloned_proxy_override(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -690,11 +708,20 @@ impl DesktopView {
             auto_fetch_generation: 0,
             git_path: prefs.git_path,
             repo_git_paths: prefs.repo_git_paths,
+            proxy_mode: prefs.proxy_mode,
+            proxy_url: prefs.proxy_url,
+            proxy_no_proxy: prefs.proxy_no_proxy,
+            proxy_apply_to_updates: prefs.proxy_apply_to_updates,
+            repo_proxy_roots: prefs.repo_proxies.keys().cloned().collect(),
+            repo_proxy_scroll: UniformListScrollHandle::new(),
+            repo_proxies: prefs.repo_proxies,
             default_clone_dir: prefs.default_clone_dir,
             git_settings_generation: 0,
+            proxy_settings_generation: 0,
             git_probe_seq: 0,
             git_probing: false,
             git_probe_cache: None,
+            proxy_inspect_seq: 0,
             last_update_check_epoch: prefs.last_update_check_epoch,
             skipped_update_version: prefs.skipped_update_version,
             app_update: updater_ui::AppUpdateState::Idle,
@@ -740,6 +767,10 @@ impl DesktopView {
     }
 
     pub(super) fn save_preferences(&self) {
+        self.save_preferences_with_completion(None);
+    }
+
+    fn save_preferences_with_completion(&self, completion: Option<PreferencesSaveCompletion>) {
         let prefs = AppPreferences {
             language: self.language_pref,
             theme: self.theme_pref,
@@ -787,9 +818,14 @@ impl DesktopView {
             nested_repo_order: self.nested_repo_order.clone(),
             git_path: self.git_path.clone(),
             repo_git_paths: self.repo_git_paths.clone(),
+            proxy_mode: self.proxy_mode,
+            proxy_url: self.proxy_url.clone(),
+            proxy_no_proxy: self.proxy_no_proxy.clone(),
+            proxy_apply_to_updates: self.proxy_apply_to_updates,
+            repo_proxies: self.repo_proxies.clone(),
             default_clone_dir: self.default_clone_dir.clone(),
         };
-        enqueue_save_preferences(prefs);
+        enqueue_save_preferences(prefs, completion);
     }
 
     pub(super) fn set_commit_details_position(

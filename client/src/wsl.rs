@@ -30,7 +30,7 @@ pub(crate) fn prepare_command_env(cmd: &mut Command) {
         .split(':')
         .filter(|entry| {
             let name = entry.split('/').next().unwrap_or("");
-            if !is_managed_or_conflicting_env(name) {
+            if !is_managed_or_conflicting_env(name) && !is_proxy_env_name(name) {
                 return true;
             }
             match cmd
@@ -406,6 +406,38 @@ pub fn append_wslenv(cmd: &mut Command, extra_vars: &[String]) {
     cmd.env("WSLENV", merged);
 }
 
+/// 从已构造命令的 `WSLENV`（及内部模板）中大小写不敏感地移除指定变量名，避免宿主代理穿透或残留。
+pub(crate) fn strip_wslenv_vars(cmd: &mut Command, vars: &[&str]) {
+    if vars.is_empty() {
+        return;
+    }
+    let filter_value = |raw: &str| -> String {
+        raw.split(':')
+            .filter(|entry| {
+                let name = entry.split('/').next().unwrap_or("");
+                !name.is_empty() && !vars.iter().any(|target| name.eq_ignore_ascii_case(target))
+            })
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    if let Some(current) = cmd
+        .get_envs()
+        .find_map(|(k, v)| (k == OsStr::new("WSLENV")).then_some(v).flatten())
+        .and_then(|v| v.to_str())
+        .map(filter_value)
+    {
+        cmd.env("WSLENV", current);
+    }
+    if let Some(template) = cmd
+        .get_envs()
+        .find_map(|(k, v)| (k == OsStr::new(WSLENV_TEMPLATE)).then_some(v).flatten())
+        .and_then(|v| v.to_str())
+        .map(filter_value)
+    {
+        cmd.env(WSLENV_TEMPLATE, template);
+    }
+}
+
 /// 合并额外变量名至已有 `WSLENV`（去重，均带 `/u`）。
 pub fn merge_wslenv(current: &str, extra_vars: &[String]) -> String {
     let mut entries: Vec<String> = current
@@ -684,6 +716,13 @@ fn is_managed_or_conflicting_env(name: &str) -> bool {
         || upper.starts_with("GIT_")
         || upper.starts_with("GITHALO_")
         || upper.starts_with("SSH_ASKPASS")
+}
+
+fn is_proxy_env_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("HTTP_PROXY")
+        || name.eq_ignore_ascii_case("HTTPS_PROXY")
+        || name.eq_ignore_ascii_case("ALL_PROXY")
+        || name.eq_ignore_ascii_case("NO_PROXY")
 }
 
 #[cfg(test)]
@@ -1099,5 +1138,43 @@ mod tests {
             .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
             .collect();
         assert_eq!(before, after);
+    }
+
+    #[test]
+    fn strip_wslenv_vars_removes_matching_proxy_entries_case_insensitively() {
+        let mut cmd = wsl_git_command("Ubuntu", None);
+        append_wslenv(
+            &mut cmd,
+            &[
+                "http_proxy".into(),
+                "HTTPS_PROXY".into(),
+                "ALL_PROXY".into(),
+                "MY_CUSTOM".into(),
+            ],
+        );
+        strip_wslenv_vars(&mut cmd, &["HTTP_PROXY", "https_proxy", "ALL_PROXY"]);
+        let wslenv = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == "WSLENV").then_some(v).flatten())
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let entries: Vec<_> = wslenv.split(':').collect();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_ascii_uppercase().starts_with("HTTP_PROXY"))
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_ascii_uppercase().starts_with("HTTPS_PROXY"))
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_ascii_uppercase().starts_with("ALL_PROXY"))
+        );
+        assert!(entries.contains(&"MY_CUSTOM/u"));
     }
 }

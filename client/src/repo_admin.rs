@@ -14,6 +14,10 @@ use crate::{
         self, LocalChangesCount, WorktreeIdentity, checked, failure, line_content, object_id,
         os_string, run, worktree_identity,
     },
+    proxy::{
+        EffectiveProxyPolicy, append_git_config_entries, apply_proxy_policy_to_git_command,
+        effective_proxy_for,
+    },
     staging::ChangesHead,
     worktree::WorktreeTarget,
 };
@@ -138,6 +142,16 @@ pub fn clone_repository(
     destination: &Path,
     branch: Option<&str>,
 ) -> Result<PathBuf, String> {
+    clone_repository_with_proxy(url, destination, branch, None)
+}
+
+/// Clone a Git repository into `destination` using an optional explicit runtime proxy policy.
+pub fn clone_repository_with_proxy(
+    url: &str,
+    destination: &Path,
+    branch: Option<&str>,
+    proxy_override: Option<&EffectiveProxyPolicy>,
+) -> Result<PathBuf, String> {
     let url = url.trim();
     if url.is_empty() || url.starts_with('-') {
         return Err("请输入有效的远端仓库地址".into());
@@ -155,7 +169,40 @@ pub fn clone_repository(
         }
     }
     let allow_file = is_explicit_local_url(url);
+    let configured = effective_proxy_for(Some(destination));
+    let policy = proxy_override.unwrap_or(&configured.policy);
     let mut cmd = bare_git_command(allow_file, Some(destination));
+    apply_proxy_policy_to_git_command(&mut cmd, policy, Some(OsStr::new("origin")));
+    if let EffectiveProxyPolicy::Custom { url: proxy, .. } = policy
+        && !allow_file
+    {
+        // Clone may rewrite the URL and may use a different default remote name.
+        let output = run(bare_git_command(false, Some(destination)).args([
+            "config",
+            "--includes",
+            "--null",
+            "--name-only",
+            "--get-regexp",
+            r"^(http\..+\.proxy|remote\..+\.proxy)$",
+        ]))?;
+        if !output.status.success() && output.status.code() != Some(1) {
+            return Err(git::redact_urls_in_text(&operation_failure(
+                "无法读取克隆代理配置",
+                &output,
+            )));
+        }
+        let keys: BTreeSet<_> = output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|key| !key.is_empty())
+            .map(os_string)
+            .collect::<Result<_, _>>()?;
+        let entries: Vec<_> = keys
+            .iter()
+            .map(|key| (key.as_os_str(), OsStr::new(proxy)))
+            .collect();
+        append_git_config_entries(&mut cmd, &entries);
+    }
     cmd.args(["clone", "--quiet"]);
     if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {
@@ -189,6 +236,7 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
     fs::create_dir_all(directory)
         .map_err(|e| format!("无法创建目录 {}（{e}）", directory.display()))?;
     let mut cmd = bare_git_command(false, Some(directory));
+    crate::proxy::apply_proxy_for_path(&mut cmd, Some(directory), None);
     cmd.args(["init", "--quiet"]);
     if let Some(branch) = initial_branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {

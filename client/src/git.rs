@@ -243,11 +243,11 @@ pub struct FetchAllOutcome {
 /// Resolve a selected directory to the canonical root of its Git worktree.
 pub fn discover(path: &Path) -> Result<PathBuf, String> {
     if cfg!(windows) && crate::wsl::is_wsl_path(path) {
-        return worktree_root(path, &mut git_command(path))
+        return worktree_root(path, &mut git_command(path, None))
             .map_err(|reason| crate::platform::root_error(path, reason));
     }
     let path = canonicalize(path)?;
-    worktree_root(&path, &mut git_command(&path))
+    worktree_root(&path, &mut git_command(&path, None))
         .map_err(|reason| crate::platform::root_error(&path, reason))
 }
 
@@ -460,7 +460,7 @@ fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
     let root_bytes = root.as_os_str().as_encoded_bytes();
     if !root_bytes.contains(&b'\n') && !root_bytes.contains(&b'\r') {
         let output = checked(
-            git_command(root).args([
+            git_command(root, None).args([
                 "rev-parse",
                 "--path-format=absolute",
                 "--show-toplevel",
@@ -682,7 +682,7 @@ fn fetch_all_remotes_inner(
     let mut upstream_oid: Option<String> = None;
 
     for remote in &remotes {
-        let mut command = read_command(root);
+        let mut command = repository_command(root, Some(remote));
         command.args([
             "-c",
             "http.lowSpeedLimit=1000",
@@ -818,13 +818,25 @@ fn resolve_tracking_ref_oid(root: &Path, tracking_ref: &OsStr) -> Option<String>
 /// Anchor all commands for a registered root to its own .git directory or
 /// gitfile. Git must never fall back to a parent repository if this disappears.
 pub(crate) fn read_command(root: &Path) -> Command {
-    let mut command = git_command(root);
+    repository_command(root, None)
+}
+
+fn repository_command(root: &Path, remote: Option<&OsStr>) -> Command {
+    let mut command = git_command(root, remote);
     command.arg("--git-dir=.git");
     command
 }
 
 pub(crate) fn worktree_command(root: &Path, git_dir: &Path) -> Command {
-    let mut command = git_command(root);
+    worktree_command_for_remote(root, git_dir, None)
+}
+
+pub(crate) fn worktree_command_for_remote(
+    root: &Path,
+    git_dir: &Path,
+    remote: Option<&OsStr>,
+) -> Command {
+    let mut command = git_command(root, remote);
     command
         .arg("--git-dir")
         .arg(crate::platform::git_path_for(root, git_dir))
@@ -833,7 +845,7 @@ pub(crate) fn worktree_command(root: &Path, git_dir: &Path) -> Command {
     command
 }
 
-fn git_command(path: &Path) -> Command {
+fn git_command(path: &Path, remote: Option<&OsStr>) -> Command {
     let mut command = crate::git_env::command_for_path(Some(path));
     #[cfg(windows)]
     if !crate::wsl::is_wsl_path(path) {
@@ -883,6 +895,7 @@ fn git_command(path: &Path) -> Command {
             "ssh -o BatchMode=yes -o ConnectTimeout=15",
         );
     }
+    crate::proxy::apply_proxy_for_path(&mut command, Some(path), remote);
     command
 }
 
@@ -1331,7 +1344,7 @@ fn fetch_ref(root: &Path, config: &UpstreamConfig, tracking_ref: &OsStr) -> Resu
         "无法读取已配置的 Git 远端",
     )?;
     let refspec = fetch_refspec(root, config, tracking_ref)?;
-    let mut command = read_command(root);
+    let mut command = repository_command(root, Some(&config.remote));
     command
         .args([
             "-c",

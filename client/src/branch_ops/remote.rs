@@ -1062,7 +1062,7 @@ fn fetch_for_pull(
     on_progress: &mut dyn FnMut(RemoteProgress),
 ) -> Result<String, String> {
     let endpoint = preview.endpoint.as_ref().expect("remote Pull endpoint");
-    let mut command = preview.state.command();
+    let mut command = preview.state.remote_command(&preview.remote);
     pin_endpoint(&mut command, preview, endpoint);
     use_stored_history(&mut command);
     command
@@ -1180,7 +1180,7 @@ fn run_push(
         percent: None,
         detail: tr("正在连接远端并推送提交…", "Connecting to remote…").to_owned(),
     });
-    let mut command = preview.state.command();
+    let mut command = preview.state.remote_command(&preview.remote);
     pin_endpoint(&mut command, preview, endpoint);
     use_stored_history(&mut command);
     let mut refspec = OsString::from(&push_oid);
@@ -1410,17 +1410,7 @@ fn pin_endpoint(command: &mut Command, preview: &RemotePreview, endpoint: &Remot
 }
 
 fn command_config(command: &mut Command, entries: &[(&OsStr, &OsStr)]) {
-    command.env("GIT_CONFIG_COUNT", entries.len().to_string());
-    let mut extra_vars = Vec::with_capacity(entries.len() * 2);
-    for (index, (key, value)) in entries.iter().enumerate() {
-        let key_var = format!("GIT_CONFIG_KEY_{index}");
-        let val_var = format!("GIT_CONFIG_VALUE_{index}");
-        command.env(&key_var, key);
-        command.env(&val_var, value);
-        extra_vars.push(key_var);
-        extra_vars.push(val_var);
-    }
-    crate::wsl::append_wslenv(command, &extra_vars);
+    crate::proxy::append_git_config_entries(command, entries);
 }
 
 fn use_stored_history(command: &mut Command) {
@@ -1438,10 +1428,11 @@ fn use_stored_history(command: &mut Command) {
 }
 
 fn redact_error(reason: &str, endpoint: &RemoteEndpoint) -> String {
-    reason.replace(
+    let endpoint_masked = reason.replace(
         &*endpoint.url.to_string_lossy(),
         &endpoint.display.to_string_lossy(),
-    )
+    );
+    crate::git::redact_urls_in_text(&endpoint_masked)
 }
 
 fn operation_id() -> String {

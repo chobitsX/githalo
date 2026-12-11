@@ -25,6 +25,8 @@ pub(super) enum ToolbarAction {
     CreateTag,
     ManageTags,
     ManageRemotes,
+    ConfigureRepoProxy,
+    ConfigureGlobalProxy,
     ManageWorktrees,
     StashSave,
     ShelveChanges,
@@ -113,6 +115,18 @@ impl DesktopView {
                 if let Some(target) = self.active_worktree().cloned() {
                     self.open_remotes_dialog(target, window, cx);
                 }
+            }
+            ToolbarAction::ConfigureRepoProxy => {
+                if let Some(id) = self.workspace.selected
+                    && let Some(repo) = self.workspace.repo(id)
+                {
+                    let name = repo.name.clone();
+                    let root = repo.target.root.clone();
+                    self.open_proxy_dialog(Some((Some(id), name, root)), false, window, cx);
+                }
+            }
+            ToolbarAction::ConfigureGlobalProxy => {
+                self.open_proxy_dialog(None, false, window, cx);
             }
             ToolbarAction::ManageWorktrees => {
                 if self.active_worktree().is_some() {
@@ -383,6 +397,13 @@ pub(super) fn action_rows(
             "",
         );
         add(
+            ConfigureRepoProxy,
+            Icon::Globe,
+            "配置项目代理…",
+            "Configure Repository Proxy…",
+            "",
+        );
+        add(
             NewFile,
             Icon::File,
             "新建项目文件…",
@@ -412,6 +433,13 @@ pub(super) fn action_rows(
         Icon::Add,
         "新建仓库分组…",
         "New Repository Group…",
+        "",
+    );
+    add(
+        ConfigureGlobalProxy,
+        Icon::Globe,
+        "配置全局网络代理…",
+        "Configure Global Network Proxy…",
         "",
     );
     add(

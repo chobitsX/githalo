@@ -4419,6 +4419,11 @@ fn repo_hover_summary(repo: &RepoRow) -> String {
     if let Some(wsl) = githalo::wsl::parse_wsl_path(&repo.target.root) {
         parts.push(format!("WSL2 ({})", wsl.distro));
     }
+    if let Some(proxy_summary) =
+        githalo::proxy::effective_proxy_for(Some(&repo.target.root)).hover_summary()
+    {
+        parts.push(proxy_summary);
+    }
     let display_root = githalo::platform::display_path(&repo.target.root);
     let root_str = display_root.to_string_lossy();
     parts.push(super::abbreviate_home_path(&root_str));
