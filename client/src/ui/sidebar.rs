@@ -5,7 +5,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use githalo::i18n::{is_zh, tr};
-use githalo::staging::ChangeKind;
 use githalo::workspace::{
     Action, DailyAction, FileGitStatus, GroupId, GroupView, Panel, RepoRow, format_fetch_time,
 };
@@ -20,6 +19,9 @@ use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
 use super::file_viewer::{ProjectEntryFormKind, ProjectEntryMenuTarget};
 use super::overlay::{MenuKind, PathOperation};
+
+// Fits four single-digit badges with either set of tab labels at the default scale.
+pub(super) const DEFAULT_SIDEBAR_MIN_WIDTH: f32 = 336.0;
 
 const DEFAULT_NESTED_VISIBLE_LIMIT: usize = 10;
 const AUTO_DIVERGED_NESTED_CAP: usize = 20;
@@ -419,125 +421,74 @@ fn format_badge_count(count: usize) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+const TAB_BADGE_GAP: f32 = 2.5;
+const TAB_BADGE_DOT_WIDTH: f32 = 5.5;
+const TAB_BADGE_MAX_WIDTH: f32 = 25.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct TabLayoutMode {
-    compact: bool,
     tight: bool,
-    dot_only: bool,
-    allow_shrink: bool,
+    number_slot: Option<f32>,
 }
 
-fn pill_badge_extra_width(count: usize, compact: bool) -> f32 {
-    match count {
-        0 => 0.0,
-        1..=9 => {
-            if compact {
-                21.0
-            } else {
-                23.0
-            }
-        }
-        10..=99 => {
-            if compact {
-                26.0
-            } else {
-                29.0
-            }
-        }
-        _ => {
-            if compact {
-                32.0
-            } else {
-                35.0
-            }
-        }
+impl TabLayoutMode {
+    fn badge_slot_width(self) -> f32 {
+        self.number_slot.unwrap_or(TAB_BADGE_DOT_WIDTH)
+    }
+
+    fn fits_count(self, count: usize) -> bool {
+        self.number_slot
+            .is_some_and(|width| width >= numeric_badge_width(count))
     }
 }
 
-/// 按侧边栏宽度与实际徽标个数/位数划分五阶无断层布局模式，
-/// 在「完整胶囊（图2）」与「完整圆点（图1）」之间消除文字省略过渡带。
-fn sidebar_tab_layout_mode(
-    width_px: f32,
-    scale: f32,
-    zh: bool,
-    badge_counts: [usize; 4],
-) -> TabLayoutMode {
+fn numeric_badge_width(count: usize) -> f32 {
+    match count {
+        0..=9 => 14.0,
+        10..=99 => 19.0,
+        _ => TAB_BADGE_MAX_WIDTH,
+    }
+}
+
+fn sidebar_tab_layout_mode(width_px: f32, scale: f32, zh: bool) -> TabLayoutMode {
     let w = width_px / scale.max(0.5);
-    let active_badges = badge_counts.into_iter().filter(|&c| c > 0).count() as f32;
-    let base_regular = if zh { 172.0 } else { 186.0 };
-    let base_compact = if zh { 156.0 } else { 168.0 };
-
-    let pills_regular_extra: f32 = badge_counts
-        .iter()
-        .map(|&c| pill_badge_extra_width(c, false))
-        .sum();
-    let pills_compact_extra: f32 = badge_counts
-        .iter()
-        .map(|&c| pill_badge_extra_width(c, true))
-        .sum();
-
-    let pills_regular_need = 28.0 + base_regular + 52.0 + pills_regular_extra + 20.0;
-    let pills_compact_need = 28.0 + base_compact + 36.0 + pills_compact_extra + 18.0;
-    let dots_regular_need = 28.0 + base_regular + 52.0 + active_badges * 9.5 + 14.0;
-    let dots_compact_need = 28.0 + base_compact + 36.0 + active_badges * 8.5 + 12.0;
-
-    if w >= pills_regular_need {
-        TabLayoutMode {
-            compact: false,
-            tight: false,
-            dot_only: false,
-            allow_shrink: false,
-        }
-    } else if w >= pills_compact_need {
-        TabLayoutMode {
-            compact: true,
-            tight: false,
-            dot_only: false,
-            allow_shrink: false,
-        }
-    } else if w >= dots_regular_need {
-        TabLayoutMode {
-            compact: false,
-            tight: false,
-            dot_only: true,
-            allow_shrink: false,
-        }
-    } else if w >= dots_compact_need {
-        TabLayoutMode {
-            compact: true,
-            tight: false,
-            dot_only: true,
-            allow_shrink: false,
-        }
-    } else {
-        TabLayoutMode {
-            compact: true,
-            tight: true,
-            dot_only: true,
-            allow_shrink: true,
-        }
+    let labels = if zh { 156.0 } else { 168.0 };
+    let frame_and_labels = 28.0 + labels + 36.0;
+    // Reserve one equal slot for each tab, even when its count is zero.
+    let number_slot = (w - frame_and_labels - 18.0) / 4.0 - TAB_BADGE_GAP;
+    TabLayoutMode {
+        tight: w < frame_and_labels + 12.0 + 4.0 * 8.5,
+        number_slot: (number_slot >= 18.5).then_some(number_slot.min(TAB_BADGE_MAX_WIDTH)),
     }
 }
 
 fn tab_badge(
     count: usize,
     active: bool,
-    dot_only: bool,
-    compact: bool,
+    layout: TabLayoutMode,
+    scale: f32,
     style: TabBadgeStyle,
 ) -> Div {
-    if dot_only {
+    let slot = div()
+        .w(px(layout.badge_slot_width() * scale))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    if count == 0 {
+        return slot;
+    }
+
+    let badge = if !layout.fits_count(count) {
         div()
-            .w(px(5.5))
-            .h(px(5.5))
+            .size(px(TAB_BADGE_DOT_WIDTH * scale))
             .flex_shrink_0()
             .rounded(px(999.))
             .bg(rgb(style.dot))
     } else {
         div()
             .flex_shrink_0()
-            .min_w(rems(if compact { 0.85 } else { 0.95 }))
-            .px(px(if compact { 3.5 } else { 4.5 }))
+            .w(px(numeric_badge_width(count) * scale))
             .py(px(0.5))
             .rounded(px(999.))
             .bg(rgb(if active { style.active_bg } else { style.bg }))
@@ -549,7 +500,8 @@ fn tab_badge(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(style.fg))
             .child(format_badge_count(count))
-    }
+    };
+    slot.child(badge)
 }
 
 impl DesktopView {
@@ -970,25 +922,12 @@ impl DesktopView {
             .as_ref()
             .filter(|snap| Some(&snap.worktree) == active_target)
             .map(|snap| {
-                let mut unique: BTreeSet<&Path> = BTreeSet::new();
-                let mut conflicts = false;
-                for file in &snap.staged {
-                    unique.insert(file.path.as_path());
-                    if matches!(file.kind, ChangeKind::Conflicted(_)) {
-                        conflicts = true;
-                    }
-                }
-                for file in &snap.unstaged {
-                    unique.insert(file.path.as_path());
-                    if matches!(file.kind, ChangeKind::Conflicted(_)) {
-                        conflicts = true;
-                    }
-                }
+                let summary = self.workspace.daily.changes_summary;
                 (
-                    unique.len(),
+                    summary.files,
                     snap.staged.len(),
                     snap.unstaged.len(),
-                    conflicts,
+                    summary.has_conflicts,
                 )
             })
             .unwrap_or_default();
@@ -1046,26 +985,14 @@ impl DesktopView {
         &self,
         width: Pixels,
         viewport_height: Pixels,
+        counts: SidebarBadgeCounts,
         cx: &mut Context<Self>,
     ) -> Div {
         let panel = self.workspace.panel;
         let scale = self.ui_scale as f32 / 100.;
-        let counts = self.sidebar_badge_counts();
         let stash_total = counts.stash_entries.saturating_add(counts.shelf_entries);
-        let layout = sidebar_tab_layout_mode(
-            f32::from(width),
-            scale,
-            is_zh(),
-            [
-                counts.actionable_repos,
-                counts.commit_files,
-                counts.worktree_linked,
-                stash_total,
-            ],
-        );
-        let compact = layout.compact;
+        let layout = sidebar_tab_layout_mode(f32::from(width), scale, is_zh());
         let tight = layout.tight;
-        let dot_only = layout.dot_only;
 
         let repos_tip = (counts.actionable_repos > 0).then(|| {
             let mut segments = Vec::new();
@@ -1183,7 +1110,7 @@ impl DesktopView {
                        label: &'static str,
                        target: Panel,
                        badge_count: usize,
-                       badge_style: Option<TabBadgeStyle>,
+                       badge_style: TabBadgeStyle,
                        tip: Option<String>| {
             let active = target == panel;
             div()
@@ -1193,21 +1120,15 @@ impl DesktopView {
                 .aria_selected(active)
                 .tab_index(0)
                 .flex_grow(1.)
-                .when(layout.allow_shrink, |t| t.min_w_0().flex_shrink(1.))
-                .when(!layout.allow_shrink, |t| t.flex_shrink_0())
+                .when(tight, |t| t.min_w_0().flex_shrink(1.))
+                .when(!tight, |t| t.flex_shrink_0())
                 .h(rems(1.5))
-                .px(px(if tight {
-                    3.
-                } else if compact {
-                    4.5
-                } else {
-                    6.5
-                }))
+                .px(px(if tight { 3. } else { 4.5 }))
                 .rounded(px(5.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(if compact { 2.5 } else { 3.5 }))
+                .gap(px(TAB_BADGE_GAP))
                 .bg(rgb(if active {
                     theme().select_soft
                 } else {
@@ -1233,13 +1154,7 @@ impl DesktopView {
                     ))
                 })
                 .child(elide(label))
-                .when(badge_count > 0, |tab| {
-                    if let Some(style) = badge_style {
-                        tab.child(tab_badge(badge_count, active, dot_only, compact, style))
-                    } else {
-                        tab
-                    }
-                })
+                .child(tab_badge(badge_count, active, layout, scale, badge_style))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if target == Panel::Stash {
                         view.open_stash_panel(None, cx);
@@ -1269,8 +1184,7 @@ impl DesktopView {
                         .items_center()
                         .border_b_1()
                         .border_color(rgb(theme().border))
-                        .when(tight, |tabs| tabs.text_size(rems(0.70)))
-                        .when(compact && !tight, |tabs| tabs.text_size(rems(0.73)))
+                        .text_size(rems(if tight { 0.70 } else { 0.73 }))
                         .child(
                             div()
                                 .w_full()
@@ -1289,7 +1203,7 @@ impl DesktopView {
                                     tr("仓库", "Repos"),
                                     Panel::Repositories,
                                     counts.actionable_repos,
-                                    Some(repos_badge_style),
+                                    repos_badge_style,
                                     repos_tip,
                                 ))
                                 .child(seg_tab(
@@ -1297,7 +1211,7 @@ impl DesktopView {
                                     "Commit",
                                     Panel::Commit,
                                     counts.commit_files,
-                                    Some(commit_badge_style),
+                                    commit_badge_style,
                                     commit_tip,
                                 ))
                                 .child(seg_tab(
@@ -1305,7 +1219,7 @@ impl DesktopView {
                                     "Worktree",
                                     Panel::Worktrees,
                                     counts.worktree_linked,
-                                    Some(worktree_badge_style),
+                                    worktree_badge_style,
                                     worktree_tip,
                                 ))
                                 .child(seg_tab(
@@ -1313,7 +1227,7 @@ impl DesktopView {
                                     "Stash",
                                     Panel::Stash,
                                     stash_total,
-                                    Some(stash_badge_style),
+                                    stash_badge_style,
                                     stash_tip,
                                 )),
                         ),
@@ -4823,41 +4737,38 @@ mod tests {
     }
 
     #[test]
-    fn tab_layout_mode_avoids_truncation_gap_between_dots_and_pills() {
-        let badges_one_digit = [2, 2, 1, 2];
+    fn default_sidebar_width_shows_counts_on_all_four_tabs() {
+        for zh in [true, false] {
+            for scale in [1.0, 1.25] {
+                let mode = sidebar_tab_layout_mode(DEFAULT_SIDEBAR_MIN_WIDTH * scale, scale, zh);
+                assert!(!mode.tight);
+                assert!([4, 1, 1, 1].into_iter().all(|count| mode.fits_count(count)));
+            }
+        }
+    }
 
-        // 295px ~ 320px（4 个 1 位徽标的原断层区间）应稳定展示图 1 圆点态且不允许文字截断
+    #[test]
+    fn tab_layout_keeps_space_for_badges_and_falls_back_individually() {
         for w in [270.0, 295.0, 310.0, 320.0] {
-            let mode = sidebar_tab_layout_mode(w, 1.0, true, badges_one_digit);
-            assert!(mode.dot_only, "width {w} should stay in dot_only mode");
-            assert!(
-                !mode.allow_shrink,
-                "width {w} must keep full tab labels without ellipsis"
-            );
+            let mode = sidebar_tab_layout_mode(w, 1.0, true);
+            assert_eq!(mode.badge_slot_width(), TAB_BADGE_DOT_WIDTH);
+            assert!(!mode.fits_count(1));
+            assert!(!mode.tight, "width {w} must keep full tab labels");
         }
 
-        // >= 325px 切入图 2 紧凑胶囊，>= 365px 切入标准胶囊，同样禁止省略
-        let compact_pills = sidebar_tab_layout_mode(325.0, 1.0, true, badges_one_digit);
-        assert!(!compact_pills.dot_only);
-        assert!(compact_pills.compact);
-        assert!(!compact_pills.allow_shrink);
+        let normal = sidebar_tab_layout_mode(336.0, 1.0, true);
+        assert!(normal.fits_count(4));
+        assert!(normal.fits_count(45));
+        assert!(!normal.fits_count(120));
+        assert!(normal.badge_slot_width() >= numeric_badge_width(45));
 
-        let regular_pills = sidebar_tab_layout_mode(365.0, 1.0, true, badges_one_digit);
-        assert!(!regular_pills.dot_only);
-        assert!(!regular_pills.compact);
-        assert!(!regular_pills.allow_shrink);
+        let wide = sidebar_tab_layout_mode(365.0, 1.0, true);
+        assert!(wide.fits_count(120));
+        assert_eq!(wide.badge_slot_width(), TAB_BADGE_MAX_WIDTH);
 
-        // 存在 99+ 宽徽标时自动提高胶囊门槛，不在 330px 勉强挤出省略号
-        let wide_badges = [120, 45, 2, 10];
-        let guarded = sidebar_tab_layout_mode(330.0, 1.0, true, wide_badges);
-        assert!(guarded.dot_only);
-        assert!(!guarded.allow_shrink);
-
-        // 仅在极窄（如 220px）时启用 allow_shrink 兜底防溢出
-        let narrow = sidebar_tab_layout_mode(220.0, 1.0, true, badges_one_digit);
-        assert!(narrow.dot_only);
+        let narrow = sidebar_tab_layout_mode(220.0, 1.0, true);
         assert!(narrow.tight);
-        assert!(narrow.allow_shrink);
+        assert_eq!(narrow.badge_slot_width(), TAB_BADGE_DOT_WIDTH);
     }
 
     #[test]

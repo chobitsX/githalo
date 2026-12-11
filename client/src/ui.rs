@@ -3241,8 +3241,7 @@ impl DesktopView {
             }
     }
 
-    fn rail(&self, cx: &mut Context<Self>) -> Div {
-        let counts = self.sidebar_badge_counts();
+    fn rail(&self, counts: sidebar::SidebarBadgeCounts, cx: &mut Context<Self>) -> Div {
         let repo_dot_color = if !self.sidebar_visible || self.workspace.panel == Panel::ProjectFiles
         {
             if counts.commit_conflicts {
@@ -3343,7 +3342,7 @@ impl DesktopView {
     fn sidebar_width_for(&self, viewport: Pixels) -> Pixels {
         let scale = self.ui_scale as f32 / 100.;
         let min_w = px(216. * scale);
-        let default_min = px(286. * scale);
+        let default_min = px(sidebar::DEFAULT_SIDEBAR_MIN_WIDTH * scale);
         let default_max = px(352. * scale);
         let max = (viewport * 0.36).clamp(min_w, px(400. * scale));
         self.sidebar_width
@@ -3653,6 +3652,7 @@ impl Render for DesktopView {
         let viewport = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
         let sidebar_width = self.sidebar_width_for(viewport);
+        let sidebar_counts = self.sidebar_badge_counts();
         let available = self.main_content_width(viewport);
         let root = div()
             .id("main-window")
@@ -3893,10 +3893,15 @@ impl Render for DesktopView {
                         .min_h_0()
                         .border_t_1()
                         .border_color(rgb(theme().border))
-                        .child(self.rail(cx))
+                        .child(self.rail(sidebar_counts, cx))
                         .when(self.sidebar_visible, |this| {
-                            this.child(self.sidebar(sidebar_width, viewport_height, cx))
-                                .child(self.sash(sidebar_width, cx))
+                            this.child(self.sidebar(
+                                sidebar_width,
+                                viewport_height,
+                                sidebar_counts,
+                                cx,
+                            ))
+                            .child(self.sash(sidebar_width, cx))
                         })
                         .child(self.history(available, viewport_height, cx))
                         .into_any_element()
