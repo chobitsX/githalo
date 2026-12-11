@@ -295,3 +295,5 @@ cargo test --locked
 ## 开源协议
 
 GitHalo 基于 [Apache License 2.0](LICENSE) 协议开源。
+
+本地存储、网络连接与数据控制说明见[隐私政策](PRIVACY.md#中文)。

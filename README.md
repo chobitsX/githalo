@@ -299,3 +299,5 @@ See [NOTICE](NOTICE) for full third-party attribution details.
 ## License
 
 GitHalo is licensed under the [Apache License, Version 2.0](LICENSE).
+
+See the [Privacy Policy](PRIVACY.md) for local storage, network connections, and data controls.
