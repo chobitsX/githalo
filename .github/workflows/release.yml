@@ -261,7 +261,7 @@ jobs:
 
           # 4. Sign, notarize, and staple DMG
           if [[ -n "$SIGNING_IDENTITY" ]]; then
-            codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$DMG_PATH"
+            codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$DMG_PATH"
             codesign --verify --verbose=2 "$DMG_PATH"
             if [[ "$CAN_NOTARIZE" -eq 1 ]]; then
               notarize_file "$DMG_PATH"
