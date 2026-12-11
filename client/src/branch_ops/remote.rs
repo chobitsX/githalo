@@ -1062,7 +1062,7 @@ fn fetch_for_pull(
     on_progress: &mut dyn FnMut(RemoteProgress),
 ) -> Result<String, String> {
     let endpoint = preview.endpoint.as_ref().expect("remote Pull endpoint");
-    let mut command = preview.state.remote_command(&preview.remote);
+    let mut command = preview.state.remote_command(&preview.remote)?;
     pin_endpoint(&mut command, preview, endpoint);
     use_stored_history(&mut command);
     command
@@ -1180,7 +1180,7 @@ fn run_push(
         percent: None,
         detail: tr("正在连接远端并推送提交…", "Connecting to remote…").to_owned(),
     });
-    let mut command = preview.state.remote_command(&preview.remote);
+    let mut command = preview.state.remote_command(&preview.remote)?;
     pin_endpoint(&mut command, preview, endpoint);
     use_stored_history(&mut command);
     let mut refspec = OsString::from(&push_oid);

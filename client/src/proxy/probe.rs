@@ -87,15 +87,15 @@ fn probe(
         let ms = started.elapsed().as_millis() as u64;
         let summary = match policy {
             EffectiveProxyPolicy::Custom { no_proxy: None, .. } if is_zh() => {
-                format!("已通过代理连接远端（{ms} ms）")
+                format!("已通过代理连接 Git 远端（{ms} ms）")
             }
             EffectiveProxyPolicy::Custom { no_proxy: None, .. } => {
-                format!("Reached remote through proxy ({ms} ms)")
+                format!("Reached Git remote through proxy ({ms} ms)")
             }
-            EffectiveProxyPolicy::Direct if is_zh() => format!("直连远端成功（{ms} ms）"),
-            EffectiveProxyPolicy::Direct => format!("Direct connection succeeded ({ms} ms)"),
-            _ if is_zh() => format!("按当前网络规则成功连接远端（{ms} ms）"),
-            _ => format!("Reached remote with the current network settings ({ms} ms)"),
+            EffectiveProxyPolicy::Direct if is_zh() => format!("已直连 Git 远端（{ms} ms）"),
+            EffectiveProxyPolicy::Direct => format!("Reached Git remote directly ({ms} ms)"),
+            _ if is_zh() => format!("按当前网络规则连接 Git 远端成功（{ms} ms）"),
+            _ => format!("Reached Git remote with the current network settings ({ms} ms)"),
         };
         return Ok(ProxyProbeResult {
             latency_ms: ms,
@@ -113,7 +113,7 @@ fn probe(
         return Ok(ProxyProbeResult {
             latency_ms: ms,
             summary: if is_zh() {
-                format!("代理端口连接成功（{ms} ms）")
+                format!("代理端口可达（{ms} ms）")
             } else {
                 format!("Proxy TCP connection succeeded ({ms} ms)")
             },

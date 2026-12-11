@@ -18,8 +18,13 @@ fn main() {
     githalo::git_env::apply_settings(&githalo::git_env::GitBinarySettings::from_preferences(
         &prefs,
     ));
-    githalo::proxy::apply_settings(&githalo::proxy::ProxySettings::from_preferences(&prefs));
     githalo::code_style::apply_code_style(&prefs.code_style_snapshot());
+    let startup_proxy = if prefs.repo_proxies.is_empty() {
+        githalo::proxy::apply_settings(&githalo::proxy::ProxySettings::from_preferences(&prefs));
+        None
+    } else {
+        Some(githalo::proxy::begin_settings_update())
+    };
 
     let initial_appearance = match prefs.theme {
         ThemePreference::System => std::env::var("GITHALO_THEME")
@@ -52,7 +57,7 @@ fn main() {
             };
 
             if let Err(error) = cx.open_window(options, |window, cx| {
-                cx.new(|cx| DesktopView::new(window, cx))
+                cx.new(|cx| DesktopView::new(window, prefs, startup_proxy, cx))
             }) {
                 let message = format!(
                     "{}: {error:#}",

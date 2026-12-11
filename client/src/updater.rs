@@ -240,7 +240,7 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
         "-H",
     ];
     let extra = [header_ua, LATEST_RELEASE_API.to_owned()];
-    let attempts = resolve_updater_proxy_attempts(LATEST_RELEASE_API, 3);
+    let attempts = resolve_updater_proxy_attempts(LATEST_RELEASE_API, 3)?;
     let backoff = [Duration::from_millis(600), Duration::from_millis(1500)];
 
     for (idx, attempt) in attempts.iter().enumerate() {
@@ -700,11 +700,24 @@ fn detect_system_proxy_for_url(url: &str) -> Option<String> {
 enum UpdaterProxyAttempt {
     SystemDefault,
     Direct,
-    Custom { url: String },
+    Custom {
+        url: String,
+        // None preserves the ambient bypass list for system-detected proxies.
+        // An empty application list explicitly disables inherited bypasses.
+        bypass: Option<String>,
+    },
 }
 
-fn resolve_updater_proxy_attempts(url: &str, max_attempts: usize) -> Vec<UpdaterProxyAttempt> {
-    resolve_updater_proxy_attempts_from(crate::proxy::global_updater_proxy(), url, max_attempts)
+fn resolve_updater_proxy_attempts(
+    url: &str,
+    max_attempts: usize,
+) -> Result<Vec<UpdaterProxyAttempt>, String> {
+    let policy = crate::proxy::global_updater_proxy()?;
+    Ok(resolve_updater_proxy_attempts_from(
+        policy,
+        url,
+        max_attempts,
+    ))
 }
 
 fn resolve_updater_proxy_attempts_from(
@@ -729,19 +742,24 @@ fn resolve_updater_proxy_attempts_from(
             {
                 return vec![UpdaterProxyAttempt::Direct; max_attempts];
             }
-            if max_attempts == 1 {
-                return vec![UpdaterProxyAttempt::Custom { url: proxy_url }];
+            let attempt = UpdaterProxyAttempt::Custom {
+                url: proxy_url,
+                bypass: Some(no_proxy.unwrap_or_default()),
+            };
+            let mut attempts = vec![attempt; max_attempts.saturating_sub(1).max(1)];
+            if max_attempts > 1 {
+                attempts.push(UpdaterProxyAttempt::SystemDefault);
             }
-            let mut attempts =
-                vec![UpdaterProxyAttempt::Custom { url: proxy_url }; max_attempts - 1];
-            attempts.push(UpdaterProxyAttempt::SystemDefault);
             attempts
         }
         Some(crate::proxy::EffectiveProxyPolicy::SystemDefault) | None => {
             build_proxy_attempts(detect_system_proxy_for_url(url), max_attempts)
                 .into_iter()
                 .map(|opt| match opt {
-                    Some(proxy_url) => UpdaterProxyAttempt::Custom { url: proxy_url },
+                    Some(proxy_url) => UpdaterProxyAttempt::Custom {
+                        url: proxy_url,
+                        bypass: None,
+                    },
                     None => UpdaterProxyAttempt::SystemDefault,
                 })
                 .collect()
@@ -899,7 +917,7 @@ fn apply_proxy_env(cmd: &mut Command, attempt: &UpdaterProxyAttempt) {
                 .env("no_proxy", "*")
                 .args(["--noproxy", "*"]);
         }
-        UpdaterProxyAttempt::Custom { url } => {
+        UpdaterProxyAttempt::Custom { url, bypass } => {
             for key in [
                 "HTTP_PROXY",
                 "http_proxy",
@@ -909,6 +927,11 @@ fn apply_proxy_env(cmd: &mut Command, attempt: &UpdaterProxyAttempt) {
                 "all_proxy",
             ] {
                 cmd.env(key, url);
+            }
+            if let Some(bypass) = bypass {
+                cmd.env("no_proxy", bypass)
+                    .env("NO_PROXY", bypass)
+                    .args(["--noproxy", bypass]);
             }
         }
     }
@@ -1016,7 +1039,7 @@ fn fetch_expected_sha256(url: &str, cancel: &Arc<AtomicBool>) -> Result<String, 
         "25",
     ];
     let extra = [url.to_owned()];
-    let attempts = resolve_updater_proxy_attempts(url, 3);
+    let attempts = resolve_updater_proxy_attempts(url, 3)?;
     let backoff = [Duration::from_millis(800), Duration::from_millis(1600)];
 
     for (idx, attempt) in attempts.iter().enumerate() {
@@ -1183,7 +1206,7 @@ fn download_file_with_progress(
     cancel: &Arc<AtomicBool>,
     on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<(), String> {
-    let attempts = resolve_updater_proxy_attempts(url, 3);
+    let attempts = resolve_updater_proxy_attempts(url, 3)?;
     let backoff = [Duration::from_millis(1000), Duration::from_millis(2000)];
 
     for (idx, attempt) in attempts.iter().enumerate() {
@@ -2280,13 +2303,42 @@ mod tests {
             ),
             vec![
                 UpdaterProxyAttempt::Custom {
-                    url: "http://127.0.0.1:7890".into()
+                    url: "http://127.0.0.1:7890".into(),
+                    bypass: Some("localhost,.github.com".into()),
                 },
                 UpdaterProxyAttempt::Custom {
-                    url: "http://127.0.0.1:7890".into()
+                    url: "http://127.0.0.1:7890".into(),
+                    bypass: Some("localhost,.github.com".into()),
                 },
                 UpdaterProxyAttempt::SystemDefault,
             ]
         );
+    }
+
+    #[test]
+    fn custom_update_proxy_replaces_inherited_no_proxy() {
+        let attempts = resolve_updater_proxy_attempts_from(
+            Some(crate::proxy::EffectiveProxyPolicy::Custom {
+                url: "http://127.0.0.1:7890".to_owned(),
+                no_proxy: None,
+            }),
+            LATEST_RELEASE_API,
+            3,
+        );
+        let mut command = Command::new("curl");
+        command.env("NO_PROXY", "*").env("no_proxy", "*");
+        apply_proxy_env(&mut command, &attempts[0]);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--noproxy", ""]);
+        for variable in ["NO_PROXY", "no_proxy"] {
+            let variable = std::ffi::OsStr::new(variable);
+            assert!(command.get_envs().any(|(key, value)| {
+                let matches = if cfg!(windows) {
+                    key.eq_ignore_ascii_case(variable)
+                } else {
+                    key == variable
+                };
+                matches && value.is_some_and(|value| value.is_empty())
+            }));
+        }
     }
 }

@@ -407,6 +407,7 @@ pub struct DesktopView {
     pub(super) default_clone_dir: String,
     git_settings_generation: u64,
     proxy_settings_generation: u64,
+    proxy_settings_applying: bool,
     pub(super) git_probe_seq: u64,
     pub(super) git_probing: bool,
     pub(super) git_probe_cache: Option<Result<githalo::git_env::GitProbeResult, String>>,
@@ -444,12 +445,18 @@ fn theme_mode_from_appearance(appearance: WindowAppearance) -> ThemeMode {
 }
 
 impl DesktopView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let prefs = AppPreferences::load(&AppPreferences::default_path());
-        i18n::apply_preference(prefs.language);
-        githalo::git_env::apply_settings(&githalo::git_env::GitBinarySettings::from_preferences(
-            &prefs,
-        ));
+    pub fn new(
+        window: &mut Window,
+        prefs: AppPreferences,
+        startup_proxy: Option<githalo::proxy::ProxySettingsUpdate<'static>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let startup_proxy = startup_proxy.map(|update| {
+            (
+                update,
+                githalo::proxy::ProxySettings::from_preferences(&prefs),
+            )
+        });
         let appearance_mode = theme_mode_from_appearance(window.appearance());
         app_theme::set_cached_system_theme(appearance_mode);
         let resolved_theme = match prefs.theme {
@@ -718,6 +725,7 @@ impl DesktopView {
             default_clone_dir: prefs.default_clone_dir,
             git_settings_generation: 0,
             proxy_settings_generation: 0,
+            proxy_settings_applying: false,
             git_probe_seq: 0,
             git_probing: false,
             git_probe_cache: None,
@@ -730,6 +738,9 @@ impl DesktopView {
             suppress_activation_reload_until: None,
             last_handled_conflict_seq: 0,
         };
+        if let Some((update, settings)) = startup_proxy {
+            view.apply_proxy_settings_in_background(update, settings, None, cx);
+        }
         view.refresh_app_menus(cx);
         view.restart_auto_update_loop(true, cx);
         view.restart_auto_fetch_loop(cx);

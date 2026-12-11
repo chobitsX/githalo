@@ -9,7 +9,8 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::git_env::{expand_tilde, match_key_starts_with, path_match_key};
 use crate::i18n::{AppPreferences, is_zh, tr};
@@ -17,6 +18,8 @@ use crate::wsl::GitCommandExt as _;
 
 mod probe;
 pub use probe::{ProxyProbeResult, probe_proxy_connectivity, probe_proxy_connectivity_cancellable};
+
+const ROUTE_WAIT_LIMIT: Duration = Duration::from_secs(5);
 
 /// 全局默认代理模式。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -191,22 +194,130 @@ pub struct CompiledProxyRouting {
 
 impl CompiledProxyRouting {
     pub fn apply(self) {
-        let mut guard = routing_lock()
-            .write()
-            .unwrap_or_else(|poison| poison.into_inner());
-        *guard = self;
+        begin_settings_update().apply(self);
     }
 }
 
-static PROXY_ROUTING: OnceLock<RwLock<CompiledProxyRouting>> = OnceLock::new();
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum RoutingStatus {
+    #[default]
+    Ready,
+    Applying,
+    Failed,
+}
 
-fn routing_lock() -> &'static RwLock<CompiledProxyRouting> {
-    PROXY_ROUTING.get_or_init(|| RwLock::new(CompiledProxyRouting::default()))
+#[derive(Default)]
+struct RoutingState {
+    active: Arc<CompiledProxyRouting>,
+    generation: u64,
+    status: RoutingStatus,
+}
+
+#[derive(Default)]
+struct ProxyRoutingStore {
+    state: Mutex<RoutingState>,
+    changed: Condvar,
+}
+
+impl ProxyRoutingStore {
+    fn snapshot(&self) -> Arc<CompiledProxyRouting> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .active
+            .clone()
+    }
+
+    fn network_snapshot(&self, timeout: Duration) -> Result<Arc<CompiledProxyRouting>, String> {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let (state, _) = self
+            .changed
+            .wait_timeout_while(state, timeout, |state| {
+                state.status == RoutingStatus::Applying
+            })
+            .unwrap_or_else(|poison| poison.into_inner());
+        match state.status {
+            RoutingStatus::Ready => Ok(state.active.clone()),
+            RoutingStatus::Applying => Err(tr(
+                "代理设置仍在应用，请稍后重试",
+                "Proxy settings are still being applied. Try again shortly.",
+            )
+            .to_owned()),
+            RoutingStatus::Failed => Err(tr(
+                "代理设置应用失败，请重新保存设置",
+                "Proxy settings could not be applied. Save them again to retry.",
+            )
+            .to_owned()),
+        }
+    }
+
+    fn begin(&self) -> ProxySettingsUpdate<'_> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.status = RoutingStatus::Applying;
+        ProxySettingsUpdate {
+            store: self,
+            generation: state.generation,
+        }
+    }
+}
+
+pub struct ProxySettingsUpdate<'a> {
+    store: &'a ProxyRoutingStore,
+    generation: u64,
+}
+
+impl ProxySettingsUpdate<'_> {
+    pub fn apply(self, routing: CompiledProxyRouting) -> bool {
+        let mut state = self
+            .store
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.generation != self.generation {
+            return false;
+        }
+        let previous = std::mem::replace(&mut state.active, Arc::new(routing));
+        state.status = RoutingStatus::Ready;
+        drop(state);
+        self.store.changed.notify_all();
+        drop(previous);
+        true
+    }
+}
+
+impl Drop for ProxySettingsUpdate<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .store
+            .state
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if state.generation == self.generation && state.status == RoutingStatus::Applying {
+            state.status = RoutingStatus::Failed;
+            self.store.changed.notify_all();
+        }
+    }
+}
+
+fn routing_store() -> &'static ProxyRoutingStore {
+    static PROXY_ROUTING: OnceLock<ProxyRoutingStore> = OnceLock::new();
+    PROXY_ROUTING.get_or_init(ProxyRoutingStore::default)
+}
+
+pub fn begin_settings_update() -> ProxySettingsUpdate<'static> {
+    routing_store().begin()
 }
 
 /// 初始化或热更新内存中的代理路由快照。
 pub fn apply_settings(settings: &ProxySettings) {
-    compile_settings(settings).apply();
+    begin_settings_update().apply(compile_settings(settings));
 }
 
 /// 在后台线程将持久化配置编译为零 I/O 的内存路由表。
@@ -279,10 +390,22 @@ pub fn compile_settings(settings: &ProxySettings) -> CompiledProxyRouting {
 
 /// 纯内存查询指定路径最终生效的代理策略与来源，绝不触发磁盘 I/O。
 pub fn effective_proxy_for(path: Option<&Path>) -> EffectiveProxy {
-    let guard = routing_lock()
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner());
-    effective_proxy_from(&guard, path)
+    effective_proxy_from(&routing_store().snapshot(), path)
+}
+
+pub fn inherited_proxy_for(path: &Path) -> EffectiveProxy {
+    let mut effective = effective_proxy_for(path.parent());
+    if let EffectiveProxySource::RepositoryExplicit { matched_repo_root } = effective.source {
+        effective.source = EffectiveProxySource::RepositoryInherited { matched_repo_root };
+    }
+    effective
+}
+
+/// Network commands wait on their worker for the route selected by the user.
+/// Local reads and renders can continue with the last published snapshot.
+pub(crate) fn network_proxy_for(path: Option<&Path>) -> Result<EffectiveProxy, String> {
+    let routing = routing_store().network_snapshot(ROUTE_WAIT_LIMIT)?;
+    Ok(effective_proxy_from(&routing, path))
 }
 
 fn effective_proxy_from(routing: &CompiledProxyRouting, path: Option<&Path>) -> EffectiveProxy {
@@ -327,10 +450,8 @@ fn effective_proxy_from(routing: &CompiledProxyRouting, path: Option<&Path>) -> 
 /// 返回显式匹配当前路径的偏好键名列表，用于删除覆写时清理多格式键。
 pub fn explicit_override_roots(path: &Path) -> Vec<String> {
     let query_key = path_match_key(path);
-    let guard = routing_lock()
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner());
-    guard
+    routing_store()
+        .snapshot()
         .overrides
         .iter()
         .filter(|entry| entry.match_key == query_key)
@@ -339,15 +460,11 @@ pub fn explicit_override_roots(path: &Path) -> Vec<String> {
 }
 
 /// 若已启用全局代理联动更新且非系统默认，则返回全局代理策略供自动更新模块使用。
-pub fn global_updater_proxy() -> Option<EffectiveProxyPolicy> {
-    let guard = routing_lock()
-        .read()
-        .unwrap_or_else(|poison| poison.into_inner());
-    if !guard.apply_to_updates || matches!(guard.global_policy, EffectiveProxyPolicy::SystemDefault)
-    {
-        return None;
-    }
-    Some(guard.global_policy.clone())
+pub fn global_updater_proxy() -> Result<Option<EffectiveProxyPolicy>, String> {
+    let routing = routing_store().network_snapshot(ROUTE_WAIT_LIMIT)?;
+    let enabled =
+        routing.apply_to_updates && routing.global_policy != EffectiveProxyPolicy::SystemDefault;
+    Ok(enabled.then(|| routing.global_policy.clone()))
 }
 
 /// 仅供集成测试使用：仅更新特定测试仓库的代理覆写条目，保留其他条目以免干扰并发测试。
@@ -355,9 +472,11 @@ pub fn set_test_repo_proxy(repo_root: &Path, rule: Option<RepoProxyRule>) {
     let canonical_key =
         path_match_key(&fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf()));
     let lexical_key = path_match_key(repo_root);
-    let mut guard = routing_lock()
-        .write()
+    let mut state = routing_store()
+        .state
+        .lock()
         .unwrap_or_else(|poison| poison.into_inner());
+    let guard = Arc::make_mut(&mut state.active);
     guard
         .overrides
         .retain(|entry| entry.match_key != canonical_key && entry.match_key != lexical_key);
@@ -746,13 +865,9 @@ pub(crate) fn apply_proxy_policy_to_git_command(
 }
 
 /// 按仓库或目标路径从内存路由查找生效代理并注入到 Git 命令。
-pub(crate) fn apply_proxy_for_path(
-    command: &mut Command,
-    path: Option<&Path>,
-    remote: Option<&OsStr>,
-) {
+pub(crate) fn apply_proxy_for_path(command: &mut Command, path: Option<&Path>) {
     let effective = effective_proxy_for(path);
-    apply_proxy_policy_to_git_command(command, &effective.policy, remote);
+    apply_proxy_policy_to_git_command(command, &effective.policy, None);
 }
 
 /// 对仓库本地 `.git/config` 代理配置与远端协议类型的只读诊断摘要。
@@ -889,6 +1004,32 @@ pub fn inspect_repo_proxy(root: &Path) -> RepoProxyInspection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_uses_the_latest_completed_proxy_settings() {
+        let store = ProxyRoutingStore::default();
+        let stale = store.begin();
+        let current = store.begin();
+        assert!(!stale.apply(CompiledProxyRouting::default()));
+        assert_eq!(
+            store.snapshot().global_policy,
+            EffectiveProxyPolicy::SystemDefault
+        );
+        assert!(store.network_snapshot(Duration::ZERO).is_err());
+
+        let routing = CompiledProxyRouting {
+            global_policy: EffectiveProxyPolicy::Direct,
+            ..CompiledProxyRouting::default()
+        };
+        std::thread::scope(|scope| {
+            let lookup = scope.spawn(|| store.network_snapshot(Duration::from_secs(1)).unwrap());
+            assert!(current.apply(routing));
+            assert_eq!(
+                lookup.join().unwrap().global_policy,
+                EffectiveProxyPolicy::Direct
+            );
+        });
+    }
 
     #[test]
     fn validates_and_normalizes_supported_proxy_urls() {

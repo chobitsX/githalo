@@ -683,7 +683,7 @@ pub fn push_tag(target: &WorktreeTarget, remote: &str, name: &str) -> Result<(),
     )?;
     let refspec = format!("{full_ref}:{full_ref}");
     let output = run(checkout
-        .write_command_for_remote(Some(OsStr::new(remote)))
+        .write_command_for_remote(OsStr::new(remote))?
         .args([
             "-c",
             "http.lowSpeedLimit=1000",
@@ -718,22 +718,23 @@ impl Checkout {
     }
 
     fn command(&self) -> Command {
-        self.command_for_remote(None)
-    }
-
-    fn command_for_remote(&self, remote: Option<&OsStr>) -> Command {
-        let mut cmd =
-            git::worktree_command_for_remote(&self.worktree.root, &self.identity.git_dir, remote);
+        let mut cmd = git::worktree_command(&self.worktree.root, &self.identity.git_dir);
         cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("LC_ALL", "C");
         cmd
     }
 
     fn write_command(&self) -> Command {
-        self.write_command_for_remote(None)
+        Self::write_environment(self.command())
     }
 
-    fn write_command_for_remote(&self, remote: Option<&OsStr>) -> Command {
-        let mut cmd = self.command_for_remote(remote);
+    fn write_command_for_remote(&self, remote: &OsStr) -> Result<Command, String> {
+        let mut cmd =
+            git::worktree_command_for_remote(&self.worktree.root, &self.identity.git_dir, remote)?;
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("LC_ALL", "C");
+        Ok(Self::write_environment(cmd))
+    }
+
+    fn write_environment(mut cmd: Command) -> Command {
         cmd.env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
             .args(["-c", "core.editor=true", "-c", "submodule.recurse=false"]);

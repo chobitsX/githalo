@@ -22,9 +22,10 @@ use githalo::i18n::{
     LanguagePreference, is_zh, tr,
 };
 use githalo::proxy::{
-    EffectiveProxyPolicy, EffectiveProxySource, GlobalProxyMode, ProxyProbeResult, ProxySettings,
-    RepoProxyInspection, RepoProxyRule, compile_settings as compile_proxy_settings,
-    effective_proxy_for, explicit_override_roots as explicit_proxy_override_roots,
+    EffectiveProxy, EffectiveProxyPolicy, EffectiveProxySource, GlobalProxyMode, ProxyProbeResult,
+    ProxySettings, ProxySettingsUpdate, RepoProxyInspection, RepoProxyRule, begin_settings_update,
+    compile_settings as compile_proxy_settings, effective_proxy_for,
+    explicit_override_roots as explicit_proxy_override_roots, inherited_proxy_for,
     inspect_repo_proxy, probe_proxy_connectivity_cancellable, proxy_url_has_credentials,
     redact_proxy_url, validate_no_proxy, validate_proxy_url,
 };
@@ -60,7 +61,7 @@ pub(super) enum SettingsSection {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum CloneProxyMode {
     #[default]
-    FollowGlobal,
+    Inherit,
     Direct,
     Custom,
 }
@@ -530,7 +531,7 @@ impl DesktopView {
                 url_input: url_input.clone(),
                 dest_input,
                 branch_input,
-                proxy_mode: CloneProxyMode::FollowGlobal,
+                proxy_mode: CloneProxyMode::Inherit,
                 proxy_url_input,
                 save_proxy_for_repo: true,
                 last_auto_dest,
@@ -841,23 +842,22 @@ impl DesktopView {
     }
 
     fn clone_proxy_section(&self, form: &CloneRepoForm, cx: &mut Context<Self>) -> Div {
-        let global_summary = match self.proxy_mode {
-            GlobalProxyMode::System => tr("跟随系统默认", "System Default").to_owned(),
-            GlobalProxyMode::Direct => tr("强制直连", "Direct").to_owned(),
-            GlobalProxyMode::Custom => {
-                let redacted = redact_proxy_url(&self.proxy_url);
-                if redacted.is_empty() {
-                    tr("跟随系统默认", "System Default").to_owned()
-                } else {
-                    redacted
-                }
+        let inherited_summary = (form.proxy_mode == CloneProxyMode::Inherit).then(|| {
+            let dest = githalo::platform::repository_path_input(form.dest_input.read(cx).text());
+            if self.proxy_settings_applying {
+                tr("正在应用代理设置…", "Applying proxy settings…").to_owned()
+            } else if dest.is_empty() {
+                tr(
+                    "填写目标目录后显示代理来源",
+                    "Enter a destination to see its proxy source",
+                )
+                .to_owned()
+            } else {
+                proxy_source_summary(effective_proxy_for(Some(Path::new(dest))))
             }
-        };
+        });
         let proxy_modes = [
-            (
-                CloneProxyMode::FollowGlobal,
-                tr("跟随全局", "Follow Global"),
-            ),
+            (CloneProxyMode::Inherit, tr("继承代理", "Inherit Proxy")),
             (CloneProxyMode::Direct, tr("强制直连", "Direct")),
             (CloneProxyMode::Custom, tr("自定义代理", "Custom Proxy")),
         ];
@@ -877,13 +877,9 @@ impl DesktopView {
                             .font_weight(FontWeight::MEDIUM)
                             .child(tr("网络代理", "Network Proxy")),
                     )
-                    .when(form.proxy_mode == CloneProxyMode::FollowGlobal, |row| {
+                    .when_some(inherited_summary, |row, summary| {
                         row.child(
-                            elide(if is_zh() {
-                                format!("当前全局：{global_summary}")
-                            } else {
-                                format!("Global: {global_summary}")
-                            })
+                            elide(summary)
                             .max_w(px(280.))
                             .text_size(px(11.))
                             .text_color(rgb(theme().subtle)),
@@ -926,7 +922,7 @@ impl DesktopView {
                         )),
                 )
             })
-            .when(form.proxy_mode != CloneProxyMode::FollowGlobal, |col| {
+            .when(form.proxy_mode != CloneProxyMode::Inherit, |col| {
                 let checked = form.save_proxy_for_repo;
                 col.child(
                     div()
@@ -993,7 +989,7 @@ impl DesktopView {
             return;
         }
         let (proxy_override, save_proxy_override) = match form.proxy_mode {
-            CloneProxyMode::FollowGlobal => (None, false),
+            CloneProxyMode::Inherit => (None, false),
             CloneProxyMode::Direct => (Some(RepoProxyRule::Direct), form.save_proxy_for_repo),
             CloneProxyMode::Custom => {
                 let raw_proxy = form.proxy_url_input.read(cx).text().to_owned();
@@ -3973,26 +3969,44 @@ impl DesktopView {
     fn apply_and_save_proxy_settings(&mut self, notice: String, cx: &mut Context<Self>) {
         self.repo_proxy_roots = self.repo_proxies.keys().cloned().collect();
         let settings = self.current_proxy_settings();
-        self.proxy_settings_generation = self.proxy_settings_generation.wrapping_add(1);
-        let generation = self.proxy_settings_generation;
+        let update = begin_settings_update();
         let (saved_tx, saved_rx) = async_channel::bounded(1);
         self.save_preferences_with_completion(Some(saved_tx));
+        self.notice = Some(tr("正在应用代理设置…", "Applying proxy settings…").to_owned());
+        self.apply_proxy_settings_in_background(update, settings, Some((notice, saved_rx)), cx);
+    }
+
+    pub(super) fn apply_proxy_settings_in_background(
+        &mut self,
+        update: ProxySettingsUpdate<'static>,
+        settings: ProxySettings,
+        save: Option<(String, async_channel::Receiver<Result<(), String>>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.proxy_settings_applying = true;
+        self.proxy_settings_generation = self.proxy_settings_generation.wrapping_add(1);
+        let generation = self.proxy_settings_generation;
         let build = cx
             .background_executor()
-            .spawn(async move { compile_proxy_settings(&settings) });
+            .spawn(async move { update.apply(compile_proxy_settings(&settings)) });
         cx.spawn(async move |view, cx| {
-            let routing = build.await;
-            let applied = view.update(cx, |view, cx| {
+            if !build.await {
+                return;
+            }
+            let current = view.update(cx, |view, cx| {
                 if view.proxy_settings_generation != generation {
                     return false;
                 }
-                routing.apply();
+                view.proxy_settings_applying = false;
                 cx.notify();
                 true
             });
-            if !applied.unwrap_or(false) {
+            if !current.unwrap_or(false) {
                 return;
             }
+            let Some((notice, saved_rx)) = save else {
+                return;
+            };
             let saved = saved_rx.recv().await.unwrap_or_else(|_| {
                 Err(tr("偏好写入任务不可用", "Preferences writer unavailable").to_owned())
             });
@@ -4020,8 +4034,8 @@ impl DesktopView {
         if self.remove_repo_proxy_override_keys(root) {
             self.apply_and_save_proxy_settings(
                 tr(
-                    "已移除项目代理覆盖，恢复跟随全局策略",
-                    "Removed repository proxy override; following global policy",
+                    "已移除仓库代理覆盖，恢复继承代理",
+                    "Removed repository proxy override and restored inheritance",
                 )
                 .to_owned(),
                 cx,
@@ -4190,7 +4204,10 @@ impl DesktopView {
         let Some(Overlay::Dialog(Dialog::ProxyConfig(dialog))) = &mut self.overlay else {
             return;
         };
-        if dialog.probe_cancel.is_some() || dialog.inspecting {
+        if dialog.probe_cancel.is_some()
+            || dialog.inspecting
+            || (self.proxy_settings_applying && dialog.mode == ProxyDialogMode::Default)
+        {
             return;
         }
         let is_repo = dialog.repo.is_some();
@@ -4200,7 +4217,7 @@ impl DesktopView {
 
         let policy = match mode {
             ProxyDialogMode::Default => match &dialog.repo {
-                Some((_, _, root)) => effective_proxy_for(root.parent()).policy,
+                Some((_, _, root)) => inherited_proxy_for(root).policy,
                 None => EffectiveProxyPolicy::SystemDefault,
             },
             ProxyDialogMode::Direct => EffectiveProxyPolicy::Direct,
@@ -4307,33 +4324,21 @@ impl DesktopView {
             ),
         };
 
-        let inheritance_hint = dialog.repo.as_ref().and_then(|(_, _, root)| {
-            if self.lookup_repo_proxy_override(root).is_some() {
-                return None;
-            }
-            let eff = effective_proxy_for(Some(root));
-            let label = eff.short_label();
-            match eff.source {
-                EffectiveProxySource::RepositoryInherited { matched_repo_root } => {
-                    Some(if is_zh() {
-                        format!(
-                            "当前未单独设置，正继承父目录（{matched_repo_root}）代理策略：{label}"
-                        )
-                    } else {
-                        format!("Inheriting parent directory ({matched_repo_root}) policy: {label}")
-                    })
-                }
-                _ => Some(if is_zh() {
-                    format!("当前跟随全局代理策略：{label}")
+        let inheritance_hint = dialog
+            .repo
+            .as_ref()
+            .filter(|_| dialog.mode == ProxyDialogMode::Default)
+            .map(|(_, _, root)| {
+                if self.proxy_settings_applying {
+                    tr("正在应用代理设置…", "Applying proxy settings…").to_owned()
                 } else {
-                    format!("Following global proxy policy: {label}")
-                }),
-            }
-        });
+                    proxy_source_summary(inherited_proxy_for(root))
+                }
+            });
 
         let mode_options = if is_repo {
             [
-                (ProxyDialogMode::Default, tr("跟随全局", "Follow Global")),
+                (ProxyDialogMode::Default, tr("继承代理", "Inherit Proxy")),
                 (ProxyDialogMode::Direct, tr("强制直连", "Direct")),
                 (ProxyDialogMode::Custom, tr("自定义代理", "Custom Proxy")),
             ]
@@ -4392,16 +4397,21 @@ impl DesktopView {
             }
         });
 
-        let can_test = dialog.mode == ProxyDialogMode::Custom
-            || dialog
-                .inspection
-                .as_ref()
-                .is_some_and(|insp| insp.sample_http_remote.is_some());
+        let tests_remote = dialog
+            .inspection
+            .as_ref()
+            .is_some_and(|insp| insp.sample_http_remote.is_some());
+        let can_test = dialog.mode == ProxyDialogMode::Custom || tests_remote;
 
         let probing = dialog.probe_cancel.is_some();
         let probe_banner = if probing {
             Some(proxy_info_banner(
-                tr("正在测试代理连通性…", "Testing proxy connectivity…").to_owned(),
+                if tests_remote {
+                    tr("正在连接 Git 远端…", "Connecting to the Git remote…")
+                } else {
+                    tr("正在测试代理端口…", "Testing the proxy port…")
+                }
+                .to_owned(),
                 None,
                 theme().sidebar_bg,
                 theme().border,
@@ -4647,14 +4657,17 @@ impl DesktopView {
                             .items_center()
                             .gap(px(6.))
                             .when(can_test, |row| {
-                                let test_enabled = !probing && !dialog.inspecting;
+                                let test_enabled = !probing && !dialog.inspecting
+                                    && !(self.proxy_settings_applying && dialog.mode == ProxyDialogMode::Default);
                                 row.child(
                                     command_button(
                                         "proxy-dialog-test",
                                         if probing {
                                             tr("测试中…", "Testing…")
+                                        } else if tests_remote {
+                                            tr("测试 Git 远端", "Test Git Remote")
                                         } else {
-                                            tr("测试代理", "Test Proxy")
+                                            tr("测试代理端口", "Test Proxy Port")
                                         },
                                         false,
                                         test_enabled,
@@ -4671,7 +4684,7 @@ impl DesktopView {
                                     text_button(
                                         "proxy-dialog-reset",
                                         if is_repo {
-                                            tr("恢复跟随全局", "Use Global")
+                                            tr("恢复继承", "Restore Inheritance")
                                         } else {
                                             tr("恢复系统默认", "Use System")
                                         },
@@ -4760,7 +4773,7 @@ impl DesktopView {
                 match rule {
                     None => {
                         if is_zh() {
-                            format!("已移除「{name}」的独立代理配置，恢复跟随全局")
+                            format!("已移除「{name}」的独立代理配置，恢复继承代理")
                         } else {
                             format!("Cleared proxy override for {name}")
                         }
@@ -4849,6 +4862,8 @@ impl DesktopView {
 
     pub(super) fn settings_dialog(&self, cx: &mut Context<Self>) -> Div {
         let active_section = self.settings_section;
+        let proxy_applying =
+            active_section == SettingsSection::NetworkProxy && self.proxy_settings_applying;
         let nav_items = [
             (
                 SettingsSection::Appearance,
@@ -5184,15 +5199,22 @@ impl DesktopView {
                             .flex()
                             .items_center()
                             .gap(px(7.))
-                            .child(div().size(px(6.)).rounded(px(999.)).bg(rgb(theme().brand)))
+                            .child(div().size(px(6.)).rounded(px(999.)).bg(rgb(
+                                if proxy_applying {
+                                    theme().warning
+                                } else {
+                                    theme().brand
+                                },
+                            )))
                             .child(
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme().subtle))
-                                    .child(tr(
-                                        "所有更改实时生效并自动保存",
-                                        "All changes apply immediately and save automatically",
-                                    )),
+                                    .child(if proxy_applying {
+                                        tr("正在应用代理设置…", "Applying proxy settings…")
+                                    } else {
+                                        tr("更改将自动保存", "Changes save automatically")
+                                    }),
                             ),
                     )
                     .child(
@@ -7620,6 +7642,28 @@ fn checkbox_mark(checked: bool) -> Div {
 }
 
 const PROXY_OVERRIDE_ROW_HEIGHT: f32 = 54.;
+
+fn proxy_source_summary(proxy: EffectiveProxy) -> String {
+    let label = proxy.short_label();
+    match proxy.source {
+        EffectiveProxySource::RepositoryInherited { matched_repo_root } => {
+            let name = Path::new(&matched_repo_root)
+                .file_name()
+                .map(|name| name.to_string_lossy())
+                .unwrap_or_else(|| matched_repo_root.as_str().into());
+            format!("{} {name} · {label}", tr("继承自父仓", "Inherited from"))
+        }
+        EffectiveProxySource::RepositoryExplicit { .. } => {
+            format!("{} · {label}", tr("使用仓库覆盖", "Repository override"))
+        }
+        EffectiveProxySource::Global => {
+            format!("{} · {label}", tr("使用全局默认", "Global default"))
+        }
+        EffectiveProxySource::SystemDefault => {
+            tr("沿用 Git 与环境代理", "Git and environment proxy").to_owned()
+        }
+    }
+}
 
 fn proxy_override_row(root: &str, rule: &RepoProxyRule, cx: &mut Context<DesktopView>) -> Div {
     let path = PathBuf::from(root);

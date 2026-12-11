@@ -155,6 +155,59 @@ fn clone_with_proxy_routes_traffic_to_proxy_and_redacts_credentials_on_failure()
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn clone_proxy_overrides_config_loaded_after_destination_initialization() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct GitOverride(PathBuf);
+    impl Drop for GitOverride {
+        fn drop(&mut self) {
+            githalo::git_env::set_test_repo_override(&self.0, None);
+        }
+    }
+
+    let requested_proxy = MockHttpListener::spawn();
+    let conditional_proxy = MockHttpListener::spawn();
+    let target = MockHttpListener::spawn();
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let destination = root.join("conditional-clone");
+    let remote_url = format!("{}/group/repo.git", target.url());
+    std::fs::write(
+        root.join("global.ini"),
+        format!(
+            "[clone]\n    defaultRemoteName = corp\n[includeIf \"gitdir:{}/.git\"]\n    path = late.ini\n",
+            destination.display()
+        ),
+    ).unwrap();
+    std::fs::write(
+        root.join("late.ini"),
+        format!(
+            "[remote \"corp\"]\n    proxy = {0}\n[http \"{remote_url}\"]\n    proxy = {0}\n",
+            conditional_proxy.url()
+        ),
+    )
+    .unwrap();
+    let wrapper = root.join("git-with-conditional-config");
+    std::fs::write(
+        &wrapper,
+        "#!/bin/sh\nGIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=\"${0%/*}/global.ini\" exec git \"$@\"\n",
+    ).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let override_guard = GitOverride(destination.clone());
+    githalo::git_env::set_test_repo_override(&override_guard.0, Some(&wrapper));
+
+    let policy = EffectiveProxyPolicy::Custom {
+        url: requested_proxy.url(),
+        no_proxy: None,
+    };
+    clone_repository_with_proxy(&remote_url, &destination, None, Some(&policy)).unwrap_err();
+    assert!(!requested_proxy.take_requests().is_empty());
+    assert!(conditional_proxy.take_requests().is_empty());
+    assert!(target.take_requests().is_empty());
+}
+
 #[test]
 fn per_repo_proxy_supports_parent_inheritance_and_direct_bypass_over_local_gitconfig() {
     let proxy = MockHttpListener::spawn();
