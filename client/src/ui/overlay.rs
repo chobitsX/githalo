@@ -3080,7 +3080,14 @@ mod tests {
                                     ..Default::default()
                                 };
                                 cx.open_window(options, |window, cx| {
-                                    cx.new(|cx| DesktopView::new(window, cx))
+                                    cx.new(|cx| {
+                                        DesktopView::new(
+                                            window,
+                                            githalo::i18n::AppPreferences::default(),
+                                            None,
+                                            cx,
+                                        )
+                                    })
                                 })
                             })
                             .unwrap();
