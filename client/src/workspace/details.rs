@@ -123,7 +123,7 @@ impl Workspace {
         self.selected_commits.clear();
         self.selection_anchor = None;
         self.selected_commit_bodies.clear();
-        self.selected_commit_refs.clear();
+        self.selected_commit_refs = Arc::default();
         self.commit_refs_loading = false;
         self.commits.clear();
         self.branch_filter = Some("HEAD".to_owned());
@@ -238,7 +238,7 @@ impl Workspace {
             self.selected_commits.clear();
             self.selection_anchor = None;
             self.selected_commit_bodies.clear();
-            self.selected_commit_refs.clear();
+            self.selected_commit_refs = Arc::default();
             self.commit_refs_request = self.next_id();
             self.latest_commit_refs_request
                 .store(self.commit_refs_request, Ordering::Relaxed);
@@ -293,7 +293,7 @@ impl Workspace {
             self.changes.clear();
             self.parent_changes.clear();
             self.selected_commit_bodies.clear();
-            self.selected_commit_refs.clear();
+            self.selected_commit_refs = Arc::default();
             self.changes_contiguous = true;
         }
         self.selected_commit = next_primary;
@@ -338,16 +338,13 @@ impl Workspace {
             });
         } else {
             self.commit_refs_loading = false;
-            self.selected_commit_refs.clear();
+            self.selected_commit_refs = Arc::default();
         }
     }
 
     pub(super) fn apply_commit_refs(&mut self, result: Result<Vec<CommitRef>, String>) {
         self.commit_refs_loading = false;
-        match result {
-            Ok(refs) => self.selected_commit_refs = refs,
-            Err(_) => self.selected_commit_refs.clear(),
-        }
+        self.selected_commit_refs = result.map(Arc::new).unwrap_or_default();
     }
 
     pub(super) fn apply_changes(&mut self, result: Result<CommitChangesBundle, String>) {

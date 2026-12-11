@@ -1004,34 +1004,18 @@ impl DesktopView {
             .border_t_1()
             .border_color(rgb(theme().border_strong))
             .child(
-                div()
-                    .id("branches-drawer-splitter")
-                    .h(px(6.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor(CursorStyle::ResizeUpDown)
-                    .hover(|s| s.bg(rgb(theme().hover)))
-                    .child(
-                        div()
-                            .w(px(26.))
-                            .h(px(2.))
-                            .rounded(px(2.))
-                            .bg(rgb(theme().border_strong)),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                            if event.click_count >= 2 {
-                                view.branches_drawer_height = px(236.);
-                                cx.notify();
-                            } else {
-                                view.branches_drawer_drag = Some((event.position.y, current_h));
-                            }
-                            cx.stop_propagation();
-                        }),
-                    ),
+                horizontal_splitter("branches-drawer-splitter").on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                        if event.click_count >= 2 {
+                            view.branches_drawer_height = px(236.);
+                            cx.notify();
+                        } else {
+                            view.branches_drawer_drag = Some((event.position.y, current_h));
+                        }
+                        cx.stop_propagation();
+                    }),
+                ),
             )
             .child(header)
             .child(body)

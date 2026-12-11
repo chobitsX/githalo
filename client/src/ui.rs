@@ -78,7 +78,7 @@ use gpui::{
 
 use components::*;
 use daily::DailyUi;
-use history::HistoryDetails;
+use history::{CommitDetailsSplitDrag, HistoryDetails};
 use overlay::{Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading};
 use shelf::ShelfUi;
 use stash::StashUi;
@@ -324,6 +324,7 @@ pub struct DesktopView {
     preferred_group: Option<Option<GroupId>>,
     log_scroll: UniformListScrollHandle,
     change_scroll: UniformListScrollHandle,
+    commit_refs_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     project_scroll: UniformListScrollHandle,
     history_details: HistoryDetails,
@@ -356,6 +357,8 @@ pub struct DesktopView {
     pub(super) commit_details_position: CommitDetailsPosition,
     pub(super) commit_details_bottom_height: Pixels,
     pub(super) commit_details_bottom_drag: Option<(Pixels, Pixels)>,
+    commit_details_right_split: Option<u16>,
+    commit_details_right_drag: Option<CommitDetailsSplitDrag>,
     pub(super) diff_side_by_side: bool,
     pub(super) show_branches_panel: bool,
     pub(super) show_branches_drawer: bool,
@@ -640,6 +643,7 @@ impl DesktopView {
             preferred_group: None,
             log_scroll: UniformListScrollHandle::new(),
             change_scroll: UniformListScrollHandle::new(),
+            commit_refs_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
             project_scroll: UniformListScrollHandle::new(),
             history_details: HistoryDetails::default(),
@@ -674,6 +678,8 @@ impl DesktopView {
                 prefs.commit_details_bottom_height,
             ))),
             commit_details_bottom_drag: None,
+            commit_details_right_split: prefs.commit_details_right_split,
+            commit_details_right_drag: None,
             diff_side_by_side: prefs.diff_side_by_side,
             show_branches_panel: prefs.show_branches_panel,
             show_branches_drawer: prefs.show_branches_drawer,
@@ -698,7 +704,7 @@ impl DesktopView {
             fullscreen_restore_full_context: None,
             fullscreen_pending_line: None,
             active_diff_patch: None,
-            commit_refs_expanded: false,
+            commit_refs_expanded: prefs.commit_refs_expanded,
             multi_commit_details_expanded: false,
             multi_commit_details_height: px(220.),
             multi_commit_details_drag: None,
@@ -798,10 +804,12 @@ impl DesktopView {
             editor_show_inline_blame: self.editor_show_inline_blame,
             pull_strategy: self.default_pull_strategy,
             show_commit_details: self.show_commit_details,
+            commit_refs_expanded: self.commit_refs_expanded,
             commit_details_position: self.commit_details_position,
             commit_details_bottom_height: normalize_commit_details_bottom_height(
                 f32::from(self.commit_details_bottom_height).round() as u16,
             ),
+            commit_details_right_split: self.commit_details_right_split,
             diff_side_by_side: self.diff_side_by_side,
             show_branches_panel: self.show_branches_panel,
             show_branches_drawer: self.show_branches_drawer,
@@ -2175,7 +2183,7 @@ impl DesktopView {
         }
         if selection.commit {
             self.change_scroll = UniformListScrollHandle::new();
-            self.commit_refs_expanded = false;
+            self.commit_refs_scroll = UniformListScrollHandle::new();
         }
         if selection.file {
             self.diff_scroll = UniformListScrollHandle::new();
@@ -3826,6 +3834,8 @@ impl Render for DesktopView {
                         let next = (start_h + origin_y - event.position.y).clamp(px(180.), max_h);
                         view.commit_details_bottom_height = next;
                         cx.notify();
+                    } else if view.commit_details_right_drag.is_some() {
+                        view.move_commit_details_split(event, window, cx);
                     } else if let Some((origin, start_w)) = view.file_viewer_ui.markdown_split_drag
                     {
                         let viewport = window.viewport_size().width;
@@ -3853,7 +3863,7 @@ impl Render for DesktopView {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| {
+                cx.listener(|view, _, _, cx| {
                     view.sidebar_drag = None;
                     view.branches_ui.drag = None;
                     view.branches_drawer_drag = None;
@@ -3862,12 +3872,13 @@ impl Render for DesktopView {
                     if view.commit_details_bottom_drag.take().is_some() {
                         view.save_preferences();
                     }
+                    view.finish_commit_details_split(cx);
                     view.file_viewer_ui.markdown_split_drag = None;
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| {
+                cx.listener(|view, _, _, cx| {
                     view.sidebar_drag = None;
                     view.branches_ui.drag = None;
                     view.branches_drawer_drag = None;
@@ -3876,6 +3887,7 @@ impl Render for DesktopView {
                     if view.commit_details_bottom_drag.take().is_some() {
                         view.save_preferences();
                     }
+                    view.finish_commit_details_split(cx);
                     view.file_viewer_ui.markdown_split_drag = None;
                 }),
             );

@@ -387,6 +387,8 @@ pub fn normalize_commit_details_bottom_height(raw: u16) -> u16 {
     raw.clamp(180, 640)
 }
 
+pub const COMMIT_DETAILS_SPLIT_SCALE: u16 = 1_000;
+
 /// Persisted lightweight desktop preferences stored next to the workspace database.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPreferences {
@@ -415,10 +417,13 @@ pub struct AppPreferences {
     pub editor_show_inline_blame: bool,
     pub pull_strategy: PullStrategy,
     pub show_commit_details: bool,
+    pub commit_refs_expanded: bool,
     /// 提交详情面板停靠位置（右侧或底部，默认右侧）。
     pub commit_details_position: CommitDetailsPosition,
     /// 提交详情停靠在底部时的高度（像素，范围 180..=640）。
     pub commit_details_bottom_height: u16,
+    /// 右侧摘要高度占面板高度的千分比，空值时按内容决定高度。
+    pub commit_details_right_split: Option<u16>,
     pub diff_side_by_side: bool,
     pub show_branches_panel: bool,
     pub show_branches_drawer: bool,
@@ -506,8 +511,10 @@ impl Default for AppPreferences {
             editor_show_inline_blame: false,
             pull_strategy: PullStrategy::FastForwardOnly,
             show_commit_details: true,
+            commit_refs_expanded: true,
             commit_details_position: CommitDetailsPosition::Right,
             commit_details_bottom_height: DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT,
+            commit_details_right_split: None,
             diff_side_by_side: true,
             show_branches_panel: false,
             show_branches_drawer: true,
@@ -621,6 +628,7 @@ impl AppPreferences {
                     };
                 }
                 "show_commit_details" => prefs.show_commit_details = parse_bool(value),
+                "commit_refs_expanded" => prefs.commit_refs_expanded = parse_bool(value),
                 "commit_details_position" => {
                     prefs.commit_details_position = CommitDetailsPosition::from_key(value);
                 }
@@ -629,6 +637,13 @@ impl AppPreferences {
                         prefs.commit_details_bottom_height =
                             normalize_commit_details_bottom_height(parsed);
                     }
+                }
+                "commit_details_right_split" => {
+                    prefs.commit_details_right_split = value
+                        .trim()
+                        .parse()
+                        .ok()
+                        .filter(|split| (1..COMMIT_DETAILS_SPLIT_SCALE).contains(split));
                 }
                 "diff_side_by_side" => prefs.diff_side_by_side = parse_bool(value),
                 "show_branches_panel" => prefs.show_branches_panel = parse_bool(value),
@@ -778,7 +793,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\nshow_commit_details={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\nshow_commit_details={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -794,6 +809,7 @@ impl AppPreferences {
             self.editor_show_inline_blame,
             pull_key,
             self.show_commit_details,
+            self.commit_refs_expanded,
             self.commit_details_position.as_key(),
             normalize_commit_details_bottom_height(self.commit_details_bottom_height),
             self.diff_side_by_side,
@@ -825,6 +841,9 @@ impl AppPreferences {
             self.proxy_apply_to_updates,
             encode_pref_value(&self.default_clone_dir),
         );
+        if let Some(split) = self.commit_details_right_split {
+            content.push_str(&format!("commit_details_right_split={split}\n"));
+        }
         if !self.recent_repos.is_empty() {
             let ids = self
                 .recent_repos
@@ -997,6 +1016,10 @@ mod tests {
         let path = dir.path().join("preferences.ini");
         assert!(AppPreferences::default().branches_show_tags);
         assert_eq!(AppPreferences::load(&path), AppPreferences::default());
+        fs::write(&path, "show_commit_details=false\n").unwrap();
+        let legacy = AppPreferences::load(&path);
+        assert!(!legacy.show_commit_details);
+        assert!(legacy.commit_refs_expanded);
 
         let mut favorites = BTreeSet::new();
         favorites.insert("refs/heads/main".to_owned());
@@ -1044,8 +1067,10 @@ mod tests {
             editor_show_inline_blame: true,
             pull_strategy: PullStrategy::Rebase,
             show_commit_details: false,
+            commit_refs_expanded: false,
             commit_details_position: CommitDetailsPosition::Bottom,
             commit_details_bottom_height: 412,
+            commit_details_right_split: Some(580),
             diff_side_by_side: false,
             show_branches_panel: true,
             show_branches_drawer: false,
@@ -1184,6 +1209,7 @@ mod tests {
         assert_eq!(loaded.auto_fetch_interval, AutoFetchInterval::Minutes10);
         assert_eq!(loaded.auto_fetch_scope, AutoFetchScope::ActiveRepo);
         assert_eq!(loaded.commit_details_position, CommitDetailsPosition::Right);
+        assert_eq!(loaded.commit_details_right_split, None);
         assert_eq!(
             loaded.commit_details_bottom_height,
             DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT

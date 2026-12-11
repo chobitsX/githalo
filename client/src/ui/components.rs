@@ -1,7 +1,8 @@
 use githalo::theme as app_theme;
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, ElementId, FontWeight, Hsla, PathBuilder, Pixels, Point,
-    Role, SharedString, Stateful, Window, canvas, div, point, prelude::*, px, rems, rgb, size,
+    AnyElement, App, Bounds, Context, CursorStyle, Div, ElementId, FontWeight, Hsla, PathBuilder,
+    Pixels, Point, Role, SharedString, Stateful, Window, canvas, div, point, prelude::*, px, rems,
+    rgb, size,
 };
 
 /// 完整语义化主题调色板，覆盖深色（冷石板暗色）与浅色（冷白石板）双套视觉体系。
@@ -1085,16 +1086,40 @@ pub(super) fn danger_button(
         .child(text)
 }
 
+pub(super) const HORIZONTAL_SPLITTER_HEIGHT: Pixels = px(6.);
+
+pub(super) fn horizontal_splitter(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(HORIZONTAL_SPLITTER_HEIGHT)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::ResizeUpDown)
+        .hover(|s| s.bg(rgb(theme().hover)))
+        .child(
+            div()
+                .w(px(26.))
+                .h(px(2.))
+                .rounded(px(2.))
+                .bg(rgb(theme().border_strong)),
+        )
+}
+
+pub(super) const PILL_HORIZONTAL_PADDING: Pixels = px(6.);
+pub(super) const PILL_TEXT_REMS: f32 = 0.6875;
+
 pub(super) fn pill(text: impl Into<SharedString>, bg: u32, border: u32, fg: u32) -> Div {
     div()
         .flex_shrink_0()
-        .px(px(6.))
+        .px(PILL_HORIZONTAL_PADDING)
         .py(px(1.))
         .rounded(px(4.))
         .border_1()
         .border_color(rgb(border))
         .bg(rgb(bg))
-        .text_size(rems(0.6875))
+        .text_size(rems(PILL_TEXT_REMS))
         .line_height(rems(0.95))
         .text_color(rgb(fg))
         .child(text.into())
