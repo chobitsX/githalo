@@ -19,7 +19,7 @@ use githalo::git_env::{
 use githalo::history::ChangedFile;
 use githalo::i18n::{
     AUTO_FETCH_INTERVALS, AutoFetchInterval, AutoFetchScope, CommitDetailsPosition,
-    LanguagePreference, is_zh, tr,
+    CommitTimeFormat, LanguagePreference, is_zh, tr,
 };
 use githalo::proxy::{
     EffectiveProxy, EffectiveProxyPolicy, EffectiveProxySource, GlobalProxyMode, ProxyProbeResult,
@@ -2035,6 +2035,7 @@ impl DesktopView {
                     let target_wt = dialog.target.clone();
                     let weak_view = cx.entity().downgrade();
                     let now = chrono::Local::now();
+                    let time_format = self.commit_time_format;
 
                     let list = uniform_list(
                         "file-inspect-history-list",
@@ -2139,10 +2140,10 @@ impl DesktopView {
                                                                     .text_color(rgb(t.link))
                                                                     .child(short),
                                                             )
-                                                            .child(c.author.clone())
+                                                            .child(elide(c.author.clone()))
                                                             .child("·")
                                                             .child(githalo::history::format_commit_time(
-                                                                c, &now,
+                                                                c, &now, time_format,
                                                             )),
                                                     ),
                                             )
@@ -4938,8 +4939,8 @@ impl DesktopView {
             SettingsSection::Workspace => (
                 tr("工作区与面板布局", "Workspace & Layout"),
                 tr(
-                    "自定义侧边栏分支抽屉、日志分栏及提交详情位置",
-                    "Customize branch panels and commit details layout",
+                    "设置分支面板、提交时间和提交详情位置",
+                    "Customize branch panels, commit timestamps and the details layout",
                 ),
             ),
             SettingsSection::Shortcuts => (
@@ -7185,6 +7186,33 @@ impl DesktopView {
                                     view.toggle_branches_panel(cx);
                                 }),
                             ))
+                            .child(settings_choice_row(
+                                tr("提交时间格式", "Commit Time Format"),
+                                match self.commit_time_format {
+                                    CommitTimeFormat::Relative => tr(
+                                        "例如「5 分钟前」或「今天 14:30」",
+                                        "Examples include “5 minutes ago” and “Today 14:30”.",
+                                    ),
+                                    CommitTimeFormat::Absolute => tr(
+                                        "按本地时间显示，例如 2026-12-12 14:30",
+                                        "Local date and time, e.g. 2026-12-12 14:30",
+                                    ),
+                                },
+                                [
+                                    (CommitTimeFormat::Relative, tr("相对时间", "Relative")),
+                                    (CommitTimeFormat::Absolute, tr("固定时间", "Absolute")),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(i, (format, label))| {
+                                    let active = self.commit_time_format == format;
+                                    text_button(("settings-commit-time", i), label, active)
+                                        .aria_selected(active)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.set_commit_time_format(format, cx);
+                                        }))
+                                }),
+                            ))
                             .child(settings_toggle_row(
                                 "settings-toggle-details",
                                 tr("提交详情与变更文件", "Commit Details & Changed Files"),
@@ -7203,85 +7231,36 @@ impl DesktopView {
                                 }),
                             ))
                             .child(
-                                div()
-                                    .border_t_1()
-                                    .border_color(rgb(theme().border))
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .when(!show_details, |row| row.opacity(0.45))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(theme().text))
-                                                    .child(tr(
-                                                        "提交详情停靠位置",
-                                                        "Commit Details Position",
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .line_height(px(16.))
-                                                    .text_color(rgb(theme().subtle))
-                                                    .child(tr(
-                                                        "支持停靠在提交历史右侧（竖排）或下方（横向文件树 + 全宽 Diff）",
-                                                        "Dock beside the log (right) or below the log (horizontal tree + wide diff)",
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .rounded(px(6.))
-                                            .bg(rgb(theme().sidebar_bg))
-                                            .p(px(3.))
-                                            .children(
-                                                [
-                                                    (CommitDetailsPosition::Right, Icon::PanelRight),
-                                                    (CommitDetailsPosition::Bottom, Icon::PanelBottom),
-                                                ]
-                                                .into_iter()
-                                                .enumerate()
-                                                .map(|(i, (pos, ico))| {
-                                                    let active = self.commit_details_position == pos
-                                                        && show_details;
-                                                    let btn = icon_text_button(
-                                                        ("settings-commit-details-pos", i),
-                                                        ico,
-                                                        pos.label(),
-                                                        active,
-                                                        show_details,
-                                                    )
-                                                    .aria_selected(active);
-                                                    if show_details {
-                                                        btn.on_click(cx.listener(
-                                                            move |view, _, _, cx| {
-                                                                view.set_commit_details_position(
-                                                                    pos, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                    } else {
-                                                        btn
-                                                    }
-                                                }),
-                                            ),
+                                settings_choice_row(
+                                    tr("提交详情停靠位置", "Commit Details Position"),
+                                    tr(
+                                        "支持停靠在提交历史右侧（竖排）或下方（横向文件树 + 全宽 Diff）",
+                                        "Dock beside the log (right) or below the log (horizontal tree + wide diff)",
                                     ),
+                                    [
+                                        (CommitDetailsPosition::Right, Icon::PanelRight),
+                                        (CommitDetailsPosition::Bottom, Icon::PanelBottom),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (pos, ico))| {
+                                        let active = self.commit_details_position == pos && show_details;
+                                        icon_text_button(
+                                            ("settings-commit-details-pos", i),
+                                            ico,
+                                            pos.label(),
+                                            active,
+                                            show_details,
+                                        )
+                                        .aria_selected(active)
+                                        .when(show_details, |btn| {
+                                            btn.on_click(cx.listener(move |view, _, _, cx| {
+                                                view.set_commit_details_position(pos, cx);
+                                            }))
+                                        })
+                                    }),
+                                )
+                                .when(!show_details, |row| row.opacity(0.45)),
                             ),
                     ),
             )
@@ -7522,6 +7501,55 @@ fn keycap(label: &'static str) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(rgb(theme().text))
         .child(label)
+}
+
+fn settings_choice_row(
+    title: &'static str,
+    description: &'static str,
+    buttons: impl IntoIterator<Item = gpui::Stateful<Div>>,
+) -> Div {
+    div()
+        .border_t_1()
+        .border_color(rgb(theme().border))
+        .px(px(14.))
+        .py(px(11.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme().text))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .line_height(px(16.))
+                        .text_color(rgb(theme().subtle))
+                        .child(description),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(3.))
+                .rounded(px(6.))
+                .bg(rgb(theme().sidebar_bg))
+                .p(px(3.))
+                .children(buttons),
+        )
 }
 
 fn settings_toggle_row(

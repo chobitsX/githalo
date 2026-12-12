@@ -420,6 +420,7 @@ pub(super) fn theme() -> &'static ThemePalette {
 pub(super) enum Icon {
     Add,
     Branch,
+    Calendar,
     CherryPick,
     ChevronDown,
     ChevronLeft,
@@ -501,6 +502,23 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                     draw(&[(4.5, 5.), (4.5, 11.)]);
                     draw(&[(11.5, 5.), (11.5, 7.), (4.5, 10.)]);
                     &[(4.5, 4.), (4.5, 12.), (11.5, 4.)]
+                }
+                Icon::Calendar => {
+                    draw(&[
+                        (3.5, 3.5),
+                        (12.5, 3.5),
+                        (13.5, 4.5),
+                        (13.5, 12.5),
+                        (12.5, 13.5),
+                        (3.5, 13.5),
+                        (2.5, 12.5),
+                        (2.5, 4.5),
+                        (3.5, 3.5),
+                    ]);
+                    draw(&[(5.5, 1.8), (5.5, 5.)]);
+                    draw(&[(10.5, 1.8), (10.5, 5.)]);
+                    draw(&[(2.5, 6.5), (13.5, 6.5)]);
+                    &[(6., 10.)]
                 }
                 Icon::CherryPick => {
                     draw(&[(8.8, 2.8), (12.2, 3.8)]);

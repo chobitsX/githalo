@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::git::{is_oid, os_string, read_command};
+use crate::i18n::CommitTimeFormat;
 use crate::project_files::{MAX_PREVIEW_BYTES, ProjectFileContent};
 
 pub const RECENT_LIMIT: usize = 200;
@@ -127,8 +128,17 @@ where
 }
 
 /// 使用当前界面语言与本地时区格式化提交的列表显示时间。
-pub fn format_commit_time(commit: &Commit, now: &chrono::DateTime<chrono::Local>) -> String {
-    format_commit_time_with_now(commit.timestamp, &commit.date, now, crate::i18n::is_zh())
+pub fn format_commit_time(
+    commit: &Commit,
+    now: &chrono::DateTime<chrono::Local>,
+    format: CommitTimeFormat,
+) -> String {
+    match format {
+        CommitTimeFormat::Relative => {
+            format_commit_time_with_now(commit.timestamp, &commit.date, now, crate::i18n::is_zh())
+        }
+        CommitTimeFormat::Absolute => format_commit_short_datetime(commit),
+    }
 }
 
 /// 在指定时区下格式化完整秒级日期时间（`YYYY-MM-DD HH:MM:SS`），用于悬停提示与无障碍文本。
@@ -209,8 +219,20 @@ where
 }
 
 /// 使用当前界面语言与本地时区格式化提交详情面板的时间文本。
-pub fn format_commit_detail_time(commit: &Commit, now: &chrono::DateTime<chrono::Local>) -> String {
-    format_commit_detail_time_with_now(commit.timestamp, &commit.date, now, crate::i18n::is_zh())
+pub fn format_commit_detail_time(
+    commit: &Commit,
+    now: &chrono::DateTime<chrono::Local>,
+    format: CommitTimeFormat,
+) -> String {
+    match format {
+        CommitTimeFormat::Relative => format_commit_detail_time_with_now(
+            commit.timestamp,
+            &commit.date,
+            now,
+            crate::i18n::is_zh(),
+        ),
+        CommitTimeFormat::Absolute => format_commit_exact_datetime(commit),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2290,6 +2312,46 @@ mod tests {
             format_commit_time_with_now(None, "2026-11-01", &now, false),
             "2026-11-01"
         );
+    }
+
+    #[test]
+    fn commit_time_preference_controls_lists_and_details_in_local_time() {
+        use CommitTimeFormat::{Absolute, Relative};
+        let authored = chrono::DateTime::parse_from_rfc3339("2026-12-08T23:58:12Z")
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        let now = authored + chrono::Duration::minutes(5);
+        let mut commit = Commit {
+            oid: String::new(),
+            parents: vec![],
+            subject: String::new(),
+            author: String::new(),
+            date: authored.format("%Y-%m-%d").to_string(),
+            timestamp: Some(authored.timestamp()),
+            refs: vec![],
+        };
+        let exact = authored.format("%Y-%m-%d %H:%M:%S").to_string();
+        let minutes = authored.format("%Y-%m-%d %H:%M").to_string();
+        for clock in [now, now + chrono::Duration::days(1)] {
+            assert_eq!(format_commit_time(&commit, &clock, Absolute), minutes);
+            assert_eq!(format_commit_detail_time(&commit, &clock, Absolute), exact);
+        }
+        assert!(matches!(
+            format_commit_time(&commit, &now, Relative).as_str(),
+            "5 分钟前" | "5 minutes ago"
+        ));
+        assert!(
+            format_commit_detail_time(&commit, &now, Relative).starts_with(&format!("{exact} · "))
+        );
+
+        for missing in [None, Some(i64::MAX)] {
+            commit.timestamp = missing;
+            assert_eq!(format_commit_time(&commit, &now, Absolute), commit.date);
+            assert_eq!(
+                format_commit_detail_time(&commit, &now, Absolute),
+                commit.date
+            );
+        }
     }
 
     #[test]

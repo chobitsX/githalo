@@ -11,8 +11,8 @@ use githalo::history::{
     format_commit_detail_time, format_commit_exact_datetime, format_commit_time,
 };
 use githalo::i18n::{
-    COMMIT_DETAILS_SPLIT_SCALE, CommitDetailsPosition, DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT, is_zh,
-    tr,
+    COMMIT_DETAILS_SPLIT_SCALE, CommitDetailsPosition, CommitTimeFormat,
+    DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT, is_zh, tr,
 };
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::workspace::{
@@ -1057,12 +1057,24 @@ impl DesktopView {
                     )
                 })
                 .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |r| {
+                    let (symbol, label, next) = commit_time_toggle(self.commit_time_format);
                     r.child(
                         div()
                             .w(rems(LOG_DATE_COL_REMS))
                             .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(1.))
                             .whitespace_nowrap()
-                            .text_align(TextAlign::Right)
+                            .child(
+                                icon_button("log-time-format", symbol, label)
+                                    .size(px(22.))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.set_commit_time_format(next, cx);
+                                    })),
+                            )
                             .child(tr("时间", "When")),
                     )
                 })
@@ -1117,15 +1129,15 @@ impl DesktopView {
                         };
                         let oid = commit.oid.clone();
                         let context_oid = commit.oid.clone();
+                        let exact_time = format_commit_exact_datetime(commit);
                         Some(
                             log_entry()
                                 .id(("commit", source))
                                 .role(Role::ListItem)
                                 .aria_label(format!(
-                                    "{}，{}，{}",
+                                    "{}，{}，{exact_time}",
                                     subject(commit),
                                     commit.author,
-                                    format_commit_exact_datetime(commit)
                                 ))
                                 .aria_selected(selected)
                                 .tab_index(0)
@@ -1142,7 +1154,14 @@ impl DesktopView {
                                 })
                                 .focus_visible(|s| s.bg(rgb(theme().active)))
                                 .child(graph::cell(graph.clone(), source, graph_width))
-                                .child(commit_columns(commit, source, width, &now))
+                                .child(commit_columns(
+                                    commit,
+                                    source,
+                                    width,
+                                    &now,
+                                    view.commit_time_format,
+                                    exact_time,
+                                ))
                                 .on_click(window.listener_for(
                                     &entity,
                                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -1880,6 +1899,7 @@ impl DesktopView {
     ) -> AnyElement {
         let count = commits.len();
         let now = chrono::Local::now();
+        let time_format = self.commit_time_format;
         let owned_commits: Rc<Vec<Commit>> =
             Rc::new(commits.iter().map(|c| (*c).clone()).collect());
         let weak_view = cx.weak_entity();
@@ -1894,10 +1914,12 @@ impl DesktopView {
                     let copy_oid = commit.oid.clone();
                     let focus_oid = commit.oid.clone();
                     let short = short_oid(&oid).to_owned();
-                    let date_display = format_commit_time(commit, &now);
+                    let date_display = format_commit_time(commit, &now, time_format);
                     Some(
                         div()
                             .id(("multi-commit-card", idx))
+                            .w_full()
+                            .min_w_0()
                             .h(px(54.))
                             .px(px(12.))
                             .py(px(6.))
@@ -1914,7 +1936,9 @@ impl DesktopView {
                                     .items_center()
                                     .gap(px(5.))
                                     .min_w_0()
-                                    .children(commit.refs.iter().take(2).map(ref_pill_compact))
+                                    .children(commit.refs.iter().take(2).map(|reference| {
+                                        ref_pill_compact(reference).max_w(relative(0.28))
+                                    }))
                                     .child(
                                         elide(subject(commit).to_owned())
                                             .flex_1()
@@ -1933,17 +1957,20 @@ impl DesktopView {
                                     .child(author_avatar(&commit.author, 15.))
                                     .child(
                                         elide(commit.author.clone())
+                                            .flex_1()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme().text)),
                                     )
                                     .child(
                                         elide(date_display)
-                                            .flex_1()
+                                            .id(("multi-commit-time", idx))
+                                            .tooltip(tooltip(format_commit_exact_datetime(commit)))
                                             .text_color(rgb(theme().subtle)),
                                     )
                                     .child(
                                         div()
                                             .id(("multi-copy-oid", idx))
+                                            .flex_shrink_0()
                                             .role(Role::Button)
                                             .aria_label(tr("复制提交 ID", "Copy commit hash"))
                                             .tab_index(0)
@@ -1980,6 +2007,7 @@ impl DesktopView {
                                     .child(
                                         div()
                                             .id(("multi-focus-single", idx))
+                                            .flex_shrink_0()
                                             .role(Role::Button)
                                             .aria_label(tr(
                                                 "仅查看此提交",
@@ -2384,8 +2412,6 @@ impl DesktopView {
             .join("  ");
         let can_pick = self.can_start_cherry_pick();
         let writable = self.daily_can_write();
-        let date_display = format_commit_detail_time(commit, &chrono::Local::now());
-
         let meta = |name: &'static str, value: AnyElement| {
             div()
                 .flex()
@@ -2509,9 +2535,18 @@ impl DesktopView {
                     .into_any_element(),
             ))
             .when(!compact, |d| {
+                let date_display = format_commit_detail_time(
+                    commit,
+                    &chrono::Local::now(),
+                    self.commit_time_format,
+                );
                 d.child(meta(
                     tr("时间", "Date"),
-                    elide(date_display).into_any_element(),
+                    elide(date_display.clone())
+                        .id("commit-detail-time")
+                        .text_size(rems(0.71))
+                        .tooltip(tooltip(date_display))
+                        .into_any_element(),
                 ))
             })
             .child(meta(
@@ -3672,17 +3707,39 @@ fn log_entry() -> Div {
         .gap(px(8.))
 }
 
+fn commit_time_toggle(current: CommitTimeFormat) -> (Icon, &'static str, CommitTimeFormat) {
+    use CommitTimeFormat::{Absolute, Relative};
+    match current {
+        Relative => (
+            Icon::HistoryClock,
+            tr(
+                "当前为相对时间，点击切换为固定时间",
+                "Showing relative time. Switch to absolute time.",
+            ),
+            Absolute,
+        ),
+        Absolute => (
+            Icon::Calendar,
+            tr(
+                "当前为固定时间，点击切换为相对时间",
+                "Showing absolute time. Switch to relative time.",
+            ),
+            Relative,
+        ),
+    }
+}
+
 fn commit_columns(
     commit: &Commit,
     row_id: usize,
     width: Pixels,
     now: &chrono::DateTime<chrono::Local>,
+    time_format: CommitTimeFormat,
+    exact_time: String,
 ) -> impl IntoElement {
     let max_refs = usize::from(width >= px(445.));
     let extra_refs = commit.refs.len().saturating_sub(max_refs);
     let subj_view = render_styled_subject(subject(commit));
-    let time_label = format_commit_time(commit, now);
-    let exact_time = format_commit_exact_datetime(commit);
 
     div()
         .flex()
@@ -3745,7 +3802,7 @@ fn commit_columns(
                     .text_size(rems(0.74))
                     .text_color(rgb(theme().subtle))
                     .tooltip(tooltip(exact_time))
-                    .child(time_label),
+                    .child(format_commit_time(commit, now, time_format)),
             )
         })
 }
@@ -8725,6 +8782,16 @@ fn hunk_range(line: &str) -> Option<(usize, usize, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn time_header_reflects_the_current_preference_and_switches_both_ways() {
+        let (icon, _, next) = commit_time_toggle(CommitTimeFormat::Relative);
+        assert!(matches!(icon, Icon::HistoryClock));
+        assert_eq!(next, CommitTimeFormat::Absolute);
+        let (icon, _, next) = commit_time_toggle(next);
+        assert!(matches!(icon, Icon::Calendar));
+        assert_eq!(next, CommitTimeFormat::Relative);
+    }
 
     #[test]
     fn commit_details_drag_uses_panel_height_and_reserves_both_panes() {

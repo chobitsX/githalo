@@ -348,6 +348,30 @@ impl AutoFetchScope {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum CommitTimeFormat {
+    #[default]
+    Relative,
+    Absolute,
+}
+
+impl CommitTimeFormat {
+    fn as_key(self) -> &'static str {
+        match self {
+            Self::Relative => "relative",
+            Self::Absolute => "absolute",
+        }
+    }
+
+    fn from_key(raw: &str) -> Self {
+        if raw.trim().eq_ignore_ascii_case("absolute") {
+            Self::Absolute
+        } else {
+            Self::Relative
+        }
+    }
+}
+
 /// 提交历史视图中「提交详情与变更文件」面板的停靠位置。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CommitDetailsPosition {
@@ -416,6 +440,7 @@ pub struct AppPreferences {
     /// 内置代码编辑器默认是否开启行内 Git Blame。
     pub editor_show_inline_blame: bool,
     pub pull_strategy: PullStrategy,
+    pub commit_time_format: CommitTimeFormat,
     pub show_commit_details: bool,
     pub commit_refs_expanded: bool,
     /// 提交详情面板停靠位置（右侧或底部，默认右侧）。
@@ -510,6 +535,7 @@ impl Default for AppPreferences {
             editor_show_git_markers: true,
             editor_show_inline_blame: false,
             pull_strategy: PullStrategy::FastForwardOnly,
+            commit_time_format: CommitTimeFormat::default(),
             show_commit_details: true,
             commit_refs_expanded: true,
             commit_details_position: CommitDetailsPosition::Right,
@@ -626,6 +652,9 @@ impl AppPreferences {
                         "rebase" => PullStrategy::Rebase,
                         _ => PullStrategy::FastForwardOnly,
                     };
+                }
+                "commit_time_format" => {
+                    prefs.commit_time_format = CommitTimeFormat::from_key(value)
                 }
                 "show_commit_details" => prefs.show_commit_details = parse_bool(value),
                 "commit_refs_expanded" => prefs.commit_refs_expanded = parse_bool(value),
@@ -793,7 +822,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\nshow_commit_details={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -808,6 +837,7 @@ impl AppPreferences {
             self.editor_show_git_markers,
             self.editor_show_inline_blame,
             pull_key,
+            self.commit_time_format.as_key(),
             self.show_commit_details,
             self.commit_refs_expanded,
             self.commit_details_position.as_key(),
@@ -1066,6 +1096,7 @@ mod tests {
             editor_show_git_markers: false,
             editor_show_inline_blame: true,
             pull_strategy: PullStrategy::Rebase,
+            commit_time_format: CommitTimeFormat::Absolute,
             show_commit_details: false,
             commit_refs_expanded: false,
             commit_details_position: CommitDetailsPosition::Bottom,
@@ -1208,6 +1239,7 @@ mod tests {
         let loaded = AppPreferences::load(&legacy_path);
         assert_eq!(loaded.auto_fetch_interval, AutoFetchInterval::Minutes10);
         assert_eq!(loaded.auto_fetch_scope, AutoFetchScope::ActiveRepo);
+        assert_eq!(loaded.commit_time_format, CommitTimeFormat::Relative);
         assert_eq!(loaded.commit_details_position, CommitDetailsPosition::Right);
         assert_eq!(loaded.commit_details_right_split, None);
         assert_eq!(
@@ -1233,6 +1265,21 @@ mod tests {
         assert!(loaded.editor_show_git_markers);
         assert!(!loaded.editor_show_inline_blame);
         assert!(loaded.branches_show_tags);
+    }
+
+    #[test]
+    fn commit_time_format_can_return_to_relative_and_handles_unknown_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        fs::write(&path, "commit_time_format=unsupported\n").unwrap();
+        let mut prefs = AppPreferences::load(&path);
+        assert_eq!(prefs.commit_time_format, CommitTimeFormat::Relative);
+
+        for format in [CommitTimeFormat::Absolute, CommitTimeFormat::Relative] {
+            prefs.commit_time_format = format;
+            prefs.save(&path).unwrap();
+            assert_eq!(AppPreferences::load(&path).commit_time_format, format);
+        }
     }
 
     #[test]

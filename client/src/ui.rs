@@ -59,7 +59,7 @@ use githalo::code_style::{
 };
 use githalo::i18n::{
     self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode,
-    CommitDetailsPosition, LanguagePreference, MarkdownViewMode, is_zh,
+    CommitDetailsPosition, CommitTimeFormat, LanguagePreference, MarkdownViewMode, is_zh,
     normalize_commit_details_bottom_height, normalize_ui_scale, tr,
 };
 use githalo::project_files;
@@ -358,6 +358,8 @@ pub struct DesktopView {
     pub(super) editor_show_inline_blame: bool,
     pub(super) monospace_fonts_cache: Option<Vec<String>>,
     pub(super) default_pull_strategy: PullStrategy,
+    commit_time_format: CommitTimeFormat,
+    relative_time_ticker: Option<gpui::Task<()>>,
     pub(super) show_commit_details: bool,
     pub(super) commit_details_position: CommitDetailsPosition,
     pub(super) commit_details_bottom_height: Pixels,
@@ -672,6 +674,8 @@ impl DesktopView {
             editor_show_inline_blame: prefs.editor_show_inline_blame,
             monospace_fonts_cache: None,
             default_pull_strategy: prefs.pull_strategy,
+            commit_time_format: prefs.commit_time_format,
+            relative_time_ticker: None,
             show_commit_details: prefs.show_commit_details,
             commit_details_position: prefs.commit_details_position,
             commit_details_bottom_height: px(f32::from(normalize_commit_details_bottom_height(
@@ -750,7 +754,7 @@ impl DesktopView {
         view.refresh_app_menus(cx);
         view.restart_auto_update_loop(true, cx);
         view.restart_auto_fetch_loop(cx);
-        view.start_relative_time_ticker(cx);
+        view.sync_relative_time_ticker(cx);
         view
     }
 
@@ -803,6 +807,7 @@ impl DesktopView {
             editor_show_git_markers: self.editor_show_git_markers,
             editor_show_inline_blame: self.editor_show_inline_blame,
             pull_strategy: self.default_pull_strategy,
+            commit_time_format: self.commit_time_format,
             show_commit_details: self.show_commit_details,
             commit_refs_expanded: self.commit_refs_expanded,
             commit_details_position: self.commit_details_position,
@@ -898,8 +903,22 @@ impl DesktopView {
         .detach();
     }
 
-    fn start_relative_time_ticker(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |view, cx| {
+    fn set_commit_time_format(&mut self, format: CommitTimeFormat, cx: &mut Context<Self>) {
+        if self.commit_time_format != format {
+            self.commit_time_format = format;
+            self.sync_relative_time_ticker(cx);
+            self.save_preferences();
+            cx.notify();
+        }
+    }
+
+    fn sync_relative_time_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.commit_time_format == CommitTimeFormat::Absolute {
+            // Dropping the task cancels its timer, including any pending wake-up.
+            self.relative_time_ticker = None;
+            return;
+        }
+        self.relative_time_ticker = Some(cx.spawn(async move |view, cx| {
             let mut last_date = chrono::Local::now().date_naive();
             loop {
                 cx.background_executor()
@@ -928,8 +947,7 @@ impl DesktopView {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn set_auto_fetch_interval(
