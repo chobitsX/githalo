@@ -1,0 +1,50 @@
+name: Build and verify the Ubuntu amd64 DEB
+description: Package GitHalo on Ubuntu 24.04 and check installation on both supported LTS versions.
+inputs:
+  preview:
+    description: Optional run number and attempt for a pull request build
+    default: ""
+  release-ref:
+    description: Release tag to check against the package version
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Install build dependencies
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential desktop-file-utils dpkg-dev jq pkg-config \
+          libfontconfig1-dev libfreetype-dev libwayland-dev libxcb1-dev libxkbcommon-x11-dev
+    - uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+    - uses: Swatinem/rust-cache@v2
+      with:
+        workspaces: client -> target
+    - name: Build DEB and checksum
+      shell: bash
+      env:
+        GITHALO_DEB_PREVIEW: ${{ inputs.preview }}
+        GITHALO_RELEASE_REF: ${{ inputs.release-ref }}
+      run: bash client/linux/package.sh "$RUNNER_TEMP/githalo-linux"
+    - name: Verify installation on Ubuntu 24.04 and 26.04
+      shell: bash
+      run: |
+        cd "$RUNNER_TEMP/githalo-linux"
+        sha256sum --check --strict ./*.deb.sha256
+        packages=(./GitHalo-*-linux-amd64.deb)
+        test "${#packages[@]}" -eq 1
+        test "$(dpkg-deb -f "${packages[0]}" Package)" = githalo
+        test "$(dpkg-deb -f "${packages[0]}" Architecture)" = amd64
+        for ubuntu in 24.04 26.04; do
+          docker run --rm --volume "$PWD:/packages:ro" "ubuntu:$ubuntu" bash -euo pipefail -c '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+              desktop-file-utils /packages/GitHalo-*.deb
+            desktop-file-validate /usr/share/applications/dev.githalo.app.desktop
+            test -x /usr/bin/githalo
+            ldd /usr/bin/githalo | awk "/not found/ { print; missing = 1 } END { exit missing }"
+          '
+        done

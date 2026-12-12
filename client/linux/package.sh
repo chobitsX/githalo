@@ -18,6 +18,10 @@ if [[ -n ${GITHALO_DEB_PREVIEW:-} ]]; then
   fi
   version+="~preview.$GITHALO_DEB_PREVIEW"
 fi
+if [[ ${GITHALO_RELEASE_REF:-} == v* && $GITHALO_RELEASE_REF != "v$version" ]]; then
+  printf 'Release tag %s does not match DEB version %s.\n' "$GITHALO_RELEASE_REF" "$version" >&2
+  exit 1
+fi
 dpkg --validate-version "$version"
 
 output=${1:-$(jq -er '.target_directory' <<< "$metadata")/packages}
