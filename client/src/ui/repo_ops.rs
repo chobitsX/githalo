@@ -3011,6 +3011,7 @@ impl DesktopView {
                 tr("提交说明", "Commit message"),
                 dialog.message.clone(),
             ))
+            .when(options.no_verify, |pane| pane.child(super::daily::skipped_checks_notice()))
             .child(div().text_size(px(11.5)).text_color(rgb(theme().muted)).child(tr(
                 "Amend 会用上述纳入变更与新提交说明替换最近一次提交（会改写本地提交 ID），未选中的已暂存内容会保留在暂存区。",
                 "Amend replaces the last commit with the included changes and message (rewriting commit ID). Unselected staged changes remain in the index.",
@@ -3029,7 +3030,6 @@ impl DesktopView {
                             .when(enabled, |btn| {
                                 btn.on_click(cx.listener(move |view, _, window, cx| {
                                     view.close_overlay(window, cx);
-                                    view.clear_amend_flag();
                                     view.dispatch_repo_op(
                                         RepoOpAction::AmendCommit {
                                             target: target.clone(),

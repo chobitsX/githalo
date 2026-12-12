@@ -110,6 +110,7 @@ impl WslPath {
 
 /// GitHalo 需要透传至 WSL Linux 侧的固定环境变量白名单（均附带 `/u` 标志：仅 Win32 → WSL 单向传递）。
 const BASE_WSLENV_VARS: &[&str] = &[
+    "GIT_CEILING_DIRECTORIES",
     "GIT_LITERAL_PATHSPECS",
     "GIT_NO_LAZY_FETCH",
     "GIT_OPTIONAL_LOCKS",
@@ -133,6 +134,7 @@ const BASE_WSLENV_VARS: &[&str] = &[
     "GIT_COMMITTER_DATE",
     "GIT_CONFIG_COUNT",
     "GITHALO_ORIGINAL_HOOKS",
+    "GITHALO_HOOK_FAILURE",
     "GITHALO_COMMIT_REF",
     "GITHALO_COMMIT_BRANCH",
     "GITHALO_COMMIT_OLD",
@@ -1015,6 +1017,7 @@ mod tests {
         assert!(parts.contains(&"GIT_TERMINAL_PROMPT/u"));
         assert!(parts.contains(&"GIT_INDEX_FILE/u"));
         assert!(parts.contains(&"GITHALO_COMMIT_RECEIPT/u"));
+        assert!(parts.contains(&"GITHALO_HOOK_FAILURE/u"));
 
         let merged = merge_wslenv(
             &base,

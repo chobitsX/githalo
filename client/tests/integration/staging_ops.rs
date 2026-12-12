@@ -121,11 +121,18 @@ impl Fixture {
         self.git(&["rev-parse", "HEAD"]).trim().to_owned()
     }
 
-    #[cfg(unix)]
     fn hook(&self, name: &str, contents: &str) {
+        install_hook(&self.target.root.join(".git/hooks"), name, contents);
+    }
+}
+
+fn install_hook(dir: &Path, name: &str, contents: &str) {
+    fs::create_dir_all(dir).unwrap();
+    let path = dir.join(name);
+    fs::write(&path, contents).unwrap();
+    #[cfg(unix)]
+    {
         use std::os::unix::fs::PermissionsExt;
-        let path = self.target.root.join(".git/hooks").join(name);
-        fs::write(&path, contents).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 }
@@ -480,7 +487,6 @@ fn all_staged_confirmation_rejects_external_index_changes_and_ignores_unstaged_e
     assert_eq!(fixture.git(&["diff", "--name-only"]), "a.txt\n");
 }
 
-#[cfg(unix)]
 #[test]
 fn normal_hooks_run_and_cannot_expand_a_confirmed_selection() {
     let fixture = Fixture::empty("sha1");
@@ -1114,29 +1120,21 @@ fn file_checks_use_literal_paths_and_keep_rename_detection() {
     assert!(rename.text.contains("rename to rename-target.txt"));
 }
 
-#[cfg(unix)]
 #[test]
 fn commit_respects_custom_core_hooks_path_and_no_verify_flag() {
-    use std::os::unix::fs::PermissionsExt;
-
     let fixture = Fixture::empty("sha1");
     fixture.write("a.txt", "v1\n");
     fixture.git(&["add", "a.txt"]);
     fixture.git(&["commit", "-m", "init"]);
 
     // 配置自定义 core.hooksPath 并放入拒绝提交的 pre-commit hook
-    let hooks_dir = fixture.target.root.join("custom-hooks");
-    fs::create_dir_all(&hooks_dir).unwrap();
-    let pre_commit = hooks_dir.join("pre-commit");
-    fs::write(
-        &pre_commit,
+    let hooks_dir = fixture.target.root.join("custom hooks");
+    install_hook(
+        &hooks_dir,
+        "pre-commit",
         "#!/bin/sh\necho 'blocked by custom hook' >&2\nexit 1\n",
-    )
-    .unwrap();
-    let mut perms = fs::metadata(&pre_commit).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&pre_commit, perms).unwrap();
-    fixture.git(&["config", "--local", "core.hooksPath", "custom-hooks"]);
+    );
+    fixture.git(&["config", "--local", "core.hooksPath", "custom hooks"]);
 
     fixture.write("a.txt", "v2\n");
     fixture.git(&["add", "a.txt"]);
@@ -1446,6 +1444,225 @@ fn checked_paths_rejects_worktree_modification_after_prepare_commit() {
     assert!(!err.is_empty());
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head_before);
     assert!(fixture.changes().staged.is_empty());
+}
+
+#[test]
+fn pre_commit_checks_only_checked_files_and_rejects_both_commit_and_amend() {
+    let fixture = Fixture::empty("sha1");
+    fixture.git(&["config", "--unset", "core.hooksPath"]);
+    let head = fixture.seed(&[("file.js", "before\n"), ("keep.txt", "before\n")]);
+    fixture.write("file.js", "debugger;\n");
+    fixture.write("keep.txt", "already staged\n");
+    fixture.git(&["add", "keep.txt"]);
+    fixture.hook(
+        "pre-commit",
+        "#!/bin/sh\nset -e\ngit diff --cached --name-only > checked-files\necho 'lint failed on file.js' >&2\nexit 1\n",
+    );
+    let scope = CommitScope::CheckedPaths {
+        include_full: vec!["file.js".into()],
+        include_staged_only: vec![],
+    };
+    let snapshot = fixture.changes();
+    let index = fixture.read(".git/index");
+    for amend in [false, true] {
+        let result = if amend {
+            staging::amend_with_scope(
+                &fixture.target,
+                &snapshot,
+                &head,
+                scope.clone(),
+                "amend",
+                Default::default(),
+            )
+        } else {
+            staging::quick_commit_scope(
+                &fixture.target,
+                &snapshot,
+                scope.clone(),
+                "commit",
+                Default::default(),
+            )
+        };
+        let error = result.unwrap_err();
+        assert!(
+            error.lines().next().unwrap().contains("pre-commit"),
+            "{error}"
+        );
+        assert!(error.contains("lint failed on file.js"), "{error}");
+        assert_eq!(fixture.read("checked-files"), b"file.js\n");
+        fs::remove_file(fixture.target.root.join("checked-files")).unwrap();
+        assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), head);
+        assert_eq!(fixture.read(".git/index"), index);
+        assert_eq!(fixture.read("file.js"), b"debugger;\n");
+        assert!(!fixture.target.root.join(".git/index.lock").exists());
+    }
+}
+
+#[test]
+fn a_disappearing_commit_msg_hook_cannot_turn_into_a_successful_check() {
+    let fixture = Fixture::empty("sha1");
+    let head = fixture.seed(&[("a", "old\n")]);
+    fixture.write("a", "new\n");
+    fixture.git(&["add", "a"]);
+    fixture.hook("commit-msg", "#!/bin/sh\nexit 1\n");
+    fixture.hook(
+        "prepare-commit-msg",
+        "#!/bin/sh\nmv .git/hooks/commit-msg .git/hooks/commit-msg.disabled\n",
+    );
+    let error = staging::quick_commit_staged(
+        &fixture.target,
+        &fixture.changes(),
+        "check",
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.lines().next().unwrap().contains("commit-msg"),
+        "{error}"
+    );
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(fixture.git(&["show", ":a"]), "new\n");
+}
+
+#[test]
+fn a_linked_worktree_uses_the_shared_default_pre_commit_hook() {
+    let fixture = Fixture::empty("sha1");
+    let head = fixture.seed(&[("file.js", "old\n")]);
+    fixture.git(&["config", "--unset", "core.hooksPath"]);
+    let root = fixture.directory.path().join("linked hooks");
+    fixture.git(&["worktree", "add", "-b", "linked", root.to_str().unwrap()]);
+    let target = WorktreeTarget {
+        id: WorktreeId::new(2).unwrap(),
+        root: root.canonicalize().unwrap(),
+        path_revision: 0,
+    };
+    fixture.hook(
+        "pre-commit",
+        "#!/bin/sh\necho shared-hook-failure >&2\nexit 1\n",
+    );
+    fs::write(target.root.join("file.js"), "bad\n").unwrap();
+    let error = staging::quick_commit_scope(
+        &target,
+        &staging::changes(&target).unwrap(),
+        CommitScope::CheckedPaths {
+            include_full: vec!["file.js".into()],
+            include_staged_only: vec![],
+        },
+        "blocked",
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(error.contains("shared-hook-failure"), "{error}");
+    assert_eq!(
+        fixture.git(&["rev-parse", "refs/heads/linked"]).trim(),
+        head
+    );
+}
+
+#[test]
+fn amend_honors_git_no_verify_without_skipping_other_hooks_or_losing_merge_parents() {
+    let fixture = Fixture::empty("sha1");
+    fixture.seed(&[("base", "base\n")]);
+    fixture.git(&["switch", "-c", "side"]);
+    fixture.seed(&[("side", "side\n")]);
+    fixture.git(&["switch", "main"]);
+    fixture.git(&["merge", "--no-ff", "-m", "merge", "side"]);
+    let head = fixture.git(&["rev-parse", "HEAD"]);
+    let parents = fixture.git(&["show", "-s", "--format=%P"]);
+    assert_eq!(parents.split_whitespace().count(), 2);
+    fixture.hook(
+        "commit-msg",
+        "#!/bin/sh\necho 'rejected subject' >&2\nexit 1\n",
+    );
+    fixture.hook(
+        "prepare-commit-msg",
+        "#!/bin/sh\nprintf '\\nprepared\\n' >> \"$1\"\n",
+    );
+    fixture.hook(
+        "post-rewrite",
+        "#!/bin/sh\ntest \"$1\" = amend && cat > rewrite.txt\n",
+    );
+    let snapshot = fixture.changes();
+    let amend = |no_verify| {
+        staging::amend_with_scope(
+            &fixture.target,
+            &snapshot,
+            head.trim(),
+            CommitScope::AllStaged,
+            "reword",
+            staging::CommitOptions {
+                sign_off: false,
+                no_verify,
+            },
+        )
+    };
+    let error = amend(false).unwrap_err();
+    assert!(
+        error.lines().next().unwrap().contains("commit-msg"),
+        "{error}"
+    );
+    assert!(error.contains("rejected subject"));
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]), head);
+    let oid = amend(true).unwrap();
+    assert_eq!(fixture.git(&["show", "-s", "--format=%P"]), parents);
+    assert!(
+        fixture
+            .git(&["show", "-s", "--format=%B"])
+            .contains("prepared")
+    );
+    let rewrites = String::from_utf8(fixture.read("rewrite.txt")).unwrap();
+    assert_eq!(rewrites.trim(), format!("{} {oid}", head.trim()));
+}
+
+#[test]
+fn amend_rejects_a_hook_that_stages_an_excluded_file() {
+    let fixture = Fixture::empty("sha1");
+    let head = fixture.seed(&[("a", "one\n"), ("b", "two\n")]);
+    fixture.write("a", "chosen\n");
+    fixture.write("b", "not chosen\n");
+    fixture.git(&["add", "a"]);
+    fixture.hook("pre-commit", "#!/bin/sh\ngit add -- b\n");
+    let index = fixture.read(".git/index");
+    let error = staging::amend_with_scope(
+        &fixture.target,
+        &fixture.changes(),
+        &head,
+        CommitScope::AllStaged,
+        "guarded amend",
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(error.contains("重新确认"), "{error}");
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), head);
+    assert_eq!(fixture.read(".git/index"), index);
+    assert_eq!(fixture.read("b"), b"not chosen\n");
+}
+
+#[test]
+fn failing_hook_can_write_more_than_a_pipe_without_losing_the_final_error() {
+    let fixture = Fixture::empty("sha1");
+    fixture.write("file.js", "bad\n");
+    fixture.git(&["add", "file.js"]);
+    fixture.write(".git/large-log", vec![b'x'; 1024 * 1024]);
+    fixture.hook(
+        "pre-commit",
+        "#!/bin/sh\necho started\ncat .git/large-log >&2\necho 'last error' >&2\nexit 1\n",
+    );
+    let err = staging::quick_commit_staged(
+        &fixture.target,
+        &fixture.changes(),
+        "reject",
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("started") && err.contains("last error"));
+    assert!(err.len() < 17 * 1024);
+    assert!(
+        !fixture
+            .git_output(&["rev-parse", "--verify", "HEAD"])
+            .status
+            .success()
+    );
 }
 
 #[test]

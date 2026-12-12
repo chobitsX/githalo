@@ -1,3 +1,5 @@
+mod output;
+
 use super::{
     ChangeDiff, ChangeKind, ChangesHead, ChangesSnapshot, DiffSide, Entries, Entry, FileChange,
     Repo, STALE_CHECKOUT, STALE_DIFF, STALE_INDEX, check_changed_paths, check_head, checked,
@@ -8,6 +10,7 @@ use crate::worktree::WorktreeTarget;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -129,59 +132,17 @@ pub fn amend_with_scope(
     message: &str,
     options: CommitOptions,
 ) -> Result<String, String> {
-    if message.trim().is_empty() || message.contains('\0') {
-        return Err("请输入有效的提交信息".into());
-    }
     if snapshot.head.oid.as_deref() != Some(expected_head_oid) {
         return Err(STALE_CHECKOUT.into());
     }
-    let repo = Repo::open(worktree)?;
-    if worktree != &snapshot.worktree {
-        return Err(STALE_CHECKOUT.into());
-    }
-    repo.verify_identity(&snapshot.identity)?;
-    let mut lock = repo.lock_index()?;
-    repo.ensure_ordinary_commit()?;
-    let scratch = repo.scratch()?;
-    let plan = repo.amend_plan(scratch.path(), snapshot, &scope)?;
-    lock.prepare(&plan.remaining)?;
-    repo.verify_current(&snapshot.head)?;
-
-    let mut command = repo.command(Some(&plan.commit_index));
-    command.args(["commit", "--amend", "--file=-"]);
-    if options.sign_off {
-        command.arg("--signoff");
-    }
-    if options.no_verify {
-        command.arg("--no-verify");
-    }
-    checked_input(&mut command, message.as_bytes(), "Amend 提交失败")?;
-
-    let updated_head = repo.head()?;
-    let Some(oid) = updated_head
-        .oid
-        .clone()
-        .filter(|_| updated_head.branch_ref == snapshot.head.branch_ref)
-    else {
-        let kept = scratch.keep();
-        return Err(format!(
-            "Amend 提交结果待核对，请刷新后检查 HEAD。已保留恢复数据 {}",
-            kept.display()
-        ));
-    };
-
-    let publication = repo
-        .verify_current(&updated_head)
-        .and_then(|()| lock.refresh(&plan.remaining))
-        .and_then(|()| lock.publish());
-    if let Err(error) = publication {
-        let _ = scratch.keep();
-        return Err(format!(
-            "Amend 提交 {oid} 已创建，实际暂存区更新失败。保留待恢复索引 {}（{error}）",
-            plan.remaining.display()
-        ));
-    }
-    Ok(oid)
+    execute_commit(
+        worktree,
+        snapshot,
+        &scope,
+        CommitMode::Amend,
+        message,
+        options,
+    )
 }
 
 pub fn commit_with_options(
@@ -190,42 +151,78 @@ pub fn commit_with_options(
     message: &str,
     options: CommitOptions,
 ) -> Result<String, String> {
+    if worktree != &preview.worktree {
+        return Err(STALE_CHECKOUT.into());
+    }
+    check_head(&preview.snapshot.head, &preview.head)?;
+    execute_commit(
+        worktree,
+        &preview.snapshot,
+        &preview.scope,
+        CommitMode::New(preview),
+        message,
+        options,
+    )
+}
+
+enum CommitMode<'a> {
+    New(&'a CommitPreview),
+    Amend,
+}
+
+// Both operations use a candidate index. Only index preparation may suppress
+// hooks. The actual commit must always install the transaction guard.
+fn execute_commit(
+    worktree: &WorktreeTarget,
+    snapshot: &ChangesSnapshot,
+    scope: &CommitScope,
+    mode: CommitMode<'_>,
+    message: &str,
+    options: CommitOptions,
+) -> Result<String, String> {
     if message.trim().is_empty() || message.contains('\0') {
         return Err("请输入有效的提交信息".into());
     }
-    let repo = Repo::open(worktree)?;
-    if worktree != &preview.worktree || worktree != &preview.snapshot.worktree {
+    if worktree != &snapshot.worktree {
         return Err(STALE_CHECKOUT.into());
     }
-    repo.verify_identity(&preview.snapshot.identity)?;
-    check_head(&preview.snapshot.head, &preview.head)?;
+    let repo = Repo::open(worktree)?;
+    repo.verify_identity(&snapshot.identity)?;
     let mut lock = repo.lock_index()?;
     repo.ensure_ordinary_commit()?;
     let scratch = repo.scratch()?;
-    let plan = repo.commit_plan(scratch.path(), &preview.snapshot, &preview.scope)?;
-    if plan.original != preview.expected_index
-        || plan.tree != preview.expected_tree
-        || plan.remaining_entries != preview.expected_remaining
+    let head = &snapshot.head;
+    let amend = matches!(mode, CommitMode::Amend);
+    let plan = repo.commit_plan_with_mode(scratch.path(), snapshot, scope, amend)?;
+    if let CommitMode::New(preview) = mode
+        && (plan.original != preview.expected_index
+            || plan.tree != preview.expected_tree
+            || plan.remaining_entries != preview.expected_remaining)
     {
         return Err(STALE_INDEX.into());
     }
-    // Finish all index I/O that can be done before creating the commit.
     lock.prepare(&plan.remaining)?;
-
-    repo.verify_current(&preview.head)?;
-    let mut command = repo.command(Some(&plan.commit_index));
-    let guard = repo.guard_commit(&mut command, scratch.path(), &preview.head, &plan)?;
+    repo.verify_current(head)?;
+    let (mut command, guard) = repo.guarded_commit_command(scratch.path(), head, &plan, amend)?;
     command.args(["commit", "--file=-"]);
+    if amend {
+        command.arg("--amend");
+    }
     if options.sign_off {
         command.arg("--signoff");
     }
     if options.no_verify {
         command.arg("--no-verify");
     }
-    let outcome = checked_input(&mut command, message.as_bytes(), "提交失败");
-    let oid = match repo.committed_oid(&guard, &preview.head) {
+    let task = if amend {
+        crate::i18n::tr("修改提交失败", "Amend failed")
+    } else {
+        crate::i18n::tr("提交失败", "Commit failed")
+    };
+    let outcome = output::run_commit(command, message.as_bytes(), task);
+    let oid = match repo.committed_oid(&guard, head) {
         Ok(Some(oid)) => oid,
-        Ok(None) if let Err(error) = outcome => return Err(error),
+        Ok(None) if let Err(error) = outcome => return Err(guard.describe_failure(error)),
         result => {
             let detail = match result {
                 Err(reason) => reason,
@@ -240,7 +237,7 @@ pub fn commit_with_options(
     };
 
     let updated_head = ChangesHead {
-        branch_ref: preview.head.branch_ref.clone(),
+        branch_ref: head.branch_ref.clone(),
         oid: Some(oid.clone()),
     };
     let publication = repo
@@ -263,6 +260,29 @@ pub fn commit_with_options(
 struct CommitGuard {
     prepared: PathBuf,
     committed: PathBuf,
+    hook_failure: PathBuf,
+}
+
+impl CommitGuard {
+    fn describe_failure(&self, detail: String) -> String {
+        // Only label a rejection if a blocking hook actually failed. A Git
+        // error (e.g. signing) should keep its own explanation.
+        let mut name = String::new();
+        if let Ok(file) = fs::File::open(&self.hook_failure)
+            && file.take(32).read_to_string(&mut name).is_ok()
+            && matches!(
+                name.trim(),
+                "pre-commit" | "prepare-commit-msg" | "commit-msg"
+            )
+        {
+            let name = name.trim();
+            if crate::i18n::is_zh() {
+                return format!("提交已中止 · {name} 检查未通过\n{detail}");
+            }
+            return format!("Commit stopped · {name} failed\n{detail}");
+        }
+        detail
+    }
 }
 
 struct CommitPlan {
@@ -299,15 +319,6 @@ impl Repo<'_> {
         scope: &CommitScope,
     ) -> Result<CommitPlan, String> {
         self.commit_plan_with_mode(scratch, snapshot, scope, false)
-    }
-
-    fn amend_plan(
-        &self,
-        scratch: &Path,
-        snapshot: &ChangesSnapshot,
-        scope: &CommitScope,
-    ) -> Result<CommitPlan, String> {
-        self.commit_plan_with_mode(scratch, snapshot, scope, true)
     }
 
     fn commit_plan_with_mode(
@@ -649,11 +660,11 @@ impl Repo<'_> {
     }
 
     fn merge_blobs(&self, ours: &str, base: &str, theirs: &str) -> Result<Option<Vec<u8>>, String> {
-        let output = run(self.command(None).args([
-            "merge-file",
+        // Git 2.43 already uses Myers but does not accept merge-file's
+        // --diff-algorithm option. Keep the same algorithm without a probe.
+        let output = run(crate::git::merge_file_command(&self.worktree.root).args([
             "--stdout",
             "--object-id",
-            "--diff-algorithm=myers",
             ours,
             base,
             theirs,
@@ -716,53 +727,52 @@ impl Repo<'_> {
         Ok((files, text))
     }
 
-    fn guard_commit(
+    fn guarded_commit_command(
         &self,
-        command: &mut Command,
         scratch: &Path,
         head: &ChangesHead,
         plan: &CommitPlan,
-    ) -> Result<CommitGuard, String> {
-        // Respect repository/global `core.hooksPath` (e.g. Husky `.husky`, Lefthook, `.githooks`)
-        // before falling back to the default `<git-dir>/hooks` directory.
-        let original_hooks =
-            match run(self
-                .command(None)
-                .args(["config", "--path", "--get", "core.hooksPath"]))
-            {
-                Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                    let raw = crate::platform::resolve_git_output_path(
-                        &self.worktree.root,
-                        &os_bytes(line(&out.stdout)?)?,
-                    );
-                    if raw.is_absolute() {
-                        raw
-                    } else {
-                        self.worktree.root.join(raw)
-                    }
-                }
-                _ => {
-                    let default_hooks = checked(
-                        self.command(None)
-                            .args(["rev-parse", "--git-path", "hooks"]),
-                        "无法读取 Git hooks 路径",
-                    )?;
-                    let resolved = crate::platform::resolve_git_output_path(
-                        &self.worktree.root,
-                        &os_bytes(line(&default_hooks)?)?,
-                    );
-                    if resolved.is_absolute() {
-                        resolved
-                    } else {
-                        self.worktree.root.join(resolved)
-                    }
-                }
-            };
+        amend: bool,
+    ) -> Result<(Command, CommitGuard), String> {
+        // Let this worktree's Git resolve relative paths, linked worktrees,
+        // conditional configuration and platform-specific paths in one call.
+        let root = &self.worktree.root;
+        // Do not ask Git to canonicalize a configured ".git/hooks" here.
+        // In a linked worktree .git can be a file, not a directory.
+        let resolved = checked(
+            self.command(None)
+                .args(["rev-parse", "--git-path", "hooks"]),
+            "无法读取 Git hooks 路径",
+        )?;
+        let original_hooks = root.join(crate::platform::resolve_git_output_path(
+            root,
+            &os_bytes(line(&resolved)?)?,
+        ));
+        let parents = if amend {
+            // An amend replaces HEAD and retains its parents, including zero
+            // parents for a root commit and every parent of a merge.
+            let oid = head.oid.as_deref().ok_or(STALE_CHECKOUT)?;
+            let output = checked(
+                self.command(None).args([
+                    "show",
+                    "-s",
+                    "--no-show-signature",
+                    "--format=%P",
+                    oid,
+                    "--",
+                ]),
+                "无法核对原提交的父提交",
+            )?;
+            os_bytes(line(&output)?)?
+        } else {
+            head.oid.as_deref().unwrap_or_default().into()
+        };
         let hooks = scratch.join("hooks");
         fs::create_dir(&hooks).map_err(io_error)?;
         let guard = CommitGuard {
             prepared: scratch.join("prepared-oid"),
             committed: scratch.join("committed-oid"),
+            hook_failure: scratch.join("failed-hook"),
         };
         let transaction = scratch.join("ref-transaction");
         let primary_ref = head.branch_ref.clone().unwrap_or_else(|| "HEAD".into());
@@ -771,28 +781,23 @@ impl Repo<'_> {
             .clone()
             .unwrap_or_else(|| "0".repeat(plan.tree.len()));
         let mut written_hooks = Vec::new();
-        match fs::read_dir(&original_hooks) {
-            Ok(entries) => {
-                for entry in entries {
-                    let entry = entry.map_err(io_error)?;
-                    let name = entry.file_name();
-                    if name != "reference-transaction" && executable_hook(&entry.path())? {
-                        let hook_path = hooks.join(name);
-                        write_hook(&hook_path, FORWARD_HOOK)?;
-                        written_hooks.push(hook_path);
-                    }
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) => {}
-            Err(error) => {
-                return Err(format!(
-                    "无法读取 Git hooks 路径 {}（{error}）",
-                    original_hooks.display()
-                ));
+        let native_windows = cfg!(windows) && !crate::wsl::is_wsl_path(root);
+        // Use only fixed Git event names, never a directory entry in shell
+        // source. hooksPath may point at a large directory or a network share.
+        for name in [
+            "pre-commit",
+            "prepare-commit-msg",
+            "commit-msg",
+            "post-commit",
+            "post-rewrite",
+            "post-index-change",
+            "pre-auto-gc",
+        ] {
+            if let Some(suffix) = hook_suffix(&original_hooks.join(name), native_windows)? {
+                let path = hooks.join(name);
+                let script = format!("#!/bin/sh\nname={name}\nsuffix={suffix}\n{FORWARD_HOOK}");
+                write_hook(&path, &script)?;
+                written_hooks.push(path);
             }
         }
         let ref_hook_path = hooks.join("reference-transaction");
@@ -800,12 +805,20 @@ impl Repo<'_> {
         written_hooks.push(ref_hook_path);
         // 在 Windows 上向 WSL2 写入的脚本默认不含 POSIX +x 位，需一次性赋权以便 Linux Git 执行。
         crate::wsl::chmod_executable_if_wsl(&written_hooks)?;
-        let root = &self.worktree.root;
+        let mut command = self.command(None);
         let mut config = std::ffi::OsString::from("core.hooksPath=");
         config.push(crate::platform::git_path_for(root, &hooks));
         command
             .args(["-c"])
             .arg(config)
+            .env(
+                "GIT_INDEX_FILE",
+                crate::platform::git_path_for(root, &plan.commit_index),
+            )
+            .env(
+                "GITHALO_HOOK_FAILURE",
+                crate::platform::git_path_for(root, &guard.hook_failure),
+            )
             .env(
                 "GITHALO_ORIGINAL_HOOKS",
                 crate::platform::git_path_for(root, &original_hooks),
@@ -816,10 +829,7 @@ impl Repo<'_> {
                 head.branch_ref.as_deref().unwrap_or_default(),
             )
             .env("GITHALO_COMMIT_OLD", expected_old)
-            .env(
-                "GITHALO_COMMIT_PARENT",
-                head.oid.as_deref().unwrap_or_default(),
-            )
+            .env("GITHALO_COMMIT_PARENT", parents)
             .env("GITHALO_COMMIT_TREE", &plan.tree)
             .env(
                 "GITHALO_POST_INDEX",
@@ -837,7 +847,7 @@ impl Repo<'_> {
                 "GITHALO_REF_TRANSACTION",
                 crate::platform::git_path_for(root, &transaction),
             );
-        Ok(guard)
+        Ok((command, guard))
     }
 
     fn committed_oid(
@@ -902,19 +912,39 @@ fn commit_files(bytes: &[u8]) -> Result<Vec<FileChange>, String> {
     Ok(files)
 }
 
-#[cfg(unix)]
-fn executable_hook(path: &Path) -> Result<bool, String> {
-    use std::os::unix::fs::PermissionsExt;
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.is_file() && metadata.permissions().mode() & 0o111 != 0),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(io_error(error)),
+fn hook_suffix(path: &Path, native_windows: bool) -> Result<Option<&'static str>, String> {
+    if executable_hook(path)? {
+        return Ok(Some(""));
     }
+    // Git for Windows also looks for the native executable when the bare
+    // hook name is absent. This does not apply to Linux Git inside WSL.
+    if native_windows && executable_hook(&path.with_extension("exe"))? {
+        return Ok(Some(".exe"));
+    }
+    Ok(None)
 }
 
-#[cfg(not(unix))]
 fn executable_hook(path: &Path) -> Result<bool, String> {
-    Ok(path.is_file())
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(error) => return Err(io_error(error)),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return Ok(false);
+        }
+    }
+    Ok(metadata.is_file())
 }
 
 fn write_hook(path: &Path, script: &str) -> Result<(), String> {
@@ -927,16 +957,21 @@ fn write_hook(path: &Path, script: &str) -> Result<(), String> {
     Ok(())
 }
 
-// Git runs all configured commit hooks. Nested Git invocations from those hooks
-// should inherit repository configuration instead of the temporary hook router.
-const FORWARD_HOOK: &str = r#"#!/bin/sh
-name=${0##*/}
-original="$GITHALO_ORIGINAL_HOOKS/$name"
-[ -x "$original" ] || exit 0
-if [ "$name" = post-commit ]; then
-    export GIT_INDEX_FILE="$GITHALO_POST_INDEX"
-fi
+// Don't infer a hook's name from shell $0 or silently succeed on a failed
+// executable check. Once installed, a missing or broken check must fail.
+const FORWARD_HOOK: &str = r#"original="$GITHALO_ORIGINAL_HOOKS/$name$suffix"
 unset GIT_CONFIG_PARAMETERS
+case "$name" in
+    pre-commit|prepare-commit-msg|commit-msg)
+        "$original" "$@" || {
+            status=$?
+            printf '%s\n' "$name" > "$GITHALO_HOOK_FAILURE"
+            exit "$status"
+        }
+        exit 0 ;;
+    post-commit|post-rewrite)
+        export GIT_INDEX_FILE="$GITHALO_POST_INDEX" ;;
+esac
 exec "$original" "$@"
 "#;
 
@@ -990,3 +1025,20 @@ if [ "$phase" = prepared ] && [ -n "$matched" ]; then
     printf '%s\n' "$matched" > "$GITHALO_COMMIT_PREPARED"
 fi
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_native_windows_considers_exe_after_the_plain_hook_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("pre-commit");
+        assert_eq!(hook_suffix(&plain, true).unwrap(), None);
+        write_hook(&plain.with_extension("exe"), "").unwrap();
+        assert_eq!(hook_suffix(&plain, false).unwrap(), None);
+        assert_eq!(hook_suffix(&plain, true).unwrap(), Some(".exe"));
+        write_hook(&plain, "").unwrap();
+        assert_eq!(hook_suffix(&plain, true).unwrap(), Some(""));
+    }
+}

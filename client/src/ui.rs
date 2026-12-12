@@ -3643,8 +3643,12 @@ impl DesktopView {
             )
             .child(self.hovered_hint_bar.clone())
             .children(message.map(|(message, color, dismissible, is_error)| {
-                let first_line = message.lines().next().unwrap_or_default().to_owned();
-                let detail_msg = message.clone();
+                // Keep full Git diagnostics off the status bar and hover layout.
+                let first_line: String = message
+                    .chars()
+                    .take_while(|c| !matches!(c, '\r' | '\n'))
+                    .take(180)
+                    .collect();
                 let detail_title = if is_error {
                     tr("错误详情", "Error Details").to_owned()
                 } else {
@@ -3661,21 +3665,21 @@ impl DesktopView {
                         div()
                             .id("workspace-message")
                             .role(Role::Status)
-                            .aria_label(message.clone())
+                            .aria_label(first_line.clone())
                             .min_w_0()
                             .flex_1()
                             .cursor_pointer()
                             .hover(|s| s.underline())
                             .tooltip(tooltip(if i18n::is_zh() {
-                                format!("{message}\n（点击查看完整详情与复制）")
+                                format!("{first_line}\n点击查看详情并复制")
                             } else {
-                                format!("{message}\n(Click to view full details & copy)")
+                                format!("{first_line}\nClick to view and copy details")
                             }))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.open_confirmation(
                                     Dialog::ErrorDetail {
                                         title: detail_title.clone(),
-                                        content: detail_msg.clone(),
+                                        content: message.clone(),
                                     },
                                     window,
                                     cx,

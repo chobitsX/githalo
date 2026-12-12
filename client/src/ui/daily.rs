@@ -144,6 +144,30 @@ fn commit_button_label(amend: bool, staged: bool, count: usize) -> String {
     }
 }
 
+pub(super) fn skipped_checks_notice() -> Div {
+    let label = tr(
+        "将跳过 pre-commit 和 commit-msg 检查",
+        "Skipping pre-commit and commit-msg checks",
+    );
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_w_0()
+        .px(px(7.))
+        .py(px(4.))
+        .rounded(px(5.))
+        .bg(rgb(theme().warn_bg))
+        .text_color(rgb(theme().warning))
+        .text_size(px(11.))
+        .child(
+            elide(label)
+                .id("skipped-commit-checks")
+                .flex_1()
+                .tooltip(tooltip(label.to_owned())),
+        )
+}
+
 // Checking a hunk targets the stage/unstage action. The main commit action
 // remains scoped to the index or the file selection in the merged list.
 fn hunk_scope_hint(side: DiffSide, staged: bool, inclusion: Option<PathInclusion>) -> &'static str {
@@ -871,10 +895,6 @@ impl DesktopView {
         self.dispatch(Action::Daily(action), cx);
     }
 
-    pub(super) fn clear_amend_flag(&mut self) {
-        self.daily_ui.amend = false;
-    }
-
     pub(super) fn refresh_daily_placeholders(&mut self, cx: &mut Context<Self>) {
         let placeholder = tr(
             concat!(
@@ -902,6 +922,7 @@ impl DesktopView {
         if self.daily_ui.worktree != worktree {
             self.daily_ui.worktree = worktree;
             self.daily_ui.amend = false;
+            self.pending_push_commit = None;
             self.daily_ui.collapsed.clear();
             self.daily_ui.files_scroll = UniformListScrollHandle::new();
             self.daily_ui.local_undo_target = None;
@@ -919,6 +940,10 @@ impl DesktopView {
             && self.daily_ui.last_commit != Some(receipt.id)
         {
             self.daily_ui.last_commit = Some(receipt.id);
+            if self.active_worktree() == Some(&receipt.worktree) {
+                // A rejected hook leaves the draft and Amend mode intact for retry.
+                self.daily_ui.amend = false;
+            }
             let receipt_key = draft_key(&receipt.worktree);
             if let Some(map) = self.daily_ui.inclusion_overrides.get_mut(&receipt_key) {
                 let before = map.len();
@@ -964,6 +989,12 @@ impl DesktopView {
                         branch_ref: None,
                     }));
             }
+        }
+        if let Some(target) = &self.pending_push_commit
+            && !self.workspace.writing(target.id)
+            && self.workspace.daily.error.is_some()
+        {
+            self.pending_push_commit = None;
         }
         if let Some((pending_target, expected_ref)) = self.pending_pull_after_switch.clone() {
             let stale_or_failed = self.active_worktree() != Some(&pending_target)
@@ -2232,6 +2263,25 @@ impl DesktopView {
                 ))
             })
             .child(draft.clone())
+            .when(self.commit_no_verify, |composer| {
+                composer.child(
+                    skipped_checks_notice().child(
+                        text_button(
+                            "restore-commit-checks",
+                            tr("恢复检查", "Enable checks"),
+                            false,
+                        )
+                        .h(px(20.))
+                        .px(px(6.))
+                        .text_size(px(11.))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.commit_no_verify = false;
+                            view.save_preferences();
+                            cx.notify();
+                        })),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -3608,14 +3658,11 @@ impl DesktopView {
                 "co-no-verify",
                 if no_verify {
                     tr(
-                        "✓ 跳过 Git Hooks (--no-verify)",
-                        "✓ Skip Git Hooks (--no-verify)",
+                        "✓ 跳过提交检查 (--no-verify)",
+                        "✓ Skip checks (--no-verify)",
                     )
                 } else {
-                    tr(
-                        "跳过 Git Hooks (--no-verify)",
-                        "Skip Git Hooks (--no-verify)",
-                    )
+                    tr("跳过提交检查 (--no-verify)", "Skip checks (--no-verify)")
                 },
                 None,
                 cx,

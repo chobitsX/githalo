@@ -823,6 +823,20 @@ pub(crate) fn read_command(root: &Path) -> Command {
     command
 }
 
+/// Git 2.53 can abort while initializing `merge-file --object-id` with
+/// --git-dir. Allow discovery only within this already verified worktree.
+pub(crate) fn merge_file_command(root: &Path) -> Command {
+    let mut command = git_command(root);
+    if let Some(parent) = root.parent() {
+        command.env(
+            "GIT_CEILING_DIRECTORIES",
+            crate::platform::git_path_for(root, parent),
+        );
+    }
+    command.arg("merge-file");
+    command
+}
+
 fn read_remote_command(root: &Path, remote: &OsStr) -> Result<Command, String> {
     let mut command = remote_git_command(root, remote)?;
     command.arg("--git-dir=.git");

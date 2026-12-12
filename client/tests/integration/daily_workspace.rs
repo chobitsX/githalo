@@ -158,6 +158,55 @@ impl Case {
 }
 
 #[test]
+fn a_slow_rejected_hook_does_not_block_switching_or_report_success_in_another_worktree() {
+    let mut c = Case::new();
+    let (a, path) = c.add("A");
+    let (b, _) = c.add("B");
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    fs::write(path.join("lint.js"), "debugger;\n").unwrap();
+    git(&path, &["add", "lint.js"]);
+    let hooks = path.join(".git/hooks");
+    fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    fs::write(
+        &hook,
+        "#!/bin/sh\ntouch .git/checking\ni=0\nwhile [ ! -f .git/release-check ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\necho lint-rejected >&2\nexit 1\n",
+    ).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    c.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    c.wait(|w| !w.daily.changes_loading && w.daily.changes.is_some());
+    c.action(DailyAction::QuickCommit {
+        snapshot: c.ws.daily.changes.clone().unwrap(),
+        scope: CommitScope::AllStaged,
+        message: "pending lint".into(),
+        options: CommitOptions::default(),
+    });
+    c.wait(|w| path.join(".git/checking").exists() || !w.writing(a));
+    assert!(c.ws.writing(a));
+    c.ws.dispatch(Action::Select(b));
+    c.wait(|w| w.daily.changes.as_ref().is_some_and(|s| s.worktree.id == b));
+    assert!(c.ws.writing(a));
+    fs::write(path.join(".git/release-check"), "").unwrap();
+    c.wait(|w| !w.writing(a));
+    assert!(c.ws.last_commit.is_none());
+    assert!(c.ws.daily.error.is_none());
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&path, &["diff", "--cached", "--name-only"]), "lint.js");
+    c.ws.dispatch(Action::Select(a));
+    assert!(
+        c.ws.daily
+            .error
+            .as_deref()
+            .is_some_and(|s| s.contains("lint-rejected"))
+    );
+}
+
+#[test]
 fn chosen_unstaged_hunk_commits_only_to_its_reviewed_worktree() {
     let mut c = Case::new();
     let (a, pa) = c.add("A");
