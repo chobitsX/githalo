@@ -1265,13 +1265,8 @@ impl DesktopView {
         file_count: usize,
         patch_open: bool,
     ) -> Div {
-        let file_count_label = (!self.workspace.changes_loading).then(|| {
-            if is_zh() {
-                format!("{file_count} 个文件")
-            } else {
-                format!("{file_count} files")
-            }
-        });
+        let file_count_label = (!self.workspace.changes_loading)
+            .then(|| super::daily::commit_file_count_suffix(file_count));
         div()
             .h(rems(1.9375))
             .px(px(12.))
@@ -2670,16 +2665,7 @@ impl DesktopView {
         // history::containing_refs sorts by kind, with tags after all branches.
         let branch_count = refs.partition_point(|r| r.kind != CommitRefKind::Tag);
         let tag_count = refs.len() - branch_count;
-        let summary_label = match (branch_count, tag_count) {
-            (b, 0) if is_zh() => format!("所属分支 ({b})"),
-            (1, 0) => "In 1 branch".to_owned(),
-            (b, 0) => format!("In {b} branches"),
-            (0, t) if is_zh() => format!("所属标签 ({t})"),
-            (0, 1) => "In 1 tag".to_owned(),
-            (0, t) => format!("In {t} tags"),
-            (b, t) if is_zh() => format!("所属分支 ({b}) · 标签 ({t})"),
-            (b, t) => format!("In {b} branches · {t} tags"),
-        };
+        let summary_label = containing_refs_summary(branch_count, tag_count, is_zh());
 
         let expanded = self.commit_refs_expanded;
         Some(
@@ -3927,6 +3913,23 @@ fn ref_pill_compact(reference: &CommitRef) -> Div {
         )
         .max_w(px(170.))
         .truncate(),
+    }
+}
+
+fn containing_refs_summary(branches: usize, tags: usize, zh: bool) -> String {
+    if zh {
+        return match (branches, tags) {
+            (b, 0) => format!("所属分支 ({b})"),
+            (0, t) => format!("所属标签 ({t})"),
+            (b, t) => format!("所属分支 ({b}) · 标签 ({t})"),
+        };
+    }
+    let branch_unit = if branches == 1 { "branch" } else { "branches" };
+    let tag_unit = if tags == 1 { "tag" } else { "tags" };
+    match (branches, tags) {
+        (b, 0) => format!("In {b} {branch_unit}"),
+        (0, t) => format!("In {t} {tag_unit}"),
+        (b, t) => format!("In {b} {branch_unit} · {t} {tag_unit}"),
     }
 }
 
@@ -8739,6 +8742,26 @@ mod tests {
         assert_eq!(drag.split_at(px(467.), px(16.)), Some(542));
         assert_eq!(drag.split_at(px(0.), px(16.)), Some(122));
         assert_eq!(drag.split_at(px(900.), px(16.)), Some(858));
+    }
+
+    #[test]
+    fn containing_refs_summary_pluralizes_each_kind_independently() {
+        for (branches, tags, expected) in [
+            (1, 0, "In 1 branch"),
+            (2, 0, "In 2 branches"),
+            (0, 1, "In 1 tag"),
+            (0, 2, "In 2 tags"),
+            (1, 1, "In 1 branch · 1 tag"),
+            (1, 2, "In 1 branch · 2 tags"),
+            (303, 1, "In 303 branches · 1 tag"),
+            (2, 2, "In 2 branches · 2 tags"),
+        ] {
+            assert_eq!(containing_refs_summary(branches, tags, false), expected);
+        }
+        assert_eq!(
+            containing_refs_summary(1, 1, true),
+            "所属分支 (1) · 标签 (1)"
+        );
     }
 
     #[test]

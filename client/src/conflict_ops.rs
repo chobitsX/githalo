@@ -15,6 +15,7 @@ use crate::{
         self, WorktreeIdentity, checked, failure, is_oid, line_content, object_id, os_string, run,
         worktree_identity,
     },
+    i18n::tr,
     staging::{ChangeKind, ChangesHead, DiffSide, FileChange},
     worktree::WorktreeTarget,
 };
@@ -666,33 +667,37 @@ impl Checkout {
             || self.identity.git_dir.join("rebase-apply").is_dir()
         {
             (
-                "Rebase 冲突".into(),
-                "目标基底（Onto / Stage 2）".into(),
-                "正在重放的提交（Replaying / Stage 3）".into(),
+                tr("Rebase 冲突", "Rebase Conflict").into(),
+                tr("目标基底（Onto / Stage 2）", "Onto (Stage 2)").into(),
+                tr(
+                    "正在重放的提交（Replaying / Stage 3）",
+                    "Replaying (Stage 3)",
+                )
+                .into(),
             )
         } else if self.pseudo_ref_exists("MERGE_HEAD") {
             (
-                "合并冲突".into(),
-                "本地当前分支（Yours）".into(),
-                "待合并分支（Theirs）".into(),
+                tr("合并冲突", "Merge Conflict").into(),
+                tr("本地当前分支（Yours）", "Current branch (Yours)").into(),
+                tr("待合并分支（Theirs）", "Incoming branch (Theirs)").into(),
             )
         } else if self.pseudo_ref_exists("CHERRY_PICK_HEAD") {
             (
-                "Cherry-pick 冲突".into(),
-                "本地当前分支（Yours）".into(),
-                "所选提交（Theirs）".into(),
+                tr("Cherry-pick 冲突", "Cherry-pick Conflict").into(),
+                tr("本地当前分支（Yours）", "Current branch (Yours)").into(),
+                tr("所选提交（Theirs）", "Selected commit (Theirs)").into(),
             )
         } else if self.pseudo_ref_exists("REVERT_HEAD") {
             (
-                "Revert 冲突".into(),
-                "本地当前分支（Yours）".into(),
-                "反向变更（Theirs）".into(),
+                tr("Revert 冲突", "Revert Conflict").into(),
+                tr("本地当前分支（Yours）", "Current branch (Yours)").into(),
+                tr("反向变更（Theirs）", "Reversed changes (Theirs)").into(),
             )
         } else {
             (
-                "冲突解决".into(),
-                "本地版本（Yours）".into(),
-                "传入版本（Theirs）".into(),
+                tr("冲突解决", "Resolve Conflict").into(),
+                tr("本地版本（Yours）", "Current version (Yours)").into(),
+                tr("传入版本（Theirs）", "Incoming version (Theirs)").into(),
             )
         }
     }

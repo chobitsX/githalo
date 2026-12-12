@@ -5116,7 +5116,7 @@ fn tri_check_indicator(state: CheckState) -> Div {
         .child(glyph)
 }
 
-fn commit_file_count_suffix(n: usize) -> String {
+pub(super) fn commit_file_count_suffix(n: usize) -> String {
     if is_zh() {
         format!("{n} 个文件")
     } else if n == 1 {

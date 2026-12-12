@@ -1,4 +1,5 @@
-#![cfg_attr(windows, windows_subsystem = "windows")]
+// Let the test harness and its Git subprocesses share the runner's console.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod ui;
 
