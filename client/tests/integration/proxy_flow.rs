@@ -61,7 +61,17 @@ impl MockHttpListener {
                         let _ = stream.set_nonblocking(false);
                         let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
                         let mut buf = [0u8; 2048];
-                        if let Ok(n) = stream.read(&mut buf)
+                        // An interrupted read is not an empty request. In
+                        // particular, don't send a 502 before recording it.
+                        let read = loop {
+                            match stream.read(&mut buf) {
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue;
+                                }
+                                result => break result,
+                            }
+                        };
+                        if let Ok(n) = read
                             && n > 0
                         {
                             let raw = String::from_utf8_lossy(&buf[..n]);
@@ -74,6 +84,7 @@ impl MockHttpListener {
                         );
                         let _ = stream.flush();
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(10));
                     }
