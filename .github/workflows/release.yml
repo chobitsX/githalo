@@ -72,6 +72,31 @@ jobs:
           path: ${{ runner.temp }}/githalo-windows/*
           if-no-files-found: error
 
+  build-ubuntu-amd64:
+    name: Build Ubuntu (amd64)
+    runs-on: ubuntu-24.04
+    outputs:
+      packaged: ${{ steps.package.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - name: Build and verify Ubuntu package
+        id: package
+        # A manual rebuild of a historical tag may predate Linux packaging.
+        if: github.event_name != 'workflow_dispatch' || hashFiles('client/linux/package.sh') != ''
+        uses: ./.github/actions/ubuntu-deb
+        with:
+          release-ref: ${{ env.RELEASE_REF }}
+      - uses: actions/upload-artifact@v4
+        if: steps.package.outcome == 'success'
+        with:
+          name: release-ubuntu-amd64
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/githalo-linux/*.deb
+            ${{ runner.temp }}/githalo-linux/*.deb.sha256
+
   build-macos:
     name: Build macOS (${{ matrix.label }})
     runs-on: macos-latest
@@ -303,7 +328,7 @@ jobs:
 
   publish:
     name: Publish verified release assets
-    needs: [build-macos, build-windows-x64]
+    needs: [build-macos, build-windows-x64, build-ubuntu-amd64]
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
     runs-on: ubuntu-latest
     permissions:
@@ -320,12 +345,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          HAS_UBUNTU: ${{ needs.build-ubuntu-amd64.outputs.packaged }}
           HAS_WINDOWS: ${{ needs.build-windows-x64.outputs.packaged }}
           HAS_WINDOWS_INSTALLER: ${{ needs.build-windows-x64.outputs.installer }}
         run: |
           set -euo pipefail
           version="${RELEASE_REF#v}"
           packages=("GitHalo-$version-macos-arm64.dmg" "GitHalo-$version-macos-x86_64.dmg")
+          if [[ "$HAS_UBUNTU" == true ]]; then
+            packages+=("GitHalo-$version-linux-amd64.deb")
+          fi
           if [[ "$HAS_WINDOWS" == true ]]; then
             packages+=("GitHalo-$version-windows-x86_64.zip")
           fi

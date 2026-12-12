@@ -2561,17 +2561,24 @@ fn open_in_terminal(dir: &Path) -> Result<(), String> {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let candidates: [(&str, &[&str]); 5] = [
-            ("x-terminal-emulator", &["--working-directory"]),
-            ("gnome-terminal", &["--working-directory"]),
-            ("konsole", &["--workdir"]),
-            ("alacritty", &["--working-directory"]),
-            ("kitty", &["--directory"]),
+        use std::ffi::{OsStr, OsString};
+
+        let dir = dir.as_os_str();
+        let mut xdg_dir = OsString::from("--dir=");
+        xdg_dir.push(dir);
+        let working_dir = &[OsStr::new("--working-directory"), dir];
+        let candidates: [(&str, &[&OsStr]); 7] = [
+            ("xdg-terminal-exec", &[&xdg_dir]),
+            ("ptyxis", working_dir),
+            ("x-terminal-emulator", working_dir),
+            ("gnome-terminal", working_dir),
+            ("konsole", &[OsStr::new("--workdir"), dir]),
+            ("alacritty", working_dir),
+            ("kitty", &[OsStr::new("--directory"), dir]),
         ];
         for (bin, args) in candidates {
             if Command::new(bin)
                 .args(args)
-                .arg(dir)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())

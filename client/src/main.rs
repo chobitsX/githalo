@@ -47,6 +47,8 @@ fn main() {
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(size(px(1320.), px(810.)), cx)),
                 window_min_size: Some(size(px(740.), px(460.))),
+                #[cfg(target_os = "linux")]
+                app_id: Some("dev.githalo.app".into()),
                 titlebar: Some(TitlebarOptions {
                     title: Some("GitHalo".into()),
                     appears_transparent: cfg!(target_os = "macos"),

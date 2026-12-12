@@ -463,6 +463,10 @@ pub(super) enum Icon {
     Tag,
     Target,
     Upload,
+    #[cfg(target_os = "linux")]
+    WindowMaximize,
+    #[cfg(target_os = "linux")]
+    WindowRestore,
 }
 
 pub(super) fn icon(kind: Icon, color: u32) -> impl IntoElement {
@@ -666,6 +670,23 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                 Icon::Minus => {
                     draw(&[(3., 8.), (13., 8.)]);
                     &[][..]
+                }
+                #[cfg(target_os = "linux")]
+                Icon::WindowMaximize => {
+                    draw(&[
+                        (3.5, 3.5),
+                        (12.5, 3.5),
+                        (12.5, 12.5),
+                        (3.5, 12.5),
+                        (3.5, 3.),
+                    ]);
+                    &[]
+                }
+                #[cfg(target_os = "linux")]
+                Icon::WindowRestore => {
+                    draw(&[(3., 5.5), (10.5, 5.5), (10.5, 13.), (3., 13.), (3., 5.)]);
+                    draw(&[(5.5, 4.), (5.5, 3.), (13., 3.), (13., 10.5), (12., 10.5)]);
+                    &[]
                 }
                 Icon::PanelBottom => {
                     draw(&[

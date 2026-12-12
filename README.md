@@ -19,6 +19,7 @@
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache-2.0 License" />
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-1f6feb?logo=apple" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/Windows-x64%20%26%20WSL2-0078d4?logo=windows" alt="Windows x64 & WSL2" />
+  <img src="https://img.shields.io/badge/Ubuntu-amd64-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu amd64" />
   <img src="https://img.shields.io/badge/Tests-330%2B%20Passing-brightgreen" alt="330+ Tests Passing" />
 </p>
 
@@ -55,7 +56,7 @@ Modern developers rarely work on a single repository. Between microservices, fro
 | **Multi-Commit Net Diff & Batch Ops** | **Full (Batch CLI)** | Full | Limited | Full | None |
 | **Native Git CLI & Per-Repo Git Binary** | **100% Native + Per-Repo** | Native | libgit2 | Native | Native |
 | **Windows WSL2 Native Git Routing** | **Built-in (`wsl.exe` Auto)** | Partial | Slow / Limited | Limited | Limited |
-| **Cross-Platform Native** | **macOS (Apple Silicon & Intel) & Windows x64 + WSL2** | JVM | Electron | Native / C++ | Electron |
+| **Cross-Platform Native** | **macOS (Apple Silicon & Intel), Windows x64 + WSL2, Ubuntu amd64** | JVM | Electron | Native / C++ | Electron |
 | **Bilingual UI (English & Chinese)** | **Built-in** | Plugin | English | English | English |
 
 ---
@@ -230,6 +231,29 @@ To build a portable ZIP locally, run `.\client\windows\package.ps1` in an x64 Vi
 
 To build both formats, install Inno Setup 7.1.1 and run `.\client\windows\package.ps1 -Installer -IsccPath 'C:\path\to\ISCC.exe'`. To package an existing ZIP without rebuilding Rust, use `.\client\windows\installer.ps1 -ArchivePath 'C:\path\to\GitHalo-<version>-windows-x86_64.zip' -IsccPath 'C:\path\to\ISCC.exe'`. Both formats include the required C++ runtime DLLs and a SHA-256 file. Windows packages currently have no Authenticode signature; Windows may display an unknown-publisher warning.
 
+### Ubuntu amd64
+
+Download `GitHalo-<version>-linux-amd64.deb` and its matching `.sha256` file from the [latest release](https://github.com/chobitsX/githalo/releases/latest) into a folder containing only this pair. The release workflow checks installation on Ubuntu 24.04 and 26.04 for x86-64. On a desktop with the dependencies installed, run the following commands in that folder.
+
+```bash
+sha256sum --check GitHalo-*-linux-amd64.deb.sha256 &&
+  sudo dpkg -i ./GitHalo-*-linux-amd64.deb
+```
+
+For a first install or missing dependencies, use APT to resolve them. If `_apt` cannot read a private Downloads folder, give it access to a temporary copy of the package. Your home directory permissions stay unchanged.
+
+```bash
+(
+  set -e
+  sha256sum --check GitHalo-*-linux-amd64.deb.sha256
+  package=$(mktemp --tmpdir=/tmp --suffix=.deb)
+  trap 'rm -f -- "$package"' EXIT
+  cp ./GitHalo-*-linux-amd64.deb "$package"
+  chmod 0644 "$package"
+  sudo apt install "$package"
+)
+```
+
 ### Build & Run from Source
 
 ```bash
@@ -266,13 +290,14 @@ Workspace registrations, group memberships, and fetch history are stored locally
 | --- | --- | --- |
 | **macOS (Apple Silicon)** | Verified | Full desktop & 330+ test regression suite verified on Apple Silicon |
 | **macOS (Intel x64)** | Prebuilt DMG | Dedicated signed & notarized `macos-x86_64.dmg` built via GPUI Metal backend |
-| **Linux (Wayland / X11)** | Experimental | Headless core verified in CI; `gpui_platform` Wayland/X11 enabled — PRs welcome |
+| **Ubuntu amd64** | Prebuilt DEB | [Installation instructions](#ubuntu-amd64) · Window controls tested in a virtual GNOME Wayland session |
+| **Other Linux distributions** | Experimental | Wayland / X11 builds from source |
 | **Windows (x64 & WSL2)** | Tested on Windows 11 | Native GPUI desktop client with WSL2 `wsl.exe` auto-routing and portable ZIP on GitHub Releases |
 
 **Upcoming Focus Areas:**
 - Custom themes & user-defined color schemes
 - Git Submodules & Git LFS management
-- Prebuilt binaries for Linux, plus Homebrew Cask distribution
+- Additional Linux package formats and Homebrew Cask distribution
 
 ---
 

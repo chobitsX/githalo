@@ -61,6 +61,26 @@ jobs:
         working-directory: client
         run: cargo build --release --locked
 
+  linux-desktop:
+    name: Linux Desktop (amd64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/ubuntu-deb
+        with:
+          preview: ${{ github.event_name == 'pull_request' && format('{0}.{1}', github.run_number, github.run_attempt) || '' }}
+      - name: Clippy (desktop)
+        working-directory: client
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - uses: actions/upload-artifact@v4
+        with:
+          name: GitHalo-Linux-amd64
+          if-no-files-found: error
+          path: ${{ runner.temp }}/githalo-linux/*
+      - name: Run full tests
+        working-directory: client
+        run: cargo test --locked -- --test-threads=4
+
   windows-desktop:
     name: Windows Desktop (x64)
     runs-on: windows-latest
