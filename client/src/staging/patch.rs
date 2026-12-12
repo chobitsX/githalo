@@ -1,3 +1,4 @@
+use crate::wsl::GitCommandExt as _;
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hasher},
@@ -67,7 +68,7 @@ pub(super) fn read_preview_with_limit(
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .git_spawn()
         .map_err(io_error)?;
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let (preview, output) = std::thread::scope(|scope| {

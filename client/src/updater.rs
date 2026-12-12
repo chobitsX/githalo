@@ -240,11 +240,11 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
         "-H",
     ];
     let extra = [header_ua, LATEST_RELEASE_API.to_owned()];
-    let attempts = build_proxy_attempts(detect_system_proxy_for_url(LATEST_RELEASE_API), 3);
+    let attempts = resolve_updater_proxy_attempts(LATEST_RELEASE_API, 3)?;
     let backoff = [Duration::from_millis(600), Duration::from_millis(1500)];
 
-    for (idx, proxy) in attempts.iter().enumerate() {
-        let output = run_curl_capture(&args, &extra, proxy.as_deref(), None, 2 * 1024 * 1024)
+    for (idx, attempt) in attempts.iter().enumerate() {
+        let output = run_curl_capture(&args, &extra, attempt, None, 2 * 1024 * 1024)
             .map_err(|e| format!("无法调用系统 curl 检查更新（{e}）"))?;
 
         if output.exit_code == Some(0) {
@@ -509,8 +509,7 @@ fn strip_ipv6_brackets(host: &str) -> &str {
         .unwrap_or(host)
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn extract_url_host(url: &str) -> Option<&str> {
+fn extract_url_host_any_platform(url: &str) -> Option<&str> {
     let rest = url.split_once("://").map_or(url, |(_, after)| after);
     let authority = rest.split(['/', '?', '#']).next()?.trim();
     if authority.is_empty() {
@@ -529,6 +528,11 @@ fn extract_url_host(url: &str) -> Option<&str> {
         .map_or(host_port, |(h, _)| h)
         .trim();
     (!host.is_empty()).then_some(host)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn extract_url_host(url: &str) -> Option<&str> {
+    extract_url_host_any_platform(url)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -692,6 +696,77 @@ fn detect_system_proxy_for_url(url: &str) -> Option<String> {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum UpdaterProxyAttempt {
+    SystemDefault,
+    Direct,
+    Custom {
+        url: String,
+        // None preserves the ambient bypass list for system-detected proxies.
+        // An empty application list explicitly disables inherited bypasses.
+        bypass: Option<String>,
+    },
+}
+
+fn resolve_updater_proxy_attempts(
+    url: &str,
+    max_attempts: usize,
+) -> Result<Vec<UpdaterProxyAttempt>, String> {
+    let policy = crate::proxy::global_updater_proxy()?;
+    Ok(resolve_updater_proxy_attempts_from(
+        policy,
+        url,
+        max_attempts,
+    ))
+}
+
+fn resolve_updater_proxy_attempts_from(
+    global_proxy: Option<crate::proxy::EffectiveProxyPolicy>,
+    url: &str,
+    max_attempts: usize,
+) -> Vec<UpdaterProxyAttempt> {
+    if max_attempts == 0 {
+        return Vec::new();
+    }
+    match global_proxy {
+        Some(crate::proxy::EffectiveProxyPolicy::Direct) => {
+            vec![UpdaterProxyAttempt::Direct; max_attempts]
+        }
+        Some(crate::proxy::EffectiveProxyPolicy::Custom {
+            url: proxy_url,
+            no_proxy,
+        }) => {
+            if let (Some(bypass), Some(host)) =
+                (no_proxy.as_deref(), extract_url_host_any_platform(url))
+                && crate::proxy::no_proxy_matches_host(bypass, host)
+            {
+                return vec![UpdaterProxyAttempt::Direct; max_attempts];
+            }
+            let attempt = UpdaterProxyAttempt::Custom {
+                url: proxy_url,
+                bypass: Some(no_proxy.unwrap_or_default()),
+            };
+            let mut attempts = vec![attempt; max_attempts.saturating_sub(1).max(1)];
+            if max_attempts > 1 {
+                attempts.push(UpdaterProxyAttempt::SystemDefault);
+            }
+            attempts
+        }
+        Some(crate::proxy::EffectiveProxyPolicy::SystemDefault) | None => {
+            build_proxy_attempts(detect_system_proxy_for_url(url), max_attempts)
+                .into_iter()
+                .map(|opt| match opt {
+                    Some(proxy_url) => UpdaterProxyAttempt::Custom {
+                        url: proxy_url,
+                        bypass: None,
+                    },
+                    None => UpdaterProxyAttempt::SystemDefault,
+                })
+                .collect()
+        }
+    }
+}
+
 fn build_proxy_attempts(
     detected_proxy: Option<String>,
     max_attempts: usize,
@@ -760,7 +835,8 @@ fn is_retryable_curl_failure(exit_code: Option<i32>, stderr: &str) -> bool {
 }
 
 fn summarize_curl_error(exit_code: Option<i32>, stderr: &str) -> String {
-    let compact = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+    let redacted = crate::git::redact_urls_in_text(stderr);
+    let compact = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = compact.to_ascii_lowercase();
 
     let hint = if lower.contains("ssl_error_syscall") || exit_code == Some(35) {
@@ -823,10 +899,41 @@ fn sleep_with_cancel(delay: Duration, cancel: Option<&Arc<AtomicBool>>) -> bool 
     !flag.load(AtomicOrdering::Relaxed)
 }
 
-fn apply_proxy_env(cmd: &mut Command, proxy: Option<&str>) {
-    if let Some(proxy_url) = proxy {
-        cmd.env("HTTPS_PROXY", proxy_url)
-            .env("https_proxy", proxy_url);
+fn apply_proxy_env(cmd: &mut Command, attempt: &UpdaterProxyAttempt) {
+    match attempt {
+        UpdaterProxyAttempt::SystemDefault => {}
+        UpdaterProxyAttempt::Direct => {
+            for key in [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                cmd.env_remove(key);
+            }
+            cmd.env("NO_PROXY", "*")
+                .env("no_proxy", "*")
+                .args(["--noproxy", "*"]);
+        }
+        UpdaterProxyAttempt::Custom { url, bypass } => {
+            for key in [
+                "HTTP_PROXY",
+                "http_proxy",
+                "HTTPS_PROXY",
+                "https_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                cmd.env(key, url);
+            }
+            if let Some(bypass) = bypass {
+                cmd.env("no_proxy", bypass)
+                    .env("NO_PROXY", bypass)
+                    .args(["--noproxy", bypass]);
+            }
+        }
     }
 }
 
@@ -839,7 +946,7 @@ struct CurlOutput {
 fn run_curl_capture(
     args: &[&str],
     extra_args: &[String],
-    proxy: Option<&str>,
+    attempt: &UpdaterProxyAttempt,
     cancel: Option<&Arc<AtomicBool>>,
     max_stdout_bytes: usize,
 ) -> Result<CurlOutput, String> {
@@ -852,7 +959,7 @@ fn run_curl_capture(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    apply_proxy_env(&mut cmd, proxy);
+    apply_proxy_env(&mut cmd, attempt);
 
     let mut child = cmd.spawn().map_err(|e| format!("{e}"))?;
     let stdout_pipe = child.stdout.take();
@@ -932,16 +1039,15 @@ fn fetch_expected_sha256(url: &str, cancel: &Arc<AtomicBool>) -> Result<String, 
         "25",
     ];
     let extra = [url.to_owned()];
-    let attempts = build_proxy_attempts(detect_system_proxy_for_url(url), 3);
+    let attempts = resolve_updater_proxy_attempts(url, 3)?;
     let backoff = [Duration::from_millis(800), Duration::from_millis(1600)];
 
-    for (idx, proxy) in attempts.iter().enumerate() {
-        let output =
-            match run_curl_capture(&args, &extra, proxy.as_deref(), Some(cancel), 64 * 1024) {
-                Ok(out) => out,
-                Err(err) if err == "已取消下载" => return Err(err),
-                Err(err) => return Err(format!("无法下载校验文件（{err}）")),
-            };
+    for (idx, attempt) in attempts.iter().enumerate() {
+        let output = match run_curl_capture(&args, &extra, attempt, Some(cancel), 64 * 1024) {
+            Ok(out) => out,
+            Err(err) if err == "已取消下载" => return Err(err),
+            Err(err) => return Err(format!("无法下载校验文件（{err}）")),
+        };
 
         if output.exit_code == Some(0) {
             let text = String::from_utf8_lossy(&output.stdout);
@@ -991,7 +1097,7 @@ fn download_file_once(
     url: &str,
     dest: &Path,
     expected_total: Option<u64>,
-    proxy: Option<&str>,
+    attempt: &UpdaterProxyAttempt,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<(), DownloadAttemptError> {
@@ -1016,7 +1122,7 @@ fn download_file_once(
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(Stdio::piped());
-    apply_proxy_env(&mut cmd, proxy);
+    apply_proxy_env(&mut cmd, attempt);
 
     let mut child = cmd
         .spawn()
@@ -1100,24 +1206,17 @@ fn download_file_with_progress(
     cancel: &Arc<AtomicBool>,
     on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<(), String> {
-    let attempts = build_proxy_attempts(detect_system_proxy_for_url(url), 3);
+    let attempts = resolve_updater_proxy_attempts(url, 3)?;
     let backoff = [Duration::from_millis(1000), Duration::from_millis(2000)];
 
-    for (idx, proxy) in attempts.iter().enumerate() {
+    for (idx, attempt) in attempts.iter().enumerate() {
         if cancel.load(AtomicOrdering::Relaxed) {
             let _ = fs::remove_file(dest);
             return Err("已取消下载".into());
         }
         let _ = fs::remove_file(dest);
 
-        match download_file_once(
-            url,
-            dest,
-            expected_total,
-            proxy.as_deref(),
-            cancel,
-            on_progress,
-        ) {
+        match download_file_once(url, dest, expected_total, attempt, cancel, on_progress) {
             Ok(()) => return Ok(()),
             Err(DownloadAttemptError::Cancelled) => return Err("已取消下载".into()),
             Err(DownloadAttemptError::Startup(msg)) => return Err(msg),
@@ -1656,6 +1755,8 @@ fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, St
         let mut fallback_dmg: Option<(String, String, Option<u64>)> = None;
         let mut sha_map: Vec<(String, String)> = Vec::new();
         let windows_archive = format!("githalo-{version}-windows-{arch}.zip");
+        let windows_installer = format!("githalo-{version}-windows-{arch}-setup.exe");
+        let mut windows_packages = Vec::new();
         for asset in assets {
             let Some(aname) = asset.get("name").and_then(JsonValue::as_str) else {
                 continue;
@@ -1668,10 +1769,11 @@ fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, St
             };
             let size = asset.get("size").and_then(JsonValue::as_u64);
             let lower = aname.to_ascii_lowercase();
-            if os == "windows" && matches!(arch, "x86_64" | "aarch64") && lower == windows_archive {
-                asset_name = Some(aname.to_owned());
-                asset_url = Some(url.to_owned());
-                asset_size = size;
+            if os == "windows"
+                && matches!(arch, "x86_64" | "aarch64")
+                && (lower == windows_archive || lower == windows_installer)
+            {
+                windows_packages.push((aname.to_owned(), url.to_owned(), size));
             } else if os == "macos" && lower.ends_with(".dmg") {
                 let is_arm64_dmg = lower.contains("arm64") || lower.contains("aarch64");
                 let is_x86_64_dmg =
@@ -1690,6 +1792,23 @@ fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, St
                 }
             } else if lower.ends_with(".sha256") {
                 sha_map.push((lower, url.to_owned()));
+            }
+        }
+        // Prefer the installer only when its own checksum is present. Older releases
+        // and releases with an incomplete installer pair can still use a verified ZIP.
+        if os == "windows" {
+            for expected in [&windows_installer, &windows_archive] {
+                if let Some((name, url, size)) = windows_packages.iter().find(|(name, _, _)| {
+                    name.eq_ignore_ascii_case(expected)
+                        && sha_map
+                            .iter()
+                            .any(|(sha, _)| sha == &format!("{expected}.sha256"))
+                }) {
+                    asset_name = Some(name.clone());
+                    asset_url = Some(url.clone());
+                    asset_size = *size;
+                    break;
+                }
             }
         }
         if asset_url.is_none()
@@ -1856,6 +1975,54 @@ mod tests {
         let old = json_with(&["GitHalo-0.8.0-windows-x86_64.zip", &checksum]);
         assert!(
             parse_release_for(&old, "windows", "x86_64")
+                .unwrap()
+                .asset_url
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn windows_update_prefers_verified_installer_and_falls_back_to_verified_zip() {
+        let setup = "GitHalo-0.9.0-windows-x86_64-setup.exe";
+        let zip = "GitHalo-0.9.0-windows-x86_64.zip";
+        let setup_sha = format!("{setup}.sha256");
+        let zip_sha = format!("{zip}.sha256");
+        let json_with = |names: &[&str]| {
+            let assets = names.iter().map(|name| format!(
+                r#"{{"name":"{name}","browser_download_url":"https://example.test/{name}"}}"#
+            )).collect::<Vec<_>>().join(",");
+            format!(r#"{{"tag_name":"v0.9.0","assets":[{assets}]}}"#)
+        };
+        for names in [
+            vec![setup, &setup_sha, zip, &zip_sha],
+            vec![&zip_sha, zip, &setup_sha, setup],
+        ] {
+            let chosen = parse_release_for(&json_with(&names), "windows", "x86_64").unwrap();
+            assert_eq!(chosen.asset_name.as_deref(), Some(setup));
+            assert!(chosen.sha256_url.unwrap().ends_with(&setup_sha));
+        }
+        let incomplete = json_with(&[setup, zip, &zip_sha]);
+        assert_eq!(
+            parse_release_for(&incomplete, "windows", "x86_64")
+                .unwrap()
+                .asset_name
+                .as_deref(),
+            Some(zip)
+        );
+        for names in [
+            vec![setup, &zip_sha],
+            vec!["GitHalo-0.9.0-windows-aarch64-setup.exe", &setup_sha],
+            vec!["GitHalo-0.8.0-windows-x86_64-setup.exe", &setup_sha],
+        ] {
+            assert!(
+                parse_release_for(&json_with(&names), "windows", "x86_64")
+                    .unwrap()
+                    .asset_url
+                    .is_none()
+            );
+        }
+        assert!(
+            parse_release_for(&json_with(&[setup, &setup_sha]), "linux", "x86_64")
                 .unwrap()
                 .asset_url
                 .is_none()
@@ -2163,5 +2330,83 @@ mod tests {
             vec![Some("socks5h://127.0.0.1:1080".into())]
         );
         assert!(build_proxy_attempts(Some("http://p:1".into()), 0).is_empty());
+    }
+
+    #[test]
+    fn resolve_updater_proxy_attempts_respects_direct_custom_no_proxy_and_fallback() {
+        use crate::proxy::EffectiveProxyPolicy;
+
+        assert_eq!(
+            resolve_updater_proxy_attempts_from(
+                Some(EffectiveProxyPolicy::Direct),
+                "https://api.github.com/repos/chobitsX/githalo/releases/latest",
+                3
+            ),
+            vec![
+                UpdaterProxyAttempt::Direct,
+                UpdaterProxyAttempt::Direct,
+                UpdaterProxyAttempt::Direct,
+            ]
+        );
+
+        let custom = EffectiveProxyPolicy::Custom {
+            url: "http://127.0.0.1:7890".into(),
+            no_proxy: Some("localhost,.github.com".into()),
+        };
+        // 命中 no_proxy 时直接走 Direct，不再走自定义代理
+        assert_eq!(
+            resolve_updater_proxy_attempts_from(
+                Some(custom.clone()),
+                "https://api.github.com/repos/chobitsX/githalo/releases/latest",
+                2
+            ),
+            vec![UpdaterProxyAttempt::Direct, UpdaterProxyAttempt::Direct]
+        );
+        // 未命中 no_proxy 时先尝试自定义代理，末次自动回退系统默认
+        assert_eq!(
+            resolve_updater_proxy_attempts_from(
+                Some(custom),
+                "https://release-assets.githubusercontent.com/file.dmg",
+                3
+            ),
+            vec![
+                UpdaterProxyAttempt::Custom {
+                    url: "http://127.0.0.1:7890".into(),
+                    bypass: Some("localhost,.github.com".into()),
+                },
+                UpdaterProxyAttempt::Custom {
+                    url: "http://127.0.0.1:7890".into(),
+                    bypass: Some("localhost,.github.com".into()),
+                },
+                UpdaterProxyAttempt::SystemDefault,
+            ]
+        );
+    }
+
+    #[test]
+    fn custom_update_proxy_replaces_inherited_no_proxy() {
+        let attempts = resolve_updater_proxy_attempts_from(
+            Some(crate::proxy::EffectiveProxyPolicy::Custom {
+                url: "http://127.0.0.1:7890".to_owned(),
+                no_proxy: None,
+            }),
+            LATEST_RELEASE_API,
+            3,
+        );
+        let mut command = Command::new("curl");
+        command.env("NO_PROXY", "*").env("no_proxy", "*");
+        apply_proxy_env(&mut command, &attempts[0]);
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["--noproxy", ""]);
+        for variable in ["NO_PROXY", "no_proxy"] {
+            let variable = std::ffi::OsStr::new(variable);
+            assert!(command.get_envs().any(|(key, value)| {
+                let matches = if cfg!(windows) {
+                    key.eq_ignore_ascii_case(variable)
+                } else {
+                    key == variable
+                };
+                matches && value.is_some_and(|value| value.is_empty())
+            }));
+        }
     }
 }

@@ -1,3 +1,6 @@
+mod group_status;
+
+use group_status::{BadgeKind, Detail, GroupSummary, Inspection};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
@@ -5,21 +8,24 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use githalo::i18n::{is_zh, tr};
-use githalo::staging::ChangeKind;
 use githalo::workspace::{
     Action, DailyAction, FileGitStatus, GroupId, GroupView, Panel, RepoRow, format_fetch_time,
 };
 use githalo::worktree::WorktreeId;
 use gpui::{
-    AnyElement, Context, Div, ExternalDragPayload, ExternalPaths, FileDragPaths, FontWeight,
-    MouseButton, Pixels, Render, Role, Window, div, prelude::*, px, rems, rgb, transparent_black,
+    AnyElement, Context, Div, ExternalDragPayload, ExternalPaths, FileDragPaths, Focusable,
+    FontWeight, MouseButton, Pixels, Render, Role, Window, div, prelude::*, px, rems, rgb,
+    transparent_black,
 };
 
-use super::DesktopView;
 use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
 use super::file_viewer::{ProjectEntryFormKind, ProjectEntryMenuTarget};
 use super::overlay::{MenuKind, PathOperation};
+use super::{Confirm, DesktopView, PaletteDown, PaletteUp};
+
+// Fits four single-digit badges with either set of tab labels at the default scale.
+pub(super) const DEFAULT_SIDEBAR_MIN_WIDTH: f32 = 336.0;
 
 const DEFAULT_NESTED_VISIBLE_LIMIT: usize = 10;
 const AUTO_DIVERGED_NESTED_CAP: usize = 20;
@@ -96,19 +102,19 @@ pub(super) enum RepoFilterMode {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SidebarRow {
+enum SidebarRow {
     GroupHeader {
         group_id: Option<GroupId>,
         group_index: usize,
         visible_member_count: usize,
         total_member_count: usize,
         filtering: bool,
-        changed: usize,
-        uncertain: usize,
+        summary: GroupSummary,
         expanded: bool,
         has_members: bool,
     },
     Repo {
+        detail: Option<Detail>,
         id: WorktreeId,
         group: Option<GroupId>,
         nested_parent: Option<WorktreeId>,
@@ -145,6 +151,7 @@ pub(super) enum SidebarRow {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SidebarCacheKey {
+    inspection: Option<Inspection>,
     board_version: u64,
     selected: Option<WorktreeId>,
     preferred_group: Option<Option<GroupId>>,
@@ -165,7 +172,8 @@ struct ProjectTreeFilterCache {
 #[derive(Default)]
 pub(super) struct SidebarBoardCache {
     key: Option<SidebarCacheKey>,
-    pub(super) rows: Vec<SidebarRow>,
+    rows: Vec<SidebarRow>,
+    inspection: Option<Inspection>,
     pub(super) total_repos: usize,
     pub(super) top_level_repos: usize,
     pub(super) nested_repos: usize,
@@ -178,6 +186,54 @@ pub(super) struct SidebarBoardCache {
     pub(super) filtered_empty: bool,
     pub(super) has_query: bool,
     project_tree_cache: RefCell<ProjectTreeFilterCache>,
+    search: RepoSearch,
+}
+
+// Keep the keyboard cursor independent of the active worktree. Header rows,
+// container-only parents and pagination controls are not actionable matches.
+#[derive(Default)]
+struct RepoSearch {
+    hits: Vec<(usize, WorktreeId, Option<GroupId>)>,
+    cursor: usize,
+}
+
+impl RepoSearch {
+    fn rebuild(&mut self, rows: &[SidebarRow], reset: bool) {
+        let previous = self.current();
+        self.hits.clear();
+        self.cursor = 0;
+        for (ix, row) in rows.iter().enumerate() {
+            if let SidebarRow::Repo {
+                id,
+                group,
+                matched_self: true,
+                ..
+            } = *row
+            {
+                if !reset && previous.is_some_and(|(_, old, g)| old == id && g == group) {
+                    self.cursor = self.hits.len();
+                }
+                self.hits.push((ix, id, group));
+            }
+        }
+    }
+
+    fn current(&self) -> Option<(usize, WorktreeId, Option<GroupId>)> {
+        self.hits.get(self.cursor).copied()
+    }
+
+    fn step(&mut self, down: bool) -> Option<usize> {
+        let n = self.hits.len();
+        if n == 0 {
+            return None;
+        }
+        self.cursor = if down {
+            (self.cursor + 1) % n
+        } else {
+            (self.cursor + n - 1) % n
+        };
+        Some(self.hits[self.cursor].0)
+    }
 }
 
 struct RepoFilter {
@@ -419,125 +475,74 @@ fn format_badge_count(count: usize) -> String {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+const TAB_BADGE_GAP: f32 = 2.5;
+const TAB_BADGE_DOT_WIDTH: f32 = 5.5;
+const TAB_BADGE_MAX_WIDTH: f32 = 25.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct TabLayoutMode {
-    compact: bool,
     tight: bool,
-    dot_only: bool,
-    allow_shrink: bool,
+    number_slot: Option<f32>,
 }
 
-fn pill_badge_extra_width(count: usize, compact: bool) -> f32 {
-    match count {
-        0 => 0.0,
-        1..=9 => {
-            if compact {
-                21.0
-            } else {
-                23.0
-            }
-        }
-        10..=99 => {
-            if compact {
-                26.0
-            } else {
-                29.0
-            }
-        }
-        _ => {
-            if compact {
-                32.0
-            } else {
-                35.0
-            }
-        }
+impl TabLayoutMode {
+    fn badge_slot_width(self) -> f32 {
+        self.number_slot.unwrap_or(TAB_BADGE_DOT_WIDTH)
+    }
+
+    fn fits_count(self, count: usize) -> bool {
+        self.number_slot
+            .is_some_and(|width| width >= numeric_badge_width(count))
     }
 }
 
-/// 按侧边栏宽度与实际徽标个数/位数划分五阶无断层布局模式，
-/// 在「完整胶囊（图2）」与「完整圆点（图1）」之间消除文字省略过渡带。
-fn sidebar_tab_layout_mode(
-    width_px: f32,
-    scale: f32,
-    zh: bool,
-    badge_counts: [usize; 4],
-) -> TabLayoutMode {
+fn numeric_badge_width(count: usize) -> f32 {
+    match count {
+        0..=9 => 14.0,
+        10..=99 => 19.0,
+        _ => TAB_BADGE_MAX_WIDTH,
+    }
+}
+
+fn sidebar_tab_layout_mode(width_px: f32, scale: f32, zh: bool) -> TabLayoutMode {
     let w = width_px / scale.max(0.5);
-    let active_badges = badge_counts.into_iter().filter(|&c| c > 0).count() as f32;
-    let base_regular = if zh { 172.0 } else { 186.0 };
-    let base_compact = if zh { 156.0 } else { 168.0 };
-
-    let pills_regular_extra: f32 = badge_counts
-        .iter()
-        .map(|&c| pill_badge_extra_width(c, false))
-        .sum();
-    let pills_compact_extra: f32 = badge_counts
-        .iter()
-        .map(|&c| pill_badge_extra_width(c, true))
-        .sum();
-
-    let pills_regular_need = 28.0 + base_regular + 52.0 + pills_regular_extra + 20.0;
-    let pills_compact_need = 28.0 + base_compact + 36.0 + pills_compact_extra + 18.0;
-    let dots_regular_need = 28.0 + base_regular + 52.0 + active_badges * 9.5 + 14.0;
-    let dots_compact_need = 28.0 + base_compact + 36.0 + active_badges * 8.5 + 12.0;
-
-    if w >= pills_regular_need {
-        TabLayoutMode {
-            compact: false,
-            tight: false,
-            dot_only: false,
-            allow_shrink: false,
-        }
-    } else if w >= pills_compact_need {
-        TabLayoutMode {
-            compact: true,
-            tight: false,
-            dot_only: false,
-            allow_shrink: false,
-        }
-    } else if w >= dots_regular_need {
-        TabLayoutMode {
-            compact: false,
-            tight: false,
-            dot_only: true,
-            allow_shrink: false,
-        }
-    } else if w >= dots_compact_need {
-        TabLayoutMode {
-            compact: true,
-            tight: false,
-            dot_only: true,
-            allow_shrink: false,
-        }
-    } else {
-        TabLayoutMode {
-            compact: true,
-            tight: true,
-            dot_only: true,
-            allow_shrink: true,
-        }
+    let labels = if zh { 156.0 } else { 168.0 };
+    let frame_and_labels = 28.0 + labels + 36.0;
+    // Reserve one equal slot for each tab, even when its count is zero.
+    let number_slot = (w - frame_and_labels - 18.0) / 4.0 - TAB_BADGE_GAP;
+    TabLayoutMode {
+        tight: w < frame_and_labels + 12.0 + 4.0 * 8.5,
+        number_slot: (number_slot >= 18.5).then_some(number_slot.min(TAB_BADGE_MAX_WIDTH)),
     }
 }
 
 fn tab_badge(
     count: usize,
     active: bool,
-    dot_only: bool,
-    compact: bool,
+    layout: TabLayoutMode,
+    scale: f32,
     style: TabBadgeStyle,
 ) -> Div {
-    if dot_only {
+    let slot = div()
+        .w(px(layout.badge_slot_width() * scale))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center();
+    if count == 0 {
+        return slot;
+    }
+
+    let badge = if !layout.fits_count(count) {
         div()
-            .w(px(5.5))
-            .h(px(5.5))
+            .size(px(TAB_BADGE_DOT_WIDTH * scale))
             .flex_shrink_0()
             .rounded(px(999.))
             .bg(rgb(style.dot))
     } else {
         div()
             .flex_shrink_0()
-            .min_w(rems(if compact { 0.85 } else { 0.95 }))
-            .px(px(if compact { 3.5 } else { 4.5 }))
+            .w(px(numeric_badge_width(count) * scale))
             .py(px(0.5))
             .rounded(px(999.))
             .bg(rgb(if active { style.active_bg } else { style.bg }))
@@ -549,13 +554,15 @@ fn tab_badge(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(rgb(style.fg))
             .child(format_badge_count(count))
-    }
+    };
+    slot.child(badge)
 }
 
 impl DesktopView {
     pub(super) fn sync_sidebar_board_cache(&mut self, cx: &Context<Self>) {
         let raw_query = self.repo_filter.read(cx).text().to_owned();
-        let next_key = SidebarCacheKey {
+        let mut next_key = SidebarCacheKey {
+            inspection: self.sidebar_board_cache.inspection,
             board_version: self.workspace.board_version,
             selected: self.workspace.selected,
             preferred_group: self.preferred_group,
@@ -572,6 +579,10 @@ impl DesktopView {
             prev.query != next_key.query || prev.filter_mode != next_key.filter_mode
         });
 
+        if filter_changed {
+            next_key.inspection = None;
+        }
+        let mut inspected_row = None;
         let total_repos = self.workspace.repos.len();
         let mut is_nested_child = vec![false; total_repos];
         for nested in self.workspace.nested.values() {
@@ -652,7 +663,11 @@ impl DesktopView {
 
         let visible_group = selected.and_then(|id| {
             let mut expanded = self.workspace.groups.iter().filter(|group| {
-                (filtering || group.expanded)
+                (filtering
+                    || group.expanded
+                    || next_key
+                        .inspection
+                        .is_some_and(|s| s.group == group.id && s.target == id))
                     && (group.members.contains(&id)
                         || group.members.iter().any(|member| {
                             self.workspace.nested.get(member).is_some_and(|n| {
@@ -703,31 +718,25 @@ impl DesktopView {
             }
             visible_group_count += 1;
 
-            let expanded = filtering || group.expanded;
-            let (changed, uncertain) =
-                visible_members
-                    .iter()
-                    .fold((0usize, 0usize), |(changed, uncertain), id| {
-                        if let Some(counts) = self.workspace.repo(*id).and_then(|repo| {
-                            repo.counts
-                                .filter(|_| repo.issue.is_none() && !repo.historical)
-                        }) {
-                            return (
-                                changed + usize::from(counts.behind > 0 || counts.ahead > 0),
-                                uncertain,
-                            );
-                        }
-                        (changed, uncertain + 1)
-                    });
-
+            // Use the same direct group members for counts and navigation.
+            let mut summary = GroupSummary::default();
+            for &id in &visible_members {
+                if let Some(repo) = self.workspace.repo(id) {
+                    summary.add(repo);
+                }
+            }
+            let inspection = next_key
+                .inspection
+                .filter(|request| request.group == group.id)
+                .and_then(|request| summary.detail(request));
+            let expanded = filtering || group.expanded || inspection.is_some();
             rows.push(SidebarRow::GroupHeader {
                 group_id: group.id,
                 group_index,
                 visible_member_count: visible_members.len(),
                 total_member_count,
                 filtering,
-                changed,
-                uncertain,
+                summary,
                 expanded,
                 has_members: !group.members.is_empty(),
             });
@@ -794,7 +803,12 @@ impl DesktopView {
 
                 let row_selected =
                     self.workspace.selected == Some(member_id) && visible_group == Some(group.id);
+                let detail = inspection.filter(|d| d.inspection.target == member_id);
+                if detail.is_some() {
+                    inspected_row = Some(rows.len());
+                }
                 rows.push(SidebarRow::Repo {
+                    detail,
                     id: repo.target.id,
                     group: group.id,
                     nested_parent: None,
@@ -878,6 +892,7 @@ impl DesktopView {
                         let child_selected = self.workspace.selected == Some(child_id)
                             && visible_group == Some(group.id);
                         rows.push(SidebarRow::Repo {
+                            detail: None,
                             id: child_id,
                             group: group.id,
                             nested_parent: Some(member_id),
@@ -916,6 +931,32 @@ impl DesktopView {
         }
 
         let old_rows = &self.sidebar_board_cache.rows;
+        // Check the previous measurements before splicing. Keep the header
+        // and pointer stationary when the row and its explanation already fit.
+        let reveal = inspected_row.filter(|&ix| {
+            if self
+                .sidebar_board_cache
+                .key
+                .as_ref()
+                .and_then(|key| key.inspection)
+                == next_key.inspection
+            {
+                return false;
+            }
+            let viewport = self.sidebar_list_state.viewport_bounds();
+            let message_height = px(64. * self.ui_scale as f32 / 100.);
+            let same_repo = matches!((old_rows.get(ix), next_key.inspection),
+                (Some(SidebarRow::Repo { id, group, nested_parent:None, .. }), Some(s))
+                    if *id == s.target && *group == s.group);
+            !same_repo
+                || !self
+                    .sidebar_list_state
+                    .bounds_for_item(ix)
+                    .is_some_and(|bounds| {
+                        bounds.top() >= viewport.top()
+                            && bounds.bottom() + message_height <= viewport.bottom()
+                    })
+        });
         let old_len = old_rows.len();
         let new_len = rows.len();
         if filter_changed {
@@ -940,6 +981,40 @@ impl DesktopView {
                 .splice(prefix..(old_len - suffix), new_len - prefix - suffix);
         }
 
+        if has_query {
+            self.sidebar_board_cache
+                .search
+                .rebuild(&rows, filter_changed);
+        } else {
+            if self.sidebar_board_cache.has_query
+                && let Some(ix) = rows
+                    .iter()
+                    .position(|row| matches!(row, SidebarRow::Repo { selected: true, .. }))
+            {
+                // reset() drops measured row sizes. Anchor by index instead of
+                // trying to reveal the new row using stale pixel bounds.
+                self.sidebar_list_state.scroll_to(gpui::ListOffset {
+                    item_ix: ix.saturating_sub(1),
+                    offset_in_item: px(0.),
+                });
+            }
+            self.sidebar_board_cache.search.hits.clear();
+        }
+        if let Some(ix) = reveal {
+            let show_header = ix > 0
+                && matches!(rows[ix - 1], SidebarRow::GroupHeader { .. })
+                && self.sidebar_list_state.viewport_bounds().size.height
+                    >= px(165. * self.ui_scale as f32 / 100.);
+            self.sidebar_list_state.scroll_to(gpui::ListOffset {
+                item_ix: if show_header { ix - 1 } else { ix },
+                offset_in_item: px(0.),
+            });
+        }
+        if inspected_row.is_none() {
+            // Filters, removal, or a successful comparison can invalidate the target.
+            next_key.inspection = None;
+        }
+        self.sidebar_board_cache.inspection = next_key.inspection;
         self.sidebar_board_cache.key = Some(next_key);
         self.sidebar_board_cache.rows = rows;
         self.sidebar_board_cache.total_repos = total_repos;
@@ -970,25 +1045,12 @@ impl DesktopView {
             .as_ref()
             .filter(|snap| Some(&snap.worktree) == active_target)
             .map(|snap| {
-                let mut unique: BTreeSet<&Path> = BTreeSet::new();
-                let mut conflicts = false;
-                for file in &snap.staged {
-                    unique.insert(file.path.as_path());
-                    if matches!(file.kind, ChangeKind::Conflicted(_)) {
-                        conflicts = true;
-                    }
-                }
-                for file in &snap.unstaged {
-                    unique.insert(file.path.as_path());
-                    if matches!(file.kind, ChangeKind::Conflicted(_)) {
-                        conflicts = true;
-                    }
-                }
+                let summary = self.workspace.daily.changes_summary;
                 (
-                    unique.len(),
+                    summary.files,
                     snap.staged.len(),
                     snap.unstaged.len(),
-                    conflicts,
+                    summary.has_conflicts,
                 )
             })
             .unwrap_or_default();
@@ -1046,26 +1108,14 @@ impl DesktopView {
         &self,
         width: Pixels,
         viewport_height: Pixels,
+        counts: SidebarBadgeCounts,
         cx: &mut Context<Self>,
     ) -> Div {
         let panel = self.workspace.panel;
         let scale = self.ui_scale as f32 / 100.;
-        let counts = self.sidebar_badge_counts();
         let stash_total = counts.stash_entries.saturating_add(counts.shelf_entries);
-        let layout = sidebar_tab_layout_mode(
-            f32::from(width),
-            scale,
-            is_zh(),
-            [
-                counts.actionable_repos,
-                counts.commit_files,
-                counts.worktree_linked,
-                stash_total,
-            ],
-        );
-        let compact = layout.compact;
+        let layout = sidebar_tab_layout_mode(f32::from(width), scale, is_zh());
         let tight = layout.tight;
-        let dot_only = layout.dot_only;
 
         let repos_tip = (counts.actionable_repos > 0).then(|| {
             let mut segments = Vec::new();
@@ -1183,7 +1233,7 @@ impl DesktopView {
                        label: &'static str,
                        target: Panel,
                        badge_count: usize,
-                       badge_style: Option<TabBadgeStyle>,
+                       badge_style: TabBadgeStyle,
                        tip: Option<String>| {
             let active = target == panel;
             div()
@@ -1193,21 +1243,15 @@ impl DesktopView {
                 .aria_selected(active)
                 .tab_index(0)
                 .flex_grow(1.)
-                .when(layout.allow_shrink, |t| t.min_w_0().flex_shrink(1.))
-                .when(!layout.allow_shrink, |t| t.flex_shrink_0())
+                .when(tight, |t| t.min_w_0().flex_shrink(1.))
+                .when(!tight, |t| t.flex_shrink_0())
                 .h(rems(1.5))
-                .px(px(if tight {
-                    3.
-                } else if compact {
-                    4.5
-                } else {
-                    6.5
-                }))
+                .px(px(if tight { 3. } else { 4.5 }))
                 .rounded(px(5.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(if compact { 2.5 } else { 3.5 }))
+                .gap(px(TAB_BADGE_GAP))
                 .bg(rgb(if active {
                     theme().select_soft
                 } else {
@@ -1233,13 +1277,7 @@ impl DesktopView {
                     ))
                 })
                 .child(elide(label))
-                .when(badge_count > 0, |tab| {
-                    if let Some(style) = badge_style {
-                        tab.child(tab_badge(badge_count, active, dot_only, compact, style))
-                    } else {
-                        tab
-                    }
-                })
+                .child(tab_badge(badge_count, active, layout, scale, badge_style))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if target == Panel::Stash {
                         view.open_stash_panel(None, cx);
@@ -1269,8 +1307,7 @@ impl DesktopView {
                         .items_center()
                         .border_b_1()
                         .border_color(rgb(theme().border))
-                        .when(tight, |tabs| tabs.text_size(rems(0.70)))
-                        .when(compact && !tight, |tabs| tabs.text_size(rems(0.73)))
+                        .text_size(rems(if tight { 0.70 } else { 0.73 }))
                         .child(
                             div()
                                 .w_full()
@@ -1289,7 +1326,7 @@ impl DesktopView {
                                     tr("仓库", "Repos"),
                                     Panel::Repositories,
                                     counts.actionable_repos,
-                                    Some(repos_badge_style),
+                                    repos_badge_style,
                                     repos_tip,
                                 ))
                                 .child(seg_tab(
@@ -1297,7 +1334,7 @@ impl DesktopView {
                                     "Commit",
                                     Panel::Commit,
                                     counts.commit_files,
-                                    Some(commit_badge_style),
+                                    commit_badge_style,
                                     commit_tip,
                                 ))
                                 .child(seg_tab(
@@ -1305,7 +1342,7 @@ impl DesktopView {
                                     "Worktree",
                                     Panel::Worktrees,
                                     counts.worktree_linked,
-                                    Some(worktree_badge_style),
+                                    worktree_badge_style,
                                     worktree_tip,
                                 ))
                                 .child(seg_tab(
@@ -1313,7 +1350,7 @@ impl DesktopView {
                                     "Stash",
                                     Panel::Stash,
                                     stash_total,
-                                    Some(stash_badge_style),
+                                    stash_badge_style,
                                     stash_tip,
                                 )),
                         ),
@@ -1326,6 +1363,29 @@ impl DesktopView {
                 Panel::Worktrees => self.worktrees_panel(cx),
                 Panel::Stash => self.combined_stash_panel(cx),
             })
+    }
+
+    fn step_repo_search(&mut self, down: bool, cx: &mut Context<Self>) {
+        if self.repo_filter.read(cx).is_composing() {
+            return;
+        }
+        self.sync_sidebar_board_cache(cx);
+        if let Some(ix) = self.sidebar_board_cache.search.step(down) {
+            self.sidebar_list_state.scroll_to_reveal_item(ix);
+            cx.notify();
+        }
+    }
+
+    fn confirm_repo_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.repo_filter.read(cx).is_composing() || self.overlay.is_some() {
+            return;
+        }
+        // A paste and Return can arrive before the next paint.
+        self.sync_sidebar_board_cache(cx);
+        if let Some((ix, id, group)) = self.sidebar_board_cache.search.current() {
+            self.sidebar_list_state.scroll_to_reveal_item(ix);
+            self.select_repo(id, Some(group), window, cx);
+        }
     }
 
     fn repositories(&self, width: Pixels, viewport_height: Pixels, cx: &mut Context<Self>) -> Div {
@@ -1343,18 +1403,12 @@ impl DesktopView {
         let filtering = has_query || filter_mode != RepoFilterMode::All;
 
         let summary_label: Option<AnyElement> = (total_repos > 0).then(|| {
-            let label = if filtering {
-                if is_zh() {
-                    format!("命中 {matched_repo_count} 项")
-                } else {
-                    format!("{matched_repo_count} shown")
-                }
-            } else if is_zh() {
-                format!("{top_level_repos} 仓库")
-            } else if top_level_repos == 1 {
-                "1 repo".to_owned()
-            } else {
-                format!("{top_level_repos} repos")
+            let actionable = cache.actionable_repos;
+            let label = match (is_zh(), filtering) {
+                (true, true) => format!("匹配 {matched_repo_count} / {total_repos}"),
+                (false, true) => format!("{matched_repo_count} of {total_repos} matched"),
+                (true, false) => format!("待处理 {actionable} · 共 {total_repos} 仓"),
+                (false, false) => format!("{actionable} pending · {total_repos} total"),
             };
             let tip = if nested_repos > 0 {
                 if is_zh() {
@@ -1367,19 +1421,32 @@ impl DesktopView {
             } else {
                 format!("{top_level_repos} repositories")
             };
+            let tip = format!(
+                "{} · {}",
+                tip,
+                tr(
+                    "待处理按有本地改动或提交差异的仓库去重统计",
+                    "Pending counts each repository with local changes or commit differences once",
+                )
+            );
             div()
                 .id("repo-summary-label")
+                .tooltip(tooltip(tip.clone()))
+                .min_w_0()
                 .pr(px(4.))
                 .text_size(rems(0.70))
                 .text_color(rgb(theme().subtle))
                 .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                     view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
                 }))
-                .child(label)
+                .child(elide(label))
                 .into_any_element()
         });
 
         let drawer_shown = self.show_branches_drawer && !self.show_branches_panel;
+        let inspecting = cache.inspection.is_some();
+        let short_search =
+            (has_query || inspecting) && viewport_height < px(400. * self.ui_scale as f32 / 100.);
         let toolbar = div()
             .h(rems(2.125))
             .px(px(8.))
@@ -1433,66 +1500,25 @@ impl DesktopView {
             .child(div().flex_1())
             .children(summary_label);
 
-        let search_bar = (total_repos > 0).then(|| {
-            div()
-                .px(px(6.))
-                .pt(px(5.))
-                .pb(px(3.))
-                .flex_shrink_0()
-                .child(
-                    div()
-                        .h(px(26.))
-                        .px(px(7.))
-                        .gap(px(5.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.))
-                        .bg(rgb(theme().card))
-                        .border_1()
-                        .border_color(rgb(if has_query {
-                            theme().brand_border
-                        } else {
-                            theme().border
-                        }))
-                        .child(icon(
-                            Icon::Search,
-                            if has_query {
-                                theme().brand_text
-                            } else {
-                                theme().subtle
-                            },
-                        ))
-                        .child(div().flex_1().min_w_0().child(self.repo_filter.clone()))
-                        .when(has_query, |bar| {
-                            let badge = if is_zh() {
-                                format!("{matched_repo_count} 项")
-                            } else {
-                                format!("{matched_repo_count}")
-                            };
-                            bar.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(rems(0.66))
-                                    .text_color(rgb(theme().subtle))
-                                    .child(badge),
-                            )
-                            .child(
-                                icon_button(
-                                    "clear-repo-filter",
-                                    Icon::Close,
-                                    tr("清除仓库筛选", "Clear repository filter"),
-                                )
-                                .size(px(17.))
-                                .on_click(cx.listener(
-                                    |view, _, window, cx| {
-                                        view.repo_filter
-                                            .update(cx, |field, cx| field.clear(window, cx));
-                                    },
-                                )),
-                            )
-                        }),
-                )
-        });
+        let search_bar =
+            (total_repos > 0).then(|| {
+                div()
+                    .key_context("RepositorySearch")
+                    .px(px(6.))
+                    .pt(px(5.))
+                    .pb(px(3.))
+                    .flex_shrink_0()
+                    .on_action(
+                        cx.listener(|view, _: &PaletteUp, _, cx| view.step_repo_search(false, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|view, _: &PaletteDown, _, cx| view.step_repo_search(true, cx)),
+                    )
+                    .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                        view.confirm_repo_search(window, cx)
+                    }))
+                    .child(self.repo_filter.clone())
+            });
 
         let scale = self.ui_scale as f32 / 100.;
         let show_filter_dots = f32::from(width) >= 240. * scale;
@@ -1699,7 +1725,13 @@ impl DesktopView {
                             return div().into_any_element();
                         };
                         let view = entity.read(cx);
-                        view.render_sidebar_row(ix, &entity, window)
+                        let cursor = view
+                            .sidebar_board_cache
+                            .search
+                            .current()
+                            .is_some_and(|(row, _, _)| row == ix)
+                            && view.repo_filter.focus_handle(cx).is_focused(window);
+                        view.render_sidebar_row(ix, cursor, &entity, window)
                     })
                     .flex_1()
                     .min_h_0()
@@ -1974,6 +2006,7 @@ impl DesktopView {
                 )
         });
 
+        let banner_visible = batch_fetch_banner.is_some();
         div()
             .flex()
             .flex_col()
@@ -1984,8 +2017,15 @@ impl DesktopView {
             .children(filter_bar)
             .children(batch_fetch_banner)
             .child(board)
-            .when(drawer_shown, |col| {
-                col.child(self.sidebar_branches_drawer(viewport_height, cx))
+            .when(drawer_shown && !short_search, |col| {
+                let banner_height = if banner_visible { px(45.) } else { px(0.) };
+                let detail_space = if inspecting { px(54. * scale) } else { px(0.) };
+                col.child(
+                    self.sidebar_branches_drawer(
+                        viewport_height - banner_height - detail_space,
+                        cx,
+                    ),
+                )
             })
             .children(
                 selected
@@ -1997,6 +2037,7 @@ impl DesktopView {
     fn render_sidebar_row(
         &self,
         ix: usize,
+        cursor: bool,
         entity: &gpui::Entity<Self>,
         window: &mut Window,
     ) -> AnyElement {
@@ -2010,8 +2051,7 @@ impl DesktopView {
                 visible_member_count,
                 total_member_count,
                 filtering,
-                changed,
-                uncertain,
+                ref summary,
                 expanded,
                 has_members,
             } => {
@@ -2024,8 +2064,7 @@ impl DesktopView {
                     visible_member_count,
                     total_member_count,
                     filtering,
-                    changed,
-                    uncertain,
+                    summary,
                     expanded,
                     has_members,
                     entity,
@@ -2033,6 +2072,7 @@ impl DesktopView {
                 )
             }
             SidebarRow::Repo {
+                detail,
                 id,
                 group,
                 nested_parent,
@@ -2049,11 +2089,12 @@ impl DesktopView {
                 let Some(repo) = self.workspace.repo(id) else {
                     return div().into_any_element();
                 };
-                self.render_repo_row_virtual(
+                let row = self.render_repo_row_virtual(
                     repo,
                     group,
                     nested_parent,
                     selected,
+                    cursor,
                     nested_total,
                     nested_diverged,
                     nested_dirty,
@@ -2064,7 +2105,12 @@ impl DesktopView {
                     filtering,
                     entity,
                     window,
-                )
+                );
+                if let Some(detail) = detail {
+                    self.inspected_repo(row, repo, detail, entity, window)
+                } else {
+                    row
+                }
             }
             SidebarRow::ScanningNested { parent_id, group } => {
                 let metrics = sidebar_tree_metrics(f32::from(window.rem_size()));
@@ -2165,8 +2211,7 @@ impl DesktopView {
         visible_member_count: usize,
         total_member_count: usize,
         filtering: bool,
-        changed: usize,
-        uncertain: usize,
+        badges: &GroupSummary,
         expanded: bool,
         has_members: bool,
         entity: &gpui::Entity<Self>,
@@ -2178,6 +2223,8 @@ impl DesktopView {
         } else {
             group.name.clone()
         };
+        let changed = badges.count(BadgeKind::Sync);
+        let uncertain = badges.count(BadgeKind::Issue);
         let mut summary = if filtering {
             if is_zh() {
                 format!(
@@ -2194,12 +2241,10 @@ impl DesktopView {
             format!("{visible_member_count} repos · {changed} diverged")
         };
         if uncertain > 0 {
-            if is_zh() {
-                summary.push_str(&format!(" · {uncertain} 个待确认"));
-            } else {
-                summary.push_str(&format!(" · {uncertain} pending"));
-            }
+            summary.push_str(" · ");
+            summary.push_str(&badges.label(BadgeKind::Issue));
         }
+        let temporarily_open = expanded && !filtering && !group.expanded;
         let disclosure = if expanded {
             Icon::ChevronDown
         } else {
@@ -2210,11 +2255,16 @@ impl DesktopView {
         } else {
             visible_member_count.to_string()
         };
+        let width = self.sidebar_width_for(window.viewport_size().width);
+        let both = changed > 0 && uncertain > 0;
+        let tight = both && width < window.rem_size() * 19.;
+        let compact_issue = both && width < window.rem_size() * if is_zh() { 15.5 } else { 18.5 };
         let toggle = div()
             .id(("toggle-group", group_key))
             .role(Role::Button)
             .aria_label(group_title.clone())
-            .aria_description(summary)
+            .aria_description(summary.clone())
+            .tooltip(tooltip(summary))
             .aria_expanded(expanded)
             .tab_index(0)
             .flex()
@@ -2223,7 +2273,7 @@ impl DesktopView {
             .min_w_0()
             .h(rems(1.625))
             .px(px(4.))
-            .pr(px(if !has_members { 26. } else { 50. }))
+            .pr(rems(if !has_members { 1.7 } else { 3.2 }))
             .gap(px(5.))
             .rounded(px(5.))
             .hover(|s| s.bg(rgb(theme().hover)))
@@ -2246,26 +2296,29 @@ impl DesktopView {
                     }))
                     .child(count_text),
             )
-            .when(changed > 0, |row| {
-                let badge = if is_zh() {
-                    format!("{changed} 待同步")
-                } else {
-                    format!("{changed}")
-                };
-                row.child(
-                    pill(
-                        badge,
-                        theme().brand_bg,
-                        theme().brand_border,
-                        theme().brand_text,
-                    )
-                    .text_size(rems(0.64)),
-                )
-            })
+            .children(self.status_badge(id, badges, BadgeKind::Sync, tight, entity, window))
+            .children(self.status_badge(
+                id,
+                badges,
+                BadgeKind::Issue,
+                compact_issue,
+                entity,
+                window,
+            ))
             .on_click(
                 window.listener_for(entity, move |view, event: &gpui::ClickEvent, _, cx| {
                     if event.click_count() == 1 {
-                        view.dispatch(Action::ToggleGroup(id), cx);
+                        view.set_hovered_hint(None, cx);
+                        if view
+                            .sidebar_board_cache
+                            .inspection
+                            .is_some_and(|s| s.group == id)
+                        {
+                            view.dismiss_group_inspection(cx);
+                        }
+                        if !temporarily_open {
+                            view.dispatch(Action::ToggleGroup(id), cx);
+                        }
                     }
                 }),
             );
@@ -2956,6 +3009,7 @@ impl DesktopView {
         group: Option<GroupId>,
         nested_parent: Option<WorktreeId>,
         selected: bool,
+        cursor: bool,
         nested_total: usize,
         nested_diverged: usize,
         nested_dirty: usize,
@@ -3286,6 +3340,16 @@ impl DesktopView {
         let base_row = div()
             .id(("repository", row_key))
             .group("repo-row")
+            .when(cursor, |r| {
+                r.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgb(theme().link)),
+                )
+            })
             .role(Role::TreeItem)
             .aria_label(repo.name.clone())
             .aria_description(format!("{} · {branch_label}", repo.name))
@@ -4308,6 +4372,7 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
         (
             SidebarRow::Repo {
                 id: ia,
+                detail: da,
                 group: ga,
                 nested_parent: pa,
                 nested_total: ta,
@@ -4319,6 +4384,7 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
             },
             SidebarRow::Repo {
                 id: ib,
+                detail: db,
                 group: gb,
                 nested_parent: pb,
                 nested_total: tb,
@@ -4330,6 +4396,7 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
             },
         ) => {
             ia == ib
+                && da.is_some() == db.is_some()
                 && ga == gb
                 && pa == pb
                 && sidebar_repo_uses_two_lines(*pa, *ta, *fa, *ma, *msa, *fca)
@@ -4388,11 +4455,11 @@ fn repo_hover_summary(repo: &RepoRow) -> String {
     } else {
         &repo.branch
     };
-    let upstream = repo
-        .upstream
-        .as_deref()
-        .unwrap_or(tr("未设置上游", "No upstream"));
-    let mut parts = vec![repo.name.clone(), format!("{branch} → {upstream}")];
+    let comparison = match &repo.upstream {
+        Some(upstream) => format!("{branch} → {upstream}"),
+        None => branch.to_owned(),
+    };
+    let mut parts = vec![repo.name.clone(), comparison];
     if let Some(changes) = repo.local_changes
         && changes.files > 0
     {
@@ -4418,6 +4485,11 @@ fn repo_hover_summary(repo: &RepoRow) -> String {
     }
     if let Some(wsl) = githalo::wsl::parse_wsl_path(&repo.target.root) {
         parts.push(format!("WSL2 ({})", wsl.distro));
+    }
+    if let Some(proxy_summary) =
+        githalo::proxy::effective_proxy_for(Some(&repo.target.root)).hover_summary()
+    {
+        parts.push(proxy_summary);
     }
     let display_root = githalo::platform::display_path(&repo.target.root);
     let root_str = display_root.to_string_lossy();
@@ -4596,6 +4668,43 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_search_skips_containers_wraps_and_preserves_target_on_refresh() {
+        let row = |id, matched_self| SidebarRow::Repo {
+            detail: None,
+            id: WorktreeId::new(id).unwrap(),
+            group: None,
+            nested_parent: None,
+            selected: false,
+            nested_total: 0,
+            nested_diverged: 0,
+            nested_dirty: 0,
+            nested_expanded: false,
+            matched_self,
+            filtered_child_matches: 0,
+            filter_mode: RepoFilterMode::All,
+            filtering: true,
+        };
+        let mut search = RepoSearch::default();
+        assert!(search.step(true).is_none());
+        let rows = [
+            row(1, false),
+            row(2, true),
+            SidebarRow::BackgroundDirtyScanning,
+            row(3, true),
+        ];
+        search.rebuild(&rows, true);
+        assert_eq!(search.current().unwrap().0, 1);
+        assert_eq!(search.step(false), Some(3));
+        assert_eq!(search.step(true), Some(1));
+        search.rebuild(&[row(3, true), row(2, true)], false);
+        assert_eq!(search.current().unwrap().1, WorktreeId::new(2).unwrap());
+        search.rebuild(&[row(3, true)], true);
+        assert_eq!(search.current().unwrap().1, WorktreeId::new(3).unwrap());
+        search.rebuild(&[row(1, false)], true);
+        assert!(search.current().is_none());
+    }
+
+    #[test]
     fn repo_filter_supports_multi_token_and_diverged_mode() {
         let auth = fake_repo(
             1,
@@ -4750,6 +4859,7 @@ mod tests {
         let parent_id = WorktreeId::new(1).unwrap();
 
         let top_all = SidebarRow::Repo {
+            detail: None,
             id,
             group: None,
             nested_parent: None,
@@ -4764,6 +4874,7 @@ mod tests {
             filtering: false,
         };
         let top_dirty = SidebarRow::Repo {
+            detail: None,
             id,
             group: None,
             nested_parent: None,
@@ -4780,6 +4891,7 @@ mod tests {
         assert!(!sidebar_row_same_slot(&top_all, &top_dirty));
 
         let child_all = SidebarRow::Repo {
+            detail: None,
             id,
             group: None,
             nested_parent: Some(parent_id),
@@ -4794,6 +4906,7 @@ mod tests {
             filtering: false,
         };
         let child_dirty = SidebarRow::Repo {
+            detail: None,
             id,
             group: None,
             nested_parent: Some(parent_id),
@@ -4818,41 +4931,38 @@ mod tests {
     }
 
     #[test]
-    fn tab_layout_mode_avoids_truncation_gap_between_dots_and_pills() {
-        let badges_one_digit = [2, 2, 1, 2];
+    fn default_sidebar_width_shows_counts_on_all_four_tabs() {
+        for zh in [true, false] {
+            for scale in [1.0, 1.25] {
+                let mode = sidebar_tab_layout_mode(DEFAULT_SIDEBAR_MIN_WIDTH * scale, scale, zh);
+                assert!(!mode.tight);
+                assert!([4, 1, 1, 1].into_iter().all(|count| mode.fits_count(count)));
+            }
+        }
+    }
 
-        // 295px ~ 320px（4 个 1 位徽标的原断层区间）应稳定展示图 1 圆点态且不允许文字截断
+    #[test]
+    fn tab_layout_keeps_space_for_badges_and_falls_back_individually() {
         for w in [270.0, 295.0, 310.0, 320.0] {
-            let mode = sidebar_tab_layout_mode(w, 1.0, true, badges_one_digit);
-            assert!(mode.dot_only, "width {w} should stay in dot_only mode");
-            assert!(
-                !mode.allow_shrink,
-                "width {w} must keep full tab labels without ellipsis"
-            );
+            let mode = sidebar_tab_layout_mode(w, 1.0, true);
+            assert_eq!(mode.badge_slot_width(), TAB_BADGE_DOT_WIDTH);
+            assert!(!mode.fits_count(1));
+            assert!(!mode.tight, "width {w} must keep full tab labels");
         }
 
-        // >= 325px 切入图 2 紧凑胶囊，>= 365px 切入标准胶囊，同样禁止省略
-        let compact_pills = sidebar_tab_layout_mode(325.0, 1.0, true, badges_one_digit);
-        assert!(!compact_pills.dot_only);
-        assert!(compact_pills.compact);
-        assert!(!compact_pills.allow_shrink);
+        let normal = sidebar_tab_layout_mode(336.0, 1.0, true);
+        assert!(normal.fits_count(4));
+        assert!(normal.fits_count(45));
+        assert!(!normal.fits_count(120));
+        assert!(normal.badge_slot_width() >= numeric_badge_width(45));
 
-        let regular_pills = sidebar_tab_layout_mode(365.0, 1.0, true, badges_one_digit);
-        assert!(!regular_pills.dot_only);
-        assert!(!regular_pills.compact);
-        assert!(!regular_pills.allow_shrink);
+        let wide = sidebar_tab_layout_mode(365.0, 1.0, true);
+        assert!(wide.fits_count(120));
+        assert_eq!(wide.badge_slot_width(), TAB_BADGE_MAX_WIDTH);
 
-        // 存在 99+ 宽徽标时自动提高胶囊门槛，不在 330px 勉强挤出省略号
-        let wide_badges = [120, 45, 2, 10];
-        let guarded = sidebar_tab_layout_mode(330.0, 1.0, true, wide_badges);
-        assert!(guarded.dot_only);
-        assert!(!guarded.allow_shrink);
-
-        // 仅在极窄（如 220px）时启用 allow_shrink 兜底防溢出
-        let narrow = sidebar_tab_layout_mode(220.0, 1.0, true, badges_one_digit);
-        assert!(narrow.dot_only);
+        let narrow = sidebar_tab_layout_mode(220.0, 1.0, true);
         assert!(narrow.tight);
-        assert!(narrow.allow_shrink);
+        assert_eq!(narrow.badge_slot_width(), TAB_BADGE_DOT_WIDTH);
     }
 
     #[test]

@@ -19,6 +19,7 @@
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache-2.0 License" />
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-1f6feb?logo=apple" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/Windows-x64%20%26%20WSL2-0078d4?logo=windows" alt="Windows x64 & WSL2" />
+  <img src="https://img.shields.io/badge/Ubuntu-amd64-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu amd64" />
   <img src="https://img.shields.io/badge/Tests-330%2B%20Passing-brightgreen" alt="330+ Tests Passing" />
 </p>
 
@@ -55,7 +56,7 @@ Modern developers rarely work on a single repository. Between microservices, fro
 | **Multi-Commit Net Diff & Batch Ops** | **Full (Batch CLI)** | Full | Limited | Full | None |
 | **Native Git CLI & Per-Repo Git Binary** | **100% Native + Per-Repo** | Native | libgit2 | Native | Native |
 | **Windows WSL2 Native Git Routing** | **Built-in (`wsl.exe` Auto)** | Partial | Slow / Limited | Limited | Limited |
-| **Cross-Platform Native** | **macOS (Apple Silicon & Intel) & Windows x64 + WSL2** | JVM | Electron | Native / C++ | Electron |
+| **Cross-Platform Native** | **macOS (Apple Silicon & Intel), Windows x64 + WSL2, Ubuntu amd64** | JVM | Electron | Native / C++ | Electron |
 | **Bilingual UI (English & Chinese)** | **Built-in** | Plugin | English | English | English |
 
 ---
@@ -91,7 +92,8 @@ Modern developers rarely work on a single repository. Between microservices, fro
 - **Flexible Commit Details Layout (Right or Bottom Widescreen Dock)**: Dock the Commit Details pane either on the right or **below the Commit Log in a widescreen split view** with a one-click header toggle and persisted splitter height.
 - **Multi-Commit Selection, Net Diff & Batch Operations**: Select contiguous or non-contiguous commits in the Log (`Shift+Click`, `Cmd/Ctrl+Click`, `Shift+↑/↓`, `Cmd+A`) to inspect true net changes or aggregated diffs in milliseconds via batched single-process `git --stdin` pipelines — plus one-click batch Cherry-pick, Revert, Compare, and Copy, and async containing branches/tags badges on every commit.
 - **Integrated Native Code Editor & Git Gutter**: Double-click any project file (with 30+ color-coded vector file icons) to open it directly in an editable GPUI code view featuring debounced async `syntect` syntax highlighting (50+ languages including embedded HTML `<style>`/`<script>`), undo/redo, smart indentation, IME input, in-file Find & Replace (`⌘F`/`⌥⌘F`), Go to Line (`⌘G`), Soft-Wrap, bookmarks (`F3`), **inline Git Blame gutter**, and **real-time Git change markers with single-hunk diff preview & undoable rollback**.
-- **Antialiased Bezier Commit Graph, Fine-Grained Timestamps & Structured Search**: Curvature-continuous dual-cubic Bezier curves aligned to device pixels and cached as background-rasterized antialiased tiles (~11× faster curve drawing), double-ring `HEAD` markers, muted Conventional Commit prefixes, deterministic author initials avatars, and fine-grained relative timestamps (`Just now`, `N minutes ago`, `Today HH:MM`, `Yesterday HH:MM`, exact second-level hover tooltip, and zero-overhead minute-level refresh); filter by keywords or structured syntax (`author:`, `branch:`, `after:`, `before:`), and paginate seamlessly beyond the initial 200 commits.
+- **Antialiased Bezier Commit Graph, Fine-Grained Timestamps & Structured Search**: Curvature-continuous dual-cubic Bezier curves aligned to device pixels and cached as background-rasterized antialiased tiles (~11× faster curve drawing), double-ring `HEAD` markers, muted Conventional Commit prefixes, deterministic author initials avatars, and configurable timestamps. Filter by keywords or structured syntax (`author:`, `branch:`, `after:`, `before:`), and paginate seamlessly beyond the initial 200 commits.
+- **Commit times** default to relative labels such as `5 minutes ago`. Click the clock beside **When** in the commit log to show local dates and times (`YYYY-MM-DD HH:MM`). Click the calendar to switch back. The same setting is available under **Preferences → Workspace → Commit Time Format**. It applies across repositories and file histories and persists across restarts. Hover over a time in the log or open commit details to see seconds.
 - **File History, Blame & Revision Compare**: Open tabbed **File History / Line-by-Line Blame** right from the Diff header, or mark any commit as a comparison base to diff arbitrary revisions.
 
 ### 4. Built for Speed, Safety, Windows WSL2 & Native Desktop Craft
@@ -215,15 +217,42 @@ In-app updates (**Check for Updates**) automatically match and verify the DMG fo
 
 ### Windows x64 & WSL2
 
-Download the **Windows x86_64 ZIP** from [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest), extract it to its own folder and open **GitHalo.exe**. Keep the files together. Git for Windows must be on PATH. Use **Ctrl+O** to open a repository and **Ctrl+Shift+P** for more actions. The workspace is stored in `%LOCALAPPDATA%\githalo`.
+Download **GitHalo-<version>-windows-x86_64-setup.exe** from [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest). The installer supports English and Simplified Chinese, installs for the current user without administrator rights, and lets you choose the destination. It adds a Start menu entry and an optional desktop shortcut. Uninstall from Windows Settings → Apps; repositories and preferences are preserved. Git for Windows must be on PATH. Use **Ctrl+O** to open a repository and **Ctrl+Shift+P** for more actions. The workspace is stored in `%LOCALAPPDATA%\githalo`.
+
+The **Windows x86_64 ZIP** remains available for portable use: extract it to its own folder and open **GitHalo.exe**, keeping all included DLLs together. Releases predating installer support only provide this ZIP.
 
 **Native WSL2 Repositories:** Add repositories located under `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...` directly from the folder picker or drag-and-drop. GitHalo automatically routes Git execution to Linux `git` inside that WSL2 distribution via windowless `wsl.exe --exec` (avoiding slow cross-9P Windows `git.exe` calls), opens WSL terminals in the Linux directory, and supports per-repo Linux Git binary overrides in Settings.
 
-To update, choose **Check for Updates**, then **Download Update**. After GitHalo verifies the ZIP against the published SHA-256, choose **Open Update Package**, extract it to a new folder and launch the new **GitHalo.exe**. Your repositories and preferences carry over.
+To update, choose **Check for Updates**, then **Download Update**. After GitHalo verifies the package against its published SHA-256, choose **Open Update Package** and follow the installer. Close GitHalo when prompted to replace running files. The installer reuses the previous installation directory. Releases with only a verified ZIP fall back to portable updates: extract to a new folder and launch **GitHalo.exe**. Your repositories and preferences carry over.
 
 Git for Windows can track files with long paths. Some installations cannot use a repository root longer than 260 characters. If Git reports this limit during clone or init, choose a shorter root such as `D:\repos`.
 
 To build a portable ZIP locally, run `.\client\windows\package.ps1` in an x64 Visual Studio Developer PowerShell with Rust, the C++ desktop tools and a Windows SDK installed. The script writes the ZIP and its SHA-256 file to the Cargo target directory under `packages`.
+
+To build both formats, install Inno Setup 7.1.1 and run `.\client\windows\package.ps1 -Installer -IsccPath 'C:\path\to\ISCC.exe'`. To package an existing ZIP without rebuilding Rust, use `.\client\windows\installer.ps1 -ArchivePath 'C:\path\to\GitHalo-<version>-windows-x86_64.zip' -IsccPath 'C:\path\to\ISCC.exe'`. Both formats include the required C++ runtime DLLs and a SHA-256 file. Windows packages currently have no Authenticode signature; Windows may display an unknown-publisher warning.
+
+### Ubuntu amd64
+
+Download `GitHalo-<version>-linux-amd64.deb` and its matching `.sha256` file from the [latest release](https://github.com/chobitsX/githalo/releases/latest) into a folder containing only this pair. The release workflow checks installation on Ubuntu 24.04 and 26.04 for x86-64. On a desktop with the dependencies installed, run the following commands in that folder.
+
+```bash
+sha256sum --check GitHalo-*-linux-amd64.deb.sha256 &&
+  sudo dpkg -i ./GitHalo-*-linux-amd64.deb
+```
+
+For a first install or missing dependencies, use APT to resolve them. If `_apt` cannot read a private Downloads folder, give it access to a temporary copy of the package. Your home directory permissions stay unchanged.
+
+```bash
+(
+  set -e
+  sha256sum --check GitHalo-*-linux-amd64.deb.sha256
+  package=$(mktemp --tmpdir=/tmp --suffix=.deb)
+  trap 'rm -f -- "$package"' EXIT
+  cp ./GitHalo-*-linux-amd64.deb "$package"
+  chmod 0644 "$package"
+  sudo apt install "$package"
+)
+```
 
 ### Build & Run from Source
 
@@ -261,13 +290,14 @@ Workspace registrations, group memberships, and fetch history are stored locally
 | --- | --- | --- |
 | **macOS (Apple Silicon)** | Verified | Full desktop & 330+ test regression suite verified on Apple Silicon |
 | **macOS (Intel x64)** | Prebuilt DMG | Dedicated signed & notarized `macos-x86_64.dmg` built via GPUI Metal backend |
-| **Linux (Wayland / X11)** | Experimental | Headless core verified in CI; `gpui_platform` Wayland/X11 enabled — PRs welcome |
+| **Ubuntu amd64** | Prebuilt DEB | [Installation instructions](#ubuntu-amd64) · Window controls tested in a virtual GNOME Wayland session |
+| **Other Linux distributions** | Experimental | Wayland / X11 builds from source |
 | **Windows (x64 & WSL2)** | Tested on Windows 11 | Native GPUI desktop client with WSL2 `wsl.exe` auto-routing and portable ZIP on GitHub Releases |
 
 **Upcoming Focus Areas:**
 - Custom themes & user-defined color schemes
 - Git Submodules & Git LFS management
-- Prebuilt binaries for Linux, plus Homebrew Cask distribution
+- Additional Linux package formats and Homebrew Cask distribution
 
 ---
 
@@ -295,3 +325,5 @@ See [NOTICE](NOTICE) for full third-party attribution details.
 ## License
 
 GitHalo is licensed under the [Apache License, Version 2.0](LICENSE).
+
+See the [Privacy Policy](PRIVACY.md) for local storage, network connections, and data controls.

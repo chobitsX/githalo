@@ -14,6 +14,7 @@ use crate::{
         self, LocalChangesCount, WorktreeIdentity, checked, failure, line_content, object_id,
         os_string, run, worktree_identity,
     },
+    proxy::{EffectiveProxyPolicy, apply_proxy_policy_to_git_command, network_proxy_for},
     staging::ChangesHead,
     worktree::WorktreeTarget,
 };
@@ -138,6 +139,16 @@ pub fn clone_repository(
     destination: &Path,
     branch: Option<&str>,
 ) -> Result<PathBuf, String> {
+    clone_repository_with_proxy(url, destination, branch, None)
+}
+
+/// Clone a Git repository into `destination` using an optional explicit runtime proxy policy.
+pub fn clone_repository_with_proxy(
+    url: &str,
+    destination: &Path,
+    branch: Option<&str>,
+    proxy_override: Option<&EffectiveProxyPolicy>,
+) -> Result<PathBuf, String> {
     let url = url.trim();
     if url.is_empty() || url.starts_with('-') {
         return Err("请输入有效的远端仓库地址".into());
@@ -155,8 +166,30 @@ pub fn clone_repository(
         }
     }
     let allow_file = is_explicit_local_url(url);
+    let configured;
+    let policy = match proxy_override {
+        Some(policy) => policy,
+        None => {
+            configured = network_proxy_for(Some(destination))?;
+            &configured.policy
+        }
+    };
     let mut cmd = bare_git_command(allow_file, Some(destination));
+    let origin = if matches!(policy, EffectiveProxyPolicy::Custom { .. }) && !allow_file {
+        Some(
+            clone_default_remote(&mut bare_git_command(false, Some(destination)))?
+                .unwrap_or_else(|| OsString::from("origin")),
+        )
+    } else {
+        None
+    };
+    apply_proxy_policy_to_git_command(&mut cmd, policy, origin.as_deref());
     cmd.args(["clone", "--quiet"]);
+    if let Some(name) = &origin {
+        // Git may load destination-specific includes after initializing .git.
+        // Bind the transport to the same remote whose proxy we set at runtime.
+        cmd.arg("--origin").arg(name);
+    }
     if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {
             return Err("无效的分支名称".into());
@@ -173,7 +206,72 @@ pub fn clone_repository(
             git::redact_urls_in_text(&operation_failure("克隆仓库失败", &output)),
         ));
     }
-    git::discover(destination)
+    let root = git::discover(destination)?;
+    if let Some(origin) = &origin {
+        restore_clone_remote_name(&root, origin)?;
+    }
+    Ok(root)
+}
+
+fn clone_default_remote(command: &mut Command) -> Result<Option<OsString>, String> {
+    let output = run(command.args([
+        "config",
+        "--includes",
+        "--null",
+        "--get",
+        "clone.defaultRemoteName",
+    ]))?;
+    match output.status.code() {
+        Some(0) => os_string(output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout)).map(Some),
+        Some(1) if output.stdout.is_empty() => Ok(None),
+        _ => Err(git::redact_urls_in_text(&operation_failure(
+            "无法读取克隆的默认远端名称",
+            &output,
+        ))),
+    }
+}
+
+fn restore_clone_remote_name(root: &Path, transport_origin: &OsStr) -> Result<(), String> {
+    let Some(configured) = clone_default_remote(&mut git::read_command(root))? else {
+        return Ok(());
+    };
+    if configured == transport_origin {
+        return Ok(());
+    }
+
+    // A destination-specific default can become visible only once .git exists.
+    // Global remote settings (including proxy-only sections) must not be mistaken
+    // for an existing local remote while renaming the newly cloned references.
+    let mut command = git::read_command(root);
+    let wsl = crate::wsl::is_wsl_path(root);
+    let empty_config = if cfg!(windows) && !wsl {
+        "NUL"
+    } else {
+        "/dev/null"
+    };
+    command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", empty_config);
+    if wsl {
+        crate::wsl::append_wslenv(
+            &mut command,
+            &[
+                "GIT_CONFIG_NOSYSTEM".to_owned(),
+                "GIT_CONFIG_GLOBAL".to_owned(),
+            ],
+        );
+    }
+    let result = run(command
+        .args(["remote", "rename", "--"])
+        .arg(transport_origin)
+        .arg(configured))?;
+    if !result.status.success() {
+        return Err(git::redact_urls_in_text(&operation_failure(
+            "仓库已克隆，但无法应用配置的远端名称",
+            &result,
+        )));
+    }
+    Ok(())
 }
 
 /// Initialize a new Git repository at `directory` and return the canonicalized worktree root.
@@ -189,6 +287,7 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
     fs::create_dir_all(directory)
         .map_err(|e| format!("无法创建目录 {}（{e}）", directory.display()))?;
     let mut cmd = bare_git_command(false, Some(directory));
+    crate::proxy::apply_proxy_for_path(&mut cmd, Some(directory));
     cmd.args(["init", "--quiet"]);
     if let Some(branch) = initial_branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {

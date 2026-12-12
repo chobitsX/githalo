@@ -44,7 +44,7 @@ pub use repo_ops::{FileInspectData, RepoOpAction, RepoOpPreview, RepoOpsState};
 use runtime::Runtime;
 pub use shelves::{ShelfAction, ShelfState};
 pub use stashes::{StashAction, StashState};
-pub use status::{BatchFetchProgress, RepoRow};
+pub use status::{BatchFetchProgress, ComparisonIssue, RepoRow};
 
 /// 后台定时自动 Fetch 的运行参数（由桌面配置同步注入）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -414,7 +414,7 @@ pub struct Workspace {
     pub selected_commits: Vec<String>,
     pub selection_anchor: Option<String>,
     pub selected_commit_bodies: BTreeMap<String, String>,
-    pub selected_commit_refs: Vec<CommitRef>,
+    pub selected_commit_refs: Arc<Vec<CommitRef>>,
     pub commit_refs_loading: bool,
     pub changes: Vec<ChangedFile>,
     pub changes_contiguous: bool,
@@ -524,7 +524,7 @@ impl Workspace {
                 selected_commits: vec![],
                 selection_anchor: None,
                 selected_commit_bodies: BTreeMap::new(),
-                selected_commit_refs: vec![],
+                selected_commit_refs: Arc::default(),
                 commit_refs_loading: false,
                 changes: vec![],
                 changes_contiguous: true,

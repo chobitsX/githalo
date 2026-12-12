@@ -4,13 +4,16 @@ use std::ffi::OsString;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use githalo::code_style;
 use githalo::history::{
     format_commit_detail_time, format_commit_exact_datetime, format_commit_time,
 };
-use githalo::i18n::{CommitDetailsPosition, DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT, is_zh, tr};
+use githalo::i18n::{
+    COMMIT_DETAILS_SPLIT_SCALE, CommitDetailsPosition, CommitTimeFormat,
+    DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT, is_zh, tr,
+};
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::workspace::{
     Action, ChangedFile, Commit, CommitRef, CommitRefKind, ParentChangesGroup, Workspace,
@@ -18,11 +21,11 @@ use githalo::workspace::{
 };
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div,
-    FontStyle, FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
+    Font, FontStyle, FontWeight, HighlightStyle, Hitbox, HitboxBehavior, Hsla,
     ListHorizontalSizingBehavior, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, Role, ScrollStrategy, ScrollWheelEvent, SharedString, StyledText,
-    TextAlign, TextLayout, Window, canvas, div, fill, point, prelude::*, px, rems, rgb, rgba, size,
-    uniform_list,
+    PathBuilder, Pixels, Point, Role, ScrollStrategy, ScrollWheelEvent, SharedString, Stateful,
+    StyledText, TextAlign, TextLayout, TextRun, TextSystem, Window, WindowTextSystem, canvas, div,
+    fill, point, prelude::*, px, relative, rems, rgb, rgba, size, uniform_list,
 };
 
 use super::DesktopView;
@@ -34,16 +37,56 @@ use super::graph;
 use super::overlay::MenuKind;
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
+mod preview;
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SummaryMode {
     Compact,
-    Standard,
+    Right { split: Option<u16> },
+    Preview,
     Fill,
+}
+
+const COMMIT_SUMMARY_MIN_REMS: f32 = 5.5;
+const CHANGED_FILES_MIN_REMS: f32 = 6.;
+
+#[derive(Clone, Copy)]
+struct CommitDetailsSplitGeometry {
+    summary_height: Pixels,
+    panel_height: Pixels,
+}
+
+pub(super) struct CommitDetailsSplitDrag {
+    origin_y: Pixels,
+    geometry: CommitDetailsSplitGeometry,
+    split: Option<u16>,
+}
+
+impl CommitDetailsSplitDrag {
+    fn split_at(&self, mouse_y: Pixels, rem_size: Pixels) -> Option<u16> {
+        let max = (self.geometry.panel_height
+            - HORIZONTAL_SPLITTER_HEIGHT
+            - rem_size * CHANGED_FILES_MIN_REMS)
+            .max(px(0.));
+        let min = (rem_size * COMMIT_SUMMARY_MIN_REMS).min(max);
+        let height = (self.geometry.summary_height + mouse_y - self.origin_y).clamp(min, max);
+        if (height - self.geometry.summary_height).abs() < px(1.) {
+            return None;
+        }
+        let ratio = (height / self.geometry.panel_height * f32::from(COMMIT_DETAILS_SPLIT_SCALE))
+            .round() as u16;
+        Some(ratio.clamp(1, COMMIT_DETAILS_SPLIT_SCALE - 1))
+    }
 }
 
 const LOG_SHOW_DATE_MIN_WIDTH: f32 = 440.;
 const LOG_SHOW_AUTHOR_MIN_WIDTH: f32 = 620.;
 const LOG_DATE_COL_REMS: f32 = 7.25;
+const MAX_WRAPPED_COMMIT_REFS: usize = 8;
+const COMMIT_SUMMARY_INSET: Pixels = px(13.);
+const COMMIT_REF_GAP: Pixels = px(4.);
+const COMMIT_REF_ROW_REMS: f32 = 1.4;
+const COMMIT_REF_VIEWPORT_REMS: f32 = 6.3;
 
 impl DesktopView {
     pub(super) fn history(
@@ -87,29 +130,19 @@ impl DesktopView {
         };
         let log_and_details_width = (available - branches_occupied).max(px(280.));
         let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom;
-        let details_width = if has_commit_file {
-            (log_and_details_width * 0.46).clamp(px(260.), px(620.))
-        } else {
-            (log_and_details_width * 0.33).clamp(px(240.), px(368.))
-        };
+        // Opening a preview never shifts the log. Only an explicit drag borrows
+        // space from it, and the normal dock returns as soon as the file closes.
+        let details_width = (log_and_details_width * 0.33).clamp(px(240.), px(368.));
         let compact_history = !details_bottom && log_and_details_width < px(680. * scale);
         let details_visible = if compact_history {
             self.compact_history_details
         } else {
             self.show_commit_details
         };
-        let current_head_label = self.workspace.active_branch();
-        let log_tab_title = match self.workspace.branch_filter.as_deref() {
-            Some("HEAD") => match current_head_label {
-                Some(branch) => format!("Log · {}", middle_truncate_branch(branch, 26)),
-                None => tr("Log · 当前分支", "Log · HEAD").to_owned(),
-            },
-            Some(reference) => format!(
-                "Log · {}",
-                middle_truncate_branch(short_branch_display(reference), 26)
-            ),
-            None => tr("Log · 全部分支", "Log · All").to_owned(),
-        };
+        self.history_details
+            .right_preview_visible
+            .set(log_active && details_visible && !details_bottom && has_commit_file);
+        let log_tab_title = tr("提交历史", "History");
         div()
             .flex()
             .flex_col()
@@ -118,6 +151,21 @@ impl DesktopView {
             .min_h_0()
             .bg(rgb(theme().panel))
             .overflow_hidden()
+            // The second press may now hit the newly rendered preview, e.g. for a
+            // file at the bottom of the tree. Use the OS double-click sequence
+            // and the first press location, without a delayed single-click timer.
+            .capture_any_mouse_down(cx.listener(move |view, ev: &MouseDownEvent, window, cx| {
+                let first = view.history_details.file_click.take();
+                if log_active
+                    && details_visible
+                    && view.overlay.is_none()
+                    && view.workspace.selected_file.is_some()
+                    && is_file_double_click(first, ev)
+                {
+                    cx.stop_propagation();
+                    view.expand_commit_diff(window, cx);
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -139,7 +187,7 @@ impl DesktopView {
                             .items_center()
                             .gap(px(4.))
                             .child(
-                                workspace_tab("log-tab", log_tab_title.clone(), log_active)
+                                workspace_tab("log-tab", log_tab_title, log_active)
                                     .child(icon(
                                         Icon::Branch,
                                         if log_active {
@@ -308,8 +356,7 @@ impl DesktopView {
                                     .when(
                                         !commit_diff,
                                         |tab| {
-                                            tab.on_click(cx.listener(|view, _, _, cx| {
-                                                view.custom_tabs.active_id = None;
+                                            tab.on_click(cx.listener(|view, _, window, cx| {
                                                 if view.stash_patch_open() {
                                                     view.show_stash_patch(false, cx);
                                                 }
@@ -319,8 +366,7 @@ impl DesktopView {
                                                 if view.working_patch_open() {
                                                     view.show_working_patch(false, cx);
                                                 }
-                                                view.commit_diff_expanded = true;
-                                                cx.notify();
+                                                view.expand_commit_diff(window, cx);
                                             }))
                                         },
                                     ),
@@ -500,7 +546,7 @@ impl DesktopView {
                     }),
             )
             .child(if working_diff {
-                self.changes_workspace(viewport_height, cx)
+                self.changes_workspace(available, viewport_height, cx)
             } else if stash_diff {
                 self.stash_patch(available, cx)
             } else if shelf_diff {
@@ -508,7 +554,7 @@ impl DesktopView {
             } else if let Some(tab) = self.custom_tabs.active() {
                 self.render_active_custom_tab(tab, cx)
             } else if commit_diff && let Some(path) = self.workspace.selected_file.as_deref() {
-                self.expanded_commit_patch(path, cx)
+                self.expanded_commit_patch(path, available, cx)
             } else if let Some(open) = active_project_file.as_ref() {
                 self.project_file_viewer(open, available, cx)
             } else {
@@ -517,7 +563,7 @@ impl DesktopView {
                     row = row.child(self.branches_panel(branches_panel_width, cx));
                 }
                 if compact_history && details_visible {
-                    row.child(self.details(log_and_details_width, cx))
+                    row.child(self.details(log_and_details_width, viewport_height, cx))
                 } else if details_visible && details_bottom {
                     let max_bottom_h = (viewport_height - px(220.)).clamp(px(200.), px(640.));
                     let bottom_h = self
@@ -559,8 +605,23 @@ impl DesktopView {
                             .child(self.details_bottom(log_and_details_width, bottom_h, cx)),
                     )
                 } else if details_visible {
-                    row.child(self.log((log_and_details_width - details_width).max(px(220.)), cx))
-                        .child(self.details(details_width, cx))
+                    let (width, grip) = if has_commit_file {
+                        (
+                            self.history_details.preview.width(
+                                log_and_details_width,
+                                details_width,
+                                scale,
+                            ),
+                            preview::SASH_WIDTH,
+                        )
+                    } else {
+                        (details_width, px(0.))
+                    };
+                    row.child(self.log((log_and_details_width - width).max(px(220.)), cx))
+                        .when(has_commit_file, |row| {
+                            row.child(self.preview_sash(width, cx))
+                        })
+                        .child(self.details(width - grip, viewport_height, cx))
                 } else {
                     row.child(self.log(log_and_details_width, cx))
                 }
@@ -875,7 +936,31 @@ impl DesktopView {
             None => tr("全部分支", "All branches").to_owned(),
             Some(reference) => middle_truncate_branch(short_branch_display(reference), 20),
         };
-        let toolbar = workspace_header(tr("提交历史", "Commit history"), meta)
+        let scale = self.ui_scale as f32 / 100.;
+        let wide = width
+            >= px(if can_load_more || selected_count > 1 {
+                560.
+            } else {
+                420.
+            } * scale);
+        let toolbar = div()
+            .h(rems(2.5))
+            .px(px(10.))
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(7.))
+            .border_b_1()
+            .border_color(rgb(theme().border))
+            .child(
+                elide(meta.clone())
+                    .id("history-count")
+                    .tooltip(tooltip(meta))
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(rems(0.73))
+                    .text_color(rgb(theme().muted)),
+            )
             .when(can_load_more, |row| {
                 row.child(
                     text_button(
@@ -902,13 +987,12 @@ impl DesktopView {
                     })),
                 )
             });
-        let wide = width >= px(545. * self.ui_scale as f32 / 100.);
         let filters = div()
             .flex()
             .items_center()
             .gap(px(8.))
             .min_w_0()
-            .when(wide, |r| r.w((width * 0.57).min(px(420.))))
+            .when(wide, |r| r.w((width * 0.62).min(px(480.))))
             .when(!wide, |r| {
                 r.w_full()
                     .px(rems(1.))
@@ -985,12 +1069,24 @@ impl DesktopView {
                     )
                 })
                 .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |r| {
+                    let (symbol, label, next) = commit_time_toggle(self.commit_time_format);
                     r.child(
                         div()
                             .w(rems(LOG_DATE_COL_REMS))
                             .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(1.))
                             .whitespace_nowrap()
-                            .text_align(TextAlign::Right)
+                            .child(
+                                icon_button("log-time-format", symbol, label)
+                                    .size(px(22.))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.set_commit_time_format(next, cx);
+                                    })),
+                            )
                             .child(tr("时间", "When")),
                     )
                 })
@@ -1045,15 +1141,15 @@ impl DesktopView {
                         };
                         let oid = commit.oid.clone();
                         let context_oid = commit.oid.clone();
+                        let exact_time = format_commit_exact_datetime(commit);
                         Some(
                             log_entry()
                                 .id(("commit", source))
                                 .role(Role::ListItem)
                                 .aria_label(format!(
-                                    "{}，{}，{}",
+                                    "{}，{}，{exact_time}",
                                     subject(commit),
                                     commit.author,
-                                    format_commit_exact_datetime(commit)
                                 ))
                                 .aria_selected(selected)
                                 .tab_index(0)
@@ -1070,7 +1166,14 @@ impl DesktopView {
                                 })
                                 .focus_visible(|s| s.bg(rgb(theme().active)))
                                 .child(graph::cell(graph.clone(), source, graph_width))
-                                .child(commit_columns(commit, source, width, &now))
+                                .child(commit_columns(
+                                    commit,
+                                    source,
+                                    width,
+                                    &now,
+                                    view.commit_time_format,
+                                    exact_time,
+                                ))
                                 .on_click(window.listener_for(
                                     &entity,
                                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -1193,13 +1296,8 @@ impl DesktopView {
         file_count: usize,
         patch_open: bool,
     ) -> Div {
-        let file_count_label = (!self.workspace.changes_loading).then(|| {
-            if is_zh() {
-                format!("{file_count} 个文件")
-            } else {
-                format!("{file_count} files")
-            }
-        });
+        let file_count_label = (!self.workspace.changes_loading)
+            .then(|| super::daily::commit_file_count_suffix(file_count));
         div()
             .h(rems(1.9375))
             .px(px(12.))
@@ -1227,27 +1325,39 @@ impl DesktopView {
                     .child(lbl)
             }))
             .child(div().flex_1())
-            .when(!patch_open && file_count > 0 && width >= px(260.), |h| {
-                h.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme().subtle))
-                        .child(tr("单击预览 · 双击展开", "Click preview · Dbl-click")),
-                )
-            })
+            .when(
+                !patch_open
+                    && file_count > 0
+                    && width >= px(if is_zh() { 260. } else { 310. } * self.ui_scale as f32 / 100.),
+                |h| {
+                    h.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme().subtle))
+                            .child(tr("单击预览 · 双击展开", "Click preview · Dbl-click")),
+                    )
+                },
+            )
     }
 
-    fn details(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+    fn details(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
+        let panel = div()
+            .w(width)
+            .h_full()
+            .min_w_0()
+            .min_h_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(theme().border));
+        if let Some(path) = self.workspace.selected_file.as_deref() {
+            return panel.child(self.right_diff_preview(path, width - px(1.), height, cx));
+        }
         let selected_commits = self.resolve_selected_commits();
         if selected_commits.is_empty() {
-            return div()
-                .w(width)
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .border_l_1()
-                .border_color(rgb(theme().border))
+            return panel
                 .child(pane_heading(tr("提交详情", "Commit Details"), None))
                 .child(empty(tr(
                     "选择提交后查看详情与变更文件",
@@ -1255,70 +1365,123 @@ impl DesktopView {
                 )));
         }
 
-        let patch_open = self.workspace.selected_file.is_some();
         let file_count = self.workspace.changes.len();
         let changes_header =
-            self.build_changes_header(width, selected_commits.len() > 1, file_count, patch_open);
+            self.build_changes_header(width, selected_commits.len() > 1, file_count, false);
 
         if selected_commits.len() == 1 {
-            let commit = selected_commits[0];
-            let summary_mode = if patch_open {
-                SummaryMode::Compact
-            } else {
-                SummaryMode::Standard
-            };
-            return div()
-                .w(width)
-                .min_h_0()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .border_l_1()
-                .border_color(rgb(theme().border))
-                .child(self.commit_summary(commit, summary_mode, cx))
-                .child(changes_header)
+            let geometry = Rc::new(Cell::new(None));
+            let measured = geometry.clone();
+            let split = self
+                .commit_details_right_drag
+                .as_ref()
+                .and_then(|drag| drag.split)
+                .or(self.commit_details_right_split);
+            return panel
+                .on_children_prepainted(move |bounds, _, _| {
+                    if let [summary, _, changes] = bounds.as_slice() {
+                        measured.set(Some(CommitDetailsSplitGeometry {
+                            summary_height: summary.size.height,
+                            panel_height: changes.bottom_right().y - summary.origin.y,
+                        }));
+                    }
+                })
+                .child(self.commit_summary(
+                    selected_commits[0],
+                    SummaryMode::Right { split },
+                    width - px(1.),
+                    cx,
+                ))
+                .child(self.commit_details_splitter(geometry, cx))
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .min_h_0()
-                        .when(patch_open, |pane| pane.h(px(142.)).flex_shrink_0())
-                        .when(!patch_open, |pane| pane.flex_1())
+                        .flex_1()
+                        .min_h(rems(CHANGED_FILES_MIN_REMS))
+                        // Leave room below the directory chain to select a file
+                        // in short windows, unless the user set a split explicitly.
+                        .when(split.is_none(), |pane| pane.min_h(relative(0.48)))
+                        .child(changes_header)
                         .child(self.changed_files(cx)),
-                )
-                .when_some(self.workspace.selected_file.as_deref(), |col, path| {
-                    col.child(self.patch(path, true, cx))
-                });
+                );
         }
 
-        // Multi-commit selection layout:
-        // Top batch header + combined changed file tree + bottom scrollable list of selected commits.
-        // When a file is clicked for inline diff preview, the bottom commit list collapses to give room to the diff.
-        div()
-            .w(width)
-            .min_h_0()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .border_l_1()
-            .border_color(rgb(theme().border))
+        panel
             .child(self.multi_commit_header(&selected_commits, cx))
             .child(changes_header)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_h_0()
-                    .when(patch_open, |pane| pane.h(px(142.)).flex_shrink_0())
-                    .when(!patch_open, |pane| pane.flex_1())
-                    .child(self.changed_files(cx)),
+            .child(self.changed_files(cx))
+            .child(self.multi_commit_list(&selected_commits, cx))
+    }
+
+    fn commit_details_splitter(
+        &self,
+        geometry: Rc<Cell<Option<CommitDetailsSplitGeometry>>>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        horizontal_splitter("commit-details-right-splitter")
+            .role(Role::Splitter)
+            .aria_label(tr("调整提交详情高度", "Resize commit details"))
+            .tooltip(tooltip(
+                tr(
+                    "拖动调整高度 · 双击恢复自动",
+                    "Drag to resize · Double-click to reset",
+                )
+                .to_owned(),
+            ))
+            .when(self.commit_details_right_drag.is_some(), |grip| {
+                grip.bg(rgb(theme().accent_bg))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                    if event.click_count >= 2 {
+                        view.commit_details_right_drag = None;
+                        if view.commit_details_right_split.take().is_some() {
+                            view.save_preferences();
+                        }
+                    } else if let Some(geometry) = geometry.get()
+                        && geometry.panel_height > px(0.)
+                    {
+                        view.commit_details_right_drag = Some(CommitDetailsSplitDrag {
+                            origin_y: event.position.y,
+                            geometry,
+                            split: None,
+                        });
+                    }
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
             )
-            .when(!patch_open, |col| {
-                col.child(self.multi_commit_list(&selected_commits, cx))
-            })
-            .when_some(self.workspace.selected_file.as_deref(), |col, path| {
-                col.child(self.patch(path, true, cx))
-            })
+    }
+
+    pub(super) fn move_commit_details_split(
+        &mut self,
+        event: &MouseMoveEvent,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.finish_commit_details_split(cx);
+        } else if let Some(drag) = &mut self.commit_details_right_drag {
+            let next = drag.split_at(event.position.y, window.rem_size());
+            if drag.split != next {
+                drag.split = next;
+                cx.notify();
+            }
+        }
+    }
+
+    pub(super) fn finish_commit_details_split(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.commit_details_right_drag.take() {
+            if let Some(split) = drag.split
+                && self.commit_details_right_split != Some(split)
+            {
+                self.commit_details_right_split = Some(split);
+                self.save_preferences();
+            }
+            cx.notify();
+        }
     }
 
     /// 底部停靠模式下的提交详情：宽屏左侧展示完整虚拟化变更文件树、右侧平铺元信息/多选列表或全幅内联 Diff，窄屏自动退回单栏。
@@ -1340,14 +1503,20 @@ impl DesktopView {
 
         let scale = self.ui_scale as f32 / 100.;
         if width < px(560. * scale) {
-            let patch_open = self.workspace.selected_file.is_some();
+            if let Some(path) = self.workspace.selected_file.as_deref() {
+                return div()
+                    .w(width)
+                    .h(height)
+                    .min_h_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .bg(rgb(theme().panel))
+                    .child(self.patch(path, false, width, cx));
+            }
             let file_count = self.workspace.changes.len();
-            let changes_header = self.build_changes_header(
-                width,
-                selected_commits.len() > 1,
-                file_count,
-                patch_open,
-            );
+            let changes_header =
+                self.build_changes_header(width, selected_commits.len() > 1, file_count, false);
             return div()
                 .w(width)
                 .h(height)
@@ -1357,7 +1526,7 @@ impl DesktopView {
                 .flex_col()
                 .bg(rgb(theme().panel))
                 .child(if selected_commits.len() == 1 {
-                    self.commit_summary(selected_commits[0], SummaryMode::Compact, cx)
+                    self.commit_summary(selected_commits[0], SummaryMode::Compact, width, cx)
                         .into_any_element()
                 } else {
                     self.multi_commit_header(&selected_commits, cx)
@@ -1369,13 +1538,9 @@ impl DesktopView {
                         .flex()
                         .flex_col()
                         .min_h_0()
-                        .when(patch_open, |pane| pane.h(px(110.)).flex_shrink_0())
-                        .when(!patch_open, |pane| pane.flex_1())
+                        .flex_1()
                         .child(self.changed_files(cx)),
-                )
-                .when_some(self.workspace.selected_file.as_deref(), |col, path| {
-                    col.child(self.patch(path, true, cx))
-                });
+                );
         }
 
         let left_w = (width * 0.34).clamp(px(250.), px(420.));
@@ -1454,10 +1619,16 @@ impl DesktopView {
             .border_color(rgb(theme().border))
             .child(
                 if let Some(path) = self.workspace.selected_file.as_deref() {
-                    self.patch(path, false, cx).into_any_element()
-                } else if selected_commits.len() == 1 {
-                    self.commit_summary(selected_commits[0], SummaryMode::Fill, cx)
+                    self.patch(path, false, width - left_w - px(1.), cx)
                         .into_any_element()
+                } else if selected_commits.len() == 1 {
+                    self.commit_summary(
+                        selected_commits[0],
+                        SummaryMode::Fill,
+                        width - left_w - px(1.),
+                        cx,
+                    )
+                    .into_any_element()
                 } else {
                     div()
                         .flex()
@@ -1708,6 +1879,7 @@ impl DesktopView {
     ) -> AnyElement {
         let count = commits.len();
         let now = chrono::Local::now();
+        let time_format = self.commit_time_format;
         let owned_commits: Rc<Vec<Commit>> =
             Rc::new(commits.iter().map(|c| (*c).clone()).collect());
         let weak_view = cx.weak_entity();
@@ -1722,10 +1894,12 @@ impl DesktopView {
                     let copy_oid = commit.oid.clone();
                     let focus_oid = commit.oid.clone();
                     let short = short_oid(&oid).to_owned();
-                    let date_display = format_commit_time(commit, &now);
+                    let date_display = format_commit_time(commit, &now, time_format);
                     Some(
                         div()
                             .id(("multi-commit-card", idx))
+                            .w_full()
+                            .min_w_0()
                             .h(px(54.))
                             .px(px(12.))
                             .py(px(6.))
@@ -1742,7 +1916,9 @@ impl DesktopView {
                                     .items_center()
                                     .gap(px(5.))
                                     .min_w_0()
-                                    .children(commit.refs.iter().take(2).map(ref_pill_compact))
+                                    .children(commit.refs.iter().take(2).map(|reference| {
+                                        ref_pill_compact(reference).max_w(relative(0.28))
+                                    }))
                                     .child(
                                         elide(subject(commit).to_owned())
                                             .flex_1()
@@ -1761,17 +1937,20 @@ impl DesktopView {
                                     .child(author_avatar(&commit.author, 15.))
                                     .child(
                                         elide(commit.author.clone())
+                                            .flex_1()
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme().text)),
                                     )
                                     .child(
                                         elide(date_display)
-                                            .flex_1()
+                                            .id(("multi-commit-time", idx))
+                                            .tooltip(tooltip(format_commit_exact_datetime(commit)))
                                             .text_color(rgb(theme().subtle)),
                                     )
                                     .child(
                                         div()
                                             .id(("multi-copy-oid", idx))
+                                            .flex_shrink_0()
                                             .role(Role::Button)
                                             .aria_label(tr("复制提交 ID", "Copy commit hash"))
                                             .tab_index(0)
@@ -1808,6 +1987,7 @@ impl DesktopView {
                                     .child(
                                         div()
                                             .id(("multi-focus-single", idx))
+                                            .flex_shrink_0()
                                             .role(Role::Button)
                                             .aria_label(tr(
                                                 "仅查看此提交",
@@ -1850,6 +2030,14 @@ impl DesktopView {
     }
 
     fn changed_files(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.changed_files_with_scroll(&self.change_scroll, cx)
+    }
+
+    fn changed_files_with_scroll(
+        &self,
+        scroll: &gpui::UniformListScrollHandle,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         if self.workspace.changes.is_empty() && self.workspace.parent_changes.is_empty() {
             let is_multi = self.workspace.selected_commits.len() > 1;
             return empty(if self.workspace.changes_loading {
@@ -1881,7 +2069,7 @@ impl DesktopView {
                     count,
                     cx.processor(|view, range: Range<usize>, _, cx| view.change_items(range, cx)),
                 )
-                .track_scroll(&self.change_scroll)
+                .track_scroll(scroll)
                 .flex_1()
                 .min_h_0()
                 .px(px(4.))
@@ -2134,30 +2322,38 @@ impl DesktopView {
                     .text_color(rgb(status_fg))
                     .child(file.status.clone()),
             )
-            .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-                let file_changed = view.workspace.selected_file.as_ref() != Some(&click_path)
-                    || view.workspace.selected_file_parent != click_parent;
-                if let Some(parent) = click_parent.clone() {
-                    view.dispatch(
-                        Action::SelectParentFile {
-                            parent_oid: parent,
-                            path: click_path.clone(),
-                        },
-                        cx,
-                    );
-                } else {
-                    view.dispatch(Action::SelectFile(click_path.clone()), cx);
-                }
-                if file_changed && view.workspace.selected_file.as_ref() == Some(&click_path) {
-                    view.change_scroll
-                        .scroll_to_item(visible_index, ScrollStrategy::Nearest);
-                }
-                if event.click_count() >= 2 {
-                    view.custom_tabs.active_id = None;
-                    view.commit_diff_expanded = true;
-                    cx.notify();
-                }
-            }))
+            .on_click(
+                cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                    let file_changed = view.workspace.selected_file.as_ref() != Some(&click_path)
+                        || view.workspace.selected_file_parent != click_parent;
+                    if file_changed {
+                        if let Some(parent) = click_parent.clone() {
+                            view.dispatch(
+                                Action::SelectParentFile {
+                                    parent_oid: parent,
+                                    path: click_path.clone(),
+                                },
+                                cx,
+                            );
+                        } else {
+                            view.dispatch(Action::SelectFile(click_path.clone()), cx);
+                        }
+                        if view.workspace.selected_file.as_ref() != Some(&click_path)
+                            || view.workspace.selected_file_parent != click_parent
+                        {
+                            return;
+                        }
+                        view.change_scroll
+                            .scroll_to_item(visible_index, ScrollStrategy::Nearest);
+                    }
+                    if event.click_count() >= 2 && !file_changed {
+                        view.expand_commit_diff(window, cx);
+                    } else {
+                        view.focus.focus(window, cx);
+                        view.history_details.file_click = event.mouse_position();
+                    }
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
@@ -2183,6 +2379,7 @@ impl DesktopView {
         &self,
         commit: &Commit,
         mode: SummaryMode,
+        width: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let compact = mode == SummaryMode::Compact;
@@ -2201,8 +2398,6 @@ impl DesktopView {
             .join("  ");
         let can_pick = self.can_start_cherry_pick();
         let writable = self.daily_can_write();
-        let date_display = format_commit_detail_time(commit, &chrono::Local::now());
-
         let meta = |name: &'static str, value: AnyElement| {
             div()
                 .flex()
@@ -2219,53 +2414,97 @@ impl DesktopView {
                 )
                 .child(value)
         };
-        div()
+        let pane = div()
             .id("commit-details")
-            .when(fill, |d| d.flex_1().min_h_0().overflow_y_scroll())
-            .when(!fill, |d| {
-                d.flex_shrink_0()
-                    .border_b_1()
-                    .border_color(rgb(theme().border))
-                    .overflow_y_scroll()
-                    .max_h(px(if compact { 138. } else { 286. }))
-            })
-            .bg(rgb(theme().sidebar_bg))
-            .px(px(13.))
+            .overflow_y_scroll()
+            .when(!fill, |d| d.border_b_1().border_color(rgb(theme().border)));
+        let pane = match mode {
+            SummaryMode::Compact => pane.flex_shrink_0().max_h(px(138.)),
+            SummaryMode::Right { split } => pane
+                .min_h(rems(COMMIT_SUMMARY_MIN_REMS))
+                .when_some(split, |pane, split| {
+                    pane.h(relative(
+                        f32::from(split) / f32::from(COMMIT_DETAILS_SPLIT_SCALE),
+                    ))
+                })
+                .when(split.is_none(), |pane| pane.max_h(px(286.))),
+            SummaryMode::Preview => pane.flex_shrink_0().max_h(relative(0.38)),
+            SummaryMode::Fill => pane.flex_1().min_h_0(),
+        };
+        pane.bg(rgb(theme().sidebar_bg))
+            .px(COMMIT_SUMMARY_INSET)
             .py(px(if compact { 9. } else { 12. }))
             .flex()
             .flex_col()
-            .gap(px(if compact { 6. } else { 8. }))
+            .gap(px(5.))
             .child(
                 div()
-                    .text_size(rems(0.76))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(theme().muted))
-                    .child(tr("提交详情", "Commit details")),
-            )
-            .child(
-                div()
-                    .text_size(rems(1.01))
-                    .line_height(rems(1.42))
+                    .text_size(rems(0.97))
+                    .line_height(rems(1.32))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().text))
                     .child(subject(commit).to_owned()),
             )
             .when_some(
-                (!compact)
-                    .then(|| {
-                        self.workspace
-                            .selected_commit_bodies
-                            .get(&commit.oid)
-                            .cloned()
-                    })
-                    .flatten(),
+                self.workspace
+                    .selected_commit_bodies
+                    .get(&commit.oid)
+                    .filter(|body| !compact && !body.is_empty()),
                 |pane, body| {
+                    let expanded = self.history_details.body_expanded;
+                    let long = body.len() > 32 || body.contains('\n');
+                    let preview = if long && !expanded {
+                        body.chars()
+                            .take(160)
+                            .map(|c| if c.is_whitespace() { ' ' } else { c })
+                            .collect()
+                    } else {
+                        body.clone()
+                    };
                     pane.child(
                         div()
-                            .text_size(rems(0.76))
-                            .line_height(rems(1.32))
-                            .text_color(rgb(theme().muted))
-                            .child(body),
+                            .flex()
+                            .items_start()
+                            .gap(px(4.))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(rems(0.75))
+                                    .line_height(rems(1.16))
+                                    .text_color(rgb(theme().muted))
+                                    .when(long && !expanded, |d| {
+                                        d.line_clamp(2).max_h(rems(2.32)).text_ellipsis()
+                                    })
+                                    .child(preview),
+                            )
+                            .when(long, |row| {
+                                row.child(
+                                    icon_button(
+                                        "commit-body-toggle",
+                                        if expanded {
+                                            Icon::ChevronDown
+                                        } else {
+                                            Icon::ChevronRight
+                                        },
+                                        if expanded {
+                                            tr("收起提交正文", "Collapse message")
+                                        } else {
+                                            tr("展开提交正文", "Expand message")
+                                        },
+                                    )
+                                    .aria_expanded(expanded)
+                                    .size(px(19.))
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            view.history_details.body_expanded =
+                                                !view.history_details.body_expanded;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            }),
                     )
                 },
             )
@@ -2281,9 +2520,18 @@ impl DesktopView {
                     .into_any_element(),
             ))
             .when(!compact, |d| {
+                let date_display = format_commit_detail_time(
+                    commit,
+                    &chrono::Local::now(),
+                    self.commit_time_format,
+                );
                 d.child(meta(
                     tr("时间", "Date"),
-                    elide(date_display).into_any_element(),
+                    elide(date_display.clone())
+                        .id("commit-detail-time")
+                        .text_size(rems(0.71))
+                        .tooltip(tooltip(date_display))
+                        .into_any_element(),
                 ))
             })
             .child(meta(
@@ -2315,7 +2563,6 @@ impl DesktopView {
                     elide(parents).font_family(mono_font()).into_any_element(),
                 ))
             })
-            .when(!compact, |pane| pane.children(self.containing_refs_row(cx)))
             .when(!compact, |pane| {
                 pane.child(
                     div()
@@ -2332,6 +2579,7 @@ impl DesktopView {
                                 can_pick,
                             )
                             .h(px(25.))
+                            .px(if width < px(280.) { px(3.) } else { px(7.) })
                             .text_size(px(11.5))
                             .when(can_pick, |btn| {
                                 btn.on_click(cx.listener(move |view, _, window, cx| {
@@ -2348,6 +2596,7 @@ impl DesktopView {
                                 writable,
                             )
                             .h(px(25.))
+                            .px(if width < px(280.) { px(3.) } else { px(7.) })
                             .text_size(px(11.5))
                             .when(writable, |btn| {
                                 btn.on_click(cx.listener(move |view, _, window, cx| {
@@ -2386,6 +2635,18 @@ impl DesktopView {
                         ),
                 )
             })
+            .when(!compact, |pane| {
+                pane.children(self.containing_refs_row(width - COMMIT_SUMMARY_INSET * 2., cx))
+            })
+    }
+
+    fn expand_commit_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_details.file_click = None;
+        self.set_hovered_hint(None, cx);
+        self.custom_tabs.active_id = None;
+        self.commit_diff_expanded = true;
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     pub(super) fn close_diff(&mut self, cx: &mut Context<Self>) {
@@ -2393,7 +2654,7 @@ impl DesktopView {
         self.dispatch(Action::CloseDiff, cx);
     }
 
-    fn containing_refs_row(&self, cx: &mut Context<Self>) -> Option<Div> {
+    fn containing_refs_row(&self, width: Pixels, cx: &mut Context<Self>) -> Option<Div> {
         let refs = &self.workspace.selected_commit_refs;
         let loading = self.workspace.commit_refs_loading;
         if loading && refs.is_empty() {
@@ -2421,21 +2682,10 @@ impl DesktopView {
             );
         }
 
-        let branch_count = refs
-            .iter()
-            .filter(|r| !matches!(r.kind, CommitRefKind::Tag))
-            .count();
+        // history::containing_refs sorts by kind, with tags after all branches.
+        let branch_count = refs.partition_point(|r| r.kind != CommitRefKind::Tag);
         let tag_count = refs.len() - branch_count;
-        let summary_label = match (branch_count, tag_count) {
-            (b, 0) if is_zh() => format!("所属分支 ({b})"),
-            (1, 0) => "In 1 branch".to_owned(),
-            (b, 0) => format!("In {b} branches"),
-            (0, t) if is_zh() => format!("所属标签 ({t})"),
-            (0, 1) => "In 1 tag".to_owned(),
-            (0, t) => format!("In {t} tags"),
-            (b, t) if is_zh() => format!("所属分支 ({b}) · 标签 ({t})"),
-            (b, t) => format!("In {b} branches · {t} tags"),
-        };
+        let summary_label = containing_refs_summary(branch_count, tag_count, is_zh());
 
         let expanded = self.commit_refs_expanded;
         Some(
@@ -2466,54 +2716,179 @@ impl DesktopView {
                             theme().subtle,
                         ))
                         .child(summary_label)
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.commit_refs_expanded = !v.commit_refs_expanded;
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.commit_refs_expanded = !view.commit_refs_expanded;
+                            view.save_preferences();
                             cx.notify();
                         })),
                 )
-                .when(expanded, |r| {
-                    r.child(div().flex().flex_wrap().gap(px(4.)).children(
-                        refs.iter().enumerate().map(|(idx, r)| {
-                            let full_ref = match r.kind {
-                                CommitRefKind::Head | CommitRefKind::LocalBranch => {
-                                    format!("refs/heads/{}", r.name)
-                                }
-                                CommitRefKind::RemoteBranch => format!("refs/remotes/{}", r.name),
-                                CommitRefKind::Tag => format!("refs/tags/{}", r.name),
-                            };
-                            let active =
-                                self.workspace.branch_filter.as_deref() == Some(full_ref.as_str());
-                            let hover_label = if is_zh() {
-                                format!("{}（点击按此引用筛选提交日志）", r.name)
-                            } else {
-                                format!("{} (click to filter log)", r.name)
-                            };
-                            div()
-                                .id(("containing-ref-pill", idx))
-                                .role(Role::Button)
-                                .aria_label(r.name.clone())
-                                .tab_index(0)
-                                .rounded(px(4.))
-                                .when(active, |d| d.border_1().border_color(rgb(theme().brand)))
-                                .hover(|s| s.opacity(0.86))
-                                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                                    view.set_hovered_hint(hovered.then(|| hover_label.clone()), cx);
-                                }))
-                                .child(ref_pill_full(r))
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    let next = if view.workspace.branch_filter.as_deref()
-                                        == Some(full_ref.as_str())
-                                    {
-                                        None
-                                    } else {
-                                        Some(full_ref.clone())
-                                    };
-                                    view.dispatch(Action::SetBranchFilter(next), cx);
-                                }))
-                        }),
-                    ))
+                .when(expanded, |section| {
+                    section.child(self.containing_ref_badges(width, cx))
                 }),
         )
+    }
+
+    fn containing_ref_badges(&self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let refs = &self.workspace.selected_commit_refs;
+        let many = refs.len() > MAX_WRAPPED_COMMIT_REFS;
+        if many && let Some(rows) = self.containing_ref_rows(width, cx) {
+            let refs = refs.clone();
+            let row_count = rows.len();
+            let height = rems(COMMIT_REF_VIEWPORT_REMS.min(COMMIT_REF_ROW_REMS * row_count as f32));
+            return uniform_list(
+                "containing-refs-list",
+                row_count,
+                cx.processor(move |view, range: Range<usize>, _, cx| {
+                    range
+                        .map(|row| {
+                            div()
+                                .h(rems(COMMIT_REF_ROW_REMS))
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .gap(COMMIT_REF_GAP)
+                                .overflow_hidden()
+                                .children(
+                                    rows[row].clone().map(|index| {
+                                        view.containing_ref_pill(index, &refs[index], cx)
+                                    }),
+                                )
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.commit_refs_scroll)
+            .h(height)
+            .flex_shrink_0()
+            .into_any_element();
+        }
+
+        // Show a bounded preview as soon as the refs arrive, while their rows are computed.
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(COMMIT_REF_GAP)
+            .when(many, |preview| {
+                preview
+                    .max_h(rems(COMMIT_REF_VIEWPORT_REMS))
+                    .overflow_hidden()
+            })
+            .children(
+                refs.iter()
+                    .take(MAX_WRAPPED_COMMIT_REFS)
+                    .enumerate()
+                    .map(|(index, reference)| self.containing_ref_pill(index, reference, cx)),
+            )
+            .into_any_element()
+    }
+
+    fn containing_ref_rows(
+        &self,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<Rc<Vec<Range<usize>>>> {
+        let width = width.floor().max(px(1.));
+        let rem_size = px(16. * f32::from(self.ui_scale) / 100.);
+        let font_size = rem_size * PILL_TEXT_REMS;
+        let refs = &self.workspace.selected_commit_refs;
+        let mut layout = self.history_details.containing_refs.borrow_mut();
+        if layout.font_size != font_size || !Arc::ptr_eq(&layout.refs, refs) {
+            *layout = ContainingRefLayout {
+                refs: refs.clone(),
+                font_size,
+                ..Default::default()
+            };
+        }
+        if layout.width == width || layout.pending.is_some() {
+            return layout.rows.clone();
+        }
+
+        let pending = Arc::new(());
+        let current = Arc::downgrade(&pending);
+        let cancel = current.clone();
+        layout.pending = Some(pending);
+        let refs = refs.clone();
+        let text_system = cx.text_system().clone();
+        let badge_widths = layout.badge_widths.clone();
+        let background = cx.background_executor().spawn(async move {
+            let badge_widths = match badge_widths {
+                Some(widths) => widths,
+                None => Arc::new(measure_containing_refs(
+                    &refs,
+                    text_system,
+                    font_size,
+                    &cancel,
+                )?),
+            };
+            (cancel.strong_count() > 0).then(|| {
+                let rows = wrap_containing_refs(&badge_widths, width);
+                (rows, badge_widths)
+            })
+        });
+        cx.spawn(async move |view, cx| {
+            let Some((rows, badge_widths)) = background.await else {
+                return;
+            };
+            let _ = view.update(cx, |view, cx| {
+                if current.strong_count() == 0 {
+                    return;
+                }
+                let mut layout = view.history_details.containing_refs.borrow_mut();
+                layout.set_rows(
+                    rows,
+                    rem_size * COMMIT_REF_ROW_REMS,
+                    &view.commit_refs_scroll,
+                );
+                layout.width = width;
+                layout.badge_widths = Some(badge_widths);
+                layout.pending = None;
+                cx.notify();
+            });
+        })
+        .detach();
+        layout.rows.clone()
+    }
+
+    fn containing_ref_pill(
+        &self,
+        index: usize,
+        reference: &CommitRef,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let prefix = match reference.kind {
+            CommitRefKind::Head | CommitRefKind::LocalBranch => "refs/heads/",
+            CommitRefKind::RemoteBranch => "refs/remotes/",
+            CommitRefKind::Tag => "refs/tags/",
+        };
+        let name = &reference.name;
+        let full_ref = format!("{prefix}{name}");
+        let active = self.workspace.branch_filter.as_deref() == Some(full_ref.as_str());
+        let hover_label = if is_zh() {
+            format!("{name}（点击按此引用筛选提交日志）")
+        } else {
+            format!("{name} (click to filter log)")
+        };
+        div()
+            .id(("containing-ref-pill", index))
+            .role(Role::Button)
+            .aria_label(name.clone())
+            .tab_index(0)
+            .max_w_full()
+            .rounded(px(4.))
+            .when(active, |d| d.border_1().border_color(rgb(theme().brand)))
+            .hover(|s| s.opacity(0.86))
+            .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                view.set_hovered_hint(hovered.then(|| hover_label.clone()), cx);
+            }))
+            .child(ref_pill_full(reference))
+            .on_click(cx.listener(move |view, _, _, cx| {
+                let next = if view.workspace.branch_filter.as_deref() == Some(full_ref.as_str()) {
+                    None
+                } else {
+                    Some(full_ref.clone())
+                };
+                view.dispatch(Action::SetBranchFilter(next), cx);
+            }))
     }
 
     fn commit_diff_column_labels(&self, path: Option<&Path>) -> (String, String) {
@@ -2609,10 +2984,11 @@ impl DesktopView {
     fn render_commit_patch_body(
         &self,
         side_by_side: bool,
-        list_id: &'static str,
-        path: Option<&Path>,
+        place: DiffPlace,
+        path: &Path,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.history_details.rendered_split.set(side_by_side);
         if self.workspace.diff_loading && self.history_details.patch_ref().is_none() {
             empty(tr("正在读取 Diff…", "Loading Diff…")).into_any_element()
         } else if let Some(patch) = self
@@ -2621,7 +2997,16 @@ impl DesktopView {
             .clone()
             .filter(|patch| !patch.lines.is_empty())
         {
-            let (left_label, right_label) = self.commit_diff_column_labels(path);
+            let list_id = match place {
+                DiffPlace::Inline => "patch-lines",
+                DiffPlace::Expanded => "expanded-patch-lines",
+                DiffPlace::Fullscreen => "fullscreen-commit-patch-lines",
+            };
+            let scroll = if place == DiffPlace::Inline && !side_by_side {
+                &self.history_details.inline_scroll
+            } else {
+                &self.diff_scroll
+            };
             let on_expand_omitted: Option<ExpandOmittedFn> = (!self.workspace.diff_full_context)
                 .then(|| {
                     let weak = cx.entity().downgrade();
@@ -2641,11 +3026,30 @@ impl DesktopView {
                         },
                     ) as ExpandOmittedFn
                 });
+            if !side_by_side {
+                let gutter = if place == DiffPlace::Inline
+                    && self.commit_details_position == CommitDetailsPosition::Right
+                {
+                    UnifiedGutter::Compact
+                } else {
+                    UnifiedGutter::Both
+                };
+                return render_unified_patch(
+                    list_id,
+                    patch,
+                    scroll,
+                    gutter,
+                    None,
+                    on_expand_omitted,
+                    Some(self.diff_selection_host(cx)),
+                );
+            }
+            let (left_label, right_label) = self.commit_diff_column_labels(Some(path));
             render_patch_view_with_options(
                 list_id,
                 patch,
                 side_by_side,
-                &self.diff_scroll,
+                scroll,
                 &left_label,
                 &right_label,
                 None,
@@ -2661,7 +3065,47 @@ impl DesktopView {
         }
     }
 
-    pub(super) fn render_fullscreen_commit_diff(&self, cx: &mut Context<Self>) -> Div {
+    fn commit_file_order(&self) -> (&FileOrder, &[ChangedFile]) {
+        self.history_details.changes.file_order(&self.workspace)
+    }
+
+    fn navigate_commit_file(&mut self, next: bool, cx: &mut Context<Self>) {
+        let Some(path) = &self.workspace.selected_file else {
+            return;
+        };
+        let (order, files) = self.commit_file_order();
+        let Some(&pos) = order.positions.get(path) else {
+            return;
+        };
+        let dest = if next {
+            Some(pos + 1)
+        } else {
+            pos.checked_sub(1)
+        };
+        let Some(dest) = dest else {
+            return;
+        };
+        let Some(change) = order.at(files, dest) else {
+            return;
+        };
+        let row = order.visible_row(dest);
+        let path = change.path.clone();
+        if let Some(parent_oid) = self.workspace.selected_file_parent.clone() {
+            self.dispatch(Action::SelectParentFile { parent_oid, path }, cx);
+        } else {
+            self.dispatch(Action::SelectFile(path), cx);
+        }
+        if let Some(row) = row {
+            self.change_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+    }
+
+    pub(super) fn render_fullscreen_commit_diff(
+        &self,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(path) = self.workspace.selected_file.clone() else {
             return div()
                 .flex()
@@ -2679,627 +3123,37 @@ impl DesktopView {
                 )
                 .child(empty(tr("未选择变更文件", "No file selected")));
         };
-        let path_label = path.to_string_lossy().into_owned();
-        let selected_parent = self.workspace.selected_file_parent.clone();
-        let files: &[ChangedFile] = selected_parent
-            .as_deref()
-            .and_then(|parent_oid| {
-                self.workspace
-                    .parent_changes
-                    .iter()
-                    .find(|g| g.parent_oid == parent_oid)
-                    .map(|g| g.files.as_slice())
-            })
-            .unwrap_or(&self.workspace.changes);
-        let current_idx = files.iter().position(|f| f.path == path);
-        let prev_path = current_idx
-            .filter(|&i| i > 0)
-            .and_then(|i| files.get(i - 1))
-            .map(|f| f.path.clone());
-        let next_path = current_idx
-            .and_then(|i| files.get(i + 1))
-            .map(|f| f.path.clone());
-        let status_badge = current_idx
-            .and_then(|i| files.get(i))
-            .map(|f| f.status.clone());
-        let counter = current_idx.map(|i| format!("{} / {}", i + 1, files.len()));
-        let prev_parent = selected_parent.clone();
-        let next_parent = selected_parent.clone();
-        let inspect_path = path.clone();
-        let inspect_rev = self
-            .workspace
-            .selected_commit
-            .clone()
-            .unwrap_or_else(|| "HEAD".to_owned());
-        let multi_count = self.workspace.selected_commits.len();
-        let can_full_context = multi_count <= 1 || self.workspace.changes_contiguous;
-        let multi_badge = (multi_count > 1).then(|| {
-            if self.workspace.changes_contiguous {
-                if is_zh() {
-                    format!("{multi_count} 条提交净变更")
-                } else {
-                    format!("{multi_count} commits · net")
-                }
-            } else if is_zh() {
-                format!("{multi_count} 条提交聚合")
-            } else {
-                format!("{multi_count} commits · combined")
-            }
-        });
-        let diff_count = self.history_details.patch.as_ref().map_or(0, |p| {
-            if self.diff_side_by_side {
-                p.diff_blocks.len()
-            } else {
-                p.unified_block_rows.len()
-            }
-        });
-        let diff_count_label = (diff_count > 0).then(|| {
-            if is_zh() {
-                format!("{diff_count} 处差异")
-            } else if diff_count == 1 {
-                "1 difference".to_owned()
-            } else {
-                format!("{diff_count} differences")
-            }
-        });
-
-        let header = self
-            .fullscreen_header_shell(cx)
-            .child(
-                command_button("fs-commit-prev-diff", "↑", false, diff_count > 0)
-                    .h(px(23.))
-                    .px(px(6.))
-                    .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
-                    .when(diff_count > 0, |btn| {
-                        btn.on_click(cx.listener(|view, _, _, cx| {
-                            view.jump_commit_diff_block(-1, cx);
-                        }))
-                    }),
-            )
-            .child(
-                command_button("fs-commit-next-diff", "↓", false, diff_count > 0)
-                    .h(px(23.))
-                    .px(px(6.))
-                    .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
-                    .when(diff_count > 0, |btn| {
-                        btn.on_click(cx.listener(|view, _, _, cx| {
-                            view.jump_commit_diff_block(1, cx);
-                        }))
-                    }),
-            )
-            .child(
-                div()
-                    .w(px(1.))
-                    .h(px(14.))
-                    .mx(px(2.))
-                    .bg(rgb(theme().border)),
-            )
-            .child(
-                command_button("fs-commit-prev-file", "←", false, prev_path.is_some())
-                    .h(px(23.))
-                    .px(px(7.))
-                    .tooltip(tooltip(
-                        tr("上一个变更文件", "Previous changed file").to_owned(),
-                    ))
-                    .when_some(prev_path, |btn, prev| {
-                        btn.on_click(cx.listener(move |view, _, _, cx| {
-                            if let Some(parent_oid) = prev_parent.clone() {
-                                view.dispatch(
-                                    Action::SelectParentFile {
-                                        parent_oid,
-                                        path: prev.clone(),
-                                    },
-                                    cx,
-                                );
-                            } else {
-                                view.dispatch(Action::SelectFile(prev.clone()), cx);
-                            }
-                        }))
-                    }),
-            )
-            .when_some(counter, |bar, text| {
-                bar.child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(11.))
-                        .text_color(rgb(theme().subtle))
-                        .child(text),
-                )
-            })
-            .child(
-                command_button("fs-commit-next-file", "→", false, next_path.is_some())
-                    .h(px(23.))
-                    .px(px(7.))
-                    .tooltip(tooltip(
-                        tr("下一个变更文件", "Next changed file").to_owned(),
-                    ))
-                    .when_some(next_path, |btn, next| {
-                        btn.on_click(cx.listener(move |view, _, _, cx| {
-                            if let Some(parent_oid) = next_parent.clone() {
-                                view.dispatch(
-                                    Action::SelectParentFile {
-                                        parent_oid,
-                                        path: next.clone(),
-                                    },
-                                    cx,
-                                );
-                            } else {
-                                view.dispatch(Action::SelectFile(next.clone()), cx);
-                            }
-                        }))
-                    }),
-            )
-            .child(
-                self.fullscreen_drag_region()
-                    .when_some(status_badge, |bar, status| {
-                        bar.child(pill(
-                            status,
-                            theme().accent_bg,
-                            theme().accent_border,
-                            theme().link,
-                        ))
-                    })
-                    .when_some(multi_badge, |bar, badge| {
-                        bar.child(pill(
-                            badge,
-                            theme().brand_bg,
-                            theme().brand_border,
-                            theme().brand_text,
-                        ))
-                    })
-                    .child(
-                        div()
-                            .id("fs-commit-diff-path")
-                            .min_w_0()
-                            .flex_1()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(elide(path_label)),
-                    )
-                    .when(self.workspace.diff_loading, |bar| {
-                        bar.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.))
-                                .text_color(rgb(theme().subtle))
-                                .child(tr("加载中…", "Loading…")),
-                        )
-                    })
-                    .when_some(diff_count_label, |bar, lbl| {
-                        bar.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(6.))
-                                .text_size(px(11.5))
-                                .text_color(rgb(theme().muted))
-                                .child(lbl),
-                        )
-                    }),
-            )
-            .child(self.diff_whitespace_controls("fs-commit-diff-ws", true, cx))
-            .child(self.diff_context_toggle(
-                "fs-commit-diff-context",
-                self.workspace.diff_full_context,
-                can_full_context,
-                Some(tr(
-                    "非连续多提交聚合补丁暂不支持完整文件上下文",
-                    "Full-file context is unavailable for non-contiguous combined commits",
-                )),
-                |view, full, cx| {
-                    view.dispatch(Action::SetDiffFullContext(full), cx);
-                },
-                cx,
-            ))
-            .child(self.diff_mode_toggle("fs-commit-diff-mode", cx))
-            .when_some(self.active_worktree().cloned(), |bar, wt| {
-                let cmp_oids = self.active_selected_commit_oids();
-                let cmp_parent = self.workspace.selected_file_parent.clone();
-                let cmp_file = self
-                    .workspace
-                    .changes
-                    .iter()
-                    .find(|f| f.path == path)
-                    .cloned()
-                    .unwrap_or_else(|| ChangedFile {
-                        path: path.clone(),
-                        status: "M".to_owned(),
-                        previous_path: None,
-                    });
-                let keep_full = self.workspace.diff_full_context;
-                bar.child(
-                    command_button(
-                        "fs-commit-compare-local",
-                        tr("与本地比较", "Compare with Local"),
-                        false,
-                        !cmp_oids.is_empty(),
-                    )
-                    .h(px(23.))
-                    .px(px(7.))
-                    .text_size(px(11.))
-                    .when(!cmp_oids.is_empty(), |btn| {
-                        btn.on_click(cx.listener(move |view, _, window, cx| {
-                            view.open_local_compare_tab(
-                                wt.clone(),
-                                cmp_oids.clone(),
-                                cmp_file.clone(),
-                                false,
-                                cmp_parent.clone(),
-                                cx,
-                            );
-                            if let Some(tab_id) = view.custom_tabs.active_id {
-                                view.enter_fullscreen_diff(
-                                    super::FullscreenDiffSource::CustomTab(tab_id),
-                                    keep_full,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }))
-                    }),
-                )
-            })
-            .child(
-                command_button(
-                    "fs-commit-inspect-file",
-                    tr("历史 / Blame", "History / Blame"),
-                    false,
-                    true,
-                )
-                .h(px(23.))
-                .px(px(7.))
-                .text_size(px(11.))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.open_file_inspect_dialog(
-                        inspect_rev.clone(),
-                        inspect_path.clone(),
-                        window,
-                        cx,
-                    );
-                })),
-            );
-
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(theme().panel))
-            .child(header)
+            .child(self.commit_diff_toolbar(&path, width, DiffPlace::Fullscreen, cx))
             .child(self.render_commit_patch_body(
                 self.diff_side_by_side,
-                "fullscreen-commit-patch-lines",
-                Some(&path),
+                DiffPlace::Fullscreen,
+                &path,
                 cx,
             ))
     }
 
-    fn expanded_commit_patch(&self, path: &Path, cx: &mut Context<Self>) -> Div {
-        let path_label = path.to_string_lossy().into_owned();
-        let selected_parent = self.workspace.selected_file_parent.clone();
-        let files: &[ChangedFile] = selected_parent
-            .as_deref()
-            .and_then(|parent_oid| {
-                self.workspace
-                    .parent_changes
-                    .iter()
-                    .find(|g| g.parent_oid == parent_oid)
-                    .map(|g| g.files.as_slice())
-            })
-            .unwrap_or(&self.workspace.changes);
-        let current_idx = files.iter().position(|f| f.path == path);
-        let prev_path = current_idx
-            .filter(|&i| i > 0)
-            .and_then(|i| files.get(i - 1))
-            .map(|f| f.path.clone());
-        let next_path = current_idx
-            .and_then(|i| files.get(i + 1))
-            .map(|f| f.path.clone());
-        let status_badge = current_idx
-            .and_then(|i| files.get(i))
-            .map(|f| f.status.clone());
-        let counter = current_idx.map(|i| format!("{} / {}", i + 1, files.len()));
-        let prev_parent = selected_parent.clone();
-        let next_parent = selected_parent.clone();
-        let inspect_path = path.to_path_buf();
-        let inspect_rev = self
-            .workspace
-            .selected_commit
-            .clone()
-            .unwrap_or_else(|| "HEAD".to_owned());
-        let multi_count = self.workspace.selected_commits.len();
-        let multi_badge = (multi_count > 1).then(|| {
-            if self.workspace.changes_contiguous {
-                if is_zh() {
-                    format!("{multi_count} 条提交净变更")
-                } else {
-                    format!("{multi_count} commits · net")
-                }
-            } else if is_zh() {
-                format!("{multi_count} 条提交聚合")
-            } else {
-                format!("{multi_count} commits · combined")
-            }
-        });
-
-        let diff_count = self.history_details.patch.as_ref().map_or(0, |p| {
-            if self.diff_side_by_side {
-                p.diff_blocks.len()
-            } else {
-                p.unified_block_rows.len()
-            }
-        });
-        let diff_count_label = (diff_count > 0).then(|| {
-            if is_zh() {
-                format!("{diff_count} 处差异")
-            } else if diff_count == 1 {
-                "1 difference".to_owned()
-            } else {
-                format!("{diff_count} differences")
-            }
-        });
-
+    fn expanded_commit_patch(&self, path: &Path, width: Pixels, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(
-                div()
-                    .h(px(38.))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .px(px(9.))
-                    .gap(px(6.))
-                    .border_b_1()
-                    .border_color(rgb(theme().border))
-                    .child(
-                        command_button("expanded-prev-diff", "↑", false, diff_count > 0)
-                            .h(px(23.))
-                            .px(px(6.))
-                            .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
-                            .when(diff_count > 0, |btn| {
-                                btn.on_click(cx.listener(|view, _, _, cx| {
-                                    view.jump_commit_diff_block(-1, cx);
-                                }))
-                            }),
-                    )
-                    .child(
-                        command_button("expanded-next-diff", "↓", false, diff_count > 0)
-                            .h(px(23.))
-                            .px(px(6.))
-                            .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
-                            .when(diff_count > 0, |btn| {
-                                btn.on_click(cx.listener(|view, _, _, cx| {
-                                    view.jump_commit_diff_block(1, cx);
-                                }))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(1.))
-                            .h(px(14.))
-                            .mx(px(2.))
-                            .bg(rgb(theme().border)),
-                    )
-                    .child(
-                        command_button("expanded-prev-file", "←", false, prev_path.is_some())
-                            .h(px(23.))
-                            .px(px(7.))
-                            .tooltip(tooltip(
-                                tr("上一个变更文件", "Previous changed file").to_owned(),
-                            ))
-                            .when_some(prev_path, |btn, prev| {
-                                btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    if let Some(parent_oid) = prev_parent.clone() {
-                                        view.dispatch(
-                                            Action::SelectParentFile {
-                                                parent_oid,
-                                                path: prev.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    } else {
-                                        view.dispatch(Action::SelectFile(prev.clone()), cx);
-                                    }
-                                }))
-                            }),
-                    )
-                    .when_some(counter, |bar, text| {
-                        bar.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.))
-                                .text_color(rgb(theme().subtle))
-                                .child(text),
-                        )
-                    })
-                    .child(
-                        command_button("expanded-next-file", "→", false, next_path.is_some())
-                            .h(px(23.))
-                            .px(px(7.))
-                            .tooltip(tooltip(
-                                tr("下一个变更文件", "Next changed file").to_owned(),
-                            ))
-                            .when_some(next_path, |btn, next| {
-                                btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    if let Some(parent_oid) = next_parent.clone() {
-                                        view.dispatch(
-                                            Action::SelectParentFile {
-                                                parent_oid,
-                                                path: next.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    } else {
-                                        view.dispatch(Action::SelectFile(next.clone()), cx);
-                                    }
-                                }))
-                            }),
-                    )
-                    .when_some(status_badge, |bar, status| {
-                        bar.child(pill(
-                            status,
-                            theme().accent_bg,
-                            theme().accent_border,
-                            theme().link,
-                        ))
-                    })
-                    .when_some(multi_badge, |bar, badge| {
-                        bar.child(pill(
-                            badge,
-                            theme().brand_bg,
-                            theme().brand_border,
-                            theme().brand_text,
-                        ))
-                    })
-                    .child(
-                        div()
-                            .id("expanded-diff-path")
-                            .min_w_0()
-                            .flex_1()
-                            .child(elide(path_label)),
-                    )
-                    .when_some(diff_count_label, |bar, lbl| {
-                        bar.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(6.))
-                                .text_size(px(11.5))
-                                .text_color(rgb(theme().muted))
-                                .child(lbl),
-                        )
-                    })
-                    .child(self.diff_whitespace_controls("expanded-commit-diff-ws", true, cx))
-                    .child(self.diff_context_toggle(
-                        "expanded-commit-diff-context",
-                        self.workspace.diff_full_context,
-                        multi_count <= 1 || self.workspace.changes_contiguous,
-                        Some(tr(
-                            "非连续多提交聚合补丁暂不支持完整文件上下文",
-                            "Full-file context is unavailable for non-contiguous combined commits",
-                        )),
-                        |view, full, cx| {
-                            view.dispatch(Action::SetDiffFullContext(full), cx);
-                        },
-                        cx,
-                    ))
-                    .child(self.diff_mode_toggle("expanded-commit-diff-mode", cx))
-                    .when_some(self.active_worktree().cloned(), |bar, wt| {
-                        let cmp_oids = self.active_selected_commit_oids();
-                        let cmp_parent = self.workspace.selected_file_parent.clone();
-                        let cmp_file = self
-                            .workspace
-                            .changes
-                            .iter()
-                            .find(|f| f.path == path)
-                            .cloned()
-                            .unwrap_or_else(|| ChangedFile {
-                                path: path.to_path_buf(),
-                                status: "M".to_owned(),
-                                previous_path: None,
-                            });
-                        bar.child(
-                            command_button(
-                                "expanded-compare-local",
-                                tr("与本地比较", "Compare with Local"),
-                                false,
-                                !cmp_oids.is_empty(),
-                            )
-                            .h(px(23.))
-                            .px(px(7.))
-                            .text_size(px(11.))
-                            .when(!cmp_oids.is_empty(), |btn| {
-                                btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    view.open_local_compare_tab(
-                                        wt.clone(),
-                                        cmp_oids.clone(),
-                                        cmp_file.clone(),
-                                        false,
-                                        cmp_parent.clone(),
-                                        cx,
-                                    );
-                                }))
-                            }),
-                        )
-                    })
-                    .child(
-                        command_button(
-                            "expanded-inspect-file",
-                            tr("历史 / Blame", "History / Blame"),
-                            false,
-                            true,
-                        )
-                        .h(px(23.))
-                        .px(px(7.))
-                        .text_size(px(11.))
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                view.open_file_inspect_dialog(
-                                    inspect_rev.clone(),
-                                    inspect_path.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        )),
-                    )
-                    .child(
-                        command_button(
-                            "collapse-commit-diff",
-                            tr("收起至右侧", "Dock Right"),
-                            false,
-                            true,
-                        )
-                        .h(px(23.))
-                        .px(px(7.))
-                        .text_size(px(11.))
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.commit_diff_expanded = false;
-                            view.focus.focus(window, cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        icon_button(
-                            "expanded-fullscreen-diff",
-                            Icon::Maximize,
-                            tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
-                        )
-                        .size(px(23.))
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            let can_full = view.workspace.selected_commits.len() <= 1
-                                || view.workspace.changes_contiguous;
-                            view.enter_fullscreen_diff(
-                                super::FullscreenDiffSource::Commit,
-                                can_full,
-                                None,
-                                window,
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(
-                        icon_button(
-                            "close-expanded-diff",
-                            Icon::Close,
-                            tr("关闭 Diff", "Close Diff"),
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| view.close_diff(cx))),
-                    ),
-            )
+            .child(self.commit_diff_toolbar(path, width, DiffPlace::Expanded, cx))
             .child(self.render_commit_patch_body(
                 self.diff_side_by_side,
-                "expanded-patch-lines",
-                Some(path),
+                DiffPlace::Expanded,
+                path,
                 cx,
             ))
     }
 
-    fn patch(&self, path: &Path, top_border: bool, cx: &mut Context<Self>) -> Div {
-        let path_label = path.to_string_lossy().into_owned();
-        let patch =
-            self.render_commit_patch_body(self.diff_side_by_side, "patch-lines", Some(path), cx);
+    fn patch(&self, path: &Path, top_border: bool, width: Pixels, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
@@ -3309,155 +3163,534 @@ impl DesktopView {
             .when(top_border, |d| {
                 d.border_t_1().border_color(rgb(theme().border))
             })
-            .child(
-                div()
-                    .h(px(32.))
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .px(px(7.))
-                    .gap(px(5.))
-                    .border_b_1()
-                    .border_color(rgb(theme().border))
-                    .child(
-                        div()
+            .child(self.commit_diff_toolbar(path, width, DiffPlace::Inline, cx))
+            .child(self.render_commit_patch_body(
+                if self.uses_preview_layout(width) {
+                    self.history_details.narrow_preview_split
+                } else {
+                    self.diff_side_by_side
+                },
+                DiffPlace::Inline,
+                path,
+                cx,
+            ))
+    }
+
+    fn compare_current_commit_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(wt) = self.active_worktree().cloned() else {
+            return;
+        };
+        let Some(path) = &self.workspace.selected_file else {
+            return;
+        };
+        let (order, files) = self.commit_file_order();
+        let Some(file) = order.positions.get(path).and_then(|&p| order.at(files, p)) else {
+            return;
+        };
+        let oids = self.active_selected_commit_oids();
+        if oids.is_empty() {
+            return;
+        }
+        let fullscreen = self.fullscreen_diff == Some(super::FullscreenDiffSource::Commit);
+        let keep_full = self.workspace.diff_full_context;
+        self.open_local_compare_tab(
+            wt,
+            oids,
+            file.clone(),
+            false,
+            self.workspace.selected_file_parent.clone(),
+            cx,
+        );
+        if fullscreen && let Some(id) = self.custom_tabs.active_id {
+            self.enter_fullscreen_diff(
+                super::FullscreenDiffSource::CustomTab(id),
+                keep_full,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn inspect_current_commit_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.workspace.selected_file.clone() {
+            let rev = self
+                .workspace
+                .selected_commit
+                .clone()
+                .unwrap_or_else(|| "HEAD".into());
+            self.open_file_inspect_dialog(rev, path, window, cx);
+        }
+    }
+
+    fn commit_diff_toolbar(
+        &self,
+        path: &Path,
+        width: Pixels,
+        place: DiffPlace,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let layout = CommitTools::for_width(place, width, self.ui_scale as f32 / 100.);
+        let inline = place == DiffPlace::Inline;
+        let narrow = inline && self.uses_preview_layout(width);
+        let compact_tools = inline && width < px(280.);
+        let fullscreen = place == DiffPlace::Fullscreen;
+        let (order, files) = self.commit_file_order();
+        let pos = order.positions.get(path).copied();
+        let count = files.len();
+        let multi = self.workspace.selected_commits.len();
+        let can_full = multi <= 1 || self.workspace.changes_contiguous;
+        let diff_count = self.history_details.patch.as_ref().map_or(0, |p| {
+            if self.diff_side_by_side {
+                p.diff_blocks.len()
+            } else {
+                p.unified_block_rows.len()
+            }
+        });
+        let mut bar = if fullscreen {
+            self.fullscreen_header_shell(cx)
+        } else {
+            div()
+                .h(px(if inline { 32. } else { 38. }))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .px(px(if compact_tools { 4. } else { 7. }))
+                .gap(px(if compact_tools { 2. } else { 5. }))
+                .border_b_1()
+                .border_color(rgb(theme().border))
+        };
+        if !inline {
+            for (id, glyph, label, delta) in [
+                (
+                    "prev-commit-diff",
+                    "↑",
+                    tr("上一处差异", "Previous difference"),
+                    -1,
+                ),
+                (
+                    "next-commit-diff",
+                    "↓",
+                    tr("下一处差异", "Next difference"),
+                    1,
+                ),
+            ] {
+                bar = bar.child(
+                    command_button(id, glyph, false, diff_count > 0)
+                        .aria_label(label)
+                        .tooltip(tooltip(label.to_owned()))
+                        .h(px(23.))
+                        .w(px(24.))
+                        .px_0()
+                        .when(diff_count > 0, |btn| {
+                            btn.on_click(cx.listener(move |view, _, _, cx| {
+                                view.jump_commit_diff_block(delta, cx);
+                            }))
+                        }),
+                );
+            }
+            bar = bar.child(vertical_rule());
+            for (id, glyph, label, next) in [
+                (
+                    "prev-commit-file",
+                    "←",
+                    tr("上一个变更文件", "Previous changed file"),
+                    false,
+                ),
+                (
+                    "next-commit-file",
+                    "→",
+                    tr("下一个变更文件", "Next changed file"),
+                    true,
+                ),
+            ] {
+                if next && let Some(pos) = pos {
+                    bar = bar.child(
+                        elide(format!("{} / {count}", pos + 1))
+                            .max_w(px(80.))
                             .flex_shrink_0()
-                            .text_color(rgb(theme().subtle))
-                            .child("Diff"),
-                    )
-                    .child(
-                        div()
-                            .id("diff-path")
-                            .min_w_0()
-                            .flex_1()
-                            .child(elide(path_label)),
-                    )
-                    .child(
-                        command_button("expand-commit-diff", tr("全宽对比", "Expand"), true, true)
-                            .h(px(22.))
-                            .px(px(7.))
                             .text_size(px(11.))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.custom_tabs.active_id = None;
-                                view.commit_diff_expanded = true;
+                            .text_color(rgb(theme().muted)),
+                    );
+                }
+                let enabled = pos.is_some_and(|i| if next { i + 1 < count } else { i > 0 });
+                bar = bar.child(
+                    command_button(id, glyph, false, enabled)
+                        .aria_label(label)
+                        .tooltip(tooltip(label.to_owned()))
+                        .h(px(23.))
+                        .w(px(24.))
+                        .px_0()
+                        .when(enabled, |btn| {
+                            btn.on_click(cx.listener(move |view, _, window, cx| {
                                 view.focus.focus(window, cx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        icon_button(
-                            "fullscreen-commit-diff",
-                            Icon::Maximize,
-                            tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
-                        )
-                        .size(px(22.))
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            let can_full = view.workspace.selected_commits.len() <= 1
-                                || view.workspace.changes_contiguous;
-                            view.enter_fullscreen_diff(
-                                super::FullscreenDiffSource::Commit,
-                                can_full,
-                                None,
-                                window,
-                                cx,
-                            );
-                        })),
-                    )
-                    .when_some(self.active_worktree().cloned(), |bar, wt| {
-                        let cmp_oids = self.active_selected_commit_oids();
-                        let cmp_parent = self.workspace.selected_file_parent.clone();
-                        let cmp_file = self
-                            .workspace
-                            .changes
-                            .iter()
-                            .find(|f| f.path == path)
-                            .cloned()
-                            .unwrap_or_else(|| ChangedFile {
-                                path: path.to_path_buf(),
-                                status: "M".to_owned(),
-                                previous_path: None,
-                            });
-                        bar.child(
-                            command_button(
-                                "inline-compare-local",
-                                tr("与本地比较", "vs Local"),
-                                false,
-                                !cmp_oids.is_empty(),
-                            )
-                            .h(px(22.))
-                            .px(px(6.))
-                            .text_size(px(11.))
-                            .when(!cmp_oids.is_empty(), |btn| {
-                                btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    view.open_local_compare_tab(
-                                        wt.clone(),
-                                        cmp_oids.clone(),
-                                        cmp_file.clone(),
-                                        false,
-                                        cmp_parent.clone(),
-                                        cx,
-                                    );
-                                }))
-                            }),
-                        )
-                    })
-                    .child(self.diff_whitespace_controls("preview-commit-diff-ws", true, cx))
-                    .child(
-                        command_button(
-                            "preview-diff-mode",
-                            if self.diff_side_by_side {
-                                tr("并排", "Split")
-                            } else {
-                                tr("统一", "Unified")
-                            },
-                            false,
-                            true,
-                        )
-                        .h(px(22.))
-                        .px(px(6.))
-                        .text_size(px(11.))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.set_diff_side_by_side(!view.diff_side_by_side, cx);
-                        })),
-                    )
-                    .child({
-                        let inspect_path = path.to_path_buf();
-                        let inspect_rev = self
-                            .workspace
-                            .selected_commit
-                            .clone()
-                            .unwrap_or_else(|| "HEAD".to_owned());
-                        command_button(
-                            "inspect-file-history-blame",
-                            tr("历史 / Blame", "History / Blame"),
-                            false,
-                            true,
-                        )
-                        .h(px(22.))
-                        .px(px(6.))
-                        .text_size(px(11.))
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                view.open_file_inspect_dialog(
-                                    inspect_rev.clone(),
-                                    inspect_path.clone(),
-                                    window,
-                                    cx,
-                                );
-                            },
+                                view.navigate_commit_file(next, cx);
+                            }))
+                        }),
+                );
+            }
+        }
+        let path_label = path.to_string_lossy().into_owned();
+        let path_area = if fullscreen {
+            self.fullscreen_drag_region()
+        } else {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+        };
+        let details = !inline && layout.metadata;
+        bar = bar.child(
+            path_area
+                .when(details, |area| {
+                    area.when_some(pos.and_then(|i| order.at(files, i)), |area, file| {
+                        area.child(pill(
+                            file.status.clone(),
+                            theme().accent_bg,
+                            theme().accent_border,
+                            theme().link,
                         ))
                     })
-                    .child(
-                        icon_button(
-                            "close-diff",
-                            Icon::Close,
-                            tr("返回提交详情", "Back to commit details"),
+                    .when(multi > 1, |area| {
+                        let label = match (is_zh(), self.workspace.changes_contiguous) {
+                            (true, true) => format!("{multi} 条提交净变更"),
+                            (true, false) => format!("{multi} 条提交聚合"),
+                            (false, true) => format!("{multi} commits · net"),
+                            (false, false) => format!("{multi} commits · combined"),
+                        };
+                        area.child(pill(
+                            label,
+                            theme().brand_bg,
+                            theme().brand_border,
+                            theme().brand_text,
+                        ))
+                    })
+                })
+                .child(
+                    elide(if inline {
+                        file_name(path)
+                    } else {
+                        path_label.clone()
+                    })
+                    .id("commit-diff-path")
+                    .tooltip(tooltip(path_label))
+                    .flex_1()
+                    .text_size(px(11.5)),
+                )
+                .when(
+                    details && (self.workspace.diff_loading || diff_count > 0),
+                    |area| {
+                        let label = if self.workspace.diff_loading {
+                            tr("加载中…", "Loading…").to_owned()
+                        } else if is_zh() {
+                            format!("{diff_count} 处差异")
+                        } else if diff_count == 1 {
+                            "1 difference".to_owned()
+                        } else {
+                            format!("{diff_count} differences")
+                        };
+                        area.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().muted))
+                                .child(label),
                         )
-                        .on_click(cx.listener(|view, _, _, cx| view.close_diff(cx))),
+                    },
+                ),
+        );
+        if inline {
+            let label = tr("全宽对比", "Expand");
+            let compact_label = if is_zh() && compact_tools {
+                "全宽"
+            } else {
+                label
+            };
+            bar = bar.child(
+                command_button("expand-commit-diff", compact_label, true, true)
+                    .aria_label(label)
+                    .tooltip(tooltip(label.to_owned()))
+                    .h(px(22.))
+                    .px(px(6.))
+                    .text_size(px(11.))
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.expand_commit_diff(window, cx)),
                     ),
-            )
-            .child(patch)
+            );
+        }
+        if layout.whitespace {
+            bar = bar.child(self.diff_whitespace_controls("commit-diff-ws", true, cx));
+        }
+        if layout.context {
+            bar = bar.child(self.diff_context_toggle(
+                "commit-diff-context",
+                self.workspace.diff_full_context,
+                can_full,
+                Some(tr(
+                    "非连续多提交聚合补丁暂不支持完整文件上下文",
+                    "Full-file context is unavailable for non-contiguous combined commits",
+                )),
+                |view, full, cx| view.dispatch(Action::SetDiffFullContext(full), cx),
+                cx,
+            ));
+        }
+        if layout.two_modes && !narrow {
+            bar = bar.child(self.diff_mode_toggle("commit-diff-mode", cx));
+        } else {
+            let split = if narrow {
+                self.history_details.narrow_preview_split
+            } else {
+                self.diff_side_by_side
+            };
+            let (label, tip) = if split {
+                (
+                    tr("并排", "Split"),
+                    tr("切换为统一视图", "Switch to unified diff"),
+                )
+            } else {
+                (
+                    tr("统一", "Unified"),
+                    tr("切换为左右对比", "Switch to split diff"),
+                )
+            };
+            let layout_button = if compact_tools {
+                let target = if split {
+                    Icon::ListTree
+                } else {
+                    Icon::PanelRight
+                };
+                icon_button("commit-diff-layout", target, tip).size(px(22.))
+            } else {
+                command_button("commit-diff-layout", label, false, true)
+                    .aria_label(tip)
+                    .tooltip(tooltip(tip.to_owned()))
+                    .h(px(22.))
+                    .px(px(5.))
+                    .text_size(px(11.))
+            };
+            bar = bar.child(layout_button.on_click(cx.listener(move |view, _, _, cx| {
+                if narrow {
+                    view.history_details.narrow_preview_split = !split;
+                    cx.notify();
+                } else {
+                    view.set_diff_side_by_side(!split, cx);
+                }
+            })));
+        }
+        if layout.file_tools {
+            bar = bar
+                .child(
+                    command_button(
+                        "commit-compare-local",
+                        tr("与本地比较", "vs Local"),
+                        false,
+                        true,
+                    )
+                    .h(px(23.))
+                    .px(px(6.))
+                    .text_size(px(11.))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.compare_current_commit_file(window, cx)
+                    })),
+                )
+                .child(
+                    command_button(
+                        "commit-inspect-file",
+                        tr("历史 / Blame", "History / Blame"),
+                        false,
+                        true,
+                    )
+                    .h(px(23.))
+                    .px(px(6.))
+                    .text_size(px(11.))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.inspect_current_commit_file(window, cx)
+                    })),
+                );
+        } else {
+            bar = bar.child(
+                icon_button(
+                    "commit-diff-options",
+                    Icon::More,
+                    tr("更多对比操作", "More diff actions"),
+                )
+                .size(px(23.))
+                .when(
+                    !layout.whitespace
+                        && (self.diff_ignore_whitespace || self.diff_show_whitespace),
+                    |b| b.bg(rgb(theme().brand_bg)),
+                )
+                .on_click(cx.listener(
+                    move |view, ev: &gpui::ClickEvent, window, cx| {
+                        view.open_menu(
+                            MenuKind::CommitDiffOptions(layout),
+                            ev.position(),
+                            window,
+                            cx,
+                        );
+                    },
+                )),
+            );
+        }
+        if place == DiffPlace::Expanded {
+            bar = bar.child(
+                command_button("collapse-commit-diff", tr("收起", "Dock"), false, true)
+                    .tooltip(tooltip(
+                        tr("返回提交详情 (Esc)", "Back to commit details (Esc)").to_owned(),
+                    ))
+                    .h(px(23.))
+                    .px(px(6.))
+                    .text_size(px(11.))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.commit_diff_expanded = false;
+                        view.focus.focus(window, cx);
+                        cx.notify();
+                    })),
+            );
+        }
+        if !fullscreen {
+            bar = bar
+                .child(
+                    icon_button(
+                        "fullscreen-commit-diff",
+                        Icon::Maximize,
+                        tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
+                    )
+                    .size(px(22.))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.enter_fullscreen_diff(
+                            super::FullscreenDiffSource::Commit,
+                            can_full,
+                            None,
+                            window,
+                            cx,
+                        );
+                    })),
+                )
+                .child(
+                    icon_button(
+                        "close-commit-diff",
+                        Icon::Close,
+                        if inline && self.commit_details_position == CommitDetailsPosition::Right {
+                            tr("返回变更文件列表 (Esc)", "Back to changed files (Esc)")
+                        } else {
+                            tr("关闭 Diff", "Close Diff")
+                        },
+                    )
+                    .size(px(22.))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.close_diff(cx);
+                        view.log_focus.focus(window, cx);
+                    })),
+                );
+        }
+        bar
     }
+
+    pub(super) fn commit_diff_options(
+        &self,
+        tools: CommitTools,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        use super::overlay::{menu_item, menu_rule};
+        let mut items = vec![
+            menu_item(
+                "diff-compare-local",
+                tr("与本地比较", "Compare with Local"),
+                None,
+                cx,
+                |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.compare_current_commit_file(window, cx);
+                },
+            ),
+            menu_item(
+                "diff-file-history",
+                tr("历史 / Blame", "History / Blame"),
+                None,
+                cx,
+                |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.inspect_current_commit_file(window, cx);
+                },
+            ),
+        ];
+        if !tools.whitespace {
+            items.push(menu_rule());
+            items.extend(self.whitespace_options(cx));
+        }
+        if !tools.context
+            && (self.workspace.selected_commits.len() <= 1 || self.workspace.changes_contiguous)
+        {
+            items.push(menu_item(
+                "diff-full-context",
+                super::checked_option(
+                    self.workspace.diff_full_context,
+                    tr("显示完整代码", "Show full file"),
+                ),
+                None,
+                cx,
+                |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.dispatch(
+                        Action::SetDiffFullContext(!view.workspace.diff_full_context),
+                        cx,
+                    );
+                },
+            ));
+        }
+        items
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiffPlace {
+    Inline,
+    Expanded,
+    Fullscreen,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CommitTools {
+    two_modes: bool,
+    context: bool,
+    whitespace: bool,
+    file_tools: bool,
+    metadata: bool,
+}
+
+impl CommitTools {
+    fn for_width(place: DiffPlace, width: Pixels, scale: f32) -> Self {
+        // Reserve the navigation cluster, window controls and exit buttons first.
+        let reserved = match place {
+            DiffPlace::Inline => 156.,
+            DiffPlace::Expanded => 322.,
+            DiffPlace::Fullscreen => 430.,
+        };
+        let room = (f32::from(width) - reserved) / scale.max(1.);
+        Self {
+            two_modes: room >= 205.,
+            context: room >= 366.,
+            whitespace: room >= 530.,
+            file_tools: room >= 735.,
+            metadata: room >= 280.,
+        }
+    }
+}
+
+fn narrow_preview(width: Pixels) -> bool {
+    width < px(400.)
+}
+
+fn is_file_double_click(first: Option<Point<Pixels>>, event: &MouseDownEvent) -> bool {
+    event.button == MouseButton::Left
+        && event.click_count == 2
+        && first.is_some_and(|p| {
+            (p.x - event.position.x).abs() <= px(5.) && (p.y - event.position.y).abs() <= px(5.)
+        })
 }
 
 fn pane_heading(title: &'static str, subtitle: Option<String>) -> Div {
@@ -3490,17 +3723,39 @@ fn log_entry() -> Div {
         .gap(px(8.))
 }
 
+fn commit_time_toggle(current: CommitTimeFormat) -> (Icon, &'static str, CommitTimeFormat) {
+    use CommitTimeFormat::{Absolute, Relative};
+    match current {
+        Relative => (
+            Icon::HistoryClock,
+            tr(
+                "当前为相对时间，点击切换为固定时间",
+                "Showing relative time. Switch to absolute time.",
+            ),
+            Absolute,
+        ),
+        Absolute => (
+            Icon::Calendar,
+            tr(
+                "当前为固定时间，点击切换为相对时间",
+                "Showing absolute time. Switch to relative time.",
+            ),
+            Relative,
+        ),
+    }
+}
+
 fn commit_columns(
     commit: &Commit,
     row_id: usize,
     width: Pixels,
     now: &chrono::DateTime<chrono::Local>,
+    time_format: CommitTimeFormat,
+    exact_time: String,
 ) -> impl IntoElement {
     let max_refs = usize::from(width >= px(445.));
     let extra_refs = commit.refs.len().saturating_sub(max_refs);
     let subj_view = render_styled_subject(subject(commit));
-    let time_label = format_commit_time(commit, now);
-    let exact_time = format_commit_exact_datetime(commit);
 
     div()
         .flex()
@@ -3563,7 +3818,7 @@ fn commit_columns(
                     .text_size(rems(0.74))
                     .text_color(rgb(theme().subtle))
                     .tooltip(tooltip(exact_time))
-                    .child(time_label),
+                    .child(format_commit_time(commit, now, time_format)),
             )
         })
 }
@@ -3734,44 +3989,112 @@ fn ref_pill_compact(reference: &CommitRef) -> Div {
     }
 }
 
-/// Full-width ref badge for wrapping detail panes (commit header, containing branches,
-/// multi-commit summary): displays complete branch names without artificial narrow caps.
-fn ref_pill_full(reference: &CommitRef) -> Div {
-    match reference.kind {
-        CommitRefKind::Head => pill(
-            format!("● {}", middle_truncate_branch(&reference.name, 48)),
-            theme().brand_bg,
-            theme().brand_border,
-            theme().brand_text,
-        )
-        .font_weight(FontWeight::MEDIUM)
-        .max_w_full()
-        .truncate(),
-        CommitRefKind::LocalBranch => pill(
-            middle_truncate_branch(&reference.name, 48),
-            theme().accent_bg,
-            theme().accent_border,
-            theme().link,
-        )
-        .max_w_full()
-        .truncate(),
-        CommitRefKind::RemoteBranch => pill(
-            middle_truncate_branch(&reference.name, 52),
-            theme().remote_bg,
-            theme().remote_border,
-            theme().remote_text,
-        )
-        .max_w_full()
-        .truncate(),
-        CommitRefKind::Tag => pill(
-            format!("⚑ {}", middle_truncate_branch(&reference.name, 44)),
-            theme().warn_bg,
-            theme().warn_border,
-            theme().warning,
-        )
-        .max_w_full()
-        .truncate(),
+fn containing_refs_summary(branches: usize, tags: usize, zh: bool) -> String {
+    if zh {
+        return match (branches, tags) {
+            (b, 0) => format!("所属分支 ({b})"),
+            (0, t) => format!("所属标签 ({t})"),
+            (b, t) => format!("所属分支 ({b}) · 标签 ({t})"),
+        };
     }
+    let branch_unit = if branches == 1 { "branch" } else { "branches" };
+    let tag_unit = if tags == 1 { "tag" } else { "tags" };
+    match (branches, tags) {
+        (b, 0) => format!("In {b} {branch_unit}"),
+        (0, t) => format!("In {t} {tag_unit}"),
+        (b, t) => format!("In {b} {branch_unit} · {t} {tag_unit}"),
+    }
+}
+
+fn full_ref_label(reference: &CommitRef) -> String {
+    let name = &reference.name;
+    match reference.kind {
+        CommitRefKind::Head => format!("● {}", middle_truncate_branch(name, 48)),
+        CommitRefKind::LocalBranch => middle_truncate_branch(name, 48),
+        CommitRefKind::RemoteBranch => middle_truncate_branch(name, 52),
+        CommitRefKind::Tag => format!("⚑ {}", middle_truncate_branch(name, 44)),
+    }
+}
+
+fn ref_pill_full(reference: &CommitRef) -> Div {
+    let t = theme();
+    let (bg, border, fg) = match reference.kind {
+        CommitRefKind::Head => (t.brand_bg, t.brand_border, t.brand_text),
+        CommitRefKind::LocalBranch => (t.accent_bg, t.accent_border, t.link),
+        CommitRefKind::RemoteBranch => (t.remote_bg, t.remote_border, t.remote_text),
+        CommitRefKind::Tag => (t.warn_bg, t.warn_border, t.warning),
+    };
+    pill(full_ref_label(reference), bg, border, fg)
+        .when(reference.kind == CommitRefKind::Head, |badge| {
+            badge.font_weight(FontWeight::MEDIUM)
+        })
+        .max_w_full()
+        .truncate()
+}
+
+fn measure_containing_refs(
+    refs: &[CommitRef],
+    text_system: Arc<TextSystem>,
+    font_size: Pixels,
+    current: &Weak<()>,
+) -> Option<Vec<Pixels>> {
+    let mut widths = Vec::with_capacity(refs.len());
+    let font = Font::default();
+    let head_font = Font {
+        weight: FontWeight::MEDIUM,
+        ..font.clone()
+    };
+    // Limit the lifetime of the shaper's glyph layout cache and check cancellation between batches.
+    for batch in refs.chunks(256) {
+        if current.strong_count() == 0 {
+            return None;
+        }
+        let measurement = WindowTextSystem::new(text_system.clone());
+        widths.extend(batch.iter().map(|reference| {
+            let label = full_ref_label(reference);
+            let run = TextRun {
+                len: label.len(),
+                font: if reference.kind == CommitRefKind::Head {
+                    head_font.clone()
+                } else {
+                    font.clone()
+                },
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let text_width = measurement
+                .layout_line(&label, font_size, &[run], None)
+                .width;
+            // Two inner border pixels plus room for the active filter's outer border.
+            text_width.ceil() + PILL_HORIZONTAL_PADDING * 2. + px(4.)
+        }));
+    }
+    Some(widths)
+}
+
+fn wrap_containing_refs(badge_widths: &[Pixels], width: Pixels) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut used = px(0.);
+    for (index, badge_width) in badge_widths.iter().enumerate() {
+        let badge_width = (*badge_width).min(width);
+        if index > start {
+            let next = used + COMMIT_REF_GAP + badge_width;
+            if next <= width {
+                used = next;
+                continue;
+            }
+            rows.push(start..index);
+            start = index;
+        }
+        used = badge_width;
+    }
+    if start < badge_widths.len() {
+        rows.push(start..badge_widths.len());
+    }
+    rows
 }
 
 fn subject(commit: &Commit) -> &str {
@@ -3821,11 +4144,52 @@ struct LogViewCache {
 }
 
 #[derive(Default)]
+struct ContainingRefLayout {
+    refs: Arc<Vec<CommitRef>>,
+    font_size: Pixels,
+    width: Pixels,
+    badge_widths: Option<Arc<Vec<Pixels>>>,
+    rows: Option<Rc<Vec<Range<usize>>>>,
+    pending: Option<Arc<()>>,
+}
+
+impl ContainingRefLayout {
+    fn set_rows(
+        &mut self,
+        rows: Vec<Range<usize>>,
+        row_height: Pixels,
+        scroll: &gpui::UniformListScrollHandle,
+    ) {
+        if let Some(previous) = &self.rows {
+            let scroll_y = -f32::from(scroll.0.borrow().base_handle.offset().y);
+            let row = (scroll_y / f32::from(row_height)).max(0.) as usize;
+            if let Some(anchor) = previous.get(row) {
+                let next = rows.partition_point(|range| range.end <= anchor.start);
+                if next != row {
+                    scroll.scroll_to_item_strict(next, ScrollStrategy::Top);
+                }
+            }
+        }
+        self.rows = Some(Rc::new(rows));
+    }
+}
+
+#[derive(Default)]
 pub(super) struct HistoryDetails {
     selection: DetailSelection,
+    pub(super) preview: preview::PreviewState,
+    pub(super) right_preview_visible: Cell<bool>,
+    file_click: Option<Point<Pixels>>,
+    body_expanded: bool,
+    // A narrow preview has its own temporary layout, independent of the
+    // full-width preference. Keep selection commands tied to the visible side.
+    narrow_preview_split: bool,
+    inline_scroll: gpui::UniformListScrollHandle,
+    pub(super) rendered_split: Cell<bool>,
     changes: ChangeTree,
     patch: Option<Rc<ParsedPatch>>,
     log_cache: RefCell<LogViewCache>,
+    containing_refs: RefCell<ContainingRefLayout>,
     multi_commit_scroll: gpui::UniformListScrollHandle,
 }
 
@@ -3909,7 +4273,7 @@ impl HistoryDetails {
         } else {
             workspace.selected_commit.iter().cloned().collect()
         };
-        self.update_details_inner(
+        let result = self.update_details_inner(
             DetailSelection {
                 worktree,
                 commits,
@@ -3926,7 +4290,11 @@ impl HistoryDetails {
             &workspace.parent_changes,
             workspace.diff.as_deref(),
             true,
-        )
+        );
+        if result.0.file && self.selection.file.is_some() {
+            self.preview.select(workspace, &self.changes);
+        }
+        result
     }
 
     #[cfg(test)]
@@ -3953,8 +4321,16 @@ impl HistoryDetails {
         let file = commit
             || self.selection.file != selection.file
             || self.selection.file_parent != selection.file_parent;
+        if file {
+            self.file_click = None;
+            if commit || self.selection.file.is_none() || selection.file.is_none() {
+                self.preview = preview::PreviewState::default();
+            }
+        }
         if commit {
+            self.body_expanded = false;
             self.changes = ChangeTree::default();
+            *self.containing_refs.get_mut() = ContainingRefLayout::default();
         }
 
         // Workspace clears each prior result when starting a request and ends loading
@@ -3977,12 +4353,23 @@ impl HistoryDetails {
             } else {
                 selection.tab_size
             };
+            if file {
+                self.inline_scroll = gpui::UniformListScrollHandle::new();
+            }
             self.patch = diff.filter(|diff| !diff.is_empty()).map(|diff| {
                 let (patch, job) = ParsedPatch::for_path_async_with_tab_size(
                     diff,
                     selection.file.as_deref(),
                     tab_sz,
                 );
+                if self.patch.is_none()
+                    && let Some(first) = patch.unified_block_rows.first()
+                {
+                    // Keep Git metadata available above the viewport, but start
+                    // a small unified preview on actual changes and their context.
+                    self.inline_scroll
+                        .scroll_to_item_strict(first.saturating_sub(2), ScrollStrategy::Top);
+                }
                 if async_highlight {
                     pending_job = job;
                 } else if let Some(job) = job {
@@ -4035,9 +4422,54 @@ struct ChangeTree {
     parent_groups: Vec<(usize, String, usize)>,
     collapsed_parents: HashSet<String>,
     rows: Vec<ChangeRow>,
+    order: FileOrder,
+    parent_orders: HashMap<String, (usize, FileOrder)>,
+}
+
+// The tree lists directories first. Build both directions once per change set,
+// retaining collapsed files for previous/next navigation.
+#[derive(Default)]
+struct FileOrder {
+    indices: Vec<usize>,
+    positions: HashMap<PathBuf, usize>,
+    rows_by_source: Vec<usize>,
+}
+
+impl FileOrder {
+    fn new(files: &[ChangedFile], indices: Vec<usize>) -> Self {
+        let positions = indices
+            .iter()
+            .enumerate()
+            .map(|(pos, &i)| (files[i].path.clone(), pos))
+            .collect();
+        Self {
+            indices,
+            positions,
+            rows_by_source: vec![usize::MAX; files.len()],
+        }
+    }
+
+    fn visible_row(&self, pos: usize) -> Option<usize> {
+        let row = self.rows_by_source[*self.indices.get(pos)?];
+        (row != usize::MAX).then_some(row)
+    }
+
+    fn at<'a>(&self, files: &'a [ChangedFile], pos: usize) -> Option<&'a ChangedFile> {
+        files.get(*self.indices.get(pos)?)
+    }
 }
 
 impl ChangeTree {
+    fn file_order<'a>(&'a self, workspace: &'a Workspace) -> (&'a FileOrder, &'a [ChangedFile]) {
+        if let Some(oid) = &workspace.selected_file_parent
+            && let Some((index, order)) = self.parent_orders.get(oid)
+            && let Some(group) = workspace.parent_changes.get(*index)
+        {
+            return (order, &group.files);
+        }
+        (&self.order, &workspace.changes)
+    }
+
     fn replace_files(&mut self, files: &[ChangedFile], parent_groups: &[ParentChangesGroup]) {
         let mut root = ChangeDirectory::default();
         for (index, change) in files.iter().enumerate() {
@@ -4052,6 +4484,19 @@ impl ChangeTree {
             }
             folder.files.push(index);
         }
+        let mut indices = Vec::with_capacity(files.len());
+        root.append_file_indices(&mut indices);
+        self.order = FileOrder::new(files, indices);
+        self.parent_orders = parent_groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                (
+                    g.parent_oid.clone(),
+                    (i, FileOrder::new(&g.files, (0..g.files.len()).collect())),
+                )
+            })
+            .collect();
         self.root = root;
         self.parent_groups = parent_groups
             .iter()
@@ -4078,6 +4523,12 @@ impl ChangeTree {
         self.rows.clear();
         self.root
             .append_rows(Path::new(""), 0, &self.collapsed, &mut self.rows);
+        self.order.rows_by_source.fill(usize::MAX);
+        for (row, item) in self.rows.iter().enumerate() {
+            if let ChangeRow::File { source_index, .. } = item {
+                self.order.rows_by_source[*source_index] = row;
+            }
+        }
         for (group_index, (parent_index, parent_oid, file_count)) in
             self.parent_groups.iter().enumerate()
         {
@@ -4092,6 +4543,15 @@ impl ChangeTree {
                 file_count: *file_count,
                 expanded,
             });
+            if let Some((_, order)) = self.parent_orders.get_mut(parent_oid) {
+                for (i, row) in order.rows_by_source.iter_mut().enumerate() {
+                    *row = if expanded {
+                        self.rows.len() + i
+                    } else {
+                        usize::MAX
+                    };
+                }
+            }
             if expanded {
                 for file_index in 0..*file_count {
                     self.rows.push(ChangeRow::ParentFile {
@@ -4112,6 +4572,13 @@ struct ChangeDirectory {
 }
 
 impl ChangeDirectory {
+    fn append_file_indices(&self, indices: &mut Vec<usize>) {
+        for child in self.directories.values() {
+            child.append_file_indices(indices);
+        }
+        indices.extend_from_slice(&self.files);
+    }
+
     fn append_rows(
         &self,
         base: &Path,
@@ -6873,60 +7340,98 @@ pub(super) fn render_patch_view_with_options(
             .children(split_horizontal_scrollbar_with_center(&h_scroll, center_w));
         attach_split_hscroll_handlers(container, h_scroll).into_any_element()
     } else {
-        let count = patch.lines.len();
-        let longest = patch.longest;
-        let ruler_patch = patch.clone();
-        let ruler_scroll = scroll.clone();
-        let sel_patch = patch.clone();
-        let sel_scroll = scroll.clone();
-        let list_wrap = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(
-            uniform_list(list_id, count, move |range, _, _| {
-                let syntax_guard = patch.borrow_syntax();
-                range
-                    .filter_map(|index| {
-                        let line = patch.lines.get(index)?;
-                        let block_start = patch.unified_block_starts.get(index).copied().flatten();
-                        let spans = syntax_guard
-                            .as_ref()
-                            .map_or(&[][..], |s| s.unified_at(index));
-                        Some(line.row_with_options(
-                            spans,
-                            block_start,
-                            actions.as_ref(),
-                            index,
-                            on_expand_omitted.as_ref(),
-                            Some(&patch.selection),
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .with_width_from_item(longest)
-            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-            .track_scroll(scroll)
-            .flex_1()
-            .min_h_0()
-            .min_w_0(),
-        );
-        div()
-            .flex()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .bg(rgb(theme().panel))
-            .child(attach_diff_selection_handlers(
-                list_wrap,
-                sel_patch,
-                sel_scroll,
-                selection_host,
-                false,
-            ))
-            .child(diff_overview_ruler(
-                &ruler_patch,
-                ruler_scroll,
-                DiffRulerMode::Unified,
-            ))
-            .into_any_element()
+        render_unified_patch(
+            list_id,
+            patch,
+            scroll,
+            UnifiedGutter::Both,
+            actions,
+            on_expand_omitted,
+            selection_host,
+        )
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum UnifiedGutter {
+    Both,
+    Compact,
+}
+
+impl UnifiedGutter {
+    fn first_number(self, old: Option<usize>, new: Option<usize>) -> Option<usize> {
+        match self {
+            Self::Both => old,
+            // Context and additions use the resulting line. Only deletions
+            // need the old line number. The +/- marker is part of the text.
+            Self::Compact => new.or(old),
+        }
+    }
+}
+
+fn render_unified_patch(
+    list_id: &'static str,
+    patch: Rc<ParsedPatch>,
+    scroll: &gpui::UniformListScrollHandle,
+    gutter: UnifiedGutter,
+    actions: Option<DiffBlockActions>,
+    on_expand_omitted: Option<ExpandOmittedFn>,
+    selection_host: Option<DiffSelectionHost>,
+) -> AnyElement {
+    let count = patch.lines.len();
+    let longest = patch.longest;
+    let ruler_patch = patch.clone();
+    let ruler_scroll = scroll.clone();
+    let sel_patch = patch.clone();
+    let sel_scroll = scroll.clone();
+    let list_wrap = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(
+        uniform_list(list_id, count, move |range, _, _| {
+            let syntax_guard = patch.borrow_syntax();
+            range
+                .filter_map(|index| {
+                    let line = patch.lines.get(index)?;
+                    let block_start = patch.unified_block_starts.get(index).copied().flatten();
+                    let spans = syntax_guard
+                        .as_ref()
+                        .map_or(&[][..], |s| s.unified_at(index));
+                    Some(line.row_with_options(
+                        spans,
+                        block_start,
+                        actions.as_ref(),
+                        index,
+                        on_expand_omitted.as_ref(),
+                        Some(&patch.selection),
+                        gutter,
+                    ))
+                })
+                .collect::<Vec<_>>()
+        })
+        .with_width_from_item(longest)
+        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+        .track_scroll(scroll)
+        .flex_1()
+        .min_h_0()
+        .min_w_0(),
+    );
+    div()
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .bg(rgb(theme().panel))
+        .child(attach_diff_selection_handlers(
+            list_wrap,
+            sel_patch,
+            sel_scroll,
+            selection_host,
+            false,
+        ))
+        .child(diff_overview_ruler(
+            &ruler_patch,
+            ruler_scroll,
+            DiffRulerMode::Unified,
+        ))
+        .into_any_element()
 }
 
 pub(super) fn mono_font() -> &'static str {
@@ -7138,9 +7643,18 @@ impl DiffLine {
         block_start: Option<(usize, DiffBlockKind)>,
         actions: Option<&DiffBlockActions>,
     ) -> Div {
-        self.row_with_options(syntax, block_start, actions, 0, None, None)
+        self.row_with_options(
+            syntax,
+            block_start,
+            actions,
+            0,
+            None,
+            None,
+            UnifiedGutter::Both,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn row_with_options(
         &self,
         syntax: &[SyntaxSpan],
@@ -7149,6 +7663,7 @@ impl DiffLine {
         row_index: usize,
         on_expand_omitted: Option<&ExpandOmittedFn>,
         selection: Option<&DiffSelection>,
+        gutter: UnifiedGutter,
     ) -> Div {
         let row_h = code_style::row_height_px();
         let font_sz = code_style::font_size_px();
@@ -7263,8 +7778,10 @@ impl DiffLine {
             .line_height(px(row_h))
             .whitespace_nowrap()
             .children(action_gutter)
-            .child(number(self.old))
-            .child(number(self.new))
+            .child(number(gutter.first_number(self.old, self.new)))
+            .when(gutter == UnifiedGutter::Both, |row| {
+                row.child(number(self.new))
+            })
             .children(expand_pill)
             .child({
                 let is_code = !matches!(
@@ -8351,6 +8868,69 @@ fn hunk_range(line: &str) -> Option<(usize, usize, usize, usize)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn time_header_reflects_the_current_preference_and_switches_both_ways() {
+        let (icon, _, next) = commit_time_toggle(CommitTimeFormat::Relative);
+        assert!(matches!(icon, Icon::HistoryClock));
+        assert_eq!(next, CommitTimeFormat::Absolute);
+        let (icon, _, next) = commit_time_toggle(next);
+        assert!(matches!(icon, Icon::Calendar));
+        assert_eq!(next, CommitTimeFormat::Relative);
+    }
+
+    #[test]
+    fn commit_details_drag_uses_panel_height_and_reserves_both_panes() {
+        let drag = CommitDetailsSplitDrag {
+            origin_y: px(363.),
+            geometry: CommitDetailsSplitGeometry {
+                summary_height: px(286.),
+                panel_height: px(720.),
+            },
+            split: None,
+        };
+
+        assert_eq!(drag.split_at(px(363.), px(16.)), None);
+        assert_eq!(drag.split_at(px(467.), px(16.)), Some(542));
+        assert_eq!(drag.split_at(px(0.), px(16.)), Some(122));
+        assert_eq!(drag.split_at(px(900.), px(16.)), Some(858));
+    }
+
+    #[test]
+    fn containing_refs_summary_pluralizes_each_kind_independently() {
+        for (branches, tags, expected) in [
+            (1, 0, "In 1 branch"),
+            (2, 0, "In 2 branches"),
+            (0, 1, "In 1 tag"),
+            (0, 2, "In 2 tags"),
+            (1, 1, "In 1 branch · 1 tag"),
+            (1, 2, "In 1 branch · 2 tags"),
+            (303, 1, "In 303 branches · 1 tag"),
+            (2, 2, "In 2 branches · 2 tags"),
+        ] {
+            assert_eq!(containing_refs_summary(branches, tags, false), expected);
+        }
+        assert_eq!(
+            containing_refs_summary(1, 1, true),
+            "所属分支 (1) · 标签 (1)"
+        );
+    }
+
+    #[test]
+    fn containing_refs_wrap_in_order_at_the_available_width() {
+        let widths = [px(36.), px(60.), px(72.), px(300.), px(50.), px(46.)];
+
+        assert_eq!(
+            wrap_containing_refs(&widths, px(100.)),
+            [0..2, 2..3, 3..4, 4..6]
+        );
+        assert_eq!(
+            wrap_containing_refs(&widths, px(99.)),
+            [0..1, 1..2, 2..3, 3..4, 4..5, 5..6]
+        );
+        assert_eq!(wrap_containing_refs(&widths, px(176.)), [0..3, 3..4, 4..6]);
+        assert!(wrap_containing_refs(&[], px(100.)).is_empty());
+    }
+
     fn file(path: impl Into<PathBuf>) -> ChangedFile {
         ChangedFile {
             path: path.into(),
@@ -8372,6 +8952,88 @@ mod tests {
             source_index,
             depth,
         }
+    }
+
+    #[test]
+    fn file_navigation_uses_tree_order_and_keeps_parent_scopes_independent() {
+        let files = [
+            file("Cargo.lock"),
+            file("Cargo.toml"),
+            file("build.rs"),
+            file("src/main.rs"),
+        ];
+        let mut tree = ChangeTree::default();
+        tree.replace_files(
+            &files,
+            &[ParentChangesGroup {
+                parent_oid: "base".into(),
+                parent_index: 0,
+                files: vec![file("build.rs"), file("src/main.rs")],
+            }],
+        );
+        let order = &tree.order;
+        assert_eq!(order.positions[Path::new("src/main.rs")], 0);
+        assert_eq!(order.at(&files, 1), Some(&files[0]));
+        assert_eq!(order.visible_row(0), Some(1));
+        assert_eq!(order.visible_row(3), Some(4));
+        assert!(order.at(&files, 4).is_none());
+        let parent = &tree.parent_orders["base"].1;
+        assert_eq!(parent.positions[Path::new("src/main.rs")], 1);
+        assert_eq!(parent.visible_row(1), Some(7));
+        tree.toggle(Path::new("src"));
+        tree.toggle_parent("base");
+        assert_eq!(tree.order.visible_row(0), None);
+        assert_eq!(tree.order.visible_row(1), Some(1));
+        assert_eq!(tree.parent_orders["base"].1.visible_row(1), None);
+        assert_eq!(tree.order.at(&files, 0), Some(&files[3]));
+    }
+
+    #[test]
+    fn first_file_click_only_claims_an_adjacent_second_left_press() {
+        let mut event = MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(441.), px(104.)),
+            click_count: 2,
+            ..Default::default()
+        };
+        let first = Some(point(px(440.), px(100.)));
+        assert!(is_file_double_click(first, &event));
+        assert!(!is_file_double_click(None, &event));
+        assert!(!is_file_double_click(
+            Some(point(px(440.), px(126.))),
+            &event
+        ));
+        event.button = MouseButton::Right;
+        assert!(!is_file_double_click(first, &event));
+        event.button = MouseButton::Left;
+        event.click_count = 1;
+        assert!(!is_file_double_click(first, &event));
+    }
+
+    #[test]
+    fn toolbar_keeps_an_overflow_entry_until_every_tool_fits() {
+        for place in [
+            DiffPlace::Inline,
+            DiffPlace::Expanded,
+            DiffPlace::Fullscreen,
+        ] {
+            for scale in [0.9, 1., 1.3] {
+                for width in (240..1800).step_by(10) {
+                    let layout = CommitTools::for_width(place, px(width as f32), scale);
+                    assert!(
+                        !layout.file_tools
+                            || layout.whitespace && layout.context && layout.two_modes
+                    );
+                    assert!(!layout.whitespace || layout.context);
+                    assert!(!layout.context || layout.two_modes);
+                }
+            }
+        }
+        assert!(narrow_preview(px(311.)));
+        assert!(!narrow_preview(px(560.)));
+        assert!(!CommitTools::for_width(DiffPlace::Inline, px(311.), 1.).two_modes);
+        assert!(!CommitTools::for_width(DiffPlace::Expanded, px(942.), 1.).file_tools);
+        assert!(CommitTools::for_width(DiffPlace::Expanded, px(1180.), 1.).file_tools);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use super::file_icons::{file_type_icon, folder_type_icon};
 use super::file_viewer::reveal_in_file_manager;
 use super::history::{
     DiffActionTone, DiffBlockActions, DiffBlockKind, DiffRulerMode, ParsedPatch,
-    SplitActionColumns, SplitDiffRow, attach_diff_selection_handlers,
+    SplitActionColumns, SplitDiffRow, UnifiedGutter, attach_diff_selection_handlers,
     attach_split_hscroll_handlers, diff_overview_ruler, split_column_header_with_center,
     split_horizontal_scrollbar_with_center,
 };
@@ -126,6 +126,68 @@ struct CommitTreeStats {
     checked_count: usize,
     partial_count: usize,
     checked_non_conflicted_count: usize,
+}
+
+fn commit_button_label(amend: bool, staged: bool, count: usize) -> String {
+    if amend {
+        return tr("修改上次提交", "Amend Commit").to_owned();
+    }
+    let scope = if staged {
+        tr("提交已暂存内容", "Commit Staged")
+    } else {
+        tr("提交勾选文件", "Commit Checked")
+    };
+    if count == 0 {
+        scope.to_owned()
+    } else {
+        format!("{scope} ({count})")
+    }
+}
+
+pub(super) fn skipped_checks_notice() -> Div {
+    let label = tr(
+        "将跳过 pre-commit 和 commit-msg 检查",
+        "Skipping pre-commit and commit-msg checks",
+    );
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .min_w_0()
+        .px(px(7.))
+        .py(px(4.))
+        .rounded(px(5.))
+        .bg(rgb(theme().warn_bg))
+        .text_color(rgb(theme().warning))
+        .text_size(px(11.))
+        .child(
+            elide(label)
+                .id("skipped-commit-checks")
+                .flex_1()
+                .tooltip(tooltip(label.to_owned())),
+        )
+}
+
+// Checking a hunk targets the stage/unstage action. The main commit action
+// remains scoped to the index or the file selection in the merged list.
+fn hunk_scope_hint(side: DiffSide, staged: bool, inclusion: Option<PathInclusion>) -> &'static str {
+    match (staged, inclusion, side) {
+        (false, Some(PathInclusion::IncludeAll), _) => {
+            tr("本次提交包含整个文件", "The whole file is included")
+        }
+        (false, Some(PathInclusion::Exclude), _) => tr(
+            "此文件未勾选，本次不提交",
+            "File unchecked, excluded from commit",
+        ),
+        (_, _, DiffSide::Unstaged) => tr(
+            "所选块尚未暂存，本次不提交",
+            "Selected hunks are unstaged and excluded",
+        ),
+        (_, _, DiffSide::Staged) => tr(
+            "本次提交包含全部已暂存块",
+            "All staged hunks in this file are included",
+        ),
+    }
 }
 
 fn effective_merged_check_state(
@@ -833,10 +895,6 @@ impl DesktopView {
         self.dispatch(Action::Daily(action), cx);
     }
 
-    pub(super) fn clear_amend_flag(&mut self) {
-        self.daily_ui.amend = false;
-    }
-
     pub(super) fn refresh_daily_placeholders(&mut self, cx: &mut Context<Self>) {
         let placeholder = tr(
             concat!(
@@ -864,6 +922,7 @@ impl DesktopView {
         if self.daily_ui.worktree != worktree {
             self.daily_ui.worktree = worktree;
             self.daily_ui.amend = false;
+            self.pending_push_commit = None;
             self.daily_ui.collapsed.clear();
             self.daily_ui.files_scroll = UniformListScrollHandle::new();
             self.daily_ui.local_undo_target = None;
@@ -881,6 +940,10 @@ impl DesktopView {
             && self.daily_ui.last_commit != Some(receipt.id)
         {
             self.daily_ui.last_commit = Some(receipt.id);
+            if self.active_worktree() == Some(&receipt.worktree) {
+                // A rejected hook leaves the draft and Amend mode intact for retry.
+                self.daily_ui.amend = false;
+            }
             let receipt_key = draft_key(&receipt.worktree);
             if let Some(map) = self.daily_ui.inclusion_overrides.get_mut(&receipt_key) {
                 let before = map.len();
@@ -926,6 +989,12 @@ impl DesktopView {
                         branch_ref: None,
                     }));
             }
+        }
+        if let Some(target) = &self.pending_push_commit
+            && !self.workspace.writing(target.id)
+            && self.workspace.daily.error.is_some()
+        {
+            self.pending_push_commit = None;
         }
         if let Some((pending_target, expected_ref)) = self.pending_pull_after_switch.clone() {
             let stale_or_failed = self.active_worktree() != Some(&pending_target)
@@ -1809,7 +1878,34 @@ impl DesktopView {
         cx.notify();
     }
 
-    pub(super) fn changes_workspace(&self, height: Pixels, cx: &mut Context<Self>) -> Div {
+    fn selected_hunk_hint(&self) -> Option<&'static str> {
+        let state = &self.workspace.daily;
+        state
+            .diff
+            .as_ref()
+            .filter(|diff| {
+                !state.diff_loading
+                    && !diff.ignore_whitespace
+                    && !state.diff_ignore_whitespace
+                    && !self.daily_ui.selected_hunks.is_empty()
+            })
+            .map(|diff| {
+                let inclusion = self
+                    .daily_ui
+                    .inclusion_overrides
+                    .get(&draft_key(&diff.worktree))
+                    .and_then(|paths| paths.get(&diff.file.path))
+                    .copied();
+                hunk_scope_hint(diff.side, self.commit_staging_view, inclusion)
+            })
+    }
+
+    pub(super) fn changes_workspace(
+        &self,
+        width: Pixels,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let compact = height < px(600. * self.ui_scale as f32 / 100.);
         let count = self
             .workspace
@@ -1854,7 +1950,7 @@ impl DesktopView {
                         .child(self.commit_composer(cx)),
                 );
         }
-        let pane = pane.child(self.working_patch(cx));
+        let pane = pane.child(self.working_patch(width, cx));
         if compact {
             pane.child(
                 div()
@@ -1867,7 +1963,16 @@ impl DesktopView {
                     .py(px(6.))
                     .border_t_1()
                     .border_color(rgb(theme().border))
-                    .child(elide(scope).text_color(rgb(theme().muted)))
+                    .child(if let Some(hint) = self.selected_hunk_hint() {
+                        elide(hint)
+                            .id("compact-scope-hint")
+                            .tooltip(tooltip(hint.to_owned()))
+                            .text_color(rgb(theme().warning))
+                    } else {
+                        elide(scope)
+                            .id("compact-scope-hint")
+                            .text_color(rgb(theme().muted))
+                    })
                     .child(
                         text_button("compose-commit", tr("写提交说明…", "Compose commit…"), true)
                             .on_click(cx.listener(|v, _, w, cx| v.focus_commit_message(w, cx))),
@@ -1890,7 +1995,7 @@ impl DesktopView {
             .and_then(|s| s.head.oid.as_ref())
             .cloned();
         let has_head = head_oid.is_some();
-        let head_subject = head_oid.as_deref().and_then(|oid| {
+        let head_subject = head_oid.as_deref().filter(|_| amend).and_then(|oid| {
             self.workspace
                 .commits
                 .iter()
@@ -1904,13 +2009,7 @@ impl DesktopView {
             .unwrap_or_default();
         let target_count = stats.checked_count;
         let partial_count = stats.partial_count;
-        let no_conflicts = state.changes.as_ref().is_some_and(|snapshot| {
-            snapshot
-                .staged
-                .iter()
-                .chain(snapshot.unstaged.iter())
-                .all(|file| !matches!(file.kind, ChangeKind::Conflicted(_)))
-        });
+        let no_conflicts = state.changes.is_some() && !state.changes_summary.has_conflicts;
         let commit_enabled = self.daily_can_write()
             && !state.changes_loading
             && !self.has_ongoing_operation()
@@ -1924,17 +2023,8 @@ impl DesktopView {
             .next()
             .map_or(0, |line| line.chars().count());
 
-        let commit_btn_label = if amend {
-            tr("Amend 提交", "Amend Commit").to_owned()
-        } else if target_count > 0 {
-            if is_zh() {
-                format!("提交 {target_count} 个文件")
-            } else {
-                format!("Commit {target_count} file(s)")
-            }
-        } else {
-            tr("提交", "Commit").to_owned()
-        };
+        let commit_btn_label = commit_button_label(amend, self.commit_staging_view, target_count);
+        let scope_hint = self.selected_hunk_hint();
         let status = if state.changes_loading {
             tr("正在读取变更…", "Reading changes…").to_owned()
         } else if !self.daily_can_write() || self.has_ongoing_operation() {
@@ -1949,6 +2039,12 @@ impl DesktopView {
                 "Resolve conflicts before committing",
             )
             .to_owned()
+        } else if let Some(hint) = scope_hint {
+            if !self.draft_ready(cx) {
+                format!("{} · {}", hint, tr("请填写提交说明", "Enter a message"))
+            } else {
+                hint.to_owned()
+            }
         } else if target_count == 0 && !amend {
             if self.commit_staging_view {
                 tr(
@@ -2167,6 +2263,25 @@ impl DesktopView {
                 ))
             })
             .child(draft.clone())
+            .when(self.commit_no_verify, |composer| {
+                composer.child(
+                    skipped_checks_notice().child(
+                        text_button(
+                            "restore-commit-checks",
+                            tr("恢复检查", "Enable checks"),
+                            false,
+                        )
+                        .h(px(20.))
+                        .px(px(6.))
+                        .text_size(px(11.))
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.commit_no_verify = false;
+                            view.save_preferences();
+                            cx.notify();
+                        })),
+                    ),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -2174,14 +2289,22 @@ impl DesktopView {
                     .gap(px(6.))
                     .child(
                         elide(status.clone())
+                            .id("commit-scope-hint")
+                            .tooltip(tooltip(status.clone()))
+                            .min_w_0()
                             .flex_1()
-                            .text_color(rgb(theme().muted))
+                            .text_color(rgb(if scope_hint.is_some() {
+                                theme().warning
+                            } else {
+                                theme().muted
+                            }))
                             .text_size(rems(0.76)),
                     )
                     .child(
                         command_button("commit-staged", commit_btn_label, true, commit_enabled)
-                            .aria_description(status)
-                            .px(px(16.))
+                            .aria_description(status.clone())
+                            .tooltip(tooltip(status))
+                            .px(px(12.))
                             .when(commit_enabled, |button| {
                                 button.on_click(cx.listener(|view, _, window, cx| {
                                     view.trigger_primary_commit(false, window, cx);
@@ -3535,14 +3658,11 @@ impl DesktopView {
                 "co-no-verify",
                 if no_verify {
                     tr(
-                        "✓ 跳过 Git Hooks (--no-verify)",
-                        "✓ Skip Git Hooks (--no-verify)",
+                        "✓ 跳过提交检查 (--no-verify)",
+                        "✓ Skip checks (--no-verify)",
                     )
                 } else {
-                    tr(
-                        "跳过 Git Hooks (--no-verify)",
-                        "Skip Git Hooks (--no-verify)",
-                    )
+                    tr("跳过提交检查 (--no-verify)", "Skip checks (--no-verify)")
                 },
                 None,
                 cx,
@@ -3590,7 +3710,92 @@ impl DesktopView {
         cx.notify();
     }
 
-    pub(super) fn working_patch(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn working_view_options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut items = Vec::from(self.whitespace_options(cx));
+        items.push(menu_item(
+            "working-view-context",
+            super::checked_option(
+                self.workspace.daily.diff_full_context,
+                tr("显示完整代码", "Show full file"),
+            ),
+            None,
+            cx,
+            |view, _, window, cx| {
+                view.close_overlay(window, cx);
+                view.dispatch_daily(
+                    DailyAction::SetDiffFullContext(!view.workspace.daily.diff_full_context),
+                    cx,
+                );
+            },
+        ));
+        items
+    }
+
+    fn working_view_controls(&self, compact: bool, cx: &mut Context<Self>) -> Div {
+        let controls = div().flex().flex_shrink_0().items_center().gap(px(6.));
+        if compact {
+            let split = self.diff_side_by_side;
+            return controls
+                .child(
+                    command_button(
+                        "working-layout",
+                        if split {
+                            tr("并排", "Split")
+                        } else {
+                            tr("统一", "Unified")
+                        },
+                        false,
+                        true,
+                    )
+                    .h(px(23.))
+                    .px(px(6.))
+                    .text_size(px(11.))
+                    .tooltip(tooltip(
+                        if split {
+                            tr("切换为统一视图", "Switch to unified diff")
+                        } else {
+                            tr("切换为左右对比", "Switch to split diff")
+                        }
+                        .to_owned(),
+                    ))
+                    .on_click(
+                        cx.listener(move |view, _, _, cx| view.set_diff_side_by_side(!split, cx)),
+                    ),
+                )
+                .child(
+                    icon_button(
+                        "working-view-menu",
+                        Icon::Settings,
+                        tr("对比显示选项", "Diff view options"),
+                    )
+                    .size(px(24.))
+                    .when(
+                        self.diff_ignore_whitespace
+                            || self.diff_show_whitespace
+                            || self.workspace.daily.diff_full_context,
+                        |b| b.bg(rgb(theme().brand_bg)),
+                    )
+                    .on_click(cx.listener(
+                        |view, e: &gpui::ClickEvent, window, cx| {
+                            view.open_menu(MenuKind::WorkingDiffView, e.position(), window, cx)
+                        },
+                    )),
+                );
+        }
+        controls
+            .child(self.diff_whitespace_controls("working-diff-ws", true, cx))
+            .child(self.diff_context_toggle(
+                "working-diff-context",
+                self.workspace.daily.diff_full_context,
+                true,
+                None,
+                |view, full, cx| view.dispatch_daily(DailyAction::SetDiffFullContext(full), cx),
+                cx,
+            ))
+            .child(self.diff_mode_toggle("working-diff-mode", cx))
+    }
+
+    pub(super) fn working_patch(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let Some((side, path)) = &self.workspace.daily.selection else {
             let state = &self.workspace.daily;
             return if state.changes_loading {
@@ -3691,19 +3896,23 @@ impl DesktopView {
                         }))
                     }),
             )
-            .children(diff_count_label.map(|lbl| {
-                div()
-                    .flex_shrink_0()
-                    .px(px(6.))
-                    .py(px(2.))
-                    .rounded(px(4.))
-                    .bg(rgb(theme().card))
-                    .border_1()
-                    .border_color(rgb(theme().border))
-                    .text_size(px(11.))
-                    .text_color(rgb(theme().muted))
-                    .child(lbl)
-            }))
+            .children(
+                diff_count_label
+                    .filter(|_| width >= px(435.) || undo_count == 0)
+                    .map(|lbl| {
+                        div()
+                            .flex_shrink_0()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme().card))
+                            .border_1()
+                            .border_color(rgb(theme().border))
+                            .text_size(px(11.))
+                            .text_color(rgb(theme().muted))
+                            .child(lbl)
+                    }),
+            )
             .when(undo_count > 0, |bar| {
                 let undo_label = if is_zh() {
                     format!("撤销 ({undo_count})")
@@ -3760,18 +3969,9 @@ impl DesktopView {
                     tr("工作区 Diff", "Working tree diff"),
                     format!("{}  ·  {path_display}", side_label(*side)),
                 )
-                .child(self.diff_whitespace_controls("working-diff-ws", true, cx))
-                .child(self.diff_context_toggle(
-                    "working-diff-context",
-                    self.workspace.daily.diff_full_context,
-                    true,
-                    None,
-                    |view, full, cx| {
-                        view.dispatch(Action::Daily(DailyAction::SetDiffFullContext(full)), cx);
-                    },
-                    cx,
-                ))
-                .child(self.diff_mode_toggle("working-diff-mode", cx))
+                .child(
+                    self.working_view_controls(width < px(640. * self.ui_scale as f32 / 100.), cx),
+                )
                 .child(
                     icon_button(
                         "fullscreen-working-diff",
@@ -3797,7 +3997,11 @@ impl DesktopView {
             .child(content)
     }
 
-    pub(super) fn render_fullscreen_working_diff(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_fullscreen_working_diff(
+        &self,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some((side, path)) = self.workspace.daily.selection.clone() else {
             return div()
                 .flex()
@@ -4037,18 +4241,7 @@ impl DesktopView {
                         }),
                 )
             })
-            .child(self.diff_whitespace_controls("fs-working-diff-ws", true, cx))
-            .child(self.diff_context_toggle(
-                "fs-working-diff-context",
-                self.workspace.daily.diff_full_context,
-                true,
-                None,
-                |view, full, cx| {
-                    view.dispatch(Action::Daily(DailyAction::SetDiffFullContext(full)), cx);
-                },
-                cx,
-            ))
-            .child(self.diff_mode_toggle("fs-working-diff-mode", cx))
+            .child(self.working_view_controls(width < px(1100. * self.ui_scale as f32 / 100.), cx))
             .children(patch.map(|p| self.working_patch_commands(p, cx)));
 
         let show_ws_banner =
@@ -4194,7 +4387,7 @@ impl DesktopView {
         let label = if hunks == 0 {
             tr("仅提交此文件…", "Commit only this file…").to_owned()
         } else if is_zh() {
-            format!("仅提交选中的 {hunks} 个块…")
+            format!("仅提交所选变更块 ({hunks})…")
         } else {
             format!("Commit {hunks} selected hunks…")
         };
@@ -4752,6 +4945,7 @@ impl DesktopView {
                                         index,
                                         None,
                                         Some(&patch.patch.selection),
+                                        UnifiedGutter::Both,
                                     )
                                     .into_any_element()
                                 },
@@ -4970,7 +5164,7 @@ fn tri_check_indicator(state: CheckState) -> Div {
         .child(glyph)
 }
 
-fn commit_file_count_suffix(n: usize) -> String {
+pub(super) fn commit_file_count_suffix(n: usize) -> String {
     if is_zh() {
         format!("{n} 个文件")
     } else if n == 1 {
@@ -5157,6 +5351,35 @@ mod tests {
             }
             other => panic!("expected compacted directory row, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn commit_scope_labels_distinguish_staged_checked_and_amend() {
+        assert_ne!(
+            commit_button_label(false, true, 1),
+            commit_button_label(false, false, 1)
+        );
+        assert!(commit_button_label(false, false, 12).contains("12"));
+        assert_eq!(
+            commit_button_label(true, true, 3),
+            commit_button_label(true, false, 0)
+        );
+        let staged = hunk_scope_hint(DiffSide::Staged, true, None);
+        let excluded = hunk_scope_hint(DiffSide::Unstaged, true, None);
+        assert_ne!(staged, excluded);
+        assert_eq!(excluded, hunk_scope_hint(DiffSide::Unstaged, false, None));
+        assert_eq!(
+            excluded,
+            hunk_scope_hint(DiffSide::Unstaged, true, Some(PathInclusion::IncludeAll))
+        );
+        assert_ne!(
+            excluded,
+            hunk_scope_hint(DiffSide::Unstaged, false, Some(PathInclusion::IncludeAll))
+        );
+        assert_ne!(
+            staged,
+            hunk_scope_hint(DiffSide::Staged, false, Some(PathInclusion::Exclude))
+        );
     }
 
     #[test]

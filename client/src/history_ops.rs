@@ -1,5 +1,6 @@
 //! History write operations: Undo Commit, Reset (Soft/Mixed/Hard/Keep), Revert with recovery, and Tags.
 
+use crate::wsl::GitCommandExt as _;
 use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
@@ -681,16 +682,18 @@ pub fn push_tag(target: &WorktreeTarget, remote: &str, name: &str) -> Result<(),
         "无法读取目标远端",
     )?;
     let refspec = format!("{full_ref}:{full_ref}");
-    let output = run(checkout.write_command().args([
-        "-c",
-        "http.lowSpeedLimit=1000",
-        "-c",
-        "http.lowSpeedTime=30",
-        "push",
-        "--",
-        remote,
-        &refspec,
-    ]))?;
+    let output = run(checkout
+        .write_command_for_remote(OsStr::new(remote))?
+        .args([
+            "-c",
+            "http.lowSpeedLimit=1000",
+            "-c",
+            "http.lowSpeedTime=30",
+            "push",
+            "--",
+            remote,
+            &refspec,
+        ]))?;
     if !output.status.success() {
         return Err(git::redact_urls_in_text(&operation_failure(
             "推送标签失败",
@@ -721,7 +724,17 @@ impl Checkout {
     }
 
     fn write_command(&self) -> Command {
-        let mut cmd = self.command();
+        Self::write_environment(self.command())
+    }
+
+    fn write_command_for_remote(&self, remote: &OsStr) -> Result<Command, String> {
+        let mut cmd =
+            git::worktree_command_for_remote(&self.worktree.root, &self.identity.git_dir, remote)?;
+        cmd.env("GIT_NO_REPLACE_OBJECTS", "1").env("LC_ALL", "C");
+        Ok(Self::write_environment(cmd))
+    }
+
+    fn write_environment(mut cmd: Command) -> Command {
         cmd.env("GIT_EDITOR", "true")
             .env("GIT_SEQUENCE_EDITOR", "true")
             .args(["-c", "core.editor=true", "-c", "submodule.recurse=false"]);
@@ -978,7 +991,7 @@ fn run_piped(cmd: &mut Command, stdin_bytes: &[u8]) -> Result<Output, String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().expect("piped Git stdin");
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");

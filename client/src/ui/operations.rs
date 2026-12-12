@@ -1164,6 +1164,9 @@ impl DesktopView {
                         ))
                         .child(review_detail("提交范围", scope.clone()))
                         .child(review_detail("提交说明", message.clone()))
+                        .when(self.commit_no_verify, |pane| {
+                            pane.child(super::daily::skipped_checks_notice())
+                        })
                         .child(review_detail("变更文件", files))
                         .child(
                             div()

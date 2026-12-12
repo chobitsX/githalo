@@ -28,6 +28,7 @@ jobs:
     runs-on: windows-latest
     outputs:
       packaged: ${{ steps.package.outcome == 'success' }}
+      installer: ${{ steps.installer.outcome == 'success' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +48,23 @@ jobs:
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
           ./client/windows/package.ps1 -OutputDirectory "$env:RUNNER_TEMP/githalo-windows"
+      - name: Build Windows installer and checksum
+        id: installer
+        if: hashFiles('client/windows/installer.ps1') != '' && steps.package.outcome == 'success'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $download = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $download
+          if ((Get-FileHash $download -Algorithm SHA256).Hash -ne '8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0') { throw 'Inno Setup checksum mismatch' }
+          $signature = Get-AuthenticodeSignature $download
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Pyrsys B.V.') { throw 'Invalid Inno Setup signature' }
+          $tools = Join-Path $env:RUNNER_TEMP 'inno'
+          $process = Start-Process $download -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/NOICONS', "/DIR=$tools") -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed: $($process.ExitCode)" }
+          $archive = Get-ChildItem "$env:RUNNER_TEMP/githalo-windows/*.zip" -File
+          if (@($archive).Count -ne 1) { throw 'Expected exactly one portable ZIP' }
+          ./client/windows/installer.ps1 -ArchivePath $archive.FullName -IsccPath "$tools/ISCC.exe"
       - uses: actions/upload-artifact@v4
         if: steps.package.outcome == 'success'
         with:
@@ -261,7 +279,7 @@ jobs:
 
           # 4. Sign, notarize, and staple DMG
           if [[ -n "$SIGNING_IDENTITY" ]]; then
-            codesign --force --timestamp --sign "$SIGNING_IDENTITY" "$DMG_PATH"
+            codesign --force --options runtime --timestamp --sign "$SIGNING_IDENTITY" "$DMG_PATH"
             codesign --verify --verbose=2 "$DMG_PATH"
             if [[ "$CAN_NOTARIZE" -eq 1 ]]; then
               notarize_file "$DMG_PATH"
@@ -303,12 +321,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           HAS_WINDOWS: ${{ needs.build-windows-x64.outputs.packaged }}
+          HAS_WINDOWS_INSTALLER: ${{ needs.build-windows-x64.outputs.installer }}
         run: |
           set -euo pipefail
           version="${RELEASE_REF#v}"
           packages=("GitHalo-$version-macos-arm64.dmg" "GitHalo-$version-macos-x86_64.dmg")
           if [[ "$HAS_WINDOWS" == true ]]; then
             packages+=("GitHalo-$version-windows-x86_64.zip")
+          fi
+          if [[ "$HAS_WINDOWS_INSTALLER" == true ]]; then
+            packages+=("GitHalo-$version-windows-x86_64-setup.exe")
           fi
           assets=()
           for package in "${packages[@]}"; do

@@ -386,6 +386,8 @@ impl DesktopView {
                 theme().error,
                 if is_zh() {
                     format!("合并冲突 · {} 个文件", conflicts.len())
+                } else if conflicts.len() == 1 {
+                    "Merge Conflict · 1".to_owned()
                 } else {
                     format!("Merge Conflicts · {}", conflicts.len())
                 },
@@ -849,29 +851,35 @@ impl DesktopView {
                             .text_color(rgb(theme().text)),
                     )
                     .child(
-                        command_button((prefix, 2000 + index), "三方解冲突…", true, writable)
-                            .h(px(23.))
-                            .text_size(px(11.5))
-                            .when(writable, |btn| {
-                                let open_path = path.clone();
-                                btn.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.open_resolve_conflict_dialog(
-                                        open_path.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                            }),
+                        command_button(
+                            (prefix, 2000 + index),
+                            tr("三方解冲突…", "Resolve Conflict…"),
+                            true,
+                            writable,
+                        )
+                        .h(px(23.))
+                        .text_size(px(11.5))
+                        .when(writable, |btn| {
+                            let open_path = path.clone();
+                            btn.on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_resolve_conflict_dialog(open_path.clone(), window, cx);
+                            }))
+                        }),
                     )
                     .child(
-                        command_button((prefix, 1000 + index), "标记已解决", false, writable)
-                            .h(px(23.))
-                            .text_size(px(11.5))
-                            .when(writable, |btn| {
-                                btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    handler(view, resolve_path.clone(), cx);
-                                }))
-                            }),
+                        command_button(
+                            (prefix, 1000 + index),
+                            tr("标记已解决", "Mark Resolved"),
+                            false,
+                            writable,
+                        )
+                        .h(px(23.))
+                        .text_size(px(11.5))
+                        .when(writable, |btn| {
+                            btn.on_click(cx.listener(move |view, _, _, cx| {
+                                handler(view, resolve_path.clone(), cx);
+                            }))
+                        }),
                     )
             }))
             .when(extra > 0, |list| {
@@ -879,7 +887,13 @@ impl DesktopView {
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(theme().subtle))
-                        .child(format!("另有 {extra} 个冲突文件，可在 Commit 页查看")),
+                        .child(if is_zh() {
+                            format!("另有 {extra} 个冲突文件，可在 Commit 页查看")
+                        } else if extra == 1 {
+                            "View 1 more conflicted file in Commit".to_owned()
+                        } else {
+                            format!("View {extra} more conflicted files in Commit")
+                        }),
                 )
             })
     }
@@ -895,13 +909,19 @@ impl DesktopView {
             (
                 theme().danger_border,
                 theme().error,
-                format!("合并冲突 · 剩 {conflicts} 个文件"),
+                if is_zh() {
+                    format!("合并冲突 · 剩 {conflicts} 个文件")
+                } else if conflicts == 1 {
+                    "Merge Conflict · 1 file left".to_owned()
+                } else {
+                    format!("Merge Conflicts · {conflicts} files left")
+                },
             )
         } else {
             (
                 theme().success_border,
                 theme().success,
-                "合并就绪 · 可完成提交".to_owned(),
+                tr("合并就绪 · 可完成提交", "Merge ready to commit").to_owned(),
             )
         };
         Some(
@@ -937,7 +957,7 @@ impl DesktopView {
                         .child(
                             command_button(
                                 "sidebar-commit-merge",
-                                "完成合并",
+                                tr("完成合并", "Complete Merge"),
                                 conflicts == 0,
                                 can_commit,
                             )
@@ -956,7 +976,7 @@ impl DesktopView {
                             }),
                         )
                         .child(
-                            danger_button("sidebar-abort-merge", "中止…", writable)
+                            danger_button("sidebar-abort-merge", tr("中止…", "Abort…"), writable)
                                 .h(px(24.))
                                 .text_size(px(11.5))
                                 .when(writable, |btn| {
@@ -1739,21 +1759,24 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading("中止合并"))
+            .child(dialog_heading(tr("中止合并", "Abort Merge")))
             .child(review_detail(
-                tr("仓库", "Repository"),
+                tr("仓库", "Repo"),
                 githalo::platform::display_path(&status.worktree().root)
                     .display()
                     .to_string(),
             ))
             .child(review_detail(
-                "进行中合并",
+                tr("进行中合并", "Merge"),
                 status.merge_message().to_owned(),
             ))
             .child(
                 div()
                     .text_color(rgb(theme().muted))
-                    .child("中止将清除 MERGE_HEAD，并恢复合并开始前的索引和工作区状态。"),
+                    .child(tr(
+                        "中止将清除 MERGE_HEAD，并恢复合并开始前的索引和工作区状态。",
+                        "Aborting clears MERGE_HEAD and attempts to restore the index and working tree to their pre-merge state.",
+                    )),
             )
             .child(
                 div()
@@ -1761,11 +1784,11 @@ impl DesktopView {
                     .justify_end()
                     .items_center()
                     .gap(px(8.))
-                    .child(text_button("cancel-abort-merge", "取消", false).on_click(
+                    .child(text_button("cancel-abort-merge", tr("取消", "Cancel"), false).on_click(
                         cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                     ))
                     .child(
-                        danger_button("confirm-abort-merge", "中止合并", enabled).when(
+                        danger_button("confirm-abort-merge", tr("中止合并", "Abort Merge"), enabled).when(
                             enabled,
                             |btn| {
                                 btn.on_click(cx.listener(move |view, _, window, cx| {
@@ -2490,9 +2513,9 @@ impl DesktopView {
                                 command_button(
                                     "resolve-accept-yours",
                                     if c.yours.is_some() {
-                                        "采用本地（Yours）"
+                                        tr("采用本地（Yours）", "Accept Yours")
                                     } else {
-                                        "按本地删除文件（Yours）"
+                                        tr("按本地删除文件（Yours）", "Delete File (Yours)")
                                     },
                                     !custom_mode,
                                     writable,
@@ -2514,9 +2537,9 @@ impl DesktopView {
                                 command_button(
                                     "resolve-accept-theirs",
                                     if c.theirs.is_some() {
-                                        "采用传入（Theirs）"
+                                        tr("采用传入（Theirs）", "Accept Theirs")
                                     } else {
-                                        "按传入删除文件（Theirs）"
+                                        tr("按传入删除文件（Theirs）", "Delete File (Theirs)")
                                     },
                                     false,
                                     writable,
@@ -2615,7 +2638,7 @@ impl DesktopView {
                             })
                             .child(div().flex_1())
                             .child(
-                                text_button("cancel-resolve-conflict", "关闭", false).on_click(
+                                text_button("cancel-resolve-conflict", tr("关闭", "Close"), false).on_click(
                                     cx.listener(|view, _, window, cx| {
                                         view.close_overlay(window, cx)
                                     }),
@@ -2625,7 +2648,7 @@ impl DesktopView {
                 (c.operation_label.clone(), body)
             }
             None => (
-                "三方解冲突".to_owned(),
+                tr("三方解冲突", "Three-way Merge").to_owned(),
                 div()
                     .flex()
                     .flex_col()
@@ -2633,15 +2656,21 @@ impl DesktopView {
                     .child(
                         div().text_color(rgb(theme().subtle)).child(
                             if state.conflict_loading {
-                                "正在读取 Base / Yours / Theirs 三方内容…"
+                                tr(
+                                    "正在读取 Base / Yours / Theirs 三方内容…",
+                                    "Loading all three versions…",
+                                )
                             } else {
-                                state.error.as_deref().unwrap_or("无法读取该冲突文件")
+                                state.error.as_deref().unwrap_or(tr(
+                                    "无法读取该冲突文件",
+                                    "Could not read the conflicted file",
+                                ))
                             }
                             .to_owned(),
                         ),
                     )
                     .child(div().flex().justify_end().child(
-                        text_button("close-conflict-loading", "关闭", false).on_click(
+                        text_button("close-conflict-loading", tr("关闭", "Close"), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )),
@@ -2982,6 +3011,7 @@ impl DesktopView {
                 tr("提交说明", "Commit message"),
                 dialog.message.clone(),
             ))
+            .when(options.no_verify, |pane| pane.child(super::daily::skipped_checks_notice()))
             .child(div().text_size(px(11.5)).text_color(rgb(theme().muted)).child(tr(
                 "Amend 会用上述纳入变更与新提交说明替换最近一次提交（会改写本地提交 ID），未选中的已暂存内容会保留在暂存区。",
                 "Amend replaces the last commit with the included changes and message (rewriting commit ID). Unselected staged changes remain in the index.",
@@ -3000,7 +3030,6 @@ impl DesktopView {
                             .when(enabled, |btn| {
                                 btn.on_click(cx.listener(move |view, _, window, cx| {
                                     view.close_overlay(window, cx);
-                                    view.clear_amend_flag();
                                     view.dispatch_repo_op(
                                         RepoOpAction::AmendCommit {
                                             target: target.clone(),
@@ -3051,7 +3080,10 @@ fn conflict_pane(
             .p(px(12.))
             .text_size(px(11.5))
             .text_color(rgb(theme().subtle))
-            .child("此侧无内容（文件未存在或已删除）")
+            .child(tr(
+                "此侧无内容（文件未存在或已删除）",
+                "File absent or deleted on this side",
+            ))
             .into_any_element(),
     };
     div()

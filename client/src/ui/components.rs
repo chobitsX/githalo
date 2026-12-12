@@ -1,7 +1,8 @@
 use githalo::theme as app_theme;
 use gpui::{
-    AnyElement, App, Bounds, Context, Div, ElementId, FontWeight, Hsla, PathBuilder, Pixels, Point,
-    Role, SharedString, Stateful, Window, canvas, div, point, prelude::*, px, rems, rgb, size,
+    AnyElement, App, Bounds, Context, CursorStyle, Div, ElementId, FontWeight, Hsla, PathBuilder,
+    Pixels, Point, Role, SharedString, Stateful, Window, canvas, div, point, prelude::*, px, rems,
+    rgb, size,
 };
 
 /// 完整语义化主题调色板，覆盖深色（冷石板暗色）与浅色（冷白石板）双套视觉体系。
@@ -419,6 +420,7 @@ pub(super) fn theme() -> &'static ThemePalette {
 pub(super) enum Icon {
     Add,
     Branch,
+    Calendar,
     CherryPick,
     ChevronDown,
     ChevronLeft,
@@ -461,6 +463,10 @@ pub(super) enum Icon {
     Tag,
     Target,
     Upload,
+    #[cfg(target_os = "linux")]
+    WindowMaximize,
+    #[cfg(target_os = "linux")]
+    WindowRestore,
 }
 
 pub(super) fn icon(kind: Icon, color: u32) -> impl IntoElement {
@@ -500,6 +506,23 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                     draw(&[(4.5, 5.), (4.5, 11.)]);
                     draw(&[(11.5, 5.), (11.5, 7.), (4.5, 10.)]);
                     &[(4.5, 4.), (4.5, 12.), (11.5, 4.)]
+                }
+                Icon::Calendar => {
+                    draw(&[
+                        (3.5, 3.5),
+                        (12.5, 3.5),
+                        (13.5, 4.5),
+                        (13.5, 12.5),
+                        (12.5, 13.5),
+                        (3.5, 13.5),
+                        (2.5, 12.5),
+                        (2.5, 4.5),
+                        (3.5, 3.5),
+                    ]);
+                    draw(&[(5.5, 1.8), (5.5, 5.)]);
+                    draw(&[(10.5, 1.8), (10.5, 5.)]);
+                    draw(&[(2.5, 6.5), (13.5, 6.5)]);
+                    &[(6., 10.)]
                 }
                 Icon::CherryPick => {
                     draw(&[(8.8, 2.8), (12.2, 3.8)]);
@@ -647,6 +670,23 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                 Icon::Minus => {
                     draw(&[(3., 8.), (13., 8.)]);
                     &[][..]
+                }
+                #[cfg(target_os = "linux")]
+                Icon::WindowMaximize => {
+                    draw(&[
+                        (3.5, 3.5),
+                        (12.5, 3.5),
+                        (12.5, 12.5),
+                        (3.5, 12.5),
+                        (3.5, 3.),
+                    ]);
+                    &[]
+                }
+                #[cfg(target_os = "linux")]
+                Icon::WindowRestore => {
+                    draw(&[(3., 5.5), (10.5, 5.5), (10.5, 13.), (3., 13.), (3., 5.)]);
+                    draw(&[(5.5, 4.), (5.5, 3.), (13., 3.), (13., 10.5), (12., 10.5)]);
+                    &[]
                 }
                 Icon::PanelBottom => {
                     draw(&[
@@ -1085,16 +1125,40 @@ pub(super) fn danger_button(
         .child(text)
 }
 
+pub(super) const HORIZONTAL_SPLITTER_HEIGHT: Pixels = px(6.);
+
+pub(super) fn horizontal_splitter(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(HORIZONTAL_SPLITTER_HEIGHT)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::ResizeUpDown)
+        .hover(|s| s.bg(rgb(theme().hover)))
+        .child(
+            div()
+                .w(px(26.))
+                .h(px(2.))
+                .rounded(px(2.))
+                .bg(rgb(theme().border_strong)),
+        )
+}
+
+pub(super) const PILL_HORIZONTAL_PADDING: Pixels = px(6.);
+pub(super) const PILL_TEXT_REMS: f32 = 0.6875;
+
 pub(super) fn pill(text: impl Into<SharedString>, bg: u32, border: u32, fg: u32) -> Div {
     div()
         .flex_shrink_0()
-        .px(px(6.))
+        .px(PILL_HORIZONTAL_PADDING)
         .py(px(1.))
         .rounded(px(4.))
         .border_1()
         .border_color(rgb(border))
         .bg(rgb(bg))
-        .text_size(rems(0.6875))
+        .text_size(rems(PILL_TEXT_REMS))
         .line_height(rems(0.95))
         .text_color(rgb(fg))
         .child(text.into())

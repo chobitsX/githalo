@@ -1,3 +1,4 @@
+use crate::wsl::GitCommandExt as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     ffi::OsString,
@@ -7,6 +8,7 @@ use std::{
 };
 
 use crate::git::{is_oid, os_string, read_command};
+use crate::i18n::CommitTimeFormat;
 use crate::project_files::{MAX_PREVIEW_BYTES, ProjectFileContent};
 
 pub const RECENT_LIMIT: usize = 200;
@@ -126,8 +128,17 @@ where
 }
 
 /// 使用当前界面语言与本地时区格式化提交的列表显示时间。
-pub fn format_commit_time(commit: &Commit, now: &chrono::DateTime<chrono::Local>) -> String {
-    format_commit_time_with_now(commit.timestamp, &commit.date, now, crate::i18n::is_zh())
+pub fn format_commit_time(
+    commit: &Commit,
+    now: &chrono::DateTime<chrono::Local>,
+    format: CommitTimeFormat,
+) -> String {
+    match format {
+        CommitTimeFormat::Relative => {
+            format_commit_time_with_now(commit.timestamp, &commit.date, now, crate::i18n::is_zh())
+        }
+        CommitTimeFormat::Absolute => format_commit_short_datetime(commit),
+    }
 }
 
 /// 在指定时区下格式化完整秒级日期时间（`YYYY-MM-DD HH:MM:SS`），用于悬停提示与无障碍文本。
@@ -208,8 +219,20 @@ where
 }
 
 /// 使用当前界面语言与本地时区格式化提交详情面板的时间文本。
-pub fn format_commit_detail_time(commit: &Commit, now: &chrono::DateTime<chrono::Local>) -> String {
-    format_commit_detail_time_with_now(commit.timestamp, &commit.date, now, crate::i18n::is_zh())
+pub fn format_commit_detail_time(
+    commit: &Commit,
+    now: &chrono::DateTime<chrono::Local>,
+    format: CommitTimeFormat,
+) -> String {
+    match format {
+        CommitTimeFormat::Relative => format_commit_detail_time_with_now(
+            commit.timestamp,
+            &commit.date,
+            now,
+            crate::i18n::is_zh(),
+        ),
+        CommitTimeFormat::Absolute => format_commit_exact_datetime(commit),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,7 +290,7 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().expect("piped Git stdin");
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");
@@ -338,7 +361,7 @@ pub fn recent_for_branch(
                 "--quiet",
                 &format!("{reference}^{{commit}}"),
             ])
-            .output()
+            .git_output()
             .map_err(|e| e.to_string())?;
         if !verified.status.success() {
             return Ok(Vec::new());
@@ -356,7 +379,7 @@ pub fn recent_for_branch(
         for revision in ["HEAD^{commit}", "@{upstream}^{commit}"] {
             let result = read_command(root)
                 .args(["rev-parse", "--verify", "--quiet", revision])
-                .output()
+                .git_output()
                 .map_err(|e| e.to_string())?;
             if result.status.success() {
                 let oid = std::str::from_utf8(&result.stdout)
@@ -401,7 +424,7 @@ fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
     let mut map: HashMap<String, Vec<CommitRef>> = HashMap::new();
     let head_sym = read_command(root)
         .args(["symbolic-ref", "--quiet", "HEAD"])
-        .output()
+        .git_output()
         .ok()
         .filter(|out| out.status.success())
         .map(|out| {
@@ -411,7 +434,7 @@ fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
     if head_sym.is_none()
         && let Ok(out) = read_command(root)
             .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-            .output()
+            .git_output()
         && out.status.success()
     {
         let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
@@ -432,7 +455,7 @@ fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
             "refs/remotes",
             "refs/tags",
         ])
-        .output()
+        .git_output()
     else {
         return map;
     };
@@ -508,7 +531,7 @@ pub fn containing_refs(root: &Path, oid: &str) -> Result<Vec<CommitRef>, String>
     }
     let head_sym = read_command(root)
         .args(["symbolic-ref", "--quiet", "HEAD"])
-        .output()
+        .git_output()
         .ok()
         .filter(|out| out.status.success())
         .map(|out| {
@@ -616,7 +639,7 @@ fn comparison(root: &Path, oid: &str) -> Result<Command, String> {
         }
         let exists = read_command(root)
             .args(["cat-file", "-e", parent])
-            .output()
+            .git_output()
             .map_err(|e| e.to_string())?;
         if !exists.status.success() {
             return Err("本地缺少父提交，无法比较这次变更（浅克隆或对象缺失）".into());
@@ -758,7 +781,7 @@ fn empty_tree_oid(root: &Path) -> Result<String, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let out = cmd.output().map_err(|e| e.to_string())?;
+    let out = cmd.git_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
     }
@@ -1130,7 +1153,7 @@ fn file_diff_from_with_stdin(
     if stdin_input.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
     let stdin_pipe = child.stdin.take();
     let stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");
@@ -1251,7 +1274,7 @@ pub fn file_blame(root: &Path, revision: &str, path: &Path) -> Result<Vec<BlameL
         .arg(crate::platform::git_path(path))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let stderr = child.stderr.take().expect("piped Git stderr");
 
@@ -1581,7 +1604,7 @@ pub(crate) fn revision_has_file(root: &Path, oid: &str, path: &Path) -> Result<b
     let out = read_command(root)
         .args(["cat-file", "-e"])
         .arg(spec)
-        .output()
+        .git_output()
         .map_err(|e| e.to_string())?;
     Ok(out.status.success())
 }
@@ -1600,7 +1623,7 @@ pub fn file_content_at_revision(
     let size_out = read_command(root)
         .args(["cat-file", "-s"])
         .arg(&spec)
-        .output()
+        .git_output()
         .map_err(|e| e.to_string())?;
     if !size_out.status.success() {
         return Err(format!(
@@ -1619,7 +1642,7 @@ pub fn file_content_at_revision(
         .arg(&spec)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");
     let (read_res, err_bytes) = std::thread::scope(|scope| {
@@ -1666,7 +1689,7 @@ fn read_blob_bounded(root: &Path, spec: &OsString, max_bytes: usize) -> Result<V
         .arg(spec)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let stderr = child.stderr.take().expect("piped Git stderr");
     let (res, err_bytes) = std::thread::scope(|scope| {
@@ -1732,7 +1755,7 @@ fn run_no_index_diff(
     } else {
         PATCH_LIMIT
     };
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");
     let (res, err) = std::thread::scope(|scope| {
@@ -2090,7 +2113,7 @@ mod tests {
         let out = Command::new("git")
             .current_dir(dir)
             .args(args)
-            .output()
+            .git_output()
             .unwrap();
         assert!(
             out.status.success(),
@@ -2289,6 +2312,46 @@ mod tests {
             format_commit_time_with_now(None, "2026-11-01", &now, false),
             "2026-11-01"
         );
+    }
+
+    #[test]
+    fn commit_time_preference_controls_lists_and_details_in_local_time() {
+        use CommitTimeFormat::{Absolute, Relative};
+        let authored = chrono::DateTime::parse_from_rfc3339("2026-12-08T23:58:12Z")
+            .unwrap()
+            .with_timezone(&chrono::Local);
+        let now = authored + chrono::Duration::minutes(5);
+        let mut commit = Commit {
+            oid: String::new(),
+            parents: vec![],
+            subject: String::new(),
+            author: String::new(),
+            date: authored.format("%Y-%m-%d").to_string(),
+            timestamp: Some(authored.timestamp()),
+            refs: vec![],
+        };
+        let exact = authored.format("%Y-%m-%d %H:%M:%S").to_string();
+        let minutes = authored.format("%Y-%m-%d %H:%M").to_string();
+        for clock in [now, now + chrono::Duration::days(1)] {
+            assert_eq!(format_commit_time(&commit, &clock, Absolute), minutes);
+            assert_eq!(format_commit_detail_time(&commit, &clock, Absolute), exact);
+        }
+        assert!(matches!(
+            format_commit_time(&commit, &now, Relative).as_str(),
+            "5 分钟前" | "5 minutes ago"
+        ));
+        assert!(
+            format_commit_detail_time(&commit, &now, Relative).starts_with(&format!("{exact} · "))
+        );
+
+        for missing in [None, Some(i64::MAX)] {
+            commit.timestamp = missing;
+            assert_eq!(format_commit_time(&commit, &now, Absolute), commit.date);
+            assert_eq!(
+                format_commit_detail_time(&commit, &now, Absolute),
+                commit.date
+            );
+        }
     }
 
     #[test]

@@ -16,15 +16,15 @@ use githalo::workspace::{
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, Bounds, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, PathPromptOptions, Pixels, Point, Role, ScrollHandle, SharedString, Size,
-    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    anchored, div, point, prelude::*, px, rems, rgb, rgba, size,
+    AnimationExt, AnyElement, Bounds, BoxShadow, ClickEvent, Context, Entity, FocusHandle,
+    Focusable, FontWeight, MouseButton, PathPromptOptions, Pixels, Point, Role, ScrollHandle,
+    SharedString, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, anchored, div, point, prelude::*, px, rems, rgb, rgba, size,
 };
 
 use super::admin::{
     CloneRepoForm, CompareRevisionsDialog, FileInspectDialog, GitPathConfigDialog, InitRepoForm,
-    RemotesDialog, TagsDialog,
+    ProxyConfigDialog, RemotesDialog, TagsDialog,
 };
 use super::branches::{
     BranchMenuTarget, CheckoutAndRebaseDialog, CheckoutRemoteForm, DeleteRemoteBranchDialog,
@@ -60,6 +60,8 @@ pub(super) enum MenuKind {
     EditorTools,
     HistoryScope,
     WorkingDiffActions,
+    WorkingDiffView,
+    CommitDiffOptions(super::history::CommitTools),
     StashActions,
     ShelfActions,
     DiffText {
@@ -201,6 +203,7 @@ pub(super) enum Dialog {
     InitRepo(InitRepoForm),
     Remotes(RemotesDialog),
     GitPathConfig(GitPathConfigDialog),
+    ProxyConfig(ProxyConfigDialog),
     CreateWorktree(CreateWorktreeForm),
     RemoveWorktree(RemoveWorktreeDialog),
     SyncWorktree(SyncWorktreeDialog),
@@ -1424,7 +1427,12 @@ impl DesktopView {
                                     .border_color(rgb(theme().border_strong))
                                     .rounded(px(8.))
                                     .shadow(popup_shadow())
-                                    .children(items),
+                                    .children(items)
+                                    .with_animation(
+                                        "menu-enter",
+                                        gpui::Animation::new(Duration::from_millis(85)),
+                                        |menu, delta| menu.opacity(0.82 + 0.18 * delta),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -1471,6 +1479,8 @@ impl DesktopView {
                 )
             })
             .collect(),
+            MenuKind::CommitDiffOptions(tools) => self.commit_diff_options(*tools, cx),
+            MenuKind::WorkingDiffView => self.working_view_options(cx),
             MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),
             MenuKind::StashActions => self.stash_operation_items(cx),
             MenuKind::ShelfActions => self.shelf_operation_items(cx),
@@ -1716,6 +1726,36 @@ impl DesktopView {
                             move |view, _, window, cx| {
                                 view.close_overlay(window, cx);
                                 view.open_git_path_dialog(
+                                    Some((Some(id), repo_name.clone(), repo_root.clone())),
+                                    false,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )
+                    },
+                    {
+                        let repo_name = repo.name.clone();
+                        let repo_root = repo.target.root.clone();
+                        let proxy_label = match self.lookup_repo_proxy_override(&repo_root) {
+                            Some((_, githalo::proxy::RepoProxyRule::Direct)) => tr(
+                                "配置项目代理（直连）…",
+                                "Configure Repository Proxy (Direct)…",
+                            ),
+                            Some((_, githalo::proxy::RepoProxyRule::Custom(_))) => tr(
+                                "配置项目代理（已自定义）…",
+                                "Configure Repository Proxy (Custom)…",
+                            ),
+                            None => tr("配置项目代理…", "Configure Repository Proxy…"),
+                        };
+                        menu_item(
+                            "configure-repo-proxy",
+                            proxy_label,
+                            None,
+                            cx,
+                            move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.open_proxy_dialog(
                                     Some((Some(id), repo_name.clone(), repo_root.clone())),
                                     false,
                                     window,
@@ -2676,6 +2716,12 @@ impl DesktopView {
                     .w(px(520.))
                     .child(self.git_path_config_dialog(dialog, cx));
             }
+            Dialog::ProxyConfig(dialog) => {
+                container = container
+                    .aria_label(tr("配置网络代理", "Configure Network Proxy"))
+                    .w(px(540.))
+                    .child(self.proxy_config_dialog(dialog, cx));
+            }
             Dialog::CreateWorktree(form) => {
                 container = container
                     .aria_label(tr("新建关联工作树", "Create Linked Worktree"))
@@ -3043,7 +3089,14 @@ mod tests {
                                     ..Default::default()
                                 };
                                 cx.open_window(options, |window, cx| {
-                                    cx.new(|cx| DesktopView::new(window, cx))
+                                    cx.new(|cx| {
+                                        DesktopView::new(
+                                            window,
+                                            githalo::i18n::AppPreferences::default(),
+                                            None,
+                                            cx,
+                                        )
+                                    })
                                 })
                             })
                             .unwrap();

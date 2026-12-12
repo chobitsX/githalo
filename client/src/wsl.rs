@@ -5,7 +5,66 @@
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+
+const WSLENV_TEMPLATE: &str = "GITHALO_WSLENV_TEMPLATE";
+
+/// Finalize forwarding after callers have set or removed command variables.
+/// WSL turns a listed but absent Windows variable into an empty Linux value.
+/// Git distinguishes those states for attributes, index files and identities.
+pub(crate) fn prepare_command_env(cmd: &mut Command) {
+    if !is_wsl_command(cmd) {
+        return;
+    }
+    let template = cmd
+        .get_envs()
+        .find_map(|(key, value)| (key == WSLENV_TEMPLATE).then_some(value).flatten())
+        .or_else(|| {
+            cmd.get_envs()
+                .find_map(|(key, value)| (key == "WSLENV").then_some(value).flatten())
+        })
+        .and_then(OsStr::to_str)
+        .map(str::to_owned);
+    let Some(template) = template else { return };
+    let filtered = template
+        .split(':')
+        .filter(|entry| {
+            let name = entry.split('/').next().unwrap_or("");
+            if !is_managed_or_conflicting_env(name) && !is_proxy_env_name(name) {
+                return true;
+            }
+            match cmd
+                .get_envs()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            {
+                Some((_, value)) => value.is_some(),
+                None => std::env::var_os(name).is_some(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(":");
+    // Keep candidates for reused commands: a later env() can re-enable a key.
+    // This private Windows variable is never itself forwarded to Linux.
+    cmd.env(WSLENV_TEMPLATE, template).env("WSLENV", filtered);
+}
+
+/// All Git process starts must finalize WSL forwarding at the last moment.
+pub(crate) trait GitCommandExt {
+    fn git_output(&mut self) -> std::io::Result<Output>;
+    fn git_spawn(&mut self) -> std::io::Result<Child>;
+}
+
+impl GitCommandExt for Command {
+    fn git_output(&mut self) -> std::io::Result<Output> {
+        prepare_command_env(self);
+        self.output()
+    }
+
+    fn git_spawn(&mut self) -> std::io::Result<Child> {
+        prepare_command_env(self);
+        self.spawn()
+    }
+}
 
 /// WSL2 UNC 主机前缀风格（保留用户或系统规范化后的前缀，避免无谓变更）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -51,6 +110,7 @@ impl WslPath {
 
 /// GitHalo 需要透传至 WSL Linux 侧的固定环境变量白名单（均附带 `/u` 标志：仅 Win32 → WSL 单向传递）。
 const BASE_WSLENV_VARS: &[&str] = &[
+    "GIT_CEILING_DIRECTORIES",
     "GIT_LITERAL_PATHSPECS",
     "GIT_NO_LAZY_FETCH",
     "GIT_OPTIONAL_LOCKS",
@@ -74,6 +134,7 @@ const BASE_WSLENV_VARS: &[&str] = &[
     "GIT_COMMITTER_DATE",
     "GIT_CONFIG_COUNT",
     "GITHALO_ORIGINAL_HOOKS",
+    "GITHALO_HOOK_FAILURE",
     "GITHALO_COMMIT_REF",
     "GITHALO_COMMIT_BRANCH",
     "GITHALO_COMMIT_OLD",
@@ -336,7 +397,47 @@ pub fn append_wslenv(cmd: &mut Command, extra_vars: &[String]) {
     };
 
     let merged = merge_wslenv(&current, extra_vars);
+    let template = cmd
+        .get_envs()
+        .find_map(|(key, value)| (key == WSLENV_TEMPLATE).then_some(value).flatten())
+        .and_then(OsStr::to_str)
+        .map(|value| merge_wslenv(value, extra_vars));
+    if let Some(template) = template {
+        cmd.env(WSLENV_TEMPLATE, template);
+    }
     cmd.env("WSLENV", merged);
+}
+
+/// 从已构造命令的 `WSLENV`（及内部模板）中大小写不敏感地移除指定变量名，避免宿主代理穿透或残留。
+pub(crate) fn strip_wslenv_vars(cmd: &mut Command, vars: &[&str]) {
+    if vars.is_empty() {
+        return;
+    }
+    let filter_value = |raw: &str| -> String {
+        raw.split(':')
+            .filter(|entry| {
+                let name = entry.split('/').next().unwrap_or("");
+                !name.is_empty() && !vars.iter().any(|target| name.eq_ignore_ascii_case(target))
+            })
+            .collect::<Vec<_>>()
+            .join(":")
+    };
+    if let Some(current) = cmd
+        .get_envs()
+        .find_map(|(k, v)| (k == OsStr::new("WSLENV")).then_some(v).flatten())
+        .and_then(|v| v.to_str())
+        .map(filter_value)
+    {
+        cmd.env("WSLENV", current);
+    }
+    if let Some(template) = cmd
+        .get_envs()
+        .find_map(|(k, v)| (k == OsStr::new(WSLENV_TEMPLATE)).then_some(v).flatten())
+        .and_then(|v| v.to_str())
+        .map(filter_value)
+    {
+        cmd.env(WSLENV_TEMPLATE, template);
+    }
 }
 
 /// 合并额外变量名至已有 `WSLENV`（去重，均带 `/u`）。
@@ -617,6 +718,13 @@ fn is_managed_or_conflicting_env(name: &str) -> bool {
         || upper.starts_with("GIT_")
         || upper.starts_with("GITHALO_")
         || upper.starts_with("SSH_ASKPASS")
+}
+
+fn is_proxy_env_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("HTTP_PROXY")
+        || name.eq_ignore_ascii_case("HTTPS_PROXY")
+        || name.eq_ignore_ascii_case("ALL_PROXY")
+        || name.eq_ignore_ascii_case("NO_PROXY")
 }
 
 #[cfg(test)]
@@ -909,6 +1017,7 @@ mod tests {
         assert!(parts.contains(&"GIT_TERMINAL_PROMPT/u"));
         assert!(parts.contains(&"GIT_INDEX_FILE/u"));
         assert!(parts.contains(&"GITHALO_COMMIT_RECEIPT/u"));
+        assert!(parts.contains(&"GITHALO_HOOK_FAILURE/u"));
 
         let merged = merge_wslenv(
             &base,
@@ -951,5 +1060,124 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert!(wslenv.split(':').any(|p| p == "GIT_CONFIG_KEY_0/u"));
+    }
+
+    #[test]
+    fn wsl_forwarding_omits_removed_variables_but_keeps_intentional_empty_values() {
+        let mut cmd = wsl_git_command("Ubuntu", None);
+        for variable in BASE_WSLENV_VARS {
+            cmd.env_remove(variable);
+        }
+        cmd.env("GIT_LITERAL_PATHSPECS", "1")
+            .env("GIT_ASKPASS", "")
+            .env("GIT_AUTHOR_NAME", "中文作者");
+        prepare_command_env(&mut cmd);
+        let forwarded = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == "WSLENV").then_some(v).flatten())
+            .unwrap();
+        let entries: Vec<_> = forwarded.to_str().unwrap().split(':').collect();
+        for absent in [
+            "GIT_ATTR_SOURCE/u",
+            "GIT_INDEX_FILE/u",
+            "GIT_GRAFT_FILE/u",
+            "GIT_AUTHOR_EMAIL/u",
+            "GIT_CONFIG_COUNT/u",
+        ] {
+            assert!(!entries.contains(&absent), "{absent}: {entries:?}");
+        }
+        for present in [
+            "GIT_LITERAL_PATHSPECS/u",
+            "GIT_ASKPASS/u",
+            "GIT_AUTHOR_NAME/u",
+        ] {
+            assert!(entries.contains(&present), "{present}: {entries:?}");
+        }
+    }
+
+    #[test]
+    fn reused_wsl_commands_forward_late_values_and_dynamic_auth_settings() {
+        let mut cmd = wsl_git_command("Ubuntu", None);
+        cmd.env_remove("GIT_INDEX_FILE");
+        prepare_command_env(&mut cmd);
+        cmd.env("GIT_INDEX_FILE", "/home/用户/repo/.git/test-index");
+        append_wslenv(
+            &mut cmd,
+            &["GIT_CONFIG_KEY_0".into(), "GIT_CONFIG_VALUE_0".into()],
+        );
+        cmd.env("GIT_CONFIG_KEY_0", "core.autocrlf")
+            .env("GIT_CONFIG_VALUE_0", "false");
+        prepare_command_env(&mut cmd);
+        let forwarded = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == "WSLENV").then_some(v).flatten())
+            .unwrap()
+            .to_str()
+            .unwrap();
+        for key in [
+            "GIT_INDEX_FILE/u",
+            "GIT_CONFIG_KEY_0/u",
+            "GIT_CONFIG_VALUE_0/u",
+        ] {
+            assert!(
+                forwarded.split(':').any(|entry| entry == key),
+                "{key}: {forwarded}"
+            );
+        }
+        assert!(!forwarded.contains(WSLENV_TEMPLATE));
+    }
+
+    #[test]
+    fn native_commands_keep_their_environment_untouched() {
+        let mut cmd = Command::new("git");
+        cmd.env_remove("GIT_ATTR_SOURCE").env("GIT_ASKPASS", "");
+        let before: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+            .collect();
+        prepare_command_env(&mut cmd);
+        let after: Vec<_> = cmd
+            .get_envs()
+            .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+            .collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn strip_wslenv_vars_removes_matching_proxy_entries_case_insensitively() {
+        let mut cmd = wsl_git_command("Ubuntu", None);
+        append_wslenv(
+            &mut cmd,
+            &[
+                "http_proxy".into(),
+                "HTTPS_PROXY".into(),
+                "ALL_PROXY".into(),
+                "MY_CUSTOM".into(),
+            ],
+        );
+        strip_wslenv_vars(&mut cmd, &["HTTP_PROXY", "https_proxy", "ALL_PROXY"]);
+        let wslenv = cmd
+            .get_envs()
+            .find_map(|(k, v)| (k == "WSLENV").then_some(v).flatten())
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let entries: Vec<_> = wslenv.split(':').collect();
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_ascii_uppercase().starts_with("HTTP_PROXY"))
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_ascii_uppercase().starts_with("HTTPS_PROXY"))
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_ascii_uppercase().starts_with("ALL_PROXY"))
+        );
+        assert!(entries.contains(&"MY_CUSTOM/u"));
     }
 }

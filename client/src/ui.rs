@@ -31,6 +31,8 @@ mod file_icons;
 mod file_viewer;
 mod graph;
 mod history;
+#[cfg(target_os = "linux")]
+mod linux_window;
 mod markdown_preview;
 mod nested;
 mod operations;
@@ -59,7 +61,7 @@ use githalo::code_style::{
 };
 use githalo::i18n::{
     self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode,
-    CommitDetailsPosition, LanguagePreference, MarkdownViewMode, is_zh,
+    CommitDetailsPosition, CommitTimeFormat, LanguagePreference, MarkdownViewMode, is_zh,
     normalize_commit_details_bottom_height, normalize_ui_scale, tr,
 };
 use githalo::project_files;
@@ -78,7 +80,7 @@ use gpui::{
 
 use components::*;
 use daily::DailyUi;
-use history::HistoryDetails;
+use history::{CommitDetailsSplitDrag, HistoryDetails};
 use overlay::{Dialog, MenuKind, Overlay, PendingDirtyAction, dialog_heading};
 use shelf::ShelfUi;
 use stash::StashUi;
@@ -150,6 +152,8 @@ impl HoveredHintBar {
 
     fn set_fallback(&mut self, fallback: Option<String>, cx: &mut Context<Self>) {
         if self.fallback != fallback {
+            // The old row may have been unmounted without a mouse-leave event.
+            self.hint = None;
             self.fallback = fallback;
             cx.notify();
         }
@@ -180,26 +184,34 @@ impl Render for HoveredHintBar {
 }
 
 /// 串行后台偏好设置持久化通道：避免主线程磁盘阻塞，同时保证连续切换设置按序落盘。
-fn enqueue_save_preferences(prefs: AppPreferences) {
-    static TX: OnceLock<std::sync::mpsc::Sender<AppPreferences>> = OnceLock::new();
+fn enqueue_save_preferences(prefs: AppPreferences, completion: Option<PreferencesSaveCompletion>) {
+    static TX: OnceLock<std::sync::mpsc::Sender<PreferencesSaveRequest>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<AppPreferences>();
+        let (tx, rx) = std::sync::mpsc::channel::<PreferencesSaveRequest>();
         let _ = std::thread::Builder::new()
             .name("githalo-prefs-writer".into())
             .spawn(move || {
                 let path = AppPreferences::default_path();
-                while let Ok(mut latest) = rx.recv() {
+                while let Ok((mut latest, completion)) = rx.recv() {
+                    let mut completions: Vec<_> = completion.into_iter().collect();
                     // 合并同一时刻连续排队的设置写入，只落盘最新状态。
-                    while let Ok(next) = rx.try_recv() {
+                    while let Ok((next, completion)) = rx.try_recv() {
                         latest = next;
+                        completions.extend(completion);
                     }
-                    let _ = latest.save(&path);
+                    let result = latest.save(&path);
+                    for completion in completions {
+                        let _ = completion.try_send(result.clone());
+                    }
                 }
             });
         tx
     });
-    let _ = tx.send(prefs);
+    let _ = tx.send((prefs, completion));
 }
+
+type PreferencesSaveCompletion = async_channel::Sender<Result<(), String>>;
+type PreferencesSaveRequest = (AppPreferences, Option<PreferencesSaveCompletion>);
 
 pub fn bind_keys(cx: &mut App) {
     text_field::bind_keys(cx);
@@ -217,6 +229,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Confirm, Some("ToolbarPicker > TextField")),
         KeyBinding::new("up", PaletteUp, Some("ToolbarPicker > TextField")),
         KeyBinding::new("down", PaletteDown, Some("ToolbarPicker > TextField")),
+        KeyBinding::new("enter", Confirm, Some("RepositorySearch > TextField")),
+        KeyBinding::new("up", PaletteUp, Some("RepositorySearch > TextField")),
+        KeyBinding::new("down", PaletteDown, Some("RepositorySearch > TextField")),
         KeyBinding::new("tab", FocusNext, Some("GitClient")),
         KeyBinding::new("shift-tab", FocusPrevious, Some("GitClient")),
         KeyBinding::new(
@@ -281,6 +296,8 @@ pub(super) enum FullscreenDiffSource {
 }
 
 pub struct DesktopView {
+    #[cfg(target_os = "linux")]
+    linux_window: linux_window::WindowFrame,
     workspace: Workspace,
     focus: FocusHandle,
     overlay_focus: FocusHandle,
@@ -316,6 +333,7 @@ pub struct DesktopView {
     preferred_group: Option<Option<GroupId>>,
     log_scroll: UniformListScrollHandle,
     change_scroll: UniformListScrollHandle,
+    commit_refs_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     project_scroll: UniformListScrollHandle,
     history_details: HistoryDetails,
@@ -344,10 +362,14 @@ pub struct DesktopView {
     pub(super) editor_show_inline_blame: bool,
     pub(super) monospace_fonts_cache: Option<Vec<String>>,
     pub(super) default_pull_strategy: PullStrategy,
+    commit_time_format: CommitTimeFormat,
+    relative_time_ticker: Option<gpui::Task<()>>,
     pub(super) show_commit_details: bool,
     pub(super) commit_details_position: CommitDetailsPosition,
     pub(super) commit_details_bottom_height: Pixels,
     pub(super) commit_details_bottom_drag: Option<(Pixels, Pixels)>,
+    commit_details_right_split: Option<u16>,
+    commit_details_right_drag: Option<CommitDetailsSplitDrag>,
     pub(super) diff_side_by_side: bool,
     pub(super) show_branches_panel: bool,
     pub(super) show_branches_drawer: bool,
@@ -389,11 +411,21 @@ pub struct DesktopView {
     auto_fetch_generation: u64,
     pub(super) git_path: String,
     pub(super) repo_git_paths: BTreeMap<String, String>,
+    pub(super) proxy_mode: githalo::proxy::GlobalProxyMode,
+    pub(super) proxy_url: String,
+    pub(super) proxy_no_proxy: String,
+    pub(super) proxy_apply_to_updates: bool,
+    pub(super) repo_proxies: BTreeMap<String, githalo::proxy::RepoProxyRule>,
+    repo_proxy_roots: Vec<String>,
+    repo_proxy_scroll: UniformListScrollHandle,
     pub(super) default_clone_dir: String,
     git_settings_generation: u64,
+    proxy_settings_generation: u64,
+    proxy_settings_applying: bool,
     pub(super) git_probe_seq: u64,
     pub(super) git_probing: bool,
     pub(super) git_probe_cache: Option<Result<githalo::git_env::GitProbeResult, String>>,
+    pub(super) proxy_inspect_seq: u64,
     pub(super) last_update_check_epoch: u64,
     pub(super) skipped_update_version: String,
     app_update: updater_ui::AppUpdateState,
@@ -427,12 +459,18 @@ fn theme_mode_from_appearance(appearance: WindowAppearance) -> ThemeMode {
 }
 
 impl DesktopView {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let prefs = AppPreferences::load(&AppPreferences::default_path());
-        i18n::apply_preference(prefs.language);
-        githalo::git_env::apply_settings(&githalo::git_env::GitBinarySettings::from_preferences(
-            &prefs,
-        ));
+    pub fn new(
+        window: &mut Window,
+        prefs: AppPreferences,
+        startup_proxy: Option<githalo::proxy::ProxySettingsUpdate<'static>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let startup_proxy = startup_proxy.map(|update| {
+            (
+                update,
+                githalo::proxy::ProxySettings::from_preferences(&prefs),
+            )
+        });
         let appearance_mode = theme_mode_from_appearance(window.appearance());
         app_theme::set_cached_system_theme(appearance_mode);
         let resolved_theme = match prefs.theme {
@@ -464,15 +502,10 @@ impl DesktopView {
             cx.notify();
         })
         .detach();
-        let repo_filter = cx.new(|cx| {
-            TextField::new(
-                tr("搜索仓库或子仓…", "Filter repositories…"),
-                String::new(),
-                false,
-                cx,
-            )
-        });
-        cx.subscribe(&repo_filter, |_, _, _: &text_field::Changed, cx| {
+        let repo_filter =
+            cx.new(|cx| TextField::search(tr("搜索仓库或子仓…", "Filter repositories…"), cx));
+        cx.subscribe(&repo_filter, |view, _, _: &text_field::Changed, cx| {
+            view.set_hovered_hint(None, cx);
             cx.notify();
         })
         .detach();
@@ -505,6 +538,7 @@ impl DesktopView {
                         view.preview_first_task_file();
                         view.sync_rebase_dialog(cx);
                         view.sync_worktree_sync_dialog(cx);
+                        view.sync_cloned_proxy_override(cx);
                         cx.notify();
                     })
                     .is_err()
@@ -547,22 +581,7 @@ impl DesktopView {
             let Some(view) = close_view.upgrade() else {
                 return true;
             };
-            view.update(cx, |view, cx| {
-                if !view.allow_window_close && view.fullscreen_diff.is_some() {
-                    view.exit_fullscreen_diff(window, cx);
-                    return false;
-                }
-                if !view.allow_window_close && view.file_viewer_ui.has_dirty_editors(cx) {
-                    view.open_confirmation(
-                        Dialog::UnsavedChanges(PendingDirtyAction::CloseWindow),
-                        window,
-                        cx,
-                    );
-                    return false;
-                }
-                view.destroy_popup_menu(cx);
-                true
-            })
+            view.update(cx, |view, cx| view.should_close_window(window, cx))
         });
         cx.observe_window_appearance(window, |view, window, cx| {
             let mode = theme_mode_from_appearance(window.appearance());
@@ -580,6 +599,8 @@ impl DesktopView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut view = Self {
+            #[cfg(target_os = "linux")]
+            linux_window: linux_window::WindowFrame::default(),
             workspace,
             focus,
             overlay_focus: cx.focus_handle(),
@@ -615,6 +636,7 @@ impl DesktopView {
             preferred_group: None,
             log_scroll: UniformListScrollHandle::new(),
             change_scroll: UniformListScrollHandle::new(),
+            commit_refs_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
             project_scroll: UniformListScrollHandle::new(),
             history_details: HistoryDetails::default(),
@@ -643,12 +665,16 @@ impl DesktopView {
             editor_show_inline_blame: prefs.editor_show_inline_blame,
             monospace_fonts_cache: None,
             default_pull_strategy: prefs.pull_strategy,
+            commit_time_format: prefs.commit_time_format,
+            relative_time_ticker: None,
             show_commit_details: prefs.show_commit_details,
             commit_details_position: prefs.commit_details_position,
             commit_details_bottom_height: px(f32::from(normalize_commit_details_bottom_height(
                 prefs.commit_details_bottom_height,
             ))),
             commit_details_bottom_drag: None,
+            commit_details_right_split: prefs.commit_details_right_split,
+            commit_details_right_drag: None,
             diff_side_by_side: prefs.diff_side_by_side,
             show_branches_panel: prefs.show_branches_panel,
             show_branches_drawer: prefs.show_branches_drawer,
@@ -673,7 +699,7 @@ impl DesktopView {
             fullscreen_restore_full_context: None,
             fullscreen_pending_line: None,
             active_diff_patch: None,
-            commit_refs_expanded: false,
+            commit_refs_expanded: prefs.commit_refs_expanded,
             multi_commit_details_expanded: false,
             multi_commit_details_height: px(220.),
             multi_commit_details_drag: None,
@@ -690,11 +716,21 @@ impl DesktopView {
             auto_fetch_generation: 0,
             git_path: prefs.git_path,
             repo_git_paths: prefs.repo_git_paths,
+            proxy_mode: prefs.proxy_mode,
+            proxy_url: prefs.proxy_url,
+            proxy_no_proxy: prefs.proxy_no_proxy,
+            proxy_apply_to_updates: prefs.proxy_apply_to_updates,
+            repo_proxy_roots: prefs.repo_proxies.keys().cloned().collect(),
+            repo_proxy_scroll: UniformListScrollHandle::new(),
+            repo_proxies: prefs.repo_proxies,
             default_clone_dir: prefs.default_clone_dir,
             git_settings_generation: 0,
+            proxy_settings_generation: 0,
+            proxy_settings_applying: false,
             git_probe_seq: 0,
             git_probing: false,
             git_probe_cache: None,
+            proxy_inspect_seq: 0,
             last_update_check_epoch: prefs.last_update_check_epoch,
             skipped_update_version: prefs.skipped_update_version,
             app_update: updater_ui::AppUpdateState::Idle,
@@ -703,10 +739,13 @@ impl DesktopView {
             suppress_activation_reload_until: None,
             last_handled_conflict_seq: 0,
         };
+        if let Some((update, settings)) = startup_proxy {
+            view.apply_proxy_settings_in_background(update, settings, None, cx);
+        }
         view.refresh_app_menus(cx);
         view.restart_auto_update_loop(true, cx);
         view.restart_auto_fetch_loop(cx);
-        view.start_relative_time_ticker(cx);
+        view.sync_relative_time_ticker(cx);
         view
     }
 
@@ -740,6 +779,10 @@ impl DesktopView {
     }
 
     pub(super) fn save_preferences(&self) {
+        self.save_preferences_with_completion(None);
+    }
+
+    fn save_preferences_with_completion(&self, completion: Option<PreferencesSaveCompletion>) {
         let prefs = AppPreferences {
             language: self.language_pref,
             theme: self.theme_pref,
@@ -755,11 +798,14 @@ impl DesktopView {
             editor_show_git_markers: self.editor_show_git_markers,
             editor_show_inline_blame: self.editor_show_inline_blame,
             pull_strategy: self.default_pull_strategy,
+            commit_time_format: self.commit_time_format,
             show_commit_details: self.show_commit_details,
+            commit_refs_expanded: self.commit_refs_expanded,
             commit_details_position: self.commit_details_position,
             commit_details_bottom_height: normalize_commit_details_bottom_height(
                 f32::from(self.commit_details_bottom_height).round() as u16,
             ),
+            commit_details_right_split: self.commit_details_right_split,
             diff_side_by_side: self.diff_side_by_side,
             show_branches_panel: self.show_branches_panel,
             show_branches_drawer: self.show_branches_drawer,
@@ -787,9 +833,14 @@ impl DesktopView {
             nested_repo_order: self.nested_repo_order.clone(),
             git_path: self.git_path.clone(),
             repo_git_paths: self.repo_git_paths.clone(),
+            proxy_mode: self.proxy_mode,
+            proxy_url: self.proxy_url.clone(),
+            proxy_no_proxy: self.proxy_no_proxy.clone(),
+            proxy_apply_to_updates: self.proxy_apply_to_updates,
+            repo_proxies: self.repo_proxies.clone(),
             default_clone_dir: self.default_clone_dir.clone(),
         };
-        enqueue_save_preferences(prefs);
+        enqueue_save_preferences(prefs, completion);
     }
 
     pub(super) fn set_commit_details_position(
@@ -843,8 +894,22 @@ impl DesktopView {
         .detach();
     }
 
-    fn start_relative_time_ticker(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |view, cx| {
+    fn set_commit_time_format(&mut self, format: CommitTimeFormat, cx: &mut Context<Self>) {
+        if self.commit_time_format != format {
+            self.commit_time_format = format;
+            self.sync_relative_time_ticker(cx);
+            self.save_preferences();
+            cx.notify();
+        }
+    }
+
+    fn sync_relative_time_ticker(&mut self, cx: &mut Context<Self>) {
+        if self.commit_time_format == CommitTimeFormat::Absolute {
+            // Dropping the task cancels its timer, including any pending wake-up.
+            self.relative_time_ticker = None;
+            return;
+        }
+        self.relative_time_ticker = Some(cx.spawn(async move |view, cx| {
             let mut last_date = chrono::Local::now().date_naive();
             loop {
                 cx.background_executor()
@@ -873,8 +938,7 @@ impl DesktopView {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     pub(super) fn set_auto_fetch_interval(
@@ -1487,6 +1551,37 @@ impl DesktopView {
         )
     }
 
+    fn whitespace_options(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        [
+            overlay::menu_item(
+                "diff-ignore-ws",
+                checked_option(
+                    self.diff_ignore_whitespace,
+                    tr("忽略空白变更", "Ignore whitespace changes"),
+                ),
+                None,
+                cx,
+                |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.set_diff_ignore_whitespace(!view.diff_ignore_whitespace, cx);
+                },
+            ),
+            overlay::menu_item(
+                "diff-show-ws",
+                checked_option(
+                    self.diff_show_whitespace,
+                    tr("显示空白字符", "Show whitespace"),
+                ),
+                None,
+                cx,
+                |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.set_diff_show_whitespace(!view.diff_show_whitespace, cx);
+                },
+            ),
+        ]
+    }
+
     pub(super) fn diff_ignored_whitespace_empty(
         &self,
         id: &'static str,
@@ -1520,40 +1615,68 @@ impl DesktopView {
             .into_any_element()
     }
 
-    pub(super) fn fullscreen_header_shell(&self, cx: &mut Context<Self>) -> Div {
-        div()
+    fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.allow_window_close && self.fullscreen_diff.is_some() {
+            self.exit_fullscreen_diff(window, cx);
+            return false;
+        }
+        if !self.allow_window_close && self.file_viewer_ui.has_dirty_editors(cx) {
+            self.open_confirmation(
+                Dialog::UnsavedChanges(PendingDirtyAction::CloseWindow),
+                window,
+                cx,
+            );
+            return false;
+        }
+        self.destroy_popup_menu(cx);
+        true
+    }
+
+    fn titlebar_shell(&self, _cx: &mut Context<Self>) -> Div {
+        let bar = div()
             .h(rems(toolbar::TITLEBAR_HEIGHT))
             .flex_shrink_0()
             .pl(px(toolbar::TITLEBAR_LEFT))
             .pr(px(toolbar::TITLEBAR_RIGHT))
             .flex()
             .items_center()
+            .bg(rgb(theme().chrome));
+        #[cfg(target_os = "linux")]
+        let bar = self.linux_window.titlebar(bar, _cx);
+        bar
+    }
+
+    pub(super) fn fullscreen_header_shell(&self, cx: &mut Context<Self>) -> Div {
+        self.titlebar_shell(cx)
             .gap(px(6.))
-            .bg(rgb(theme().chrome))
             .border_b_1()
             .border_color(rgb(theme().border))
             .child(self.fullscreen_back_button(cx))
             .child(vertical_rule())
     }
 
+    fn titlebar_drag_region(&self) -> Div {
+        let area = div().flex_1().h_full().min_w(px(24.));
+        #[cfg(target_os = "macos")]
+        let area = area.on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        });
+        #[cfg(target_os = "linux")]
+        let area = self.linux_window.drag_region(area);
+        area
+    }
+
     pub(super) fn fullscreen_drag_region(&self) -> Div {
-        div()
-            .flex_1()
-            .h_full()
+        self.titlebar_drag_region()
             .min_w(px(32.))
             .flex()
             .items_center()
             .gap(px(6.))
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |event, window, _| {
-                if cfg!(target_os = "macos") {
-                    if event.click_count == 2 {
-                        window.titlebar_double_click();
-                    } else {
-                        window.start_window_move();
-                    }
-                }
-            })
     }
 
     fn fullscreen_back_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -1699,10 +1822,15 @@ impl DesktopView {
         }
     }
 
-    fn render_fullscreen_diff(&self, source: FullscreenDiffSource, cx: &mut Context<Self>) -> Div {
+    fn render_fullscreen_diff(
+        &self,
+        source: FullscreenDiffSource,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         match source {
-            FullscreenDiffSource::Commit => self.render_fullscreen_commit_diff(cx),
-            FullscreenDiffSource::Working => self.render_fullscreen_working_diff(cx),
+            FullscreenDiffSource::Commit => self.render_fullscreen_commit_diff(width, cx),
+            FullscreenDiffSource::Working => self.render_fullscreen_working_diff(width, cx),
             FullscreenDiffSource::Stash => self.render_fullscreen_stash_diff(cx),
             FullscreenDiffSource::Shelf => self.render_fullscreen_shelf_diff(cx),
             FullscreenDiffSource::CustomTab(tab_id) => {
@@ -1827,7 +1955,16 @@ impl DesktopView {
         let Some(patch) = self.resolve_active_diff_patch() else {
             return false;
         };
-        let preferred_side = if !self.diff_side_by_side {
+        let split = if self
+            .history_details
+            .patch_rc()
+            .is_some_and(|p| Rc::ptr_eq(&p, &patch))
+        {
+            self.history_details.rendered_split.get()
+        } else {
+            self.diff_side_by_side
+        };
+        let preferred_side = if !split {
             history::DiffSelectionSide::Unified
         } else {
             patch
@@ -1846,7 +1983,7 @@ impl DesktopView {
             cx.notify();
             return true;
         }
-        if self.diff_side_by_side
+        if split
             && preferred_side == history::DiffSelectionSide::SplitRight
             && patch.select_all_for_side(history::DiffSelectionSide::SplitLeft)
         {
@@ -1994,6 +2131,8 @@ impl DesktopView {
 
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
         if let Action::ShowPanel(panel) = &action {
+            self.set_hovered_hint(None, cx);
+            self.dismiss_group_inspection(cx);
             self.task_workspace_active = matches!(panel, Panel::Commit | Panel::Stash);
             self.compact_history_details = false;
             self.daily_ui.compact_composer_open = false;
@@ -2128,13 +2267,30 @@ impl DesktopView {
         }
         if selection.commit {
             self.change_scroll = UniformListScrollHandle::new();
-            self.commit_refs_expanded = false;
+            self.commit_refs_scroll = UniformListScrollHandle::new();
         }
         if selection.file {
+            self.set_hovered_hint(None, cx);
             self.diff_scroll = UniformListScrollHandle::new();
             self.commit_diff_block_idx = 0;
         }
         self.apply_pending_fullscreen_scroll(FullscreenDiffSource::Commit);
+    }
+
+    fn dismiss_search(
+        &self,
+        input: &Entity<TextField>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if input.read(cx).is_composing() {
+            return;
+        }
+        if input.read(cx).text().is_empty() {
+            self.focus.focus(window, cx);
+        } else {
+            input.update(cx, |field, cx| field.clear(window, cx));
+        }
     }
 
     fn select_repo(
@@ -2168,6 +2324,7 @@ impl DesktopView {
         self.preferred_group = group;
         let previous = self.workspace.selected;
         if previous != Some(id) {
+            self.set_hovered_hint(None, cx);
             self.commit_diff_expanded = false;
             self.fullscreen_diff = None;
             self.fullscreen_restore_full_context = None;
@@ -2944,7 +3101,7 @@ impl DesktopView {
         let repo_picker_open = self.toolbar_picker_open(PickerKind::Repositories);
         let more_open = self.toolbar_picker_open(PickerKind::Actions);
 
-        div()
+        self.titlebar_shell(cx)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, window, cx| {
@@ -2953,14 +3110,7 @@ impl DesktopView {
                     }
                 }),
             )
-            .h(rems(toolbar::TITLEBAR_HEIGHT))
-            .flex_shrink_0()
-            .pl(px(toolbar::TITLEBAR_LEFT))
-            .pr(px(toolbar::TITLEBAR_RIGHT))
-            .flex()
-            .items_center()
             .gap(px(7.))
-            .bg(rgb(theme().chrome))
             .when(
                 self.workspace.ready && self.workspace.repos.is_empty(),
                 |r| {
@@ -3069,18 +3219,7 @@ impl DesktopView {
             })
             .children(selected.map(|_| vertical_rule()))
             .children(branch)
-            .child(div().flex_1().h_full().min_w(px(24.)).on_mouse_down(
-                MouseButton::Left,
-                |event, window, _| {
-                    if cfg!(target_os = "macos") {
-                        if event.click_count == 2 {
-                            window.titlebar_double_click();
-                        } else {
-                            window.start_window_move();
-                        }
-                    }
-                },
-            ))
+            .child(self.titlebar_drag_region())
             .children(action_group)
             .child(
                 icon_button("more-actions", Icon::More, toolbar::more_actions_tooltip())
@@ -3194,8 +3333,7 @@ impl DesktopView {
             }
     }
 
-    fn rail(&self, cx: &mut Context<Self>) -> Div {
-        let counts = self.sidebar_badge_counts();
+    fn rail(&self, counts: sidebar::SidebarBadgeCounts, cx: &mut Context<Self>) -> Div {
         let repo_dot_color = if !self.sidebar_visible || self.workspace.panel == Panel::ProjectFiles
         {
             if counts.commit_conflicts {
@@ -3296,7 +3434,7 @@ impl DesktopView {
     fn sidebar_width_for(&self, viewport: Pixels) -> Pixels {
         let scale = self.ui_scale as f32 / 100.;
         let min_w = px(216. * scale);
-        let default_min = px(286. * scale);
+        let default_min = px(sidebar::DEFAULT_SIDEBAR_MIN_WIDTH * scale);
         let default_max = px(352. * scale);
         let max = (viewport * 0.36).clamp(min_w, px(400. * scale));
         self.sidebar_width
@@ -3506,8 +3644,12 @@ impl DesktopView {
             )
             .child(self.hovered_hint_bar.clone())
             .children(message.map(|(message, color, dismissible, is_error)| {
-                let first_line = message.lines().next().unwrap_or_default().to_owned();
-                let detail_msg = message.clone();
+                // Keep full Git diagnostics off the status bar and hover layout.
+                let first_line: String = message
+                    .chars()
+                    .take_while(|c| !matches!(c, '\r' | '\n'))
+                    .take(180)
+                    .collect();
                 let detail_title = if is_error {
                     tr("错误详情", "Error Details").to_owned()
                 } else {
@@ -3524,21 +3666,21 @@ impl DesktopView {
                         div()
                             .id("workspace-message")
                             .role(Role::Status)
-                            .aria_label(message.clone())
+                            .aria_label(first_line.clone())
                             .min_w_0()
                             .flex_1()
                             .cursor_pointer()
                             .hover(|s| s.underline())
                             .tooltip(tooltip(if i18n::is_zh() {
-                                format!("{message}\n（点击查看完整详情与复制）")
+                                format!("{first_line}\n点击查看详情并复制")
                             } else {
-                                format!("{message}\n(Click to view full details & copy)")
+                                format!("{first_line}\nClick to view and copy details")
                             }))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.open_confirmation(
                                     Dialog::ErrorDetail {
                                         title: detail_title.clone(),
-                                        content: detail_msg.clone(),
+                                        content: message.clone(),
                                     },
                                     window,
                                     cx,
@@ -3559,6 +3701,10 @@ impl DesktopView {
             }))
             .children(self.render_status_bar_update_pill(cx))
     }
+}
+
+fn checked_option(on: bool, label: &str) -> String {
+    format!("{} {label}", if on { "✓" } else { "  " })
 }
 
 fn home_prefix() -> Option<&'static str> {
@@ -3592,6 +3738,8 @@ pub(super) fn abbreviate_home_path(raw: &str) -> String {
 
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "linux")]
+        self.linux_window.update(window, cx);
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);
@@ -3606,6 +3754,7 @@ impl Render for DesktopView {
         let viewport = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
         let sidebar_width = self.sidebar_width_for(viewport);
+        let sidebar_counts = self.sidebar_badge_counts();
         let available = self.main_content_width(viewport);
         let root = div()
             .id("main-window")
@@ -3630,6 +3779,19 @@ impl Render for DesktopView {
                     }
                 } else if view.fullscreen_diff.is_some() {
                     view.exit_fullscreen_diff(window, cx);
+                } else if view.repo_filter.focus_handle(cx).is_focused(window) {
+                    view.dismiss_search(&view.repo_filter, window, cx);
+                } else if view.branches_ui.search.focus_handle(cx).is_focused(window) {
+                    view.dismiss_search(&view.branches_ui.search, window, cx);
+                } else if view.search.focus_handle(cx).is_focused(window) {
+                    view.dismiss_search(&view.search, window, cx);
+                } else if view.dismiss_group_inspection(cx) {
+                    view.focus.focus(window, cx);
+                } else if view.history_details.right_preview_visible.get()
+                    && view.workspace.selected_file.is_some()
+                {
+                    view.close_diff(cx);
+                    view.log_focus.focus(window, cx);
                 } else if view.compact_history_details
                     && !view.task_workspace_active
                     && view.workspace.active_project_file.is_none()
@@ -3752,6 +3914,8 @@ impl Render for DesktopView {
             .attach_menu_actions(root, cx)
             .on_mouse_move(
                 cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
+                    #[cfg(target_os = "linux")]
+                    view.linux_window.handle_drag(event, window);
                     if let Some((origin, width)) = view.sidebar_drag {
                         view.sidebar_width = Some(width + event.position.x - origin);
                         cx.notify();
@@ -3778,6 +3942,10 @@ impl Render for DesktopView {
                             (window.viewport_size().height - px(220.)).clamp(px(200.), px(640.));
                         let next = (start_h + origin_y - event.position.y).clamp(px(180.), max_h);
                         view.commit_details_bottom_height = next;
+                        cx.notify();
+                    } else if view.commit_details_right_drag.is_some() {
+                        view.move_commit_details_split(event, window, cx);
+                    } else if view.history_details.preview.move_sash(event) {
                         cx.notify();
                     } else if let Some((origin, start_w)) = view.file_viewer_ui.markdown_split_drag
                     {
@@ -3806,7 +3974,7 @@ impl Render for DesktopView {
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| {
+                cx.listener(|view, _, _, cx| {
                     view.sidebar_drag = None;
                     view.branches_ui.drag = None;
                     view.branches_drawer_drag = None;
@@ -3815,12 +3983,14 @@ impl Render for DesktopView {
                     if view.commit_details_bottom_drag.take().is_some() {
                         view.save_preferences();
                     }
+                    view.finish_commit_details_split(cx);
+                    view.history_details.preview.end_drag();
                     view.file_viewer_ui.markdown_split_drag = None;
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|view, _, _, _| {
+                cx.listener(|view, _, _, cx| {
                     view.sidebar_drag = None;
                     view.branches_ui.drag = None;
                     view.branches_drawer_drag = None;
@@ -3829,11 +3999,13 @@ impl Render for DesktopView {
                     if view.commit_details_bottom_drag.take().is_some() {
                         view.save_preferences();
                     }
+                    view.finish_commit_details_split(cx);
+                    view.history_details.preview.end_drag();
                     view.file_viewer_ui.markdown_split_drag = None;
                 }),
             );
         let root = if let Some(source) = self.fullscreen_diff {
-            root.child(self.render_fullscreen_diff(source, cx))
+            root.child(self.render_fullscreen_diff(source, viewport, cx))
         } else {
             root.child(self.titlebar(cx))
                 .children(self.remote_progress_banner())
@@ -3846,16 +4018,23 @@ impl Render for DesktopView {
                         .min_h_0()
                         .border_t_1()
                         .border_color(rgb(theme().border))
-                        .child(self.rail(cx))
+                        .child(self.rail(sidebar_counts, cx))
                         .when(self.sidebar_visible, |this| {
-                            this.child(self.sidebar(sidebar_width, viewport_height, cx))
-                                .child(self.sash(sidebar_width, cx))
+                            this.child(self.sidebar(
+                                sidebar_width,
+                                viewport_height,
+                                sidebar_counts,
+                                cx,
+                            ))
+                            .child(self.sash(sidebar_width, cx))
                         })
                         .child(self.history(available, viewport_height, cx))
                         .into_any_element()
                 })
                 .child(self.status_bar(cx))
         };
+        #[cfg(target_os = "linux")]
+        let root = self.linux_window.with_resize_handles(root);
         root.children(self.render_overlay(window, cx))
     }
 }

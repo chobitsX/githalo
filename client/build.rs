@@ -36,4 +36,7 @@ fn main() {
     println!("cargo:rustc-link-arg-bin=githalo={}", res.display());
     // GPUI supplies the process manifest, including PerMonitorV2 and common controls.
     println!("cargo:rustc-link-arg-bin=githalo=/MANIFEST:NO");
+    // The GPUI settings view can exhaust the default 1 MiB main stack in debug builds.
+    // Reserve address space without increasing the initial stack commit.
+    println!("cargo:rustc-link-arg-bin=githalo=/STACK:8388608");
 }

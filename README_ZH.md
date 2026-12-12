@@ -19,6 +19,7 @@
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache-2.0 License" />
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-1f6feb?logo=apple" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/Windows-x64%20%26%20WSL2-0078d4?logo=windows" alt="Windows x64 & WSL2" />
+  <img src="https://img.shields.io/badge/Ubuntu-amd64-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu amd64" />
   <img src="https://img.shields.io/badge/Tests-330%2B%20项测试通过-brightgreen" alt="330+ Tests Passing" />
 </p>
 
@@ -55,7 +56,7 @@
 | **多选提交净变更聚合 & 批量操作** | **完整支持（批量管线）** | 完整支持 | 有限支持 | 完整支持 | 不支持 |
 | **本机 Git 兼容 & 分仓库 Git 版本** | **100% 原生 + 分仓独立配置** | 原生 | libgit2 | 原生 | 原生 |
 | **Windows WSL2 仓库原生直连路由** | **原生内置（`wsl.exe` 零 I/O 自动路由）** | 部分支持 | 较慢/受限 | 受限 | 受限 |
-| **双平台原生桌面支持** | **macOS (Apple Silicon & Intel) & Windows x64 + WSL2** | JVM | Electron | 原生 / C++ | Electron |
+| **跨平台原生桌面支持** | **macOS (Apple Silicon & Intel), Windows x64 + WSL2, Ubuntu amd64** | JVM | Electron | 原生 / C++ | Electron |
 | **原生中 / 英双语** | **自动跟随系统** | 需插件 | 仅英文 | 仅英文 | 仅英文 |
 
 ---
@@ -91,13 +92,14 @@
 - **灵活的提交详情布局（右侧 / 底部宽屏停靠）**：提交详情面板支持在日志顶栏一键切换「右侧停靠」或「日志下方宽屏分栏」，分隔线高度自动持久化，宽屏与窄屏场景同样顺手。
 - **多选提交净变更聚合与批量操作**：在提交日志中支持 `Shift + 点击`、`⌘/Ctrl + 点击`、`Shift + ↑/↓`、`⌘A` 多选任意提交——连续区间一步直出抵消中间改动的净变更，非连续跨分支提交通过单进程批量 `git --stdin` 管线毫秒级聚合变更文件与 Diff；一键批量 Cherry-pick、Revert、修订对比与复制，并异步展示单提交所属分支与标签胶囊。
 - **原生一体化代码编辑器与行号槽 Git 集成**：项目文件树配备 30+ 种彩色矢量文件图标与实时筛选，双击文件直接打开内置专业 GPUI 编辑器，支持 50+ 门语言（含 HTML 内嵌 CSS/JS）后台防抖异步高亮、撤销/重做、智能缩进、中文 IME、查找/替换（`⌘F`/`⌥⌘F`）、跳转行（`⌘G`）、软换行、书签（`F3`）、**行内嵌入式 Git Blame 栏**以及**行号槽实时变更色条与单块 Diff 预览/可撤销回滚**。
-- **设备像素对齐的抗锯齿贝塞尔提交图谱、精细时间与结构化检索**：分叉与合流采用曲率连续双段贝塞尔曲线，并在后台线程预栅格化设备像素对齐的抗锯齿图块缓存复用（常见跨度绘制提速约 11 倍，1×/2× 屏零锯齿、零跨行接缝偏移）；搭配双环 `HEAD` 节点、Conventional 前缀弱化高亮、作者彩色首字母头像与精细化时间戳（`刚刚 / N 分钟前 / 今天 HH:MM / 昨天 HH:MM`，悬停看精确秒级时间，仅在窗口激活且存在近 1 小时提交时零开销分钟级自动刷新）；支持关键词与 `author:`、`branch:`、`after:`、`before:` 组合筛选，并支持突破初始 200 条按需加载更多历史。
+- **设备像素对齐的抗锯齿贝塞尔提交图谱、精细时间与结构化检索**：分叉与合流采用曲率连续双段贝塞尔曲线，并在后台线程预栅格化设备像素对齐的抗锯齿图块缓存复用（常见跨度绘制提速约 11 倍，1×/2× 屏零锯齿、零跨行接缝偏移）；搭配双环 `HEAD` 节点、Conventional 前缀弱化高亮、作者彩色首字母头像与可切换的时间格式。支持关键词与 `author:`、`branch:`、`after:`、`before:` 组合筛选，并支持突破初始 200 条按需加载更多历史。
+- **提交时间**默认显示为「5 分钟前」等相对时间。点击提交历史中「时间」左侧的时钟，切换为本地日期和时间（`YYYY-MM-DD HH:MM`）。点击日历可切回相对时间。此选项与「偏好设置 → 工作区布局 → 提交时间格式」同步，对所有仓库及文件历史生效，重启后保留。悬停在提交列表的时间上或打开提交详情可查看秒数。
 - **单文件历史、逐行 Blame 与任意修订比较**：在 Diff 顶部一键打开「历史 / Blame」双页签弹窗；在提交图右键可将任意提交设为比较基准，跨版本比对文件差异。
 
 ### 4. 为极致性能、安全感、Windows WSL2 与原生桌面质感而生
 - **性能优先架构 & 拉取/推送实时流式进度**：所有 Git 子进程、磁盘 I/O 与语法高亮彻底远离 UI 主线程，并带代次校验自动取消过期任务；内联渲染弹出菜单彻底消除窗口焦点切换与着色器编译卡顿。Pull / Push 支持跨仓并发执行（同仓自动互斥），实时流式解析 `git --progress` 阶段与百分比，在顶栏按钮、进度横幅、侧栏仓库胶囊与状态栏同步呈现，大同步过程依然丝滑跟手。
 - **Windows WSL2 仓库原生直连支持（`wsl.exe` 自动路由）**：在 Windows 上可直接添加或拖入 `\\wsl.localhost\<distro>\...` / `\\wsl$\<distro>\...` 路径下的 WSL2 仓库——GitHalo 零磁盘 I/O 自动识别并将其所有 Git 命令通过无窗口 `wsl.exe -d <distro> --exec` 直连发行版内原生 Linux `git`，彻底告别跨 9P 运行 Windows `git.exe` 的卡顿与权限/行尾异常；支持为 WSL2 仓库单独配置 Linux Git 路径、终端直达发行版内目录、侧栏悬停清晰显示 `WSL2 (<distro>)`，发行版未启动时安全报错绝不阻塞其他仓库。
-- **双平台原生交互打磨、静默更新与全局自适应缩放**：内置完整 7 组 macOS 原生菜单栏、侧栏主/子仓库原生向系统外部（终端 / 访达 / 编辑器）拖拽目录、Windows x64 原生桌面适配（`Ctrl+` 快捷键体系、`%LOCALAPPDATA%\githalo` 与支持 SHA-256 校验更新的便携 ZIP）、**无打扰按小时静默检查更新**（右下角紧凑托盘图标与下载进度胶囊）、无遮挡底部状态栏悬停预览，以及持久化 `90%`–`130%` 全局界面缩放（`⌘=` / `⌘-` / `⌘0` 或 `Ctrl+=` / `Ctrl+-` / `Ctrl+0`）。
+- **原生桌面交互打磨、静默更新与全局自适应缩放**：内置完整 7 组 macOS 原生菜单栏、侧栏主/子仓库原生向系统外部（终端 / 访达 / 编辑器）拖拽目录、Windows x64 原生桌面适配（`Ctrl+` 快捷键体系、`%LOCALAPPDATA%\githalo` 与支持 SHA-256 校验更新的便携 ZIP）、**无打扰按小时静默检查更新**（右下角紧凑托盘图标与下载进度胶囊）、无遮挡底部状态栏悬停预览，以及持久化 `90%`–`130%` 全局界面缩放（`⌘=` / `⌘-` / `⌘0` 或 `Ctrl+=` / `Ctrl+-` / `Ctrl+0`）。
 - **100% 直接驱动本机 Git CLI**：不依赖 `libgit2` 重写协议层，天然完美兼容你本机的 SSH Agent、GPG 签名、Git Hooks（`pre-commit` / `pre-push` 等）、`.gitconfig` `includeIf` 与凭据管理器。
 - **显式确认与防误操作**：提交、推送（明确区分 Fork 推送目标与上游分支）、安全强推、Hard Reset、中止合并/变基等操作均带清晰确认预览，标明实际作用的工作树、分支、目标与文件范围。
 - **原生中 / 英双语**：默认自动识别系统语言，也可在偏好设置中随时切换或通过 `GITHALO_LANG=en|zh` 临时指定。
@@ -225,6 +227,29 @@ Git 可以处理仓库内的长路径文件。部分 Windows 环境的 Git 对�
 
 从源码生成试用包时，在已安装 Rust、C++ 桌面工具及 Windows SDK 的 x64 Visual Studio 开发者 PowerShell 中运行 `.\client\windows\package.ps1`。ZIP 与 SHA-256 校验文件位于 Cargo 构建目录下的 `packages`。
 
+### Ubuntu amd64
+
+从 [GitHub 最新发行版](https://github.com/chobitsX/githalo/releases/latest) 下载 `GitHalo-<version>-linux-amd64.deb` 和同名的 `.sha256` 校验文件，单独放在同一目录。自动安装检查覆盖 Ubuntu 24.04 和 26.04 的 x86-64 环境。如果系统已经装好依赖，可在该目录中校验并安装。
+
+```bash
+sha256sum --check GitHalo-*-linux-amd64.deb.sha256 &&
+  sudo dpkg -i ./GitHalo-*-linux-amd64.deb
+```
+
+首次安装或缺少依赖时，建议用 APT 自动处理依赖。如果下载目录仅自己可读，APT 可能提示 `_apt` 权限不足。下面的命令只让 APT 读取安装包的临时副本，保留主目录原有的权限。
+
+```bash
+(
+  set -e
+  sha256sum --check GitHalo-*-linux-amd64.deb.sha256
+  package=$(mktemp --tmpdir=/tmp --suffix=.deb)
+  trap 'rm -f -- "$package"' EXIT
+  cp ./GitHalo-*-linux-amd64.deb "$package"
+  chmod 0644 "$package"
+  sudo apt install "$package"
+)
+```
+
 ### 从源码构建并运行
 
 ```bash
@@ -261,13 +286,14 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 | --- | --- | --- |
 | **macOS (Apple Silicon)** | 已实机验证 | 完整桌面交互与 330+ 项自动化回归全部通过 |
 | **macOS (Intel x64)** | 预编译 DMG | 独立签名并公证的 `macos-x86_64.dmg`，复用 GPUI Metal 后端 |
-| **Linux (Wayland / X11)** | 实验性支持 | 数据层已接入 CI，`gpui_platform` 已开启 Wayland/X11，欢迎 PR |
+| **Ubuntu amd64** | 预编译 DEB | [安装说明](#ubuntu-amd64) · 已在虚拟 GNOME Wayland 会话验证窗口操作 |
+| **其他 Linux 发行版** | 实验性支持 | 可从源码构建 Wayland / X11 客户端 |
 | **Windows（x64 & WSL2）** | Windows 11 实机验证 | GPUI 原生桌面客户端，内置 WSL2 `wsl.exe` 自动路由，GitHub Releases 提供便携 ZIP |
 
 **后续规划：**
 - 自定义主题与用户配色方案扩展
 - Git Submodules 与 Git LFS 专项工作流
-- Linux 预编译安装包与 Homebrew Cask 分发
+- 更多 Linux 安装包格式与 Homebrew Cask 分发
 
 ---
 
@@ -295,3 +321,5 @@ cargo test --locked
 ## 开源协议
 
 GitHalo 基于 [Apache License 2.0](LICENSE) 协议开源。
+
+本地存储、网络连接与数据控制说明见[隐私政策](PRIVACY.md#中文)。

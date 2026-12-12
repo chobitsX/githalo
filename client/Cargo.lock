@@ -1850,13 +1850,14 @@ checksum = "e629b9b98ef3dd8afe6ca2bd0f89306cec16d43d907889945bc5d6687f2f13c7"
 
 [[package]]
 name = "githalo"
-version = "0.9.13"
+version = "0.9.17"
 dependencies = [
  "async-channel",
  "chrono",
  "dirs",
  "gpui",
  "gpui_platform",
+ "libc",
  "pulldown-cmark",
  "rusqlite",
  "sha2",

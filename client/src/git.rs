@@ -1,5 +1,6 @@
 //! Git commands scoped to a registered worktree.
 
+use crate::wsl::GitCommandExt as _;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Read;
@@ -321,7 +322,7 @@ pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command
-        .spawn()
+        .git_spawn()
         .map_err(|err| format!("无法运行 Git（{err}）"))?;
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let stderr = child.stderr.take().expect("piped Git stderr");
@@ -681,7 +682,7 @@ fn fetch_all_remotes_inner(
     let mut upstream_oid: Option<String> = None;
 
     for remote in &remotes {
-        let mut command = read_command(root);
+        let mut command = read_remote_command(root, remote)?;
         command.args([
             "-c",
             "http.lowSpeedLimit=1000",
@@ -822,8 +823,43 @@ pub(crate) fn read_command(root: &Path) -> Command {
     command
 }
 
-pub(crate) fn worktree_command(root: &Path, git_dir: &Path) -> Command {
+/// Git 2.53 can abort while initializing `merge-file --object-id` with
+/// --git-dir. Allow discovery only within this already verified worktree.
+pub(crate) fn merge_file_command(root: &Path) -> Command {
     let mut command = git_command(root);
+    if let Some(parent) = root.parent() {
+        command.env(
+            "GIT_CEILING_DIRECTORIES",
+            crate::platform::git_path_for(root, parent),
+        );
+    }
+    command.arg("merge-file");
+    command
+}
+
+fn read_remote_command(root: &Path, remote: &OsStr) -> Result<Command, String> {
+    let mut command = remote_git_command(root, remote)?;
+    command.arg("--git-dir=.git");
+    Ok(command)
+}
+
+pub(crate) fn worktree_command(root: &Path, git_dir: &Path) -> Command {
+    anchor_worktree(git_command(root), root, git_dir)
+}
+
+pub(crate) fn worktree_command_for_remote(
+    root: &Path,
+    git_dir: &Path,
+    remote: &OsStr,
+) -> Result<Command, String> {
+    Ok(anchor_worktree(
+        remote_git_command(root, remote)?,
+        root,
+        git_dir,
+    ))
+}
+
+fn anchor_worktree(mut command: Command, root: &Path, git_dir: &Path) -> Command {
     command
         .arg("--git-dir")
         .arg(crate::platform::git_path_for(root, git_dir))
@@ -833,6 +869,19 @@ pub(crate) fn worktree_command(root: &Path, git_dir: &Path) -> Command {
 }
 
 fn git_command(path: &Path) -> Command {
+    let mut command = base_git_command(path);
+    crate::proxy::apply_proxy_for_path(&mut command, Some(path));
+    command
+}
+
+fn remote_git_command(path: &Path, remote: &OsStr) -> Result<Command, String> {
+    let policy = crate::proxy::network_proxy_for(Some(path))?.policy;
+    let mut command = base_git_command(path);
+    crate::proxy::apply_proxy_policy_to_git_command(&mut command, &policy, Some(remote));
+    Ok(command)
+}
+
+fn base_git_command(path: &Path) -> Command {
     let mut command = crate::git_env::command_for_path(Some(path));
     #[cfg(windows)]
     if !crate::wsl::is_wsl_path(path) {
@@ -1330,7 +1379,7 @@ fn fetch_ref(root: &Path, config: &UpstreamConfig, tracking_ref: &OsStr) -> Resu
         "无法读取已配置的 Git 远端",
     )?;
     let refspec = fetch_refspec(root, config, tracking_ref)?;
-    let mut command = read_command(root);
+    let mut command = read_remote_command(root, &config.remote)?;
     command
         .args([
             "-c",
@@ -1484,7 +1533,7 @@ pub(crate) fn is_oid(bytes: &[u8]) -> bool {
 
 pub(crate) fn run(command: &mut Command) -> Result<Output, String> {
     let mut output = command
-        .output()
+        .git_output()
         .map_err(|err| format!("无法运行 Git（{err}）"))?;
     if crate::wsl::is_wsl_command(command) {
         crate::wsl::normalize_failure_output(&mut output);

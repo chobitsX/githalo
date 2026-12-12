@@ -1,5 +1,6 @@
 //! Resolve configured targets and run the confirmed single-ref operation.
 
+use crate::wsl::GitCommandExt as _;
 use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1061,8 +1062,8 @@ fn fetch_for_pull(
     on_progress: &mut dyn FnMut(RemoteProgress),
 ) -> Result<String, String> {
     let endpoint = preview.endpoint.as_ref().expect("remote Pull endpoint");
-    let mut command = preview.state.command();
-    pin_endpoint(&mut command, preview, endpoint);
+    let mut command = preview.state.remote_command(&preview.remote)?;
+    pin_endpoint(&mut command, preview, endpoint)?;
     use_stored_history(&mut command);
     command
         .env("LC_ALL", "C")
@@ -1179,8 +1180,8 @@ fn run_push(
         percent: None,
         detail: tr("正在连接远端并推送提交…", "Connecting to remote…").to_owned(),
     });
-    let mut command = preview.state.command();
-    pin_endpoint(&mut command, preview, endpoint);
+    let mut command = preview.state.remote_command(&preview.remote)?;
+    pin_endpoint(&mut command, preview, endpoint)?;
     use_stored_history(&mut command);
     let mut refspec = OsString::from(&push_oid);
     refspec.push(":");
@@ -1259,7 +1260,7 @@ fn run_streaming_progress(
     on_progress: &mut dyn FnMut(RemoteProgress),
 ) -> Result<Output, String> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
+    let mut child = command.git_spawn().map_err(|e| e.to_string())?;
     let mut stdout_pipe = child.stdout.take().expect("piped Git stdout");
     let mut stderr_pipe = child.stderr.take().expect("piped Git stderr");
 
@@ -1383,10 +1384,36 @@ fn parse_git_progress_line(line: &str) -> Option<RemoteProgress> {
     Some(RemoteProgress { percent, detail })
 }
 
-fn pin_endpoint(command: &mut Command, preview: &RemotePreview, endpoint: &RemoteEndpoint) {
-    // Reset Git's multi-valued URL setting, then resolve a unique alias to
-    // the already resolved URL. This keeps the real remote name for hooks
-    // without reapplying a different insteadOf rule to the pinned endpoint.
+#[derive(Debug, PartialEq, Eq)]
+enum PushUrlOverride {
+    Replace,
+    Set,
+    Keep,
+}
+
+fn push_url_override(output: &[u8], expected: &[u8]) -> Result<PushUrlOverride, String> {
+    // Git 2.43 appends an empty URL instead of resetting the list. Unlike
+    // fetch, push visits every entry, including duplicates and empty ones.
+    let mut urls = line_content(output)?
+        .split(|&byte| byte == b'\n')
+        .map(|url| url.strip_suffix(b"\r").unwrap_or(url));
+    match (urls.next(), urls.next(), urls.next(), urls.next()) {
+        (Some(url), None, None, None) if url == expected => Ok(PushUrlOverride::Replace),
+        (Some(b""), Some(url), None, None) if url == expected => Ok(PushUrlOverride::Set),
+        (Some(existing), Some(b""), Some(url), None) if existing == expected && url == expected => {
+            Ok(PushUrlOverride::Keep)
+        }
+        _ => Err(STALE.into()),
+    }
+}
+
+fn pin_endpoint(
+    command: &mut Command,
+    preview: &RemotePreview,
+    endpoint: &RemoteEndpoint,
+) -> Result<(), String> {
+    // Keep the real remote name for hooks and tracking refs. A unique alias
+    // avoids applying insteadOf a second time to the already resolved URL.
     let alias = OsString::from(format!("githalo:preview-{}", operation_id()));
     let rewrite = config_key("url.", &endpoint.url, ".insteadof");
     let url_key = remote_key(
@@ -1397,29 +1424,41 @@ fn pin_endpoint(command: &mut Command, preview: &RemotePreview, endpoint: &Remot
         },
     );
     let mirror = remote_key(&preview.remote, ".mirror");
-    command_config(
-        command,
-        &[
-            (&rewrite, &alias),
-            (&url_key, OsStr::new("")),
-            (&url_key, &alias),
-            (&mirror, OsStr::new("false")),
-        ],
-    );
+    let reset: &[(&OsStr, &OsStr)] = &[
+        (&rewrite, &alias),
+        (&url_key, OsStr::new("")),
+        (&url_key, &alias),
+    ];
+    if preview.kind == RemoteOperation::Push {
+        // Probe the selected Git locally, before any network traffic. Retrying
+        // after a failed push could repeat a push that already reached a URL.
+        let mut probe = preview.state.command();
+        command_config(&mut probe, reset);
+        let output = checked(
+            probe
+                .args(["remote", "get-url", "--push", "--all", "--"])
+                .arg(&preview.remote),
+            "无法核对推送地址",
+        )
+        .map_err(|error| redact_error(&error, endpoint))?;
+        match push_url_override(&output, endpoint.url.as_encoded_bytes())? {
+            PushUrlOverride::Replace => command_config(command, reset),
+            PushUrlOverride::Set => {
+                command_config(command, &[(&rewrite, &alias), (&url_key, &alias)])
+            }
+            // Legacy Git already has exactly one explicit pushurl, identical
+            // to the preview. Appending even that same address pushes twice.
+            PushUrlOverride::Keep => {}
+        }
+    } else {
+        command_config(command, reset);
+    }
+    command_config(command, &[(&mirror, OsStr::new("false"))]);
+    Ok(())
 }
 
 fn command_config(command: &mut Command, entries: &[(&OsStr, &OsStr)]) {
-    command.env("GIT_CONFIG_COUNT", entries.len().to_string());
-    let mut extra_vars = Vec::with_capacity(entries.len() * 2);
-    for (index, (key, value)) in entries.iter().enumerate() {
-        let key_var = format!("GIT_CONFIG_KEY_{index}");
-        let val_var = format!("GIT_CONFIG_VALUE_{index}");
-        command.env(&key_var, key);
-        command.env(&val_var, value);
-        extra_vars.push(key_var);
-        extra_vars.push(val_var);
-    }
-    crate::wsl::append_wslenv(command, &extra_vars);
+    crate::proxy::append_git_config_entries(command, entries);
 }
 
 fn use_stored_history(command: &mut Command) {
@@ -1437,10 +1476,11 @@ fn use_stored_history(command: &mut Command) {
 }
 
 fn redact_error(reason: &str, endpoint: &RemoteEndpoint) -> String {
-    reason.replace(
+    let endpoint_masked = reason.replace(
         &*endpoint.url.to_string_lossy(),
         &endpoint.display.to_string_lossy(),
-    )
+    );
+    crate::git::redact_urls_in_text(&endpoint_masked)
 }
 
 fn operation_id() -> String {
@@ -1456,6 +1496,27 @@ fn operation_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_url_probe_accepts_only_one_confirmed_destination_on_both_git_behaviors() {
+        use PushUrlOverride::*;
+        let classify = |output| push_url_override(output, b"confirmed");
+        assert_eq!(classify(b"confirmed\n"), Ok(Replace));
+        assert_eq!(classify(b"\nconfirmed\n"), Ok(Set));
+        assert_eq!(classify(b"confirmed\n\nconfirmed\n"), Ok(Keep));
+        assert_eq!(classify(b"confirmed\r\n\r\nconfirmed\r\n"), Ok(Keep));
+        for unexpected in [
+            b"".as_slice(),
+            b"changed\n",
+            b"\nchanged\n",
+            b"changed\n\nconfirmed\n",
+            b"confirmed\nconfirmed\n",
+            b"confirmed\nother\n\nconfirmed\n",
+            b"confirmed\n\nconfirmed\n\n",
+        ] {
+            assert!(classify(unexpected).is_err());
+        }
+    }
 
     #[test]
     fn parses_git_progress_lines_and_ignores_regular_errors() {

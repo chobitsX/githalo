@@ -419,7 +419,7 @@ fn batch_cherry_pick_and_batch_revert_apply_multiple_commits() {
 }
 
 #[test]
-fn containing_refs_lists_head_local_branches_and_tags_for_a_commit() {
+fn containing_refs_sorts_head_local_branches_remote_branches_and_tags() {
     use githalo::history::CommitRefKind;
 
     let directory = tempdir().unwrap();
@@ -440,24 +440,24 @@ fn containing_refs_lists_head_local_branches_and_tags_for_a_commit() {
     run_git(&root, &["add", "."]);
     run_git(&root, &["commit", "-m", "only on 31.41"]);
     let tip_41 = run_git(&root, &["rev-parse", "HEAD"]);
+    run_git(
+        &root,
+        &["update-ref", "refs/remotes/origin/main", &base_oid],
+    );
 
     let base_refs = history::containing_refs(&root, &base_oid).unwrap();
-    assert_eq!(base_refs[0].name, "release/31.41");
-    assert_eq!(base_refs[0].kind, CommitRefKind::Head);
-    assert!(
+    assert_eq!(
         base_refs
             .iter()
-            .any(|r| r.name == "main" && r.kind == CommitRefKind::LocalBranch)
-    );
-    assert!(
-        base_refs
-            .iter()
-            .any(|r| r.name == "release/31.40" && r.kind == CommitRefKind::LocalBranch)
-    );
-    assert!(
-        base_refs
-            .iter()
-            .any(|r| r.name == "v1.0.0" && r.kind == CommitRefKind::Tag)
+            .map(|r| (r.name.as_str(), r.kind))
+            .collect::<Vec<_>>(),
+        [
+            ("release/31.41", CommitRefKind::Head),
+            ("main", CommitRefKind::LocalBranch),
+            ("release/31.40", CommitRefKind::LocalBranch),
+            ("origin/main", CommitRefKind::RemoteBranch),
+            ("v1.0.0", CommitRefKind::Tag),
+        ],
     );
 
     let tip_refs = history::containing_refs(&root, &tip_41).unwrap();

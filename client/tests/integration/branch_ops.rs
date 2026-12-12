@@ -704,6 +704,49 @@ fn rejected_fast_forward_preserves_edits_written_during_the_reference_hook() {
 
 #[cfg(unix)]
 #[test]
+fn an_explicit_push_url_is_contacted_once_and_keeps_the_named_tracking_ref() {
+    let fixture = Fixture::new();
+    let pushed = bare_clone(&fixture.root, "push target.git");
+    let url = githalo::platform::git_path(&pushed);
+    fixture.command(&[
+        "config",
+        &format!("url.{}.insteadOf", url.to_string_lossy()),
+        "test:publish",
+    ]);
+    fixture.command(&["config", "remote.origin.pushurl", "test:publish"]);
+    fixture.command(&["config", "remote.origin.push", "HEAD:refs/heads/published"]);
+    fixture.command(&[
+        "config",
+        "--add",
+        "remote.origin.fetch",
+        "+refs/heads/published:refs/remotes/origin/published",
+    ]);
+    let git_dir = fixture.repo.join(".git");
+    fs::create_dir_all(git_dir.join("hooks")).unwrap();
+    executable(
+        &git_dir.join("hooks/pre-push"),
+        b"#!/bin/sh\nprintf '%s\\n%s\\n' \"$1\" \"$2\" >> .git/push-calls\ncat >/dev/null\n",
+    );
+    let config = fs::read(git_dir.join("config")).unwrap();
+    let push = preview_push(&fixture.target()).unwrap();
+    assert_eq!(run_remote(&push), Ok(RemoteOutcome::Pushed));
+    assert_eq!(
+        fs::read_to_string(git_dir.join("push-calls")).unwrap(),
+        format!("origin\n{}\n", pushed.display())
+    );
+    assert_eq!(ref_value(&pushed, "refs/heads/published"), BASE);
+    assert_eq!(
+        ref_value(&fixture.repo, "refs/remotes/origin/published"),
+        BASE
+    );
+    assert!(
+        git(command(&fixture.remote).args(["for-each-ref", "refs/heads/published"])).is_empty()
+    );
+    assert_eq!(fs::read(git_dir.join("config")).unwrap(), config);
+}
+
+#[cfg(unix)]
+#[test]
 fn push_runs_the_pre_push_hook_with_the_pinned_commit_and_retries() {
     let fixture = Fixture::new();
     let fork = bare_clone(&fixture.root, "fork.git");

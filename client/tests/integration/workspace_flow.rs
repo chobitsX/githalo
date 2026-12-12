@@ -841,7 +841,11 @@ fn completed_fetch_from_an_old_branch_only_updates_its_original_upstream() {
 
     let mut harness = Harness::open(&root.join("workspace.sqlite3"));
     let id = harness.add_repo(&worktree, None);
-    harness.wait("settle the initial status and detail reads", settled);
+    // The next receive must capture the fetch reply, not a late worktree list
+    // from the independent prefetch pool.
+    harness.wait("settle the initial status and detail reads", |workspace| {
+        settled(workspace) && !workspace.repo_ops.worktrees_loading
+    });
     harness.create_group("Branch-switch test"); // This registry reply follows the pending timestamp lookup.
     assert!(matches!(
         harness.updates.try_recv(),

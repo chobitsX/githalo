@@ -72,7 +72,7 @@ pub fn save_stash(
         && empty_index
         && let Some(entry) = &saved
     {
-        // Git skips its keep-index checkout when the saved index tree is empty.
+        // Some versions of Git skip keep-index checkout for an empty tree.
         restore_saved_index(snapshot, entry)
             .map_err(|error| format!("已保存 Stash {}。无法保留原暂存区。{error}", entry.oid))?;
     }
@@ -198,12 +198,19 @@ fn finish_empty_reverse_patch(
 fn restore_saved_index(snapshot: &StashSnapshot, entry: &StashEntry) -> Result<(), String> {
     let identity = &snapshot.identity;
     identity.verify_head(&snapshot.head)?;
+    let index = format!("{}^2", entry.oid);
     if !diff_matches(identity, "diff", &["--cached", &entry.base_oid])?
         || !diff_matches(identity, "diff", &[&entry.base_oid])?
     {
+        // Git 2.43 already keeps an empty index. Accept only the exact
+        // requested state and never apply the saved patch a second time.
+        if diff_matches(identity, "diff", &["--cached", &index])?
+            && diff_matches(identity, "diff", &[&index])?
+        {
+            return Ok(());
+        }
         return Err("暂存区或工作树已变化，请检查当前改动与保存的 Stash".into());
     }
-    let index = format!("{}^2", entry.oid);
     let patch = checked(
         identity.command().args([
             "diff-tree",

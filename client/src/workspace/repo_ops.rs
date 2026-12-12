@@ -199,6 +199,8 @@ pub enum RepoOpAction {
         destination: PathBuf,
         branch: Option<String>,
         group: Option<super::GroupId>,
+        proxy_override: Option<crate::proxy::RepoProxyRule>,
+        save_proxy_override: bool,
     },
     InitRepository {
         directory: PathBuf,
@@ -387,6 +389,7 @@ pub struct RepoOpsState {
     pub preview: Option<RepoOpPreview>,
     pub preview_id: u64,
     pub error: Option<String>,
+    pub pending_cloned_proxy_save: Option<(PathBuf, crate::proxy::RepoProxyRule)>,
     state_request: u64,
     preview_request: u64,
     conflict_request: u64,
@@ -409,15 +412,18 @@ impl RepoOpsState {
     pub(super) fn reset_for_worktree_switch(&mut self) {
         let admin_busy = self.admin_busy;
         let admin_request = self.admin_request;
+        let pending_cloned_proxy_save = self.pending_cloned_proxy_save.take();
         *self = Self::default();
         self.admin_busy = admin_busy;
         self.admin_request = admin_request;
+        self.pending_cloned_proxy_save = pending_cloned_proxy_save;
     }
 
     /// 在同一仓库的不同关联工作树之间切换时保留 worktree 列表与缓存度量，防止侧边栏闪白重载。
     pub(super) fn reset_for_linked_switch(&mut self) {
         let admin_busy = self.admin_busy;
         let admin_request = self.admin_request;
+        let pending_cloned_proxy_save = self.pending_cloned_proxy_save.take();
         let conflict_attention_seq = self.conflict_attention_seq;
         let worktrees = self.worktrees.take();
         let worktrees_owner = self.worktrees_owner;
@@ -430,6 +436,7 @@ impl RepoOpsState {
         *self = Self::default();
         self.admin_busy = admin_busy;
         self.admin_request = admin_request;
+        self.pending_cloned_proxy_save = pending_cloned_proxy_save;
         self.conflict_attention_seq = conflict_attention_seq;
         self.worktrees = worktrees;
         self.worktrees_owner = worktrees_owner;
@@ -464,6 +471,7 @@ pub(super) enum RepoOpEvent {
         register: bool,
         owner_id: Option<WorktreeId>,
         switch_after: bool,
+        cloned_proxy_rule: Option<crate::proxy::RepoProxyRule>,
         result: Result<(PathBuf, String), String>,
     },
     FileInspect(u64, Result<Box<FileInspectData>, String>),
@@ -1321,25 +1329,55 @@ impl Workspace {
                 destination,
                 branch,
                 group,
+                proxy_override,
+                save_proxy_override,
             } => {
                 let serial = self.next_id();
                 self.repo_ops.admin_request = serial;
                 self.repo_ops.admin_busy = true;
                 self.repo_ops.error = None;
                 self.runtime.write.run(move || {
-                    let result =
-                        repo_admin::clone_repository(&url, &destination, branch.as_deref()).map(
-                            |root| {
-                                let msg = format!("已克隆仓库到 {}", root.display());
-                                (root, msg)
-                            },
-                        );
+                    let effective_policy = match proxy_override.as_ref() {
+                        Some(rule) => {
+                            match crate::proxy::EffectiveProxyPolicy::from_repo_rule(rule) {
+                                Ok(policy) => Some(policy),
+                                Err(err) => {
+                                    return event(RepoOpEvent::AdminCreated {
+                                        serial,
+                                        group,
+                                        register: true,
+                                        owner_id: None,
+                                        switch_after: false,
+                                        cloned_proxy_rule: None,
+                                        result: Err(err),
+                                    });
+                                }
+                            }
+                        }
+                        None => None,
+                    };
+                    let result = repo_admin::clone_repository_with_proxy(
+                        &url,
+                        &destination,
+                        branch.as_deref(),
+                        effective_policy.as_ref(),
+                    )
+                    .map(|root| {
+                        let msg = format!("已克隆仓库到 {}", root.display());
+                        (root, msg)
+                    });
+                    let cloned_proxy_rule = if save_proxy_override {
+                        proxy_override
+                    } else {
+                        None
+                    };
                     event(RepoOpEvent::AdminCreated {
                         serial,
                         group,
                         register: true,
                         owner_id: None,
                         switch_after: false,
+                        cloned_proxy_rule,
                         result,
                     })
                 });
@@ -1365,6 +1403,7 @@ impl Workspace {
                         register: true,
                         owner_id: None,
                         switch_after: false,
+                        cloned_proxy_rule: None,
                         result,
                     })
                 });
@@ -1529,6 +1568,7 @@ impl Workspace {
                         register,
                         owner_id: Some(owner_id),
                         switch_after,
+                        cloned_proxy_rule: None,
                         result,
                     })
                 });
@@ -2086,6 +2126,7 @@ impl Workspace {
                 register,
                 owner_id,
                 switch_after,
+                cloned_proxy_rule,
                 result,
             } if serial == self.repo_ops.admin_request => {
                 self.repo_ops.admin_busy = false;
@@ -2093,6 +2134,9 @@ impl Workspace {
                     Ok((root, message)) => {
                         self.daily.notice = Some(message.clone());
                         self.message = Some(message);
+                        if let Some(rule) = cloned_proxy_rule {
+                            self.repo_ops.pending_cloned_proxy_save = Some((root.clone(), rule));
+                        }
                         if register {
                             self.dispatch(super::Action::AddRepo {
                                 path: root.clone(),

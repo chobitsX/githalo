@@ -15,6 +15,7 @@ pub mod merge_ops;
 pub mod nested;
 pub mod platform;
 pub mod project_files;
+pub mod proxy;
 pub mod rebase_ops;
 pub mod registry;
 pub mod repo_admin;

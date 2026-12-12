@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{Event, Panel, Workspace};
-use crate::git::FetchOutcome;
+use crate::git::{FetchOutcome, LocalChangesCount};
 use crate::{
     branch_ops::{
         self, BranchSnapshot, PullStrategy, PushOptions, RemoteOperation, RemoteOutcome,
@@ -118,6 +118,7 @@ pub struct CommitReceipt {
 #[derive(Default)]
 pub struct DailyState {
     pub changes: Option<Arc<ChangesSnapshot>>,
+    pub changes_summary: LocalChangesCount,
     pub selection: Option<(DiffSide, PathBuf)>,
     pub diff: Option<Arc<ChangeDiff>>,
     pub diff_full_context: bool,
@@ -185,7 +186,7 @@ pub(super) enum Effect {
 }
 
 pub(super) enum DailyEvent {
-    Changes(u64, Result<ChangesSnapshot, String>),
+    Changes(u64, Result<(ChangesSnapshot, LocalChangesCount), String>),
     Diff(u64, Result<ChangeDiff, String>),
     Branches(u64, Result<BranchSnapshot, String>),
     Prepared(u64, Result<ReviewKind, String>),
@@ -280,7 +281,11 @@ impl Workspace {
             if latest.load(Ordering::Relaxed) != serial {
                 return event(DailyEvent::Changes(serial, Err(String::new())));
             }
-            event(DailyEvent::Changes(serial, staging::changes(&target)))
+            let result = staging::changes(&target).map(|snapshot| {
+                let summary = summarize_changes_snapshot(&snapshot);
+                (snapshot, summary)
+            });
+            event(DailyEvent::Changes(serial, result))
         });
     }
 
@@ -959,11 +964,11 @@ impl Workspace {
             DailyEvent::Changes(tag, result) if tag == self.daily.changes_request => {
                 self.daily.changes_loading = false;
                 match result {
-                    Ok(s) => {
-                        let summary = summarize_changes_snapshot(&s);
+                    Ok((s, summary)) => {
                         let target = s.worktree.clone();
                         let s = Arc::new(s);
                         self.daily.changes = Some(s.clone());
+                        self.daily.changes_summary = summary;
                         self.sync_row_local_changes(&target, summary);
                         if let Some((side, path)) = self.daily.selection.clone() {
                             self.open_change(s, side, path);
@@ -971,6 +976,7 @@ impl Workspace {
                     }
                     Err(error) => {
                         self.daily.changes = None;
+                        self.daily.changes_summary = LocalChangesCount::default();
                         self.close_change();
                         if self.panel == Panel::Commit {
                             self.daily_error(error);
@@ -1204,7 +1210,7 @@ impl Workspace {
     }
 }
 
-fn summarize_changes_snapshot(snap: &ChangesSnapshot) -> crate::git::LocalChangesCount {
+fn summarize_changes_snapshot(snap: &ChangesSnapshot) -> LocalChangesCount {
     let mut unique = std::collections::BTreeSet::new();
     let mut has_conflicts = false;
     for file in snap.staged.iter().chain(snap.unstaged.iter()) {
@@ -1213,7 +1219,7 @@ fn summarize_changes_snapshot(snap: &ChangesSnapshot) -> crate::git::LocalChange
             has_conflicts = true;
         }
     }
-    crate::git::LocalChangesCount {
+    LocalChangesCount {
         files: unique.len(),
         has_conflicts,
     }

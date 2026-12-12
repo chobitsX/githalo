@@ -8,6 +8,7 @@ pub use commit::{
     commit_with_options, prepare_commit, quick_commit_scope, quick_commit_staged,
 };
 
+use crate::wsl::GitCommandExt as _;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -1291,7 +1292,7 @@ fn checked_input(command: &mut Command, input: &[u8], task: &str) -> Result<Vec<
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .git_spawn()
         .map_err(|error| format!("无法运行 Git（{error}）"))?;
     let mut stdin = child.stdin.take().expect("piped Git stdin");
     let (write, output) = std::thread::scope(|scope| {
@@ -1330,7 +1331,7 @@ mod tests {
         let out = Command::new("git")
             .current_dir(root)
             .args(args)
-            .output()
+            .git_output()
             .expect("git command");
         assert!(
             out.status.success(),
@@ -1444,7 +1445,7 @@ mod tests {
             &Command::new("git")
                 .current_dir(&root)
                 .args(["log", "-1", "--pretty=%B"])
-                .output()
+                .git_output()
                 .unwrap()
                 .stdout,
         )
