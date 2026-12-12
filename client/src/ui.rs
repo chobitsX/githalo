@@ -150,6 +150,8 @@ impl HoveredHintBar {
 
     fn set_fallback(&mut self, fallback: Option<String>, cx: &mut Context<Self>) {
         if self.fallback != fallback {
+            // The old row may have been unmounted without a mouse-leave event.
+            self.hint = None;
             self.fallback = fallback;
             cx.notify();
         }
@@ -225,6 +227,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Confirm, Some("ToolbarPicker > TextField")),
         KeyBinding::new("up", PaletteUp, Some("ToolbarPicker > TextField")),
         KeyBinding::new("down", PaletteDown, Some("ToolbarPicker > TextField")),
+        KeyBinding::new("enter", Confirm, Some("RepositorySearch > TextField")),
+        KeyBinding::new("up", PaletteUp, Some("RepositorySearch > TextField")),
+        KeyBinding::new("down", PaletteDown, Some("RepositorySearch > TextField")),
         KeyBinding::new("tab", FocusNext, Some("GitClient")),
         KeyBinding::new("shift-tab", FocusPrevious, Some("GitClient")),
         KeyBinding::new(
@@ -491,15 +496,10 @@ impl DesktopView {
             cx.notify();
         })
         .detach();
-        let repo_filter = cx.new(|cx| {
-            TextField::new(
-                tr("搜索仓库或子仓…", "Filter repositories…"),
-                String::new(),
-                false,
-                cx,
-            )
-        });
-        cx.subscribe(&repo_filter, |_, _, _: &text_field::Changed, cx| {
+        let repo_filter =
+            cx.new(|cx| TextField::search(tr("搜索仓库或子仓…", "Filter repositories…"), cx));
+        cx.subscribe(&repo_filter, |view, _, _: &text_field::Changed, cx| {
+            view.set_hovered_hint(None, cx);
             cx.notify();
         })
         .detach();
@@ -1542,6 +1542,37 @@ impl DesktopView {
         )
     }
 
+    fn whitespace_options(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        [
+            overlay::menu_item(
+                "diff-ignore-ws",
+                checked_option(
+                    self.diff_ignore_whitespace,
+                    tr("忽略空白变更", "Ignore whitespace changes"),
+                ),
+                None,
+                cx,
+                |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.set_diff_ignore_whitespace(!view.diff_ignore_whitespace, cx);
+                },
+            ),
+            overlay::menu_item(
+                "diff-show-ws",
+                checked_option(
+                    self.diff_show_whitespace,
+                    tr("显示空白字符", "Show whitespace"),
+                ),
+                None,
+                cx,
+                |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.set_diff_show_whitespace(!view.diff_show_whitespace, cx);
+                },
+            ),
+        ]
+    }
+
     pub(super) fn diff_ignored_whitespace_empty(
         &self,
         id: &'static str,
@@ -1754,10 +1785,15 @@ impl DesktopView {
         }
     }
 
-    fn render_fullscreen_diff(&self, source: FullscreenDiffSource, cx: &mut Context<Self>) -> Div {
+    fn render_fullscreen_diff(
+        &self,
+        source: FullscreenDiffSource,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         match source {
-            FullscreenDiffSource::Commit => self.render_fullscreen_commit_diff(cx),
-            FullscreenDiffSource::Working => self.render_fullscreen_working_diff(cx),
+            FullscreenDiffSource::Commit => self.render_fullscreen_commit_diff(width, cx),
+            FullscreenDiffSource::Working => self.render_fullscreen_working_diff(width, cx),
             FullscreenDiffSource::Stash => self.render_fullscreen_stash_diff(cx),
             FullscreenDiffSource::Shelf => self.render_fullscreen_shelf_diff(cx),
             FullscreenDiffSource::CustomTab(tab_id) => {
@@ -1882,7 +1918,16 @@ impl DesktopView {
         let Some(patch) = self.resolve_active_diff_patch() else {
             return false;
         };
-        let preferred_side = if !self.diff_side_by_side {
+        let split = if self
+            .history_details
+            .patch_rc()
+            .is_some_and(|p| Rc::ptr_eq(&p, &patch))
+        {
+            self.history_details.rendered_split.get()
+        } else {
+            self.diff_side_by_side
+        };
+        let preferred_side = if !split {
             history::DiffSelectionSide::Unified
         } else {
             patch
@@ -1901,7 +1946,7 @@ impl DesktopView {
             cx.notify();
             return true;
         }
-        if self.diff_side_by_side
+        if split
             && preferred_side == history::DiffSelectionSide::SplitRight
             && patch.select_all_for_side(history::DiffSelectionSide::SplitLeft)
         {
@@ -2049,6 +2094,8 @@ impl DesktopView {
 
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
         if let Action::ShowPanel(panel) = &action {
+            self.set_hovered_hint(None, cx);
+            self.dismiss_group_inspection(cx);
             self.task_workspace_active = matches!(panel, Panel::Commit | Panel::Stash);
             self.compact_history_details = false;
             self.daily_ui.compact_composer_open = false;
@@ -2186,10 +2233,27 @@ impl DesktopView {
             self.commit_refs_scroll = UniformListScrollHandle::new();
         }
         if selection.file {
+            self.set_hovered_hint(None, cx);
             self.diff_scroll = UniformListScrollHandle::new();
             self.commit_diff_block_idx = 0;
         }
         self.apply_pending_fullscreen_scroll(FullscreenDiffSource::Commit);
+    }
+
+    fn dismiss_search(
+        &self,
+        input: &Entity<TextField>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if input.read(cx).is_composing() {
+            return;
+        }
+        if input.read(cx).text().is_empty() {
+            self.focus.focus(window, cx);
+        } else {
+            input.update(cx, |field, cx| field.clear(window, cx));
+        }
     }
 
     fn select_repo(
@@ -2223,6 +2287,7 @@ impl DesktopView {
         self.preferred_group = group;
         let previous = self.workspace.selected;
         if previous != Some(id) {
+            self.set_hovered_hint(None, cx);
             self.commit_diff_expanded = false;
             self.fullscreen_diff = None;
             self.fullscreen_restore_full_context = None;
@@ -3615,6 +3680,10 @@ impl DesktopView {
     }
 }
 
+fn checked_option(on: bool, label: &str) -> String {
+    format!("{} {label}", if on { "✓" } else { "  " })
+}
+
 fn home_prefix() -> Option<&'static str> {
     static HOME_PREFIX: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     HOME_PREFIX
@@ -3685,6 +3754,14 @@ impl Render for DesktopView {
                     }
                 } else if view.fullscreen_diff.is_some() {
                     view.exit_fullscreen_diff(window, cx);
+                } else if view.repo_filter.focus_handle(cx).is_focused(window) {
+                    view.dismiss_search(&view.repo_filter, window, cx);
+                } else if view.branches_ui.search.focus_handle(cx).is_focused(window) {
+                    view.dismiss_search(&view.branches_ui.search, window, cx);
+                } else if view.search.focus_handle(cx).is_focused(window) {
+                    view.dismiss_search(&view.search, window, cx);
+                } else if view.dismiss_group_inspection(cx) {
+                    view.focus.focus(window, cx);
                 } else if view.compact_history_details
                     && !view.task_workspace_active
                     && view.workspace.active_project_file.is_none()
@@ -3892,7 +3969,7 @@ impl Render for DesktopView {
                 }),
             );
         let root = if let Some(source) = self.fullscreen_diff {
-            root.child(self.render_fullscreen_diff(source, cx))
+            root.child(self.render_fullscreen_diff(source, viewport, cx))
         } else {
             root.child(self.titlebar(cx))
                 .children(self.remote_progress_banner())

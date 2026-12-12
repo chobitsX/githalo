@@ -248,7 +248,42 @@ fn parse_sync_status(snapshot: &SyncSnapshot) -> ParsedSyncStatus {
     }
 }
 
+/// Why the worktree has no reliable live ahead/behind counts. A status
+/// still being read is not a failure and has no issue yet.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ComparisonIssue {
+    NoUpstream,
+    MissingUpstream,
+    DeletedUpstream,
+    Detached,
+    Unborn,
+    Unavailable,
+    FetchFailed,
+    ReadFailed,
+}
+
 impl RepoRow {
+    pub fn comparison_issue(&self) -> Option<ComparisonIssue> {
+        if self.historical || self.failure.is_some() {
+            return Some(ComparisonIssue::FetchFailed);
+        }
+        if self.issue.is_none() && (self.counts.is_some() || !self.has_status()) {
+            return None;
+        }
+        Some(match self.snapshot.as_ref().map(|s| &s.status) {
+            Some(SyncStatus::Branch { upstream, .. }) => match upstream {
+                UpstreamStatus::NotConfigured => ComparisonIssue::NoUpstream,
+                UpstreamStatus::Unavailable { .. } => ComparisonIssue::MissingUpstream,
+                UpstreamStatus::Deleted { .. } => ComparisonIssue::DeletedUpstream,
+                _ => ComparisonIssue::ReadFailed,
+            },
+            Some(SyncStatus::DetachedHead { .. }) => ComparisonIssue::Detached,
+            Some(SyncStatus::UnbornBranch { .. }) => ComparisonIssue::Unborn,
+            Some(SyncStatus::WorktreeUnavailable { .. }) => ComparisonIssue::Unavailable,
+            _ => ComparisonIssue::ReadFailed,
+        })
+    }
+
     /// Whether at least one sync snapshot has been loaded for this repository.
     pub fn has_status(&self) -> bool {
         self.snapshot.is_some()
@@ -1997,5 +2032,101 @@ mod auto_fetch_tests {
             Some(stale_sys),
             Some(&min_gap_rec)
         ));
+    }
+}
+
+#[cfg(test)]
+mod comparison_issue_tests {
+    use super::*;
+
+    #[test]
+    fn issue_comes_from_the_snapshot_not_translated_text() {
+        let worktree = WorktreeTarget {
+            id: WorktreeId::new(42).unwrap(),
+            root: "/sample".into(),
+            path_revision: 1,
+        };
+        let mut repo = RepoRow::test_stub(worktree.clone());
+        repo.loading = true;
+        assert_eq!(repo.comparison_issue(), None);
+        repo.loading = false;
+        let branch = |upstream| SyncStatus::Branch {
+            branch_ref: "refs/heads/example".into(),
+            head_oid: "ab".repeat(20),
+            upstream,
+        };
+        let config = UpstreamConfig {
+            remote: "origin".into(),
+            merge_ref: "refs/heads/example".into(),
+        };
+        for (status, expected) in [
+            (
+                branch(UpstreamStatus::NotConfigured),
+                ComparisonIssue::NoUpstream,
+            ),
+            (
+                branch(UpstreamStatus::Deleted {
+                    config: config.clone(),
+                    tracking_ref: None,
+                }),
+                ComparisonIssue::DeletedUpstream,
+            ),
+            (
+                branch(UpstreamStatus::Unavailable {
+                    config: config.clone(),
+                    tracking_ref: None,
+                }),
+                ComparisonIssue::MissingUpstream,
+            ),
+            (
+                SyncStatus::DetachedHead {
+                    head_oid: "cd".repeat(20),
+                },
+                ComparisonIssue::Detached,
+            ),
+            (
+                SyncStatus::UnbornBranch {
+                    branch_ref: "refs/heads/example".into(),
+                    upstream: None,
+                },
+                ComparisonIssue::Unborn,
+            ),
+            (
+                SyncStatus::WorktreeUnavailable {
+                    reason: "unavailable".into(),
+                },
+                ComparisonIssue::Unavailable,
+            ),
+            (
+                SyncStatus::ReadFailed {
+                    reason: "未设置上游".into(),
+                },
+                ComparisonIssue::ReadFailed,
+            ),
+        ] {
+            repo.snapshot = Some(SyncSnapshot {
+                worktree: worktree.clone(),
+                status,
+            });
+            repo.publish();
+            repo.issue = Some("same label".into());
+            assert_eq!(repo.comparison_issue(), Some(expected));
+        }
+        let resolved = branch(UpstreamStatus::Resolved {
+            config,
+            tracking_ref: "refs/remotes/origin/example".into(),
+            oid: "ef".repeat(20),
+            comparison: Ok(SyncCounts::from_left_right(1, 2)),
+        });
+        repo.snapshot = Some(SyncSnapshot {
+            worktree,
+            status: resolved.clone(),
+        });
+        repo.failure = Some((resolved, "offline".into()));
+        repo.publish();
+        assert_eq!(repo.comparison_issue(), Some(ComparisonIssue::FetchFailed));
+        repo.failure = None;
+        repo.publish();
+        assert_eq!(repo.comparison_issue(), None);
     }
 }

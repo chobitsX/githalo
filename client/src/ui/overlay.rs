@@ -16,10 +16,10 @@ use githalo::workspace::{
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, Bounds, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    MouseButton, PathPromptOptions, Pixels, Point, Role, ScrollHandle, SharedString, Size,
-    WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
-    anchored, div, point, prelude::*, px, rems, rgb, rgba, size,
+    AnimationExt, AnyElement, Bounds, BoxShadow, ClickEvent, Context, Entity, FocusHandle,
+    Focusable, FontWeight, MouseButton, PathPromptOptions, Pixels, Point, Role, ScrollHandle,
+    SharedString, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, anchored, div, point, prelude::*, px, rems, rgb, rgba, size,
 };
 
 use super::admin::{
@@ -60,6 +60,8 @@ pub(super) enum MenuKind {
     EditorTools,
     HistoryScope,
     WorkingDiffActions,
+    WorkingDiffView,
+    CommitDiffOptions(super::history::CommitTools),
     StashActions,
     ShelfActions,
     DiffText {
@@ -1425,7 +1427,12 @@ impl DesktopView {
                                     .border_color(rgb(theme().border_strong))
                                     .rounded(px(8.))
                                     .shadow(popup_shadow())
-                                    .children(items),
+                                    .children(items)
+                                    .with_animation(
+                                        "menu-enter",
+                                        gpui::Animation::new(Duration::from_millis(85)),
+                                        |menu, delta| menu.opacity(0.82 + 0.18 * delta),
+                                    ),
                             ),
                     )
                     .into_any_element()
@@ -1472,6 +1479,8 @@ impl DesktopView {
                 )
             })
             .collect(),
+            MenuKind::CommitDiffOptions(tools) => self.commit_diff_options(*tools, cx),
+            MenuKind::WorkingDiffView => self.working_view_options(cx),
             MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),
             MenuKind::StashActions => self.stash_operation_items(cx),
             MenuKind::ShelfActions => self.shelf_operation_items(cx),

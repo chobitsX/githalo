@@ -44,7 +44,7 @@ pub use repo_ops::{FileInspectData, RepoOpAction, RepoOpPreview, RepoOpsState};
 use runtime::Runtime;
 pub use shelves::{ShelfAction, ShelfState};
 pub use stashes::{StashAction, StashState};
-pub use status::{BatchFetchProgress, RepoRow};
+pub use status::{BatchFetchProgress, ComparisonIssue, RepoRow};
 
 /// 后台定时自动 Fetch 的运行参数（由桌面配置同步注入）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

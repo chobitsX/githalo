@@ -53,11 +53,17 @@ pub(super) struct BranchesPanelUi {
     worktree: Option<WorktreeTarget>,
 }
 
+// Budget for window chrome, sidebar controls, one group header and two rows.
+// Only clamp the rendered height, so growing the window restores the user split.
+fn drawer_height(viewport: Pixels, scale: f32, preferred: Pixels) -> Pixels {
+    let remaining = viewport - px(336. * scale);
+    preferred.min(remaining.max(px(86. * scale)))
+}
+
 impl BranchesPanelUi {
     pub(super) fn new(cx: &mut Context<DesktopView>) -> Self {
         let focus = cx.focus_handle();
-        let search = cx
-            .new(|cx| TextField::new(tr("分支或标签", "Branch or tag"), String::new(), false, cx));
+        let search = cx.new(|cx| TextField::search(tr("分支或标签", "Branch or tag"), cx));
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
             view.branches_ui
                 .scroll
@@ -991,13 +997,15 @@ impl DesktopView {
             cx,
         );
         // Reserve the titlebar, filters and at least two repository rows in a short window.
-        let max_height = (viewport_height - px(250. * self.ui_scale as f32 / 100.)).max(px(92.));
-        let current_h = self.branches_drawer_height.min(max_height);
+        let current_h = drawer_height(
+            viewport_height,
+            self.ui_scale as f32 / 100.,
+            self.branches_drawer_height,
+        );
 
         div()
             .h(current_h)
             .flex_shrink_0()
-            .min_h(px(92.))
             .flex()
             .flex_col()
             .bg(rgb(theme().rail_bg))
@@ -1138,7 +1146,6 @@ impl DesktopView {
             _ => None,
         };
         let selected_is_fav = fav_target.as_ref().is_some_and(|(_, fav)| *fav);
-        let filter_mode = self.branches_click_mode == BranchClickMode::Filter;
 
         let hdr_btn = |name: &'static str,
                        kind: Icon,
@@ -1290,34 +1297,6 @@ impl DesktopView {
             })
             .child(
                 hdr_btn(
-                    "branches-click-mode",
-                    Icon::Target,
-                    if filter_mode {
-                        tr(
-                            "当前：点击分支筛选日志（点击切换为定位提交）",
-                            "Mode: Filter Log by Branch (click to switch to Navigate)",
-                        )
-                    } else {
-                        tr(
-                            "当前：点击分支定位提交（点击切换为筛选日志）",
-                            "Mode: Navigate Log to Branch (click to switch to Filter)",
-                        )
-                    },
-                    true,
-                    filter_mode,
-                    None,
-                )
-                .on_click(cx.listener(|view, _, _, cx| {
-                    view.branches_click_mode = match view.branches_click_mode {
-                        BranchClickMode::Filter => BranchClickMode::Navigate,
-                        BranchClickMode::Navigate => BranchClickMode::Filter,
-                    };
-                    view.save_preferences();
-                    cx.notify();
-                })),
-            )
-            .child(
-                hdr_btn(
                     "branches-settings",
                     Icon::Settings,
                     tr(
@@ -1399,51 +1378,10 @@ impl DesktopView {
     ) -> Div {
         let has_query = !query_text.trim().is_empty();
         let search_bar = div()
-            .px(px(7.))
+            .px(px(6.))
             .py(px(4.))
-            .flex()
             .flex_shrink_0()
-            .items_center()
-            .border_b_1()
-            .border_color(rgb(theme().border))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(25.))
-                    .px(px(7.))
-                    .gap(px(5.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(6.))
-                    .bg(rgb(theme().card))
-                    .border_1()
-                    .border_color(rgb(theme().border))
-                    .child(icon(Icon::Search, theme().subtle))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(self.branches_ui.search.clone()),
-                    )
-                    .when(has_query, |bar| {
-                        bar.child(
-                            icon_button(
-                                "clear-branch-search",
-                                Icon::Close,
-                                tr("清除分支搜索", "Clear branch search"),
-                            )
-                            .size(px(17.))
-                            .on_click(cx.listener(
-                                |view, _, window, cx| {
-                                    view.branches_ui
-                                        .search
-                                        .update(cx, |field, cx| field.clear(window, cx));
-                                },
-                            )),
-                        )
-                    }),
-            );
+            .child(self.branches_ui.search.clone());
 
         let fav_banner = self.branches_only_favorites.then(|| {
             div()
@@ -3781,6 +3719,15 @@ mod tests {
     use std::fs;
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    fn short_windows_keep_repository_space_without_overwriting_preference() {
+        assert_eq!(drawer_height(px(519.), 1., px(236.)), px(183.));
+        assert_eq!(drawer_height(px(460.), 1., px(236.)), px(124.));
+        assert_eq!(drawer_height(px(810.), 1., px(236.)), px(236.));
+        assert_eq!(drawer_height(px(810.), 1., px(154.)), px(154.));
+        assert!(drawer_height(px(610.), 1.3, px(236.)) < px(180.));
+    }
 
     fn git(dir: &Path, args: &[&str]) {
         let output = Command::new("git")
