@@ -495,10 +495,22 @@ fn raw_refs_and_literal_paths_round_trip_through_git() {
     use std::os::unix::ffi::OsStringExt;
 
     let fixture = Fixture::new();
-    let remote = fixture.root.join("reftable-remote.git");
+    // Reftable permits non-UTF-8 refs even on filesystems that reject
+    // these names. Git 2.43 on Ubuntu can exercise the same assertions
+    // using its default files backend, before --ref-format was available.
+    let help = command(&fixture.root)
+        .args(["init", "-h"])
+        .output()
+        .unwrap();
+    let ref_format = [help.stdout, help.stderr]
+        .iter()
+        .any(|bytes| String::from_utf8_lossy(bytes).contains("--ref-format"))
+        .then_some("--ref-format=reftable");
+    let remote = fixture.root.join("raw-refs.git");
     git_output(
         command(&fixture.root)
-            .args(["init", "--quiet", "--bare", "--ref-format=reftable"])
+            .args(["init", "--quiet", "--bare"])
+            .args(ref_format)
             .arg(githalo::platform::git_path(&remote)),
     );
     git(
@@ -516,7 +528,8 @@ fn raw_refs_and_literal_paths_round_trip_through_git() {
     let repo = fixture.root.join("literal [space]\tpath\n");
     git_output(
         command(&fixture.root)
-            .args(["init", "--quiet", "--ref-format=reftable"])
+            .args(["init", "--quiet"])
+            .args(ref_format)
             .arg(githalo::platform::git_path(&repo)),
     );
     git(&repo, &["fetch", "--quiet", BUNDLE, "refs/heads/base"]);
