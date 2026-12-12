@@ -31,6 +31,8 @@ mod file_icons;
 mod file_viewer;
 mod graph;
 mod history;
+#[cfg(target_os = "linux")]
+mod linux_window;
 mod markdown_preview;
 mod nested;
 mod operations;
@@ -294,6 +296,8 @@ pub(super) enum FullscreenDiffSource {
 }
 
 pub struct DesktopView {
+    #[cfg(target_os = "linux")]
+    linux_window: linux_window::WindowFrame,
     workspace: Workspace,
     focus: FocusHandle,
     overlay_focus: FocusHandle,
@@ -577,22 +581,7 @@ impl DesktopView {
             let Some(view) = close_view.upgrade() else {
                 return true;
             };
-            view.update(cx, |view, cx| {
-                if !view.allow_window_close && view.fullscreen_diff.is_some() {
-                    view.exit_fullscreen_diff(window, cx);
-                    return false;
-                }
-                if !view.allow_window_close && view.file_viewer_ui.has_dirty_editors(cx) {
-                    view.open_confirmation(
-                        Dialog::UnsavedChanges(PendingDirtyAction::CloseWindow),
-                        window,
-                        cx,
-                    );
-                    return false;
-                }
-                view.destroy_popup_menu(cx);
-                true
-            })
+            view.update(cx, |view, cx| view.should_close_window(window, cx))
         });
         cx.observe_window_appearance(window, |view, window, cx| {
             let mode = theme_mode_from_appearance(window.appearance());
@@ -610,6 +599,8 @@ impl DesktopView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut view = Self {
+            #[cfg(target_os = "linux")]
+            linux_window: linux_window::WindowFrame::default(),
             workspace,
             focus,
             overlay_focus: cx.focus_handle(),
@@ -1624,40 +1615,68 @@ impl DesktopView {
             .into_any_element()
     }
 
-    pub(super) fn fullscreen_header_shell(&self, cx: &mut Context<Self>) -> Div {
-        div()
+    fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.allow_window_close && self.fullscreen_diff.is_some() {
+            self.exit_fullscreen_diff(window, cx);
+            return false;
+        }
+        if !self.allow_window_close && self.file_viewer_ui.has_dirty_editors(cx) {
+            self.open_confirmation(
+                Dialog::UnsavedChanges(PendingDirtyAction::CloseWindow),
+                window,
+                cx,
+            );
+            return false;
+        }
+        self.destroy_popup_menu(cx);
+        true
+    }
+
+    fn titlebar_shell(&self, _cx: &mut Context<Self>) -> Div {
+        let bar = div()
             .h(rems(toolbar::TITLEBAR_HEIGHT))
             .flex_shrink_0()
             .pl(px(toolbar::TITLEBAR_LEFT))
             .pr(px(toolbar::TITLEBAR_RIGHT))
             .flex()
             .items_center()
+            .bg(rgb(theme().chrome));
+        #[cfg(target_os = "linux")]
+        let bar = self.linux_window.titlebar(bar, _cx);
+        bar
+    }
+
+    pub(super) fn fullscreen_header_shell(&self, cx: &mut Context<Self>) -> Div {
+        self.titlebar_shell(cx)
             .gap(px(6.))
-            .bg(rgb(theme().chrome))
             .border_b_1()
             .border_color(rgb(theme().border))
             .child(self.fullscreen_back_button(cx))
             .child(vertical_rule())
     }
 
+    fn titlebar_drag_region(&self) -> Div {
+        let area = div().flex_1().h_full().min_w(px(24.));
+        #[cfg(target_os = "macos")]
+        let area = area.on_mouse_down(MouseButton::Left, |event, window, _| {
+            if event.click_count == 2 {
+                window.titlebar_double_click();
+            } else {
+                window.start_window_move();
+            }
+        });
+        #[cfg(target_os = "linux")]
+        let area = self.linux_window.drag_region(area);
+        area
+    }
+
     pub(super) fn fullscreen_drag_region(&self) -> Div {
-        div()
-            .flex_1()
-            .h_full()
+        self.titlebar_drag_region()
             .min_w(px(32.))
             .flex()
             .items_center()
             .gap(px(6.))
             .overflow_hidden()
-            .on_mouse_down(MouseButton::Left, |event, window, _| {
-                if cfg!(target_os = "macos") {
-                    if event.click_count == 2 {
-                        window.titlebar_double_click();
-                    } else {
-                        window.start_window_move();
-                    }
-                }
-            })
     }
 
     fn fullscreen_back_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -3082,7 +3101,7 @@ impl DesktopView {
         let repo_picker_open = self.toolbar_picker_open(PickerKind::Repositories);
         let more_open = self.toolbar_picker_open(PickerKind::Actions);
 
-        div()
+        self.titlebar_shell(cx)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, window, cx| {
@@ -3091,14 +3110,7 @@ impl DesktopView {
                     }
                 }),
             )
-            .h(rems(toolbar::TITLEBAR_HEIGHT))
-            .flex_shrink_0()
-            .pl(px(toolbar::TITLEBAR_LEFT))
-            .pr(px(toolbar::TITLEBAR_RIGHT))
-            .flex()
-            .items_center()
             .gap(px(7.))
-            .bg(rgb(theme().chrome))
             .when(
                 self.workspace.ready && self.workspace.repos.is_empty(),
                 |r| {
@@ -3207,18 +3219,7 @@ impl DesktopView {
             })
             .children(selected.map(|_| vertical_rule()))
             .children(branch)
-            .child(div().flex_1().h_full().min_w(px(24.)).on_mouse_down(
-                MouseButton::Left,
-                |event, window, _| {
-                    if cfg!(target_os = "macos") {
-                        if event.click_count == 2 {
-                            window.titlebar_double_click();
-                        } else {
-                            window.start_window_move();
-                        }
-                    }
-                },
-            ))
+            .child(self.titlebar_drag_region())
             .children(action_group)
             .child(
                 icon_button("more-actions", Icon::More, toolbar::more_actions_tooltip())
@@ -3737,6 +3738,8 @@ pub(super) fn abbreviate_home_path(raw: &str) -> String {
 
 impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "linux")]
+        self.linux_window.update(window, cx);
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);
@@ -3911,6 +3914,8 @@ impl Render for DesktopView {
             .attach_menu_actions(root, cx)
             .on_mouse_move(
                 cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
+                    #[cfg(target_os = "linux")]
+                    view.linux_window.handle_drag(event, window);
                     if let Some((origin, width)) = view.sidebar_drag {
                         view.sidebar_width = Some(width + event.position.x - origin);
                         cx.notify();
@@ -4028,6 +4033,8 @@ impl Render for DesktopView {
                 })
                 .child(self.status_bar(cx))
         };
+        #[cfg(target_os = "linux")]
+        let root = self.linux_window.with_resize_handles(root);
         root.children(self.render_overlay(window, cx))
     }
 }
