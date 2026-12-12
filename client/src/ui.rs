@@ -3780,6 +3780,11 @@ impl Render for DesktopView {
                     view.dismiss_search(&view.search, window, cx);
                 } else if view.dismiss_group_inspection(cx) {
                     view.focus.focus(window, cx);
+                } else if view.history_details.right_preview_visible.get()
+                    && view.workspace.selected_file.is_some()
+                {
+                    view.close_diff(cx);
+                    view.log_focus.focus(window, cx);
                 } else if view.compact_history_details
                     && !view.task_workspace_active
                     && view.workspace.active_project_file.is_none()
@@ -3931,6 +3936,8 @@ impl Render for DesktopView {
                         cx.notify();
                     } else if view.commit_details_right_drag.is_some() {
                         view.move_commit_details_split(event, window, cx);
+                    } else if view.history_details.preview.move_sash(event) {
+                        cx.notify();
                     } else if let Some((origin, start_w)) = view.file_viewer_ui.markdown_split_drag
                     {
                         let viewport = window.viewport_size().width;
@@ -3968,6 +3975,7 @@ impl Render for DesktopView {
                         view.save_preferences();
                     }
                     view.finish_commit_details_split(cx);
+                    view.history_details.preview.end_drag();
                     view.file_viewer_ui.markdown_split_drag = None;
                 }),
             )
@@ -3983,6 +3991,7 @@ impl Render for DesktopView {
                         view.save_preferences();
                     }
                     view.finish_commit_details_split(cx);
+                    view.history_details.preview.end_drag();
                     view.file_viewer_ui.markdown_split_drag = None;
                 }),
             );

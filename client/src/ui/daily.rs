@@ -24,7 +24,7 @@ use super::file_icons::{file_type_icon, folder_type_icon};
 use super::file_viewer::reveal_in_file_manager;
 use super::history::{
     DiffActionTone, DiffBlockActions, DiffBlockKind, DiffRulerMode, ParsedPatch,
-    SplitActionColumns, SplitDiffRow, attach_diff_selection_handlers,
+    SplitActionColumns, SplitDiffRow, UnifiedGutter, attach_diff_selection_handlers,
     attach_split_hscroll_handlers, diff_overview_ruler, split_column_header_with_center,
     split_horizontal_scrollbar_with_center,
 };
@@ -4898,6 +4898,7 @@ impl DesktopView {
                                         index,
                                         None,
                                         Some(&patch.patch.selection),
+                                        UnifiedGutter::Both,
                                     )
                                     .into_any_element()
                                 },
