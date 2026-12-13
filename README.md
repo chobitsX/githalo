@@ -102,7 +102,7 @@ Modern developers rarely work on a single repository. Between microservices, fro
 - **Native Desktop Craft (macOS & Windows), Quiet Updates & Adaptive UI Scaling**: Complete 7-group native macOS application menu bar, native outbound folder drag from sidebar repos into Terminal/Finder/editors, Windows x64 native desktop integration (`Ctrl+` shortcuts, `%LOCALAPPDATA%\githalo`, and portable ZIP with SHA-256 verified self-updates), **quiet hourly background update checks** surfaced via an unobtrusive bottom-right indicator and download progress pill, unobtrusive status-bar hover previews, native pointer cursors, and persisted adaptive UI scaling (`90%`–`130%` via `⌘=` / `⌘-` / `⌘0` or `Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
 - **100% Native Git CLI Execution**: Because GitHalo invokes your system `git` binary instead of reimplementing Git via `libgit2`, your existing SSH agents, GPG signing, `pre-commit` / `pre-push` hooks, `.gitconfig` `includeIf` rules, and credential helpers work out of the box.
 - **Explicit Confirmation Before Destructive or Remote Actions**: Commits, Pushes (clearly distinguishing fork push targets from pull upstreams), `--force-with-lease`, Hard Reset, and Abort dialogs always show the exact worktree, branch, target remote, and affected files before running.
-- **Bilingual Out of the Box**: Automatically follows your OS language (English / Simplified Chinese) and can be switched in Preferences or via `GITHALO_LANG=en|zh`.
+- **English and Simplified Chinese.** Follow the system language or switch in Preferences. Unsupported languages and missing translations fall back to English.
 
 ---
 
@@ -267,7 +267,7 @@ cargo run --release --manifest-path client/Cargo.toml --locked
 Useful runtime environment variables:
 
 ```bash
-# Override UI language ("en" or "zh")
+# Choose the language when Preferences is set to Follow System ("en" or "zh")
 GITHALO_LANG=en ./client/target/release/githalo
 
 # Override appearance theme ("light" or "dark"; defaults to OS appearance)

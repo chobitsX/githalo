@@ -137,7 +137,7 @@ fn first_retry_fetches_after_the_repository_reappears() {
             .unwrap()
             .issue
             .as_ref()
-            .is_some_and(|issue| issue.contains("不可访问"))
+            .is_some_and(|issue| issue.contains("Unable to access"))
     });
 
     rename_fixture_dir(&saved_git_dir, &git_dir).expect("restore the fixture Git directory");
@@ -209,7 +209,7 @@ fn failed_fetch_keeps_the_counts_and_time_from_the_verified_success() {
             && row
                 .issue
                 .as_ref()
-                .is_some_and(|issue| issue.contains("Fetch 失败"))
+                .is_some_and(|issue| issue.contains("Fetch failed"))
     });
     let failed = workspace.repo(id).unwrap();
     assert!(failed.historical);
@@ -233,7 +233,7 @@ fn failed_fetch_keeps_the_counts_and_time_from_the_verified_success() {
             && row
                 .issue
                 .as_ref()
-                .is_some_and(|issue| issue.contains("Fetch 失败"))
+                .is_some_and(|issue| issue.contains("Fetch failed"))
     });
     let failed = reopened.repo(id).unwrap();
     assert!(failed.historical);

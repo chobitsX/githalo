@@ -1,5 +1,7 @@
 //! 纯 Rust CommonMark / GFM 文档解析、目录大纲（TOC）提取、代码块高亮及仓内安全链接/图片路径校验。
 
+use crate::tr;
+use crate::tr_format;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -1216,12 +1218,12 @@ fn normalize_repo_relative(
             "" | "." => {}
             ".." => {
                 if stack.pop().is_none() {
-                    return Err("目标路径超出了当前仓库范围");
+                    return Err(tr!(MARKDOWN_TARGET_PATH_OUTSIDE_CURRENT_REPOSITORY));
                 }
             }
             part => {
                 if stack.is_empty() && part == ".git" {
-                    return Err("不允许直接访问 .git 内部目录");
+                    return Err(tr!(MARKDOWN_DIRECT_ACCESS_GIT_NOT_ALLOWED));
                 }
                 stack.push(part.to_owned());
             }
@@ -1243,7 +1245,7 @@ pub fn resolve_link_target(
 ) -> ResolvedLink {
     let trimmed = raw_url.trim();
     if trimmed.is_empty() {
-        return ResolvedLink::Unsupported("空链接目标".into());
+        return ResolvedLink::Unsupported(tr!(MARKDOWN_EMPTY_LINK_TARGET).into());
     }
 
     let lower = trimmed.to_ascii_lowercase();
@@ -1252,7 +1254,7 @@ pub fn resolve_link_target(
         return ResolvedLink::ExternalUrl(trimmed.to_owned());
     }
     if has_uri_scheme(trimmed) {
-        return ResolvedLink::Unsupported(format!("不支持打开该链接协议：{trimmed}"));
+        return ResolvedLink::Unsupported(tr_format!(MarkdownUnsupportedLinkScheme, trimmed));
     }
 
     if let Some(anchor) = trimmed.strip_prefix('#') {
@@ -1271,7 +1273,7 @@ pub fn resolve_link_target(
     };
 
     let Ok(root_real) = worktree_root.canonicalize() else {
-        return ResolvedLink::Unsupported("无法访问当前仓库根目录".into());
+        return ResolvedLink::Unsupported(tr!(MARKDOWN_CANNOT_ACCESS_REPOSITORY_ROOT).into());
     };
     let candidate = if relative.as_os_str().is_empty() {
         root_real.clone()
@@ -1279,20 +1281,27 @@ pub fn resolve_link_target(
         root_real.join(&relative)
     };
     let Ok(real) = candidate.canonicalize() else {
-        return ResolvedLink::Unsupported(format!("仓内目标不存在：{}", relative.display()));
+        return ResolvedLink::Unsupported(tr_format!(
+            MarkdownTargetNotFoundRepository,
+            relative = relative.display()
+        ));
     };
     if !real.starts_with(&root_real) {
-        return ResolvedLink::Unsupported("目标路径超出了当前仓库范围".into());
+        return ResolvedLink::Unsupported(
+            tr!(MARKDOWN_TARGET_PATH_OUTSIDE_CURRENT_REPOSITORY).into(),
+        );
     }
     let Ok(verified_rel) = real.strip_prefix(&root_real) else {
-        return ResolvedLink::Unsupported("目标路径超出了当前仓库范围".into());
+        return ResolvedLink::Unsupported(
+            tr!(MARKDOWN_TARGET_PATH_OUTSIDE_CURRENT_REPOSITORY).into(),
+        );
     };
     if verified_rel
         .components()
         .next()
         .is_some_and(|c| c.as_os_str() == ".git")
     {
-        return ResolvedLink::Unsupported("不允许直接访问 .git 内部目录".into());
+        return ResolvedLink::Unsupported(tr!(MARKDOWN_DIRECT_ACCESS_GIT_NOT_ALLOWED).into());
     }
 
     if real.is_dir() {
@@ -1303,7 +1312,10 @@ pub fn resolve_link_target(
             anchor,
         }
     } else {
-        ResolvedLink::Unsupported(format!("不支持打开该文件类型：{}", relative.display()))
+        ResolvedLink::Unsupported(tr_format!(
+            MarkdownUnsupportedFileType,
+            relative = relative.display()
+        ))
     }
 }
 

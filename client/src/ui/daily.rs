@@ -1,3 +1,6 @@
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -6,7 +9,6 @@ use std::sync::{Arc, Weak};
 
 use githalo::branch_ops::RemoteOperation;
 use githalo::diff_apply;
-use githalo::i18n::{is_zh, tr};
 use githalo::staging::{
     self, ChangeDiff, ChangeKind, ChangesSnapshot, CommitOptions, CommitScope, DiffSide, FileChange,
 };
@@ -40,35 +42,19 @@ fn working_unstaged_revert_tooltip(kind: DiffBlockKind) -> String {
     };
     match kind {
         DiffBlockKind::Modified => {
-            if is_zh() {
-                format!("还原此块修改到本地（按住 {mod_key} 追加暂存区内容）")
-            } else {
-                format!("Revert this block to Index (Hold {mod_key} to append)")
-            }
+            tr_format!(CommitRevertBlockIndexHoldAppend, mod_key)
         }
-        DiffBlockKind::Added => tr(
-            "移除此块新增内容（还原到暂存区）",
-            "Revert added lines to Index",
-        )
-        .to_owned(),
-        DiffBlockKind::Removed => tr(
-            "恢复此块已删除内容到本地",
-            "Restore deleted lines from Index",
-        )
-        .to_owned(),
+        DiffBlockKind::Added => tr!(COMMIT_REVERT_ADDED_LINES_INDEX).to_owned(),
+        DiffBlockKind::Removed => tr!(COMMIT_RESTORE_DELETED_LINES_INDEX).to_owned(),
     }
 }
 
 fn working_unstaged_stage_tooltip(_kind: DiffBlockKind) -> String {
-    tr("仅暂存此差异块", "Stage this diff block").to_owned()
+    tr!(COMMIT_STAGE_DIFF_BLOCK).to_owned()
 }
 
 fn working_staged_unstage_tooltip(_kind: DiffBlockKind) -> String {
-    tr(
-        "取消暂存此差异块（恢复暂存区至 HEAD）",
-        "Unstage this diff block (restore Index to HEAD)",
-    )
-    .to_owned()
+    tr!(COMMIT_UNSTAGE_DIFF_BLOCK_RESTORE_INDEX_HEAD).to_owned()
 }
 
 fn working_empty_tooltip(_kind: DiffBlockKind) -> String {
@@ -107,10 +93,10 @@ impl CommitGroupKind {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Changes => tr("更改", "Changes"),
-            Self::Unversioned => tr("未跟踪文件", "Unversioned Files"),
-            Self::Staged => tr("已暂存", "Staged"),
-            Self::Unstaged => tr("未暂存", "Unstaged"),
+            Self::Changes => tr!(COMMIT_CHANGES),
+            Self::Unversioned => tr!(COMMIT_UNVERSIONED_FILES),
+            Self::Staged => tr!(COMMON_STAGED),
+            Self::Unstaged => tr!(COMMON_UNSTAGED),
         }
     }
 }
@@ -130,12 +116,12 @@ struct CommitTreeStats {
 
 fn commit_button_label(amend: bool, staged: bool, count: usize) -> String {
     if amend {
-        return tr("修改上次提交", "Amend Commit").to_owned();
+        return tr!(COMMIT_AMEND_COMMIT).to_owned();
     }
     let scope = if staged {
-        tr("提交已暂存内容", "Commit Staged")
+        tr!(COMMIT_STAGED)
     } else {
-        tr("提交勾选文件", "Commit Checked")
+        tr!(COMMIT_CHECKED)
     };
     if count == 0 {
         scope.to_owned()
@@ -145,10 +131,7 @@ fn commit_button_label(amend: bool, staged: bool, count: usize) -> String {
 }
 
 pub(super) fn skipped_checks_notice() -> Div {
-    let label = tr(
-        "将跳过 pre-commit 和 commit-msg 检查",
-        "Skipping pre-commit and commit-msg checks",
-    );
+    let label = tr!(COMMIT_SKIPPING_PRE_COMMIT_COMMIT_MSG_CHECKS);
     div()
         .flex()
         .items_center()
@@ -173,20 +156,11 @@ pub(super) fn skipped_checks_notice() -> Div {
 fn hunk_scope_hint(side: DiffSide, staged: bool, inclusion: Option<PathInclusion>) -> &'static str {
     match (staged, inclusion, side) {
         (false, Some(PathInclusion::IncludeAll), _) => {
-            tr("本次提交包含整个文件", "The whole file is included")
+            tr!(COMMIT_WHOLE_FILE_INCLUDED)
         }
-        (false, Some(PathInclusion::Exclude), _) => tr(
-            "此文件未勾选，本次不提交",
-            "File unchecked, excluded from commit",
-        ),
-        (_, _, DiffSide::Unstaged) => tr(
-            "所选块尚未暂存，本次不提交",
-            "Selected hunks are unstaged and excluded",
-        ),
-        (_, _, DiffSide::Staged) => tr(
-            "本次提交包含全部已暂存块",
-            "All staged hunks in this file are included",
-        ),
+        (false, Some(PathInclusion::Exclude), _) => tr!(COMMIT_FILE_UNCHECKED_EXCLUDED_COMMIT),
+        (_, _, DiffSide::Unstaged) => tr!(COMMIT_SELECTED_HUNKS_ARE_UNSTAGED_EXCLUDED),
+        (_, _, DiffSide::Staged) => tr!(COMMIT_ALL_STAGED_HUNKS_FILE_ARE_INCLUDED),
     }
 }
 
@@ -835,12 +809,9 @@ impl DesktopView {
                     .flex_1()
                     .child(icon_sized(Icon::Compare, t.warning, 13.))
                     .child(
-                        elide(tr(
-                            "已开启「忽略空白」，当前仅支持整文件暂存 / 取消暂存（按块与按行操作已禁用）",
-                            "Ignore whitespace is active — only whole-file stage/unstage is available (hunk & line actions are disabled)",
-                        ))
-                        .text_size(px(11.5))
-                        .text_color(rgb(t.text)),
+                        elide(tr!(COMMIT_IGNORE_WHITESPACE_ACTIVE_ONLY_WHOLE_FILE_STAGE))
+                            .text_size(px(11.5))
+                            .text_color(rgb(t.text)),
                     ),
             )
             .child(
@@ -850,7 +821,7 @@ impl DesktopView {
                     } else {
                         "working-disable-ignore-ws"
                     },
-                    tr("关闭忽略空白", "Show whitespace diffs"),
+                    tr!(COMMIT_SHOW_WHITESPACE_DIFFS),
                     false,
                     true,
                 )
@@ -893,28 +864,6 @@ impl DesktopView {
 
     pub(super) fn dispatch_daily(&mut self, action: DailyAction, cx: &mut Context<Self>) {
         self.dispatch(Action::Daily(action), cx);
-    }
-
-    pub(super) fn refresh_daily_placeholders(&mut self, cx: &mut Context<Self>) {
-        let placeholder = tr(
-            concat!(
-                "提交说明（",
-                primary_key!(),
-                "Enter 提交，",
-                primary_key!(shift),
-                "Enter 提交并推送）"
-            ),
-            concat!(
-                "Commit message (",
-                primary_key!(),
-                "Enter commit, ",
-                primary_key!(shift),
-                "Enter commit & push)"
-            ),
-        );
-        for draft in self.daily_ui.drafts.values() {
-            draft.update(cx, |field, cx| field.set_placeholder(placeholder, cx));
-        }
     }
 
     pub(super) fn sync_daily_view(&mut self, cx: &mut Context<Self>) {
@@ -1033,25 +982,7 @@ impl DesktopView {
                 .entry(draft_key(worktree))
                 .or_insert_with(|| {
                     let draft = cx.new(|cx| {
-                        let mut field = TextField::multiline(
-                            tr(
-                                concat!(
-                                    "提交说明（",
-                                    primary_key!(),
-                                    "Enter 提交，",
-                                    primary_key!(shift),
-                                    "Enter 提交并推送）"
-                                ),
-                                concat!(
-                                    "Commit message (",
-                                    primary_key!(),
-                                    "Enter commit, ",
-                                    primary_key!(shift),
-                                    "Enter commit & push)"
-                                ),
-                            ),
-                            cx,
-                        );
+                        let mut field = TextField::multiline(msg::COMMIT_MESSAGE_PLACEHOLDER, cx);
                         field.set_height(Some(draft_height), cx);
                         field
                     });
@@ -1421,15 +1352,9 @@ impl DesktopView {
                 let (scope, scope_summary) = if self.commit_staging_view {
                     let n = snapshot.staged.len();
                     let summary = if n == 0 {
-                        tr(
-                            "无新增已暂存文件（仅修改最近一次提交说明）",
-                            "No staged files (edit last commit message only)",
-                        )
-                        .to_owned()
-                    } else if is_zh() {
-                        format!("已暂存的 {n} 个文件")
+                        tr!(COMMIT_NO_STAGED_FILES_EDIT_LAST_COMMIT_MESSAGE_ONLY).to_owned()
                     } else {
-                        format!("{n} staged file(s)")
+                        tr_format!(CommitStagedFile, n)
                     };
                     (CommitScope::AllStaged, summary)
                 } else {
@@ -1437,26 +1362,14 @@ impl DesktopView {
                         self.collect_checked_commit_scope(&snapshot);
                     let total = include_full.len() + include_staged_only.len();
                     let summary = if total == 0 {
-                        tr(
-                            "无新增文件（仅修改最近一次提交说明）",
-                            "No additional files (edit last commit message only)",
-                        )
-                        .to_owned()
+                        tr!(COMMIT_NO_ADDITIONAL_FILES_EDIT_LAST_COMMIT_MESSAGE_ONLY).to_owned()
                     } else if include_staged_only.is_empty() {
-                        if is_zh() {
-                            format!("已勾选的 {total} 个文件")
-                        } else {
-                            format!("{total} checked file(s)")
-                        }
-                    } else if is_zh() {
-                        format!(
-                            "已勾选的 {total} 个文件（含 {} 个部分暂存）",
-                            include_staged_only.len()
-                        )
+                        tr_format!(CommitCheckedFile, total)
                     } else {
-                        format!(
-                            "{total} checked file(s) ({} partial)",
-                            include_staged_only.len()
+                        tr_format!(
+                            CommitCheckedFilePartial,
+                            total,
+                            count = include_staged_only.len()
                         )
                     };
                     (
@@ -1600,29 +1513,16 @@ impl DesktopView {
                 let checked_n = stats.checked_non_conflicted_count;
                 if checked_n > 0 {
                     let tip = if self.commit_staging_view {
-                        if is_zh() {
-                            format!("回滚已暂存的 {checked_n} 个文件改动…")
-                        } else if checked_n == 1 {
-                            "Rollback 1 staged file…".to_owned()
-                        } else {
-                            format!("Rollback {checked_n} staged files…")
-                        }
-                    } else if is_zh() {
-                        format!("回滚已勾选的 {checked_n} 个文件改动…")
-                    } else if checked_n == 1 {
-                        "Rollback 1 checked file…".to_owned()
+                        tr_format!(CommitRollbackStagedFiles, checked_n)
                     } else {
-                        format!("Rollback {checked_n} checked files…")
+                        tr_format!(CommitRollbackCheckedFiles, checked_n)
                     };
                     return (true, tip);
                 }
                 if let Some((_, file)) = selected_file_ref
                     && !matches!(file.kind, ChangeKind::Conflicted(_))
                 {
-                    return (
-                        true,
-                        tr("回滚选中文件改动…", "Rollback selected file…").to_owned(),
-                    );
+                    return (true, tr!(COMMIT_ROLLBACK_SELECTED_FILE_ACTION).to_owned());
                 }
                 let tracked_n = snap
                     .unstaged
@@ -1632,13 +1532,7 @@ impl DesktopView {
                     })
                     .count();
                 if tracked_n > 0 {
-                    let tip = if is_zh() {
-                        format!("回滚全部 {tracked_n} 个未暂存修改…")
-                    } else if tracked_n == 1 {
-                        "Rollback 1 modified file…".to_owned()
-                    } else {
-                        format!("Rollback all {tracked_n} modified files…")
-                    };
+                    let tip = tr_format!(CommitRollbackAllModifiedFiles, tracked_n);
                     return (true, tip);
                 }
                 let untracked_n = snap
@@ -1647,18 +1541,12 @@ impl DesktopView {
                     .filter(|f| matches!(f.kind, ChangeKind::Untracked))
                     .count();
                 if untracked_n > 0 {
-                    let tip = if is_zh() {
-                        format!("删除全部 {untracked_n} 个未跟踪文件…")
-                    } else if untracked_n == 1 {
-                        "Delete 1 untracked file…".to_owned()
-                    } else {
-                        format!("Delete all {untracked_n} untracked files…")
-                    };
+                    let tip = tr_format!(CommitDeleteAllUntrackedFiles, untracked_n);
                     return (true, tip);
                 }
-                (false, tr("回滚选中文件改动", "Rollback changes").to_owned())
+                (false, tr!(COMMIT_ROLLBACK_CHANGES).to_owned())
             })
-            .unwrap_or_else(|| (false, tr("回滚选中文件改动", "Rollback changes").to_owned()));
+            .unwrap_or_else(|| (false, tr!(COMMIT_ROLLBACK_CHANGES).to_owned()));
         let can_rollback = self.daily_can_write() && has_rollback_targets;
         let can_shelve = self.daily_can_write()
             && state
@@ -1684,7 +1572,7 @@ impl DesktopView {
                 icon_button(
                     "reload-working-changes",
                     Icon::Reload,
-                    tr("刷新工作区变更", "Refresh working changes"),
+                    tr!(COMMIT_REFRESH_WORKING_CHANGES),
                 )
                 .size(px(24.))
                 .on_click(
@@ -1709,7 +1597,7 @@ impl DesktopView {
                 icon_button(
                     "commit-toolbar-diff",
                     Icon::Compare,
-                    tr("查看选中文件 Diff", "Show Diff for selected file"),
+                    tr!(COMMIT_SHOW_DIFF_SELECTED_FILE),
                 )
                 .size(px(24.))
                 .when(!has_selected_file, |b| b.opacity(0.35))
@@ -1725,10 +1613,7 @@ impl DesktopView {
                 icon_button(
                     "commit-toolbar-shelve",
                     Icon::Shelve,
-                    tr(
-                        "搁置已勾选/选中改动到 Shelf",
-                        "Shelve checked/selected changes",
-                    ),
+                    tr!(COMMIT_SHELVE_CHECKED_SELECTED_CHANGES),
                 )
                 .size(px(24.))
                 .when(!can_shelve, |b| b.opacity(0.35))
@@ -1745,7 +1630,7 @@ impl DesktopView {
                 icon_button(
                     "commit-toolbar-view-options",
                     Icon::Eye,
-                    tr("变更视图选项", "Commit view options"),
+                    tr!(COMMIT_VIEW_OPTIONS),
                 )
                 .size(px(24.))
                 .on_mouse_down(
@@ -1767,7 +1652,7 @@ impl DesktopView {
                 icon_button(
                     "commit-toolbar-expand-all",
                     Icon::ExpandAll,
-                    tr("全部展开", "Expand All"),
+                    tr!(COMMIT_EXPAND_ALL),
                 )
                 .size(px(24.))
                 .when(!has_changes, |b| b.opacity(0.35))
@@ -1784,7 +1669,7 @@ impl DesktopView {
                 icon_button(
                     "commit-toolbar-collapse-all",
                     Icon::CollapseAll,
-                    tr("全部折叠目录", "Collapse All Directories"),
+                    tr!(COMMIT_COLLAPSE_ALL_DIRECTORIES),
                 )
                 .size(px(24.))
                 .when(!has_changes, |b| b.opacity(0.35))
@@ -1809,18 +1694,16 @@ impl DesktopView {
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(theme().subtle))
-                        .child(tr("读取中…", "Loading…")),
+                        .child(tr!(COMMIT_LOADING_ACTION)),
                 )
             });
 
         let changes = match &state.changes {
             Some(snapshot) => self.working_files(snapshot, cx),
             None if state.changes_loading => {
-                empty(tr("正在读取工作区变更…", "Loading working changes…")).into_any_element()
+                empty(tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION)).into_any_element()
             }
-            None => {
-                empty(tr("暂未读取到工作区变更", "No working changes loaded")).into_any_element()
-            }
+            None => empty(tr!(COMMIT_NO_WORKING_CHANGES_LOADED)).into_any_element(),
         };
 
         div()
@@ -1837,25 +1720,21 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(tr("变更文件", "Changed files"))
+                    .child(tr!(COMMON_CHANGED_FILES))
                     .child(
                         text_button(
                             "commit-group-mode",
                             if self.commit_staging_view {
-                                tr("按暂存状态", "By stage")
+                                tr!(COMMIT_STAGE)
                             } else {
-                                tr("合并列表", "Combined list")
+                                tr!(COMMIT_COMBINED_LIST)
                             },
                             false,
                         )
                         .h(px(22.))
                         .text_size(px(11.))
                         .tooltip(tooltip(
-                            tr(
-                                "切换已暂存／未暂存与合并列表",
-                                "Switch between staged/unstaged and the combined list",
-                            )
-                            .to_owned(),
+                            tr!(COMMIT_SWITCH_BETWEEN_STAGED_UNSTAGED_COMBINED_LIST).to_owned(),
                         ))
                         .on_click(cx.listener(|v, _, _, cx| {
                             v.commit_staging_view = !v.commit_staging_view;
@@ -1914,33 +1793,22 @@ impl DesktopView {
             .as_ref()
             .map_or(0, |s| self.cached_commit_tree(s).1.checked_count);
         let scope = if self.commit_staging_view {
-            if is_zh() {
-                format!("已暂存 {count} 个文件")
-            } else {
-                format!("{count} staged")
-            }
-        } else if is_zh() {
-            format!("已勾选 {count} 个文件")
+            tr_format!(CommitStagedCount, count)
         } else {
-            format!("{count} checked")
+            tr_format!(CommitCheckedCount, count)
         };
         let pane = div().flex().flex_col().flex_1().min_h_0().min_w_0();
         if compact && self.daily_ui.compact_composer_open {
             return pane
-                .child(
-                    workspace_header(tr("撰写提交", "Compose commit"), scope).child(
-                        text_button(
-                            "back-to-working-diff",
-                            tr("返回 Diff", "Back to diff"),
-                            false,
-                        )
-                        .on_click(cx.listener(|v, _, w, cx| {
+                .child(workspace_header(tr!(COMMIT_COMPOSE_COMMIT), scope).child(
+                    text_button("back-to-working-diff", tr!(COMMIT_BACK_DIFF), false).on_click(
+                        cx.listener(|v, _, w, cx| {
                             v.daily_ui.compact_composer_open = false;
                             v.focus.focus(w, cx);
                             cx.notify();
-                        })),
+                        }),
                     ),
-                )
+                ))
                 .child(
                     div()
                         .id("compact-compose-scroll")
@@ -1974,7 +1842,7 @@ impl DesktopView {
                             .text_color(rgb(theme().muted))
                     })
                     .child(
-                        text_button("compose-commit", tr("写提交说明…", "Compose commit…"), true)
+                        text_button("compose-commit", tr!(COMMIT_COMPOSE_COMMIT_ACTION), true)
                             .on_click(cx.listener(|v, _, w, cx| v.focus_commit_message(w, cx))),
                     ),
             )
@@ -2026,73 +1894,41 @@ impl DesktopView {
         let commit_btn_label = commit_button_label(amend, self.commit_staging_view, target_count);
         let scope_hint = self.selected_hunk_hint();
         let status = if state.changes_loading {
-            tr("正在读取变更…", "Reading changes…").to_owned()
+            tr!(COMMIT_READING_CHANGES_ACTION).to_owned()
         } else if !self.daily_can_write() || self.has_ongoing_operation() {
-            tr(
-                "等待当前仓库操作完成",
-                "Waiting for the current repository operation",
-            )
-            .to_owned()
+            tr!(COMMIT_WAITING_CURRENT_REPOSITORY_OPERATION).to_owned()
         } else if !no_conflicts {
-            tr(
-                "先解决冲突，再提交更改",
-                "Resolve conflicts before committing",
-            )
-            .to_owned()
+            tr!(COMMIT_RESOLVE_CONFLICTS_BEFORE_COMMITTING).to_owned()
         } else if let Some(hint) = scope_hint {
             if !self.draft_ready(cx) {
-                format!("{} · {}", hint, tr("请填写提交说明", "Enter a message"))
+                format!("{} · {}", hint, tr!(COMMIT_ENTER_MESSAGE))
             } else {
                 hint.to_owned()
             }
         } else if target_count == 0 && !amend {
             if self.commit_staging_view {
-                tr(
-                    "先暂存要提交的文件或变更块",
-                    "Stage a file or hunk to commit",
-                )
-                .to_owned()
+                tr!(COMMIT_STAGE_FILE_OR_HUNK_COMMIT).to_owned()
             } else {
-                tr("请勾选要提交的文件", "Check files to commit").to_owned()
+                tr!(COMMIT_CHECK_FILES_COMMIT).to_owned()
             }
         } else if !self.draft_ready(cx) {
-            tr("请填写提交说明", "Enter a commit message").to_owned()
+            tr!(COMMIT_ENTER_COMMIT_MESSAGE).to_owned()
         } else if amend {
             if target_count > 0 {
                 if self.commit_staging_view {
-                    if is_zh() {
-                        format!("将合并 {target_count} 个已暂存文件到上次提交")
-                    } else {
-                        format!("Will amend with {target_count} staged file(s)")
-                    }
-                } else if is_zh() {
-                    format!("将合并 {target_count} 个已勾选文件到上次提交")
+                    tr_format!(CommitWillAmendStagedFile, target_count)
                 } else {
-                    format!("Will amend with {target_count} checked file(s)")
+                    tr_format!(CommitWillAmendCheckedFile, target_count)
                 }
             } else {
-                tr(
-                    "将仅修改最近一次提交的说明",
-                    "Will update the last commit message only",
-                )
-                .to_owned()
+                tr!(COMMIT_WILL_UPDATE_LAST_COMMIT_MESSAGE_ONLY).to_owned()
             }
         } else if self.commit_staging_view {
-            if is_zh() {
-                format!("已暂存 {target_count} 个文件")
-            } else {
-                format!("{target_count} staged")
-            }
+            tr_format!(CommitStagedTargetCount, target_count)
         } else if partial_count > 0 {
-            if is_zh() {
-                format!("已勾选 {target_count} 个文件（含 {partial_count} 个部分暂存）")
-            } else {
-                format!("{target_count} checked ({partial_count} partial)")
-            }
-        } else if is_zh() {
-            format!("已勾选 {target_count} 个文件")
+            tr_format!(CommitCheckedPartial, target_count, partial_count)
         } else {
-            format!("{target_count} checked")
+            tr_format!(CommitCheckedTargetCount, target_count)
         };
         // Resizable horizontal splitter between change tree and commit message box
         let splitter = div()
@@ -2151,14 +1987,14 @@ impl DesktopView {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr("提交说明", "Commit message")),
+                            .child(tr!(COMMON_COMMIT_MESSAGE)),
                     )
                     .child(div().flex_1())
                     .child(
                         div()
                             .id("toggle-amend")
                             .role(Role::CheckBox)
-                            .aria_label(tr("Amend 修改最近提交", "Amend last commit"))
+                            .aria_label(tr!(COMMIT_AMEND_LAST_COMMIT))
                             .aria_toggled(if amend { Toggled::True } else { Toggled::False })
                             .tab_index(0)
                             .flex()
@@ -2190,7 +2026,7 @@ impl DesktopView {
                                     }))
                             })
                             .child(check_indicator(amend && has_head))
-                            .child(tr("修改上次提交", "Amend last commit"))
+                            .child(tr!(COMMIT_AMEND_LAST_COMMIT_COMMIT))
                             .when(amend, |row| {
                                 row.when_some(head_oid.as_deref(), |r, oid| {
                                     let short = oid.get(..7).unwrap_or(oid).to_owned();
@@ -2227,7 +2063,7 @@ impl DesktopView {
                         icon_button(
                             "commit-message-history",
                             Icon::HistoryClock,
-                            tr("历史提交说明", "Commit message history"),
+                            tr!(COMMIT_MESSAGE_HISTORY),
                         )
                         .size(px(22.))
                         .on_mouse_down(
@@ -2266,19 +2102,15 @@ impl DesktopView {
             .when(self.commit_no_verify, |composer| {
                 composer.child(
                     skipped_checks_notice().child(
-                        text_button(
-                            "restore-commit-checks",
-                            tr("恢复检查", "Enable checks"),
-                            false,
-                        )
-                        .h(px(20.))
-                        .px(px(6.))
-                        .text_size(px(11.))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.commit_no_verify = false;
-                            view.save_preferences();
-                            cx.notify();
-                        })),
+                        text_button("restore-commit-checks", tr!(COMMIT_ENABLE_CHECKS), false)
+                            .h(px(20.))
+                            .px(px(6.))
+                            .text_size(px(11.))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.commit_no_verify = false;
+                                view.save_preferences();
+                                cx.notify();
+                            })),
                     ),
                 )
             })
@@ -2315,7 +2147,7 @@ impl DesktopView {
                         icon_button(
                             "commit-options-gear",
                             Icon::More,
-                            tr("更多提交操作与选项", "More commit actions and options"),
+                            tr!(COMMIT_MORE_COMMIT_ACTIONS_OPTIONS),
                         )
                         .size(px(26.))
                         .when(
@@ -2493,15 +2325,14 @@ impl DesktopView {
     fn working_files(&self, snapshot: &Arc<ChangesSnapshot>, cx: &mut Context<Self>) -> AnyElement {
         let (rows, _) = self.cached_commit_tree(snapshot);
         if rows.is_empty() {
-            return empty(tr("工作区干净，暂无本地变更", "Working tree is clean"))
-                .into_any_element();
+            return empty(tr!(COMMIT_WORKING_TREE_CLEAN)).into_any_element();
         }
         let count = rows.len();
         let snapshot = snapshot.clone();
         div()
             .id("commit-changes")
             .role(Role::Tree)
-            .aria_label(tr("工作区变更文件树", "Working changes tree"))
+            .aria_label(tr!(COMMIT_WORKING_CHANGES_TREE))
             .flex_1()
             .min_h_0()
             .child(
@@ -2654,9 +2485,9 @@ impl DesktopView {
             .child(div().flex_1())
             .when(show_stage_btn, |row| {
                 let tip = if is_stage {
-                    tr("全部暂存", "Stage All")
+                    tr!(COMMIT_STAGE_ALL)
                 } else {
-                    tr("全部取消暂存", "Unstage All")
+                    tr!(COMMIT_UNSTAGE_ALL)
                 };
                 row.child(
                     stage_action_button(("commit-group-stage-btn", row_idx), is_stage, tip)
@@ -2779,9 +2610,9 @@ impl DesktopView {
             )
             .when(show_stage_btn, |row| {
                 let tip = if is_stage {
-                    tr("暂存此目录", "Stage directory")
+                    tr!(COMMIT_STAGE_DIRECTORY)
                 } else {
-                    tr("取消暂存此目录", "Unstage directory")
+                    tr!(COMMIT_UNSTAGE_DIRECTORY)
                 };
                 row.child(
                     stage_action_button(("commit-dir-stage-btn", row_idx), is_stage, tip).on_click(
@@ -2925,7 +2756,7 @@ impl DesktopView {
                         .tab_index(0)
                         .aria_label(format!(
                             "{} {}",
-                            tr("勾选加入本次提交", "Include in commit"),
+                            tr!(COMMIT_INCLUDE_COMMIT),
                             path_chk.display()
                         ))
                         .aria_toggled(match state {
@@ -2986,9 +2817,9 @@ impl DesktopView {
                 } else {
                     let is_stage = entry.staged.is_none();
                     let tip = if is_stage {
-                        tr("暂存此文件", "Stage file")
+                        tr!(COMMIT_STAGE_FILE)
                     } else {
-                        tr("取消暂存此文件", "Unstage file")
+                        tr!(COMMIT_UNSTAGE_FILE)
                     };
                     let snap_btn = snapshot.clone();
                     let path_btn = file_path.clone();
@@ -3075,9 +2906,9 @@ impl DesktopView {
                         let p = path.clone();
                         let st = *check_state;
                         let label = if st == CheckState::Checked {
-                            tr("取消勾选（本次不提交）", "Exclude from Commit")
+                            tr!(COMMIT_EXCLUDE_COMMIT)
                         } else {
-                            tr("勾选加入本次提交", "Include in Commit")
+                            tr!(COMMIT_INCLUDE_COMMIT_COMMIT)
                         };
                         items.push(menu_item(
                             "wc-toggle-check",
@@ -3095,7 +2926,7 @@ impl DesktopView {
                         let p = path.clone();
                         items.push(menu_item(
                             "wc-stage",
-                            tr("暂存到 Git 暂存区 (git add)", "Stage to Git Index"),
+                            tr!(COMMIT_STAGE_GIT_INDEX),
                             None,
                             cx,
                             move |view, _, window, cx| {
@@ -3109,7 +2940,7 @@ impl DesktopView {
                         let p = path.clone();
                         items.push(menu_item(
                             "wc-unstage",
-                            tr("从 Git 暂存区移出 (Unstage)", "Unstage from Git Index"),
+                            tr!(COMMIT_UNSTAGE_GIT_INDEX),
                             None,
                             cx,
                             move |view, _, window, cx| {
@@ -3124,7 +2955,7 @@ impl DesktopView {
                         let p = path.clone();
                         items.push(menu_item(
                             "wc-stage",
-                            tr("暂存此文件", "Stage File"),
+                            tr!(COMMIT_STAGE_FILE_COMMIT),
                             None,
                             cx,
                             move |view, _, window, cx| {
@@ -3138,7 +2969,7 @@ impl DesktopView {
                         let p = path.clone();
                         items.push(menu_item(
                             "wc-unstage",
-                            tr("取消暂存", "Unstage File"),
+                            tr!(COMMIT_UNSTAGE_FILE_COMMIT),
                             None,
                             cx,
                             move |view, _, window, cx| {
@@ -3156,7 +2987,7 @@ impl DesktopView {
                     let open_side = *side;
                     items.push(menu_item(
                         "wc-diff",
-                        tr("查看 Diff", "Show Diff"),
+                        tr!(COMMIT_SHOW_DIFF),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -3177,7 +3008,7 @@ impl DesktopView {
                     let p = path.clone();
                     items.push(menu_item(
                         "wc-edit",
-                        tr("在内置编辑器中打开", "Open in Editor"),
+                        tr!(COMMIT_OPEN_EDITOR),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -3194,7 +3025,7 @@ impl DesktopView {
                     let rb_file = file.clone();
                     items.push(menu_item(
                         "wc-rollback",
-                        tr("回滚本地改动…", "Rollback…"),
+                        tr!(COMMIT_ROLLBACK_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -3212,7 +3043,7 @@ impl DesktopView {
                     let p = path.clone();
                     items.push(menu_item(
                         "wc-shelve",
-                        tr("搁置到 Shelf…", "Shelve File…"),
+                        tr!(COMMIT_SHELVE_FILE_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -3228,7 +3059,7 @@ impl DesktopView {
                     items.push(menu_rule());
                     items.push(menu_item(
                         "wc-gitignore",
-                        tr("添加到 .gitignore", "Add to .gitignore"),
+                        tr!(COMMIT_ADD_GITIGNORE),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -3244,7 +3075,7 @@ impl DesktopView {
                     ));
                     items.push(menu_item(
                         "wc-delete-untracked",
-                        tr("从磁盘删除未跟踪文件…", "Delete from Disk…"),
+                        tr!(COMMIT_DELETE_DISK_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -3264,7 +3095,7 @@ impl DesktopView {
                 items.push(menu_rule());
                 items.push(menu_item(
                     "wc-copy-rel",
-                    tr("复制相对路径", "Copy Relative Path"),
+                    tr!(COMMON_COPY_RELATIVE_PATH),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -3274,7 +3105,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "wc-copy-abs",
-                    tr("复制绝对路径", "Copy Absolute Path"),
+                    tr!(COMMON_COPY_ABSOLUTE_PATH),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -3285,9 +3116,9 @@ impl DesktopView {
                 items.push(menu_item(
                     "wc-reveal",
                     if cfg!(target_os = "macos") {
-                        tr("在 Finder 中显示", "Reveal in Finder")
+                        tr!(COMMON_REVEAL_FINDER)
                     } else {
-                        tr("在文件管理器中显示", "Reveal in File Manager")
+                        tr!(COMMON_REVEAL_FILE_MANAGER)
                     },
                     None,
                     cx,
@@ -3320,7 +3151,7 @@ impl DesktopView {
                         let st = *state;
                         items.push(menu_item(
                             "wcg-include-all",
-                            tr("全部勾选加入本次提交", "Include All in Commit"),
+                            tr!(COMMIT_INCLUDE_ALL_COMMIT),
                             Some(title.clone()),
                             cx,
                             move |view, _, window, cx| {
@@ -3334,7 +3165,7 @@ impl DesktopView {
                         let ps = paths.clone();
                         items.push(menu_item(
                             "wcg-exclude-all",
-                            tr("全部取消勾选", "Exclude All from Commit"),
+                            tr!(COMMIT_EXCLUDE_ALL_COMMIT),
                             Some(title.clone()),
                             cx,
                             move |view, _, window, cx| {
@@ -3348,7 +3179,7 @@ impl DesktopView {
                         let ps = paths.clone();
                         items.push(menu_item(
                             "wcg-stage-all",
-                            tr("全部暂存到 Git 暂存区", "Stage All to Git Index"),
+                            tr!(COMMIT_STAGE_ALL_GIT_INDEX),
                             Some(title.clone()),
                             cx,
                             move |view, _, window, cx| {
@@ -3362,7 +3193,7 @@ impl DesktopView {
                         let ps = paths.clone();
                         items.push(menu_item(
                             "wcg-unstage-all",
-                            tr("全部从 Git 暂存区移出", "Unstage All from Git Index"),
+                            tr!(COMMIT_UNSTAGE_ALL_GIT_INDEX),
                             Some(title.clone()),
                             cx,
                             move |view, _, window, cx| {
@@ -3377,7 +3208,7 @@ impl DesktopView {
                         let ps = paths.clone();
                         items.push(menu_item(
                             "wcg-stage-all",
-                            tr("全部暂存", "Stage All"),
+                            tr!(COMMIT_STAGE_ALL),
                             Some(title.clone()),
                             cx,
                             move |view, _, window, cx| {
@@ -3391,7 +3222,7 @@ impl DesktopView {
                         let ps = paths.clone();
                         items.push(menu_item(
                             "wcg-unstage-all",
-                            tr("全部取消暂存", "Unstage All"),
+                            tr!(COMMIT_UNSTAGE_ALL),
                             Some(title.clone()),
                             cx,
                             move |view, _, window, cx| {
@@ -3424,13 +3255,7 @@ impl DesktopView {
                     if !group_rollback.is_empty() {
                         let head = snapshot.head.clone();
                         let count = group_rollback.len();
-                        let label = if is_zh() {
-                            format!("回滚这 {count} 个文件改动…")
-                        } else if count == 1 {
-                            "Rollback 1 file…".to_owned()
-                        } else {
-                            format!("Rollback {count} files…")
-                        };
+                        let label = tr_format!(CommitRollbackFiles, count);
                         items.push(menu_item(
                             "wcg-rollback-all",
                             label,
@@ -3451,7 +3276,7 @@ impl DesktopView {
                     let ps = paths.clone();
                     items.push(menu_item(
                         "wcg-shelve-all",
-                        tr("全部搁置到 Shelf…", "Shelve All…"),
+                        tr!(COMMIT_SHELVE_ALL_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -3464,7 +3289,7 @@ impl DesktopView {
                     let ps = paths.clone();
                     items.push(menu_item(
                         "wcg-gitignore-all",
-                        tr("全部添加到 .gitignore", "Add All to .gitignore"),
+                        tr!(COMMIT_ADD_ALL_GITIGNORE),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -3491,9 +3316,9 @@ impl DesktopView {
             menu_item(
                 "cv-group-dir",
                 if group_by_dir {
-                    tr("✓ 按目录树分组（压缩单层目录）", "✓ Group by Directory")
+                    tr!(COMMIT_GROUP_DIRECTORY)
                 } else {
-                    tr("按目录树分组（压缩单层目录）", "Group by Directory")
+                    tr!(COMMIT_GROUP_DIRECTORY_COMMIT)
                 },
                 None,
                 cx,
@@ -3507,9 +3332,9 @@ impl DesktopView {
             menu_item(
                 "cv-mode-changes",
                 if !staging_view {
-                    tr("✓ 更改 / 未跟踪合并视图", "✓ Changes & Unversioned Tree")
+                    tr!(COMMIT_CHANGES_UNVERSIONED_TREE)
                 } else {
-                    tr("更改 / 未跟踪合并视图", "Changes & Unversioned Tree")
+                    tr!(COMMIT_CHANGES_UNVERSIONED_TREE_COMMIT)
                 },
                 None,
                 cx,
@@ -3522,9 +3347,9 @@ impl DesktopView {
             menu_item(
                 "cv-mode-staging",
                 if staging_view {
-                    tr("✓ 已暂存 / 未暂存双区视图", "✓ Staged / Unstaged View")
+                    tr!(COMMIT_STAGED_UNSTAGED_VIEW)
                 } else {
-                    tr("已暂存 / 未暂存双区视图", "Staged / Unstaged View")
+                    tr!(COMMIT_STAGED_UNSTAGED_VIEW_COMMIT)
                 },
                 None,
                 cx,
@@ -3543,10 +3368,7 @@ impl DesktopView {
         for msg in &self.daily_ui.recent_messages {
             let trimmed = msg.trim();
             if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
-                messages.push((
-                    trimmed.to_owned(),
-                    Some(tr("本次会话", "This session").to_owned()),
-                ));
+                messages.push((trimmed.to_owned(), Some(tr!(COMMIT_SESSION).to_owned())));
             }
         }
         for commit in self.workspace.commits.iter().take(20) {
@@ -3570,7 +3392,7 @@ impl DesktopView {
                     .py(px(8.))
                     .text_size(px(11.5))
                     .text_color(rgb(theme().subtle))
-                    .child(tr("暂无历史提交说明", "No commit message history yet"))
+                    .child(tr!(COMMIT_NO_COMMIT_MESSAGE_HISTORY_YET))
                     .into_any_element(),
             ];
         }
@@ -3604,7 +3426,7 @@ impl DesktopView {
         vec![
             menu_item(
                 "commit-and-push",
-                tr("提交并推送…", "Commit & Push…"),
+                tr!(COMMIT_PUSH_ACTION),
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -3616,21 +3438,11 @@ impl DesktopView {
             menu_item(
                 "co-review",
                 if review {
-                    tr("✓ 提交前打开审阅确认弹窗", "✓ Review Diff Before Commit")
+                    tr!(COMMIT_REVIEW_DIFF_BEFORE_COMMIT)
                 } else {
-                    tr("提交前打开审阅确认弹窗", "Review Diff Before Commit")
+                    tr!(COMMIT_REVIEW_DIFF_BEFORE_COMMIT_COMMIT)
                 },
-                Some(
-                    tr(
-                        concat!("关闭时点击提交或 ", primary_key!(), "Enter 直接完成提交"),
-                        concat!(
-                            "When off, Commit or ",
-                            primary_key!(),
-                            "Enter commits immediately"
-                        ),
-                    )
-                    .to_owned(),
-                ),
+                Some(tr!(COMMIT_WHEN_OFF_COMMIT_OR_ENTER_COMMITS_IMMEDIATELY).to_owned()),
                 cx,
                 move |view, _, window, cx| {
                     view.commit_review_before = !review;
@@ -3642,9 +3454,9 @@ impl DesktopView {
             menu_item(
                 "co-signoff",
                 if sign_off {
-                    tr("✓ 附加 Signed-off-by (-s)", "✓ Add Signed-off-by (-s)")
+                    tr!(COMMIT_ADD_SIGNED_OFF)
                 } else {
-                    tr("附加 Signed-off-by (-s)", "Add Signed-off-by (-s)")
+                    tr!(COMMIT_ADD_SIGNED_OFF_COMMIT)
                 },
                 None,
                 cx,
@@ -3657,12 +3469,9 @@ impl DesktopView {
             menu_item(
                 "co-no-verify",
                 if no_verify {
-                    tr(
-                        "✓ 跳过提交检查 (--no-verify)",
-                        "✓ Skip checks (--no-verify)",
-                    )
+                    tr!(COMMIT_SKIP_CHECKS_NO_VERIFY)
                 } else {
-                    tr("跳过提交检查 (--no-verify)", "Skip checks (--no-verify)")
+                    tr!(COMMIT_SKIP_CHECKS_NO_VERIFY_COMMIT)
                 },
                 None,
                 cx,
@@ -3676,15 +3485,9 @@ impl DesktopView {
             menu_item(
                 "co-conventional",
                 if conv {
-                    tr(
-                        "✓ 显示 Conventional Commit 前缀胶囊",
-                        "✓ Show Conventional Commit Prefixes",
-                    )
+                    tr!(COMMIT_SHOW_CONVENTIONAL_COMMIT_PREFIXES)
                 } else {
-                    tr(
-                        "显示 Conventional Commit 前缀胶囊",
-                        "Show Conventional Commit Prefixes",
-                    )
+                    tr!(COMMIT_SHOW_CONVENTIONAL_COMMIT_PREFIXES_COMMIT)
                 },
                 None,
                 cx,
@@ -3716,7 +3519,7 @@ impl DesktopView {
             "working-view-context",
             super::checked_option(
                 self.workspace.daily.diff_full_context,
-                tr("显示完整代码", "Show full file"),
+                tr!(COMMON_SHOW_FULL_FILE),
             ),
             None,
             cx,
@@ -3740,9 +3543,9 @@ impl DesktopView {
                     command_button(
                         "working-layout",
                         if split {
-                            tr("并排", "Split")
+                            tr!(COMMON_SPLIT)
                         } else {
-                            tr("统一", "Unified")
+                            tr!(COMMON_UNIFIED_CHANGE)
                         },
                         false,
                         true,
@@ -3752,9 +3555,9 @@ impl DesktopView {
                     .text_size(px(11.))
                     .tooltip(tooltip(
                         if split {
-                            tr("切换为统一视图", "Switch to unified diff")
+                            tr!(COMMON_SWITCH_UNIFIED_DIFF)
                         } else {
-                            tr("切换为左右对比", "Switch to split diff")
+                            tr!(COMMON_SWITCH_SPLIT_DIFF)
                         }
                         .to_owned(),
                     ))
@@ -3766,7 +3569,7 @@ impl DesktopView {
                     icon_button(
                         "working-view-menu",
                         Icon::Settings,
-                        tr("对比显示选项", "Diff view options"),
+                        tr!(COMMIT_DIFF_VIEW_OPTIONS),
                     )
                     .size(px(24.))
                     .when(
@@ -3801,26 +3604,16 @@ impl DesktopView {
             return if state.changes_loading {
                 workspace_empty(
                     Icon::Refresh,
-                    tr("正在读取工作区", "Reading working tree"),
-                    tr(
-                        "正在检查暂存区与本地文件。",
-                        "Checking the index and local files.",
-                    ),
+                    tr!(COMMIT_READING_WORKING_TREE),
+                    tr!(COMMIT_CHECKING_INDEX_LOCAL_FILES),
                 )
             } else if let Some(error) = &state.error {
-                workspace_empty(
-                    Icon::File,
-                    tr("无法读取更改", "Could not load changes"),
-                    error.clone(),
-                )
+                workspace_empty(Icon::File, tr!(COMMIT_FAILED_LOAD_CHANGES), error.clone())
             } else {
                 workspace_empty(
                     Icon::File,
-                    tr("工作区没有待预览的改动", "No changes to preview"),
-                    tr(
-                        "修改项目文件后，可以在此审阅差异并暂存。",
-                        "Edit a project file to review and stage its changes here.",
-                    ),
+                    tr!(COMMIT_NO_CHANGES_PREVIEW),
+                    tr!(COMMIT_EDIT_PROJECT_FILE_REVIEW_STAGE_ITS_CHANGES_HERE),
                 )
             };
         };
@@ -3835,15 +3628,7 @@ impl DesktopView {
                 p.patch.unified_block_rows.len()
             }
         });
-        let diff_count_label = (diff_count > 0).then(|| {
-            if is_zh() {
-                format!("{diff_count} 处差异")
-            } else if diff_count == 1 {
-                "1 difference".to_owned()
-            } else {
-                format!("{diff_count} differences")
-            }
-        });
+        let diff_count_label = (diff_count > 0).then(|| tr_format!(DiffCount, diff_count));
         let undo_count = self
             .daily_ui
             .local_undo_target
@@ -3876,8 +3661,8 @@ impl DesktopView {
                 command_button("working-diff-prev", "↑", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
-                    .aria_label(tr("上一处差异", "Previous difference"))
-                    .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                    .aria_label(tr!(COMMON_PREVIOUS_DIFFERENCE))
+                    .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(|view, _, _, cx| {
                             view.jump_working_diff_block(-1, cx);
@@ -3888,8 +3673,8 @@ impl DesktopView {
                 command_button("working-diff-next", "↓", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
-                    .aria_label(tr("下一处差异", "Next difference"))
-                    .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                    .aria_label(tr!(COMMON_NEXT_DIFFERENCE))
+                    .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(|view, _, _, cx| {
                             view.jump_working_diff_block(1, cx);
@@ -3914,20 +3699,12 @@ impl DesktopView {
                     }),
             )
             .when(undo_count > 0, |bar| {
-                let undo_label = if is_zh() {
-                    format!("撤销 ({undo_count})")
-                } else {
-                    format!("Undo ({undo_count})")
-                };
+                let undo_label = tr_format!(CommonUndo, undo_count);
                 bar.child(
                     command_button("working-diff-undo", undo_label, false, undo_enabled)
                         .h(px(23.))
                         .tooltip(tooltip(
-                            tr(
-                                "撤销上一次还原的本地差异块",
-                                "Undo last reverted local diff block",
-                            )
-                            .to_owned(),
+                            tr!(COMMIT_UNDO_LAST_REVERTED_LOCAL_DIFF_BLOCK).to_owned(),
                         ))
                         .when(undo_enabled, |btn| {
                             btn.on_click(cx.listener(|view, _, _, cx| {
@@ -3942,21 +3719,17 @@ impl DesktopView {
             patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
             _ if state.diff_loading && patch.is_none() => {
-                empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
+                empty(tr!(COMMIT_LOADING_WORKING_DIFF_ACTION)).into_any_element()
             }
             Some(patch) if !patch.patch.lines.is_empty() => self.working_patch_list(patch, cx),
             Some(patch) if patch.diff.ignore_whitespace || state.diff_ignore_whitespace => {
                 self.diff_ignored_whitespace_empty("working-diff-ws-empty", cx)
             }
-            Some(_) => empty(tr(
-                "此文件没有可显示的文本差异",
-                "No displayable text diff for this file",
-            ))
-            .into_any_element(),
+            Some(_) => empty(tr!(COMMIT_NO_DISPLAYABLE_TEXT_DIFF_FILE)).into_any_element(),
             _ if state.diff_loading => {
-                empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
+                empty(tr!(COMMIT_LOADING_WORKING_DIFF_ACTION)).into_any_element()
             }
-            None => empty(tr("暂未读取到文件差异", "Diff unavailable")).into_any_element(),
+            None => empty(tr!(COMMIT_DIFF_UNAVAILABLE)).into_any_element(),
         };
         div()
             .flex()
@@ -3966,7 +3739,7 @@ impl DesktopView {
             .min_w_0()
             .child(
                 workspace_header(
-                    tr("工作区 Diff", "Working tree diff"),
+                    tr!(COMMIT_WORKING_TREE_DIFF),
                     format!("{}  ·  {path_display}", side_label(*side)),
                 )
                 .child(
@@ -3976,7 +3749,7 @@ impl DesktopView {
                     icon_button(
                         "fullscreen-working-diff",
                         Icon::Maximize,
-                        tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
+                        tr!(COMMON_FULLSCREEN_FULL_FILE_DIFF),
                     )
                     .size(px(24.))
                     .on_click(cx.listener(|view, _, window, cx| {
@@ -4011,16 +3784,13 @@ impl DesktopView {
                 .child(
                     self.fullscreen_header_shell(cx).child(
                         self.fullscreen_drag_region().child(
-                            elide(tr("工作区 Diff", "Working Tree Diff"))
+                            elide(tr!(COMMIT_WORKING_TREE_DIFF_COMMIT))
                                 .flex_1()
                                 .min_w_0(),
                         ),
                     ),
                 )
-                .child(empty(tr(
-                    "未选择工作区变更文件",
-                    "No working-tree file selected",
-                )));
+                .child(empty(tr!(COMMIT_NO_WORKING_TREE_FILE_SELECTED)));
         };
         let state = &self.workspace.daily;
         let patch = self.daily_ui.patch.as_ref();
@@ -4055,15 +3825,7 @@ impl DesktopView {
                 p.patch.unified_block_rows.len()
             }
         });
-        let diff_count_label = (diff_count > 0).then(|| {
-            if is_zh() {
-                format!("{diff_count} 处差异")
-            } else if diff_count == 1 {
-                "1 difference".to_owned()
-            } else {
-                format!("{diff_count} differences")
-            }
-        });
+        let diff_count_label = (diff_count > 0).then(|| tr_format!(DiffCount, diff_count));
         let undo_count = self
             .daily_ui
             .local_undo_target
@@ -4089,7 +3851,7 @@ impl DesktopView {
                 command_button("fs-working-prev-diff", "↑", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
-                    .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                    .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(|view, _, _, cx| {
                             view.jump_working_diff_block(-1, cx);
@@ -4100,7 +3862,7 @@ impl DesktopView {
                 command_button("fs-working-next-diff", "↓", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
-                    .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                    .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(|view, _, _, cx| {
                             view.jump_working_diff_block(1, cx);
@@ -4123,7 +3885,7 @@ impl DesktopView {
                 )
                 .h(px(23.))
                 .px(px(7.))
-                .tooltip(tooltip(tr("上一个文件", "Previous file").to_owned()))
+                .tooltip(tooltip(tr!(COMMON_PREVIOUS_FILE).to_owned()))
                 .when_some(
                     prev_path.zip(nav_snapshot.clone()),
                     |btn, (prev, snap)| {
@@ -4158,7 +3920,7 @@ impl DesktopView {
                 )
                 .h(px(23.))
                 .px(px(7.))
-                .tooltip(tooltip(tr("下一个文件", "Next file").to_owned()))
+                .tooltip(tooltip(tr!(COMMON_NEXT_FILE).to_owned()))
                 .when_some(next_path.zip(nav_snapshot), |btn, (next, snap)| {
                     btn.on_click(cx.listener(move |view, _, _, cx| {
                         view.dispatch_daily(
@@ -4204,7 +3966,7 @@ impl DesktopView {
                                 .flex_shrink_0()
                                 .text_size(px(11.))
                                 .text_color(rgb(theme().subtle))
-                                .child(tr("加载中…", "Loading…")),
+                                .child(tr!(COMMON_LOADING_ACTION)),
                         )
                     })
                     .when_some(diff_count_label, |bar, lbl| {
@@ -4219,20 +3981,12 @@ impl DesktopView {
                     }),
             )
             .when(undo_count > 0, |bar| {
-                let undo_label = if is_zh() {
-                    format!("撤销 ({undo_count})")
-                } else {
-                    format!("Undo ({undo_count})")
-                };
+                let undo_label = tr_format!(CommonUndo, undo_count);
                 bar.child(
                     command_button("fs-working-diff-undo", undo_label, false, undo_enabled)
                         .h(px(23.))
                         .tooltip(tooltip(
-                            tr(
-                                "撤销上一次还原的本地差异块",
-                                "Undo last reverted local diff block",
-                            )
-                            .to_owned(),
+                            tr!(COMMIT_UNDO_LAST_REVERTED_LOCAL_DIFF_BLOCK).to_owned(),
                         ))
                         .when(undo_enabled, |btn| {
                             btn.on_click(cx.listener(|view, _, _, cx| {
@@ -4248,21 +4002,17 @@ impl DesktopView {
             patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
             _ if state.diff_loading && patch.is_none() => {
-                empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
+                empty(tr!(COMMIT_LOADING_WORKING_DIFF_ACTION)).into_any_element()
             }
             Some(patch) if !patch.patch.lines.is_empty() => self.working_patch_list(patch, cx),
             Some(patch) if patch.diff.ignore_whitespace || state.diff_ignore_whitespace => {
                 self.diff_ignored_whitespace_empty("fs-working-diff-ws-empty", cx)
             }
-            Some(_) => empty(tr(
-                "此文件没有可显示的文本差异",
-                "No displayable text diff for this file",
-            ))
-            .into_any_element(),
+            Some(_) => empty(tr!(COMMIT_NO_DISPLAYABLE_TEXT_DIFF_FILE)).into_any_element(),
             _ if state.diff_loading => {
-                empty(tr("正在读取工作区 Diff…", "Loading working Diff…")).into_any_element()
+                empty(tr!(COMMIT_LOADING_WORKING_DIFF_ACTION)).into_any_element()
             }
-            None => empty(tr("暂未读取到文件差异", "Diff unavailable")).into_any_element(),
+            None => empty(tr!(COMMIT_DIFF_UNAVAILABLE)).into_any_element(),
         };
 
         div()
@@ -4290,20 +4040,14 @@ impl DesktopView {
             self.daily_ui.selected_hunks.len()
         };
         let update = if diff.side == DiffSide::Staged {
-            tr("取消暂存", "Unstage")
+            tr!(COMMIT_UNSTAGE)
         } else {
-            tr("暂存", "Stage")
+            tr!(COMMIT_STAGE_COMMIT)
         };
         let index_label = if hunks == 0 {
-            if is_zh() {
-                format!("{update}整个文件")
-            } else {
-                format!("{update} File")
-            }
-        } else if is_zh() {
-            format!("{update} {hunks} 个块")
+            tr_format!(CommitFile, update)
         } else {
-            format!("{update} {hunks} Hunks")
+            tr_format!(CommitHunks, update, hunks)
         };
         let conflicted = matches!(diff.file.kind, ChangeKind::Conflicted(_));
         if conflicted {
@@ -4316,7 +4060,7 @@ impl DesktopView {
                 .child(
                     command_button(
                         "working-resolve-conflict",
-                        tr("三方解冲突…", "Resolve Conflict…"),
+                        tr!(COMMON_RESOLVE_CONFLICT_ACTION),
                         true,
                         writable,
                     )
@@ -4368,7 +4112,7 @@ impl DesktopView {
                 icon_button(
                     "working-file-more",
                     Icon::More,
-                    tr("更多文件操作", "More file actions"),
+                    tr!(COMMON_MORE_FILE_ACTIONS),
                 )
                 .on_click(cx.listener(
                     |view, ev: &gpui::ClickEvent, window, cx| {
@@ -4385,11 +4129,9 @@ impl DesktopView {
         let diff = patch.diff.clone();
         let hunks = self.daily_ui.selected_hunks.len();
         let label = if hunks == 0 {
-            tr("仅提交此文件…", "Commit only this file…").to_owned()
-        } else if is_zh() {
-            format!("仅提交所选变更块 ({hunks})…")
+            tr!(COMMIT_ONLY_FILE_ACTION).to_owned()
         } else {
-            format!("Commit {hunks} selected hunks…")
+            tr_format!(CommitSelectedHunksAction, hunks)
         };
         let mut items = Vec::new();
         if self.draft_ready(cx) && !self.has_ongoing_operation() && self.daily_can_write() {
@@ -4410,7 +4152,7 @@ impl DesktopView {
         let shelf = diff.clone();
         items.push(menu_item(
             "shelve-working-file",
-            tr("搁置此文件…", "Shelve this file…"),
+            tr!(COMMIT_SHELVE_FILE_ACTION_COMMIT),
             None,
             cx,
             move |view, _, window, cx| {
@@ -4423,7 +4165,7 @@ impl DesktopView {
         items.push(menu_rule());
         items.push(menu_item(
             "rollback-working-file",
-            tr("丢弃此文件的改动…", "Discard changes to this file…"),
+            tr!(COMMIT_DISCARD_CHANGES_FILE_ACTION),
             None,
             cx,
             move |view, _, window, cx| {
@@ -4659,15 +4401,9 @@ impl DesktopView {
                             }
                         }
                         view.notice = Some(if append {
-                            if is_zh() {
-                                format!("已将暂存区差异块追加到本地 {}", path.display())
-                            } else {
-                                format!("Appended Index block to {}", path.display())
-                            }
-                        } else if is_zh() {
-                            format!("已还原差异块到本地 {}", path.display())
+                            tr_format!(CommitAppendedIndexBlock, path = path.display())
                         } else {
-                            format!("Reverted diff block in {}", path.display())
+                            tr_format!(CommitRevertedDiffBlock, path = path.display())
                         });
                         view.dispatch_daily(DailyAction::ReloadChanges, cx);
                     }
@@ -4709,11 +4445,8 @@ impl DesktopView {
                 view.daily_ui.applying_block = false;
                 match res {
                     Ok(()) => {
-                        view.notice = Some(if is_zh() {
-                            format!("已撤销对 {} 的差异块还原", path.display())
-                        } else {
-                            format!("Undid block revert on {}", path.display())
-                        });
+                        view.notice =
+                            Some(tr_format!(CommitUndidBlockRevert, path = path.display()));
                         view.dispatch_daily(DailyAction::ReloadChanges, cx);
                     }
                     Err((err, snapshot)) => {
@@ -4764,18 +4497,10 @@ impl DesktopView {
                         view.clear_inclusion_overrides(target_key, std::slice::from_ref(&path));
                         view.notice = Some(match side {
                             DiffSide::Unstaged => {
-                                if is_zh() {
-                                    format!("已暂存 {} 中的选定差异块", path.display())
-                                } else {
-                                    format!("Staged selected diff block in {}", path.display())
-                                }
+                                tr_format!(CommitStagedSelectedDiffBlock, path = path.display())
                             }
                             DiffSide::Staged => {
-                                if is_zh() {
-                                    format!("已取消暂存 {} 中的选定差异块", path.display())
-                                } else {
-                                    format!("Unstaged selected diff block in {}", path.display())
-                                }
+                                tr_format!(CommitUnstagedSelectedDiffBlock, path = path.display())
                             }
                         });
                         view.dispatch_daily(DailyAction::ReloadChanges, cx);
@@ -4795,14 +4520,8 @@ impl DesktopView {
         if self.diff_side_by_side {
             let full_context = self.workspace.daily.diff_full_context;
             let (left_label, right_label) = match patch.diff.side {
-                DiffSide::Staged => (
-                    tr("HEAD（上次提交）", "HEAD"),
-                    tr("已暂存（Index）", "Staged (Index)"),
-                ),
-                DiffSide::Unstaged => (
-                    tr("暂存区（Index）", "Index"),
-                    tr("工作区（Working Tree）", "Working Tree"),
-                ),
+                DiffSide::Staged => (tr!(COMMIT_HEAD), tr!(COMMIT_STAGED_INDEX)),
+                DiffSide::Unstaged => (tr!(COMMIT_INDEX), tr!(COMMIT_WORKING_TREE)),
             };
             let ruler_scroll = self.daily_ui.patch_scroll.clone();
             let sel_patch = patch.patch.clone();
@@ -4998,7 +4717,7 @@ impl DesktopView {
         };
         let diff = patch.diff.clone();
         let target_line = patch.diff.hunks.get(id).map(|h| h.new_start);
-        let label = format!("{} {}  {title}", tr("变更块", "Hunk"), id + 1);
+        let label = format!("{} {}  {title}", tr!(COMMIT_HUNK), id + 1);
         let t = theme();
         let can_fullscreen_hunk =
             !self.workspace.daily.diff_full_context && target_line.is_some_and(|l| l > 0);
@@ -5028,11 +4747,7 @@ impl DesktopView {
             })
             .when(ignore_ws, |row| {
                 row.opacity(0.68).tooltip(tooltip(
-                    tr(
-                        "已开启忽略空白，暂不可勾选变更块；关闭后可恢复按块操作",
-                        "Hunk selection is disabled while Ignore Whitespace is active",
-                    )
-                    .to_owned(),
+                    tr!(COMMIT_HUNK_SELECTION_DISABLED_WHILE_IGNORE_WHITESPACE_ACTIVE).to_owned(),
                 ))
             })
             .child(elide(label).flex_1().min_w_0())
@@ -5056,15 +4771,11 @@ impl DesktopView {
                         .items_center()
                         .gap(px(4.))
                         .tooltip(tooltip(
-                            tr(
-                                "点击全屏查看完整文件对比",
-                                "Click to view full file comparison in fullscreen",
-                            )
-                            .to_owned(),
+                            tr!(COMMON_CLICK_VIEW_FULL_FILE_COMPARISON_FULLSCREEN).to_owned(),
                         ))
                         .hover(move |s| s.bg(rgb(t.brand_bg)).border_color(rgb(t.brand_border)))
                         .child(icon_sized(Icon::Maximize, t.brand_text, 10.))
-                        .child(tr("全屏全文", "Full File"))
+                        .child(tr!(COMMON_FULL_FILE))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             cx.stop_propagation();
                             view.enter_fullscreen_diff(
@@ -5165,13 +4876,7 @@ fn tri_check_indicator(state: CheckState) -> Div {
 }
 
 pub(super) fn commit_file_count_suffix(n: usize) -> String {
-    if is_zh() {
-        format!("{n} 个文件")
-    } else if n == 1 {
-        "1 file".to_owned()
-    } else {
-        format!("{n} files")
-    }
+    tr_format!(FileCount, n)
 }
 
 fn stage_action_button(
@@ -5233,24 +4938,24 @@ fn same_arc<T>(before: Option<&Arc<T>>, after: Option<&Arc<T>>) -> bool {
 
 fn side_label(side: DiffSide) -> &'static str {
     match side {
-        DiffSide::Staged => tr("已暂存", "Staged"),
-        DiffSide::Unstaged => tr("未暂存", "Unstaged"),
+        DiffSide::Staged => tr!(COMMON_STAGED),
+        DiffSide::Unstaged => tr!(COMMON_UNSTAGED),
     }
 }
 
 fn change_status(kind: &ChangeKind) -> (&'static str, String, u32) {
     let (mark, text, color) = match kind {
-        ChangeKind::Added => ("A", tr("新增", "Added"), theme().success),
-        ChangeKind::Modified => ("M", tr("修改", "Modified"), theme().link),
-        ChangeKind::Deleted => ("D", tr("删除", "Deleted"), theme().error),
-        ChangeKind::Renamed => ("R", tr("重命名", "Renamed"), theme().warning),
-        ChangeKind::Copied => ("C", tr("复制", "Copied"), theme().warning),
-        ChangeKind::TypeChanged => ("T", tr("类型变更", "Type Changed"), theme().warning),
-        ChangeKind::Untracked => ("U", tr("未跟踪", "Untracked"), theme().untracked_fg),
+        ChangeKind::Added => ("A", tr!(COMMIT_ADDED), theme().success),
+        ChangeKind::Modified => ("M", tr!(COMMIT_MODIFIED), theme().link),
+        ChangeKind::Deleted => ("D", tr!(COMMIT_DELETED), theme().error),
+        ChangeKind::Renamed => ("R", tr!(COMMIT_RENAMED), theme().warning),
+        ChangeKind::Copied => ("C", tr!(COMMIT_COPIED), theme().warning),
+        ChangeKind::TypeChanged => ("T", tr!(COMMIT_TYPE_CHANGED), theme().warning),
+        ChangeKind::Untracked => ("U", tr!(COMMON_UNTRACKED), theme().untracked_fg),
         ChangeKind::Conflicted(code) => {
             return (
                 "!",
-                format!("{} {code}", tr("冲突", "Conflicted")),
+                format!("{} {code}", tr!(COMMIT_CONFLICTED)),
                 theme().error,
             );
         }

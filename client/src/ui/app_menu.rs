@@ -1,7 +1,9 @@
+use githalo::tr;
+use githalo::tr_format;
 use std::path::PathBuf;
 
 use githalo::code_style::DEFAULT_CODE_FONT_SIZE;
-use githalo::i18n::{CommitDetailsPosition, LanguagePreference, tr};
+use githalo::i18n::{CommitDetailsPosition, LanguagePreference};
 use githalo::theme::ThemePreference;
 use githalo::workspace::{Action, DailyAction, Panel};
 use gpui::{
@@ -66,9 +68,6 @@ actions!(
         SetThemeSystem,
         SetThemeLight,
         SetThemeDark,
-        SetLangSystem,
-        SetLangZh,
-        SetLangEn,
         ZoomIn,
         ZoomOut,
         ZoomReset,
@@ -109,6 +108,10 @@ actions!(
         ReportIssue,
     ]
 );
+
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(no_json)]
+struct SetLanguage(LanguagePreference);
 
 #[derive(Clone, Copy)]
 pub(super) struct AppMenuState {
@@ -226,138 +229,129 @@ pub(super) fn bind_keys(cx: &mut App) {
 
 pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
     let reveal_label = if cfg!(target_os = "macos") {
-        tr("在 Finder 中显示当前仓库", "Reveal Repository in Finder")
+        tr!(COMMON_REVEAL_REPOSITORY_FINDER)
     } else {
-        tr(
-            "在文件管理器中显示当前仓库",
-            "Reveal Repository in File Manager",
-        )
+        tr!(COMMON_REVEAL_REPOSITORY_FILE_MANAGER)
     };
 
     let mut app_items = vec![
-        MenuItem::action(tr("关于 GitHalo", "About GitHalo"), OpenAbout),
-        MenuItem::action(tr("检查更新…", "Check for Updates…"), CheckForUpdates),
+        MenuItem::action(tr!(COMMON_ABOUT_GITHALO), OpenAbout),
+        MenuItem::action(tr!(MENU_CHECK_UPDATES_ACTION), CheckForUpdates),
         MenuItem::separator(),
-        MenuItem::action(tr("设置…", "Settings…"), OpenSettings),
+        MenuItem::action(tr!(MENU_SETTINGS_ACTION), OpenSettings),
     ];
     if cfg!(target_os = "macos") {
         app_items.extend([
             MenuItem::separator(),
-            MenuItem::os_submenu(tr("服务", "Services"), SystemMenuType::Services),
+            MenuItem::os_submenu(tr!(MENU_SERVICES), SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action(tr("隐藏 GitHalo", "Hide GitHalo"), HideApp),
-            MenuItem::action(tr("隐藏其他", "Hide Others"), HideOtherApps),
-            MenuItem::action(tr("全部显示", "Show All"), ShowAllApps),
+            MenuItem::action(tr!(MENU_HIDE_GITHALO), HideApp),
+            MenuItem::action(tr!(MENU_HIDE_OTHERS), HideOtherApps),
+            MenuItem::action(tr!(MENU_SHOW_ALL), ShowAllApps),
         ]);
     }
     app_items.extend([
         MenuItem::separator(),
-        MenuItem::action(tr("退出 GitHalo", "Quit GitHalo"), Quit),
+        MenuItem::action(tr!(MENU_QUIT_GITHALO), Quit),
     ]);
 
-    let file_menu = Menu::new(tr("文件", "File")).items([
-        MenuItem::submenu(Menu::new(tr("新建", "New")).items([
-            MenuItem::action(tr("新建文件…", "New File…"), NewFile),
-            MenuItem::action(tr("新建文件夹…", "New Folder…"), NewFolder),
+    let file_menu = Menu::new(tr!(MENU_FILE)).items([
+        MenuItem::submenu(Menu::new(tr!(MENU_NEW)).items([
+            MenuItem::action(tr!(COMMON_NEW_FILE_ACTION), NewFile),
+            MenuItem::action(tr!(COMMON_NEW_FOLDER_ACTION), NewFolder),
             MenuItem::separator(),
-            MenuItem::action(tr("新建仓库分组…", "New Repository Group…"), NewGroup),
-            MenuItem::action(
-                tr("初始化新仓库 (Init)…", "Initialize Repository…"),
-                InitRepo,
-            ),
-            MenuItem::action(tr("克隆远程仓库 (Clone)…", "Clone Repository…"), CloneRepo),
+            MenuItem::action(tr!(COMMON_NEW_REPOSITORY_GROUP_ACTION), NewGroup),
+            MenuItem::action(tr!(MENU_INITIALIZE_REPOSITORY_ACTION), InitRepo),
+            MenuItem::action(tr!(MENU_CLONE_REPOSITORY_ACTION), CloneRepo),
         ])),
-        MenuItem::action(tr("添加本地仓库…", "Add Local Repository…"), AddLocalRepo),
+        MenuItem::action(tr!(COMMON_ADD_LOCAL_REPOSITORY_ACTION), AddLocalRepo),
         MenuItem::separator(),
-        MenuItem::action(tr("保存", "Save"), SaveFile),
-        MenuItem::action(tr("从磁盘重新加载", "Reload All from Disk"), ReloadFromDisk),
+        MenuItem::action(tr!(COMMON_SAVE), SaveFile),
+        MenuItem::action(tr!(MENU_RELOAD_ALL_DISK), ReloadFromDisk),
         MenuItem::separator(),
-        MenuItem::action(tr("关闭当前标签", "Close Active Tab"), CloseActiveTab),
+        MenuItem::action(tr!(MENU_CLOSE_ACTIVE_TAB), CloseActiveTab),
         MenuItem::action(reveal_label, RevealActiveRepo),
     ]);
 
-    let edit_menu = Menu::new(tr("编辑", "Edit")).items([
-        MenuItem::os_action(tr("撤销", "Undo"), MenuUndo, OsAction::Undo),
-        MenuItem::os_action(tr("重做", "Redo"), MenuRedo, OsAction::Redo),
+    let edit_menu = Menu::new(tr!(COMMON_EDIT)).items([
+        MenuItem::os_action(tr!(MENU_UNDO), MenuUndo, OsAction::Undo),
+        MenuItem::os_action(tr!(MENU_REDO), MenuRedo, OsAction::Redo),
         MenuItem::separator(),
-        MenuItem::os_action(tr("剪切", "Cut"), MenuCut, OsAction::Cut),
-        MenuItem::os_action(tr("复制", "Copy"), MenuCopy, OsAction::Copy),
-        MenuItem::os_action(tr("粘贴", "Paste"), MenuPaste, OsAction::Paste),
-        MenuItem::os_action(tr("全选", "Select All"), MenuSelectAll, OsAction::SelectAll),
+        MenuItem::os_action(tr!(MENU_CUT), MenuCut, OsAction::Cut),
+        MenuItem::os_action(tr!(COMMON_COPY), MenuCopy, OsAction::Copy),
+        MenuItem::os_action(tr!(MENU_PASTE), MenuPaste, OsAction::Paste),
+        MenuItem::os_action(tr!(COMMON_SELECT_ALL), MenuSelectAll, OsAction::SelectAll),
         MenuItem::separator(),
-        MenuItem::action(tr("在文件中查找…", "Find in File…"), MenuFind),
-        MenuItem::action(tr("在文件中替换…", "Replace in File…"), MenuReplace),
-        MenuItem::action(tr("跳转到行…", "Go to Line…"), MenuGotoLine),
-        MenuItem::action(tr("搜索提交历史…", "Search Commit Log…"), FocusSearch),
+        MenuItem::action(tr!(MENU_FIND_FILE_ACTION), MenuFind),
+        MenuItem::action(tr!(MENU_REPLACE_FILE_ACTION), MenuReplace),
+        MenuItem::action(tr!(MENU_GO_LINE_ACTION), MenuGotoLine),
+        MenuItem::action(tr!(MENU_SEARCH_COMMIT_LOG_ACTION), FocusSearch),
     ]);
 
-    let view_menu = Menu::new(tr("视图", "View")).items([
-        MenuItem::action(tr("查找操作…", "Find an Action…"), OpenCommandPalette),
+    let view_menu = Menu::new(tr!(MENU_VIEW)).items([
+        MenuItem::action(tr!(MENU_FIND_ACTION_ACTION), OpenCommandPalette),
         MenuItem::separator(),
-        MenuItem::action(tr("侧边栏", "Sidebar"), ToggleSidebar).checked(state.sidebar_visible),
-        MenuItem::action(
-            tr("独立分支分栏", "Standalone Branches Column"),
-            ToggleBranches,
-        )
-        .checked(state.show_branches_panel),
-        MenuItem::action(tr("提交详情面板", "Commit Details"), ToggleCommitDetails)
+        MenuItem::action(tr!(MENU_SIDEBAR), ToggleSidebar).checked(state.sidebar_visible),
+        MenuItem::action(tr!(MENU_STANDALONE_BRANCHES_COLUMN), ToggleBranches)
+            .checked(state.show_branches_panel),
+        MenuItem::action(tr!(MENU_COMMIT_DETAILS), ToggleCommitDetails)
             .checked(state.show_commit_details),
         MenuItem::submenu(
-            Menu::new(tr("提交详情位置", "Commit Details Position")).items([
-                MenuItem::action(tr("右侧", "Right"), SetCommitDetailsRight)
+            Menu::new(tr!(MENU_COMMIT_DETAILS_POSITION)).items([
+                MenuItem::action(tr!(COMMON_RIGHT), SetCommitDetailsRight)
                     .checked(state.commit_details_position == CommitDetailsPosition::Right),
-                MenuItem::action(tr("底部", "Bottom"), SetCommitDetailsBottom)
+                MenuItem::action(tr!(COMMON_BOTTOM), SetCommitDetailsBottom)
                     .checked(state.commit_details_position == CommitDetailsPosition::Bottom),
             ]),
         ),
         MenuItem::separator(),
         MenuItem::submenu(
-            Menu::new(tr("侧边栏视图", "Sidebar Panels")).items([
-                MenuItem::action(tr("仓库列表", "Repositories"), ShowPanelRepos)
+            Menu::new(tr!(MENU_SIDEBAR_PANELS)).items([
+                MenuItem::action(tr!(COMMON_REPOSITORIES), ShowPanelRepos)
                     .checked(state.sidebar_visible && state.panel == Panel::Repositories),
-                MenuItem::action(tr("项目文件", "Project Files"), ShowPanelFiles)
+                MenuItem::action(tr!(MENU_PROJECT_FILES), ShowPanelFiles)
                     .checked(state.sidebar_visible && state.panel == Panel::ProjectFiles),
-                MenuItem::action(tr("Commit 提交", "Commit"), ShowPanelCommit)
+                MenuItem::action(tr!(MENU_COMMIT), ShowPanelCommit)
                     .checked(state.sidebar_visible && state.panel == Panel::Commit),
-                MenuItem::action(tr("Worktree 工作树", "Worktree"), ShowPanelWorktrees)
+                MenuItem::action(tr!(MENU_WORKTREE), ShowPanelWorktrees)
                     .checked(state.sidebar_visible && state.panel == Panel::Worktrees),
                 MenuItem::action("Stash / Shelf", ShowPanelStash)
                     .checked(state.sidebar_visible && state.panel == Panel::Stash),
             ]),
         ),
         MenuItem::submenu(
-            Menu::new(tr("Diff 对比模式", "Diff Layout")).items([
-                MenuItem::action(tr("左右并排对比", "Side-by-Side"), SetDiffSideBySide)
+            Menu::new(tr!(MENU_DIFF_LAYOUT)).items([
+                MenuItem::action(tr!(MENU_SIDE_SIDE), SetDiffSideBySide)
                     .checked(state.diff_side_by_side),
-                MenuItem::action(tr("统一视图", "Unified"), SetDiffUnified)
+                MenuItem::action(tr!(COMMON_UNIFIED), SetDiffUnified)
                     .checked(!state.diff_side_by_side),
                 MenuItem::separator(),
                 MenuItem::action(
-                    tr("忽略空白字符变更", "Ignore Whitespace Changes"),
+                    tr!(COMMON_IGNORE_WHITESPACE_CHANGES),
                     ToggleDiffIgnoreWhitespace,
                 )
                 .checked(state.diff_ignore_whitespace),
                 MenuItem::action(
-                    tr("显示空白字符", "Show Whitespace Characters"),
+                    tr!(COMMON_SHOW_WHITESPACE_CHARACTERS),
                     ToggleDiffShowWhitespace,
                 )
                 .checked(state.diff_show_whitespace),
             ]),
         ),
         MenuItem::submenu(
-            Menu::new(tr("外观主题", "Appearance")).items([
-                MenuItem::action(tr("跟随系统", "Follow System"), SetThemeSystem)
+            Menu::new(tr!(MENU_APPEARANCE)).items([
+                MenuItem::action(tr!(MENU_FOLLOW_SYSTEM), SetThemeSystem)
                     .checked(state.theme_pref == ThemePreference::System),
-                MenuItem::action(tr("浅色主题", "Light"), SetThemeLight)
+                MenuItem::action(tr!(MENU_LIGHT), SetThemeLight)
                     .checked(state.theme_pref == ThemePreference::Light),
-                MenuItem::action(tr("深色主题", "Dark"), SetThemeDark)
+                MenuItem::action(tr!(MENU_DARK), SetThemeDark)
                     .checked(state.theme_pref == ThemePreference::Dark),
             ]),
         ),
-        MenuItem::submenu(Menu::new(tr("界面缩放", "Interface Scale")).items([
-            MenuItem::action(tr("放大", "Zoom In"), ZoomIn),
-            MenuItem::action(tr("缩小", "Zoom Out"), ZoomOut),
-            MenuItem::action(tr("重置为 100%", "Actual Size (100%)"), ZoomReset),
+        MenuItem::submenu(Menu::new(tr!(MENU_INTERFACE_SCALE)).items([
+            MenuItem::action(tr!(MENU_ZOOM), ZoomIn),
+            MenuItem::action(tr!(MENU_ZOOM_OUT), ZoomOut),
+            MenuItem::action(tr!(MENU_ACTUAL_SIZE_100), ZoomReset),
             MenuItem::separator(),
             MenuItem::action("90%", SetZoom90).checked(state.ui_scale == 90),
             MenuItem::action("100%", SetZoom100).checked(state.ui_scale == 100),
@@ -365,82 +359,67 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
             MenuItem::action("120%", SetZoom120).checked(state.ui_scale == 120),
             MenuItem::action("130%", SetZoom130).checked(state.ui_scale == 130),
         ])),
-        MenuItem::submenu(Menu::new(tr("代码字号", "Code Font Size")).items([
-            MenuItem::action(tr("增大代码字号", "Increase Code Font"), CodeFontIncrease),
-            MenuItem::action(tr("减小代码字号", "Decrease Code Font"), CodeFontDecrease),
-            MenuItem::action(
-                tr("重置为默认 (13px)", "Reset Code Font (13px)"),
-                CodeFontReset,
-            ),
+        MenuItem::submenu(Menu::new(tr!(COMMON_CODE_FONT_SIZE)).items([
+            MenuItem::action(tr!(MENU_INCREASE_CODE_FONT), CodeFontIncrease),
+            MenuItem::action(tr!(MENU_DECREASE_CODE_FONT), CodeFontDecrease),
+            MenuItem::action(tr!(MENU_RESET_CODE_FONT_13PX), CodeFontReset),
             MenuItem::separator(),
             MenuItem::action("12px", SetCodeFont12).checked(state.code_font_size == 12),
             MenuItem::action("14px", SetCodeFont14).checked(state.code_font_size == 14),
             MenuItem::action("16px", SetCodeFont16).checked(state.code_font_size == 16),
             MenuItem::action("18px", SetCodeFont18).checked(state.code_font_size == 18),
             MenuItem::separator(),
-            MenuItem::action(
-                tr("代码与差异设置…", "Code & Diff Settings…"),
-                OpenCodeDiffSettings,
-            ),
+            MenuItem::action(tr!(MENU_CODE_DIFF_SETTINGS_ACTION), OpenCodeDiffSettings),
         ])),
         MenuItem::submenu(
-            Menu::new(tr("语言 / Language", "Language")).items([
-                MenuItem::action(tr("跟随系统", "Follow System"), SetLangSystem)
-                    .checked(state.language_pref == LanguagePreference::System),
-                MenuItem::action("简体中文", SetLangZh)
-                    .checked(state.language_pref == LanguagePreference::ZhCn),
-                MenuItem::action("English", SetLangEn)
-                    .checked(state.language_pref == LanguagePreference::EnUs),
-            ]),
+            Menu::new(tr!(MENU_LANGUAGE)).items(LanguagePreference::ALL.iter().map(|&pref| {
+                let label = if pref == LanguagePreference::System {
+                    tr!(MENU_FOLLOW_SYSTEM)
+                } else {
+                    pref.label()
+                };
+                MenuItem::action(label, SetLanguage(pref)).checked(state.language_pref == pref)
+            })),
         ),
         MenuItem::separator(),
-        MenuItem::action(tr("切换全屏", "Toggle Full Screen"), ToggleFullScreen),
+        MenuItem::action(tr!(MENU_TOGGLE_FULL_SCREEN), ToggleFullScreen),
     ]);
 
     let git_menu = Menu::new("Git").items([
-        MenuItem::action(tr("提交更改…", "Commit…"), OpenCommit),
-        MenuItem::action(tr("拉取 (Pull)…", "Pull…"), TriggerPull),
-        MenuItem::action(tr("推送 (Push)…", "Push…"), TriggerPush),
-        MenuItem::action(tr("获取远端更新 (Fetch)", "Fetch"), TriggerFetch),
+        MenuItem::action(tr!(MENU_COMMIT_ACTION), OpenCommit),
+        MenuItem::action(tr!(MENU_PULL_ACTION), TriggerPull),
+        MenuItem::action(tr!(MENU_PUSH_ACTION), TriggerPush),
+        MenuItem::action(tr!(MENU_FETCH), TriggerFetch),
         MenuItem::separator(),
-        MenuItem::action(tr("新建分支…", "New Branch…"), MenuNewBranch),
-        MenuItem::action(tr("新建标签 (Tag)…", "New Tag…"), MenuCreateTag),
-        MenuItem::action(tr("管理标签…", "Manage Tags…"), MenuManageTags),
+        MenuItem::action(tr!(COMMON_NEW_BRANCH_ACTION), MenuNewBranch),
+        MenuItem::action(tr!(MENU_NEW_TAG_ACTION), MenuCreateTag),
+        MenuItem::action(tr!(COMMON_MANAGE_TAGS_ACTION), MenuManageTags),
         MenuItem::separator(),
+        MenuItem::action(tr!(MENU_MANAGE_REMOTES_ACTION), MenuManageRemotes),
         MenuItem::action(
-            tr("管理远端仓库 (Remotes)…", "Manage Remotes…"),
-            MenuManageRemotes,
-        ),
-        MenuItem::action(
-            tr("配置项目代理…", "Configure Repository Proxy…"),
+            tr!(COMMON_CONFIGURE_REPOSITORY_PROXY_ACTION),
             MenuConfigureProxy,
         ),
-        MenuItem::action(
-            tr("管理工作树 (Worktrees)…", "Manage Worktrees…"),
-            MenuManageWorktrees,
-        ),
+        MenuItem::action(tr!(MENU_MANAGE_WORKTREES_ACTION), MenuManageWorktrees),
         MenuItem::separator(),
-        MenuItem::action(tr("保存 Stash…", "Stash Changes…"), MenuOpenStash),
-        MenuItem::action(tr("搁置到 Shelf…", "Shelve Changes…"), MenuOpenShelf),
-        MenuItem::action(
-            tr("扫描嵌套子仓库…", "Scan Nested Repositories…"),
-            MenuScanNested,
-        ),
+        MenuItem::action(tr!(MENU_STASH_CHANGES_ACTION), MenuOpenStash),
+        MenuItem::action(tr!(MENU_SHELVE_CHANGES_ACTION), MenuOpenShelf),
+        MenuItem::action(tr!(COMMON_SCAN_NESTED_REPOSITORIES_ACTION), MenuScanNested),
     ]);
 
-    let window_menu = Menu::new(tr("窗口", "Window")).items([
-        MenuItem::action(tr("最小化", "Minimize"), MinimizeWindow),
-        MenuItem::action(tr("缩放", "Zoom"), ZoomWindow),
+    let window_menu = Menu::new(tr!(MENU_WINDOW)).items([
+        MenuItem::action(tr!(COMMON_MINIMIZE), MinimizeWindow),
+        MenuItem::action(tr!(MENU_ZOOM_MENU), ZoomWindow),
         MenuItem::separator(),
-        MenuItem::action(tr("切换全屏", "Toggle Full Screen"), ToggleFullScreen),
+        MenuItem::action(tr!(MENU_TOGGLE_FULL_SCREEN), ToggleFullScreen),
     ]);
 
-    let help_menu = Menu::new(tr("帮助", "Help")).items([
-        MenuItem::action(tr("快捷键一览…", "Keyboard Shortcuts…"), OpenShortcuts),
+    let help_menu = Menu::new(tr!(MENU_HELP)).items([
+        MenuItem::action(tr!(MENU_KEYBOARD_SHORTCUTS_ACTION), OpenShortcuts),
         MenuItem::separator(),
-        MenuItem::action(tr("GitHub 仓库主页", "GitHalo on GitHub"), OpenGitHub),
-        MenuItem::action(tr("更新日志与发布页", "Releases & Changelog"), OpenReleases),
-        MenuItem::action(tr("反馈问题 / 提交建议", "Report an Issue…"), ReportIssue),
+        MenuItem::action(tr!(MENU_GITHALO_GITHUB), OpenGitHub),
+        MenuItem::action(tr!(MENU_RELEASES_CHANGELOG), OpenReleases),
+        MenuItem::action(tr!(MENU_REPORT_ISSUE_ACTION), ReportIssue),
     ]);
 
     cx.set_menus([
@@ -732,14 +711,8 @@ impl DesktopView {
         .on_action(cx.listener(|view, _: &SetThemeDark, window, cx| {
             view.set_theme(ThemePreference::Dark, window, cx);
         }))
-        .on_action(cx.listener(|view, _: &SetLangSystem, _, cx| {
-            view.set_language(LanguagePreference::System, cx);
-        }))
-        .on_action(cx.listener(|view, _: &SetLangZh, _, cx| {
-            view.set_language(LanguagePreference::ZhCn, cx);
-        }))
-        .on_action(cx.listener(|view, _: &SetLangEn, _, cx| {
-            view.set_language(LanguagePreference::EnUs, cx);
+        .on_action(cx.listener(|view, action: &SetLanguage, _, cx| {
+            view.set_language(action.0, cx);
         }))
         .on_action(cx.listener(|view, _: &ZoomIn, window, cx| {
             view.step_ui_scale(10, window, cx);
@@ -898,10 +871,12 @@ impl DesktopView {
 
     pub(super) fn about_dialog(&self, cx: &mut Context<Self>) -> Div {
         let version = env!("CARGO_PKG_VERSION");
-        let diag = format!(
-            "GitHalo v{version}\nEngine: Rust 2024 + GPUI (GPU Accelerated)\nOS: {} ({})\nLicense: Apache-2.0\nRepository: {GITHUB_URL}",
-            std::env::consts::OS,
-            std::env::consts::ARCH,
+        let diag = tr_format!(
+            MenuDiagnostics,
+            version,
+            value = std::env::consts::OS,
+            value_other = std::env::consts::ARCH,
+            github_url = GITHUB_URL
         );
         let diag_copy = diag.clone();
 
@@ -915,17 +890,19 @@ impl DesktopView {
                     .items_center()
                     .gap(px(10.))
                     .child(dialog_heading("GitHalo"))
-                    .child(pill(format!("v{version}"), theme().accent_bg, theme().accent_border, theme().link)),
+                    .child(pill(
+                        format!("v{version}"),
+                        theme().accent_bg,
+                        theme().accent_border,
+                        theme().link,
+                    )),
             )
             .child(
                 div()
                     .text_size(px(12.5))
                     .text_color(rgb(theme().muted))
                     .line_height(px(18.))
-                    .child(tr(
-                        "基于 Rust + GPUI 构建的开源原生高性能桌面 Git 客户端，集多仓分组同步看板、完整 Git 工作流、专业代码编辑器与语法高亮 Diff 于一体。",
-                        "A fast, open-source native desktop Git client built with Rust and GPUI — combining a multi-repo sync cockpit, full Git workflows, integrated code editor, and syntax-highlighted diffs.",
-                    )),
+                    .child(tr!(MENU_FAST_OPEN_SOURCE_NATIVE_DESKTOP_GIT_CLIENT)),
             )
             .child(
                 div()
@@ -939,20 +916,14 @@ impl DesktopView {
                     .gap(px(4.))
                     .text_size(px(11.5))
                     .text_color(rgb(theme().subtle))
-                    .child(format!(
-                        "{}: Rust 2024 + GPUI + syntect",
-                        tr("核心技术栈", "Engine")
-                    ))
+                    .child(format!("{}: Rust 2024 + GPUI + syntect", tr!(MENU_ENGINE)))
                     .child(format!(
                         "{}: {} ({})",
-                        tr("运行平台", "Platform"),
+                        tr!(MENU_PLATFORM),
                         std::env::consts::OS,
                         std::env::consts::ARCH
                     ))
-                    .child(format!(
-                        "{}: Apache License 2.0",
-                        tr("开源协议", "License")
-                    )),
+                    .child(format!("{}: Apache License 2.0", tr!(MENU_LICENSE))),
             )
             .child(
                 div()
@@ -961,29 +932,19 @@ impl DesktopView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        text_button(
-                            "about-copy-info",
-                            tr("复制版本信息", "Copy Version Info"),
-                            false,
-                        )
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(diag_copy.clone()));
-                            view.notice = Some(
-                                tr("已复制版本信息到剪贴板", "Copied version info to clipboard")
-                                    .to_owned(),
-                            );
-                            cx.notify();
-                        })),
+                        text_button("about-copy-info", tr!(MENU_COPY_VERSION_INFO), false)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(diag_copy.clone()));
+                                view.notice =
+                                    Some(tr!(MENU_COPIED_VERSION_INFO_CLIPBOARD).to_owned());
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        text_button(
-                            "about-check-updates",
-                            tr("检查更新…", "Check for Updates…"),
-                            false,
-                        )
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_update_dialog(window, cx);
-                        })),
+                        text_button("about-check-updates", tr!(MENU_CHECK_UPDATES_ACTION), false)
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_update_dialog(window, cx);
+                            })),
                     )
                     .child(
                         text_button("about-github", "GitHub", false).on_click(cx.listener(
@@ -993,7 +954,7 @@ impl DesktopView {
                         )),
                     )
                     .child(
-                        text_button("about-close", tr("关闭", "Close"), true).on_click(
+                        text_button("about-close", tr!(COMMON_CLOSE), true).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     ),
@@ -1019,100 +980,52 @@ impl DesktopView {
         };
         let sections: Vec<(&'static str, Vec<(String, &'static str)>)> = vec![
             (
-                tr("通用与布局", "General & Layout"),
+                tr!(MENU_GENERAL_LAYOUT),
                 vec![
-                    (
-                        format!("{shift_primary}P"),
-                        tr("在更多操作中查找", "Search More Actions"),
-                    ),
-                    (format!("{m},"), tr("打开设置", "Open Settings")),
-                    (format!("{m}O"), tr("添加本地仓库", "Add Local Repository")),
-                    (format!("{m}\\"), tr("显示 / 隐藏侧边栏", "Toggle Sidebar")),
-                    (
-                        format!("{m}1 – {m}5"),
-                        tr(
-                            "切换侧边栏页签（仓库 / 文件 / Commit / Worktree / Stash）",
-                            "Switch Sidebar Panels",
-                        ),
-                    ),
-                    (
-                        format!("{m}B"),
-                        tr("显示 / 隐藏 Log 分支面板", "Toggle Branches Panel"),
-                    ),
-                    (
-                        format!("{m}W"),
-                        tr("关闭当前标签或浮层", "Close Active Tab / Dialog"),
-                    ),
+                    (format!("{shift_primary}P"), tr!(MENU_SEARCH_MORE_ACTIONS)),
+                    (format!("{m},"), tr!(MENU_OPEN_SETTINGS)),
+                    (format!("{m}O"), tr!(MENU_ADD_LOCAL_REPOSITORY)),
+                    (format!("{m}\\"), tr!(MENU_TOGGLE_SIDEBAR)),
+                    (format!("{m}1 – {m}5"), tr!(MENU_SWITCH_SIDEBAR_PANELS)),
+                    (format!("{m}B"), tr!(MENU_TOGGLE_BRANCHES_PANEL)),
+                    (format!("{m}W"), tr!(MENU_CLOSE_ACTIVE_TAB_DIALOG)),
                     (
                         format!("{m}= / {m}- / {m}0"),
-                        tr("放大 / 缩小 / 重置界面缩放", "Zoom In / Out / Reset Scale"),
+                        tr!(MENU_ZOOM_OUT_RESET_SCALE),
                     ),
                     (
                         format!("{opt}{m}= / {opt}{m}- / {opt}{m}0"),
-                        tr(
-                            "增大 / 减小 / 重置代码字号",
-                            "Increase / Decrease / Reset Code Font Size",
-                        ),
+                        tr!(MENU_INCREASE_DECREASE_RESET_CODE_FONT_SIZE),
                     ),
                 ],
             ),
             (
-                tr("Git 工作流", "Git Workflows"),
+                tr!(MENU_GIT_WORKFLOWS),
                 vec![
-                    (format!("{m}K"), tr("打开 Commit 面板", "Open Commit Panel")),
-                    (
-                        format!("{m}Enter"),
-                        tr("在 Commit 框内直接提交", "Commit in Commit Box"),
-                    ),
-                    (
-                        format!("{shift_primary}Enter"),
-                        tr("提交并推送", "Commit & Push"),
-                    ),
-                    (
-                        format!("{m}T / {shift_primary}T"),
-                        tr("拉取 (Pull) / 获取更新 (Fetch)", "Pull / Fetch"),
-                    ),
-                    (format!("{shift_primary}K"), tr("推送 (Push)", "Push")),
-                    (
-                        format!("{m}L"),
-                        tr("聚焦 Log 历史搜索框", "Search Commit Log"),
-                    ),
+                    (format!("{m}K"), tr!(MENU_OPEN_COMMIT_PANEL)),
+                    (format!("{m}Enter"), tr!(MENU_COMMIT_COMMIT_BOX)),
+                    (format!("{shift_primary}Enter"), tr!(MENU_COMMIT_PUSH)),
+                    (format!("{m}T / {shift_primary}T"), tr!(MENU_PULL_FETCH)),
+                    (format!("{shift_primary}K"), tr!(MENU_PUSH)),
+                    (format!("{m}L"), tr!(MENU_SEARCH_COMMIT_LOG)),
                     (
                         format!("{shift} / {m}Click · {shift} ↑/↓"),
-                        tr(
-                            "Log 多选提交并查看聚合变更",
-                            "Multi-select Commits & Combined Diff",
-                        ),
+                        tr!(MENU_MULTI_SELECT_COMMITS_COMBINED_DIFF),
                     ),
                 ],
             ),
             (
-                tr("内置代码编辑器", "Code Editor"),
+                tr!(MENU_CODE_EDITOR),
                 vec![
-                    (format!("{m}S"), tr("保存当前文件", "Save Active File")),
-                    (
-                        format!("{m}F / {opt}{m}F"),
-                        tr("页内查找 / 查找并替换", "Find / Replace in File"),
-                    ),
-                    (format!("{m}G"), tr("跳转到指定行", "Go to Line")),
-                    (
-                        "F3".to_owned(),
-                        tr("添加 / 移除当前行书签", "Toggle Line Bookmark"),
-                    ),
-                    (
-                        format!("{m}Z / {shift_primary}Z"),
-                        tr("撤销 / 重做（含单块回滚）", "Undo / Redo"),
-                    ),
-                    (
-                        "Tab / ⇧Tab".to_owned(),
-                        tr("智能缩进 / 块反缩进", "Indent / Outdent"),
-                    ),
+                    (format!("{m}S"), tr!(MENU_SAVE_ACTIVE_FILE)),
+                    (format!("{m}F / {opt}{m}F"), tr!(MENU_FIND_REPLACE_FILE)),
+                    (format!("{m}G"), tr!(MENU_GO_LINE)),
+                    ("F3".to_owned(), tr!(MENU_TOGGLE_LINE_BOOKMARK)),
+                    (format!("{m}Z / {shift_primary}Z"), tr!(MENU_UNDO_REDO)),
+                    ("Tab / ⇧Tab".to_owned(), tr!(MENU_INDENT_OUTDENT)),
                     (
                         format!("{shift_primary}V"),
-                        tr(
-                            "切换 Markdown 分屏 / 预览",
-                            "Toggle Markdown Split / Preview",
-                        ),
+                        tr!(MENU_TOGGLE_MARKDOWN_SPLIT_PREVIEW),
                     ),
                 ],
             ),
@@ -1122,7 +1035,7 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(dialog_heading(tr("快捷键一览", "Keyboard Shortcuts")))
+            .child(dialog_heading(tr!(COMMON_KEYBOARD_SHORTCUTS)))
             .child(
                 div()
                     .id("shortcuts-list")
@@ -1187,7 +1100,7 @@ impl DesktopView {
             )
             .child(
                 div().flex().justify_end().child(
-                    text_button("shortcuts-close", tr("关闭", "Close"), true).on_click(
+                    text_button("shortcuts-close", tr!(COMMON_CLOSE), true).on_click(
                         cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                     ),
                 ),

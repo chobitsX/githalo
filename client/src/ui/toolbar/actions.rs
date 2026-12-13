@@ -7,7 +7,9 @@ use crate::ui::overlay::{Dialog, PathOperation};
 use crate::ui::{DesktopView, StashSubTab};
 use githalo::branch_ops::RemoteOperation;
 use githalo::code_style::DEFAULT_CODE_FONT_SIZE;
-use githalo::i18n::{CommitDetailsPosition, MarkdownViewMode, tr};
+use githalo::i18n::LocalizedText;
+use githalo::i18n::msg;
+use githalo::i18n::{CommitDetailsPosition, MarkdownViewMode};
 use githalo::theme::{self as app_theme, ThemePreference};
 use githalo::workspace::{Action, DailyAction, Panel, WorktreeId};
 use gpui::{Context, Window};
@@ -256,20 +258,32 @@ pub(super) fn action_rows(
     let tokens: Vec<_> = normalized.split_whitespace().collect();
     let searching = !tokens.is_empty();
     let show_update = update_label.is_some();
+    let update_search = if searching {
+        update_label.as_deref().map(str::to_lowercase)
+    } else {
+        None
+    };
     let mut rows = Vec::new();
-    let mut add = |command, icon, zh: &'static str, en: &'static str, shortcut| {
-        let mut label = tr(zh, en).to_owned();
-        if matches!(command, CheckForUpdates)
-            && let Some(status) = &update_label
-        {
-            label = status.clone();
+    let mut add = |command, icon, text: LocalizedText, shortcut| {
+        let is_update = matches!(command, CheckForUpdates);
+        if !tokens.iter().all(|token| {
+            (is_update && update_search.as_ref().is_some_and(|s| s.contains(token)))
+                || text.translations().iter().any(|label| {
+                    label.contains(token)
+                        || label
+                            .as_bytes()
+                            .windows(token.len())
+                            .any(|w| w.eq_ignore_ascii_case(token.as_bytes()))
+                })
+        }) {
+            return;
         }
-        if searching {
-            let names = format!("{zh} {en} {label}").to_lowercase();
-            if !tokens.iter().all(|word| names.contains(word)) {
-                return;
-            }
+        let label = if is_update {
+            update_label.as_deref().unwrap_or_else(|| text.get())
+        } else {
+            text.get()
         }
+        .to_owned();
         rows.push(PickerRow::Action {
             command,
             label,
@@ -278,20 +292,13 @@ pub(super) fn action_rows(
         });
     };
     if has_repo {
-        add(NewBranch, Icon::Branch, "新建分支…", "New Branch…", "");
-        add(
-            ManageRemotes,
-            Icon::Globe,
-            "管理远端…",
-            "Manage Remotes…",
-            "",
-        );
-        add(ManageTags, Icon::Tag, "管理标签…", "Manage Tags…", "");
+        add(NewBranch, Icon::Branch, msg::COMMON_NEW_BRANCH_ACTION, "");
+        add(ManageRemotes, Icon::Globe, msg::ACTION_MANAGE_REMOTES, "");
+        add(ManageTags, Icon::Tag, msg::COMMON_MANAGE_TAGS_ACTION, "");
         add(
             ManageWorktrees,
             Icon::Branch,
-            "打开 Worktree 面板",
-            "Open Worktree Panel",
+            msg::ACTION_OPEN_WORKTREE_PANEL,
             key_label("⌘4", "Ctrl+4"),
         );
     }
@@ -299,38 +306,23 @@ pub(super) fn action_rows(
         add(
             AddLocalRepo,
             Icon::Add,
-            "添加本地仓库…",
-            "Add Local Repository…",
+            msg::COMMON_ADD_LOCAL_REPOSITORY_ACTION,
             key_label("⌘O", "Ctrl+O"),
         );
-        add(
-            CloneRepo,
-            Icon::Download,
-            "克隆仓库…",
-            "Clone Repository…",
-            "",
-        );
-        add(
-            InitRepo,
-            Icon::RepoBook,
-            "初始化仓库…",
-            "Init Repository…",
-            "",
-        );
+        add(CloneRepo, Icon::Download, msg::ACTION_CLONE_REPOSITORY, "");
+        add(InitRepo, Icon::RepoBook, msg::ACTION_INIT_REPOSITORY, "");
     }
     add(
         OpenSettings,
         Icon::Settings,
-        "偏好设置…",
-        "Preferences & Settings…",
+        msg::ACTION_PREFERENCES_SETTINGS,
         key_label("⌘,", "Ctrl+,"),
     );
     if show_update || searching {
         add(
             CheckForUpdates,
             Icon::Refresh,
-            "检查软件更新…",
-            "Check for Updates…",
+            msg::ACTION_CHECK_UPDATES,
             "",
         );
     }
@@ -342,88 +334,71 @@ pub(super) fn action_rows(
         add(
             ChooseRepository,
             Icon::Repositories,
-            "切换仓库…",
-            "Switch Repository…",
+            msg::ACTION_SWITCH_REPOSITORY,
             "",
         );
         add(
             Fetch,
             Icon::Refresh,
-            "获取远端更新",
-            "Fetch Remote Updates",
+            msg::ACTION_FETCH_REMOTE_UPDATES,
             key_label("⇧⌘T", "Ctrl+Shift+T"),
         );
         add(
             Pull,
             Icon::Download,
-            "拉取当前分支…",
-            "Pull Current Branch…",
+            msg::ACTION_PULL_CURRENT_BRANCH,
             key_label("⌘T", "Ctrl+T"),
         );
         add(
             Push,
             Icon::Upload,
-            "推送当前分支…",
-            "Push Current Branch…",
+            msg::ACTION_PUSH_CURRENT_BRANCH,
             key_label("⇧⌘K", "Ctrl+Shift+K"),
         );
         add(
             ShowPanel(Panel::Commit),
             Icon::File,
-            "打开 Commit 提交面板",
-            "Open Commit Panel",
+            msg::ACTION_OPEN_COMMIT_PANEL,
             key_label("⌘K", "Ctrl+K"),
         );
-        add(CreateTag, Icon::Tag, "新建标签…", "Create Tag…", "");
+        add(CreateTag, Icon::Tag, msg::ACTION_CREATE_TAG, "");
         add(
             StashSave,
             Icon::Shelve,
-            "保存 Stash…",
-            "Stash Working Changes…",
+            msg::ACTION_STASH_WORKING_CHANGES,
             "",
         );
         add(
             ShelveChanges,
             Icon::Shelve,
-            "搁置改动到 Shelf…",
-            "Shelve Changes to Shelf…",
+            msg::ACTION_SHELVE_CHANGES_SHELF,
             "",
         );
         add(
             ScanNested,
             Icon::Stack,
-            "扫描嵌套子仓库…",
-            "Scan Nested Repositories…",
+            msg::COMMON_SCAN_NESTED_REPOSITORIES_ACTION,
             "",
         );
         add(
             ConfigureRepoProxy,
             Icon::Globe,
-            "配置项目代理…",
-            "Configure Repository Proxy…",
+            msg::COMMON_CONFIGURE_REPOSITORY_PROXY_ACTION,
             "",
         );
-        add(
-            NewFile,
-            Icon::File,
-            "新建项目文件…",
-            "New Project File…",
-            "",
-        );
+        add(NewFile, Icon::File, msg::ACTION_NEW_PROJECT_FILE, "");
         if cfg!(target_os = "macos") {
             add(
                 RevealInFinder,
                 Icon::Folder,
-                "在 Finder 中显示当前仓库",
-                "Reveal Repository in Finder",
+                msg::COMMON_REVEAL_REPOSITORY_FINDER,
                 "",
             );
         } else {
             add(
                 RevealInFinder,
                 Icon::Folder,
-                "在文件管理器中显示当前仓库",
-                "Reveal Repository in File Manager",
+                msg::COMMON_REVEAL_REPOSITORY_FILE_MANAGER,
                 "",
             );
         }
@@ -431,194 +406,147 @@ pub(super) fn action_rows(
     add(
         NewGroup,
         Icon::Add,
-        "新建仓库分组…",
-        "New Repository Group…",
+        msg::COMMON_NEW_REPOSITORY_GROUP_ACTION,
         "",
     );
     add(
         ConfigureGlobalProxy,
         Icon::Globe,
-        "配置全局网络代理…",
-        "Configure Global Network Proxy…",
+        msg::ACTION_CONFIGURE_GLOBAL_NETWORK_PROXY,
         "",
     );
     add(
         ShowPanel(Panel::Repositories),
         Icon::Repositories,
-        "显示仓库面板",
-        "Show Repositories Panel",
+        msg::ACTION_SHOW_REPOSITORIES_PANEL,
         key_label("⌘1", "Ctrl+1"),
     );
     add(
         ShowPanel(Panel::ProjectFiles),
         Icon::Folder,
-        "显示项目文件面板",
-        "Show Project Files Panel",
+        msg::ACTION_SHOW_PROJECT_FILES_PANEL,
         key_label("⌘2", "Ctrl+2"),
     );
     add(
         ShowPanel(Panel::Worktrees),
         Icon::Branch,
-        "显示 Worktree 面板",
-        "Show Worktree Panel",
+        msg::ACTION_SHOW_WORKTREE_PANEL,
         key_label("⌘4", "Ctrl+4"),
     );
     add(
         ShowPanel(Panel::Stash),
         Icon::Shelve,
-        "显示 Stash / Shelf 面板",
-        "Show Stash / Shelf Panel",
+        msg::ACTION_SHOW_STASH_SHELF_PANEL,
         key_label("⌘5", "Ctrl+5"),
     );
     add(
         ToggleBranchesColumn,
         Icon::PanelLeft,
-        "显示 / 隐藏独立分支分栏",
-        "Toggle Standalone Branches Column",
+        msg::ACTION_TOGGLE_STANDALONE_BRANCHES_COLUMN,
         key_label("⌘B", "Ctrl+B"),
     );
     add(
         ToggleBranchesDrawer,
         Icon::Branch,
-        "显示 / 隐藏侧栏底部分支抽屉",
-        "Toggle Sidebar Branches Drawer",
+        msg::ACTION_TOGGLE_SIDEBAR_BRANCHES_DRAWER,
         "",
     );
     add(
         ToggleCommitDetails,
         Icon::PanelRight,
-        "显示 / 隐藏提交详情面板",
-        "Toggle Commit Details Pane",
+        msg::ACTION_TOGGLE_COMMIT_DETAILS_PANE,
         "",
     );
     add(
         ToggleCommitDetailsPosition,
         Icon::PanelBottom,
-        "切换提交详情位置（右侧 / 底部）",
-        "Toggle Commit Details Position (Right / Bottom)",
+        msg::ACTION_TOGGLE_COMMIT_DETAILS_POSITION_RIGHT_BOTTOM,
         "",
     );
     add(
         ToggleDiffMode,
         Icon::Compare,
-        "切换并排 / 统一 Diff 视图",
-        "Toggle Split / Unified Diff",
+        msg::ACTION_TOGGLE_SPLIT_UNIFIED_DIFF,
         "",
     );
     add(
         ToggleDiffIgnoreWhitespace,
         Icon::Compare,
-        "切换 Diff 忽略空白字符变更",
-        "Toggle Ignore Whitespace Changes in Diff",
+        msg::ACTION_TOGGLE_IGNORE_WHITESPACE_CHANGES_DIFF,
         "",
     );
     add(
         ToggleDiffShowWhitespace,
         Icon::Eye,
-        "切换显示空白字符（空格 / Tab / 行尾空白）",
-        "Toggle Show Whitespace Characters",
+        msg::ACTION_TOGGLE_SHOW_WHITESPACE_CHARACTERS,
         "",
     );
     add(
         CodeFontIncrease,
         Icon::Add,
-        "增大代码字号",
-        "Increase Code Font Size",
+        msg::ACTION_INCREASE_CODE_FONT_SIZE,
         key_label("⌥⌘=", "Ctrl+Alt+="),
     );
     add(
         CodeFontDecrease,
         Icon::Minus,
-        "减小代码字号",
-        "Decrease Code Font Size",
+        msg::ACTION_DECREASE_CODE_FONT_SIZE,
         key_label("⌥⌘-", "Ctrl+Alt+-"),
     );
     add(
         CodeFontReset,
         Icon::Refresh,
-        "重置代码字号为默认 (13px)",
-        "Reset Code Font Size (13px)",
+        msg::ACTION_RESET_CODE_FONT_SIZE_13PX,
         key_label("⌥⌘0", "Ctrl+Alt+0"),
     );
     add(
         OpenCodeDiffSettings,
         Icon::Settings,
-        "打开代码与差异设置…",
-        "Code & Diff Settings…",
+        msg::ACTION_CODE_DIFF_SETTINGS,
         "",
     );
     add(
         SetMarkdownViewMode(MarkdownViewMode::Source),
         Icon::File,
-        "Markdown 源码视图",
-        "Markdown Source View",
+        msg::ACTION_MARKDOWN_SOURCE_VIEW,
         "",
     );
     add(
         SetMarkdownViewMode(MarkdownViewMode::Split),
         Icon::Compare,
-        "Markdown 分屏预览",
-        "Markdown Split Preview",
+        msg::ACTION_MARKDOWN_SPLIT_PREVIEW,
         "",
     );
     add(
         SetMarkdownViewMode(MarkdownViewMode::Preview),
         Icon::Eye,
-        "Markdown 纯预览模式",
-        "Markdown Preview Only",
+        msg::ACTION_MARKDOWN_PREVIEW_ONLY,
         "",
     );
     add(
         ToggleMarkdownToc,
         Icon::ListTree,
-        "显示 / 隐藏 Markdown 大纲",
-        "Toggle Markdown Outline (TOC)",
+        msg::ACTION_TOGGLE_MARKDOWN_OUTLINE_TOC,
         "",
     );
     if app_theme::is_light() {
-        add(
-            ToggleTheme,
-            Icon::Eye,
-            "切换为深色主题",
-            "Switch to Dark Theme",
-            "",
-        );
+        add(ToggleTheme, Icon::Eye, msg::ACTION_SWITCH_DARK_THEME, "");
     } else {
-        add(
-            ToggleTheme,
-            Icon::Eye,
-            "切换为浅色主题",
-            "Switch to Light Theme",
-            "",
-        );
+        add(ToggleTheme, Icon::Eye, msg::ACTION_SWITCH_LIGHT_THEME, "");
     }
     add(
         SetTheme(ThemePreference::System),
         Icon::Settings,
-        "外观主题跟随系统",
-        "Appearance: Follow System",
+        msg::ACTION_APPEARANCE_FOLLOW_SYSTEM,
         "",
     );
     add(
         ReloadAll,
         Icon::Reload,
-        "从磁盘重新加载全部状态",
-        "Reload All from Disk",
+        msg::ACTION_RELOAD_ALL_DISK,
         key_label("⌥⌘Y", "Ctrl+Alt+Y"),
     );
-    add(
-        OpenShortcuts,
-        Icon::Eye,
-        "查看快捷键一览…",
-        "Keyboard Shortcuts…",
-        "",
-    );
-    add(
-        OpenAbout,
-        Icon::RepoBook,
-        "关于 GitHalo",
-        "About GitHalo",
-        "",
-    );
+    add(OpenShortcuts, Icon::Eye, msg::ACTION_KEYBOARD_SHORTCUTS, "");
+    add(OpenAbout, Icon::RepoBook, msg::COMMON_ABOUT_GITHALO, "");
     rows
 }

@@ -1,3 +1,4 @@
+use crate::tr;
 use std::{path::Path, process::Command};
 
 use super::StashEntry;
@@ -87,10 +88,10 @@ impl StashParents {
             parents.next(),
             parents.next(),
         ) else {
-            return Err("Stash 提交缺少有效的父提交结构".into());
+            return Err(tr!(STASH_CONTENT_STASH_COMMIT_HAS_INVALID_PARENTS).into());
         };
         if base != entry.base_oid {
-            return Err("Stash 的基准提交与所选记录不一致".into());
+            return Err(tr!(STASH_CONTENT_STASH_BASE_COMMIT_DOES_NOT_MATCH_SELECTED_ENTRY).into());
         }
         Ok(Self {
             base,
@@ -108,9 +109,12 @@ impl StashParents {
                 let untracked = self
                     .untracked
                     .as_deref()
-                    .ok_or("此 Stash 未保存未跟踪文件")?;
+                    .ok_or(tr!(STASH_CONTENT_STASH_DOES_NOT_CONTAIN_UNTRACKED_FILES))?;
                 if !parent_oids(root, untracked)?.is_empty() {
-                    return Err("Stash 的未跟踪文件提交必须是根提交".into());
+                    return Err(tr!(
+                        STASH_CONTENT_UNTRACKED_FILES_COMMIT_STASH_MUST_BE_ROOT_COMMIT
+                    )
+                    .into());
                 }
                 (None, untracked)
             }
@@ -128,13 +132,13 @@ impl StashParents {
 
 fn parent_oids(root: &Path, oid: &str) -> Result<Vec<String>, String> {
     if !is_oid(oid.as_bytes()) {
-        return Err("Stash 提交 ID 无效".into());
+        return Err(tr!(STASH_CONTENT_INVALID_STASH_COMMIT_ID).into());
     }
     let raw = checked(
         read_command(root)
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .args(["cat-file", "commit", oid]),
-        "无法读取 Stash 提交",
+        tr!(STASH_CONTENT_FAILED_READ_STASH_COMMIT),
     )?;
     raw.split(|&byte| byte == b'\n')
         .take_while(|line| !line.is_empty())

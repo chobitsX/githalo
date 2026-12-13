@@ -1,6 +1,7 @@
 //! Only draw controls when the compositor has delegated the frame to us.
 //! The compositor still owns all movement, resizing, snapping and maximizing.
 use super::{DesktopView, components::*, toolbar, tr};
+use githalo::tr;
 use gpui::{
     App, Context, CursorStyle, Decorations, Div, MouseButton, MouseMoveEvent, Pixels, Point,
     ResizeEdge, Stateful, Tiling, Window, WindowButton, WindowButtonLayout, div, prelude::*, px,
@@ -78,12 +79,12 @@ impl WindowFrame {
             };
             bar = bar.child(group.children(side.into_iter().flatten().map(|button| {
                 let (icon, label) = match button {
-                    WindowButton::Minimize => (Icon::Minus, tr("最小化", "Minimize")),
+                    WindowButton::Minimize => (Icon::Minus, tr!(COMMON_MINIMIZE)),
                     WindowButton::Maximize if self.maximized => {
-                        (Icon::WindowRestore, tr("还原窗口", "Restore"))
+                        (Icon::WindowRestore, tr!(UI_LINUX_WINDOW_RESTORE))
                     }
-                    WindowButton::Maximize => (Icon::WindowMaximize, tr("最大化", "Maximize")),
-                    WindowButton::Close => (Icon::Close, tr("关闭窗口", "Close Window")),
+                    WindowButton::Maximize => (Icon::WindowMaximize, tr!(UI_LINUX_WINDOW_MAXIMIZE)),
+                    WindowButton::Close => (Icon::Close, tr!(UI_LINUX_WINDOW_CLOSE_WINDOW)),
                 };
                 icon_button(button.id(), icon, label)
                     .size(px(BUTTON))

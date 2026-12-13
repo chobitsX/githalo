@@ -1,7 +1,9 @@
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use githalo::i18n::{is_zh, tr};
 use githalo::workspace::{
     Action, ContainerDiscovery, DiscoveredNestedRepo, GroupId, NestedAdoptMode, WorktreeId,
 };
@@ -68,7 +70,7 @@ impl DesktopView {
         let selected: BTreeSet<PathBuf> = repos.iter().map(|r| r.root.clone()).collect();
         let group_name = cx.new(|cx| {
             TextField::new(
-                tr("输入新分组名称", "Enter new group name"),
+                msg::UI_NESTED_ENTER_NEW_GROUP_NAME,
                 parent_name.clone(),
                 false,
                 cx,
@@ -121,8 +123,8 @@ impl DesktopView {
                 .iter()
                 .find(|g| g.id == Some(gid))
                 .map(|g| g.name.clone())
-                .unwrap_or_else(|| tr("目标分组", "Target Group").to_owned()),
-            None => tr("未分组", "Ungrouped").to_owned(),
+                .unwrap_or_else(|| tr!(UI_NESTED_TARGET_GROUP).to_owned()),
+            None => tr!(UNGROUPED).to_owned(),
         };
         let default_placement = if discovery.group.is_some() {
             NestedPlacementChoice::Primary
@@ -132,7 +134,7 @@ impl DesktopView {
         let selected: BTreeSet<PathBuf> = discovery.repos.iter().map(|r| r.root.clone()).collect();
         let group_name = cx.new(|cx| {
             TextField::new(
-                tr("输入新分组名称", "Enter new group name"),
+                msg::UI_NESTED_ENTER_NEW_GROUP_NAME,
                 discovery.folder_name.clone(),
                 false,
                 cx,
@@ -175,11 +177,7 @@ impl DesktopView {
                 parent_root,
                 ..
             } => {
-                let title = if is_zh() {
-                    format!("在「{parent_name}」下发现 {total} 个子仓库")
-                } else {
-                    format!("{total} Nested Repositories Found in “{parent_name}”")
-                };
+                let title = tr_format!(UiNestedNestedRepositoriesFound, parent_name, total);
                 (title, parent_root.display().to_string())
             }
             NestedDialogSource::Container {
@@ -187,37 +185,20 @@ impl DesktopView {
                 container_root,
                 ..
             } => {
-                let title = if is_zh() {
-                    format!("在文件夹「{folder_name}」中发现 {total} 个 Git 仓库")
-                } else {
-                    format!("{total} Git Repositories Found in “{folder_name}”")
-                };
+                let title = tr_format!(UiNestedGitRepositoriesFound, folder_name, total);
                 (title, container_root.display().to_string())
             }
         };
 
         let (primary_title, primary_desc, secondary_title, secondary_desc) = match &form.source {
             NestedDialogSource::Parent { parent_name, .. } => (
-                tr(
-                    "挂在父仓库下（推荐）",
-                    "Nest Under Parent Repo (Recommended)",
-                )
-                .to_owned(),
-                if is_zh() {
-                    format!(
-                        "折叠收纳在「{parent_name}」下方，保持侧栏整洁，支持展开单独管理与一键联动刷新"
-                    )
-                } else {
-                    format!(
-                        "Collapsible sub-tree under “{parent_name}” with aggregated sync badges and full Git controls"
-                    )
-                },
-                tr("新建独立分组", "Create a Separate Group").to_owned(),
-                tr(
-                    "把勾选的子仓库放入一个新的业务分组中平铺展示",
-                    "Place selected repositories into a dedicated business group",
-                )
-                .to_owned(),
+                tr!(UI_NESTED_NEST_UNDER_PARENT_REPO_RECOMMENDED).to_owned(),
+                tr_format!(
+                    UiNestedCollapsibleSubTreeUnderAggregatedSyncBadges,
+                    parent_name
+                ),
+                tr!(UI_NESTED_CREATE_SEPARATE_GROUP).to_owned(),
+                tr!(UI_NESTED_PLACE_SELECTED_REPOSITORIES_INTO_DEDICATED_BUSINESS_GROUP).to_owned(),
             ),
             NestedDialogSource::Container {
                 target_group,
@@ -225,29 +206,13 @@ impl DesktopView {
                 ..
             } => (
                 if target_group.is_some() {
-                    if is_zh() {
-                        format!("直接加入分组「{target_group_label}」")
-                    } else {
-                        format!("Add Directly to “{target_group_label}”")
-                    }
+                    tr_format!(UiNestedAddDirectly, target_group_label)
                 } else {
-                    tr("直接加入「未分组」", "Add to Ungrouped").to_owned()
+                    tr!(UI_NESTED_ADD_UNGROUPED).to_owned()
                 },
-                tr(
-                    "不新建分组，将所选仓库直接放到目标列表中",
-                    "Import selected repositories without creating a new group",
-                )
-                .to_owned(),
-                tr(
-                    "按文件夹名新建分组（推荐）",
-                    "Create Group from Folder (Recommended)",
-                )
-                .to_owned(),
-                tr(
-                    "新建一个业务分组并批量导入所选仓库，方便统一查看与刷新",
-                    "Create a dedicated group to monitor and fetch all imported repos together",
-                )
-                .to_owned(),
+                tr!(UI_NESTED_IMPORT_SELECTED_REPOSITORIES_WITHOUT_CREATING_NEW_GROUP).to_owned(),
+                tr!(UI_NESTED_CREATE_GROUP_FOLDER_RECOMMENDED).to_owned(),
+                tr!(UI_NESTED_CREATE_DEDICATED_GROUP_MONITOR_FETCH_ALL_IMPORTED).to_owned(),
             ),
         };
 
@@ -363,11 +328,7 @@ impl DesktopView {
         };
 
         let list_max_height = (viewport_height - px(370.)).clamp(px(140.), px(280.));
-        let selection_summary = if is_zh() {
-            format!("已选 {selected_count} / {total} 个仓库")
-        } else {
-            format!("{selected_count} of {total} selected")
-        };
+        let selection_summary = tr_format!(UiNestedSelected, selected_count, total);
 
         let list_card = div()
             .flex()
@@ -400,7 +361,7 @@ impl DesktopView {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                text_button("nested-select-all", tr("全选", "Select All"), false)
+                                text_button("nested-select-all", tr!(COMMON_SELECT_ALL), false)
                                     .h(px(21.))
                                     .px(px(7.))
                                     .text_size(px(11.))
@@ -416,7 +377,7 @@ impl DesktopView {
                                     })),
                             )
                             .child(
-                                text_button("nested-select-none", tr("全不选", "Clear"), false)
+                                text_button("nested-select-none", tr!(UI_NESTED_CLEAR), false)
                                     .h(px(21.))
                                     .px(px(7.))
                                     .text_size(px(11.))
@@ -550,15 +511,9 @@ impl DesktopView {
             });
 
         let confirm_label = if is_parent_mode {
-            if is_zh() {
-                format!("纳管所选 ({selected_count})")
-            } else {
-                format!("Adopt Selected ({selected_count})")
-            }
-        } else if is_zh() {
-            format!("导入所选 ({selected_count})")
+            tr_format!(UiNestedAdoptSelected, selected_count)
         } else {
-            format!("Import Selected ({selected_count})")
+            tr_format!(UiNestedImportSelected, selected_count)
         };
 
         let parent_for_dismiss = match &form.source {
@@ -595,17 +550,21 @@ impl DesktopView {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(rgb(theme().muted))
-                                .child(tr("新分组名称", "New group name")),
+                                .child(tr!(UI_NESTED_NEW_GROUP_NAME)),
                         )
                         .child(form.group_name.clone()),
                 )
             })
             .child(list_card)
             .when(form.truncated, |col| {
-                col.child(div().text_size(px(11.)).text_color(rgb(theme().warning)).child(tr(
-                    "目录层级较深或目录较多，已按安全上限截断扫描结果。",
-                    "Scan reached the directory safety limit; deeper directories were skipped.",
-                )))
+                col.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(theme().warning))
+                        .child(tr!(
+                            UI_NESTED_SCAN_REACHED_DIRECTORY_SAFETY_LIMIT_DEEPER_DIRECTORIES
+                        )),
+                )
             })
             .children(form.error.clone().map(|err| {
                 div()
@@ -622,14 +581,9 @@ impl DesktopView {
                     .child(div().when_some(parent_for_dismiss, |left, parent_id| {
                         let dismiss_paths = all_paths_for_dismiss.clone();
                         left.child(
-                            text_button(
-                                "nested-dismiss-all",
-                                tr("不再提示这些子仓库", "Ignore These"),
-                                false,
-                            )
-                            .text_color(rgb(theme().subtle))
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
+                            text_button("nested-dismiss-all", tr!(UI_NESTED_IGNORE_THESE), false)
+                                .text_color(rgb(theme().subtle))
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     view.close_overlay(window, cx);
                                     view.dispatch(
                                         Action::DismissNested {
@@ -638,8 +592,7 @@ impl DesktopView {
                                         },
                                         cx,
                                     );
-                                },
-                            )),
+                                })),
                         )
                     }))
                     .child(
@@ -648,7 +601,7 @@ impl DesktopView {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                text_button("nested-cancel", tr("取消", "Cancel"), false).on_click(
+                                text_button("nested-cancel", tr!(COMMON_CANCEL), false).on_click(
                                     cx.listener(|view, _, window, cx| {
                                         view.close_overlay(window, cx);
                                         view.dispatch(Action::ClearContainerDiscovery, cx);
@@ -682,7 +635,7 @@ impl DesktopView {
             return;
         }
         if form.selected.is_empty() {
-            form.error = Some(tr("请至少选择一个仓库", "Select at least one repository").into());
+            form.error = Some(tr!(UI_NESTED_SELECT_LEAST_ONE_REPOSITORY).into());
             cx.notify();
             return;
         }
@@ -695,7 +648,7 @@ impl DesktopView {
         let placement = form.placement;
         let group_name = form.group_name.read(cx).text().trim().to_owned();
         if placement == NestedPlacementChoice::NewGroup && group_name.is_empty() {
-            form.error = Some(tr("请输入分组名称", "Enter a group name").into());
+            form.error = Some(githalo::i18n::GROUP_NAME_REQUIRED.get().into());
             cx.notify();
             return;
         }

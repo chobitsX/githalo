@@ -10,7 +10,7 @@
 - ↓ 表示相对配置上游的落后提交数，↑ 表示领先提交数。打开时读取本地引用。点击仓库或组的刷新入口会执行后台 Fetch，单个仓库的错误单独展示。在当前工作树、分支和上游匹配时，可查看已验证的历史计数及对应时间。
 - 历史区默认读取最近 200 条可达提交并支持“加载更多”，可按作者、分支、日期（`author:`、`branch:`、`after:`、`before:`）、说明或哈希组合筛选。选择提交后，右侧显示变更文件与提交详情；支持左右分栏并排 Diff 与词级行内差异高亮，并可双击文件打开全宽「提交 Diff」标签页，或查看单文件历史与逐行 Blame。单文件 Diff 预览上限为 512 KiB，截断会在结尾标明。
 
-工作树登记、组成员、展开状态和 Fetch 记录保存在系统本地应用数据目录的 `githalo/workspace.sqlite3`（macOS 默认为 `~/Library/Application Support/githalo/workspace.sqlite3`），视图偏好保存在同目录的 `preferences.ini`。可通过 `GITHALO_DB` 指定独立的 SQLite 工作区文件（向后兼容 `GIT_CLIENT_DB`），通过 `GITHALO_LANG=en` 或 `GITHALO_LANG=zh` 临时覆盖界面语言。
+工作树登记、组成员、展开状态和 Fetch 记录保存在系统本地应用数据目录的 `githalo/workspace.sqlite3`（macOS 默认为 `~/Library/Application Support/githalo/workspace.sqlite3`），视图偏好保存在同目录的 `preferences.ini`。可通过 `GITHALO_DB` 指定独立的 SQLite 工作区文件（向后兼容 `GIT_CLIENT_DB`），选择“跟随系统”时可通过 `GITHALO_LANG=en` 或 `GITHALO_LANG=zh` 临时指定语言。未知语言和缺失译文回退到英文。维护翻译请参考[贡献指南](../CONTRIBUTING.md#writing-user-facing-messages)。
 
 ### 暂存、提交与分支
 

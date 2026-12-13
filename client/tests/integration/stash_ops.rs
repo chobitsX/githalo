@@ -322,7 +322,7 @@ fn no_changes_keeps_the_stack_and_unborn_worktrees_can_read_it() {
     assert!(
         save_stash(&list, &StashSaveOptions::default())
             .unwrap_err()
-            .contains("尚无提交")
+            .contains("before the first commit")
     );
 }
 
@@ -371,7 +371,7 @@ fn empty_index_save_refuses_files_and_ancestors_that_would_be_overwritten() {
         f.write(".git/info/exclude", format!("/{path}\n"));
         f.write(path, b"ignored and precious\n");
         let error = save_stash(&f.snapshot(), &StashSaveOptions::default()).unwrap_err();
-        assert!(error.contains("暂存区为空"));
+        assert!(error.contains("empty index"));
         assert!(error.contains(path));
         assert_eq!(f.read(path), b"ignored and precious\n");
         assert_eq!(f.git(&["ls-files"]), "");
@@ -388,7 +388,7 @@ fn empty_index_save_refuses_files_and_ancestors_that_would_be_overwritten() {
         fs::write(outside.join("main.rs"), b"outside contents\n").unwrap();
         symlink(&outside, f.target.root.join("src")).unwrap();
         let error = save_stash(&f.snapshot(), &StashSaveOptions::default()).unwrap_err();
-        assert!(error.contains("暂存区为空"));
+        assert!(error.contains("empty index"));
         assert!(error.contains("src"));
         assert_eq!(fs::read_link(f.target.root.join("src")).unwrap(), outside);
         assert_eq!(
@@ -415,7 +415,7 @@ fn save_preserves_excluded_files_that_obstruct_restoring_the_base() {
         let error = save_stash(&f.snapshot(), &options).unwrap_err();
         let [entry] = f.stack().try_into().unwrap();
         assert!(error.contains(&entry));
-        assert!(error.contains("已保存 Stash"));
+        assert!(error.contains("Saved stash"));
         assert_eq!(f.read("README.md/precious.txt"), b"keep this file\n");
         assert_eq!(
             f.git(&["ls-tree", "--name-only", &entry, "--", "README.md"]),
@@ -446,7 +446,10 @@ fn keep_index_refuses_to_overwrite_a_file_or_directory_that_blocks_index_paths()
             ..Default::default()
         };
         let error = save_stash(&f.snapshot(), &options).unwrap_err();
-        assert!(error.contains("保留暂存区会覆盖"), "{error}");
+        assert!(
+            error.contains("Keeping the index would overwrite"),
+            "{error}"
+        );
         assert!(error.contains("new"));
         assert_eq!(f.read(obstruction), b"also keep this\n");
         assert_eq!(f.read("README.md"), b"unrelated worktree edit\n");
@@ -540,7 +543,7 @@ fn pop_restores_without_index_and_removes_the_last_entry_only() {
     assert!(
         restore_stash(&snapshot, entry, &mode)
             .unwrap_err()
-            .contains("已移除")
+            .contains("was removed")
     );
 }
 
@@ -561,10 +564,13 @@ fn pop_conflict_keeps_the_exact_stash_and_reports_the_unmerged_path() {
     )
     .unwrap_err();
     let heading = error.lines().next().unwrap();
-    assert!(heading.starts_with(&format!("恢复有冲突，原 Stash {} 已保留", &oid[..12])));
+    assert!(heading.starts_with(&format!(
+        "Conflicts during restore. Original stash {} was kept",
+        &oid[..12]
+    )));
     assert!(heading.contains("src/main.rs"));
     assert!(error.contains(&oid));
-    assert!(error.contains("冲突文件"));
+    assert!(error.contains("Conflicted files"));
     assert!(error.contains("src/main.rs"));
     assert!(
         f.git(&["ls-files", "-u", "--", "src/main.rs"])
@@ -587,8 +593,8 @@ fn apply_refusal_reports_the_native_error_and_retained_entry_without_claiming_a_
     let error = restore_stash(&snapshot, &snapshot.entries()[0], &mode).unwrap_err();
     let heading = error.lines().next().unwrap();
     assert!(heading.contains("local changes"), "{error}");
-    assert!(heading.contains(&format!("原 Stash {} 已保留", &oid[..12])));
-    assert!(!heading.contains("冲突"));
+    assert!(heading.contains(&format!("Original stash {} was kept", &oid[..12])));
+    assert!(!heading.to_lowercase().contains("conflict"));
     assert_eq!(f.stack(), [oid]);
     assert_eq!(f.read("README.md"), b"local working change\n");
 }
@@ -667,7 +673,7 @@ fn changed_head_or_reinserted_and_duplicate_entries_are_rejected() {
     assert!(
         drop_stash(&snapshot, entry)
             .unwrap_err()
-            .contains("HEAD 已变更")
+            .contains("HEAD changed")
     );
     assert!(save_stash(&snapshot, &StashSaveOptions::default()).is_err());
     f.git(&["switch", "--quiet", "base"]);
@@ -676,11 +682,15 @@ fn changed_head_or_reinserted_and_duplicate_entries_are_rejected() {
     f.git(&["stash", "store", "--message", "duplicate", &first]);
     assert_eq!(f.stack(), [first.clone(), second.clone(), first.clone()]);
     let duplicated = f.snapshot();
-    assert!(drop_stash(&snapshot, entry).unwrap_err().contains("重复"));
+    assert!(
+        drop_stash(&snapshot, entry)
+            .unwrap_err()
+            .contains("Duplicate object IDs")
+    );
     assert!(
         drop_stash(&duplicated, &duplicated.entries()[2])
             .unwrap_err()
-            .contains("重复")
+            .contains("Duplicate object IDs")
     );
     let pop = StashRestoreMode::Pop {
         restore_index: false,
@@ -688,7 +698,7 @@ fn changed_head_or_reinserted_and_duplicate_entries_are_rejected() {
     assert!(
         restore_stash(&duplicated, &duplicated.entries()[2], &pop)
             .unwrap_err()
-            .contains("可以选择「应用」")
+            .contains("Choose Apply to keep the entry")
     );
     assert_eq!(f.git(&["status", "--porcelain"]), "");
     let apply = StashRestoreMode::Apply {
@@ -703,7 +713,7 @@ fn changed_head_or_reinserted_and_duplicate_entries_are_rejected() {
     assert!(
         drop_stash(&snapshot, entry)
             .unwrap_err()
-            .contains("重新存入")
+            .contains("saved again")
     );
     assert_eq!(f.stack(), [first, second]);
 }
@@ -752,8 +762,8 @@ fn a_stack_already_locked_refuses_pop_before_applying() {
         restore_index: false,
     };
     let error = restore_stash(&list, &list.entries()[1], &mode).unwrap_err();
-    assert!(error.contains("可以选择「应用」"));
-    assert!(error.contains("条目已保留"));
+    assert!(error.contains("Choose Apply to keep the entry"));
+    assert!(error.contains("entry was kept"));
     assert_eq!(f.stack(), [newest, older]);
     assert_eq!(f.git(&["status", "--porcelain"]), "");
 }
@@ -776,10 +786,10 @@ fn a_lock_appearing_during_branch_restore_leaves_the_restored_changes_and_both_e
     };
     let error = restore_stash(&list, &list.entries()[1], &mode).unwrap_err();
     assert!(
-        error.contains("已创建并切换到分支 restore-raced，并恢复 Stash"),
+        error.contains("Created and switched to branch restore-raced and restored stash"),
         "{error}"
     );
-    assert!(error.contains("条目已保留"));
+    assert!(error.contains("entry was kept"));
     assert_eq!(f.read("README.md"), b"older snapshot\n");
     assert_eq!(
         f.git(&["symbolic-ref", "HEAD"]),
@@ -813,7 +823,7 @@ fn a_reftable_with_multiple_entries_can_apply_and_only_deletes_a_verified_single
         },
     ] {
         let error = restore_stash(&list, selected, &mode).unwrap_err();
-        assert!(error.contains("可以选择「应用」"));
+        assert!(error.contains("Choose Apply to keep the entry"));
         assert_eq!(f.git(&["status", "--porcelain"]), "");
         assert_eq!(f.git(&["symbolic-ref", "HEAD"]), "refs/heads/base\n");
     }

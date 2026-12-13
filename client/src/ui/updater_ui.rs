@@ -1,10 +1,11 @@
 //! 应用内更新交互逻辑、右下角通知卡片、状态栏进度胶囊与更新弹窗 UI。
 
+use githalo::tr;
+use githalo::tr_format;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use githalo::i18n::{is_zh, tr};
 use githalo::updater::{
     AUTO_CHECK_INTERVAL_SECS, CheckUpdateOutcome, DownloadProgress, DownloadStage, InstallAction,
     PreparedUpdate, RELEASES_PAGE_URL, ReleaseInfo, apply_prepared_update_and_relaunch,
@@ -331,12 +332,9 @@ impl DesktopView {
                     Ok(InstallAction::OpenedInstaller) => {
                         view.notice = Some(
                             if cfg!(windows) {
-                                tr(
-                                    "请将更新包解压到新文件夹，再运行 GitHalo.exe。",
-                                    "Extract the update to a new folder, then run GitHalo.exe.",
-                                )
+                                tr!(UPDATE_EXTRACT_UPDATE_NEW_FOLDER_THEN_RUN_GITHALO_EXE)
                             } else {
-                                tr("已打开新版本安装包。", "The update package is open.")
+                                tr!(UPDATE_PACKAGE_OPEN)
                             }
                             .to_owned(),
                         );
@@ -367,27 +365,25 @@ impl DesktopView {
     /// Show background update progress and the install entry inside More Actions.
     pub(super) fn update_menu_label(&self) -> Option<String> {
         Some(match &self.app_update {
-            AppUpdateState::Available { release } => format!(
-                "{} v{}…",
-                tr("发现新版本", "Update available"),
-                release.version
-            ),
+            AppUpdateState::Available { release } => {
+                format!("{} v{}…", tr!(UPDATE_AVAILABLE), release.version)
+            }
             AppUpdateState::Downloading { percent, stage, .. } => match stage {
                 DownloadStage::Downloading => percent.map_or_else(
-                    || tr("正在下载更新…", "Downloading update…").to_owned(),
-                    |p| format!("{} {p}%", tr("下载更新", "Downloading update")),
+                    || tr!(UPDATE_DOWNLOADING_UPDATE_ACTION).to_owned(),
+                    |p| format!("{} {p}%", tr!(UPDATE_DOWNLOADING_UPDATE)),
                 ),
-                DownloadStage::VerifyingChecksum => tr("校验更新…", "Verifying update…").to_owned(),
-                DownloadStage::ExtractingApp => tr("解压更新…", "Extracting update…").to_owned(),
+                DownloadStage::VerifyingChecksum => tr!(UPDATE_VERIFYING_UPDATE_ACTION).to_owned(),
+                DownloadStage::ExtractingApp => tr!(UPDATE_EXTRACTING_UPDATE_ACTION).to_owned(),
                 DownloadStage::VerifyingSignature => {
-                    tr("验证更新签名…", "Verifying signature…").to_owned()
+                    tr!(UPDATE_VERIFYING_SIGNATURE_ACTION).to_owned()
                 }
             },
             AppUpdateState::ReadyToRestart { prepared } => {
                 let verb = if prepared.can_in_place_restart() {
-                    tr("重启更新", "Restart to update")
+                    tr!(UPDATE_RESTART_UPDATE)
                 } else {
-                    tr("安装更新", "Install update")
+                    tr!(UPDATE_INSTALL_UPDATE)
                 };
                 format!("{verb} v{}…", prepared.release.version)
             }
@@ -415,7 +411,7 @@ impl DesktopView {
                             .text_size(px(14.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(theme().text))
-                            .child(tr("软件更新", "Software Update")),
+                            .child(tr!(COMMON_SOFTWARE_UPDATE)),
                     ),
             )
             .child(
@@ -429,7 +425,7 @@ impl DesktopView {
                     .font_family(crate::ui::history::mono_font())
                     .text_size(px(11.))
                     .text_color(rgb(theme().subtle))
-                    .child(format!("{} v{current_ver}", tr("当前", "Current"))),
+                    .child(format!("{} v{current_ver}", tr!(COMMON_CURRENT_REVIEW))),
             );
 
         let body: Div = match &self.app_update {
@@ -453,11 +449,11 @@ impl DesktopView {
                             div()
                                 .text_size(px(12.5))
                                 .text_color(rgb(theme().text))
-                                .child(tr("正在检查最新版本…", "Checking for the latest version…")),
+                                .child(tr!(UPDATE_CHECKING_LATEST_VERSION_ACTION)),
                         ),
                 )
                 .child(div().flex().justify_end().child(
-                    text_button("update-close-checking", tr("关闭", "Close"), false).on_click(
+                    text_button("update-close-checking", tr!(COMMON_CLOSE), false).on_click(
                         cx.listener(|view, _, window, cx| {
                             view.close_overlay(window, cx);
                         }),
@@ -489,19 +485,16 @@ impl DesktopView {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme().success))
-                                    .child(tr("当前已是最新版本", "GitHalo is up to date")),
+                                    .child(tr!(UPDATE_GITHALO_UP_DATE)),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme().muted))
-                                    .child(if is_zh() {
-                                        format!("当前使用的 GitHalo v{display_ver} 已是最新版本。")
-                                    } else {
-                                        format!(
-                                            "GitHalo v{display_ver} is currently the newest version available."
-                                        )
-                                    }),
+                                    .child(tr_format!(
+                                        UpdateGithaloVCurrentlyNewestVersionAvailable,
+                                        display_ver
+                                    )),
                             ),
                     )
                     .child(
@@ -510,17 +503,13 @@ impl DesktopView {
                             .items_center()
                             .justify_between()
                             .child(
-                                text_button(
-                                    "update-recheck",
-                                    tr("重新检查", "Check Again"),
-                                    false,
-                                )
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.start_update_check(true, cx);
-                                })),
+                                text_button("update-recheck", tr!(UPDATE_CHECK_AGAIN), false)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.start_update_check(true, cx);
+                                    })),
                             )
                             .child(
-                                text_button("update-close-latest", tr("完成", "Done"), true)
+                                text_button("update-close-latest", tr!(COMMON_DONE), true)
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.close_overlay(window, cx);
                                     })),
@@ -533,7 +522,7 @@ impl DesktopView {
                 let release_url = release.html_url.clone();
                 let size_hint = release.asset_size.map(format_bytes);
                 let notes_text = if release.notes.is_empty() {
-                    tr("此版本未附带详细说明。", "No release notes provided.").to_owned()
+                    tr!(UPDATE_NO_RELEASE_NOTES_PROVIDED).to_owned()
                 } else {
                     release.notes.clone()
                 };
@@ -565,28 +554,24 @@ impl DesktopView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(rgb(theme().brand_text))
-                                            .child(if is_zh() {
-                                                format!("发现新版本 v{}", release.version)
-                                            } else {
-                                                format!("GitHalo v{} is available", release.version)
-                                            }),
+                                            .child(tr_format!(
+                                                UpdateGithaloVAvailable,
+                                                version = release.version
+                                            )),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.5))
                                             .text_color(rgb(theme().muted))
                                             .child(match size_hint {
-                                                Some(sz) if is_zh() => {
-                                                    format!("安装包大小约 {sz}，下载后在后台校验")
+                                                Some(sz) => tr_format!(
+                                                    UpdateDownloadSizeVerifiedBackground,
+                                                    sz
+                                                ),
+                                                None => {
+                                                    tr!(UPDATE_DOWNLOADS_VERIFIES_UPDATE_BACKGROUND)
+                                                        .to_owned()
                                                 }
-                                                Some(sz) => {
-                                                    format!("Download size ~{sz}, verified in the background")
-                                                }
-                                                None => tr(
-                                                    "在后台下载并校验更新包",
-                                                    "Downloads and verifies the update in the background",
-                                                )
-                                                .to_owned(),
                                             }),
                                     ),
                             )
@@ -601,7 +586,7 @@ impl DesktopView {
                                     .text_size(px(11.))
                                     .text_color(rgb(theme().link))
                                     .hover(|s| s.bg(rgb(theme().hover)))
-                                    .child(tr("发行说明 ↗", "Release Notes ↗"))
+                                    .child(tr!(UPDATE_RELEASE_NOTES))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.open_url(&release_url);
                                     })),
@@ -630,16 +615,10 @@ impl DesktopView {
                             .justify_between()
                             .gap(px(8.))
                             .child(
-                                text_button(
-                                    "update-skip-version",
-                                    tr("跳过此版本", "Skip This Version"),
-                                    false,
-                                )
-                                .on_click(cx.listener(
-                                    move |view, _, window, cx| {
+                                text_button("update-skip-version", tr!(UPDATE_SKIP_VERSION), false)
+                                    .on_click(cx.listener(move |view, _, window, cx| {
                                         view.skip_update_version(skip_ver.clone(), window, cx);
-                                    },
-                                )),
+                                    })),
                             )
                             .child(
                                 div()
@@ -647,30 +626,26 @@ impl DesktopView {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(
-                                        text_button(
-                                            "update-later",
-                                            tr("稍后再说", "Later"),
-                                            false,
-                                        )
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.close_overlay(window, cx);
-                                        })),
+                                        text_button("update-later", tr!(UPDATE_LATER), false)
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.close_overlay(window, cx);
+                                            })),
                                     )
                                     .when(has_asset, |row| {
                                         row.child(
                                             text_button(
                                                 "update-start-download",
-                                                tr("下载更新", "Download Update"),
+                                                tr!(UPDATE_DOWNLOAD_UPDATE),
                                                 true,
                                             )
-                                            .on_click(cx.listener(
-                                                move |view, _, _, cx| {
+                                            .on_click(
+                                                cx.listener(move |view, _, _, cx| {
                                                     view.start_update_download(
                                                         release_clone.clone(),
                                                         cx,
                                                     );
-                                                },
-                                            )),
+                                                }),
+                                            ),
                                         )
                                     }),
                             ),
@@ -693,26 +668,21 @@ impl DesktopView {
                             }
                             None => format_bytes(*downloaded),
                         };
-                        if is_zh() {
-                            format!(
-                                "正在下载 GitHalo v{}（{bytes_text} · {pct}%）",
-                                release.version
-                            )
-                        } else {
-                            format!(
-                                "Downloading GitHalo v{} ({bytes_text} · {pct}%)",
-                                release.version
-                            )
-                        }
+                        tr_format!(
+                            UpdateDownloadingGithaloV,
+                            version = release.version,
+                            bytes_text,
+                            pct
+                        )
                     }
                     DownloadStage::VerifyingChecksum => {
-                        tr("正在校验安装包完整性…", "Verifying package integrity…").to_owned()
+                        tr!(UPDATE_VERIFYING_PACKAGE_INTEGRITY_ACTION).to_owned()
                     }
                     DownloadStage::ExtractingApp => {
-                        tr("正在准备新版本应用…", "Preparing application bundle…").to_owned()
+                        tr!(UPDATE_PREPARING_APPLICATION_BUNDLE_ACTION).to_owned()
                     }
                     DownloadStage::VerifyingSignature => {
-                        tr("正在校验安全签名…", "Verifying application signature…").to_owned()
+                        tr!(UPDATE_VERIFYING_APPLICATION_SIGNATURE_ACTION).to_owned()
                     }
                 };
                 div()
@@ -756,10 +726,7 @@ impl DesktopView {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme().subtle))
-                                    .child(tr(
-                                        "可以关闭弹窗继续工作，右下角状态栏会持续显示下载进度与更新提示。",
-                                        "You may close this dialog; progress stays visible in the bottom-right status bar.",
-                                    )),
+                                    .child(tr!(UPDATE_YOU_MAY_CLOSE_DIALOG_PROGRESS_STAYS_VISIBLE)),
                             ),
                     )
                     .child(
@@ -768,24 +735,22 @@ impl DesktopView {
                             .items_center()
                             .justify_between()
                             .child(
-                                text_button(
-                                    "update-cancel-download",
-                                    tr("取消下载", "Cancel"),
-                                    false,
-                                )
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    view.cancel_update_download(cx);
-                                })),
+                                text_button("update-cancel-download", tr!(UPDATE_CANCEL), false)
+                                    .on_click(cx.listener(|view, _, _, cx| {
+                                        view.cancel_update_download(cx);
+                                    })),
                             )
                             .child(
                                 text_button(
                                     "update-hide-downloading",
-                                    tr("后台下载", "Continue in Background"),
+                                    tr!(UPDATE_CONTINUE_BACKGROUND),
                                     true,
                                 )
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.close_overlay(window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.close_overlay(window, cx);
+                                    },
+                                )),
                             ),
                     )
             }
@@ -793,24 +758,14 @@ impl DesktopView {
                 let in_place = prepared.can_in_place_restart();
                 let ver = &prepared.release.version;
                 let desc = if in_place {
-                    if is_zh() {
-                        format!(
-                            "GitHalo v{ver} 已下载并通过完整性与安全签名校验。点击下方按钮将自动完成更新并重新启动。"
-                        )
-                    } else {
-                        format!(
-                            "GitHalo v{ver} is downloaded and verified. Click below to finish updating and relaunch."
-                        )
-                    }
-                } else if is_zh() {
-                    format!("GitHalo v{ver} 已下载并校验完成。点击下方按钮打开更新包。")
+                    tr_format!(UpdateGithaloVDownloadedVerifiedClickBelowFinish, ver)
                 } else {
-                    format!("GitHalo v{ver} is downloaded and verified. Open the package below.")
+                    tr_format!(UpdateGithaloVDownloadedVerifiedOpenPackageBelow, ver)
                 };
                 let primary_label = if in_place {
-                    tr("立即重启并更新", "Restart & Update Now")
+                    tr!(UPDATE_RESTART_UPDATE_NOW)
                 } else {
-                    tr("打开更新包", "Open Update Package")
+                    tr!(UPDATE_OPEN_UPDATE_PACKAGE)
                 };
                 div()
                     .flex()
@@ -832,11 +787,7 @@ impl DesktopView {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme().success))
-                                    .child(if is_zh() {
-                                        format!("新版本 v{ver} 已准备就绪")
-                                    } else {
-                                        format!("GitHalo v{ver} is ready to install")
-                                    }),
+                                    .child(tr_format!(UpdateGithaloVReadyInstall, ver)),
                             )
                             .child(
                                 div()
@@ -852,10 +803,16 @@ impl DesktopView {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                text_button("update-restart-later", tr("稍后", "Later"), false)
-                                    .on_click(cx.listener(|view, _, window, cx| {
+                                text_button(
+                                    "update-restart-later",
+                                    tr!(UPDATE_LATER_UPDATE),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
                                         view.close_overlay(window, cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
                                 text_button("update-install-now", primary_label, true).on_click(
@@ -897,7 +854,7 @@ impl DesktopView {
                             .child(
                                 text_button(
                                     "update-open-releases-fallback",
-                                    tr("手动下载", "Download Manually"),
+                                    tr!(UPDATE_DOWNLOAD_MANUALLY),
                                     false,
                                 )
                                 .on_click(cx.listener(
@@ -912,19 +869,13 @@ impl DesktopView {
                                     .items_center()
                                     .gap(px(8.))
                                     .child(
-                                        text_button(
-                                            "update-close-error",
-                                            tr("关闭", "Close"),
-                                            false,
-                                        )
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
+                                        text_button("update-close-error", tr!(COMMON_CLOSE), false)
+                                            .on_click(cx.listener(|view, _, window, cx| {
                                                 view.close_overlay(window, cx);
-                                            }),
-                                        ),
+                                            })),
                                     )
                                     .child(
-                                        text_button("update-retry", tr("重试", "Retry"), true)
+                                        text_button("update-retry", tr!(COMMON_RETRY), true)
                                             .on_click(cx.listener(move |view, _, _, cx| {
                                                 if let Some(rel) = retry_release.clone() {
                                                     view.start_update_download(rel, cx);
@@ -1114,26 +1065,18 @@ fn status_bar_pill_summary(state: &AppUpdateState) -> Option<StatusBarUpdatePill
         | AppUpdateState::Checking { manual: false }
         | AppUpdateState::Error { release: None, .. } => None,
         AppUpdateState::Checking { manual: true } => Some(StatusBarUpdatePill {
-            label: Some(tr("检查更新…", "Checking…").to_owned()),
-            tooltip: tr(
-                "正在检查新版本，点击查看详情",
-                "Checking for updates — click for details",
-            )
-            .to_owned(),
+            label: Some(tr!(UPDATE_CHECKING_ACTION).to_owned()),
+            tooltip: tr!(UPDATE_CHECKING_UPDATES_CLICK_DETAILS).to_owned(),
             tone: UpdateTone::Checking,
             show_dot: false,
             progress: None,
         }),
         AppUpdateState::Available { release } => Some(StatusBarUpdatePill {
             label: None,
-            tooltip: if is_zh() {
-                format!("发现新版本 v{} · 点击查看更新", release.version)
-            } else {
-                format!(
-                    "GitHalo v{} is available — click to view update",
-                    release.version
-                )
-            },
+            tooltip: tr_format!(
+                UpdateGithaloVAvailableClickViewUpdate,
+                version = release.version
+            ),
             tone: UpdateTone::Available,
             show_dot: true,
             progress: None,
@@ -1147,20 +1090,17 @@ fn status_bar_pill_summary(state: &AppUpdateState) -> Option<StatusBarUpdatePill
             let ratio = download_stage_progress_ratio(*stage, *percent);
             let label = match stage {
                 DownloadStage::Downloading => {
-                    percent.map_or_else(|| tr("下载中", "Updating").to_owned(), |p| format!("{p}%"))
+                    percent.map_or_else(|| tr!(UPDATE_UPDATING).to_owned(), |p| format!("{p}%"))
                 }
-                DownloadStage::VerifyingChecksum => tr("校验中", "Verifying").to_owned(),
-                DownloadStage::ExtractingApp => tr("解压中", "Extracting").to_owned(),
-                DownloadStage::VerifyingSignature => tr("验签中", "Signing").to_owned(),
+                DownloadStage::VerifyingChecksum => tr!(UPDATE_VERIFYING).to_owned(),
+                DownloadStage::ExtractingApp => tr!(UPDATE_EXTRACTING).to_owned(),
+                DownloadStage::VerifyingSignature => tr!(UPDATE_SIGNING).to_owned(),
             };
-            let tooltip_text = if is_zh() {
-                format!("正在更新至 v{}（{label}）· 点击查看详情", release.version)
-            } else {
-                format!(
-                    "Updating to v{} ({label}) — click for details",
-                    release.version
-                )
-            };
+            let tooltip_text = tr_format!(
+                UpdateUpdatingVClickDetails,
+                version = release.version,
+                label
+            );
             Some(StatusBarUpdatePill {
                 label: Some(label),
                 tooltip: tooltip_text,
@@ -1172,15 +1112,9 @@ fn status_bar_pill_summary(state: &AppUpdateState) -> Option<StatusBarUpdatePill
         AppUpdateState::ReadyToRestart { prepared } => {
             let ver = &prepared.release.version;
             let tooltip_text = if prepared.can_in_place_restart() {
-                if is_zh() {
-                    format!("新版本 v{ver} 已就绪 · 点击重启并更新")
-                } else {
-                    format!("GitHalo v{ver} ready — click to restart and update")
-                }
-            } else if is_zh() {
-                format!("新版本 v{ver} 已就绪 · 点击打开更新包")
+                tr_format!(UpdateGithaloVReadyClickRestartUpdate, ver)
             } else {
-                format!("GitHalo v{ver} ready — click to open package")
+                tr_format!(UpdateGithaloVReadyClickOpenPackage, ver)
             };
             Some(StatusBarUpdatePill {
                 label: None,
@@ -1197,11 +1131,7 @@ fn status_bar_pill_summary(state: &AppUpdateState) -> Option<StatusBarUpdatePill
             let ver = &release.version;
             Some(StatusBarUpdatePill {
                 label: None,
-                tooltip: if is_zh() {
-                    format!("v{ver} 更新下载失败 · 点击重试")
-                } else {
-                    format!("Failed to download v{ver} — click to retry")
-                },
+                tooltip: tr_format!(UpdateFailedDownloadVClickRetry, ver),
                 tone: UpdateTone::Error,
                 show_dot: true,
                 progress: None,

@@ -1,5 +1,7 @@
 //! Save the selected checkout, preserving local files while Git cleans up.
 
+use crate::tr;
+use crate::tr_format;
 use std::{
     collections::{BTreeSet, HashMap},
     fs,
@@ -22,9 +24,9 @@ pub fn save_stash(
     let identity = &snapshot.identity;
     let head = snapshot
         .head_oid()
-        .ok_or("工作树尚无提交，无法创建 Stash")?;
+        .ok_or(tr!(STASH_SAVE_CANNOT_STASH_CHANGES_BEFORE_FIRST_COMMIT))?;
     if options.message.contains('\0') {
-        return Err("Stash 说明含无效的空字符".into());
+        return Err(tr!(STASH_SAVE_STASH_MESSAGE_CONTAINS_NULL_BYTE).into());
     }
     identity.verify_head(&snapshot.head)?;
     ensure_direct_stash(identity)?;
@@ -50,7 +52,7 @@ pub fn save_stash(
         // Verify every path the native whole-tree form could write first.
         verify_empty_index_paths(identity, head)?;
         if !index_is_empty(identity)? {
-            return Err("暂存区在保存前已变化，请刷新后重试".into());
+            return Err(tr!(STASH_SAVE_INDEX_CHANGED_BEFORE_SAVING_REFRESH_TRY_AGAIN).into());
         }
         command.env_remove("GIT_LITERAL_PATHSPECS");
     } else {
@@ -73,8 +75,13 @@ pub fn save_stash(
         && let Some(entry) = &saved
     {
         // Some versions of Git skip keep-index checkout for an empty tree.
-        restore_saved_index(snapshot, entry)
-            .map_err(|error| format!("已保存 Stash {}。无法保留原暂存区。{error}", entry.oid))?;
+        restore_saved_index(snapshot, entry).map_err(|error| {
+            tr_format!(
+                StashSaveSavedStashFailedPreserveOriginalIndex,
+                oid = entry.oid,
+                error
+            )
+        })?;
     }
     let recovered = if !output.status.success()
         && output.stderr.trim_ascii()
@@ -82,9 +89,10 @@ pub fn save_stash(
         && let Some(entry) = &saved
     {
         finish_empty_reverse_patch(snapshot, entry, options.keep_index).map_err(|error| {
-            format!(
-                "已保存 Stash {}。Git 无法完成原暂存区处理。{error}",
-                entry.oid
+            tr_format!(
+                StashSaveSavedStashGitCouldNotFinishProcessing,
+                oid = entry.oid,
+                error
             )
         })?
     } else {
@@ -92,14 +100,11 @@ pub fn save_stash(
     };
     if !output.status.success() && !recovered {
         let context = match (&saved, saved_description) {
-            (Some(entry), _) => format!(
-                "已保存 Stash {}。Git 清理工作树或恢复暂存区时失败，当前状态可能已有变化",
-                entry.oid
-            ),
-            (None, Some(_)) => {
-                "Git 已报告保存，未能定位新条目。当前工作树或暂存区可能已有变化".into()
+            (Some(entry), _) => {
+                tr_format!(StashSaveSavedStashGitCouldNotCleanWorking, oid = entry.oid)
             }
-            (None, None) => "无法保存 Stash".into(),
+            (None, Some(_)) => tr!(STASH_SAVE_GIT_REPORTED_SUCCESS_BUT_NEW_STASH_WAS).into(),
+            (None, None) => tr!(STASH_SAVE_FAILED_SAVE_STASH).into(),
         };
         return Err(with_conflicts(
             identity,
@@ -107,13 +112,14 @@ pub fn save_stash(
         ));
     }
     if let Err(error) = identity.verify_head(&snapshot.head) {
-        return Err(format!(
-            "Git 已执行保存。{error}，请检查实际 Stash 列表和工作树"
+        return Err(tr_format!(
+            StashSaveGitRanStashOperationCheckStashList,
+            error
         ));
     }
     saved
         .map(|entry| StashSaveOutcome::Saved { oid: entry.oid })
-        .ok_or_else(|| "Git 已执行保存，但无法唯一确认对应条目。请刷新列表和工作树后核对".into())
+        .ok_or_else(|| tr!(STASH_SAVE_FAILED_IDENTIFY_UNIQUE_ENTRY_AFTER_SAVING_REFRESH).into())
 }
 
 fn saved_description(output: &[u8]) -> Option<Vec<u8>> {
@@ -181,7 +187,7 @@ fn finish_empty_reverse_patch(
             identity
                 .command()
                 .args(["ls-tree", "-z", &format!("{}^3", entry.oid), "--"]),
-            "无法核对已保存的未跟踪文件",
+            tr!(STASH_SAVE_FAILED_VERIFY_SAVED_UNTRACKED_FILES),
         )?;
         if !untracked.is_empty() {
             return Ok(false);
@@ -209,7 +215,7 @@ fn restore_saved_index(snapshot: &StashSnapshot, entry: &StashEntry) -> Result<(
         {
             return Ok(());
         }
-        return Err("暂存区或工作树已变化，请检查当前改动与保存的 Stash".into());
+        return Err(tr!(STASH_SAVE_INDEX_OR_WORKING_TREE_CHANGED_CHECK_CURRENT).into());
     }
     let patch = checked(
         identity.command().args([
@@ -230,7 +236,7 @@ fn restore_saved_index(snapshot: &StashSnapshot, entry: &StashEntry) -> Result<(
             &index,
             "--",
         ]),
-        "无法读取原暂存区的变更",
+        tr!(STASH_SAVE_FAILED_READ_ORIGINAL_STAGED_CHANGES),
     )?;
     if !patch.is_empty() {
         let mut input = tempfile::tempfile().map_err(staged_patch_error)?;
@@ -244,7 +250,7 @@ fn restore_saved_index(snapshot: &StashSnapshot, entry: &StashEntry) -> Result<(
                 .command()
                 .args(["apply", "--index", "--whitespace=nowarn", "-"])
                 .stdin(Stdio::from(input)),
-            "无法恢复原暂存区的变更",
+            tr!(STASH_SAVE_FAILED_RESTORE_ORIGINAL_STAGED_CHANGES),
         )?;
     }
     Ok(())
@@ -265,12 +271,15 @@ fn diff_matches(identity: &CheckoutIdentity, command: &str, args: &[&str]) -> Re
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(operation_failure("无法核对 Stash 清理后的变更", &output)),
+        _ => Err(operation_failure(
+            tr!(STASH_SAVE_FAILED_VERIFY_CHANGES_AFTER_STASH_CLEANUP),
+            &output,
+        )),
     }
 }
 
 fn staged_patch_error(error: io::Error) -> String {
-    format!("无法准备原暂存区的变更（{error}）")
+    tr_format!(StashSaveFailedPrepareOriginalStagedChanges, error)
 }
 
 fn verify_keep_index(identity: &CheckoutIdentity) -> Result<(), String> {
@@ -286,14 +295,15 @@ fn verify_keep_index(identity: &CheckoutIdentity) -> Result<(), String> {
             "-z",
             "--",
         ]),
-        "无法检查保留暂存区涉及的路径",
+        tr!(STASH_SAVE_FAILED_CHECK_PATHS_AFFECTED_KEEP_INDEX),
     )?;
     let root = &identity.worktree.root;
     for path in deleted.split(|&byte| byte == 0).filter(|p| !p.is_empty()) {
         if let Some(obstruction) = obstructions::occupied_path(root, Path::new(&os_string(path)?))?
         {
-            return Err(format!(
-                "保留暂存区会覆盖工作树中的路径 {obstruction:?}，请移开此路径或取消「保留暂存区」后重试"
+            return Err(tr_format!(
+                StashSaveKeepingIndexWouldOverwriteWorkingTreeMove,
+                obstruction = format_args!("{:?}", obstruction)
             ));
         }
     }
@@ -305,7 +315,7 @@ fn verify_assumed_paths(identity: &CheckoutIdentity) -> Result<(), String> {
         identity
             .command()
             .args(["ls-files", "--stage", "-v", "-z", "--"]),
-        "无法读取暂存区路径状态",
+        tr!(STASH_SAVE_FAILED_READ_STAGED_PATH_STATUS),
     )?;
     let mut assumed = flagged
         .split(|&b| b == 0)
@@ -314,7 +324,7 @@ fn verify_assumed_paths(identity: &CheckoutIdentity) -> Result<(), String> {
     if assumed.peek().is_none() {
         return Ok(());
     }
-    let unavailable = |error| format!("无法核对 assume-unchanged 路径（{error}）");
+    let unavailable = |error| tr_format!(StashSaveFailedVerifyAssumeUnchangedPaths, error);
 
     // Keep attribute and index context inside `git_dir` (same filesystem & compatible with `core.splitIndex`).
     let scratch = tempfile::tempdir_in(&identity.git.git_dir).map_err(unavailable)?;
@@ -323,7 +333,8 @@ fn verify_assumed_paths(identity: &CheckoutIdentity) -> Result<(), String> {
     let mut input = tempfile::tempfile().map_err(unavailable)?;
     let mut paths = BTreeSet::new();
     for row in assumed {
-        let (_, path) = git::split_at_byte(row, b'\t').ok_or("Git 返回了无效的暂存区路径")?;
+        let (_, path) = git::split_at_byte(row, b'\t')
+            .ok_or(tr!(STASH_SAVE_GIT_RETURNED_INVALID_INDEX_PATH))?;
         paths.insert(path);
         input
             .write_all(row)
@@ -354,7 +365,7 @@ fn verify_assumed_paths(identity: &CheckoutIdentity) -> Result<(), String> {
         command()
             .args(["update-index", "-z", "--index-info"])
             .stdin(Stdio::from(input)),
-        "无法准备核对 assume-unchanged 路径的临时索引",
+        tr!(STASH_SAVE_FAILED_PREPARE_TEMPORARY_INDEX_VERIFY_ASSUME_UNCHANGED_PATHS),
     )?;
     let changed = checked(
         command().args([
@@ -367,12 +378,12 @@ fn verify_assumed_paths(identity: &CheckoutIdentity) -> Result<(), String> {
             "-z",
             "--",
         ]),
-        "无法核对 assume-unchanged 路径的磁盘内容",
+        tr!(STASH_SAVE_FAILED_VERIFY_DISK_CONTENTS_ASSUME_UNCHANGED_PATHS),
     )?;
     if let Some(path) = changed.split(|&b| b == 0).find(|path| paths.contains(path)) {
-        return Err(format!(
-            "路径 {:?} 设置了 assume-unchanged，且磁盘内容与暂存区不一致。请先检查该路径或取消「保留暂存区」",
-            os_string(path)?
+        return Err(tr_format!(
+            StashSavePathMarkedAssumeUnchangedDiffersIndexCheck,
+            value = format_args!("{:?}", os_string(path)?)
         ));
     }
     Ok(())
@@ -383,7 +394,7 @@ fn index_is_empty(identity: &CheckoutIdentity) -> Result<bool, String> {
         identity
             .command()
             .args(["ls-files", "--cached", "-z", "--"]),
-        "无法读取暂存区路径",
+        tr!(STASH_SAVE_FAILED_READ_PATHS_INDEX),
     )
     .map(|paths| paths.is_empty())
 }
@@ -399,14 +410,15 @@ fn verify_empty_index_paths(identity: &CheckoutIdentity, head: &str) -> Result<(
             head,
             "--",
         ]),
-        "无法读取当前提交的文件路径",
+        tr!(STASH_SAVE_FAILED_READ_FILE_PATHS_CURRENT_COMMIT),
     )?;
     let root = &identity.worktree.root;
     for path in tracked.split(|&b| b == 0).filter(|p| !p.is_empty()) {
         if let Some(obstruction) = obstructions::occupied_path(root, Path::new(&os_string(path)?))?
         {
-            return Err(format!(
-                "暂存区为空，Git 恢复基线会覆盖路径 {obstruction:?}。请移开此路径后重试"
+            return Err(tr_format!(
+                StashSaveRestoringBaseEmptyIndexWouldOverwriteMove,
+                obstruction = format_args!("{:?}", obstruction)
             ));
         }
     }

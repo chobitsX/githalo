@@ -414,7 +414,7 @@ fn selected_unstaged_hunks_compose_with_disjoint_staged_changes_and_reject_overl
         }]),
     )
     .unwrap_err();
-    assert!(error.contains("安全分开"), "{error}");
+    assert!(error.contains("Cannot safely separate"), "{error}");
     assert_eq!(fixture.git(&["write-tree"]), original);
 }
 
@@ -463,7 +463,7 @@ fn all_staged_confirmation_rejects_external_index_changes_and_ignores_unstaged_e
     fixture.write("b.txt", "externally added\n");
     fixture.git(&["add", "b.txt"]);
     let message = staging::commit(&fixture.target, &preview, "must not include b").unwrap_err();
-    assert!(message.contains("暂存区已变更"), "{message}");
+    assert!(message.contains("The index changed"), "{message}");
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), parent);
     assert_eq!(
         fixture.git(&["diff", "--cached", "--name-only"]),
@@ -516,7 +516,7 @@ fn normal_hooks_run_and_cannot_expand_a_confirmed_selection() {
 
     fixture.hook("pre-commit", "#!/bin/sh\ngit add -- other.txt\n");
     let error = staging::commit(&fixture.target, &preview, "unexpected tree").unwrap_err();
-    assert!(error.contains("重新确认"), "{error}");
+    assert!(error.contains("confirm again"), "{error}");
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), parent);
     assert_eq!(fixture.git(&["write-tree"]), original);
 
@@ -630,7 +630,7 @@ fn checkout_changes_at_the_same_oid_cannot_redirect_a_confirmed_commit() {
         "#!/bin/sh\ngit symbolic-ref HEAD refs/heads/same-oid\n",
     );
     let error = staging::commit(&fixture.target, &preview, "must stay on main").unwrap_err();
-    assert!(error.contains("重新确认"), "{error}");
+    assert!(error.contains("confirm again"), "{error}");
     assert_eq!(fixture.git(&["rev-parse", "main"]).trim(), parent);
     assert_eq!(fixture.git(&["rev-parse", "same-oid"]).trim(), parent);
     assert_eq!(
@@ -739,7 +739,7 @@ fn index_publish_failure_reports_the_created_commit_and_preserves_recovery_index
     let error = staging::commit(&fixture.target, &preview, "commit reached branch").unwrap_err();
     let oid = fixture.git(&["rev-parse", "HEAD"]);
     assert!(error.contains(oid.trim()), "{error}");
-    assert!(error.contains("保留待恢复索引"), "{error}");
+    assert!(error.contains("Recovery index kept at"), "{error}");
     assert_eq!(
         fixture.git(&["show", "HEAD:file.txt"]),
         "selected worktree change\n"
@@ -932,7 +932,7 @@ fn commit_preview_includes_gitlinks_despite_diff_ignore_submodules_and_rejects_a
     assert!(
         staging::commit(&fixture.target, &prepared, "stale")
             .unwrap_err()
-            .contains("暂存区已变更")
+            .contains("The index changed")
     );
     assert_eq!(
         fixture.git(&["ls-tree", "HEAD", "submodule"]),
@@ -1109,7 +1109,7 @@ fn file_checks_use_literal_paths_and_keep_rename_detection() {
     fixture.write("rename-target.txt", "exact contents for the rename\n");
     fixture.git(&["add", "rename-target.txt"]);
     let error = staging::update_index(&fixture.target, &deletion, &[]).unwrap_err();
-    assert!(error.contains("文件差异已变更"), "{error}");
+    assert!(error.contains("The file diff changed"), "{error}");
     let rename = fixture.diff(DiffSide::Staged, "rename-target.txt");
     assert_eq!(rename.file.kind, ChangeKind::Renamed);
     assert_eq!(
@@ -1632,7 +1632,7 @@ fn amend_rejects_a_hook_that_stages_an_excluded_file() {
         Default::default(),
     )
     .unwrap_err();
-    assert!(error.contains("重新确认"), "{error}");
+    assert!(error.contains("confirm again"), "{error}");
     assert_eq!(fixture.git(&["rev-parse", "HEAD"]).trim(), head);
     assert_eq!(fixture.read(".git/index"), index);
     assert_eq!(fixture.read("b"), b"not chosen\n");

@@ -1,3 +1,5 @@
+use crate::tr;
+use crate::tr_format;
 use std::{
     collections::BTreeSet,
     io,
@@ -31,7 +33,7 @@ pub(super) fn check(
                 tree,
                 "--",
             ]),
-            "无法核对 Stash 要恢复的文件",
+            tr!(STASH_OBSTRUCTIONS_FAILED_VERIFY_FILES_RESTORE_STASH),
         )?;
         collect_existing(&identity.worktree.root, &names, &mut paths)?;
     }
@@ -45,7 +47,7 @@ pub(super) fn check(
                 &format!("{}^3", entry.oid),
                 "--",
             ]),
-            "无法核对 Stash 的未跟踪文件",
+            tr!(STASH_OBSTRUCTIONS_FAILED_VERIFY_UNTRACKED_FILES_STASH),
         )?;
         collect_existing(&identity.worktree.root, &names, &mut paths)?;
     }
@@ -64,13 +66,13 @@ pub(super) fn check(
                     "--",
                 ])
                 .args(batch),
-            "无法检查工作树中已有的文件",
+            tr!(STASH_OBSTRUCTIONS_FAILED_CHECK_EXISTING_FILES_WORKTREE),
         )?;
         if let Some(path) = others.split(|&b| b == 0).find(|p| !p.is_empty()) {
-            return Err(format!(
-                "恢复可能覆盖已有的未跟踪或忽略文件 {:?}，请先移开该路径。原 Stash {} 已保留",
-                os_string(path)?,
-                &entry.oid[..12],
+            return Err(tr_format!(
+                StashObstructionsRestoringCouldOverwriteUntrackedOrIgnoredPath,
+                value = format_args!("{:?}", os_string(path)?),
+                value_other = &entry.oid[..12]
             ));
         }
     }
@@ -97,14 +99,20 @@ pub(super) fn occupied_path(root: &Path, target: &Path) -> Result<Option<PathBuf
     let mut relative = PathBuf::new();
     while let Some(component) = components.next() {
         let Component::Normal(part) = component else {
-            return Err("Git 返回了无效的工作树路径".into());
+            return Err(tr!(STASH_OBSTRUCTIONS_GIT_RETURNED_INVALID_WORKTREE_PATH).into());
         };
         relative.push(part);
         let path = root.join(&relative);
         let meta = match path.symlink_metadata() {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("无法核对工作树路径 {relative:?}（{error}）")),
+            Err(error) => {
+                return Err(tr_format!(
+                    StashObstructionsFailedVerifyWorktreePath,
+                    relative = format_args!("{:?}", relative),
+                    error
+                ));
+            }
         };
         if !meta.is_dir() {
             return Ok(Some(relative));
@@ -113,7 +121,13 @@ pub(super) fn occupied_path(root: &Path, target: &Path) -> Result<Option<PathBuf
             let first = path
                 .read_dir()
                 .and_then(|mut it| it.next().transpose())
-                .map_err(|error| format!("无法核对工作树目录 {relative:?}（{error}）"))?;
+                .map_err(|error| {
+                    tr_format!(
+                        StashObstructionsFailedVerifyWorktreeDirectory,
+                        relative = format_args!("{:?}", relative),
+                        error
+                    )
+                })?;
             return Ok(first.map(|_| relative));
         }
     }

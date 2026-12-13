@@ -4,6 +4,8 @@
 //! 零新增 Cargo 依赖：全部网络请求与打包校验均通过系统原生工具（`curl` /
 //! `shasum` / `hdiutil` / `ditto` / `codesign`）在后台线程异步执行，天然复用系统代理与 TLS 证书链。
 
+use crate::tr;
+use crate::tr_format;
 use std::cmp::Ordering;
 use std::fs;
 use std::io::Read;
@@ -245,17 +247,17 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
 
     for (idx, attempt) in attempts.iter().enumerate() {
         let output = run_curl_capture(&args, &extra, attempt, None, 2 * 1024 * 1024)
-            .map_err(|e| format!("无法调用系统 curl 检查更新（{e}）"))?;
+            .map_err(|e| tr_format!(UpdaterFailedRunSystemCurlCheckUpdates, e))?;
 
         if output.exit_code == Some(0) {
             let body = String::from_utf8(output.stdout)
-                .map_err(|_| "更新服务返回了无效的响应数据".to_owned())?;
+                .map_err(|_| tr!(UPDATER_UPDATE_SERVICE_RETURNED_INVALID_RESPONSE).to_owned())?;
             return evaluate_release_json(&body, current_version);
         }
 
         let lower = output.stderr.to_ascii_lowercase();
         if has_http_status_code(&lower, "403") || has_http_status_code(&lower, "429") {
-            return Err("检查更新请求过于频繁，请稍后再试或选择手动下载".into());
+            return Err(tr!(UPDATER_TOO_MANY_UPDATE_REQUESTS_TRY_AGAIN_LATER).into());
         }
 
         let has_next = idx + 1 < attempts.len();
@@ -264,13 +266,13 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
             continue;
         }
 
-        return Err(format!(
-            "检查更新失败（{}）",
-            summarize_curl_error(output.exit_code, &output.stderr)
+        return Err(tr_format!(
+            UpdaterUpdateCheckFailed,
+            value = summarize_curl_error(output.exit_code, &output.stderr)
         ));
     }
 
-    Err("检查更新失败".into())
+    Err(tr!(UPDATER_UPDATE_CHECK_FAILED_UPDATER).into())
 }
 
 /// 解析 GitHub Release JSON 并与当前版本比对。
@@ -280,9 +282,13 @@ pub fn evaluate_release_json(
 ) -> Result<CheckUpdateOutcome, String> {
     let release = parse_github_release_json(json)?;
     let current = SemVer::parse(current_version)
-        .ok_or_else(|| format!("无效的当前版本号：{current_version}"))?;
-    let latest = SemVer::parse(&release.version)
-        .ok_or_else(|| format!("更新服务返回了无效版本号：{}", release.tag_name))?;
+        .ok_or_else(|| tr_format!(UpdaterInvalidCurrentVersion, current_version))?;
+    let latest = SemVer::parse(&release.version).ok_or_else(|| {
+        tr_format!(
+            UpdaterUpdateServiceReturnedInvalidVersion,
+            tag_name = release.tag_name
+        )
+    })?;
 
     if latest > current {
         Ok(CheckUpdateOutcome::Available(release))
@@ -303,7 +309,7 @@ fn validate_single_path_segment(name: &str, label: &str) -> Result<(), String> {
         || name.contains("..")
         || name.contains('\0')
     {
-        return Err(format!("更新元信息包含非法的{label}：{name}"));
+        return Err(tr_format!(UpdaterInvalidUpdateMetadata, label, name));
     }
     Ok(())
 }
@@ -315,21 +321,23 @@ pub fn download_and_prepare_update(
     mut on_progress: impl FnMut(DownloadProgress),
 ) -> Result<PreparedUpdate, String> {
     let Some(asset_url) = release.asset_url.as_deref() else {
-        return Err("该版本暂未提供当前平台的安装包，请选择手动下载".into());
+        return Err(tr!(UPDATER_NO_PACKAGE_AVAILABLE_PLATFORM_CHOOSE_MANUAL_DOWNLOAD).into());
     };
     let asset_name = release
         .asset_name
         .clone()
-        .ok_or("缺少当前平台的更新包文件名")?;
-    validate_single_path_segment(&release.version, "版本号")?;
-    validate_single_path_segment(&asset_name, "安装包文件名")?;
+        .ok_or(tr!(UPDATER_MISSING_UPDATE_PACKAGE_FILENAME_PLATFORM))?;
+    validate_single_path_segment(&release.version, tr!(UPDATER_VERSION_NUMBER))?;
+    validate_single_path_segment(&asset_name, tr!(UPDATER_PACKAGE_FILENAME))?;
 
     let updates_root = updates_cache_root()?;
-    fs::create_dir_all(&updates_root).map_err(|e| format!("无法创建更新缓存目录（{e}）"))?;
+    fs::create_dir_all(&updates_root)
+        .map_err(|e| tr_format!(UpdaterFailedCreateUpdateCacheDirectory, e))?;
     cleanup_old_update_dirs(&updates_root, &release.version);
 
     let version_dir = updates_root.join(&release.version);
-    fs::create_dir_all(&version_dir).map_err(|e| format!("无法创建版本缓存目录（{e}）"))?;
+    fs::create_dir_all(&version_dir)
+        .map_err(|e| tr_format!(UpdaterFailedCreateVersionCacheDirectory, e))?;
     let package_path = version_dir.join(&asset_name);
     let partial_path = version_dir.join(format!("{asset_name}.part"));
     let _ = fs::remove_file(&partial_path);
@@ -339,7 +347,7 @@ pub fn download_and_prepare_update(
         Some(fetch_expected_sha256(sha_url, cancel)?)
     } else {
         #[cfg(windows)]
-        return Err("Windows 更新包缺少配套 SHA-256 校验文件".into());
+        return Err(tr!(UPDATER_WINDOWS_UPDATE_PACKAGE_MISSING_ITS_SHA_256).into());
         #[cfg(not(windows))]
         None
     };
@@ -371,10 +379,10 @@ pub fn download_and_prepare_update(
         )?;
         if cancel.load(AtomicOrdering::Relaxed) {
             let _ = fs::remove_file(&partial_path);
-            return Err("已取消下载".into());
+            return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
         }
         fs::rename(&partial_path, &package_path)
-            .map_err(|e| format!("无法保存下载的安装包（{e}）"))?;
+            .map_err(|e| tr_format!(UpdaterFailedSaveDownloadedPackage, e))?;
     }
 
     if let Some(expected) = expected_sha256.as_deref() {
@@ -387,7 +395,7 @@ pub fn download_and_prepare_update(
         let actual = compute_file_sha256(&package_path)?;
         if !actual.eq_ignore_ascii_case(expected) {
             let _ = fs::remove_file(&package_path);
-            return Err("安装包 SHA-256 校验未通过，文件可能已损坏，请重试下载".into());
+            return Err(tr!(UPDATER_SHA_256_CHECKSUM_DID_NOT_MATCH_PACKAGE).into());
         }
     }
 
@@ -431,7 +439,7 @@ pub fn apply_prepared_update_and_relaunch(
         (&prepared.staged_app_path, &prepared.install_target)
     {
         if !staged_app.is_dir() {
-            return Err("已下载的更新包不存在，请重新下载".into());
+            return Err(tr!(UPDATER_DOWNLOADED_UPDATE_PACKAGE_MISSING_DOWNLOAD_AGAIN).into());
         }
         // 安装替换前复验代码签名，防止下载完成与用户点击重启之间缓存目录被篡改（TOCTOU）。
         verify_macos_app_signature(staged_app)?;
@@ -451,7 +459,7 @@ fn open_installer_file(path: &Path) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|e| format!("无法打开安装包（{e}）"))?;
+        .map_err(|e| tr_format!(UpdaterFailedOpenPackage, e))?;
 
     #[cfg(all(not(target_os = "macos"), not(windows)))]
     let status = Command::new("xdg-open")
@@ -460,7 +468,7 @@ fn open_installer_file(path: &Path) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .map_err(|e| format!("无法打开安装包（{e}）"))?;
+        .map_err(|e| tr_format!(UpdaterFailedOpenPackage, e))?;
 
     #[cfg(windows)]
     return crate::platform::open_file(path);
@@ -468,7 +476,7 @@ fn open_installer_file(path: &Path) -> Result<(), String> {
     if status.success() {
         Ok(())
     } else {
-        Err(format!("无法打开安装包（{status}）"))
+        Err(tr_format!(UpdaterFailedOpenPackageStatus, status))
     }
 }
 
@@ -476,7 +484,7 @@ fn updates_cache_root() -> Result<PathBuf, String> {
     dirs::cache_dir()
         .or_else(dirs::data_local_dir)
         .map(|base| base.join("githalo").join("updates"))
-        .ok_or_else(|| "无法定位系统缓存目录".to_owned())
+        .ok_or_else(|| tr!(UPDATER_FAILED_LOCATE_SYSTEM_CACHE_DIRECTORY).to_owned())
 }
 
 fn cleanup_old_update_dirs(root: &Path, keep_version: &str) {
@@ -840,24 +848,24 @@ fn summarize_curl_error(exit_code: Option<i32>, stderr: &str) -> String {
     let lower = compact.to_ascii_lowercase();
 
     let hint = if lower.contains("ssl_error_syscall") || exit_code == Some(35) {
-        Some("TLS 连接被重置")
+        Some(tr!(UPDATER_TLS_CONNECTION_RESET))
     } else if lower.contains("timed out") || exit_code == Some(28) {
-        Some("网络请求超时")
+        Some(tr!(UPDATER_NETWORK_REQUEST_TIMED_OUT))
     } else if lower.contains("could not resolve") || exit_code == Some(6) {
-        Some("无法解析域名")
+        Some(tr!(UPDATER_FAILED_RESOLVE_HOST))
     } else if exit_code == Some(7) {
-        Some("无法连接服务器")
+        Some(tr!(UPDATER_FAILED_CONNECT_SERVER))
     } else if has_http_status_code(&lower, "404") {
-        Some("远端文件不存在（404）")
+        Some(tr!(UPDATER_REMOTE_FILE_NOT_FOUND_404))
     } else if has_http_status_code(&lower, "403") {
-        Some("请求被拒绝或触发限流（403）")
+        Some(tr!(UPDATER_ACCESS_DENIED_OR_RATE_LIMIT_REACHED_403))
     } else if ["502", "503", "504"]
         .iter()
         .any(|c| has_http_status_code(&lower, c))
     {
-        Some("远端服务暂时不可用")
+        Some(tr!(UPDATER_REMOTE_SERVICE_TEMPORARILY_UNAVAILABLE))
     } else if lower.contains("proxy") || exit_code == Some(5) {
-        Some("代理连接失败")
+        Some(tr!(UPDATER_PROXY_CONNECTION_FAILED))
     } else {
         None
     };
@@ -871,12 +879,12 @@ fn summarize_curl_error(exit_code: Option<i32>, stderr: &str) -> String {
     };
 
     match (hint, truncated.is_empty()) {
-        (Some(h), false) => format!("{h}：{truncated}"),
+        (Some(h), false) => tr_format!(UpdaterHTruncated, h, truncated),
         (Some(h), true) => h.to_owned(),
         (None, false) => truncated,
         (None, true) => match exit_code {
-            Some(code) => format!("退出码 {code}"),
-            None => "请求被信号中断".to_owned(),
+            Some(code) => tr_format!(UpdaterExitCode, code),
+            None => tr!(UPDATER_REQUEST_INTERRUPTED_SIGNAL).to_owned(),
         },
     }
 }
@@ -951,7 +959,7 @@ fn run_curl_capture(
     max_stdout_bytes: usize,
 ) -> Result<CurlOutput, String> {
     if cancel.is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
-        return Err("已取消下载".into());
+        return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
     }
     let mut cmd = crate::platform::background_command("curl");
     cmd.args(args)
@@ -987,7 +995,7 @@ fn run_curl_capture(
                 let _ = child.wait();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
-                return Err("已取消下载".into());
+                return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
             }
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -997,7 +1005,7 @@ fn run_curl_capture(
                     let _ = child.wait();
                     let _ = stdout_handle.join();
                     let _ = stderr_handle.join();
-                    return Err(format!("等待网络请求失败（{e}）"));
+                    return Err(tr_format!(UpdaterErrorWaitingNetworkRequest, e));
                 }
             }
         }
@@ -1009,7 +1017,7 @@ fn run_curl_capture(
                 let _ = child.wait();
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
-                return Err(format!("等待网络请求失败（{e}）"));
+                return Err(tr_format!(UpdaterErrorWaitingNetworkRequest, e));
             }
         }
     };
@@ -1045,8 +1053,10 @@ fn fetch_expected_sha256(url: &str, cancel: &Arc<AtomicBool>) -> Result<String, 
     for (idx, attempt) in attempts.iter().enumerate() {
         let output = match run_curl_capture(&args, &extra, attempt, Some(cancel), 64 * 1024) {
             Ok(out) => out,
-            Err(err) if err == "已取消下载" => return Err(err),
-            Err(err) => return Err(format!("无法下载校验文件（{err}）")),
+            Err(err) if cancel.load(AtomicOrdering::Relaxed) => return Err(err),
+            Err(err) => {
+                return Err(tr_format!(UpdaterFailedDownloadChecksumFile, err));
+            }
         };
 
         if output.exit_code == Some(0) {
@@ -1055,32 +1065,33 @@ fn fetch_expected_sha256(url: &str, cancel: &Arc<AtomicBool>) -> Result<String, 
                 .split_whitespace()
                 .next()
                 .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-                .ok_or_else(|| "校验文件格式无效".to_owned())?;
+                .ok_or_else(|| tr!(UPDATER_INVALID_CHECKSUM_FILE_FORMAT).to_owned())?;
             return Ok(token.to_ascii_lowercase());
         }
 
         let has_next = idx + 1 < attempts.len();
         if has_next && is_retryable_curl_failure(output.exit_code, &output.stderr) {
             if !sleep_with_cancel(backoff[idx], Some(cancel)) {
-                return Err("已取消下载".into());
+                return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
             }
             continue;
         }
 
-        return Err(format!(
-            "无法下载 SHA-256 校验文件（{}）",
-            summarize_curl_error(output.exit_code, &output.stderr)
+        return Err(tr_format!(
+            UpdaterFailedDownloadSha256ChecksumFile,
+            value = summarize_curl_error(output.exit_code, &output.stderr)
         ));
     }
 
-    Err("无法下载 SHA-256 校验文件".into())
+    Err(tr!(UPDATER_FAILED_DOWNLOAD_SHA_256_CHECKSUM_FILE_UPDATER).into())
 }
 
 fn compute_file_sha256(path: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
-    let mut file = fs::File::open(path).map_err(|e| format!("无法读取更新包（{e}）"))?;
+    let mut file =
+        fs::File::open(path).map_err(|e| tr_format!(UpdaterFailedReadUpdatePackage, e))?;
     let mut digest = Sha256::new();
-    std::io::copy(&mut file, &mut digest).map_err(|e| format!("无法计算 SHA-256（{e}）"))?;
+    std::io::copy(&mut file, &mut digest).map_err(|e| tr_format!(UpdaterFailedComputeSha256, e))?;
     Ok(format!("{:x}", digest.finalize()))
 }
 
@@ -1124,9 +1135,9 @@ fn download_file_once(
     .stderr(Stdio::piped());
     apply_proxy_env(&mut cmd, attempt);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| DownloadAttemptError::Startup(format!("无法启动下载进程（{e}）")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        DownloadAttemptError::Startup(tr_format!(UpdaterFailedStartDownloadProcess, e))
+    })?;
 
     // 独立后台线程排空 stderr（上限 64 KiB），避免 curl 输出诊断信息塞满管道导致死锁。
     let stderr_pipe = child.stderr.take();
@@ -1191,8 +1202,9 @@ fn download_file_once(
                 let _ = child.wait();
                 let _ = stderr_handle.join();
                 let _ = fs::remove_file(dest);
-                return Err(DownloadAttemptError::Startup(format!(
-                    "监控下载进程失败（{e}）"
+                return Err(DownloadAttemptError::Startup(tr_format!(
+                    UpdaterFailedMonitorDownloadProcess,
+                    e
                 )));
             }
         }
@@ -1212,31 +1224,33 @@ fn download_file_with_progress(
     for (idx, attempt) in attempts.iter().enumerate() {
         if cancel.load(AtomicOrdering::Relaxed) {
             let _ = fs::remove_file(dest);
-            return Err("已取消下载".into());
+            return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
         }
         let _ = fs::remove_file(dest);
 
         match download_file_once(url, dest, expected_total, attempt, cancel, on_progress) {
             Ok(()) => return Ok(()),
-            Err(DownloadAttemptError::Cancelled) => return Err("已取消下载".into()),
+            Err(DownloadAttemptError::Cancelled) => {
+                return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
+            }
             Err(DownloadAttemptError::Startup(msg)) => return Err(msg),
             Err(DownloadAttemptError::Failed { exit_code, stderr }) => {
                 let has_next = idx + 1 < attempts.len();
                 if has_next && is_retryable_curl_failure(exit_code, &stderr) {
                     if !sleep_with_cancel(backoff[idx], Some(cancel)) {
-                        return Err("已取消下载".into());
+                        return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
                     }
                     continue;
                 }
-                return Err(format!(
-                    "下载安装包失败（{}）",
-                    summarize_curl_error(exit_code, &stderr)
+                return Err(tr_format!(
+                    UpdaterPackageDownloadFailed,
+                    value = summarize_curl_error(exit_code, &stderr)
                 ));
             }
         }
     }
 
-    Err("下载安装包失败".into())
+    Err(tr!(UPDATER_PACKAGE_DOWNLOAD_FAILED_UPDATER).into())
 }
 
 #[cfg(target_os = "macos")]
@@ -1268,7 +1282,7 @@ fn extract_app_from_dmg(
     let seq = MOUNT_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
     let mount_dir = version_dir.join(format!("mount-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&mount_dir);
-    fs::create_dir_all(&mount_dir).map_err(|e| format!("无法创建挂载目录（{e}）"))?;
+    fs::create_dir_all(&mount_dir).map_err(|e| tr_format!(UpdaterFailedCreateMountDirectory, e))?;
 
     let attach = Command::new("hdiutil")
         .args([
@@ -1283,26 +1297,27 @@ fn extract_app_from_dmg(
         .arg(dmg_path)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("无法挂载 DMG 镜像（{e}）"))?;
+        .map_err(|e| tr_format!(UpdaterFailedMountDmg, e))?;
     if !attach.status.success() {
         let _ = fs::remove_dir_all(&mount_dir);
         let err = String::from_utf8_lossy(&attach.stderr);
-        return Err(format!("挂载 DMG 镜像失败（{}）", err.trim()));
+        return Err(tr_format!(UpdaterFailedMountDmgValue, value = err.trim()));
     }
     let _guard = MountGuard(mount_dir.clone());
 
     if cancel.load(AtomicOrdering::Relaxed) {
-        return Err("已取消更新".into());
+        return Err(tr!(UPDATER_UPDATE_CANCELED).into());
     }
 
     let source_app = mount_dir.join("GitHalo.app");
     if !source_app.is_dir() {
-        return Err("DMG 镜像中未找到 GitHalo.app".into());
+        return Err(tr!(UPDATER_GITHALO_APP_WAS_NOT_FOUND_DMG).into());
     }
 
     let staged_app = version_dir.join("GitHalo.app");
     if staged_app.exists() {
-        fs::remove_dir_all(&staged_app).map_err(|e| format!("无法清理旧临时应用包（{e}）"))?;
+        fs::remove_dir_all(&staged_app)
+            .map_err(|e| tr_format!(UpdaterFailedRemoveOldTemporaryAppBundle, e))?;
     }
 
     let copy = Command::new("ditto")
@@ -1310,11 +1325,14 @@ fn extract_app_from_dmg(
         .arg(&staged_app)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("无法解压应用包（{e}）"))?;
+        .map_err(|e| tr_format!(UpdaterFailedExtractAppBundle, e))?;
     if !copy.status.success() {
         let _ = fs::remove_dir_all(&staged_app);
         let err = String::from_utf8_lossy(&copy.stderr);
-        return Err(format!("提取 GitHalo.app 失败（{}）", err.trim()));
+        return Err(tr_format!(
+            UpdaterFailedExtractGithaloApp,
+            value = err.trim()
+        ));
     }
     Ok(staged_app)
 }
@@ -1326,10 +1344,13 @@ fn verify_macos_app_signature(app_path: &Path) -> Result<(), String> {
         .arg(app_path)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("无法校验代码签名（{e}）"))?;
+        .map_err(|e| tr_format!(UpdaterFailedVerifyCodeSignature, e))?;
     if !verify.status.success() {
         let err = String::from_utf8_lossy(&verify.stderr);
-        return Err(format!("新版本代码签名校验失败（{}）", err.trim()));
+        return Err(tr_format!(
+            UpdaterCodeSignatureVerificationFailedUpdate,
+            value = err.trim()
+        ));
     }
 
     let info = Command::new("codesign")
@@ -1337,10 +1358,13 @@ fn verify_macos_app_signature(app_path: &Path) -> Result<(), String> {
         .arg(app_path)
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| format!("无法读取签名证书信息（{e}）"))?;
+        .map_err(|e| tr_format!(UpdaterFailedReadSigningCertificate, e))?;
     if !info.status.success() {
         let err = String::from_utf8_lossy(&info.stderr);
-        return Err(format!("读取新版本签名证书信息失败（{}）", err.trim()));
+        return Err(tr_format!(
+            UpdaterFailedReadUpdateSigningCertificate,
+            value = err.trim()
+        ));
     }
     let details = format!(
         "{}\n{}",
@@ -1354,7 +1378,7 @@ fn verify_macos_app_signature(app_path: &Path) -> Result<(), String> {
             .starts_with("Authority=Developer ID Application:")
     });
     if !has_team || !has_dev_id {
-        return Err("新版本签名证书或团队标识不匹配，已中止安装以保障安全".into());
+        return Err(tr!(UPDATER_SIGNING_CERTIFICATE_OR_TEAM_ID_DOES_NOT).into());
     }
     Ok(())
 }
@@ -1409,7 +1433,6 @@ TARGET="$3"
 DMG="$4"
 BACKUP="${TARGET}.githalo-backup-${PID}"
 
-# 1. 等待当前 GitHalo 进程完全退出（最长 15 秒）
 for _ in $(seq 1 150); do
   if ! kill -0 "$PID" 2>/dev/null; then
     break
@@ -1417,13 +1440,11 @@ for _ in $(seq 1 150); do
   sleep 0.1
 done
 
-# 若主进程仍存活（例如用户取消退出或仍在关闭中），安全放弃覆盖并改为打开 DMG。
 if kill -0 "$PID" 2>/dev/null; then
   open "$DMG"
   exit 1
 fi
 
-# 2. 原子备份当前版本并安装新版本
 rm -rf "$BACKUP"
 if mv "$TARGET" "$BACKUP"; then
   if ditto "$STAGED" "$TARGET"; then
@@ -1437,7 +1458,6 @@ if mv "$TARGET" "$BACKUP"; then
     exit 1
   fi
 else
-  # 若无法移动目标应用，回退为打开 DMG 供用户手动拖入
   open "$DMG"
   exit 1
 fi
@@ -1455,7 +1475,7 @@ fi
         .stderr(Stdio::null())
         .process_group(0)
         .spawn()
-        .map_err(|e| format!("无法启动更新安装守护进程（{e}）"))?;
+        .map_err(|e| tr_format!(UpdaterFailedStartUpdateInstallerProcess, e))?;
     Ok(())
 }
 
@@ -1538,7 +1558,7 @@ impl<'a> JsonParser<'a> {
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, String> {
         if depth > 64 {
-            return Err("JSON 嵌套层级过深".into());
+            return Err(tr!(UPDATER_JSON_NESTING_TOO_DEEP).into());
         }
         match self.peek() {
             Some(b'{') => self.parse_object(depth + 1),
@@ -1548,7 +1568,7 @@ impl<'a> JsonParser<'a> {
             Some(b'f') => self.parse_literal(b"false", JsonValue::Bool(false)),
             Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            _ => Err("JSON 格式无效".into()),
+            _ => Err(tr!(UPDATER_INVALID_JSON).into()),
         }
     }
 
@@ -1557,7 +1577,7 @@ impl<'a> JsonParser<'a> {
             self.pos += lit.len();
             Ok(val)
         } else {
-            Err("JSON 字面量无效".into())
+            Err(tr!(UPDATER_INVALID_JSON_LITERAL).into())
         }
     }
 
@@ -1574,18 +1594,18 @@ impl<'a> JsonParser<'a> {
         {
             self.pos += 1;
         }
-        let slice =
-            std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "JSON 数字编码无效")?;
+        let slice = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| tr!(UPDATER_INVALID_JSON_NUMBER_ENCODING))?;
         slice
             .parse::<f64>()
             .map(JsonValue::Number)
-            .map_err(|_| "JSON 数字格式无效".into())
+            .map_err(|_| tr!(UPDATER_INVALID_JSON_NUMBER).into())
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
         self.skip_ws();
         if self.bytes.get(self.pos) != Some(&b'"') {
-            return Err("期望 JSON 字符串起始引号".into());
+            return Err(tr!(UPDATER_EXPECTED_OPENING_QUOTE_JSON_STRING).into());
         }
         self.pos += 1;
         let mut out = String::new();
@@ -1597,7 +1617,10 @@ impl<'a> JsonParser<'a> {
             }
             if b == b'\\' {
                 self.pos += 1;
-                let esc = *self.bytes.get(self.pos).ok_or("JSON 转义字符不完整")?;
+                let esc = *self
+                    .bytes
+                    .get(self.pos)
+                    .ok_or(tr!(UPDATER_INCOMPLETE_JSON_ESCAPE_SEQUENCE))?;
                 self.pos += 1;
                 match esc {
                     b'"' => out.push('"'),
@@ -1626,7 +1649,9 @@ impl<'a> JsonParser<'a> {
                             out.push(ch);
                         }
                     }
-                    _ => return Err("不支持的 JSON 转义字符".into()),
+                    _ => {
+                        return Err(tr!(UPDATER_UNSUPPORTED_JSON_ESCAPE_SEQUENCE).into());
+                    }
                 }
             } else {
                 // 拷贝一段普通 UTF-8 切片（直到引号或反斜杠）
@@ -1638,21 +1663,23 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                 }
                 let text = std::str::from_utf8(&self.bytes[start..self.pos])
-                    .map_err(|_| "JSON 字符串含非法 UTF-8")?;
+                    .map_err(|_| tr!(UPDATER_INVALID_UTF_8_JSON_STRING))?;
                 out.push_str(text);
             }
         }
-        Err("JSON 字符串未闭合".into())
+        Err(tr!(UPDATER_UNTERMINATED_JSON_STRING).into())
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
         let hex = self
             .bytes
             .get(self.pos..self.pos + 4)
-            .ok_or("JSON \\u 转义长度不足")?;
+            .ok_or(tr!(UPDATER_INCOMPLETE_JSON_UNICODE_ESCAPE))?;
         self.pos += 4;
-        let text = std::str::from_utf8(hex).map_err(|_| "JSON \\u 转义编码无效")?;
-        u16::from_str_radix(text, 16).map_err(|_| "JSON \\u 转义十六进制无效".into())
+        let text = std::str::from_utf8(hex)
+            .map_err(|_| tr!(UPDATER_INVALID_JSON_UNICODE_ESCAPE_ENCODING))?;
+        u16::from_str_radix(text, 16)
+            .map_err(|_| tr!(UPDATER_INVALID_HEXADECIMAL_DIGITS_JSON_UNICODE_ESCAPE).into())
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<JsonValue, String> {
@@ -1670,7 +1697,7 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     return Ok(JsonValue::Array(items));
                 }
-                _ => return Err("JSON 数组格式错误".into()),
+                _ => return Err(tr!(UPDATER_INVALID_JSON_ARRAY).into()),
             }
         }
     }
@@ -1685,7 +1712,7 @@ impl<'a> JsonParser<'a> {
         loop {
             let key = self.parse_string()?;
             if self.peek() != Some(b':') {
-                return Err("JSON 对象缺少冒号".into());
+                return Err(tr!(UPDATER_MISSING_COLON_JSON_OBJECT).into());
             }
             self.pos += 1;
             let value = self.parse_value(depth)?;
@@ -1696,7 +1723,7 @@ impl<'a> JsonParser<'a> {
                     self.pos += 1;
                     return Ok(JsonValue::Object(entries));
                 }
-                _ => return Err("JSON 对象格式错误".into()),
+                _ => return Err(tr!(UPDATER_INVALID_JSON_OBJECT).into()),
             }
         }
     }
@@ -1711,14 +1738,14 @@ fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, St
     let root = parser.parse_value(0)?;
 
     if root.get("draft").and_then(JsonValue::as_bool) == Some(true) {
-        return Err("最新 Release 为草稿状态".into());
+        return Err(tr!(UPDATER_LATEST_RELEASE_DRAFT).into());
     }
 
     let tag_name = root
         .get("tag_name")
         .and_then(JsonValue::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or("Release 响应缺少 tag_name 字段")?
+        .ok_or(tr!(UPDATER_MISSING_TAG_NAME_RELEASE_RESPONSE))?
         .to_owned();
     let version = SemVer::parse(&tag_name)
         .map(|v| v.display_clean())
@@ -2302,11 +2329,14 @@ mod tests {
             Some(35),
             "curl: (35) LibreSSL SSL_connect:\n  SSL_ERROR_SYSCALL in connection to api.github.com:443",
         );
-        assert!(tls.contains("TLS 连接被重置"));
+        assert!(tls.contains("TLS connection reset"));
         assert!(tls.contains("SSL_ERROR_SYSCALL"));
         assert!(!tls.contains('\n'));
 
-        assert_eq!(summarize_curl_error(Some(28), ""), "网络请求超时");
+        assert_eq!(
+            summarize_curl_error(Some(28), ""),
+            "Network request timed out"
+        );
 
         let long_msg = "x".repeat(220);
         let summary = summarize_curl_error(Some(56), &long_msg);

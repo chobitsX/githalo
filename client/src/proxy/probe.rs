@@ -1,3 +1,5 @@
+use crate::tr;
+use crate::tr_format;
 use std::ffi::OsStr;
 use std::io::{Read, Seek as _};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -11,7 +13,6 @@ use super::{
     EffectiveProxyPolicy, apply_proxy_policy_to_git_command, clean_probe_git_command,
     parse_proxy_parts, redact_proxy_secrets, redact_proxy_url,
 };
-use crate::i18n::{is_zh, tr};
 use crate::wsl::GitCommandExt as _;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -58,11 +59,11 @@ impl ProbeDeadline<'_> {
             .cancelled
             .is_some_and(|flag| flag.load(Ordering::Relaxed))
         {
-            return Err(tr("代理连通性测试已取消", "Proxy connectivity test cancelled").to_owned());
+            return Err(tr!(PROXY_PROBE_PROXY_CONNECTIVITY_TEST_CANCELLED).to_owned());
         }
         let remaining = self.end.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(tr("网络连通性测试超时", "Network connectivity test timed out").to_owned());
+            return Err(tr!(PROXY_PROBE_NETWORK_CONNECTIVITY_TEST_TIMED_OUT).to_owned());
         }
         Ok(remaining)
     }
@@ -86,24 +87,16 @@ fn probe(
         probe_remote(root, remote, policy, &deadline)?;
         let ms = started.elapsed().as_millis() as u64;
         let summary = match policy {
-            EffectiveProxyPolicy::Custom { no_proxy: None, .. } if is_zh() => {
-                format!("已通过代理连接 Git 远端（{ms} ms）")
-            }
             EffectiveProxyPolicy::Custom { no_proxy: None, .. } => {
-                format!("Reached Git remote through proxy ({ms} ms)")
+                tr_format!(ProxyProbeReachedGitRemoteThroughProxyMs, ms)
             }
-            EffectiveProxyPolicy::Direct if is_zh() => format!("已直连 Git 远端（{ms} ms）"),
-            EffectiveProxyPolicy::Direct => format!("Reached Git remote directly ({ms} ms)"),
-            _ if is_zh() => format!("按当前网络规则连接 Git 远端成功（{ms} ms）"),
-            _ => format!("Reached Git remote with the current network settings ({ms} ms)"),
+            EffectiveProxyPolicy::Direct => tr_format!(ProxyProbeReachedGitRemoteDirectlyMs, ms),
+            _ => tr_format!(ProxyProbeReachedGitRemoteCurrentNetworkSettingsMs, ms),
         };
         return Ok(ProxyProbeResult {
             latency_ms: ms,
             summary,
-            detail: Some(format!(
-                "{} {remote}",
-                tr("已验证 Git 远端", "Verified Git remote")
-            )),
+            detail: Some(tr_format!(ProxyProbeVerifiedGitRemote, remote)),
         });
     }
 
@@ -112,11 +105,7 @@ fn probe(
         let ms = started.elapsed().as_millis() as u64;
         return Ok(ProxyProbeResult {
             latency_ms: ms,
-            summary: if is_zh() {
-                format!("代理端口可达（{ms} ms）")
-            } else {
-                format!("Proxy TCP connection succeeded ({ms} ms)")
-            },
+            summary: tr_format!(ProxyProbeProxyTcpConnectionSucceededMs, ms),
             detail: Some(redact_proxy_url(url)),
         });
     }
@@ -124,21 +113,12 @@ fn probe(
     Ok(ProxyProbeResult {
         latency_ms: 0,
         summary: if *policy == EffectiveProxyPolicy::Direct {
-            tr("当前策略为强制直连", "Policy is set to Direct")
+            tr!(PROXY_PROBE_POLICY_SET_DIRECT)
         } else {
-            tr(
-                "当前策略为跟随系统默认",
-                "Policy follows system & Git defaults",
-            )
+            tr!(PROXY_PROBE_POLICY_FOLLOWS_SYSTEM_GIT_DEFAULTS)
         }
         .to_owned(),
-        detail: Some(
-            tr(
-                "当前没有可测试的 HTTP/HTTPS 远端",
-                "No HTTP/HTTPS remote available to test",
-            )
-            .to_owned(),
-        ),
+        detail: Some(tr!(PROXY_PROBE_NO_HTTP_HTTPS_REMOTE_AVAILABLE_TEST).to_owned()),
     })
 }
 
@@ -162,14 +142,11 @@ fn probe_proxy_port(url: &str, deadline: &ProbeDeadline<'_>) -> Result<(), Strin
     Err(match failure {
         Some(err) => format!(
             "{} {safe_url} ({err})",
-            tr("无法连接代理服务器", "Cannot connect to proxy")
+            tr!(PROXY_PROBE_CANNOT_CONNECT_PROXY)
         ),
         None => format!(
             "{} {safe_url}",
-            tr(
-                "代理主机没有可用地址",
-                "Proxy host resolved to no addresses"
-            )
+            tr!(PROXY_PROBE_PROXY_HOST_RESOLVED_NO_ADDRESSES)
         ),
     })
 }
@@ -194,14 +171,10 @@ fn resolve_proxy_host(
                     .map_err(|err| {
                         format!(
                             "{} {host} ({err})",
-                            tr("无法解析代理主机", "Failed to resolve proxy host")
+                            tr!(PROXY_PROBE_FAILED_RESOLVE_PROXY_HOST)
                         )
                     }),
-                Err(_) => Err(tr(
-                    "正在解析代理主机，请稍后重试",
-                    "A proxy host lookup is still running",
-                )
-                .to_owned()),
+                Err(_) => Err(tr!(PROXY_PROBE_PROXY_HOST_LOOKUP_STILL_RUNNING).to_owned()),
             };
             let _ = tx.try_send(result);
         })
@@ -211,7 +184,7 @@ fn resolve_proxy_host(
             Ok(result) => return result,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err(tr("代理主机解析已中断", "Proxy host lookup interrupted").to_owned());
+                return Err(tr!(PROXY_PROBE_PROXY_HOST_LOOKUP_INTERRUPTED).to_owned());
             }
         }
     }
@@ -263,7 +236,7 @@ fn probe_remote(
     let safe_err = redact_proxy_secrets(raw_err.trim(), proxy);
     Err(format!(
         "{} {remote}: {safe_err}",
-        tr("访问远端失败", "Could not reach Git remote")
+        tr!(PROXY_PROBE_FAILED_REACH_GIT_REMOTE)
     ))
 }
 
@@ -277,15 +250,9 @@ fn run_probe_command(
         cmd.process_group(0);
     }
     deadline.remaining()?;
-    let mut child = cmd.git_spawn().map_err(|err| {
-        format!(
-            "{} ({err})",
-            tr(
-                "无法启动 Git 测试远端",
-                "Failed to start Git to test the remote"
-            )
-        )
-    })?;
+    let mut child = cmd
+        .git_spawn()
+        .map_err(|err| tr_format!(ProxyProbeFailedStartGitTestRemote, err))?;
     #[cfg(windows)]
     let _job = ProbeJob::attach(&child);
     loop {
@@ -378,7 +345,7 @@ mod tests {
         };
         assert_eq!(
             run_probe_command(&mut cmd, &deadline).unwrap_err(),
-            tr("网络连通性测试超时", "Network connectivity test timed out"),
+            tr!(PROXY_PROBE_NETWORK_CONNECTIVITY_TEST_TIMED_OUT),
         );
         assert!(start.elapsed() < Duration::from_secs(2));
     }

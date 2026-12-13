@@ -1,3 +1,5 @@
+use crate::tr;
+use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::{
     collections::BTreeMap,
@@ -59,15 +61,15 @@ fn validate_relative(relative: &Path, allow_empty: bool) -> Result<(), String> {
         return if allow_empty {
             Ok(())
         } else {
-            Err("文件路径不能为空".into())
+            Err(tr!(COMMON_FILE_PATH_CANNOT_BE_EMPTY).into())
         };
     }
     for (idx, component) in components.enumerate() {
         let Component::Normal(part) = component else {
-            return Err("路径必须位于当前仓库工作树内".into());
+            return Err(tr!(COMMON_PATH_MUST_BE_INSIDE_CURRENT_REPOSITORY_WORKTREE).into());
         };
         if idx == 0 && is_git_dir_name(part) {
-            return Err("不允许直接操作 .git 内部目录".into());
+            return Err(tr!(FILE_DIRECT_OPERATIONS_INSIDE_GIT_ARE_NOT_ALLOWED).into());
         }
     }
     Ok(())
@@ -85,7 +87,7 @@ fn canonical_root(root: &Path) -> Result<PathBuf, String> {
         crate::git::verify_root(root)?;
     }
     root.canonicalize()
-        .map_err(|e| format!("无法访问仓库根目录 {}（{e}）", root.display()))
+        .map_err(|e| tr_format!(FileCannotAccessRepositoryRoot, root = root.display(), e))
 }
 
 fn resolve_existing(root: &Path, relative: &Path) -> Result<PathBuf, String> {
@@ -94,9 +96,9 @@ fn resolve_existing(root: &Path, relative: &Path) -> Result<PathBuf, String> {
     let full = root_real.join(relative);
     let real = full
         .canonicalize()
-        .map_err(|e| format!("无法访问 {}（{e}）", relative.display()))?;
+        .map_err(|e| tr_format!(FileCannotAccess, relative = relative.display(), e))?;
     if !real.starts_with(&root_real) {
-        return Err("目标路径超出了仓库工作树范围".into());
+        return Err(tr!(FILE_TARGET_PATH_OUTSIDE_REPOSITORY_WORKTREE).into());
     }
     Ok(real)
 }
@@ -110,16 +112,16 @@ fn resolve_new_target(root: &Path, relative: &Path) -> Result<PathBuf, String> {
     let mut cur = root_real.clone();
     for component in relative.components() {
         let Component::Normal(part) = component else {
-            return Err("路径必须位于当前仓库工作树内".into());
+            return Err(tr!(COMMON_PATH_MUST_BE_INSIDE_CURRENT_REPOSITORY_WORKTREE).into());
         };
         cur.push(part);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
-                let resolved = cur
-                    .canonicalize()
-                    .map_err(|_| "不允许通过悬空符号链接写入文件".to_owned())?;
+                let resolved = cur.canonicalize().map_err(|_| {
+                    tr!(FILE_CANNOT_WRITE_THROUGH_DANGLING_SYMBOLIC_LINK).to_owned()
+                })?;
                 if !resolved.starts_with(&root_real) {
-                    return Err("目标路径通过符号链接超出了仓库工作树范围".into());
+                    return Err(tr!(FILE_SYMBOLIC_LINK_POINTS_OUTSIDE_REPOSITORY_WORKTREE).into());
                 }
             }
         } else {
@@ -128,13 +130,15 @@ fn resolve_new_target(root: &Path, relative: &Path) -> Result<PathBuf, String> {
     }
     let mut probe = full.as_path();
     while !probe.exists() {
-        probe = probe.parent().ok_or_else(|| "目标父目录无效".to_owned())?;
+        probe = probe
+            .parent()
+            .ok_or_else(|| tr!(FILE_INVALID_PARENT_DIRECTORY).to_owned())?;
     }
     let ancestor_real = probe
         .canonicalize()
-        .map_err(|e| format!("无法访问目录 {}（{e}）", probe.display()))?;
+        .map_err(|e| tr_format!(FileCannotAccessDirectory, probe = probe.display(), e))?;
     if !ancestor_real.starts_with(&root_real) {
-        return Err("目标路径超出了仓库工作树范围".into());
+        return Err(tr!(FILE_TARGET_PATH_OUTSIDE_REPOSITORY_WORKTREE).into());
     }
     Ok(full)
 }
@@ -146,22 +150,25 @@ fn resolve_existing_nofollow_leaf(root: &Path, relative: &Path) -> Result<PathBu
     let root_real = canonical_root(root)?;
     let file_name = relative
         .file_name()
-        .ok_or_else(|| "文件路径无效".to_owned())?;
+        .ok_or_else(|| tr!(FILE_INVALID_FILE_PATH).to_owned())?;
     let parent_rel = relative.parent().unwrap_or_else(|| Path::new(""));
     let parent_real = if parent_rel.as_os_str().is_empty() {
         root_real.clone()
     } else {
-        root_real
-            .join(parent_rel)
-            .canonicalize()
-            .map_err(|e| format!("无法访问目录 {}（{e}）", parent_rel.display()))?
+        root_real.join(parent_rel).canonicalize().map_err(|e| {
+            tr_format!(
+                FileCannotAccessDirectoryParentRelE,
+                parent_rel = parent_rel.display(),
+                e
+            )
+        })?
     };
     if !parent_real.starts_with(&root_real) {
-        return Err("目标路径超出了仓库工作树范围".into());
+        return Err(tr!(FILE_TARGET_PATH_OUTSIDE_REPOSITORY_WORKTREE).into());
     }
     let candidate = parent_real.join(file_name);
     fs::symlink_metadata(&candidate)
-        .map_err(|e| format!("无法访问 {}（{e}）", relative.display()))?;
+        .map_err(|e| tr_format!(FileCannotAccess, relative = relative.display(), e))?;
     Ok(candidate)
 }
 
@@ -173,11 +180,12 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
     let dir = root.join(relative);
     let real = dir
         .canonicalize()
-        .map_err(|e| format!("无法访问 {}（{e}）", dir.display()))?;
+        .map_err(|e| tr_format!(FileCannotAccessDirE, dir = dir.display(), e))?;
     if real != dir || !real.starts_with(root) {
-        return Err("目录位置已变化，请重新读取工作树".into());
+        return Err(tr!(FILE_DIRECTORY_MOVED_RELOAD_WORKTREE).into());
     }
-    let listing = fs::read_dir(&real).map_err(|e| format!("无法读取 {}（{e}）", real.display()))?;
+    let listing =
+        fs::read_dir(&real).map_err(|e| tr_format!(FileFailedRead, real = real.display(), e))?;
     let depth = relative.components().count();
     let mut entries = Vec::new();
     for entry in listing {
@@ -205,20 +213,25 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
 
 pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, String> {
     let real = resolve_existing(root, relative)?;
-    let meta = fs::metadata(&real)
-        .map_err(|e| format!("无法读取文件信息 {}（{e}）", relative.display()))?;
+    let meta = fs::metadata(&real).map_err(|e| {
+        tr_format!(
+            FileFailedReadFileInformation,
+            relative = relative.display(),
+            e
+        )
+    })?;
     if meta.is_dir() {
         return Ok(ProjectFileContent::Directory);
     }
     let total_bytes = meta.len();
-    let mut file =
-        fs::File::open(&real).map_err(|e| format!("无法打开 {}（{e}）", relative.display()))?;
+    let mut file = fs::File::open(&real)
+        .map_err(|e| tr_format!(FileFailedOpen, relative = relative.display(), e))?;
     let mut buf = Vec::new();
     let read_cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
     file.by_ref()
         .take(read_cap)
         .read_to_end(&mut buf)
-        .map_err(|e| format!("无法读取 {}（{e}）", relative.display()))?;
+        .map_err(|e| tr_format!(FileFailedReadRelativeE, relative = relative.display(), e))?;
     let truncated = buf.len() > MAX_PREVIEW_BYTES;
     if truncated {
         buf.truncate(MAX_PREVIEW_BYTES);
@@ -239,66 +252,98 @@ pub fn write_file(root: &Path, relative: &Path, content: &str) -> Result<(), Str
     let full = resolve_new_target(root, relative)?;
     if let Some(parent) = full.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建目录 {}（{e}）", parent.display()))?;
+            .map_err(|e| tr_format!(CommonFailedCreateDirectory, parent = parent.display(), e))?;
     }
     fs::write(&full, content.as_bytes())
-        .map_err(|e| format!("无法保存文件 {}（{e}）", relative.display()))
+        .map_err(|e| tr_format!(FileFailedSaveFile, relative = relative.display(), e))
 }
 
 pub fn create_file(root: &Path, relative: &Path) -> Result<(), String> {
     let full = resolve_new_target(root, relative)?;
     if full.exists() {
-        return Err(format!("文件 {} 已存在", relative.display()));
+        return Err(tr_format!(FileAlreadyExists, relative = relative.display()));
     }
     if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建父目录 {}（{e}）", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            tr_format!(
+                FileFailedCreateParentDirectory,
+                parent = parent.display(),
+                e
+            )
+        })?;
     }
-    fs::write(&full, b"").map_err(|e| format!("无法新建文件 {}（{e}）", relative.display()))
+    fs::write(&full, b"")
+        .map_err(|e| tr_format!(FileFailedCreateFile, relative = relative.display(), e))
 }
 
 pub fn create_dir(root: &Path, relative: &Path) -> Result<(), String> {
     let full = resolve_new_target(root, relative)?;
     if full.exists() {
-        return Err(format!("路径 {} 已存在", relative.display()));
+        return Err(tr_format!(
+            FilePathAlreadyExists,
+            relative = relative.display()
+        ));
     }
-    fs::create_dir_all(&full).map_err(|e| format!("无法新建文件夹 {}（{e}）", relative.display()))
+    fs::create_dir_all(&full)
+        .map_err(|e| tr_format!(FileFailedCreateFolder, relative = relative.display(), e))
 }
 
 pub fn rename_entry(root: &Path, from: &Path, to: &Path) -> Result<(), String> {
     let src = resolve_existing_nofollow_leaf(root, from)?;
     let dst = resolve_new_target(root, to)?;
     if src == dst {
-        return Err("新名称与原名称相同".into());
+        return Err(tr!(FILE_NEW_NAME_SAME_ORIGINAL).into());
     }
     if fs::symlink_metadata(&dst).is_ok() {
-        return Err(format!("目标路径 {} 已存在", to.display()));
+        return Err(tr_format!(FileDestinationAlreadyExists, to = to.display()));
     }
     if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建目标父目录 {}（{e}）", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|e| {
+            tr_format!(
+                FileFailedCreateParentDirectoryDestination,
+                parent = parent.display(),
+                e
+            )
+        })?;
     }
-    fs::rename(&src, &dst)
-        .map_err(|e| format!("无法将 {} 重命名为 {}（{e}）", from.display(), to.display()))
+    fs::rename(&src, &dst).map_err(|e| {
+        tr_format!(
+            FileFailedRename,
+            from = from.display(),
+            to = to.display(),
+            e
+        )
+    })
 }
 
 pub fn delete_entry(root: &Path, relative: &Path) -> Result<(), String> {
     let full = resolve_existing_nofollow_leaf(root, relative)?;
     let meta = fs::symlink_metadata(&full)
-        .map_err(|e| format!("无法读取 {}（{e}）", relative.display()))?;
+        .map_err(|e| tr_format!(FileFailedReadRelativeE, relative = relative.display(), e))?;
     #[cfg(windows)]
     if crate::platform::is_directory_link(&meta) {
-        return fs::remove_dir(&full)
-            .map_err(|e| format!("无法删除目录链接 {}（{e}）", relative.display()));
+        return fs::remove_dir(&full).map_err(|e| {
+            tr_format!(
+                FileFailedDeleteDirectoryLink,
+                relative = relative.display(),
+                e
+            )
+        });
     }
     if meta.file_type().is_symlink() {
-        fs::remove_file(&full)
-            .map_err(|e| format!("无法删除符号链接 {}（{e}）", relative.display()))
+        fs::remove_file(&full).map_err(|e| {
+            tr_format!(
+                FileFailedDeleteSymbolicLink,
+                relative = relative.display(),
+                e
+            )
+        })
     } else if meta.is_dir() {
         fs::remove_dir_all(&full)
-            .map_err(|e| format!("无法删除文件夹 {}（{e}）", relative.display()))
+            .map_err(|e| tr_format!(FileFailedDeleteFolder, relative = relative.display(), e))
     } else {
-        fs::remove_file(&full).map_err(|e| format!("无法删除文件 {}（{e}）", relative.display()))
+        fs::remove_file(&full)
+            .map_err(|e| tr_format!(FileFailedDeleteFile, relative = relative.display(), e))
     }
 }
 

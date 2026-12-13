@@ -3,11 +3,10 @@
 //! 采用无锁原子全局状态与写时同步策略，保证 Diff、内置代码编辑器、Blame 与 Markdown
 //! 代码块等热路径在渲染帧中以纳秒级读取当前排版参数，不阻塞主线程。
 
+use crate::tr;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
-
-use crate::i18n::tr;
 
 /// 代码字号最小值（px）。
 pub const MIN_CODE_FONT_SIZE: u16 = 10;
@@ -80,9 +79,9 @@ impl CodeLineHeight {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Compact => tr("紧凑", "Compact"),
-            Self::Default => tr("标准", "Standard"),
-            Self::Relaxed => tr("舒展", "Relaxed"),
+            Self::Compact => tr!(CODE_STYLE_COMPACT),
+            Self::Default => tr!(CODE_STYLE_STANDARD),
+            Self::Relaxed => tr!(CODE_STYLE_RELAXED),
         }
     }
 

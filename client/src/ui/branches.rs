@@ -1,3 +1,6 @@
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
@@ -6,7 +9,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use githalo::branch_ops::{BranchSnapshot, LocalBranch, RemoteBranch, RemoteOperation, TagBranch};
-use githalo::i18n::{BranchClickMode, is_zh, tr};
+use githalo::i18n::BranchClickMode;
 use githalo::workspace::{Action, DailyAction, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -35,7 +38,7 @@ struct BranchesTreeCache {
     show_tags: bool,
     only_favorites: bool,
     collapsed_version: u64,
-    zh: bool,
+    locale: Option<githalo::i18n::Locale>,
     favorites: BTreeSet<String>,
     rows: Rc<Vec<BranchTreeRow>>,
 }
@@ -63,7 +66,7 @@ fn drawer_height(viewport: Pixels, scale: f32, preferred: Pixels) -> Pixels {
 impl BranchesPanelUi {
     pub(super) fn new(cx: &mut Context<DesktopView>) -> Self {
         let focus = cx.focus_handle();
-        let search = cx.new(|cx| TextField::search(tr("分支或标签", "Branch or tag"), cx));
+        let search = cx.new(|cx| TextField::search(msg::BRANCH_MENU_BRANCH_OR_TAG, cx));
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
             view.branches_ui
                 .scroll
@@ -90,12 +93,6 @@ impl BranchesPanelUi {
         self.width
             .unwrap_or(px(BRANCHES_DEFAULT_WIDTH))
             .clamp(px(BRANCHES_MIN_WIDTH), max)
-    }
-
-    pub(super) fn refresh_placeholder(&self, cx: &mut Context<DesktopView>) {
-        self.search.update(cx, |field, cx| {
-            field.set_placeholder(tr("分支或标签", "Branch or tag"), cx);
-        });
     }
 }
 
@@ -341,7 +338,7 @@ pub(super) fn build_branch_tree_rows(
             snapshot
                 .head_oid()
                 .map(|oid| oid.get(..7).unwrap_or(oid).to_owned())
-                .unwrap_or_else(|| tr("尚无提交", "No commits").to_owned()),
+                .unwrap_or_else(|| tr!(COMMON_NO_COMMITS).to_owned()),
             true,
         ),
     };
@@ -357,7 +354,12 @@ pub(super) fn build_branch_tree_rows(
             is_detached,
         });
     }
-    let all_matches = !filtering || "all".contains(&query) || "全部".contains(&query);
+    let all = msg::BRANCH_MENU_ALL_SEARCH;
+    let all_matches = !filtering
+        || all
+            .translations()
+            .iter()
+            .any(|label| label.contains(&query));
     if all_matches && !opts.only_favorites {
         rows.push(BranchTreeRow::AllBranches {
             key: "all".to_owned(),
@@ -412,7 +414,7 @@ pub(super) fn build_branch_tree_rows(
         let expanded = filtering || !opts.collapsed.contains(&key);
         rows.push(BranchTreeRow::Section {
             key: key.clone(),
-            title: tr("本地分支", "Local").to_owned(),
+            title: tr!(COMMON_LOCAL).to_owned(),
             count: locals.len(),
             expanded,
             is_remote_section: false,
@@ -462,7 +464,7 @@ pub(super) fn build_branch_tree_rows(
         let expanded = filtering || !opts.collapsed.contains(&key);
         rows.push(BranchTreeRow::Section {
             key,
-            title: tr("远端分支", "Remote").to_owned(),
+            title: tr!(BRANCH_MENU_REMOTE).to_owned(),
             count: remotes.len(),
             expanded,
             is_remote_section: true,
@@ -532,7 +534,7 @@ pub(super) fn build_branch_tree_rows(
         let expanded = filtering || !opts.collapsed.contains(&key);
         rows.push(BranchTreeRow::Section {
             key,
-            title: tr("标签", "Tags").to_owned(),
+            title: tr!(BRANCH_MENU_TAGS).to_owned(),
             count: tags.len(),
             expanded,
             is_remote_section: false,
@@ -795,7 +797,7 @@ impl DesktopView {
         let Some(snap) = snapshot else {
             return Rc::new(Vec::new());
         };
-        let zh = is_zh();
+        let locale = Some(githalo::i18n::current_locale());
         let mut cache = self.branches_ui.tree_cache.borrow_mut();
         let hit = cache
             .snapshot
@@ -806,7 +808,7 @@ impl DesktopView {
             && cache.show_tags == self.branches_show_tags
             && cache.only_favorites == self.branches_only_favorites
             && cache.collapsed_version == self.branches_ui.collapsed_version
-            && cache.zh == zh
+            && cache.locale == locale
             && cache.favorites == self.favorite_branches;
         if hit {
             return Rc::clone(&cache.rows);
@@ -829,7 +831,7 @@ impl DesktopView {
         cache.show_tags = self.branches_show_tags;
         cache.only_favorites = self.branches_only_favorites;
         cache.collapsed_version = self.branches_ui.collapsed_version;
-        cache.zh = zh;
+        cache.locale = locale;
         cache.favorites = self.favorite_branches.clone();
         cache.rows = Rc::clone(&rows);
         rows
@@ -871,22 +873,12 @@ impl DesktopView {
         } else if self.workspace.branch_filter.is_some() {
             // Clear branch filter so the target commit becomes visible in the full log.
             self.dispatch(Action::SetBranchFilter(None), cx);
-            self.notice = Some(
-                tr(
-                    "已清除分支筛选以定位目标提交",
-                    "Cleared branch filter to locate target commit",
-                )
-                .to_owned(),
-            );
+            self.notice =
+                Some(tr!(BRANCH_MENU_CLEARED_BRANCH_FILTER_LOCATE_TARGET_COMMIT).to_owned());
             cx.notify();
         } else {
-            self.notice = Some(
-                tr(
-                    "目标提交超出当前加载范围，可点击「加载更多」扩展提交历史",
-                    "Target commit is outside loaded history; click 'Load More' to extend",
-                )
-                .to_owned(),
-            );
+            self.notice =
+                Some(tr!(BRANCH_MENU_TARGET_COMMIT_OUTSIDE_LOADED_HISTORY_CLICK_LOAD).to_owned());
             cx.notify();
         }
     }
@@ -983,7 +975,7 @@ impl DesktopView {
 
         let header = self.branches_header_bar(
             "drawer",
-            tr("分支与标签", "Branches & Tags"),
+            tr!(BRANCH_MENU_BRANCHES_TAGS),
             snapshot.as_ref(),
             &rows,
             false,
@@ -1037,7 +1029,7 @@ impl DesktopView {
 
         let header = self.branches_header_bar(
             "col",
-            tr("分支", "Branches"),
+            tr!(BRANCH_MENU_BRANCHES),
             snapshot.as_ref(),
             &rows,
             true,
@@ -1208,7 +1200,7 @@ impl DesktopView {
                 hdr_btn(
                     "branches-new",
                     Icon::Add,
-                    tr("新建分支…", "New Branch…"),
+                    tr!(COMMON_NEW_BRANCH_ACTION),
                     can_create,
                     false,
                     None,
@@ -1237,7 +1229,7 @@ impl DesktopView {
                 hdr_btn(
                     "branches-compare",
                     Icon::Compare,
-                    tr("与当前分支比较", "Compare with Current Branch"),
+                    tr!(BRANCH_MENU_COMPARE_CURRENT_BRANCH),
                     compare_target.is_some(),
                     false,
                     None,
@@ -1260,14 +1252,11 @@ impl DesktopView {
             .child({
                 let fav_enabled = fav_target.is_some();
                 let tip = if selected_is_fav {
-                    tr("取消收藏所选分支", "Remove Selected from Favorites")
+                    tr!(BRANCH_MENU_REMOVE_SELECTED_FAVORITES)
                 } else if fav_enabled {
-                    tr("收藏所选分支", "Add Selected to Favorites")
+                    tr!(BRANCH_MENU_ADD_SELECTED_FAVORITES)
                 } else {
-                    tr(
-                        "仅显示收藏分支（选中分支时可切换星标）",
-                        "Toggle Favorites Filter (select a branch to star)",
-                    )
+                    tr!(BRANCH_MENU_TOGGLE_FAVORITES_FILTER_SELECT_BRANCH_STAR)
                 };
                 hdr_btn(
                     "branches-favorite",
@@ -1299,10 +1288,7 @@ impl DesktopView {
                 hdr_btn(
                     "branches-settings",
                     Icon::Settings,
-                    tr(
-                        "分支视图选项与批量操作（分组 / Tags / 展开折叠 / 删除）…",
-                        "Branch View Options & Actions…",
-                    ),
+                    tr!(BRANCH_MENU_BRANCH_VIEW_OPTIONS_ACTIONS_ACTION),
                     true,
                     false,
                     None,
@@ -1317,10 +1303,7 @@ impl DesktopView {
                 hdr_btn(
                     "branches-dock-drawer",
                     Icon::ChevronLeft,
-                    tr(
-                        concat!("收起回侧栏抽屉 (", primary_key!(), "B)"),
-                        concat!("Dock Back to Sidebar Drawer (", primary_key!(), "B)"),
-                    ),
+                    tr!(BRANCH_MENU_DOCK_BACK_SIDEBAR_DRAWER_B),
                     true,
                     false,
                     None,
@@ -1336,10 +1319,7 @@ impl DesktopView {
                 hdr_btn(
                     "branches-popout-col",
                     Icon::PanelLeft,
-                    tr(
-                        concat!("独立展开为 Log 左侧分栏 (", primary_key!(), "B)"),
-                        concat!("Expand as Standalone Column (", primary_key!(), "B)"),
-                    ),
+                    tr!(BRANCH_MENU_EXPAND_STANDALONE_COLUMN_B),
                     true,
                     false,
                     None,
@@ -1354,7 +1334,7 @@ impl DesktopView {
                     hdr_btn(
                         "branches-close-drawer",
                         Icon::Close,
-                        tr("隐藏底部分支抽屉", "Hide Branches Drawer"),
+                        tr!(BRANCH_MENU_HIDE_BRANCHES_DRAWER),
                         true,
                         false,
                         None,
@@ -1402,7 +1382,7 @@ impl DesktopView {
                         .items_center()
                         .gap(px(4.))
                         .child(icon(Icon::StarFilled, theme().warning))
-                        .child(tr("仅显示收藏分支", "Favorites only")),
+                        .child(tr!(BRANCH_MENU_FAVORITES_ONLY)),
                 )
                 .child(
                     div()
@@ -1420,16 +1400,16 @@ impl DesktopView {
         });
 
         let list_content: AnyElement = if self.workspace.selected.is_none() {
-            empty(tr("请先选择仓库", "Select a repository")).into_any_element()
+            empty(tr!(BRANCH_MENU_SELECT_REPOSITORY)).into_any_element()
         } else if snapshot.is_none() && self.workspace.daily.branches_loading {
-            empty(tr("正在读取分支…", "Loading branches…")).into_any_element()
+            empty(tr!(BRANCH_MENU_LOADING_BRANCHES_ACTION)).into_any_element()
         } else if rows.is_empty() {
             empty(if has_query {
-                tr("没有匹配的分支或标签", "No matching branches or tags")
+                tr!(BRANCH_MENU_NO_MATCHING_BRANCHES_OR_TAGS)
             } else if self.branches_only_favorites {
-                tr("暂无收藏分支", "No favorite branches")
+                tr!(BRANCH_MENU_NO_FAVORITE_BRANCHES)
             } else {
-                tr("此仓库暂无分支", "No branches in repository")
+                tr!(BRANCH_MENU_NO_BRANCHES_REPOSITORY)
             })
             .into_any_element()
         } else {
@@ -1587,7 +1567,7 @@ impl DesktopView {
                 format!(
                     "{}{}",
                     mark(self.branches_group_by_dir),
-                    tr("按目录前缀（/）分组", "Group by Directory")
+                    tr!(BRANCH_MENU_GROUP_DIRECTORY)
                 ),
                 None,
                 cx,
@@ -1602,7 +1582,7 @@ impl DesktopView {
                 format!(
                     "{}{}",
                     mark(self.branches_show_tags),
-                    tr("显示标签（Tags）", "Show Tags")
+                    tr!(BRANCH_MENU_SHOW_TAGS)
                 ),
                 None,
                 cx,
@@ -1617,7 +1597,7 @@ impl DesktopView {
                 format!(
                     "{}{}",
                     mark(self.branches_only_favorites),
-                    tr("仅显示收藏分支", "Show Only Favorites")
+                    tr!(BRANCH_MENU_SHOW_ONLY_FAVORITES)
                 ),
                 None,
                 cx,
@@ -1633,7 +1613,7 @@ impl DesktopView {
                 format!(
                     "{}{}",
                     mark(filter_mode),
-                    tr("点击分支时筛选提交日志", "Filter Log on Branch Selection")
+                    tr!(BRANCH_MENU_FILTER_LOG_BRANCH_SELECTION)
                 ),
                 None,
                 cx,
@@ -1648,7 +1628,7 @@ impl DesktopView {
                 format!(
                     "{}{}",
                     mark(!filter_mode),
-                    tr("点击分支时跳转至提交", "Navigate Log on Branch Selection")
+                    tr!(BRANCH_MENU_NAVIGATE_LOG_BRANCH_SELECTION)
                 ),
                 None,
                 cx,
@@ -1662,7 +1642,7 @@ impl DesktopView {
         items.push(menu_rule());
         items.push(menu_item(
             "bt-setting-expand-all",
-            tr("展开全部目录", "Expand All Directories"),
+            tr!(BRANCH_MENU_EXPAND_ALL_DIRECTORIES),
             None,
             cx,
             |view, _, window, cx| {
@@ -1674,7 +1654,7 @@ impl DesktopView {
         ));
         items.push(menu_item(
             "bt-setting-collapse-all",
-            tr("折叠全部目录", "Collapse All Directories"),
+            tr!(BRANCH_MENU_COLLAPSE_ALL_DIRECTORIES),
             None,
             cx,
             |view, _, window, cx| {
@@ -1714,7 +1694,7 @@ impl DesktopView {
         {
             items.push(menu_item_shortcut(
                 "bt-setting-delete-sel",
-                tr("删除所选分支或标签…", "Delete Selected Branch or Tag…"),
+                tr!(BRANCH_MENU_DELETE_SELECTED_BRANCH_OR_TAG_ACTION),
                 "⌫",
                 cx,
                 |view, _, window, cx| {
@@ -1727,7 +1707,7 @@ impl DesktopView {
             items.push(menu_rule());
             items.push(menu_item(
                 "bt-setting-clear-filter",
-                tr("清除当前分支筛选", "Clear Active Branch Filter"),
+                tr!(BRANCH_MENU_CLEAR_ACTIVE_BRANCH_FILTER),
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -1739,7 +1719,7 @@ impl DesktopView {
         items.push(menu_rule());
         items.push(menu_item(
             "bt-setting-refresh",
-            tr("刷新分支列表", "Refresh Branches"),
+            tr!(BRANCH_MENU_REFRESH_BRANCHES),
             None,
             cx,
             |view, _, window, cx| {
@@ -1768,11 +1748,7 @@ impl DesktopView {
                     let snap = snapshot.clone();
                     items.push(menu_item(
                         "bt-head-new-branch",
-                        if is_zh() {
-                            format!("从 '{current_label}' 新建分支…")
-                        } else {
-                            format!("New Branch from '{current_label}'…")
-                        },
+                        tr_format!(BranchMenuNewBranchAction, current_label),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1783,7 +1759,7 @@ impl DesktopView {
                 if self.workspace.branch_filter.is_some() {
                     items.push(menu_item(
                         "bt-head-clear-filter",
-                        tr("显示全部分支提交", "Show All Branches in Log"),
+                        tr!(BRANCH_MENU_SHOW_ALL_BRANCHES_LOG),
                         None,
                         cx,
                         |view, _, window, cx| {
@@ -1795,7 +1771,7 @@ impl DesktopView {
                 if let Some(oid) = snapshot.head_oid().map(ToOwned::to_owned) {
                     items.push(menu_item(
                         "bt-head-jump",
-                        tr("在日志中定位 HEAD", "Jump to HEAD in Log"),
+                        tr!(BRANCH_MENU_JUMP_HEAD_LOG),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1814,13 +1790,9 @@ impl DesktopView {
                 let mut items = vec![menu_item(
                     "bt-manage-remotes",
                     if let Some(name) = remote_name {
-                        if is_zh() {
-                            format!("管理远端 '{name}' / Remotes…")
-                        } else {
-                            format!("Manage Remote '{name}' / Remotes…")
-                        }
+                        tr_format!(BranchMenuManageRemoteRemotesAction, name)
                     } else {
-                        tr("管理远端仓库（Remotes）…", "Manage Remotes…").to_owned()
+                        tr!(BRANCH_MENU_MANAGE_REMOTES_ACTION).to_owned()
                     },
                     None,
                     cx,
@@ -1831,7 +1803,7 @@ impl DesktopView {
                 if let Some(id) = self.workspace.selected {
                     items.push(menu_item(
                         "bt-fetch-remotes",
-                        tr("获取远端更新（Fetch）", "Fetch All Remotes"),
+                        tr!(BRANCH_MENU_FETCH_ALL_REMOTES),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1874,7 +1846,7 @@ impl DesktopView {
                     let r = reference.clone();
                     items.push(menu_item(
                         "bt-checkout",
-                        tr("检出（Checkout）", "Checkout"),
+                        tr!(BRANCH_MENU_CHECKOUT),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1894,11 +1866,7 @@ impl DesktopView {
                     let name_c = name.clone();
                     items.push(menu_item(
                         "bt-new-from",
-                        if is_zh() {
-                            format!("从 '{name}' 新建分支…")
-                        } else {
-                            format!("New Branch from '{name}'…")
-                        },
+                        tr_format!(BranchMenuNewBranchActionName, name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1923,11 +1891,7 @@ impl DesktopView {
                     let o_name = current_name.clone();
                     items.push(menu_item(
                         "bt-checkout-rebase",
-                        if is_zh() {
-                            format!("检出并 Rebase 到 '{current_name}'…")
-                        } else {
-                            format!("Checkout and Rebase onto '{current_name}'")
-                        },
+                        tr_format!(BranchMenuCheckoutRebaseOnto, current_name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1954,11 +1918,7 @@ impl DesktopView {
                     let target_label = name.clone();
                     items.push(menu_item(
                         "bt-compare-current",
-                        if is_zh() {
-                            format!("与 '{current_name}' 比较")
-                        } else {
-                            format!("Compare with '{current_name}'")
-                        },
+                        tr_format!(BranchMenuCompare, current_name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1978,7 +1938,7 @@ impl DesktopView {
                     let label = name.clone();
                     items.push(menu_item(
                         "bt-diff-working-tree",
-                        tr("查看与工作树的差异", "Show Diff with Working Tree"),
+                        tr!(BRANCH_MENU_SHOW_DIFF_WORKING_TREE),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1999,11 +1959,7 @@ impl DesktopView {
                     let r_merge = reference.clone();
                     items.push(menu_item(
                         "bt-rebase-onto",
-                        if is_zh() {
-                            format!("将 '{current_name}' Rebase 到 '{name}'…")
-                        } else {
-                            format!("Rebase '{current_name}' onto '{name}'")
-                        },
+                        tr_format!(BranchMenuRebaseOnto, current_name, name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2013,11 +1969,7 @@ impl DesktopView {
                     ));
                     items.push(menu_item(
                         "bt-merge-into",
-                        if is_zh() {
-                            format!("将 '{name}' 合并到 '{current_name}'…")
-                        } else {
-                            format!("Merge '{name}' into '{current_name}'")
-                        },
+                        tr_format!(BranchMenuMergeInto, name, current_name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2033,11 +1985,7 @@ impl DesktopView {
                     let wt_branch = name.clone();
                     items.push(menu_item(
                         "bt-new-worktree",
-                        if is_zh() {
-                            format!("从 '{name}' 新建工作树…")
-                        } else {
-                            format!("New Worktree from '{name}'…")
-                        },
+                        tr_format!(BranchMenuNewWorktreeAction, name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2055,7 +2003,7 @@ impl DesktopView {
                     if *is_current {
                         items.push(menu_item_shortcut(
                             "bt-pull",
-                            tr("拉取（Pull）…", "Pull…"),
+                            tr!(COMMON_PULL_ACTION),
                             if cfg!(target_os = "macos") {
                                 "⌘T"
                             } else {
@@ -2070,25 +2018,15 @@ impl DesktopView {
                     } else {
                         let pull_ref = reference.clone();
                         let subtitle = if *upstream_gone {
-                            if is_zh() {
-                                format!("上游 '{up}' 已失效，需先调整上游配置")
-                            } else {
-                                format!("Upstream '{up}' is gone")
-                            }
+                            tr_format!(CommonUpstreamGone, up)
                         } else if *behind > 0 {
-                            if is_zh() {
-                                format!("从 '{up}' 快进更新 · 落后 {behind} 个提交（不切换工作区）")
-                            } else {
-                                format!("Fast-forward from '{up}' · {behind} behind (no checkout)")
-                            }
-                        } else if is_zh() {
-                            format!("从 '{up}' 快进更新（不切换工作区）")
+                            tr_format!(CommonFastForwardBehindNoCheckout, up, behind)
                         } else {
-                            format!("Fast-forward from '{up}' (without checkout)")
+                            tr_format!(CommonFastForwardWithoutCheckout, up)
                         };
                         items.push(menu_item(
                             "bt-pull-ff",
-                            tr("快进拉取（Update）…", "Fast-Forward Update…"),
+                            tr!(COMMON_FAST_FORWARD_UPDATE_ACTION),
                             Some(subtitle),
                             cx,
                             move |view, _, window, cx| {
@@ -2107,7 +2045,7 @@ impl DesktopView {
                     if *is_current {
                         items.push(menu_item_shortcut(
                             "bt-push",
-                            tr("推送（Push）…", "Push…"),
+                            tr!(COMMON_PUSH_ACTION),
                             if cfg!(target_os = "macos") {
                                 "⇧⌘K"
                             } else {
@@ -2122,19 +2060,13 @@ impl DesktopView {
                     } else {
                         let push_ref = reference.clone();
                         let subtitle = if *ahead > 0 {
-                            if is_zh() {
-                                format!("推送 '{name}' · 领先 {ahead} 个提交（不切换工作区）")
-                            } else {
-                                format!("Push '{name}' · {ahead} ahead (no checkout)")
-                            }
-                        } else if is_zh() {
-                            format!("推送 '{name}' 到远端（不切换工作区）")
+                            tr_format!(CommonPushAheadNoCheckout, name, ahead)
                         } else {
-                            format!("Push '{name}' to remote (without checkout)")
+                            tr_format!(CommonPushRemoteWithoutCheckout, name)
                         };
                         items.push(menu_item(
                             "bt-push-branch",
-                            tr("推送（Push）…", "Push…"),
+                            tr!(COMMON_PUSH_ACTION),
                             Some(subtitle),
                             cx,
                             move |view, _, window, cx| {
@@ -2156,10 +2088,10 @@ impl DesktopView {
                     let up_cur = upstream.clone();
                     items.push(menu_item(
                         "bt-set-upstream",
-                        tr("设置上游跟踪分支…", "Set Upstream Branch…"),
+                        tr!(COMMON_SET_UPSTREAM_BRANCH_ACTION),
                         up_cur
                             .clone()
-                            .map(|u| format!("{}{u}", tr("当前上游：", "Current: "))),
+                            .map(|u| tr_format!(CommonCurrent, upstream = u)),
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
@@ -2182,11 +2114,9 @@ impl DesktopView {
                     items.push(menu_item(
                         "bt-filter-log",
                         if is_filtered {
-                            tr("取消日志分支筛选", "Clear Log Branch Filter").to_owned()
-                        } else if is_zh() {
-                            format!("在日志中仅显示 '{name}'")
+                            tr!(BRANCH_MENU_CLEAR_LOG_BRANCH_FILTER).to_owned()
                         } else {
-                            format!("Filter Log by '{name}'")
+                            tr_format!(BranchMenuFilterLog, name)
                         },
                         None,
                         cx,
@@ -2204,7 +2134,7 @@ impl DesktopView {
                     ));
                     items.push(menu_item(
                         "bt-jump-commit",
-                        tr("在日志中定位此分支尖端", "Navigate to Branch Tip in Log"),
+                        tr!(BRANCH_MENU_NAVIGATE_BRANCH_TIP_LOG),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2215,9 +2145,9 @@ impl DesktopView {
                     items.push(menu_item(
                         "bt-toggle-fav",
                         if is_fav {
-                            tr("取消收藏 ★", "Remove from Favorites")
+                            tr!(BRANCH_MENU_REMOVE_FAVORITES)
                         } else {
-                            tr("添加到收藏 ☆", "Add to Favorites")
+                            tr!(BRANCH_MENU_ADD_FAVORITES)
                         },
                         None,
                         cx,
@@ -2228,7 +2158,7 @@ impl DesktopView {
                     ));
                     items.push(menu_item(
                         "bt-copy-name",
-                        tr("复制分支名", "Copy Branch Name"),
+                        tr!(BRANCH_MENU_COPY_BRANCH_NAME),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2246,7 +2176,7 @@ impl DesktopView {
                     let r_name = name.clone();
                     items.push(menu_item_shortcut(
                         "bt-rename",
-                        tr("重命名…", "Rename…"),
+                        tr!(COMMON_RENAME_ACTION),
                         "F2",
                         cx,
                         move |view, _, window, cx| {
@@ -2266,7 +2196,7 @@ impl DesktopView {
                         let d_name = name.clone();
                         items.push(menu_item_shortcut(
                             "bt-delete",
-                            tr("删除…", "Delete"),
+                            tr!(BRANCH_MENU_DELETE),
                             "⌫",
                             cx,
                             move |view, _, window, cx| {
@@ -2311,12 +2241,12 @@ impl DesktopView {
                     let c_short = short_name.clone();
                     items.push(menu_item(
                         "bt-remote-checkout",
-                        tr("检出为本地追踪分支…", "Checkout…"),
-                        Some(if is_zh() {
-                            format!("新建本地分支 '{short_name}' 并跟踪 '{full_name}'")
-                        } else {
-                            format!("Create local tracking branch '{short_name}'")
-                        }),
+                        tr!(BRANCH_MENU_CHECKOUT_ACTION),
+                        Some(tr_format!(
+                            BranchMenuCreateLocalTrackingBranch,
+                            short_name,
+                            full_name
+                        )),
                         cx,
                         move |view, _, window, cx| {
                             view.open_checkout_remote_dialog(
@@ -2333,11 +2263,7 @@ impl DesktopView {
                     let n_name = full_name.clone();
                     items.push(menu_item(
                         "bt-remote-new-branch",
-                        if is_zh() {
-                            format!("从 '{full_name}' 新建分支…")
-                        } else {
-                            format!("New Branch from '{full_name}'…")
-                        },
+                        tr_format!(BranchMenuNewBranchActionFullName, full_name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2358,11 +2284,7 @@ impl DesktopView {
                     let target_label = full_name.clone();
                     items.push(menu_item(
                         "bt-remote-compare",
-                        if is_zh() {
-                            format!("与 '{current_name}' 比较")
-                        } else {
-                            format!("Compare with '{current_name}'")
-                        },
+                        tr_format!(BranchMenuCompare, current_name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2382,7 +2304,7 @@ impl DesktopView {
                     let label = full_name.clone();
                     items.push(menu_item(
                         "bt-remote-diff-wt",
-                        tr("查看与工作树的差异", "Show Diff with Working Tree"),
+                        tr!(BRANCH_MENU_SHOW_DIFF_WORKING_TREE),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2402,11 +2324,11 @@ impl DesktopView {
                     let r_merge = reference.clone();
                     items.push(menu_item(
                         "bt-remote-rebase",
-                        if is_zh() {
-                            format!("将 '{current_name}' Rebase 到 '{full_name}'…")
-                        } else {
-                            format!("Rebase '{current_name}' onto '{full_name}'")
-                        },
+                        tr_format!(
+                            BranchMenuRebaseOntoCurrentNameFullName,
+                            current_name,
+                            full_name
+                        ),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2416,11 +2338,11 @@ impl DesktopView {
                     ));
                     items.push(menu_item(
                         "bt-remote-merge",
-                        if is_zh() {
-                            format!("将 '{full_name}' 合并到 '{current_name}'…")
-                        } else {
-                            format!("Merge '{full_name}' into '{current_name}'")
-                        },
+                        tr_format!(
+                            BranchMenuMergeIntoFullNameCurrentName,
+                            full_name,
+                            current_name
+                        ),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2435,11 +2357,7 @@ impl DesktopView {
                     let wt_branch = full_name.clone();
                     items.push(menu_item(
                         "bt-remote-worktree",
-                        if is_zh() {
-                            format!("从 '{full_name}' 新建工作树…")
-                        } else {
-                            format!("New Worktree from '{full_name}'…")
-                        },
+                        tr_format!(BranchMenuNewWorktreeActionFullName, full_name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2457,11 +2375,9 @@ impl DesktopView {
                     items.push(menu_item(
                         "bt-remote-filter",
                         if is_filtered {
-                            tr("取消日志分支筛选", "Clear Log Branch Filter").to_owned()
-                        } else if is_zh() {
-                            format!("在日志中仅显示 '{full_name}'")
+                            tr!(BRANCH_MENU_CLEAR_LOG_BRANCH_FILTER).to_owned()
                         } else {
-                            format!("Filter Log by '{full_name}'")
+                            tr_format!(BranchMenuFilterLogFullName, full_name)
                         },
                         None,
                         cx,
@@ -2479,7 +2395,7 @@ impl DesktopView {
                     ));
                     items.push(menu_item(
                         "bt-remote-jump",
-                        tr("在日志中定位此分支尖端", "Navigate to Branch Tip in Log"),
+                        tr!(BRANCH_MENU_NAVIGATE_BRANCH_TIP_LOG),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2490,9 +2406,9 @@ impl DesktopView {
                     items.push(menu_item(
                         "bt-remote-fav",
                         if is_fav {
-                            tr("取消收藏 ★", "Remove from Favorites")
+                            tr!(BRANCH_MENU_REMOVE_FAVORITES)
                         } else {
-                            tr("添加到收藏 ☆", "Add to Favorites")
+                            tr!(BRANCH_MENU_ADD_FAVORITES)
                         },
                         None,
                         cx,
@@ -2503,7 +2419,7 @@ impl DesktopView {
                     ));
                     items.push(menu_item(
                         "bt-remote-copy",
-                        tr("复制分支名", "Copy Branch Name"),
+                        tr!(BRANCH_MENU_COPY_BRANCH_NAME),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2520,7 +2436,7 @@ impl DesktopView {
                     let d_branch = short_name.clone();
                     items.push(menu_item_shortcut(
                         "bt-remote-delete",
-                        tr("删除远端分支…", "Delete Remote Branch…"),
+                        tr!(BRANCH_MENU_DELETE_REMOTE_BRANCH_ACTION),
                         "⌫",
                         cx,
                         move |view, _, window, cx| {
@@ -2553,11 +2469,7 @@ impl DesktopView {
                     let n_name = name.clone();
                     items.push(menu_item(
                         "bt-tag-new-branch",
-                        if is_zh() {
-                            format!("从标签 '{name}' 新建分支…")
-                        } else {
-                            format!("New Branch from Tag '{name}'…")
-                        },
+                        tr_format!(BranchMenuNewBranchTagAction, name),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2575,7 +2487,7 @@ impl DesktopView {
                     let tag_label = name.clone();
                     items.push(menu_item(
                         "bt-tag-compare",
-                        tr("与当前 HEAD 比较", "Compare with Current HEAD"),
+                        tr!(BRANCH_MENU_COMPARE_CURRENT_HEAD),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2595,7 +2507,7 @@ impl DesktopView {
                     let tag_label = name.clone();
                     items.push(menu_item(
                         "bt-tag-diff-wt",
-                        tr("查看与工作树的差异", "Show Diff with Working Tree"),
+                        tr!(BRANCH_MENU_SHOW_DIFF_WORKING_TREE),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2617,11 +2529,9 @@ impl DesktopView {
                     items.push(menu_item(
                         "bt-tag-filter",
                         if is_filtered {
-                            tr("取消日志标签筛选", "Clear Log Tag Filter").to_owned()
-                        } else if is_zh() {
-                            format!("在日志中仅显示 '{name}'")
+                            tr!(BRANCH_MENU_CLEAR_LOG_TAG_FILTER).to_owned()
                         } else {
-                            format!("Filter Log by '{name}'")
+                            tr_format!(BranchMenuFilterLog, name)
                         },
                         None,
                         cx,
@@ -2639,7 +2549,7 @@ impl DesktopView {
                     ));
                     items.push(menu_item(
                         "bt-tag-jump",
-                        tr("在日志中定位此标签", "Navigate to Tag in Log"),
+                        tr!(BRANCH_MENU_NAVIGATE_TAG_LOG),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2650,9 +2560,9 @@ impl DesktopView {
                     items.push(menu_item(
                         "bt-tag-fav",
                         if is_fav {
-                            tr("取消收藏 ★", "Remove from Favorites")
+                            tr!(BRANCH_MENU_REMOVE_FAVORITES)
                         } else {
-                            tr("添加到收藏 ☆", "Add to Favorites")
+                            tr!(BRANCH_MENU_ADD_FAVORITES)
                         },
                         None,
                         cx,
@@ -2663,7 +2573,7 @@ impl DesktopView {
                     ));
                     items.push(menu_item(
                         "bt-tag-copy",
-                        tr("复制标签名", "Copy Tag Name"),
+                        tr!(BRANCH_MENU_COPY_TAG_NAME),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2680,7 +2590,7 @@ impl DesktopView {
                     let name_del = name.clone();
                     items.push(menu_item(
                         "bt-tag-manage",
-                        tr("推送 / 管理标签…", "Push / Manage Tags…"),
+                        tr!(BRANCH_MENU_PUSH_MANAGE_TAGS_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2694,7 +2604,7 @@ impl DesktopView {
                     ));
                     items.push(menu_item_shortcut(
                         "bt-tag-delete",
-                        tr("删除本地标签…", "Delete Local Tag…"),
+                        tr!(BRANCH_MENU_DELETE_LOCAL_TAG_ACTION),
                         "⌫",
                         cx,
                         move |view, _, window, cx| {
@@ -2723,7 +2633,7 @@ impl DesktopView {
     ) {
         let input = cx.new(|cx| {
             TextField::new(
-                tr("本地分支名称", "Local branch name"),
+                msg::BRANCH_MENU_LOCAL_BRANCH_NAME,
                 suggested_local,
                 false,
                 cx,
@@ -2760,12 +2670,9 @@ impl DesktopView {
                     view.submit_checkout_remote(window, cx)
                 }),
             )
-            .child(dialog_heading(tr(
-                "检出远端分支为本地追踪分支",
-                "Checkout Remote Branch",
-            )))
+            .child(dialog_heading(tr!(BRANCH_MENU_CHECKOUT_REMOTE_BRANCH)))
             .child(review_detail(
-                tr("远端分支", "Remote branch"),
+                tr!(COMMON_REMOTE_BRANCH),
                 form.remote_display.clone(),
             ))
             .child(form.input.clone())
@@ -2776,7 +2683,7 @@ impl DesktopView {
             )
             .child(self.review_buttons(
                 "confirm-checkout-remote",
-                tr("检出并跟踪", "Checkout & Track"),
+                tr!(BRANCH_MENU_CHECKOUT_TRACK),
                 enabled,
                 Self::submit_checkout_remote,
                 cx,
@@ -2799,7 +2706,7 @@ impl DesktopView {
         }
         let local_name = form.input.read(cx).text().trim().to_owned();
         if local_name.is_empty() {
-            form.error = Some(tr("请输入本地分支名称", "Enter a local branch name").into());
+            form.error = Some(tr!(BRANCH_MENU_ENTER_LOCAL_BRANCH_NAME).into());
             cx.notify();
             return;
         }
@@ -2845,26 +2752,24 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr(
-                "确认删除远端分支",
-                "Delete Remote Branch",
-            )))
-            .child(review_detail(
-                tr("远端名称", "Remote"),
-                dialog.remote.clone(),
-            ))
-            .child(review_detail(tr("目标分支", "Branch"), full))
-            .child(div().text_size(px(11.5)).text_color(rgb(theme().warning)).child(tr(
-                "此操作将执行 git push --delete 直接删除远端服务器上的分支引用，请确认操作。",
-                "This runs git push --delete and removes the branch on the remote repository.",
-            )))
+            .child(dialog_heading(tr!(BRANCH_MENU_DELETE_REMOTE_BRANCH)))
+            .child(review_detail(tr!(COMMON_REMOTE), dialog.remote.clone()))
+            .child(review_detail(tr!(BRANCH_MENU_BRANCH), full))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(theme().warning))
+                    .child(tr!(
+                        BRANCH_MENU_RUNS_GIT_PUSH_DELETE_REMOVES_BRANCH_REMOTE_REPOSITORY
+                    )),
+            )
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-del-remote", tr("取消", "Cancel"), false).on_click(
+                        text_button("cancel-del-remote", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| {
                                 view.close_overlay(window, cx);
                             }),
@@ -2873,7 +2778,7 @@ impl DesktopView {
                     .child(
                         danger_button(
                             "confirm-del-remote",
-                            tr("确认删除远端分支", "Delete Remote Branch"),
+                            tr!(BRANCH_MENU_DELETE_REMOTE_BRANCH),
                             enabled,
                         )
                         .when(enabled, |btn| {
@@ -2929,16 +2834,13 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr(
-                "检出并 Rebase（Checkout and Rebase）",
-                "Checkout and Rebase",
-            )))
+            .child(dialog_heading(tr!(BRANCH_MENU_CHECKOUT_REBASE)))
             .child(review_detail(
-                tr("检出分支", "Checkout branch"),
+                tr!(BRANCH_MENU_CHECKOUT_BRANCH),
                 dialog.branch_name.clone(),
             ))
             .child(review_detail(
-                tr("变基到基底", "Rebase onto"),
+                tr!(BRANCH_MENU_REBASE_ONTO_BRANCH_MENU),
                 dialog.onto_name.clone(),
             ))
             .child(
@@ -2959,9 +2861,8 @@ impl DesktopView {
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(theme().text))
-                            .child(tr(
-                                "自动暂存并恢复未提交改动（--autostash）",
-                                "Automatically stash and pop local changes (--autostash)",
+                            .child(tr!(
+                                BRANCH_MENU_AUTOMATICALLY_STASH_POP_LOCAL_CHANGES_AUTOSTASH
                             )),
                     )
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -2975,7 +2876,7 @@ impl DesktopView {
             )
             .child(self.review_buttons(
                 "confirm-checkout-rebase",
-                tr("执行检出并 Rebase", "Checkout & Rebase"),
+                tr!(BRANCH_MENU_CHECKOUT_REBASE_BRANCH_MENU),
                 enabled,
                 Self::submit_checkout_and_rebase,
                 cx,
@@ -3095,7 +2996,7 @@ fn render_branch_row(
             })
             .child(icon(Icon::HeadTag, theme().brand))
             .child(
-                elide(tr("HEAD (当前分支)", "HEAD (Current Branch)"))
+                elide(tr!(BRANCH_MENU_HEAD_CURRENT_BRANCH))
                     .flex_1()
                     .text_size(rems(0.8125))
                     .font_weight(FontWeight::MEDIUM)
@@ -3164,7 +3065,7 @@ fn render_branch_row(
                 },
             ))
             .child(
-                elide(tr("全部分支", "All Branches"))
+                elide(tr!(BRANCH_MENU_ALL_BRANCHES))
                     .flex_1()
                     .text_size(rems(0.8125))
                     .font_weight(if is_filtered {
@@ -3365,28 +3266,23 @@ fn render_branch_row(
                 let mut container = div().flex().items_center().flex_shrink_0().gap(px(3.));
                 if behind > 0 {
                     let up_desc = upstream.as_deref().unwrap_or("");
-                    let tip = match (is_current, is_zh(), up_desc.is_empty()) {
-                        (true, true, false) => {
-                            format!("拉取当前分支 {full_name} ← {up_desc}（落后 {behind} 个提交）")
+                    let tip = match (is_current, up_desc.is_empty()) {
+                        (true, false) => {
+                            tr_format!(BranchMenuPullBehind, full_name, up_desc, behind)
                         }
-                        (true, true, true) => {
-                            format!("拉取当前分支 {full_name}（落后 {behind} 个提交）")
+                        (true, true) => {
+                            tr_format!(BranchMenuPullBehindFullNameBehind, full_name, behind)
                         }
-                        (true, false, false) => {
-                            format!("Pull {full_name} ← {up_desc} ({behind} behind)")
-                        }
-                        (true, false, true) => format!("Pull {full_name} ({behind} behind)"),
-                        (false, true, false) => format!(
-                            "快进拉取 {full_name} ← {up_desc}（落后 {behind} 个提交，不切换工作区）"
+                        (false, false) => tr_format!(
+                            BranchMenuFastForwardBehindWithoutCheckout,
+                            full_name,
+                            up_desc,
+                            behind
                         ),
-                        (false, true, true) => {
-                            format!("快进拉取 {full_name}（落后 {behind} 个提交，不切换工作区）")
-                        }
-                        (false, false, false) => format!(
-                            "Fast-forward {full_name} ← {up_desc} ({behind} behind, without checkout)"
-                        ),
-                        (false, false, true) => format!(
-                            "Fast-forward {full_name} ({behind} behind, without checkout)"
+                        (false, true) => tr_format!(
+                            BranchMenuFastForwardBehindWithoutCheckoutFullNameBehind,
+                            full_name,
+                            behind
                         ),
                     };
                     container = container.child(local_branch_sync_pill(
@@ -3404,29 +3300,22 @@ fn render_branch_row(
                 }
                 if ahead > 0 {
                     let up_desc = upstream.as_deref().unwrap_or("");
-                    let tip = match (is_current, is_zh(), up_desc.is_empty()) {
-                        (true, true, false) => {
-                            format!("推送当前分支 {full_name}（领先 {up_desc} {ahead} 个提交）")
+                    let tip = match (is_current, up_desc.is_empty()) {
+                        (true, false) => tr_format!(BranchMenuPushAhead, full_name, up_desc, ahead),
+                        (true, true) => {
+                            tr_format!(BranchMenuPushAheadFullNameAhead, full_name, ahead)
                         }
-                        (true, true, true) => {
-                            format!("推送当前分支 {full_name}（领先 {ahead} 个提交）")
-                        }
-                        (true, false, false) => {
-                            format!("Push {full_name} ({ahead} ahead of {up_desc})")
-                        }
-                        (true, false, true) => format!("Push {full_name} ({ahead} ahead)"),
-                        (false, true, false) => format!(
-                            "推送 {full_name}（领先 {up_desc} {ahead} 个提交，不切换工作区）"
+                        (false, false) => tr_format!(
+                            BranchMenuPushAheadWithoutCheckout,
+                            full_name,
+                            up_desc,
+                            ahead
                         ),
-                        (false, true, true) => {
-                            format!("推送 {full_name}（领先 {ahead} 个提交，不切换工作区）")
-                        }
-                        (false, false, false) => format!(
-                            "Push {full_name} ({ahead} ahead of {up_desc}, without checkout)"
+                        (false, true) => tr_format!(
+                            BranchMenuPushAheadWithoutCheckoutFullNameAhead,
+                            full_name,
+                            ahead
                         ),
-                        (false, false, true) => {
-                            format!("Push {full_name} ({ahead} ahead, without checkout)")
-                        }
                     };
                     container = container.child(local_branch_sync_pill(
                         ("bt-push-badge", index),
@@ -3459,11 +3348,7 @@ fn render_branch_row(
                 )
                 .when_some(upstream_hint, |r, up| {
                     let text = if upstream_gone {
-                        if is_zh() {
-                            format!("{up} · 已删除")
-                        } else {
-                            format!("{up} · gone")
-                        }
+                        tr_format!(BranchMenuGone, up)
                     } else {
                         up
                     };

@@ -461,7 +461,7 @@ fn pull_non_current_branch_rejects_diverged_non_ff_and_occupied_worktree() {
 
     let merge_err = run_remote_with_options(&preview, PullStrategy::Merge, &PushOptions::default())
         .unwrap_err();
-    assert!(merge_err.message.contains("仅支持快进更新"));
+    assert!(merge_err.message.contains("Only fast-forward updates"));
 
     let ff_err = run_remote_with_options(
         &preview,
@@ -469,7 +469,7 @@ fn pull_non_current_branch_rejects_diverged_non_ff_and_occupied_worktree() {
         &PushOptions::default(),
     )
     .unwrap_err();
-    assert!(ff_err.message.contains("已分叉"));
+    assert!(ff_err.message.contains("has diverged"));
 
     // Branch checked out in another linked worktree cannot be pulled from the main worktree.
     let wt_dir = dir.path().join("wt-branch");
@@ -485,8 +485,8 @@ fn pull_non_current_branch_rejects_diverged_non_ff_and_occupied_worktree() {
         String::from_utf8_lossy(&wt_out.stderr)
     );
     let wt_err = preview_pull_branch(&target, OsStr::new("refs/heads/wt-branch")).unwrap_err();
-    assert!(wt_err.contains("工作树"));
-    assert!(wt_err.contains("检出"));
+    assert!(wt_err.contains("worktree"));
+    assert!(wt_err.contains("checked out"));
 }
 
 #[test]

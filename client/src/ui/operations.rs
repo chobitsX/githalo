@@ -1,15 +1,18 @@
+use githalo::i18n::is_zh;
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::ffi::{OsStr, OsString};
 use std::sync::Arc;
 
 use githalo::branch_ops::{
     BranchSnapshot, LocalBranch, PullStrategy, PushOptions, RemoteOperation, RemotePreview,
 };
-use githalo::i18n::{is_zh, tr};
 use githalo::workspace::{DailyAction, DailyReview, RepoOpAction, ReviewKind};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, Context, Div, Entity, Focusable, FontWeight, ListHorizontalSizingBehavior, Pixels,
-    Point, Role, SharedString, Toggled, Window, div, prelude::*, px, rgb, uniform_list,
+    Point, Role, SharedString, Toggled, Window, div, prelude::*, px, rems, rgb, uniform_list,
 };
 
 use super::components::*;
@@ -43,39 +46,36 @@ fn branch_matches_preview(expected: Option<&OsStr>, preview: &RemotePreview) -> 
 impl ReviewDialog {
     fn title(&self) -> &'static str {
         match self {
-            Self::Commit { push_after: true } => tr("确认提交并推送", "Confirm Commit & Push"),
-            Self::Commit { push_after: false } => tr("确认提交", "Confirm Commit"),
+            Self::Commit { push_after: true } => tr!(REVIEW_CONFIRM_COMMIT_PUSH),
+            Self::Commit { push_after: false } => tr!(REVIEW_CONFIRM_COMMIT),
             Self::Pull {
                 branch_ref: Some(_),
                 ..
-            } => tr("快进拉取分支", "Fast-Forward Branch"),
-            Self::Pull { .. } => tr("拉取预览", "Pull preview"),
+            } => tr!(REVIEW_FAST_FORWARD_BRANCH),
+            Self::Pull { .. } => tr!(REVIEW_PULL_PREVIEW),
             Self::Push {
                 force_with_lease: true,
                 ..
-            } => tr(
-                "确认强制推送（--force-with-lease）",
-                "Confirm Force Push (--force-with-lease)",
-            ),
-            Self::Push { up_to: Some(_), .. } => tr("推送至此提交", "Push Up To Commit"),
-            Self::Push { .. } => tr("推送预览", "Push preview"),
+            } => tr!(REVIEW_CONFIRM_FORCE_PUSH_FORCE_LEASE),
+            Self::Push { up_to: Some(_), .. } => tr!(REVIEW_PUSH_UP_COMMIT),
+            Self::Push { .. } => tr!(REVIEW_PUSH_PREVIEW),
         }
     }
 
     fn confirm_label(&self) -> &'static str {
         match self {
-            Self::Commit { push_after: true } => tr("提交并打开 Push", "Commit & Open Push"),
-            Self::Commit { push_after: false } => tr("确认提交", "Commit"),
+            Self::Commit { push_after: true } => tr!(REVIEW_COMMIT_OPEN_PUSH),
+            Self::Commit { push_after: false } => tr!(REVIEW_COMMIT),
             Self::Pull {
                 branch_ref: Some(_),
                 ..
-            } => tr("快进拉取", "Fast-Forward"),
-            Self::Pull { .. } => tr("拉取", "Pull"),
+            } => tr!(REVIEW_FAST_FORWARD),
+            Self::Pull { .. } => tr!(COMMON_PULL),
             Self::Push {
                 force_with_lease: true,
                 ..
-            } => tr("确认强制推送", "Force Push"),
-            Self::Push { .. } => tr("推送", "Push"),
+            } => tr!(REVIEW_FORCE_PUSH),
+            Self::Push { .. } => tr!(COMMON_PUSH),
         }
     }
 
@@ -135,17 +135,14 @@ impl DesktopView {
             .as_ref()
             .filter(|snapshot| Some(snapshot.worktree()) == self.active_worktree());
         if daily.branches_loading {
-            return vec![menu_label(
-                tr("正在读取本地分支…", "Loading local branches…"),
-                None,
-            )];
+            return vec![menu_label(tr!(REVIEW_LOADING_LOCAL_BRANCHES_ACTION), None)];
         }
         let Some(snapshot) = snapshot else {
             return vec![menu_label(
                 daily
                     .error
                     .as_deref()
-                    .unwrap_or(tr("暂未读取到本地分支", "No local branches loaded")),
+                    .unwrap_or(tr!(REVIEW_NO_LOCAL_BRANCHES_LOADED)),
                 None,
             )];
         };
@@ -154,7 +151,7 @@ impl DesktopView {
         let create = if enabled && snapshot.head_oid().is_some() {
             menu_item(
                 "new-branch",
-                tr("新建分支…", "New Branch…"),
+                tr!(COMMON_NEW_BRANCH_ACTION),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -163,17 +160,17 @@ impl DesktopView {
             )
         } else {
             menu_label(
-                tr("新建分支…", "New Branch…"),
+                tr!(COMMON_NEW_BRANCH_ACTION),
                 snapshot
                     .head_oid()
                     .is_none()
-                    .then(|| tr("当前仓库尚无提交", "No commits yet").into()),
+                    .then(|| tr!(REVIEW_NO_COMMITS_YET).into()),
             )
         };
         let mut items = vec![
             create,
             menu_rule(),
-            menu_label(tr("本地分支", "Local Branches"), None),
+            menu_label(tr!(REVIEW_LOCAL_BRANCHES), None),
         ];
         const MAX_MENU_BRANCHES: usize = 120;
         let current = snapshot.branch_ref();
@@ -187,16 +184,12 @@ impl DesktopView {
                 .filter(|path| *path != &snapshot.worktree().root);
             let occupied = occupied_path.is_some();
             let subtitle = if is_current {
-                Some(tr("当前分支", "Current branch").into())
+                Some(tr!(COMMON_CURRENT_BRANCH).into())
             } else if let Some(path) = occupied_path {
-                Some(if is_zh() {
-                    format!("已在 {} 中检出", path.display())
-                } else {
-                    format!("Checked out in {}", path.display())
-                })
+                Some(tr_format!(ReviewCheckedOut, path = path.display()))
             } else {
                 branch.upstream.as_ref().map(|upstream| {
-                    format!("{}  {}", tr("上游", "Upstream"), upstream.to_string_lossy())
+                    format!("{}  {}", tr!(COMMON_UPSTREAM), upstream.to_string_lossy())
                 })
             };
             let primary = if is_current {
@@ -237,20 +230,24 @@ impl DesktopView {
                 .child(div().flex_1().min_w_0().child(primary))
                 .when(enabled, |row| {
                     row.child(
-                        icon_button(("branch-more", index), Icon::More, &format!("{label} 操作"))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.stop_propagation();
-                                view.replace_menu(
-                                    MenuKind::BranchActions {
-                                        snapshot: action_snapshot.clone(),
-                                        reference: action_ref.clone(),
-                                        name: action_name.clone(),
-                                        is_current,
-                                        occupied,
-                                    },
-                                    cx,
-                                );
-                            })),
+                        icon_button(
+                            ("branch-more", index),
+                            Icon::More,
+                            &tr_format!(ReviewActions, label),
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.stop_propagation();
+                            view.replace_menu(
+                                MenuKind::BranchActions {
+                                    snapshot: action_snapshot.clone(),
+                                    reference: action_ref.clone(),
+                                    name: action_name.clone(),
+                                    is_current,
+                                    occupied,
+                                },
+                                cx,
+                            );
+                        })),
                     )
                 })
                 .into_any_element();
@@ -260,18 +257,8 @@ impl DesktopView {
             let omitted = all_branches.len() - MAX_MENU_BRANCHES;
             items.push(menu_rule());
             items.push(menu_label(
-                if is_zh() {
-                    format!("另有 {omitted} 个分支未在菜单展开")
-                } else {
-                    format!("{omitted} more branches hidden")
-                },
-                Some(
-                    tr(
-                        "请在分支面板中搜索目标分支",
-                        "Search for the branch in the Branches panel",
-                    )
-                    .to_owned(),
-                ),
+                tr_format!(ReviewMoreBranchesHidden, omitted),
+                Some(tr!(REVIEW_SEARCH_BRANCH_BRANCHES_PANEL).to_owned()),
             ));
         }
         items
@@ -289,7 +276,7 @@ impl DesktopView {
         let mut items = vec![
             menu_item(
                 "back-to-branches",
-                tr("← 返回分支列表", "← Back to Branches"),
+                tr!(REVIEW_BACK_BRANCHES),
                 None,
                 cx,
                 |view, _, _, cx| {
@@ -299,7 +286,7 @@ impl DesktopView {
             menu_rule(),
             menu_label(
                 name.to_owned(),
-                is_current.then(|| tr("当前分支", "Current branch").into()),
+                is_current.then(|| tr!(COMMON_CURRENT_BRANCH).into()),
             ),
         ];
         let enabled = self.daily_can_write() && self.active_worktree() == Some(snapshot.worktree());
@@ -308,7 +295,7 @@ impl DesktopView {
             let reference = reference.to_os_string();
             items.push(menu_item(
                 "branch-action-switch",
-                tr("切换到此分支", "Checkout Branch"),
+                tr!(REVIEW_CHECKOUT_BRANCH),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -328,12 +315,8 @@ impl DesktopView {
             let rebase_ref = reference.clone();
             items.push(menu_item(
                 "branch-action-merge",
-                tr("合并到当前分支…", "Merge into Current…"),
-                Some(if is_zh() {
-                    format!("将 {name} 合并到当前 HEAD")
-                } else {
-                    format!("Merge {name} into current HEAD")
-                }),
+                tr!(REVIEW_MERGE_INTO_CURRENT_ACTION),
+                Some(tr_format!(ReviewMergeIntoCurrentHead, name)),
                 cx,
                 move |view, _, window, cx| {
                     view.close_overlay(window, cx);
@@ -342,12 +325,8 @@ impl DesktopView {
             ));
             items.push(menu_item(
                 "branch-action-rebase",
-                tr("Rebase 当前分支到此分支…", "Rebase Current onto This…"),
-                Some(if is_zh() {
-                    format!("将当前分支提交重放到 {name} 之上")
-                } else {
-                    format!("Replay current commits onto {name}")
-                }),
+                tr!(REVIEW_REBASE_CURRENT_ONTO_ACTION),
+                Some(tr_format!(ReviewReplayCurrentCommitsOnto, name)),
                 cx,
                 move |view, _, window, cx| {
                     view.close_overlay(window, cx);
@@ -375,38 +354,22 @@ impl DesktopView {
             if !occupied && let Some(up) = current_upstream.as_deref() {
                 let pull_ref = (!is_current).then(|| up_ref.clone());
                 let pull_label = if is_current {
-                    tr("拉取（Pull）…", "Pull…")
+                    tr!(COMMON_PULL_ACTION)
                 } else {
-                    tr("快进拉取（Update）…", "Fast-Forward Update…")
+                    tr!(COMMON_FAST_FORWARD_UPDATE_ACTION)
                 };
                 let pull_sub = if upstream_gone {
-                    if is_zh() {
-                        format!("上游 '{up}' 已失效，需先调整上游配置")
-                    } else {
-                        format!("Upstream '{up}' is gone")
-                    }
+                    tr_format!(CommonUpstreamGone, up)
                 } else if is_current {
                     if behind > 0 {
-                        if is_zh() {
-                            format!("从 '{up}' 拉取 · 落后 {behind} 个提交")
-                        } else {
-                            format!("Pull from '{up}' · {behind} behind")
-                        }
-                    } else if is_zh() {
-                        format!("从 '{up}' 拉取更新")
+                        tr_format!(ReviewPullBehind, up, behind)
                     } else {
-                        format!("Pull from '{up}'")
+                        tr_format!(ReviewPull, up)
                     }
                 } else if behind > 0 {
-                    if is_zh() {
-                        format!("从 '{up}' 快进更新 · 落后 {behind} 个提交（不切换工作区）")
-                    } else {
-                        format!("Fast-forward from '{up}' · {behind} behind (no checkout)")
-                    }
-                } else if is_zh() {
-                    format!("从 '{up}' 快进更新（不切换工作区）")
+                    tr_format!(CommonFastForwardBehindNoCheckout, up, behind)
                 } else {
-                    format!("Fast-forward from '{up}' (without checkout)")
+                    tr_format!(CommonFastForwardWithoutCheckout, up)
                 };
                 items.push(menu_item(
                     "branch-action-pull",
@@ -426,29 +389,15 @@ impl DesktopView {
             }
             let push_ref = (!is_current).then(|| up_ref.clone());
             let push_sub = if is_current {
-                (ahead > 0).then(|| {
-                    if is_zh() {
-                        format!("领先 {ahead} 个提交待推送")
-                    } else {
-                        format!("{ahead} commit(s) ahead to push")
-                    }
-                })
+                (ahead > 0).then(|| tr_format!(ReviewCommitAheadPush, ahead))
             } else if ahead > 0 {
-                Some(if is_zh() {
-                    format!("推送 '{name}' · 领先 {ahead} 个提交（不切换工作区）")
-                } else {
-                    format!("Push '{name}' · {ahead} ahead (no checkout)")
-                })
+                Some(tr_format!(CommonPushAheadNoCheckout, name, ahead))
             } else {
-                Some(if is_zh() {
-                    format!("推送 '{name}' 到远端（不切换工作区）")
-                } else {
-                    format!("Push '{name}' to remote (without checkout)")
-                })
+                Some(tr_format!(CommonPushRemoteWithoutCheckout, name))
             };
             items.push(menu_item(
                 "branch-action-push",
-                tr("推送（Push）…", "Push…"),
+                tr!(COMMON_PUSH_ACTION),
                 push_sub,
                 cx,
                 move |view, _, window, cx| {
@@ -464,19 +413,11 @@ impl DesktopView {
             items.push(menu_rule());
             items.push(menu_item(
                 "branch-action-upstream",
-                tr("设置上游跟踪分支…", "Set Upstream Branch…"),
+                tr!(COMMON_SET_UPSTREAM_BRANCH_ACTION),
                 current_upstream
                     .clone()
-                    .map(|u| format!("{}{u}", tr("当前上游：", "Current: ")))
-                    .or_else(|| {
-                        Some(
-                            tr(
-                                "绑定或解除远端跟踪分支",
-                                "Bind or unset remote tracking branch",
-                            )
-                            .into(),
-                        )
-                    }),
+                    .map(|u| tr_format!(CommonCurrent, upstream = u))
+                    .or_else(|| Some(tr!(REVIEW_BIND_OR_UNSET_REMOTE_TRACKING_BRANCH).into())),
                 cx,
                 move |view, _, window, cx| {
                     view.close_overlay(window, cx);
@@ -492,7 +433,7 @@ impl DesktopView {
             ));
             items.push(menu_item(
                 "branch-action-rename",
-                tr("重命名分支…", "Rename Branch…"),
+                tr!(REVIEW_RENAME_BRANCH_ACTION),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -514,8 +455,8 @@ impl DesktopView {
             let delete_name = name.to_owned();
             items.push(menu_item(
                 "branch-action-delete",
-                tr("删除分支…", "Delete Branch…"),
-                Some(tr("支持安全删除或强制删除", "Safe delete or force delete").into()),
+                tr!(REVIEW_DELETE_BRANCH_ACTION),
+                Some(tr!(REVIEW_SAFE_DELETE_OR_FORCE_DELETE).into()),
                 cx,
                 move |view, _, window, cx| {
                     view.close_overlay(window, cx);
@@ -541,7 +482,7 @@ impl DesktopView {
         if self.active_worktree() != Some(snapshot.worktree()) {
             return;
         }
-        let input = cx.new(|cx| TextField::new("分支名称", String::new(), false, cx));
+        let input = cx.new(|cx| TextField::new(msg::COMMON_BRANCH_NAME, String::new(), false, cx));
         self.open_confirmation(
             Dialog::NewBranch(BranchForm {
                 snapshot,
@@ -564,7 +505,7 @@ impl DesktopView {
             return;
         };
         if target.as_ref() != Some(form.snapshot.worktree()) {
-            form.error = Some("选中的仓库已变更，请重新打开分支菜单".into());
+            form.error = Some(tr!(REVIEW_SELECTED_REPOSITORY_CHANGED_REOPEN_BRANCH_MENU).into());
             cx.notify();
             return;
         }
@@ -574,7 +515,7 @@ impl DesktopView {
         }
         let name = input.text().trim().to_owned();
         if name.is_empty() {
-            form.error = Some("请输入分支名称".into());
+            form.error = Some(tr!(COMMON_ENTER_BRANCH_NAME).into());
             form.input.focus_handle(cx).focus(window, cx);
             cx.notify();
             return;
@@ -602,20 +543,20 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .on_action(cx.listener(|view, _: &Confirm, window, cx| view.create_branch(window, cx)))
-            .child(dialog_heading("新建分支"))
+            .child(dialog_heading(tr!(COMMON_NEW_BRANCH)))
             .child(review_detail(
-                tr("仓库", "Repository"),
+                tr!(COMMON_REPOSITORY),
                 githalo::platform::display_path(&form.snapshot.worktree().root)
                     .display()
                     .to_string(),
             ))
-            .child(review_detail("起点", source))
+            .child(review_detail(tr!(REVIEW_START_POINT), source))
             .child(form.input.clone())
             .child(
                 div()
                     .id("checkout-new-branch")
                     .role(Role::CheckBox)
-                    .aria_label("创建后切换")
+                    .aria_label(tr!(REVIEW_SWITCH_AFTER_CREATION))
                     .aria_toggled(if form.checkout {
                         Toggled::True
                     } else {
@@ -630,7 +571,7 @@ impl DesktopView {
                     .py(px(3.))
                     .focus_visible(|row| row.bg(rgb(theme().hover)))
                     .child(check_indicator(form.checkout))
-                    .child("创建后切换")
+                    .child(tr!(REVIEW_SWITCH_AFTER_CREATION))
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::NewBranch(form))) = &mut view.overlay {
                             form.checkout = !form.checkout;
@@ -646,9 +587,9 @@ impl DesktopView {
             .child(self.review_buttons(
                 "create-branch",
                 if form.checkout {
-                    "创建并切换"
+                    tr!(REVIEW_CREATE_SWITCH)
                 } else {
-                    "创建分支"
+                    tr!(COMMON_CREATE_BRANCH)
                 },
                 enabled,
                 Self::create_branch,
@@ -670,7 +611,8 @@ impl DesktopView {
             return;
         }
         let initial = current_upstream.clone().unwrap_or_default();
-        let input = cx.new(|cx| TextField::new("远端分支（如 origin/main）", initial, true, cx));
+        let input = cx
+            .new(|cx| TextField::new(msg::REVIEW_REMOTE_BRANCH_E_G_ORIGIN_MAIN, initial, true, cx));
         self.open_confirmation(
             Dialog::SetUpstream(SetUpstreamForm {
                 snapshot,
@@ -696,13 +638,7 @@ impl DesktopView {
             return;
         };
         if target.as_ref() != Some(form.snapshot.worktree()) {
-            form.error = Some(
-                tr(
-                    "选中的仓库已变更，请重新打开",
-                    "Selected repository changed; please reopen",
-                )
-                .into(),
-            );
+            form.error = Some(tr!(REVIEW_SELECTED_REPOSITORY_CHANGED_PLEASE_REOPEN).into());
             cx.notify();
             return;
         }
@@ -712,13 +648,7 @@ impl DesktopView {
         }
         let upstream = field.text().trim().to_owned();
         if upstream.is_empty() {
-            form.error = Some(
-                tr(
-                    "请输入远端分支名，或点击「解除上游」",
-                    "Enter a remote branch name, or click Unset Upstream",
-                )
-                .into(),
-            );
+            form.error = Some(tr!(REVIEW_ENTER_REMOTE_BRANCH_NAME_OR_CLICK_UNSET_UPSTREAM).into());
             form.input.focus_handle(cx).focus(window, cx);
             cx.notify();
             return;
@@ -760,7 +690,7 @@ impl DesktopView {
             _ if loading => div()
                 .text_size(px(11.5))
                 .text_color(rgb(theme().subtle))
-                .child("正在读取远端跟踪分支…")
+                .child(tr!(REVIEW_LOADING_REMOTE_TRACKING_BRANCHES_ACTION))
                 .into_any_element(),
             Some(list) if !list.is_empty() => {
                 let input_entity = form.input.clone();
@@ -799,7 +729,7 @@ impl DesktopView {
             _ => div()
                 .text_size(px(11.5))
                 .text_color(rgb(theme().subtle))
-                .child("尚未发现远端跟踪分支（可先执行 Fetch 或手动输入 remote/branch）")
+                .child(tr!(REVIEW_NO_REMOTE_TRACKING_BRANCHES_FOUND_FETCH_FIRST))
                 .into_any_element(),
         };
 
@@ -811,13 +741,16 @@ impl DesktopView {
             .on_action(
                 cx.listener(|view, _: &Confirm, window, cx| view.confirm_set_upstream(window, cx)),
             )
-            .child(dialog_heading("设置分支上游跟踪"))
-            .child(review_detail("本地分支", form.branch_name.clone()))
+            .child(dialog_heading(tr!(COMMON_SET_UPSTREAM_BRANCH)))
             .child(review_detail(
-                "当前上游",
+                tr!(REVIEW_LOCAL_BRANCH),
+                form.branch_name.clone(),
+            ))
+            .child(review_detail(
+                tr!(REVIEW_CURRENT_UPSTREAM),
                 form.current_upstream
                     .clone()
-                    .unwrap_or_else(|| "未设置".into()),
+                    .unwrap_or_else(|| tr!(REVIEW_NOT_SET).into()),
             ))
             .child(
                 div()
@@ -828,7 +761,9 @@ impl DesktopView {
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(theme().muted))
-                            .child("目标上游分支（点击下方候选快速填入或手动输入）"),
+                            .child(tr!(
+                                REVIEW_SELECT_UPSTREAM_BRANCH_BELOW_OR_ENTER_ONE_MANUALLY
+                            )),
                     )
                     .child(form.input.clone())
                     .child(branch_chips),
@@ -845,37 +780,44 @@ impl DesktopView {
                     .gap(px(8.))
                     .when(has_upstream, |row| {
                         row.child(
-                            danger_button("unset-upstream-btn", "解除上游", enabled).when(
+                            danger_button(
+                                "unset-upstream-btn",
+                                tr!(REVIEW_UNSET_UPSTREAM),
                                 enabled,
-                                |btn| {
-                                    btn.on_click(cx.listener(move |view, _, window, cx| {
-                                        view.close_overlay(window, cx);
-                                        view.dispatch_repo_op(
-                                            RepoOpAction::SetBranchUpstream {
-                                                snapshot: unset_snap.clone(),
-                                                reference: unset_ref.clone(),
-                                                upstream: None,
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                                },
-                            ),
+                            )
+                            .when(enabled, |btn| {
+                                btn.on_click(cx.listener(move |view, _, window, cx| {
+                                    view.close_overlay(window, cx);
+                                    view.dispatch_repo_op(
+                                        RepoOpAction::SetBranchUpstream {
+                                            snapshot: unset_snap.clone(),
+                                            reference: unset_ref.clone(),
+                                            upstream: None,
+                                        },
+                                        cx,
+                                    );
+                                }))
+                            }),
                         )
                     })
                     .child(div().flex_1())
-                    .child(text_button("cancel-set-upstream", "取消", false).on_click(
-                        cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                    ))
                     .child(
-                        command_button("confirm-set-upstream", "保存上游", true, enabled).when(
-                            enabled,
-                            |btn| {
-                                btn.on_click(cx.listener(|view, _, window, cx| {
-                                    view.confirm_set_upstream(window, cx);
-                                }))
-                            },
+                        text_button("cancel-set-upstream", tr!(COMMON_CANCEL), false).on_click(
+                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
+                    )
+                    .child(
+                        command_button(
+                            "confirm-set-upstream",
+                            tr!(REVIEW_SAVE_UPSTREAM),
+                            true,
+                            enabled,
+                        )
+                        .when(enabled, |btn| {
+                            btn.on_click(cx.listener(|view, _, window, cx| {
+                                view.confirm_set_upstream(window, cx);
+                            }))
+                        }),
                     ),
             )
     }
@@ -1156,23 +1098,23 @@ impl DesktopView {
                         .flex_col()
                         .gap(px(8.))
                         .child(review_detail(
-                            "本地分支",
+                            tr!(REVIEW_LOCAL_BRANCH),
                             branch_label(
                                 preview.head.branch_ref.as_deref(),
                                 preview.head.oid.as_deref(),
                             ),
                         ))
-                        .child(review_detail("提交范围", scope.clone()))
-                        .child(review_detail("提交说明", message.clone()))
+                        .child(review_detail(tr!(REVIEW_COMMIT_SCOPE), scope.clone()))
+                        .child(review_detail(tr!(COMMON_COMMIT_MESSAGE), message.clone()))
                         .when(self.commit_no_verify, |pane| {
                             pane.child(super::daily::skipped_checks_notice())
                         })
-                        .child(review_detail("变更文件", files))
+                        .child(review_detail(tr!(COMMON_CHANGED_FILES), files))
                         .child(
                             div()
                                 .id("commit-push-after-toggle")
                                 .role(Role::CheckBox)
-                                .aria_label("提交完成后立即打开 Push 确认")
+                                .aria_label(tr!(REVIEW_OPEN_PUSH_CONFIRMATION_AFTER_COMMITTING))
                                 .aria_toggled(if push_after {
                                     Toggled::True
                                 } else {
@@ -1187,7 +1129,7 @@ impl DesktopView {
                                 .py(px(4.))
                                 .hover(|s| s.bg(rgb(theme().hover)))
                                 .child(check_indicator(push_after))
-                                .child("提交完成后立即打开 Push 预览（Commit & Push）")
+                                .child(tr!(REVIEW_PREVIEW_PUSH_AFTER_COMMITTING_COMMIT_PUSH))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     if let Some(Overlay::Dialog(Dialog::GitReview {
                                         kind: ReviewDialog::Commit { push_after },
@@ -1240,13 +1182,19 @@ impl DesktopView {
             },
             None => {
                 let (message, color) = if !current {
-                    ("选中的仓库已变更，请重新选择操作", theme().error)
+                    (
+                        tr!(REVIEW_SELECTED_REPOSITORY_CHANGED_SELECT_OPERATION_AGAIN),
+                        theme().error,
+                    )
                 } else if daily.preparing {
-                    ("正在读取操作预览…", theme().subtle)
+                    (tr!(REVIEW_LOADING_OPERATION_PREVIEW_ACTION), theme().subtle)
                 } else if let Some(error) = &daily.error {
                     (error.as_str(), theme().error)
                 } else {
-                    ("预览已更新，请重新选择操作", theme().subtle)
+                    (
+                        tr!(REVIEW_PREVIEW_CHANGED_SELECT_OPERATION_AGAIN),
+                        theme().subtle,
+                    )
                 };
                 div().text_color(rgb(color)).child(message.to_owned())
             }
@@ -1287,16 +1235,14 @@ impl DesktopView {
                 )
             })
         } else if diverged_switch_ref.is_some() {
-            text_button(
-                "confirm-git-review",
-                tr("仍尝试快进", "Try Fast-Forward"),
+            text_button("confirm-git-review", tr!(REVIEW_TRY_FAST_FORWARD), ready).when(
                 ready,
+                |button| {
+                    button.on_click(
+                        cx.listener(|view, _, window, cx| view.confirm_git_review(window, cx)),
+                    )
+                },
             )
-            .when(ready, |button| {
-                button.on_click(
-                    cx.listener(|view, _, window, cx| view.confirm_git_review(window, cx)),
-                )
-            })
         } else {
             command_button("confirm-git-review", kind.confirm_label(), true, ready).when(
                 ready,
@@ -1310,7 +1256,7 @@ impl DesktopView {
         let checkout_and_pull_btn = diverged_switch_ref.map(|switch_ref| {
             command_button(
                 "checkout-and-pull-review",
-                tr("检出并拉取", "Checkout & Pull"),
+                tr!(REVIEW_CHECKOUT_PULL),
                 true,
                 ready,
             )
@@ -1335,7 +1281,7 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(review_detail(tr("仓库", "Repository"), path))
+                    .child(review_detail(tr!(COMMON_REPOSITORY), path))
                     .child(content),
             )
             .child(
@@ -1346,7 +1292,7 @@ impl DesktopView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-git-dialog", tr("取消", "Cancel"), false).on_click(
+                        text_button("cancel-git-dialog", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
@@ -1364,7 +1310,7 @@ impl DesktopView {
         let pull = preview.kind() == RemoteOperation::Pull;
         let is_current = preview.is_current_branch();
         let remote = if preview.remote() == "." {
-            tr("当前仓库（.）", "Local repository (.)").into()
+            tr!(REVIEW_LOCAL_REPOSITORY).into()
         } else {
             preview.remote().to_string_lossy().into_owned()
         };
@@ -1384,7 +1330,7 @@ impl DesktopView {
             self.workspace
                 .repo(preview.worktree().id)
                 .and_then(|repo| repo.upstream.as_deref())
-                .unwrap_or(tr("未设置上游", "No upstream"))
+                .unwrap_or(tr!(COMMON_NO_UPSTREAM))
                 .to_owned()
         } else {
             remote_name.clone()
@@ -1394,37 +1340,34 @@ impl DesktopView {
             .flex_col()
             .gap(px(8.))
             .child(review_detail(
-                tr("本地分支", "Branch"),
+                tr!(REVIEW_BRANCH),
                 preview.branch_ref().to_string_lossy().into_owned(),
             ))
             .child(review_detail(
-                tr("分支提交", "Tip"),
+                tr!(REVIEW_TIP),
                 preview.head_oid().to_owned(),
             ))
             .when(!pull, |body| {
-                body.child(review_detail(tr("比较上游", "Upstream"), upstream.clone()))
+                body.child(review_detail(tr!(REVIEW_UPSTREAM), upstream.clone()))
             })
             .child(review_detail(
                 if pull {
-                    tr("来源远端", "From Remote")
+                    tr!(REVIEW_REMOTE)
                 } else {
-                    tr("推送远端", "Push Remote")
+                    tr!(REVIEW_PUSH_REMOTE)
                 },
                 remote.clone(),
             ))
             .child(review_detail(
                 if pull {
-                    tr("来源引用", "Source Ref")
+                    tr!(REVIEW_SOURCE_REF)
                 } else {
-                    tr("目标引用", "Target Ref")
+                    tr!(REVIEW_TARGET_REF)
                 },
                 preview.remote_ref().to_string_lossy().into_owned(),
             ))
             .children(preview.remote_url().map(|url| {
-                review_detail(
-                    tr("远端地址", "Remote URL"),
-                    url.to_string_lossy().into_owned(),
-                )
+                review_detail(tr!(COMMON_REMOTE_URL), url.to_string_lossy().into_owned())
             }));
 
         let endpoint = |label: &'static str, name: &str| {
@@ -1452,12 +1395,12 @@ impl DesktopView {
                 )
         };
         let local_label = if is_current {
-            tr("本地分支（当前）", "Local branch (Current)")
+            tr!(REVIEW_LOCAL_BRANCH_CURRENT)
         } else {
-            tr("本地分支（非当前）", "Local branch (Non-current)")
+            tr!(REVIEW_LOCAL_BRANCH_NON_CURRENT)
         };
         let local = endpoint(local_label, &local_name);
-        let dest = endpoint(tr("远端分支", "Remote branch"), &remote_name);
+        let dest = endpoint(tr!(COMMON_REMOTE_BRANCH), &remote_name);
         let (from, to) = if pull { (dest, local) } else { (local, dest) };
         let quick_switcher = (!matches!(dialog_kind, ReviewDialog::Push { up_to: Some(_), .. }))
             .then(|| self.remote_branch_quick_switcher(preview, cx))
@@ -1478,13 +1421,10 @@ impl DesktopView {
             );
         if matches!(dialog_kind, ReviewDialog::Push { up_to: None, .. }) {
             if let Some(rows) = preview.outgoing() {
-                let summary = match (is_zh(), rows.len()) {
-                    (true, 0) => "与本地跟踪引用相比，没有新增提交".to_owned(),
-                    (false, 0) => "No new commits compared with the local tracking ref".to_owned(),
-                    (true, 7) => "待推送提交 · 显示前 6 条（相对本地跟踪引用）".to_owned(),
-                    (false, 7) => "First 6 outgoing commits · local tracking ref".to_owned(),
-                    (true, n) => format!("{n} 个待推送提交 · 相对本地跟踪引用"),
-                    (false, n) => format!("{n} outgoing · compared with local tracking ref"),
+                let summary = match rows.len() {
+                    0 => tr!(REVIEW_NO_NEW_COMMITS_COMPARED_LOCAL_TRACKING_REF).to_owned(),
+                    7 => tr!(REVIEW_FIRST_6_OUTGOING_COMMITS_LOCAL_TRACKING_REF).to_owned(),
+                    n => tr_format!(ReviewOutgoingComparedLocalTrackingRef, n),
                 };
                 body = body
                     .child(div().font_weight(FontWeight::MEDIUM).child(summary))
@@ -1502,10 +1442,11 @@ impl DesktopView {
                             .child(elide(title.clone()))
                     }));
             } else {
-                body = body.child(div().text_color(rgb(theme().muted)).child(tr(
-                    "本地暂无目标分支的跟踪记录。",
-                    "The destination has no local tracking reference.",
-                )));
+                body = body.child(
+                    div()
+                        .text_color(rgb(theme().muted))
+                        .child(tr!(REVIEW_DESTINATION_HAS_NO_LOCAL_TRACKING_REFERENCE)),
+                );
             }
         }
         body = body
@@ -1514,7 +1455,7 @@ impl DesktopView {
                     .id("sync-technical")
                     .role(Role::Button)
                     .aria_expanded(self.remote_details_expanded)
-                    .aria_label(tr("技术详情", "Technical details"))
+                    .aria_label(tr!(REVIEW_TECHNICAL_DETAILS))
                     .tab_index(0)
                     .flex()
                     .items_center()
@@ -1528,7 +1469,7 @@ impl DesktopView {
                         },
                         theme().muted,
                     ))
-                    .child(tr("技术详情", "Technical details"))
+                    .child(tr!(REVIEW_TECHNICAL_DETAILS))
                     .on_click(cx.listener(|v, _, _, cx| {
                         v.remote_details_expanded = !v.remote_details_expanded;
                         cx.notify();
@@ -1549,15 +1490,10 @@ impl DesktopView {
                             .bg(rgb(theme().warn_bg))
                             .text_size(px(11.5))
                             .text_color(rgb(theme().warning))
-                            .child(if is_zh() {
-                                format!(
-                                    "本地分支 {local_name} 与上游已分叉，无法在不检出时快进更新；点击下方「检出并拉取」将先切换到 {local_name} 再选择合并或变基。"
-                                )
-                            } else {
-                                format!(
-                                    "Local branch {local_name} has diverged from upstream and cannot fast-forward without checkout. Click \"Checkout & Pull\" below to switch to {local_name} and choose Merge or Rebase."
-                                )
-                            })
+                            .child(tr_format!(
+                                ReviewLocalBranchHasDivergedUpstreamCannotFast,
+                                local_name
+                            ))
                     } else {
                         div()
                             .mt(px(2.))
@@ -1569,15 +1505,10 @@ impl DesktopView {
                             .bg(rgb(theme().sidebar_bg))
                             .text_size(px(11.5))
                             .text_color(rgb(theme().muted))
-                            .child(if is_zh() {
-                                format!(
-                                    "无工作区快进（--ff-only）：直接快进更新本地分支 {local_name}，当前检出分支与工作区文件保持不变。"
-                                )
-                            } else {
-                                format!(
-                                    "Worktree-free fast-forward (--ff-only): updates {local_name} directly while keeping the current HEAD and working tree untouched."
-                                )
-                            })
+                            .child(tr_format!(
+                                ReviewWorktreeFreeFastForwardFfOnlyUpdates,
+                                local_name
+                            ))
                     };
                     body = body.child(banner);
                 } else {
@@ -1598,7 +1529,7 @@ impl DesktopView {
                                     .text_size(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme().muted))
-                                    .child(tr("更新策略（Pull Strategy）", "Pull Strategy")),
+                                    .child(tr!(REVIEW_PULL_STRATEGY)),
                             )
                             .child(div().flex().gap(px(6.)).children(
                                 strategies.into_iter().enumerate().map(|(idx, item)| {
@@ -1606,6 +1537,7 @@ impl DesktopView {
                                     div()
                                         .id(("pull-strategy", idx))
                                         .role(Role::Button)
+                                        .aria_label(item.label())
                                         .aria_selected(selected)
                                         .tab_index(0)
                                         .flex_1()
@@ -1679,15 +1611,10 @@ impl DesktopView {
                             .bg(rgb(theme().sidebar_bg))
                             .text_size(px(11.5))
                             .text_color(rgb(theme().muted))
-                            .child(if is_zh() {
-                                format!(
-                                    "直接推送非当前本地分支 {local_name}，不会切换当前工作区。"
-                                )
-                            } else {
-                                format!(
-                                    "Pushing non-current branch {local_name} directly without switching the working tree."
-                                )
-                            }),
+                            .child(tr_format!(
+                                ReviewPushingNonCurrentBranchDirectlyWithoutSwitching,
+                                local_name
+                            )),
                     );
                 }
                 let force = *force_with_lease;
@@ -1704,13 +1631,13 @@ impl DesktopView {
                             .items_center()
                             .gap(px(8.))
                             .child(pill(
-                                format!("上界 {}", oid.get(..8).unwrap_or(oid)),
+                                tr_format!(ReviewUp, value = oid.get(..8).unwrap_or(oid)),
                                 theme().card,
                                 theme().accent_border,
                                 theme().link,
                             ))
                             .child(
-                                elide(format!("仅推送至提交：{subject}"))
+                                elide(tr_format!(ReviewPushUpCommitSubject, subject))
                                     .flex_1()
                                     .text_size(px(12.))
                                     .text_color(rgb(theme().text)),
@@ -1722,7 +1649,7 @@ impl DesktopView {
                         div()
                             .id("push-force-with-lease")
                             .role(Role::CheckBox)
-                            .aria_label("安全强制推送（--force-with-lease）")
+                            .aria_label(tr!(REVIEW_FORCE_PUSH_LEASE_FORCE_LEASE))
                             .aria_toggled(if force { Toggled::True } else { Toggled::False })
                             .tab_index(0)
                             .mt(px(4.))
@@ -1734,13 +1661,13 @@ impl DesktopView {
                             .py(px(4.))
                             .hover(|s| s.bg(rgb(theme().hover)))
                             .child(check_indicator(force))
-                            .child(tr(
-                                "安全强制推送（--force-with-lease）",
-                                "Force push with lease (--force-with-lease)",
-                            ))
+                            .child(tr!(REVIEW_FORCE_PUSH_LEASE_FORCE_LEASE))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(Overlay::Dialog(Dialog::GitReview {
-                                    kind: ReviewDialog::Push { force_with_lease, .. },
+                                    kind:
+                                        ReviewDialog::Push {
+                                            force_with_lease, ..
+                                        },
                                     ..
                                 })) = &mut view.overlay
                                 {
@@ -1760,9 +1687,8 @@ impl DesktopView {
                                 .bg(rgb(theme().danger_bg))
                                 .text_size(px(11.5))
                                 .text_color(rgb(theme().error))
-                                .child(tr(
-                                    "风险提示：将使用 --force-with-lease 覆盖远端分支历史（适用于 Amend 或 Rebase 后）。若远端存在未拉取的新提交，Git 会自动拒绝推送以防覆盖他人改动。",
-                                    "Warning: --force-with-lease rewrites remote history (useful after Amend/Rebase). Git will still reject the push if the remote has new unfetched commits.",
+                                .child(tr!(
+                                    REVIEW_WARNING_FORCE_LEASE_REWRITES_REMOTE_HISTORY_USEFUL
                                 )),
                         )
                     });
@@ -1848,7 +1774,7 @@ impl DesktopView {
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme().muted))
-                        .child(tr("目标分支", "Target Branch")),
+                        .child(tr!(REVIEW_TARGET_BRANCH)),
                 )
                 .children(candidates.into_iter().enumerate().map(|(idx, branch)| {
                     let is_head = current_head == Some(branch.reference.as_os_str());
@@ -1856,9 +1782,13 @@ impl DesktopView {
                     let short = branch.name.to_string_lossy().into_owned();
                     let count = if is_pull { branch.behind } else { branch.ahead };
                     let suffix = match (is_head, count > 0, is_pull) {
-                        (true, true, true) => format!(" ({} · ↓{count})", tr("当前", "Current")),
-                        (true, true, false) => format!(" ({} · ↑{count})", tr("当前", "Current")),
-                        (true, false, _) => format!(" ({})", tr("当前", "Current")),
+                        (true, true, true) => {
+                            format!(" ({} · ↓{count})", tr!(COMMON_CURRENT_REVIEW))
+                        }
+                        (true, true, false) => {
+                            format!(" ({} · ↑{count})", tr!(COMMON_CURRENT_REVIEW))
+                        }
+                        (true, false, _) => format!(" ({})", tr!(COMMON_CURRENT_REVIEW)),
                         (false, true, true) => format!(" ↓{count}"),
                         (false, true, false) => format!(" ↑{count}"),
                         (false, false, _) => String::new(),
@@ -1921,7 +1851,7 @@ impl DesktopView {
             .items_center()
             .gap(px(8.))
             .child(
-                text_button("cancel-git-dialog", tr("取消", "Cancel"), false)
+                text_button("cancel-git-dialog", tr!(COMMON_CANCEL), false)
                     .on_click(cx.listener(|view, _, window, cx| view.close_overlay(window, cx))),
             )
             .child(
@@ -1954,6 +1884,15 @@ fn menu_label(label: impl Into<SharedString>, subtitle: Option<String>) -> AnyEl
         .into_any_element()
 }
 
+pub(super) fn review_label(label: &'static str) -> Div {
+    div()
+        .w(rems(if is_zh() { 4.5 } else { 7.5 }))
+        .flex_shrink_0()
+        .text_color(rgb(theme().muted))
+        .font_weight(FontWeight::MEDIUM)
+        .child(label)
+}
+
 pub(super) fn review_detail(
     label: &'static str,
     value: impl Into<SharedString>,
@@ -1967,14 +1906,7 @@ pub(super) fn review_detail(
         .items_start()
         .gap(px(8.))
         .min_w_0()
-        .child(
-            div()
-                .w(px(64.))
-                .flex_shrink_0()
-                .text_color(rgb(theme().muted))
-                .font_weight(FontWeight::MEDIUM)
-                .child(label),
-        )
+        .child(review_label(label))
         .child(div().min_w_0().flex_1().child(value))
 }
 
@@ -1983,8 +1915,8 @@ pub(super) fn branch_label(reference: Option<&OsStr>, oid: Option<&str>) -> Stri
         .map(|reference| reference.to_string_lossy().into_owned())
         .unwrap_or_else(|| {
             oid.map_or_else(
-                || "分离 HEAD".into(),
-                |oid| format!("分离 HEAD （{}）", oid.get(..8).unwrap_or(oid)),
+                || tr!(COMMON_DETACHED_HEAD).into(),
+                |oid| tr_format!(ReviewDetachedHead, value = oid.get(..8).unwrap_or(oid)),
             )
         })
 }

@@ -1,5 +1,9 @@
 //! Compare the selected reflog entry under the same lock Git uses for writes.
 
+use crate::i18n::LocalizedText;
+use crate::i18n::msg;
+use crate::tr;
+use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::{
     fs::{self, OpenOptions, Permissions},
@@ -19,7 +23,8 @@ use crate::{
     staging::ChangesHead,
 };
 
-const STALE_LOG: &str = "无法核对 Git 的 Stash 日志，请刷新列表后重试";
+const STALE_LOG: LocalizedText =
+    msg::STASH_REMOVAL_FAILED_VERIFY_STASH_REFLOG_REFRESH_LIST_TRY_AGAIN;
 
 pub(super) fn remove(
     identity: &Arc<CheckoutIdentity>,
@@ -41,17 +46,18 @@ pub(super) fn preflight(
     entries: &[StashEntry],
 ) -> Result<bool, String> {
     ensure_direct_stash(identity)?;
-    verify_tip(identity, entries.first().ok_or(STALE_LOG)?)?;
+    verify_tip(identity, entries.first().ok_or(STALE_LOG.get())?)?;
     let format = checked(
         identity.command().args(["rev-parse", "--show-ref-format"]),
-        "无法读取 Git 引用格式",
+        tr!(STASH_REMOVAL_FAILED_READ_GIT_REFERENCE_FORMAT),
     )?;
     let format = line_content(&format)?;
     let files = matches!(format, b"files" | b"--show-ref-format");
     if !files && entries.len() > 1 {
         let format = String::from_utf8_lossy(format);
-        return Err(format!(
-            "Git 的 {format} 引用格式无法安全移除所选单条 Stash，当前条目已保留"
+        return Err(tr_format!(
+            StashRemovalCannotSafelyRemoveSingleStashReferenceFormat,
+            format
         ));
     }
     if files {
@@ -97,7 +103,7 @@ fn remove_last(
             let mut line = Vec::new();
             output.read_until(b'\n', &mut line).map_err(io_error)?;
             if line.trim_ascii_end() != expected {
-                return Err("Git 未能锁定原 Stash 引用".into());
+                return Err(tr!(STASH_REMOVAL_GIT_COULD_NOT_LOCK_ORIGINAL_STASH_REFERENCE).into());
             }
         }
         identity.verify_head(head)?;
@@ -105,7 +111,7 @@ fn remove_last(
         let entries = read_entries(identity)?;
         find_entry(&entries, entry)?;
         if entries.len() != 1 {
-            return Err("Stash 列表已变化，请刷新后重新移除".into());
+            return Err(tr!(STASH_REMOVAL_STASH_LIST_CHANGED_REFRESH_BEFORE_REMOVING_ENTRY).into());
         }
         verify_tip(identity, entry)?;
         if files {
@@ -131,11 +137,11 @@ fn remove_last(
         let details = details.trim();
         let error = result
             .err()
-            .unwrap_or_else(|| "Git 未能完成移除，请检查实际 Stash 列表".into());
+            .unwrap_or_else(|| tr!(STASH_REMOVAL_GIT_COULD_NOT_FINISH_REMOVING_ENTRY_CHECK).into());
         return Err(if details.is_empty() {
             error
         } else {
-            format!("{error}（{details}）")
+            tr_format!(StashRemovalErrorDetails, error, details)
         });
     }
     result
@@ -156,10 +162,10 @@ fn remove_from_file(
     let entries = read_entries(identity)?;
     let selected = find_entry(&entries, selected)?;
     if entries.len() < 2 {
-        return Err("Stash 列表已变化，请刷新后重新移除".into());
+        return Err(tr!(STASH_REMOVAL_STASH_LIST_CHANGED_REFRESH_BEFORE_REMOVING_ENTRY).into());
     }
     verify_tip(identity, &entries[0])?;
-    let log_permissions = regular_permissions(&log_path)?.ok_or(STALE_LOG)?;
+    let log_permissions = regular_permissions(&log_path)?.ok_or(STALE_LOG.get())?;
     let data = fs::read(&log_path).map_err(io_error)?;
     let rows = checked_rows(&data, &entries)?;
     let remove_at = rows.len() - selected.index - 1;
@@ -198,10 +204,11 @@ fn remove_from_file(
         if let Err(rollback) = backup.persist(&log_path) {
             let mut original = rollback.file;
             original.disable_cleanup(true);
-            return Err(format!(
-                "Stash 日志已更新，保存引用和回写日志均失败。{error}。回写错误（{}）。原日志备份已保存在 {}",
-                rollback.error,
-                original.path().display()
+            return Err(tr_format!(
+                StashRemovalStashReflogUpdatedButSavingReferenceRestoring,
+                error,
+                error_other = rollback.error,
+                value = original.path().display()
             ));
         }
         return Err(error);
@@ -214,10 +221,10 @@ fn verify_tip(identity: &CheckoutIdentity, entry: &StashEntry) -> Result<(), Str
         identity
             .command()
             .args(["show-ref", "--verify", "--hash", "--", STASH_REF]),
-        "无法读取 Git 的 Stash 引用",
+        tr!(STASH_REMOVAL_FAILED_READ_GIT_STASH_REFERENCE),
     )?;
     if object_id(line_content(&output)?)? != entry.oid {
-        return Err(STALE_LOG.into());
+        return Err(STALE_LOG.get().into());
     }
     Ok(())
 }
@@ -225,17 +232,17 @@ fn verify_tip(identity: &CheckoutIdentity, entry: &StashEntry) -> Result<(), Str
 fn checked_rows<'a>(data: &'a [u8], entries: &[StashEntry]) -> Result<Vec<&'a [u8]>, String> {
     let rows: Vec<_> = data.split_inclusive(|&byte| byte == b'\n').collect();
     if rows.len() != entries.len() {
-        return Err(STALE_LOG.into());
+        return Err(STALE_LOG.get().into());
     }
     for (row, entry) in rows.iter().rev().zip(entries) {
-        let (old_oid, rest) = split_at_byte(row, b' ').ok_or(STALE_LOG)?;
-        let (new_oid, _) = split_at_byte(rest, b' ').ok_or(STALE_LOG)?;
+        let (old_oid, rest) = split_at_byte(row, b' ').ok_or(STALE_LOG.get())?;
+        let (new_oid, _) = split_at_byte(rest, b' ').ok_or(STALE_LOG.get())?;
         if !row.ends_with(b"\n")
             || !is_oid(old_oid)
             || old_oid.len() != new_oid.len()
             || new_oid != entry.oid.as_bytes()
         {
-            return Err(STALE_LOG.into());
+            return Err(STALE_LOG.get().into());
         }
     }
     Ok(rows)
@@ -245,15 +252,15 @@ fn log_path(identity: &CheckoutIdentity) -> Result<PathBuf, String> {
     let path = identity.common_dir.join("logs").join(STASH_REF);
     verify_parent(&path)?;
     if regular_permissions(&path)?.is_none() {
-        return Err(STALE_LOG.into());
+        return Err(STALE_LOG.get().into());
     }
     Ok(path)
 }
 
 fn verify_parent(path: &Path) -> Result<(), String> {
-    let parent = path.parent().ok_or(STALE_LOG)?;
+    let parent = path.parent().ok_or(STALE_LOG.get())?;
     if parent.canonicalize().map_err(io_error)? != parent {
-        return Err("Stash 引用或日志目录含符号链接，无法安全移除条目".into());
+        return Err(tr!(STASH_REMOVAL_SYMLINK).into());
     }
     Ok(())
 }
@@ -261,7 +268,7 @@ fn verify_parent(path: &Path) -> Result<(), String> {
 fn regular_permissions(path: &Path) -> Result<Option<Permissions>, String> {
     match path.symlink_metadata() {
         Ok(metadata) if metadata.is_file() => Ok(Some(metadata.permissions())),
-        Ok(_) => Err("Stash 引用或日志属于特殊文件，无法安全移除条目".into()),
+        Ok(_) => Err(tr!(STASH_REMOVAL_SPECIAL_FILE).into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(io_error(error)),
     }
@@ -275,7 +282,7 @@ fn replacement(
     let mut temp = Builder::new()
         .prefix("stash-")
         .suffix(".lock")
-        .tempfile_in(path.parent().ok_or(STALE_LOG)?)
+        .tempfile_in(path.parent().ok_or(STALE_LOG.get())?)
         .map_err(io_error)?;
     temp.write_all(data).map_err(io_error)?;
     temp.as_file()
@@ -299,7 +306,7 @@ impl GitLock {
             .write(true)
             .create_new(true)
             .open(&lock)
-            .map_err(|error| format!("无法锁定 Stash，条目已保留（{error}）"))?;
+            .map_err(|error| tr_format!(StashRemovalFailedLockStashEntryWasKept, error))?;
         Ok(Self(lock))
     }
 }
@@ -312,7 +319,7 @@ fn lock_path(path: &Path) -> PathBuf {
 
 fn verify_unlocked(path: &Path) -> Result<(), String> {
     match lock_path(path).symlink_metadata() {
-        Ok(_) => Err("Git 的 Stash 引用或日志正在锁定，条目已保留".into()),
+        Ok(_) => Err(tr!(STASH_REMOVAL_STASH_REFERENCE_OR_REFLOG_LOCKED_ENTRY_WAS_KEPT).into()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(io_error(error)),
     }
@@ -325,5 +332,5 @@ impl Drop for GitLock {
 }
 
 fn io_error(error: io::Error) -> String {
-    format!("无法完成 Git Stash 移除（{error}）")
+    tr_format!(StashRemovalFailedFinishRemovingStash, error)
 }

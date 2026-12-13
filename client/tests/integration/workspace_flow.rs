@@ -692,7 +692,7 @@ fn group_fetch_isolates_authentication_failure_and_a_missing_worktree() {
         .as_deref()
         .expect("authentication failure row");
     assert!(
-        auth_issue.contains("Fetch 失败")
+        auth_issue.contains("Fetch failed")
             && (auth_issue
                 .to_ascii_lowercase()
                 .contains("authentication failed")
@@ -706,7 +706,7 @@ fn group_fetch_isolates_authentication_failure_and_a_missing_worktree() {
         unavailable
             .issue
             .as_deref()
-            .is_some_and(|issue| issue.contains("工作树不可访问"))
+            .is_some_and(|issue| issue.contains("Unable to access worktree"))
     );
     assert_eq!(unavailable.target.root, missing);
     assert_eq!(unavailable.counts, None);

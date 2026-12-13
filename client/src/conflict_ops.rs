@@ -1,5 +1,9 @@
 //! Three-way conflict inspection & resolution, working-tree file rollback, and commit amend.
 
+use crate::i18n::LocalizedText;
+use crate::i18n::msg;
+use crate::tr;
+use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::{
     collections::BTreeSet,
@@ -15,13 +19,12 @@ use crate::{
         self, WorktreeIdentity, checked, failure, is_oid, line_content, object_id, os_string, run,
         worktree_identity,
     },
-    i18n::tr,
     staging::{ChangeKind, ChangesHead, DiffSide, FileChange},
     worktree::WorktreeTarget,
 };
 
 const MAX_PREVIEW_BYTES: usize = 256 * 1024;
-const STALE_WORKTREE: &str = "工作树、当前分支或 HEAD 已变更，请刷新后重试";
+const STALE_WORKTREE: LocalizedText = msg::CONFLICT_WORKTREE_CURRENT_BRANCH_OR_HEAD_CHANGED_REFRESH;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ConflictSide {
@@ -78,7 +81,10 @@ pub fn read_conflict(target: &WorktreeTarget, path: &Path) -> Result<ThreeWayCon
     let checkout = Checkout::read(target)?;
     let stages = checkout.conflict_stages(path)?;
     if stages.is_empty() {
-        return Err(format!("文件 {} 当前未处于冲突状态", path.display()));
+        return Err(tr_format!(
+            ConflictFileNotCurrentlyConflict,
+            path = path.display()
+        ));
     }
     let (operation_label, yours_label, theirs_label) = checkout.conflict_labels();
     let base = stages
@@ -102,11 +108,11 @@ pub fn read_conflict(target: &WorktreeTarget, path: &Path) -> Result<ThreeWayCon
                 let text = std::str::from_utf8(&bytes).ok();
                 let safe = !truncated && text.is_some() && !bytes.contains(&0);
                 let preview = if bytes[..bytes.len().min(8192)].contains(&0) {
-                    "（二进制文件）".to_owned()
+                    tr!(CONFLICT_BINARY_FILE).to_owned()
                 } else {
                     let mut preview = String::from_utf8_lossy(&bytes).into_owned();
                     if truncated {
-                        preview.push_str("\n… 内容较大，仅预览前 256 KiB …");
+                        preview.push_str(tr!(CONFLICT_TRUNCATED_PREVIEW));
                     }
                     preview
                 };
@@ -137,11 +143,11 @@ pub fn resolve_conflict(
     verify_relative_path(&conflict.worktree.root, &conflict.path)?;
     let checkout = Checkout::read(&conflict.worktree)?;
     if checkout.identity != conflict.identity {
-        return Err(STALE_WORKTREE.into());
+        return Err(STALE_WORKTREE.get().into());
     }
     let stages = checkout.conflict_stages(&conflict.path)?;
     if stages.is_empty() {
-        return Err("该文件的冲突已解决或状态已变化，请刷新".into());
+        return Err(tr!(CONFLICT_WAS_RESOLVED_OR_FILE_CHANGED_REFRESH_CONTINUE).into());
     }
     let base_entry = stages
         .iter()
@@ -167,7 +173,7 @@ pub fn resolve_conflict(
                         .write_command()
                         .args(["rm", "--force", "--quiet", "--"])
                         .arg(&conflict.path),
-                    "无法按本地版本删除冲突文件",
+                    tr!(CONFLICT_FAILED_DELETE_CONFLICTED_FILE_MATCH_LOCAL_VERSION),
                 )?;
             }
         }
@@ -180,26 +186,24 @@ pub fn resolve_conflict(
                         .write_command()
                         .args(["rm", "--force", "--quiet", "--"])
                         .arg(&conflict.path),
-                    "无法按传入版本删除冲突文件",
+                    tr!(CONFLICT_FAILED_DELETE_CONFLICTED_FILE_MATCH_INCOMING_VERSION),
                 )?;
             }
         }
         ConflictStrategy::KeepBothYoursFirst | ConflictStrategy::KeepBothTheirsFirst => {
             let (Some((y_mode, y_oid)), Some((t_mode, t_oid))) = (yours_entry, theirs_entry) else {
-                return Err(
-                    "删除/修改冲突缺少其中一侧内容，请选择「采用本地」或「采用传入」".into(),
-                );
+                return Err(tr!(CONFLICT_ONE_SIDE_MODIFY_DELETE_CONFLICT_MISSING_CHOOSE).into());
             };
             if y_mode == "160000" || t_mode == "160000" || y_mode == "120000" || t_mode == "120000"
             {
-                return Err("子模块或符号链接无法合并双方内容，请选择保留单侧".into());
+                return Err(tr!(CONFLICT_CANNOT_MERGE_BOTH_SIDES_SUBMODULE_OR_SYMBOLIC).into());
             }
             let y_bytes = checkout.read_blob_raw(y_oid)?;
             let t_bytes = checkout.read_blob_raw(t_oid)?;
             if y_bytes[..y_bytes.len().min(8192)].contains(&0)
                 || t_bytes[..t_bytes.len().min(8192)].contains(&0)
             {
-                return Err("二进制文件无法合并双方内容，请选择保留单侧".into());
+                return Err(tr!(CONFLICT_CANNOT_MERGE_BOTH_SIDES_BINARY_FILE_CHOOSE).into());
             }
             let yours_first = matches!(strategy, ConflictStrategy::KeepBothYoursFirst);
             let combined = if let Some((b_mode, b_oid)) = base_entry
@@ -230,15 +234,17 @@ pub fn resolve_conflict(
                     .write_command()
                     .args(["add", "--"])
                     .arg(&conflict.path),
-                "无法暂存合并后的文件",
+                tr!(CONFLICT_FAILED_STAGE_MERGED_FILE),
             )?;
         }
         ConflictStrategy::CustomContent(content) => {
             if conflict.editable_working_copy().is_none() {
-                return Err("当前仅有预览，无法作为完整合并结果写入。可采用一侧完整文件，或在外部编辑后暂存。".into());
+                return Err(tr!(CONFLICT_PREVIEW_CANNOT_BE_SAVED_COMPLETE_MERGE_ACCEPT).into());
             }
             if unresolved_blocks(content) > 0 || has_conflict_markers_bytes(content.as_bytes()) {
-                return Err("自定义内容仍包含冲突标记（<<<<<<< / >>>>>>>），请清理后再保存".into());
+                return Err(
+                    tr!(CONFLICT_EDITED_CONTENT_STILL_CONTAINS_CONFLICT_MARKERS_REMOVE).into(),
+                );
             }
             write_file_bytes(&full, content.as_bytes())?;
             checked(
@@ -246,15 +252,15 @@ pub fn resolve_conflict(
                     .write_command()
                     .args(["add", "--"])
                     .arg(&conflict.path),
-                "无法暂存手工解决后的文件",
+                tr!(CONFLICT_FAILED_STAGE_MANUALLY_RESOLVED_FILE),
             )?;
         }
     }
 
     if !checkout.conflict_stages(&conflict.path)?.is_empty() {
-        return Err(format!(
-            "文件 {} 仍处于未合并状态，请刷新后检查",
-            conflict.path.display()
+        return Err(tr_format!(
+            ConflictFileStillUnmergedRefreshCheck,
+            path = conflict.path.display()
         ));
     }
     Ok(())
@@ -272,7 +278,7 @@ pub fn rollback_file(
         verify_relative_path(&target.root, prev)?;
     }
     if matches!(file.kind, ChangeKind::Conflicted(_)) {
-        return Err("冲突文件请使用三方解冲突或中止当前操作，不能直接 Rollback".into());
+        return Err(tr!(CONFLICT_CANNOT_ROLL_BACK_CONFLICTED_FILES_RESOLVE_THEM).into());
     }
     let checkout = Checkout::read(target)?;
     checkout.verify_head(expected_head)?;
@@ -287,7 +293,10 @@ pub fn rollback_file(
                 .args(["restore", "--worktree", "--"])
                 .arg(&file.path))?;
             if !output.status.success() {
-                return Err(operation_failure("无法回滚工作区改动", &output));
+                return Err(operation_failure(
+                    tr!(CONFLICT_FAILED_ROLL_BACK_WORKING_TREE_CHANGES),
+                    &output,
+                ));
             }
             Ok(())
         }
@@ -316,7 +325,10 @@ pub fn rollback_file(
                     .args(["rm", "--force", "--quiet", "--"])
                     .args(&paths_new))?;
                 if !output.status.success() {
-                    return Err(operation_failure("无法移除新暂存文件", &output));
+                    return Err(operation_failure(
+                        tr!(CONFLICT_FAILED_UNSTAGE_NEW_FILE),
+                        &output,
+                    ));
                 }
             }
             if !paths_in_head.is_empty()
@@ -329,7 +341,10 @@ pub fn rollback_file(
                     .arg("--")
                     .args(&paths_in_head))?;
                 if !output.status.success() {
-                    return Err(operation_failure("无法将已暂存文件回滚到 HEAD", &output));
+                    return Err(operation_failure(
+                        tr!(CONFLICT_FAILED_RESTORE_STAGED_FILE_HEAD),
+                        &output,
+                    ));
                 }
             }
             Ok(())
@@ -357,9 +372,9 @@ pub fn rollback_files(
             verify_relative_path(&target.root, prev)?;
         }
         if matches!(file.kind, ChangeKind::Conflicted(_)) {
-            return Err(format!(
-                "冲突文件 {} 请使用三方解冲突或中止当前操作，不能直接 Rollback",
-                file.path.display()
+            return Err(tr_format!(
+                ConflictCannotRollBackConflictedFileUseThree,
+                path = file.path.display()
             ));
         }
     }
@@ -407,7 +422,10 @@ pub fn rollback_files(
                 .args(["ls-tree", "-r", "--name-only", "-z", oid, "--"])
                 .args(&staged_paths))?;
             if !output.status.success() {
-                return Err(operation_failure("无法查询 HEAD 中的文件列表", &output));
+                return Err(operation_failure(
+                    tr!(CONFLICT_FAILED_LIST_FILES_HEAD),
+                    &output,
+                ));
             }
             let mut set = BTreeSet::new();
             for raw in output.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
@@ -434,7 +452,10 @@ pub fn rollback_files(
                 .args(["rm", "--force", "--quiet", "--"])
                 .args(&paths_new))?;
             if !output.status.success() {
-                return Err(operation_failure("无法移除新暂存文件", &output));
+                return Err(operation_failure(
+                    tr!(CONFLICT_FAILED_UNSTAGE_NEW_FILE),
+                    &output,
+                ));
             }
         }
         if !paths_in_head.is_empty()
@@ -447,7 +468,10 @@ pub fn rollback_files(
                 .arg("--")
                 .args(&paths_in_head))?;
             if !output.status.success() {
-                return Err(operation_failure("无法将已暂存文件回滚到 HEAD", &output));
+                return Err(operation_failure(
+                    tr!(CONFLICT_FAILED_RESTORE_STAGED_FILE_HEAD),
+                    &output,
+                ));
             }
         }
     }
@@ -458,7 +482,10 @@ pub fn rollback_files(
             .args(["restore", "--worktree", "--"])
             .args(&unstaged_tracked))?;
         if !output.status.success() {
-            return Err(operation_failure("无法回滚工作区改动", &output));
+            return Err(operation_failure(
+                tr!(CONFLICT_FAILED_ROLL_BACK_WORKING_TREE_CHANGES),
+                &output,
+            ));
         }
     }
 
@@ -473,19 +500,26 @@ fn remove_untracked_path(root: &Path, path: &Path) -> Result<(), String> {
     verify_relative_path(root, path)?;
     let full = root.join(path);
     let meta = fs::symlink_metadata(&full)
-        .map_err(|e| format!("无法访问未跟踪路径 {}（{e}）", path.display()))?;
+        .map_err(|e| tr_format!(ConflictFailedAccessUntrackedPath, path = path.display(), e))?;
     if meta.file_type().is_symlink() {
         fs::remove_file(&full)
-            .map_err(|e| format!("无法删除符号链接 {}（{e}）", path.display()))?;
+            .map_err(|e| tr_format!(ConflictFailedDeleteSymbolicLink, path = path.display(), e))?;
     } else if meta.is_dir() {
         if contains_nested_git(&full) {
-            return Err("未跟踪目录包含嵌套 Git 仓库，为安全起见拒绝自动删除".into());
+            return Err(
+                tr!(CONFLICT_UNTRACKED_FOLDER_CONTAINS_NESTED_GIT_REPOSITORY_AUTOMATIC).into(),
+            );
         }
-        fs::remove_dir_all(&full)
-            .map_err(|e| format!("无法删除未跟踪目录 {}（{e}）", path.display()))?;
+        fs::remove_dir_all(&full).map_err(|e| {
+            tr_format!(
+                ConflictFailedDeleteUntrackedFolder,
+                path = path.display(),
+                e
+            )
+        })?;
     } else {
         fs::remove_file(&full)
-            .map_err(|e| format!("无法删除未跟踪文件 {}（{e}）", path.display()))?;
+            .map_err(|e| tr_format!(ConflictFailedDeleteUntrackedFile, path = path.display(), e))?;
     }
     Ok(())
 }
@@ -527,7 +561,9 @@ fn contains_nested_git(root: &Path) -> bool {
 pub fn read_head_message(target: &WorktreeTarget) -> Result<String, String> {
     let checkout = Checkout::read(target)?;
     let head = checkout.head()?;
-    let oid = head.oid.ok_or("当前分支尚无提交，无法 Amend")?;
+    let oid = head
+        .oid
+        .ok_or(tr!(CONFLICT_CURRENT_BRANCH_HAS_NO_COMMIT_AMEND))?;
     let data = checked(
         checkout.command().args([
             "log",
@@ -537,7 +573,7 @@ pub fn read_head_message(target: &WorktreeTarget) -> Result<String, String> {
             &oid,
             "--",
         ]),
-        "无法读取最近一次提交说明",
+        tr!(CONFLICT_FAILED_READ_LAST_COMMIT_MESSAGE),
     )?;
     Ok(String::from_utf8_lossy(&data).trim_end().to_owned())
 }
@@ -549,32 +585,35 @@ pub fn amend_commit(
     message: &str,
 ) -> Result<String, String> {
     if !is_oid(expected_head_oid.as_bytes()) {
-        return Err("无效的提交 ID".into());
+        return Err(tr!(INVALID_COMMIT_ID).into());
     }
     if message.trim().is_empty() || message.contains('\0') {
-        return Err("请输入有效的提交信息".into());
+        return Err(tr!(COMMON_ENTER_VALID_COMMIT_MESSAGE).into());
     }
     let checkout = Checkout::read(target)?;
     checkout.ensure_idle()?;
     let conflicts = checkout.unmerged_paths()?;
     if !conflicts.is_empty() {
-        return Err("暂存区仍有未解决的冲突，无法执行 Amend".into());
+        return Err(tr!(CONFLICT_RESOLVE_CONFLICTS_INDEX_BEFORE_AMENDING).into());
     }
     let head = checkout.head()?;
     if head.oid.as_deref() != Some(expected_head_oid) {
-        return Err(STALE_WORKTREE.into());
+        return Err(STALE_WORKTREE.get().into());
     }
 
     let mut cmd = checkout.write_command();
     cmd.args(["commit", "--amend", "--file=-"]);
-    let output = run_with_stdin(&mut cmd, message.as_bytes(), "Git Amend 提交")?;
+    let output = run_with_stdin(&mut cmd, message.as_bytes(), tr!(CONFLICT_AMEND_GIT_COMMIT))?;
     if !output.status.success() {
-        return Err(operation_failure("Amend 提交失败", &output));
+        return Err(operation_failure(
+            tr!(CONFLICT_FAILED_AMEND_COMMIT),
+            &output,
+        ));
     }
     let new_head = checkout.head()?;
     new_head
         .oid
-        .ok_or_else(|| "Amend 提交后无法读取当前 HEAD".into())
+        .ok_or_else(|| tr!(CONFLICT_FAILED_READ_HEAD_AFTER_AMENDING).into())
 }
 
 struct Checkout {
@@ -610,7 +649,9 @@ impl Checkout {
         let branch_ref = match head.status.code() {
             Some(0) => Some(os_string(line_content(&head.stdout)?)?),
             Some(1) => None,
-            _ => return Err(failure("无法读取当前分支", &head)),
+            _ => {
+                return Err(failure(tr!(COMMON_FAILED_READ_CURRENT_BRANCH), &head));
+            }
         };
         let oid = run(self
             .command()
@@ -618,14 +659,16 @@ impl Checkout {
         let oid = match oid.status.code() {
             Some(0) => Some(object_id(line_content(&oid.stdout)?)?),
             Some(1) if branch_ref.is_some() => None,
-            _ => return Err(failure("无法读取当前提交", &oid)),
+            _ => {
+                return Err(failure(tr!(COMMON_FAILED_READ_CURRENT_COMMIT), &oid));
+            }
         };
         Ok(ChangesHead { branch_ref, oid })
     }
 
     fn verify_head(&self, expected: &ChangesHead) -> Result<(), String> {
         if worktree_identity(&self.worktree.root)? != self.identity || &self.head()? != expected {
-            return Err(STALE_WORKTREE.into());
+            return Err(STALE_WORKTREE.get().into());
         }
         Ok(())
     }
@@ -649,14 +692,22 @@ impl Checkout {
     fn ensure_idle(&self) -> Result<(), String> {
         for pseudo in ["CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD"] {
             if self.pseudo_ref_exists(pseudo) {
-                return Err("当前工作树已有进行中的 Git 操作，请先完成或中止".into());
+                return Err(
+                    tr!(COMMON_GIT_OPERATION_PROGRESS_WORKTREE_FINISH_OR_ABORT_FIRST).into(),
+                );
             }
         }
         for marker in ["rebase-merge", "rebase-apply", "sequencer"] {
             match fs::symlink_metadata(self.identity.git_dir.join(marker)) {
-                Ok(_) => return Err("当前工作树已有进行中的 Git 操作，请先完成或中止".into()),
+                Ok(_) => {
+                    return Err(
+                        tr!(COMMON_GIT_OPERATION_PROGRESS_WORKTREE_FINISH_OR_ABORT_FIRST).into(),
+                    );
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("无法检查 Git 进行中状态（{error}）")),
+                Err(error) => {
+                    return Err(tr_format!(CommonFailedCheckGitOperationProgress, error));
+                }
             }
         }
         Ok(())
@@ -667,37 +718,33 @@ impl Checkout {
             || self.identity.git_dir.join("rebase-apply").is_dir()
         {
             (
-                tr("Rebase 冲突", "Rebase Conflict").into(),
-                tr("目标基底（Onto / Stage 2）", "Onto (Stage 2)").into(),
-                tr(
-                    "正在重放的提交（Replaying / Stage 3）",
-                    "Replaying (Stage 3)",
-                )
-                .into(),
+                tr!(COMMON_REBASE_CONFLICT).into(),
+                tr!(CONFLICT_ONTO_STAGE_2).into(),
+                tr!(CONFLICT_REPLAYING_STAGE_3).into(),
             )
         } else if self.pseudo_ref_exists("MERGE_HEAD") {
             (
-                tr("合并冲突", "Merge Conflict").into(),
-                tr("本地当前分支（Yours）", "Current branch (Yours)").into(),
-                tr("待合并分支（Theirs）", "Incoming branch (Theirs)").into(),
+                tr!(COMMON_MERGE_CONFLICT).into(),
+                tr!(CONFLICT_CURRENT_BRANCH_YOURS).into(),
+                tr!(CONFLICT_INCOMING_BRANCH_THEIRS).into(),
             )
         } else if self.pseudo_ref_exists("CHERRY_PICK_HEAD") {
             (
-                tr("Cherry-pick 冲突", "Cherry-pick Conflict").into(),
-                tr("本地当前分支（Yours）", "Current branch (Yours)").into(),
-                tr("所选提交（Theirs）", "Selected commit (Theirs)").into(),
+                tr!(CONFLICT_CHERRY_PICK_CONFLICT).into(),
+                tr!(CONFLICT_CURRENT_BRANCH_YOURS).into(),
+                tr!(CONFLICT_SELECTED_COMMIT_THEIRS).into(),
             )
         } else if self.pseudo_ref_exists("REVERT_HEAD") {
             (
-                tr("Revert 冲突", "Revert Conflict").into(),
-                tr("本地当前分支（Yours）", "Current branch (Yours)").into(),
-                tr("反向变更（Theirs）", "Reversed changes (Theirs)").into(),
+                tr!(CONFLICT_REVERT_CONFLICT).into(),
+                tr!(CONFLICT_CURRENT_BRANCH_YOURS).into(),
+                tr!(CONFLICT_REVERSED_CHANGES_THEIRS).into(),
             )
         } else {
             (
-                tr("冲突解决", "Resolve Conflict").into(),
-                tr("本地版本（Yours）", "Current version (Yours)").into(),
-                tr("传入版本（Theirs）", "Incoming version (Theirs)").into(),
+                tr!(CONFLICT_RESOLVE_CONFLICT).into(),
+                tr!(CONFLICT_CURRENT_VERSION_YOURS).into(),
+                tr!(CONFLICT_INCOMING_VERSION_THEIRS).into(),
             )
         }
     }
@@ -705,13 +752,14 @@ impl Checkout {
     fn unmerged_paths(&self) -> Result<Vec<PathBuf>, String> {
         let output = checked(
             self.command().args(["ls-files", "--unmerged", "-z", "--"]),
-            "无法检查工作树冲突",
+            tr!(COMMON_FAILED_CHECK_WORKTREE_CONFLICTS),
         )?;
         let set: BTreeSet<OsString> = output
             .split(|&byte| byte == 0)
             .filter(|row| !row.is_empty())
             .map(|row| {
-                let (_, path) = git::split_at_byte(row, b'\t').ok_or("Git 返回了无效的冲突路径")?;
+                let (_, path) = git::split_at_byte(row, b'\t')
+                    .ok_or(tr!(COMMON_GIT_RETURNED_INVALID_CONFLICT_PATH))?;
                 os_string(path)
             })
             .collect::<Result<_, _>>()?;
@@ -723,23 +771,24 @@ impl Checkout {
             self.command()
                 .args(["ls-files", "--unmerged", "-z", "--"])
                 .arg(path),
-            "无法读取冲突阶段信息",
+            tr!(CONFLICT_FAILED_READ_CONFLICT_STAGES),
         )?;
         let mut stages = Vec::new();
         for row in output.split(|&byte| byte == 0).filter(|r| !r.is_empty()) {
-            let (meta, entry_path) =
-                git::split_at_byte(row, b'\t').ok_or("Git 返回了无效的索引记录")?;
+            let (meta, entry_path) = git::split_at_byte(row, b'\t')
+                .ok_or(tr!(CONFLICT_GIT_RETURNED_INVALID_INDEX_ENTRY))?;
             if Path::new(&os_string(entry_path)?) != path {
                 continue;
             }
-            let meta_str = std::str::from_utf8(meta).map_err(|_| "无效的索引元数据")?;
+            let meta_str =
+                std::str::from_utf8(meta).map_err(|_| tr!(CONFLICT_INVALID_INDEX_METADATA))?;
             let mut parts = meta_str.split_ascii_whitespace();
-            let mode = parts.next().ok_or("缺失文件模式")?;
-            let oid = parts.next().ok_or("缺失对象 ID")?;
+            let mode = parts.next().ok_or(tr!(CONFLICT_MISSING_FILE_MODE))?;
+            let oid = parts.next().ok_or(tr!(CONFLICT_MISSING_OBJECT_ID))?;
             let stage: u8 = parts
                 .next()
                 .and_then(|s| s.parse().ok())
-                .ok_or("无效的索引阶段")?;
+                .ok_or(tr!(CONFLICT_INVALID_INDEX_STAGE))?;
             if is_oid(oid.as_bytes()) {
                 stages.push((stage, mode.to_owned(), oid.to_owned()));
             }
@@ -755,9 +804,9 @@ impl Checkout {
         oid: &str,
     ) -> Result<(), String> {
         let label = if side_flag == "--ours" {
-            "本地版本"
+            tr!(CONFLICT_LOCAL_VERSION)
         } else {
-            "传入版本"
+            tr!(CONFLICT_INCOMING_VERSION)
         };
         let checkout_out = run(self
             .write_command()
@@ -776,14 +825,21 @@ impl Checkout {
             entry.push(0);
             let mut cmd = self.write_command();
             cmd.args(["update-index", "-z", "--index-info"]);
-            let out = run_with_stdin(&mut cmd, &entry, "更新子模块冲突索引")?;
+            let out = run_with_stdin(
+                &mut cmd,
+                &entry,
+                tr!(CONFLICT_UPDATE_SUBMODULE_CONFLICT_INDEX),
+            )?;
             if !out.status.success() {
-                return Err(operation_failure(&format!("无法采用{label}子模块"), &out));
+                return Err(operation_failure(
+                    &tr_format!(ConflictFailedAcceptSubmodule, label),
+                    &out,
+                ));
             }
             return Ok(());
         }
         Err(operation_failure(
-            &format!("无法采用并暂存{label}"),
+            &tr_format!(ConflictFailedAcceptStage, label),
             &checkout_out,
         ))
     }
@@ -801,13 +857,14 @@ impl Checkout {
         } else {
             tempfile::tempdir()
         }
-        .map_err(|e| format!("无法创建合并临时目录（{e}）"))?;
+        .map_err(|e| tr_format!(ConflictFailedCreateTemporaryMergeDirectory, e))?;
         let base_p = tmp.path().join("base");
         let yours_p = tmp.path().join("yours");
         let theirs_p = tmp.path().join("theirs");
-        fs::write(&base_p, base).map_err(|e| format!("无法写入合并基准文件（{e}）"))?;
-        fs::write(&yours_p, yours).map_err(|e| format!("无法写入合并本地文件（{e}）"))?;
-        fs::write(&theirs_p, theirs).map_err(|e| format!("无法写入合并传入文件（{e}）"))?;
+        fs::write(&base_p, base).map_err(|e| tr_format!(ConflictFailedWriteMergeBaseFile, e))?;
+        fs::write(&yours_p, yours).map_err(|e| tr_format!(ConflictFailedWriteLocalMergeFile, e))?;
+        fs::write(&theirs_p, theirs)
+            .map_err(|e| tr_format!(ConflictFailedWriteIncomingMergeFile, e))?;
 
         const OURS_MARK: &[u8] = b"<<<<<<< __GITHALO_CONFLICT_OURS__";
         const BASE_MARK: &[u8] = b"||||||| __GITHALO_CONFLICT_BASE__";
@@ -834,7 +891,10 @@ impl Checkout {
         // `git merge-file` exits 0 on clean merge and 1..=127 on conflict count; >127 or negative is error.
         let code = out.status.code().unwrap_or(-1);
         if !(0..=127).contains(&code) {
-            return Err(operation_failure("无法执行三方冲突块合并", &out));
+            return Err(operation_failure(
+                tr!(CONFLICT_FAILED_MERGE_THREE_WAY_CONFLICT_HUNKS),
+                &out,
+            ));
         }
 
         let mut merged = Vec::with_capacity(out.stdout.len());
@@ -905,7 +965,7 @@ impl Checkout {
     fn read_blob_raw(&self, oid: &str) -> Result<Vec<u8>, String> {
         checked(
             self.command().args(["cat-file", "blob", oid]),
-            "无法读取 Git 对象内容",
+            tr!(CONFLICT_FAILED_READ_GIT_OBJECT_CONTENTS),
         )
     }
 
@@ -913,7 +973,7 @@ impl Checkout {
         if mode == "160000" {
             return Ok(ConflictSide {
                 oid: oid.to_owned(),
-                content: format!("（子模块提交：{oid}）"),
+                content: tr_format!(ConflictSubmoduleCommit, oid),
                 binary: false,
                 truncated: false,
             });
@@ -924,14 +984,14 @@ impl Checkout {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .git_spawn()
-            .map_err(|e| format!("无法读取 Git 对象内容（{e}）"))?;
+            .map_err(|e| tr_format!(ConflictFailedReadGitObjectContentsE, e))?;
         let mut buf = Vec::new();
         let cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
         if let Some(stdout) = child.stdout.take() {
             stdout
                 .take(cap)
                 .read_to_end(&mut buf)
-                .map_err(|e| format!("无法读取 Git 对象内容（{e}）"))?;
+                .map_err(|e| tr_format!(ConflictFailedReadGitObjectContentsE, e))?;
         }
         let truncated = buf.len() > MAX_PREVIEW_BYTES;
         if truncated {
@@ -944,23 +1004,26 @@ impl Checkout {
         }
         let status = child
             .wait()
-            .map_err(|e| format!("等待读取 Git 对象失败（{e}）"))?;
+            .map_err(|e| tr_format!(ConflictFailedWaitGitFinishReadingObject, e))?;
         if !truncated && !status.success() {
             let msg = String::from_utf8_lossy(&stderr);
-            return Err(format!("无法读取 Git 对象内容（{}）", msg.trim()));
+            return Err(tr_format!(
+                ConflictFailedReadGitObjectContentsValue,
+                value = msg.trim()
+            ));
         }
         let binary = buf.contains(&0) || (!truncated && std::str::from_utf8(&buf).is_err());
         if binary {
             return Ok(ConflictSide {
                 oid: oid.to_owned(),
-                content: "（二进制文件内容，请直接选择采用哪一侧）".to_owned(),
+                content: tr!(CONFLICT_BINARY_FILE_CHOOSE_ONE_SIDE_KEEP).to_owned(),
                 binary: true,
                 truncated: false,
             });
         }
         let mut content = String::from_utf8_lossy(&buf).into_owned();
         if truncated {
-            content.push_str("\n… 内容较大，仅预览前 256 KiB …");
+            content.push_str(tr!(CONFLICT_TRUNCATED_PREVIEW));
         }
         Ok(ConflictSide {
             oid: oid.to_owned(),
@@ -975,7 +1038,7 @@ impl Checkout {
             self.command()
                 .args(["ls-tree", "-z", commit_oid, "--"])
                 .arg(path),
-            "无法检查 HEAD 中的文件",
+            tr!(COMMON_FAILED_INSPECT_FILE_HEAD),
         )?;
         Ok(!output.is_empty())
     }
@@ -1085,7 +1148,7 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8], label: &str) -> Result<Output
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .git_spawn()
-        .map_err(|e| format!("无法启动 {label}（{e}）"))?;
+        .map_err(|e| tr_format!(ConflictFailedStart, label, e))?;
     let mut stdin = child.stdin.take();
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -1112,7 +1175,7 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8], label: &str) -> Result<Output
     });
     let status = child
         .wait()
-        .map_err(|e| format!("等待 {label} 失败（{e}）"))?;
+        .map_err(|e| tr_format!(ConflictErrorWaiting, label, e))?;
     Ok(Output {
         status,
         stdout,
@@ -1122,16 +1185,18 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8], label: &str) -> Result<Output
 
 fn verify_relative_path(root: &Path, path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
-        return Err("文件路径为空".into());
+        return Err(tr!(COMMON_FILE_PATH_EMPTY).into());
     }
     for component in path.components() {
         match component {
             Component::Normal(part) => {
                 if part.to_string_lossy().eq_ignore_ascii_case(".git") {
-                    return Err("不允许操作 .git 目录下的文件".into());
+                    return Err(tr!(CONFLICT_CANNOT_OPERATE_FILES_INSIDE_GIT).into());
                 }
             }
-            _ => return Err("文件路径必须位于工作树内".into()),
+            _ => {
+                return Err(tr!(COMMON_FILE_PATH_MUST_BE_INSIDE_WORKTREE).into());
+            }
         }
     }
     if let Ok(root_real) = fs::canonicalize(root) {
@@ -1146,7 +1211,7 @@ fn verify_relative_path(root: &Path, path: &Path) -> Result<(), String> {
         if let Ok(ancestor_real) = fs::canonicalize(probe)
             && !ancestor_real.starts_with(&root_real)
         {
-            return Err("文件路径通过符号链接超出了工作树范围".into());
+            return Err(tr!(CONFLICT_SYMBOLIC_LINK_POINTS_OUTSIDE_WORKTREE).into());
         }
     }
     Ok(())
@@ -1156,20 +1221,21 @@ fn write_file_bytes(full: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(full)
         && meta.file_type().is_symlink()
     {
-        return Err("不允许直接覆写符号链接目标文件".into());
+        return Err(tr!(CONFLICT_CANNOT_OVERWRITE_SYMBOLIC_LINK_TARGET_DIRECTLY).into());
     }
     if let Some(parent) = full.parent() {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("无法创建目录 {}（{e}）", parent.display()))?;
+            .map_err(|e| tr_format!(CommonFailedCreateDirectory, parent = parent.display(), e))?;
     }
-    fs::write(full, bytes).map_err(|e| format!("无法写入文件 {}（{e}）", full.display()))
+    fs::write(full, bytes)
+        .map_err(|e| tr_format!(ConflictFailedWriteFile, full = full.display(), e))
 }
 
 /// 有界读取文件并有序检测标准三方冲突标记（最大扫描 4 MiB，跳过二进制文件）。
 pub(crate) fn has_conflict_markers_file(path: &Path) -> Result<bool, String> {
     const MAX_SCAN: usize = 4 * 1024 * 1024;
     let (bytes, _) = read_file_bounded(path, MAX_SCAN)
-        .map_err(|e| format!("无法读取文件 {}（{e}）", path.display()))?;
+        .map_err(|e| tr_format!(ConflictFailedReadFile, path = path.display(), e))?;
     Ok(has_conflict_markers_bytes(&bytes))
 }
 
@@ -1197,14 +1263,14 @@ fn operation_failure(task: &str, output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
     if !stderr.is_empty() {
-        return format!("{task}（{stderr}）");
+        return tr_format!(CommonTaskStderr, task, stderr);
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stdout = stdout.trim();
     if !stdout.is_empty() {
-        return format!("{task}（{stdout}）");
+        return tr_format!(CommonTaskStdout, task, stdout);
     }
-    format!("{task}（{}）", output.status)
+    tr_format!(CommonTaskStatus, task, status = output.status)
 }
 
 #[cfg(test)]

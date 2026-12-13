@@ -1,3 +1,6 @@
+use githalo::i18n::is_zh;
+use githalo::tr;
+use githalo::tr_format;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
@@ -12,7 +15,7 @@ use githalo::history::{
 };
 use githalo::i18n::{
     COMMIT_DETAILS_SPLIT_SCALE, CommitDetailsPosition, CommitTimeFormat,
-    DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT, is_zh, tr,
+    DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT,
 };
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::workspace::{
@@ -142,7 +145,7 @@ impl DesktopView {
         self.history_details
             .right_preview_visible
             .set(log_active && details_visible && !details_bottom && has_commit_file);
-        let log_tab_title = tr("提交历史", "History");
+        let log_tab_title = tr!(LOG_HISTORY);
         div()
             .flex()
             .flex_col()
@@ -291,10 +294,7 @@ impl DesktopView {
                                                     div()
                                                         .id(("close-project-file-tab", idx))
                                                         .role(Role::Button)
-                                                        .aria_label(tr(
-                                                            "关闭文件标签",
-                                                            "Close file tab",
-                                                        ))
+                                                        .aria_label(tr!(LOG_CLOSE_FILE_TAB))
                                                         .size(px(16.))
                                                         .rounded(px(3.))
                                                         .flex()
@@ -337,11 +337,11 @@ impl DesktopView {
                                     .selected_file
                                     .as_deref()
                                     .map(file_name)
-                                    .unwrap_or_else(|| tr("提交 Diff", "Commit Diff").to_owned());
+                                    .unwrap_or_else(|| tr!(LOG_COMMIT_DIFF).to_owned());
                                 tabs.child(
                                     workspace_tab(
                                         "commit-diff-tab",
-                                        tr("提交 Diff", "Commit Diff"),
+                                        tr!(LOG_COMMIT_DIFF),
                                         commit_diff,
                                     )
                                     .child(icon(
@@ -375,7 +375,7 @@ impl DesktopView {
                                     icon_button(
                                         "close-commit-diff-tab",
                                         Icon::Close,
-                                        tr("关闭提交 Diff", "Close Commit Diff"),
+                                        tr!(LOG_CLOSE_COMMIT_DIFF),
                                     )
                                     .size(px(22.))
                                     .on_click(cx.listener(|view, _, _, cx| view.close_diff(cx))),
@@ -383,9 +383,7 @@ impl DesktopView {
                             })
                             .when_some(
                                 match self.workspace.panel {
-                                    githalo::workspace::Panel::Commit => {
-                                        Some(tr("工作区更改", "Changes"))
-                                    }
+                                    githalo::workspace::Panel::Commit => Some(tr!(LOG_CHANGES)),
                                     githalo::workspace::Panel::Stash => {
                                         Some(match self.stash_sub_tab {
                                             super::StashSubTab::Stash => "Stash",
@@ -429,9 +427,9 @@ impl DesktopView {
                                     text_button(
                                         "toggle-commit-details",
                                         if compact_history && details_shown {
-                                            tr("返回历史", "Back to history")
+                                            tr!(LOG_BACK_HISTORY)
                                         } else {
-                                            tr("提交详情", "Details")
+                                            tr!(LOG_DETAILS)
                                         },
                                         false,
                                     )
@@ -474,19 +472,13 @@ impl DesktopView {
                                                         CommitDetailsPosition::Right,
                                                         "commit-details-dock-right",
                                                         Icon::PanelRight,
-                                                        tr(
-                                                            "提交详情停靠到右侧",
-                                                            "Dock Commit Details on Right",
-                                                        ),
+                                                        tr!(LOG_DOCK_COMMIT_DETAILS_RIGHT),
                                                     ),
                                                     (
                                                         CommitDetailsPosition::Bottom,
                                                         "commit-details-dock-bottom",
                                                         Icon::PanelBottom,
-                                                        tr(
-                                                            "提交详情停靠到底部",
-                                                            "Dock Commit Details at Bottom",
-                                                        ),
+                                                        tr!(LOG_DOCK_COMMIT_DETAILS_BOTTOM),
                                                     ),
                                                 ]
                                                 .into_iter()
@@ -923,17 +915,14 @@ impl DesktopView {
             !self.workspace.history_loading && commits.len() >= self.workspace.history_limit;
 
         let total = commits.len();
-        let meta = match (is_zh(), filtered, selected_count > 1) {
-            (true, _, true) => format!("已选择 {selected_count} 条提交 · 已载入 {total} 条"),
-            (false, _, true) => format!("{selected_count} selected · {total} loaded"),
-            (true, true, _) => format!("匹配 {count} 条 · 已载入 {total} 条"),
-            (false, true, _) => format!("{count} matches · {total} loaded"),
-            (true, _, _) => format!("已载入 {total} 条提交"),
-            (false, _, _) => format!("{total} commits loaded"),
+        let meta = match (filtered, selected_count > 1) {
+            (_, true) => tr_format!(LogSelectedLoaded, selected_count, total),
+            (true, _) => tr_format!(LogMatchesLoaded, count, total),
+            (_, _) => tr_format!(LogCommitsLoaded, total),
         };
         let scope = match self.workspace.branch_filter.as_deref() {
-            Some("HEAD") => tr("当前分支", "Current branch").to_owned(),
-            None => tr("全部分支", "All branches").to_owned(),
+            Some("HEAD") => tr!(COMMON_CURRENT_BRANCH).to_owned(),
+            None => tr!(COMMON_ALL_BRANCHES).to_owned(),
             Some(reference) => middle_truncate_branch(short_branch_display(reference), 20),
         };
         let scale = self.ui_scale as f32 / 100.;
@@ -963,12 +952,7 @@ impl DesktopView {
             )
             .when(can_load_more, |row| {
                 row.child(
-                    text_button(
-                        "load-more-history",
-                        tr("载入更早提交", "Load earlier"),
-                        false,
-                    )
-                    .on_click(
+                    text_button("load-more-history", tr!(LOG_LOAD_EARLIER), false).on_click(
                         cx.listener(|view, _, _, cx| view.dispatch(Action::LoadMoreHistory, cx)),
                     ),
                 )
@@ -978,7 +962,7 @@ impl DesktopView {
                     icon_button(
                         "clear-multi-log",
                         Icon::Close,
-                        tr("取消多选", "Clear multi-selection"),
+                        tr!(LOG_CLEAR_MULTI_SELECTION),
                     )
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(oid) = view.workspace.selected_commit.clone() {
@@ -1007,17 +991,13 @@ impl DesktopView {
                     .max_w(rems(26.))
                     .id("history-search-help")
                     .tooltip(tooltip(
-                        tr(
-                            "支持 author:、branch:、after:、before: 筛选条件",
-                            "Filters: author:, branch:, after:, before:",
-                        )
-                        .to_owned(),
+                        tr!(LOG_FILTERS_AUTHOR_BRANCH_AFTER_BEFORE).to_owned(),
                     ))
                     .child(self.search.clone()),
             )
             .child(
                 text_button("history-scope", scope, false)
-                    .aria_description(tr("筛选提交历史", "Filter the history"))
+                    .aria_description(tr!(LOG_FILTER_HISTORY))
                     .child(icon(Icon::ChevronDown, theme().subtle))
                     .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
                         view.open_menu(MenuKind::HistoryScope, event.position(), window, cx)
@@ -1057,16 +1037,11 @@ impl DesktopView {
                         .w(px(graph_width))
                         .flex_shrink_0()
                         .whitespace_nowrap()
-                        .child(tr("图谱", "Graph")),
+                        .child(tr!(LOG_GRAPH)),
                 )
-                .child(div().flex_1().min_w_0().child(tr("提交说明", "Subject")))
+                .child(div().flex_1().min_w_0().child(tr!(LOG_SUBJECT)))
                 .when(width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH), |r| {
-                    r.child(
-                        div()
-                            .w(px(118.))
-                            .flex_shrink_0()
-                            .child(tr("作者", "Author")),
-                    )
+                    r.child(div().w(px(118.)).flex_shrink_0().child(tr!(COMMON_AUTHOR)))
                 })
                 .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |r| {
                     let (symbol, label, next) = commit_time_toggle(self.commit_time_format);
@@ -1087,35 +1062,32 @@ impl DesktopView {
                                         view.set_commit_time_format(next, cx);
                                     })),
                             )
-                            .child(tr("时间", "When")),
+                            .child(tr!(LOG_WHEN)),
                     )
                 })
         });
 
         let content = if count == 0 {
             let message = if self.workspace.history_loading {
-                tr("正在读取最近提交…", "Loading recent commits…")
+                tr!(LOG_LOADING_RECENT_COMMITS_ACTION)
             } else if !self.workspace.ready {
-                tr("正在打开工作区…", "Opening workspace…")
+                tr!(LOG_OPENING_WORKSPACE_ACTION)
             } else if self.workspace.selected.is_none() {
-                tr(
-                    "添加或选择仓库后查看提交历史",
-                    "Add or select a repository to view commit history",
-                )
+                tr!(LOG_ADD_OR_SELECT_REPOSITORY_VIEW_COMMIT_HISTORY)
             } else if filtered {
-                tr("没有匹配的提交", "No matching commits")
+                tr!(LOG_NO_MATCHING_COMMITS)
             } else if self.workspace.message.is_some() {
-                tr(
-                    "无法显示该仓库的提交",
-                    "Unable to display commits for this repository",
-                )
+                tr!(LOG_CANNOT_DISPLAY_COMMITS_REPOSITORY)
             } else {
-                tr("此仓库暂无提交", "No commits yet in this repository")
+                tr!(LOG_NO_COMMITS_YET_REPOSITORY)
             };
             if filtered && !self.workspace.history_loading {
-                workspace_empty(Icon::Search, tr("没有匹配的提交", "No matching commits"),
-                    if is_zh() { format!("已搜索载入的 {total} 条提交。可清除搜索或调整分支范围。") }
-                    else { format!("Searched {total} loaded commits. Clear the search or change the branch scope.") }).into_any_element()
+                workspace_empty(
+                    Icon::Search,
+                    tr!(LOG_NO_MATCHING_COMMITS),
+                    tr_format!(LogSearchedLoadedCommitsClearSearchOrChange, total),
+                )
+                .into_any_element()
             } else {
                 empty(message).into_any_element()
             }
@@ -1146,10 +1118,11 @@ impl DesktopView {
                             log_entry()
                                 .id(("commit", source))
                                 .role(Role::ListItem)
-                                .aria_label(format!(
-                                    "{}，{}，{exact_time}",
-                                    subject(commit),
-                                    commit.author,
+                                .aria_label(tr_format!(
+                                    LogValueAuthorExactTime,
+                                    value = subject(commit),
+                                    author = commit.author,
+                                    exact_time
                                 ))
                                 .aria_selected(selected)
                                 .tab_index(0)
@@ -1313,9 +1286,9 @@ impl DesktopView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().muted))
                     .child(if multi_commit {
-                        tr("聚合变更文件", "Combined Changes")
+                        tr!(LOG_COMBINED_CHANGES)
                     } else {
-                        tr("变更文件", "Changed Files")
+                        tr!(LOG_CHANGED_FILES)
                     }),
             )
             .children(file_count_label.map(|lbl| {
@@ -1335,7 +1308,7 @@ impl DesktopView {
                             .flex_shrink_0()
                             .text_size(px(10.5))
                             .text_color(rgb(theme().subtle))
-                            .child(tr("单击预览 · 双击展开", "Click preview · Dbl-click")),
+                            .child(tr!(LOG_CLICK_PREVIEW_DBL_CLICK)),
                     )
                 },
             )
@@ -1358,11 +1331,8 @@ impl DesktopView {
         let selected_commits = self.resolve_selected_commits();
         if selected_commits.is_empty() {
             return panel
-                .child(pane_heading(tr("提交详情", "Commit Details"), None))
-                .child(empty(tr(
-                    "选择提交后查看详情与变更文件",
-                    "Select a commit to view details and changed files",
-                )));
+                .child(pane_heading(tr!(LOG_COMMIT_DETAILS), None))
+                .child(empty(tr!(LOG_SELECT_COMMIT_VIEW_DETAILS_CHANGED_FILES)));
         }
 
         let file_count = self.workspace.changes.len();
@@ -1421,14 +1391,8 @@ impl DesktopView {
     ) -> Stateful<Div> {
         horizontal_splitter("commit-details-right-splitter")
             .role(Role::Splitter)
-            .aria_label(tr("调整提交详情高度", "Resize commit details"))
-            .tooltip(tooltip(
-                tr(
-                    "拖动调整高度 · 双击恢复自动",
-                    "Drag to resize · Double-click to reset",
-                )
-                .to_owned(),
-            ))
+            .aria_label(tr!(LOG_RESIZE_COMMIT_DETAILS))
+            .tooltip(tooltip(tr!(LOG_DRAG_RESIZE_DOUBLE_CLICK_RESET).to_owned()))
             .when(self.commit_details_right_drag.is_some(), |grip| {
                 grip.bg(rgb(theme().accent_bg))
             })
@@ -1495,10 +1459,7 @@ impl DesktopView {
                 .flex()
                 .flex_col()
                 .bg(rgb(theme().panel))
-                .child(empty(tr(
-                    "选择提交后查看详情与变更文件",
-                    "Select a commit to view details and changed files",
-                )));
+                .child(empty(tr!(LOG_SELECT_COMMIT_VIEW_DETAILS_CHANGED_FILES)));
         }
 
         let scale = self.ui_scale as f32 / 100.;
@@ -1553,10 +1514,8 @@ impl DesktopView {
             let summary_title = if selected_commits.len() == 1 {
                 let commit = selected_commits[0];
                 format!("{} · {}", short_oid(&commit.oid), subject(commit))
-            } else if is_zh() {
-                format!("已选 {} 条提交", selected_commits.len())
             } else {
-                format!("{} commits selected", selected_commits.len())
+                tr_format!(LogCommitsSelected, count = selected_commits.len())
             };
             div()
                 .h(px(32.))
@@ -1573,9 +1532,9 @@ impl DesktopView {
                     text_button(
                         "bottom-details-back-summary",
                         if selected_commits.len() == 1 {
-                            tr("提交信息", "Summary")
+                            tr!(LOG_SUMMARY)
                         } else {
-                            tr("提交列表", "Commits")
+                            tr!(LOG_COMMITS)
                         },
                         false,
                     )
@@ -1664,9 +1623,9 @@ impl DesktopView {
         let can_pick = self.can_start_cherry_pick();
         let contiguous = self.workspace.changes_contiguous;
         let mode_badge = if contiguous {
-            tr("净变更", "Net diff")
+            tr!(LOG_NET_DIFF)
         } else {
-            tr("聚合", "Combined")
+            tr!(LOG_COMBINED)
         };
 
         div()
@@ -1682,11 +1641,7 @@ impl DesktopView {
             .border_color(rgb(theme().border))
             .child(
                 pill(
-                    if is_zh() {
-                        format!("已选 {count} 条提交")
-                    } else {
-                        format!("{count} commits selected")
-                    },
+                    tr_format!(LogCommitsSelected, count),
                     theme().brand_bg,
                     theme().brand_border,
                     theme().brand_text,
@@ -1707,7 +1662,7 @@ impl DesktopView {
                     icon_text_button(
                         "multi-detail-compare-two",
                         Icon::Compare,
-                        tr("对比", "Compare"),
+                        tr!(LOG_COMPARE),
                         false,
                         true,
                     )
@@ -1743,7 +1698,7 @@ impl DesktopView {
                 icon_button(
                     "multi-detail-more-ops",
                     Icon::More,
-                    tr("更多批量提交操作…", "More Batch Commit Actions…"),
+                    tr!(LOG_MORE_BATCH_COMMIT_ACTIONS_ACTION),
                 )
                 .size(px(23.))
                 .border_1()
@@ -1770,9 +1725,9 @@ impl DesktopView {
             .role(Role::Button)
             .aria_expanded(expanded)
             .aria_label(if expanded {
-                tr("收起所选提交详情", "Collapse selected commits")
+                tr!(LOG_COLLAPSE_SELECTED_COMMITS)
             } else {
-                tr("展开所选提交详情", "Expand selected commits")
+                tr!(LOG_EXPAND_SELECTED_COMMITS)
             })
             .tab_index(0)
             .h(rems(1.95))
@@ -1798,17 +1753,13 @@ impl DesktopView {
                     .text_size(rems(0.74))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().muted))
-                    .child(tr("所选提交详情", "Selected Commits")),
+                    .child(tr!(LOG_SELECTED_COMMITS)),
             )
             .child(
                 div()
                     .text_size(rems(0.7))
                     .text_color(rgb(theme().subtle))
-                    .child(if is_zh() {
-                        format!("{count} 条")
-                    } else {
-                        format!("{count}")
-                    }),
+                    .child(tr_format!(LogCount, count)),
             )
             .child(div().flex_1())
             .child(
@@ -1816,9 +1767,9 @@ impl DesktopView {
                     .text_size(px(10.5))
                     .text_color(rgb(theme().subtle))
                     .child(if expanded {
-                        tr("收起", "Hide")
+                        tr!(LOG_HIDE)
                     } else {
-                        tr("展开", "Show")
+                        tr!(LOG_SHOW)
                     }),
             )
             .on_click(cx.listener(|view, _, _, cx| {
@@ -1952,14 +1903,11 @@ impl DesktopView {
                                             .id(("multi-copy-oid", idx))
                                             .flex_shrink_0()
                                             .role(Role::Button)
-                                            .aria_label(tr("复制提交 ID", "Copy commit hash"))
+                                            .aria_label(tr!(LOG_COPY_COMMIT_HASH))
                                             .tab_index(0)
                                             .tooltip(tooltip(format!(
                                                 "{}\n{copy_oid}",
-                                                tr(
-                                                    "点击复制完整提交 ID",
-                                                    "Click to copy full commit hash"
-                                                )
+                                                tr!(LOG_CLICK_COPY_FULL_COMMIT_HASH)
                                             )))
                                             .px(px(5.))
                                             .py(px(1.))
@@ -1977,8 +1925,7 @@ impl DesktopView {
                                                         ClipboardItem::new_string(copy_oid.clone()),
                                                     );
                                                     view.notice = Some(
-                                                        tr("已复制提交 ID", "Copied commit hash")
-                                                            .to_owned(),
+                                                        tr!(LOG_COPIED_COMMIT_HASH).to_owned(),
                                                     );
                                                     cx.notify();
                                                 },
@@ -1989,15 +1936,9 @@ impl DesktopView {
                                             .id(("multi-focus-single", idx))
                                             .flex_shrink_0()
                                             .role(Role::Button)
-                                            .aria_label(tr(
-                                                "仅查看此提交",
-                                                "Inspect this commit only",
-                                            ))
+                                            .aria_label(tr!(LOG_INSPECT_COMMIT_ONLY))
                                             .tab_index(0)
-                                            .tooltip(tooltip(
-                                                tr("仅查看此单条提交", "Focus only this commit")
-                                                    .to_owned(),
-                                            ))
+                                            .tooltip(tooltip(tr!(LOG_FOCUS_ONLY_COMMIT).to_owned()))
                                             .px(px(4.))
                                             .py(px(1.))
                                             .rounded(px(4.))
@@ -2007,7 +1948,7 @@ impl DesktopView {
                                                 s.bg(rgb(theme().hover))
                                                     .text_color(rgb(theme().text))
                                             })
-                                            .child(tr("单看", "Only"))
+                                            .child(tr!(LOG_ONLY))
                                             .on_click(window.listener_for(
                                                 &entity,
                                                 move |view, _, _, cx| {
@@ -2041,16 +1982,13 @@ impl DesktopView {
         if self.workspace.changes.is_empty() && self.workspace.parent_changes.is_empty() {
             let is_multi = self.workspace.selected_commits.len() > 1;
             return empty(if self.workspace.changes_loading {
-                tr("正在读取变更文件…", "Loading changed files…")
+                tr!(COMMON_LOADING_CHANGED_FILES_ACTION)
             } else if self.workspace.message.is_some() {
-                tr("无法读取变更文件", "Failed to load changed files")
+                tr!(LOG_FAILED_LOAD_CHANGED_FILES)
             } else if is_multi {
-                tr(
-                    "所选提交合并后没有净文件变更",
-                    "No net file changes across selected commits",
-                )
+                tr!(LOG_NO_NET_FILE_CHANGES_ACROSS_SELECTED_COMMITS)
             } else {
-                tr("此提交没有文件变更", "No file changes in this commit")
+                tr!(LOG_NO_FILE_CHANGES_COMMIT)
             })
             .into_any_element();
         }
@@ -2058,7 +1996,7 @@ impl DesktopView {
         div()
             .id("changes")
             .role(Role::Tree)
-            .aria_label(tr("所选提交的变更文件", "Changed files in selected commit"))
+            .aria_label(tr!(LOG_CHANGED_FILES_SELECTED_COMMIT))
             .flex()
             .flex_col()
             .flex_1()
@@ -2147,11 +2085,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let short = short_oid(parent_oid);
-        let label = if is_zh() {
-            format!("相对父提交 #{parent_index} ({short}) · {file_count} 个文件")
-        } else {
-            format!("Changes to parent #{parent_index} ({short}) · {file_count}")
-        };
+        let label = tr_format!(LogChangesParent, parent_index, short, file_count);
         let key = parent_oid.to_owned();
         file_row(0)
             .id(("change-parent-group", group_index))
@@ -2489,9 +2423,9 @@ impl DesktopView {
                                             Icon::ChevronRight
                                         },
                                         if expanded {
-                                            tr("收起提交正文", "Collapse message")
+                                            tr!(LOG_COLLAPSE_MESSAGE)
                                         } else {
-                                            tr("展开提交正文", "Expand message")
+                                            tr!(LOG_EXPAND_MESSAGE)
                                         },
                                     )
                                     .aria_expanded(expanded)
@@ -2509,7 +2443,7 @@ impl DesktopView {
                 },
             )
             .child(meta(
-                tr("作者", "Author"),
+                tr!(COMMON_AUTHOR),
                 div()
                     .flex()
                     .items_center()
@@ -2526,7 +2460,7 @@ impl DesktopView {
                     self.commit_time_format,
                 );
                 d.child(meta(
-                    tr("时间", "Date"),
+                    tr!(LOG_DATE),
                     elide(date_display.clone())
                         .id("commit-detail-time")
                         .text_size(rems(0.71))
@@ -2535,11 +2469,11 @@ impl DesktopView {
                 ))
             })
             .child(meta(
-                tr("提交 ID", "Commit"),
+                tr!(LOG_COMMIT),
                 div()
                     .id("copy-commit-id")
                     .role(Role::Button)
-                    .aria_label(tr("复制完整提交 ID", "Copy full commit hash"))
+                    .aria_label(tr!(LOG_COPY_FULL_COMMIT_HASH))
                     .tab_index(0)
                     .flex()
                     .items_center()
@@ -2552,14 +2486,14 @@ impl DesktopView {
                     .child(icon_sized(Icon::Copy, theme().subtle, 12.))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
-                        v.notice = Some(tr("已复制提交 ID", "Copied commit hash").to_owned());
+                        v.notice = Some(tr!(LOG_COPIED_COMMIT_HASH).to_owned());
                         cx.notify();
                     }))
                     .into_any_element(),
             ))
             .when(!compact && !parents.is_empty(), |d| {
                 d.child(meta(
-                    tr("父提交", "Parents"),
+                    tr!(LOG_PARENTS),
                     elide(parents).font_family(mono_font()).into_any_element(),
                 ))
             })
@@ -2591,7 +2525,7 @@ impl DesktopView {
                             icon_text_button(
                                 "detail-new-branch",
                                 Icon::Branch,
-                                tr("新建分支…", "New Branch…"),
+                                tr!(COMMON_NEW_BRANCH_ACTION),
                                 false,
                                 writable,
                             )
@@ -2613,10 +2547,7 @@ impl DesktopView {
                             icon_button(
                                 "detail-more-commit-ops",
                                 Icon::More,
-                                tr(
-                                    "更多提交操作 (Revert / Reset / Rebase / 标签 / 比较…)",
-                                    "More Commit Actions…",
-                                ),
+                                tr!(LOG_MORE_COMMIT_ACTIONS_ACTION),
                             )
                             .size(px(25.))
                             .border_1()
@@ -2666,7 +2597,7 @@ impl DesktopView {
                     .text_size(rems(0.71))
                     .text_color(rgb(theme().subtle))
                     .child(icon(Icon::Branch, theme().subtle))
-                    .child(tr("正在查询所属分支…", "Checking containing branches…")),
+                    .child(tr!(LOG_CHECKING_CONTAINING_BRANCHES_ACTION)),
             );
         }
         if refs.is_empty() {
@@ -2678,14 +2609,15 @@ impl DesktopView {
                     .text_size(rems(0.71))
                     .text_color(rgb(theme().subtle))
                     .child(icon(Icon::Branch, theme().subtle))
-                    .child(tr("不在任何分支或标签中", "Not in any branch or tag")),
+                    .child(tr!(LOG_NOT_ANY_BRANCH_OR_TAG)),
             );
         }
 
         // history::containing_refs sorts by kind, with tags after all branches.
         let branch_count = refs.partition_point(|r| r.kind != CommitRefKind::Tag);
         let tag_count = refs.len() - branch_count;
-        let summary_label = containing_refs_summary(branch_count, tag_count, is_zh());
+        let summary_label =
+            containing_refs_summary(branch_count, tag_count, githalo::i18n::current_locale());
 
         let expanded = self.commit_refs_expanded;
         Some(
@@ -2863,11 +2795,7 @@ impl DesktopView {
         let name = &reference.name;
         let full_ref = format!("{prefix}{name}");
         let active = self.workspace.branch_filter.as_deref() == Some(full_ref.as_str());
-        let hover_label = if is_zh() {
-            format!("{name}（点击按此引用筛选提交日志）")
-        } else {
-            format!("{name} (click to filter log)")
-        };
+        let hover_label = tr_format!(LogClickFilterLog, name);
         div()
             .id(("containing-ref-pill", index))
             .role(Role::Button)
@@ -2933,10 +2861,7 @@ impl DesktopView {
                 format!("{cur}{path_suffix}"),
             );
         }
-        (
-            tr("变更前（Before）", "Before").to_owned(),
-            tr("变更后（After）", "After").to_owned(),
-        )
+        (tr!(COMMON_BEFORE).to_owned(), tr!(LOG_AFTER).to_owned())
     }
 
     fn jump_commit_diff_block(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -2990,7 +2915,7 @@ impl DesktopView {
     ) -> AnyElement {
         self.history_details.rendered_split.set(side_by_side);
         if self.workspace.diff_loading && self.history_details.patch_ref().is_none() {
-            empty(tr("正在读取 Diff…", "Loading Diff…")).into_any_element()
+            empty(tr!(LOG_LOADING_DIFF_ACTION)).into_any_element()
         } else if let Some(patch) = self
             .history_details
             .patch
@@ -3057,11 +2982,11 @@ impl DesktopView {
                 Some(self.diff_selection_host(cx)),
             )
         } else if self.workspace.diff_loading {
-            empty(tr("正在读取 Diff…", "Loading Diff…")).into_any_element()
+            empty(tr!(LOG_LOADING_DIFF_ACTION)).into_any_element()
         } else if self.diff_ignore_whitespace && self.workspace.selected_file.is_some() {
             self.diff_ignored_whitespace_empty("commit-diff-ws-empty", cx)
         } else {
-            empty(tr("此文件没有文本差异", "No text diff for this file")).into_any_element()
+            empty(tr!(COMMON_NO_TEXT_DIFF_FILE)).into_any_element()
         }
     }
 
@@ -3114,14 +3039,11 @@ impl DesktopView {
                 .bg(rgb(theme().panel))
                 .child(
                     self.fullscreen_header_shell(cx).child(
-                        self.fullscreen_drag_region().child(
-                            elide(tr("提交文件对比", "Commit File Diff"))
-                                .flex_1()
-                                .min_w_0(),
-                        ),
+                        self.fullscreen_drag_region()
+                            .child(elide(tr!(LOG_COMMIT_FILE_DIFF)).flex_1().min_w_0()),
                     ),
                 )
-                .child(empty(tr("未选择变更文件", "No file selected")));
+                .child(empty(tr!(LOG_NO_FILE_SELECTED)));
         };
         div()
             .flex()
@@ -3262,18 +3184,8 @@ impl DesktopView {
         };
         if !inline {
             for (id, glyph, label, delta) in [
-                (
-                    "prev-commit-diff",
-                    "↑",
-                    tr("上一处差异", "Previous difference"),
-                    -1,
-                ),
-                (
-                    "next-commit-diff",
-                    "↓",
-                    tr("下一处差异", "Next difference"),
-                    1,
-                ),
+                ("prev-commit-diff", "↑", tr!(COMMON_PREVIOUS_DIFFERENCE), -1),
+                ("next-commit-diff", "↓", tr!(COMMON_NEXT_DIFFERENCE), 1),
             ] {
                 bar = bar.child(
                     command_button(id, glyph, false, diff_count > 0)
@@ -3294,15 +3206,10 @@ impl DesktopView {
                 (
                     "prev-commit-file",
                     "←",
-                    tr("上一个变更文件", "Previous changed file"),
+                    tr!(COMMON_PREVIOUS_CHANGED_FILE),
                     false,
                 ),
-                (
-                    "next-commit-file",
-                    "→",
-                    tr("下一个变更文件", "Next changed file"),
-                    true,
-                ),
+                ("next-commit-file", "→", tr!(COMMON_NEXT_CHANGED_FILE), true),
             ] {
                 if next && let Some(pos) = pos {
                     bar = bar.child(
@@ -3355,11 +3262,9 @@ impl DesktopView {
                         ))
                     })
                     .when(multi > 1, |area| {
-                        let label = match (is_zh(), self.workspace.changes_contiguous) {
-                            (true, true) => format!("{multi} 条提交净变更"),
-                            (true, false) => format!("{multi} 条提交聚合"),
-                            (false, true) => format!("{multi} commits · net"),
-                            (false, false) => format!("{multi} commits · combined"),
+                        let label = match self.workspace.changes_contiguous {
+                            true => tr_format!(LogCommitsNet, multi),
+                            false => tr_format!(LogCommitsCombined, multi),
                         };
                         area.child(pill(
                             label,
@@ -3384,13 +3289,9 @@ impl DesktopView {
                     details && (self.workspace.diff_loading || diff_count > 0),
                     |area| {
                         let label = if self.workspace.diff_loading {
-                            tr("加载中…", "Loading…").to_owned()
-                        } else if is_zh() {
-                            format!("{diff_count} 处差异")
-                        } else if diff_count == 1 {
-                            "1 difference".to_owned()
+                            tr!(COMMON_LOADING_ACTION).to_owned()
                         } else {
-                            format!("{diff_count} differences")
+                            tr_format!(DiffCount, diff_count)
                         };
                         area.child(
                             div()
@@ -3403,9 +3304,9 @@ impl DesktopView {
                 ),
         );
         if inline {
-            let label = tr("全宽对比", "Expand");
-            let compact_label = if is_zh() && compact_tools {
-                "全宽"
+            let label = tr!(LOG_EXPAND);
+            let compact_label = if compact_tools {
+                tr!(LOG_EXPAND_LOG)
             } else {
                 label
             };
@@ -3429,9 +3330,8 @@ impl DesktopView {
                 "commit-diff-context",
                 self.workspace.diff_full_context,
                 can_full,
-                Some(tr(
-                    "非连续多提交聚合补丁暂不支持完整文件上下文",
-                    "Full-file context is unavailable for non-contiguous combined commits",
+                Some(tr!(
+                    LOG_FULL_FILE_CONTEXT_UNAVAILABLE_NON_CONTIGUOUS_COMBINED_COMMITS
                 )),
                 |view, full, cx| view.dispatch(Action::SetDiffFullContext(full), cx),
                 cx,
@@ -3446,15 +3346,9 @@ impl DesktopView {
                 self.diff_side_by_side
             };
             let (label, tip) = if split {
-                (
-                    tr("并排", "Split"),
-                    tr("切换为统一视图", "Switch to unified diff"),
-                )
+                (tr!(COMMON_SPLIT), tr!(COMMON_SWITCH_UNIFIED_DIFF))
             } else {
-                (
-                    tr("统一", "Unified"),
-                    tr("切换为左右对比", "Switch to split diff"),
-                )
+                (tr!(COMMON_UNIFIED_CHANGE), tr!(COMMON_SWITCH_SPLIT_DIFF))
             };
             let layout_button = if compact_tools {
                 let target = if split {
@@ -3483,39 +3377,29 @@ impl DesktopView {
         if layout.file_tools {
             bar = bar
                 .child(
-                    command_button(
-                        "commit-compare-local",
-                        tr("与本地比较", "vs Local"),
-                        false,
-                        true,
-                    )
-                    .h(px(23.))
-                    .px(px(6.))
-                    .text_size(px(11.))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.compare_current_commit_file(window, cx)
-                    })),
+                    command_button("commit-compare-local", tr!(LOG_VS_LOCAL), false, true)
+                        .h(px(23.))
+                        .px(px(6.))
+                        .text_size(px(11.))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.compare_current_commit_file(window, cx)
+                        })),
                 )
                 .child(
-                    command_button(
-                        "commit-inspect-file",
-                        tr("历史 / Blame", "History / Blame"),
-                        false,
-                        true,
-                    )
-                    .h(px(23.))
-                    .px(px(6.))
-                    .text_size(px(11.))
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        view.inspect_current_commit_file(window, cx)
-                    })),
+                    command_button("commit-inspect-file", tr!(LOG_HISTORY_BLAME), false, true)
+                        .h(px(23.))
+                        .px(px(6.))
+                        .text_size(px(11.))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.inspect_current_commit_file(window, cx)
+                        })),
                 );
         } else {
             bar = bar.child(
                 icon_button(
                     "commit-diff-options",
                     Icon::More,
-                    tr("更多对比操作", "More diff actions"),
+                    tr!(LOG_MORE_DIFF_ACTIONS),
                 )
                 .size(px(23.))
                 .when(
@@ -3537,10 +3421,8 @@ impl DesktopView {
         }
         if place == DiffPlace::Expanded {
             bar = bar.child(
-                command_button("collapse-commit-diff", tr("收起", "Dock"), false, true)
-                    .tooltip(tooltip(
-                        tr("返回提交详情 (Esc)", "Back to commit details (Esc)").to_owned(),
-                    ))
+                command_button("collapse-commit-diff", tr!(LOG_DOCK), false, true)
+                    .tooltip(tooltip(tr!(LOG_BACK_COMMIT_DETAILS_ESC).to_owned()))
                     .h(px(23.))
                     .px(px(6.))
                     .text_size(px(11.))
@@ -3557,7 +3439,7 @@ impl DesktopView {
                     icon_button(
                         "fullscreen-commit-diff",
                         Icon::Maximize,
-                        tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
+                        tr!(COMMON_FULLSCREEN_FULL_FILE_DIFF),
                     )
                     .size(px(22.))
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -3575,9 +3457,9 @@ impl DesktopView {
                         "close-commit-diff",
                         Icon::Close,
                         if inline && self.commit_details_position == CommitDetailsPosition::Right {
-                            tr("返回变更文件列表 (Esc)", "Back to changed files (Esc)")
+                            tr!(LOG_BACK_CHANGED_FILES_ESC)
                         } else {
-                            tr("关闭 Diff", "Close Diff")
+                            tr!(LOG_CLOSE_DIFF)
                         },
                     )
                     .size(px(22.))
@@ -3599,7 +3481,7 @@ impl DesktopView {
         let mut items = vec![
             menu_item(
                 "diff-compare-local",
-                tr("与本地比较", "Compare with Local"),
+                tr!(COMMON_COMPARE_LOCAL),
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -3609,7 +3491,7 @@ impl DesktopView {
             ),
             menu_item(
                 "diff-file-history",
-                tr("历史 / Blame", "History / Blame"),
+                tr!(LOG_HISTORY_BLAME),
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -3627,10 +3509,7 @@ impl DesktopView {
         {
             items.push(menu_item(
                 "diff-full-context",
-                super::checked_option(
-                    self.workspace.diff_full_context,
-                    tr("显示完整代码", "Show full file"),
-                ),
+                super::checked_option(self.workspace.diff_full_context, tr!(COMMON_SHOW_FULL_FILE)),
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -3728,18 +3607,12 @@ fn commit_time_toggle(current: CommitTimeFormat) -> (Icon, &'static str, CommitT
     match current {
         Relative => (
             Icon::HistoryClock,
-            tr(
-                "当前为相对时间，点击切换为固定时间",
-                "Showing relative time. Switch to absolute time.",
-            ),
+            tr!(LOG_SHOWING_RELATIVE_TIME_SWITCH_ABSOLUTE_TIME),
             Absolute,
         ),
         Absolute => (
             Icon::Calendar,
-            tr(
-                "当前为固定时间，点击切换为相对时间",
-                "Showing absolute time. Switch to relative time.",
-            ),
+            tr!(LOG_SHOWING_ABSOLUTE_TIME_SWITCH_RELATIVE_TIME),
             Relative,
         ),
     }
@@ -3989,20 +3862,15 @@ fn ref_pill_compact(reference: &CommitRef) -> Div {
     }
 }
 
-fn containing_refs_summary(branches: usize, tags: usize, zh: bool) -> String {
-    if zh {
-        return match (branches, tags) {
-            (b, 0) => format!("所属分支 ({b})"),
-            (0, t) => format!("所属标签 ({t})"),
-            (b, t) => format!("所属分支 ({b}) · 标签 ({t})"),
-        };
-    }
-    let branch_unit = if branches == 1 { "branch" } else { "branches" };
-    let tag_unit = if tags == 1 { "tag" } else { "tags" };
+fn containing_refs_summary(branches: usize, tags: usize, locale: githalo::i18n::Locale) -> String {
     match (branches, tags) {
-        (b, 0) => format!("In {b} {branch_unit}"),
-        (0, t) => format!("In {t} {tag_unit}"),
-        (b, t) => format!("In {b} {branch_unit} · {t} {tag_unit}"),
+        (_, 0) => tr_format!(in locale, LogBranches, branches),
+        (0, _) => tr_format!(in locale, LogTags, tags),
+        _ => {
+            let first = tr_format!(in locale, LogBranches, branches);
+            let second = tr_format!(in locale, LogTagsTagsTags, tags);
+            format!("{first} · {second}")
+        }
     }
 }
 
@@ -4099,7 +3967,7 @@ fn wrap_containing_refs(badge_widths: &[Pixels], width: Pixels) -> Vec<Range<usi
 
 fn subject(commit: &Commit) -> &str {
     if commit.subject.is_empty() {
-        "（无提交说明）"
+        tr!(COMMIT_EMPTY_MESSAGE_CHERRY_PICK_DIALOG)
     } else {
         &commit.subject
     }
@@ -6488,62 +6356,59 @@ impl SplitDiffRow {
                         .unwrap_or_else(|| text.clone());
                     let target_line = meta.and_then(|m| m.omitted_target_line);
                     let display = if hint.is_empty() {
-                        SharedString::from(tr("· 文件起始", "· Start of file"))
+                        SharedString::from(tr!(LOG_START_FILE))
                     } else {
                         hint
                     };
                     let t = theme();
-                    let pill_el: AnyElement =
-                        if let (Some(line), Some(cb)) = (target_line, on_expand_omitted.cloned()) {
-                            div()
-                                .id(("omitted-expand", order))
-                                .role(Role::Button)
-                                .tab_index(0)
-                                .cursor_pointer()
-                                .tooltip(tooltip(
-                                    tr(
-                                        "点击全屏查看完整文件对比",
-                                        "Click to view full file comparison in fullscreen",
-                                    )
-                                    .to_owned(),
-                                ))
-                                .flex_shrink_0()
-                                .max_w(px(460.))
-                                .overflow_hidden()
-                                .px(px(8.))
-                                .rounded(px(999.))
-                                .bg(rgb(t.card))
-                                .border_1()
-                                .border_color(rgb(t.border_strong))
-                                .text_size(px(10.5))
-                                .text_color(rgb(t.muted))
-                                .flex()
-                                .items_center()
-                                .gap(px(5.))
-                                .hover(move |s| {
-                                    s.bg(rgb(t.brand_bg))
-                                        .border_color(rgb(t.brand_border))
-                                        .text_color(rgb(t.brand_text))
-                                })
-                                .child(icon_sized(Icon::Maximize, t.brand_text, 10.5))
-                                .child(elide(display))
-                                .on_click(move |_, window, cx| cb(line, window, cx))
-                                .into_any_element()
-                        } else {
-                            div()
-                                .flex_shrink_0()
-                                .max_w(px(420.))
-                                .overflow_hidden()
-                                .px(px(8.))
-                                .rounded(px(999.))
-                                .bg(rgb(t.card))
-                                .border_1()
-                                .border_color(rgb(t.border))
-                                .text_size(px(10.5))
-                                .text_color(rgb(t.muted))
-                                .child(elide(display))
-                                .into_any_element()
-                        };
+                    let pill_el: AnyElement = if let (Some(line), Some(cb)) =
+                        (target_line, on_expand_omitted.cloned())
+                    {
+                        div()
+                            .id(("omitted-expand", order))
+                            .role(Role::Button)
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .tooltip(tooltip(
+                                tr!(COMMON_CLICK_VIEW_FULL_FILE_COMPARISON_FULLSCREEN).to_owned(),
+                            ))
+                            .flex_shrink_0()
+                            .max_w(px(460.))
+                            .overflow_hidden()
+                            .px(px(8.))
+                            .rounded(px(999.))
+                            .bg(rgb(t.card))
+                            .border_1()
+                            .border_color(rgb(t.border_strong))
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.muted))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .hover(move |s| {
+                                s.bg(rgb(t.brand_bg))
+                                    .border_color(rgb(t.brand_border))
+                                    .text_color(rgb(t.brand_text))
+                            })
+                            .child(icon_sized(Icon::Maximize, t.brand_text, 10.5))
+                            .child(elide(display))
+                            .on_click(move |_, window, cx| cb(line, window, cx))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(420.))
+                            .overflow_hidden()
+                            .px(px(8.))
+                            .rounded(px(999.))
+                            .bg(rgb(t.card))
+                            .border_1()
+                            .border_color(rgb(t.border))
+                            .text_size(px(10.5))
+                            .text_color(rgb(t.muted))
+                            .child(elide(display))
+                            .into_any_element()
+                    };
                     return div()
                         .flex()
                         .items_center()
@@ -7752,15 +7617,11 @@ impl DiffLine {
                         .items_center()
                         .gap(px(4.))
                         .tooltip(tooltip(
-                            tr(
-                                "点击全屏查看完整文件对比",
-                                "Click to view full file comparison in fullscreen",
-                            )
-                            .to_owned(),
+                            tr!(COMMON_CLICK_VIEW_FULL_FILE_COMPARISON_FULLSCREEN).to_owned(),
                         ))
                         .hover(move |s| s.bg(rgb(t.brand_bg)).border_color(rgb(t.brand_border)))
                         .child(icon_sized(Icon::Maximize, t.brand_text, 10.))
-                        .child(tr("全屏全文", "Full File"))
+                        .child(tr!(COMMON_FULL_FILE))
                         .on_click(move |_, window, cx| cb(target_line, window, cx)),
                 )
             })
@@ -8503,13 +8364,7 @@ fn compute_split_diff_meta(
                         String::new()
                     } else if omitted > 0 {
                         meta[idx].omitted_target_line = Some(new_start);
-                        let base = if is_zh() {
-                            format!("⋮  省略 {omitted} 行未变更上下文")
-                        } else if omitted == 1 {
-                            "⋮  1 unchanged line omitted".to_owned()
-                        } else {
-                            format!("⋮  {omitted} unchanged lines omitted")
-                        };
+                        let base = tr_format!(LogUnchangedLinesOmitted, omitted);
                         match context {
                             Some(ctx) => format!("{base}  ·  {ctx}"),
                             None => base,
@@ -8907,10 +8762,13 @@ mod tests {
             (303, 1, "In 303 branches · 1 tag"),
             (2, 2, "In 2 branches · 2 tags"),
         ] {
-            assert_eq!(containing_refs_summary(branches, tags, false), expected);
+            assert_eq!(
+                containing_refs_summary(branches, tags, githalo::i18n::Locale::EnUs),
+                expected
+            );
         }
         assert_eq!(
-            containing_refs_summary(1, 1, true),
+            containing_refs_summary(1, 1, githalo::i18n::Locale::ZhCn),
             "所属分支 (1) · 标签 (1)"
         );
     }

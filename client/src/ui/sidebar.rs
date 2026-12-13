@@ -1,5 +1,8 @@
 mod group_status;
 
+use githalo::i18n::is_zh;
+use githalo::tr;
+use githalo::tr_format;
 use group_status::{BadgeKind, Detail, GroupSummary, Inspection};
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -7,9 +10,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use githalo::i18n::{is_zh, tr};
 use githalo::workspace::{
-    Action, DailyAction, FileGitStatus, GroupId, GroupView, Panel, RepoRow, format_fetch_time,
+    Action, ComparisonIssue, DailyAction, FileGitStatus, GroupId, GroupView, Panel, RepoRow,
+    format_fetch_time,
 };
 use githalo::worktree::WorktreeId;
 use gpui::{
@@ -295,13 +298,11 @@ fn repo_is_actionable(repo: &RepoRow) -> bool {
 }
 
 fn repo_has_blocking_issue(repo: &RepoRow) -> bool {
-    let Some(issue) = repo.issue.as_deref() else {
-        return false;
-    };
-    !matches!(
-        issue,
-        "未设置上游" | "分离 HEAD" | "尚无提交" | "No upstream" | "Detached HEAD" | "No commits"
-    )
+    repo.issue.is_some()
+        && !matches!(
+            repo.comparison_issue(),
+            Some(ComparisonIssue::NoUpstream | ComparisonIssue::Detached | ComparisonIssue::Unborn)
+        )
 }
 
 fn repo_matches_tokens(repo: &RepoRow, tokens: &[String]) -> bool {
@@ -1120,78 +1121,51 @@ impl DesktopView {
         let repos_tip = (counts.actionable_repos > 0).then(|| {
             let mut segments = Vec::new();
             if counts.diverged_repos > 0 {
-                segments.push(if is_zh() {
-                    format!("{} 个仓库待同步", counts.diverged_repos)
-                } else {
-                    format!("{} to sync", counts.diverged_repos)
-                });
+                segments.push(tr_format!(
+                    SidebarSync,
+                    diverged_repos = counts.diverged_repos
+                ));
             }
             if counts.dirty_repos > 0 {
-                segments.push(if is_zh() {
-                    format!("{} 个有本地改动", counts.dirty_repos)
-                } else {
-                    format!("{} with local changes", counts.dirty_repos)
-                });
+                segments.push(tr_format!(
+                    SidebarLocalChanges,
+                    dirty_repos = counts.dirty_repos
+                ));
             }
-            if is_zh() {
-                format!("仓库状态：{}", segments.join(" · "))
-            } else {
-                format!("Repositories: {}", segments.join(" · "))
-            }
+            tr_format!(SidebarRepositories, value = segments.join(" · "))
         });
         let commit_tip = (counts.commit_files > 0).then(|| {
-            let mut text = if is_zh() {
-                format!(
-                    "{} 个待提交变更（{} 已暂存 · {} 未暂存）",
-                    counts.commit_files, counts.commit_staged, counts.commit_unstaged
-                )
-            } else {
-                format!(
-                    "{} pending change(s) ({} staged · {} unstaged)",
-                    counts.commit_files, counts.commit_staged, counts.commit_unstaged
-                )
-            };
+            let mut text = tr_format!(
+                SidebarPendingChangeStagedUnstaged,
+                commit_files = counts.commit_files,
+                commit_staged = counts.commit_staged,
+                commit_unstaged = counts.commit_unstaged
+            );
             if counts.commit_conflicts {
-                text.push_str(tr(" · 含未解决冲突", " · unresolved conflicts"));
+                text.push_str(tr!(SIDEBAR_UNRESOLVED_CONFLICTS));
             }
             text
         });
         let worktree_tip = (counts.worktree_linked > 0).then(|| {
-            if is_zh() {
-                if counts.worktree_prunable > 0 {
-                    format!(
-                        "当前仓库有 {} 个关联工作树（{} 条已失效待清理）",
-                        counts.worktree_linked, counts.worktree_prunable
-                    )
-                } else {
-                    format!("当前仓库有 {} 个关联工作树", counts.worktree_linked)
-                }
-            } else if counts.worktree_prunable > 0 {
-                format!(
-                    "{} linked worktree(s) ({} stale prunable)",
-                    counts.worktree_linked, counts.worktree_prunable
+            if counts.worktree_prunable > 0 {
+                tr_format!(
+                    SidebarLinkedWorktreesStaleReadyPrune,
+                    worktree_linked = counts.worktree_linked,
+                    worktree_prunable = counts.worktree_prunable
                 )
-            } else if counts.worktree_linked == 1 {
-                "1 linked worktree in this repository".to_owned()
             } else {
-                format!(
-                    "{} linked worktrees in this repository",
-                    counts.worktree_linked
+                tr_format!(
+                    SidebarLinkedWorktreesRepository,
+                    worktree_linked = counts.worktree_linked
                 )
             }
         });
         let stash_tip = (stash_total > 0).then(|| {
-            if is_zh() {
-                format!(
-                    "Stash {} 条 · Shelf {} 组",
-                    counts.stash_entries, counts.shelf_entries
-                )
-            } else {
-                format!(
-                    "{} stash(es) · {} shelf(ves)",
-                    counts.stash_entries, counts.shelf_entries
-                )
-            }
+            tr_format!(
+                SidebarStashShelfCounts,
+                stash_entries = counts.stash_entries,
+                shelf_entries = counts.shelf_entries
+            )
         });
 
         let t = theme();
@@ -1323,7 +1297,7 @@ impl DesktopView {
                                 .items_center()
                                 .child(seg_tab(
                                     "repositories-tab",
-                                    tr("仓库", "Repos"),
+                                    tr!(SIDEBAR_REPOS),
                                     Panel::Repositories,
                                     counts.actionable_repos,
                                     repos_badge_style,
@@ -1404,30 +1378,19 @@ impl DesktopView {
 
         let summary_label: Option<AnyElement> = (total_repos > 0).then(|| {
             let actionable = cache.actionable_repos;
-            let label = match (is_zh(), filtering) {
-                (true, true) => format!("匹配 {matched_repo_count} / {total_repos}"),
-                (false, true) => format!("{matched_repo_count} of {total_repos} matched"),
-                (true, false) => format!("待处理 {actionable} · 共 {total_repos} 仓"),
-                (false, false) => format!("{actionable} pending · {total_repos} total"),
+            let label = match filtering {
+                true => tr_format!(SidebarMatched, matched_repo_count, total_repos),
+                false => tr_format!(SidebarPendingTotal, actionable, total_repos),
             };
             let tip = if nested_repos > 0 {
-                if is_zh() {
-                    format!("共 {top_level_repos} 个仓库 · 含 {nested_repos} 个子仓库")
-                } else {
-                    format!("{top_level_repos} repositories · {nested_repos} sub-repos")
-                }
-            } else if is_zh() {
-                format!("共 {top_level_repos} 个仓库")
+                tr_format!(SidebarRepositoriesSubRepos, top_level_repos, nested_repos)
             } else {
-                format!("{top_level_repos} repositories")
+                tr_format!(SidebarRepositoriesTopLevelRepos, top_level_repos)
             };
             let tip = format!(
                 "{} · {}",
                 tip,
-                tr(
-                    "待处理按有本地改动或提交差异的仓库去重统计",
-                    "Pending counts each repository with local changes or commit differences once",
-                )
+                tr!(SIDEBAR_PENDING_COUNTS_EACH_REPOSITORY_LOCAL_CHANGES_OR)
             );
             div()
                 .id("repo-summary-label")
@@ -1460,10 +1423,7 @@ impl DesktopView {
                 icon_button(
                     "add",
                     Icon::Add,
-                    tr(
-                        "添加本地仓库 / Clone / Init / 新建分组",
-                        "Add Local Repo / Clone / Init / New Group",
-                    ),
+                    tr!(SIDEBAR_ADD_LOCAL_REPO_CLONE_INIT_NEW_GROUP),
                 )
                 .size(rems(1.5))
                 .on_click(cx.listener(
@@ -1473,20 +1433,16 @@ impl DesktopView {
                 )),
             )
             .child(
-                icon_button(
-                    "reload",
-                    Icon::Reload,
-                    tr("重读本地状态", "Reload local status"),
-                )
-                .size(rems(1.5))
-                .on_click(cx.listener(|view, _, _, cx| view.dispatch(Action::Reload, cx))),
+                icon_button("reload", Icon::Reload, tr!(SIDEBAR_RELOAD_LOCAL_STATUS))
+                    .size(rems(1.5))
+                    .on_click(cx.listener(|view, _, _, cx| view.dispatch(Action::Reload, cx))),
             )
             .when(!drawer_shown && !self.show_branches_panel, |bar| {
                 bar.child(
                     icon_button(
                         "reopen-branches-drawer",
                         Icon::Branch,
-                        tr("展开底部分支与标签抽屉", "Show Branches & Tags Drawer"),
+                        tr!(SIDEBAR_SHOW_BRANCHES_TAGS_DRAWER),
                     )
                     .size(rems(1.5))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1524,32 +1480,16 @@ impl DesktopView {
         let show_filter_dots = f32::from(width) >= 240. * scale;
         let filter_bar = (total_repos > 0).then(|| {
             let dirty_tip = if dirty_repos > 0 {
-                if is_zh() {
-                    format!("仅显示工作区有未提交改动的仓库（{dirty_repos} 个）")
-                } else {
-                    format!("Show repositories with local changes ({dirty_repos})")
-                }
+                tr_format!(SidebarShowRepositoriesLocalChanges, dirty_repos)
             } else {
-                tr(
-                    "筛选工作区有未提交改动的仓库",
-                    "Filter repositories with local changes",
-                )
-                .to_owned()
+                tr!(SIDEBAR_FILTER_REPOSITORIES_LOCAL_CHANGES).to_owned()
             };
             let diverged_tip = if diverged_repos > 0 {
-                if is_zh() {
-                    format!("仅显示待推送或待拉取的仓库（{diverged_repos} 个）")
-                } else {
-                    format!("Show repositories to push or pull ({diverged_repos})")
-                }
+                tr_format!(SidebarShowRepositoriesPushOrPull, diverged_repos)
             } else {
-                tr(
-                    "筛选待推送或待拉取的仓库",
-                    "Filter repositories to push or pull",
-                )
-                .to_owned()
+                tr!(SIDEBAR_FILTER_REPOSITORIES_PUSH_OR_PULL).to_owned()
             };
-            let all_tip = tr("显示全部仓库与分组", "Show all repositories").to_owned();
+            let all_tip = tr!(SIDEBAR_SHOW_ALL_REPOSITORIES).to_owned();
 
             let (dirty_active_bg, dirty_active_border, dirty_fg) = if dirty_has_conflicts {
                 (theme().danger_bg, theme().danger_border, theme().error)
@@ -1667,7 +1607,7 @@ impl DesktopView {
                     .child(seg_item(
                         "repo-filter-all",
                         RepoFilterMode::All,
-                        tr("全部", "All"),
+                        tr!(SIDEBAR_ALL),
                         0,
                         None,
                         (theme().select_soft, theme().border_strong, theme().text),
@@ -1676,7 +1616,7 @@ impl DesktopView {
                     .child(seg_item(
                         "repo-filter-dirty",
                         RepoFilterMode::Dirty,
-                        tr("有改动", "Changes"),
+                        tr!(SIDEBAR_CHANGES),
                         dirty_repos,
                         Some(dirty_fg),
                         (dirty_active_bg, dirty_active_border, dirty_fg),
@@ -1685,7 +1625,7 @@ impl DesktopView {
                     .child(seg_item(
                         "repo-filter-diverged",
                         RepoFilterMode::Diverged,
-                        tr("待同步", "Sync"),
+                        tr!(SIDEBAR_SYNC_SIDEBAR),
                         diverged_repos,
                         Some(theme().brand),
                         (theme().brand_bg, theme().brand_border, theme().brand_text),
@@ -1700,7 +1640,7 @@ impl DesktopView {
         let board = div()
             .id("repository-board")
             .role(Role::Tree)
-            .aria_label(tr("仓库分组", "Repository Groups"))
+            .aria_label(tr!(SIDEBAR_REPOSITORY_GROUPS))
             .flex()
             .flex_col()
             .flex_1()
@@ -1741,23 +1681,14 @@ impl DesktopView {
             .when(filtered_empty, |list| {
                 let title = if filter_mode == RepoFilterMode::Dirty && !has_query {
                     if self.workspace.is_background_dirty_scanning() {
-                        tr(
-                            "正在检查仓库及折叠子仓改动…",
-                            "Checking repositories and sub-repos for local changes…",
-                        )
+                        tr!(SIDEBAR_CHECKING_REPOSITORIES_SUB_REPOS_LOCAL_CHANGES_ACTION)
                     } else {
-                        tr("所有仓库均无未提交改动", "No uncommitted local changes")
+                        tr!(SIDEBAR_NO_UNCOMMITTED_LOCAL_CHANGES)
                     }
                 } else if filter_mode == RepoFilterMode::Diverged && !has_query {
-                    tr(
-                        "当前没有待推送或待拉取的仓库",
-                        "No repositories to push or pull",
-                    )
+                    tr!(SIDEBAR_NO_REPOSITORIES_PUSH_OR_PULL)
                 } else {
-                    tr(
-                        "没有匹配当前筛选条件的仓库或子仓库",
-                        "No repositories or sub-repos match the current filter",
-                    )
+                    tr!(SIDEBAR_NO_REPOSITORIES_OR_SUB_REPOS_MATCH_CURRENT_FILTER)
                 };
                 list.child(
                     div()
@@ -1778,7 +1709,7 @@ impl DesktopView {
                                 div().pt(px(2.)).child(
                                     text_button(
                                         "reset-repo-filter",
-                                        tr("清除筛选", "Clear Filter"),
+                                        tr!(SIDEBAR_CLEAR_FILTER),
                                         false,
                                     )
                                     .on_click(cx.listener(
@@ -1801,9 +1732,9 @@ impl DesktopView {
                         .px(px(7.))
                         .text_color(rgb(theme().subtle))
                         .child(if self.workspace.message.is_some() {
-                            tr("无法读取仓库列表", "Failed to load repositories")
+                            tr!(SIDEBAR_FAILED_LOAD_REPOSITORIES)
                         } else {
-                            tr("正在读取仓库列表…", "Loading repositories…")
+                            tr!(SIDEBAR_LOADING_REPOSITORIES_ACTION)
                         }),
                 )
             })
@@ -1818,14 +1749,15 @@ impl DesktopView {
                             .gap(px(8.))
                             .py(px(14.))
                             .px(px(7.))
-                            .child(div().text_color(rgb(theme().subtle)).child(tr(
-                                "还没有添加仓库，可点击下方按钮或直接拖入本地文件夹",
-                                "No repositories yet — click below or drag folders here",
-                            )))
+                            .child(
+                                div()
+                                    .text_color(rgb(theme().subtle))
+                                    .child(tr!(SIDEBAR_NO_REPOSITORIES_YET_CLICK_BELOW_OR_DRAG)),
+                            )
                             .child(
                                 text_button(
                                     "add-first-worktree",
-                                    tr("添加本地仓库…", "Add Local Repository…"),
+                                    tr!(COMMON_ADD_LOCAL_REPOSITORY_ACTION),
                                     true,
                                 )
                                 .on_click(cx.listener(
@@ -1845,45 +1777,27 @@ impl DesktopView {
                 (progress.completed as f32 / progress.total as f32).clamp(0.0, 1.0)
             };
             let title = if progress.cancelling {
-                if is_zh() {
-                    format!("正在取消「{}」…", progress.label)
-                } else {
-                    format!("Cancelling “{}”…", progress.label)
-                }
-            } else if is_zh() {
-                format!("正在刷新「{}」", progress.label)
+                tr_format!(SidebarCancellingAction, label = progress.label)
             } else {
-                format!("Fetching “{}”", progress.label)
+                tr_format!(SidebarFetching, label = progress.label)
             };
             let counter = format!("{}/{}", progress.completed, progress.total);
-            let fail_badge = (progress.failed > 0).then(|| {
-                if is_zh() {
-                    format!("{} 失败", progress.failed)
-                } else {
-                    format!("{} failed", progress.failed)
-                }
-            });
+            let fail_badge =
+                (progress.failed > 0).then(|| tr_format!(SidebarFailed, failed = progress.failed));
             let tip = if progress.skipped > 0 {
-                if is_zh() {
-                    format!(
-                        "正在批量刷新「{}」：已完成 {}/{}，已自动跳过 {} 个无上游/分离 HEAD 仓库",
-                        progress.label, progress.completed, progress.total, progress.skipped
-                    )
-                } else {
-                    format!(
-                        "Fetching “{}”: {}/{} done ({} detached/no-upstream repos skipped)",
-                        progress.label, progress.completed, progress.total, progress.skipped
-                    )
-                }
-            } else if is_zh() {
-                format!(
-                    "正在批量刷新「{}」：已完成 {}/{}",
-                    progress.label, progress.completed, progress.total
+                tr_format!(
+                    SidebarFetchingDoneDetachedNoUpstreamReposSkipped,
+                    label = progress.label,
+                    completed = progress.completed,
+                    total = progress.total,
+                    skipped = progress.skipped
                 )
             } else {
-                format!(
-                    "Fetching “{}”: {}/{} completed",
-                    progress.label, progress.completed, progress.total
+                tr_format!(
+                    SidebarFetchingCompleted,
+                    label = progress.label,
+                    completed = progress.completed,
+                    total = progress.total
                 )
             };
             let (bg, border, accent) = if progress.cancelling {
@@ -1983,9 +1897,9 @@ impl DesktopView {
                                     ))
                                 })
                                 .child(if cancel_disabled {
-                                    tr("取消中", "Stopping")
+                                    tr!(SIDEBAR_STOPPING)
                                 } else {
-                                    tr("取消", "Cancel")
+                                    tr!(COMMON_CANCEL)
                                 }),
                         ),
                 )
@@ -2127,7 +2041,7 @@ impl DesktopView {
                             .border_color(rgb(theme().border))
                             .text_size(px(11.))
                             .text_color(rgb(theme().subtle))
-                            .child(tr("正在扫描子仓库…", "Scanning nested repositories…")),
+                            .child(tr!(SIDEBAR_SCANNING_NESTED_REPOSITORIES_ACTION)),
                     ),
                 )
                 .id((
@@ -2195,7 +2109,7 @@ impl DesktopView {
                     .bg(rgb(theme().brand)),
             )
             .child(
-                elide(tr("正在检查折叠子仓…", "Checking collapsed sub-repos…"))
+                elide(tr!(SIDEBAR_CHECKING_COLLAPSED_SUB_REPOS_ACTION))
                     .flex_1()
                     .text_size(rems(0.67))
                     .text_color(rgb(theme().subtle)),
@@ -2219,26 +2133,21 @@ impl DesktopView {
     ) -> AnyElement {
         let group_key = id.map_or(0, |id| id.get() as usize);
         let group_title = if id.is_none() {
-            tr("未分组", "Ungrouped").to_owned()
+            tr!(UNGROUPED).to_owned()
         } else {
             group.name.clone()
         };
         let changed = badges.count(BadgeKind::Sync);
         let uncertain = badges.count(BadgeKind::Issue);
         let mut summary = if filtering {
-            if is_zh() {
-                format!(
-                    "筛选命中 {visible_member_count}/{total_member_count} 个仓库 · {changed} 个有差异"
-                )
-            } else {
-                format!(
-                    "{visible_member_count}/{total_member_count} matched repos · {changed} diverged"
-                )
-            }
-        } else if is_zh() {
-            format!("{visible_member_count} 个仓库 · {changed} 个有差异")
+            tr_format!(
+                SidebarMatchedReposDiverged,
+                visible_member_count,
+                total_member_count,
+                changed
+            )
         } else {
-            format!("{visible_member_count} repos · {changed} diverged")
+            tr_format!(SidebarReposDiverged, visible_member_count, changed)
         };
         if uncertain > 0 {
             summary.push_str(" · ");
@@ -2381,7 +2290,7 @@ impl DesktopView {
                             icon_button(
                                 ("refresh-group", group_key),
                                 Icon::Refresh,
-                                tr("刷新整组", "Fetch group"),
+                                tr!(SIDEBAR_FETCH_GROUP),
                             )
                             .size(rems(1.5))
                             .on_click(window.listener_for(
@@ -2397,7 +2306,7 @@ impl DesktopView {
                         icon_button(
                             ("group-options", group_key),
                             Icon::More,
-                            tr("分组操作", "Group actions"),
+                            tr!(SIDEBAR_GROUP_ACTIONS),
                         )
                         .size(rems(1.5))
                         .on_click(window.listener_for(
@@ -2420,11 +2329,7 @@ impl DesktopView {
         entity: &gpui::Entity<Self>,
         window: &mut Window,
     ) -> AnyElement {
-        let banner_label = if is_zh() {
-            format!("发现 {count} 个子仓库")
-        } else {
-            format!("{count} nested repos found")
-        };
+        let banner_label = tr_format!(SidebarNestedReposFound, count);
         let parent_key = scoped_repo_element_key(group, parent_id, false);
         let metrics = sidebar_tree_metrics(f32::from(window.rem_size()));
         let banner_card = div()
@@ -2440,25 +2345,23 @@ impl DesktopView {
             .items_center()
             .gap(px(6.))
             .min_w_0()
-            .on_hover(window.listener_for(entity, move |view, hovered: &bool, _, cx| {
-                let tip = hovered.then(|| {
-                    let name = view
-                        .workspace
-                        .repo(parent_id)
-                        .map(|r| r.name.as_str())
-                        .unwrap_or_default();
-                    if is_zh() {
-                        format!(
-                            "在 {name} 子目录下检测到 {count} 个 Git 仓库，点击“纳管”可选择性挂载或建组"
+            .on_hover(
+                window.listener_for(entity, move |view, hovered: &bool, _, cx| {
+                    let tip = hovered.then(|| {
+                        let name = view
+                            .workspace
+                            .repo(parent_id)
+                            .map(|r| r.name.as_str())
+                            .unwrap_or_default();
+                        tr_format!(
+                            SidebarDetectedGitRepositoriesUnderClickAdoptManageThem,
+                            name,
+                            count
                         )
-                    } else {
-                        format!(
-                            "Detected {count} Git repositories under {name}. Click Adopt to manage them."
-                        )
-                    }
-                });
-                view.set_hovered_hint(tip, cx);
-            }))
+                    });
+                    view.set_hovered_hint(tip, cx);
+                }),
+            )
             .child(
                 div()
                     .size(px(5.5))
@@ -2491,7 +2394,7 @@ impl DesktopView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().primary_text))
                     .hover(|s| s.bg(rgb(theme().primary_hover)))
-                    .child(tr("纳管…", "Adopt…"))
+                    .child(tr!(SIDEBAR_ADOPT_ACTION))
                     .on_click(window.listener_for(entity, move |view, _, window, cx| {
                         cx.stop_propagation();
                         view.open_adopt_nested_dialog(parent_id, window, cx);
@@ -2501,7 +2404,7 @@ impl DesktopView {
                 div()
                     .id(("nested-dismiss-btn", parent_key))
                     .role(Role::Button)
-                    .aria_label(tr("忽略子仓库提示", "Dismiss nested repos"))
+                    .aria_label(tr!(SIDEBAR_DISMISS_NESTED_REPOS))
                     .tab_index(0)
                     .flex_shrink_0()
                     .size(px(18.))
@@ -2510,7 +2413,7 @@ impl DesktopView {
                     .items_center()
                     .justify_center()
                     .hover(|s| s.bg(rgb(theme().hover)))
-                    .tooltip(tooltip(tr("忽略本次发现", "Ignore these").to_owned()))
+                    .tooltip(tooltip(tr!(SIDEBAR_IGNORE_THESE).to_owned()))
                     .child(icon(Icon::Close, theme().subtle))
                     .on_click(window.listener_for(entity, move |view, _, _, cx| {
                         cx.stop_propagation();
@@ -2575,15 +2478,13 @@ impl DesktopView {
             .min(total_children);
         let controls = if remaining > 0 {
             let expand_label = if remaining <= NESTED_EXPAND_STEP {
-                if is_zh() {
-                    format!("展开剩余 {remaining} 个子仓库")
-                } else {
-                    format!("Show {remaining} more sub-repos")
-                }
-            } else if is_zh() {
-                format!("展开更多 (+{NESTED_EXPAND_STEP} · 剩 {remaining})")
+                tr_format!(SidebarShowMoreSubRepos, remaining)
             } else {
-                format!("Show +{NESTED_EXPAND_STEP} more ({remaining} left)")
+                tr_format!(
+                    SidebarShowMoreLeft,
+                    nested_expand_step = NESTED_EXPAND_STEP,
+                    remaining
+                )
             };
             let mut bar = div()
                 .flex()
@@ -2609,31 +2510,28 @@ impl DesktopView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme().brand_text))
                         .hover(|s| s.bg(rgb(theme().hover)))
-                        .on_hover(window.listener_for(entity, move |view, hovered: &bool, _, cx| {
-                            let tip = hovered.then(|| {
-                                if is_zh() {
-                                    format!("共 {total_children} 个子仓库（待同步优先排前），点击继续展开")
-                                } else {
-                                    format!("{total_children} sub-repos total (diverged first); click to show more")
-                                }
-                            });
-                            view.set_hovered_hint(tip, cx);
-                        }))
+                        .on_hover(window.listener_for(
+                            entity,
+                            move |view, hovered: &bool, _, cx| {
+                                let tip = hovered.then(|| {
+                                    tr_format!(
+                                        SidebarSubReposTotalDivergedFirstClickShowMore,
+                                        total_children
+                                    )
+                                });
+                                view.set_hovered_hint(tip, cx);
+                            },
+                        ))
                         .on_click(window.listener_for(entity, move |view, _, _, cx| {
                             view.nested_visible_limits.insert(parent_id, step_target);
-                            view.nested_limits_version =
-                                view.nested_limits_version.wrapping_add(1);
+                            view.nested_limits_version = view.nested_limits_version.wrapping_add(1);
                             cx.notify();
                         }))
                         .child(icon(Icon::ChevronDown, theme().brand_text))
                         .child(elide(expand_label)),
                 );
             if remaining > NESTED_EXPAND_STEP {
-                let all_label = if is_zh() {
-                    format!("全部 ({total_children})")
-                } else {
-                    format!("All ({total_children})")
-                };
+                let all_label = tr_format!(SidebarAllTotalChildren, total_children);
                 bar = bar.child(
                     div()
                         .id(("nested-expand-all", parent_key))
@@ -2679,16 +2577,12 @@ impl DesktopView {
                             view.nested_limits_version = view.nested_limits_version.wrapping_add(1);
                             cx.notify();
                         }))
-                        .child(tr("收起", "Less")),
+                        .child(tr!(SIDEBAR_LESS)),
                 );
             }
             bar.into_any_element()
         } else {
-            let collapse_label = if is_zh() {
-                format!("收起至前 {default_limit} 个（共 {total_children} 个）")
-            } else {
-                format!("Show top {default_limit} only ({total_children} total)")
-            };
+            let collapse_label = tr_format!(SidebarShowTopOnlyTotal, default_limit, total_children);
             div()
                 .id(("nested-collapse-to-top", parent_key))
                 .role(Role::Button)
@@ -2869,15 +2763,10 @@ impl DesktopView {
                 // Pin dragged child to the top of custom order.
                 next_custom.insert(0, dragged_id.get());
                 if !dragged_actionable && sorted.iter().any(|r| repo_is_actionable(r)) {
-                    self.notice = Some(if is_zh() {
-                        format!(
-                            "已将「{dragged_name}」置顶至常用首位（有改动/待同步子仓仍自动前置）"
-                        )
-                    } else {
-                        format!(
-                            "Pinned '{dragged_name}' to top of custom order (modified/diverged repos stay first)"
-                        )
-                    });
+                    self.notice = Some(tr_format!(
+                        SidebarPinnedTopCustomOrderModifiedDivergedRepos,
+                        dragged_name
+                    ));
                 }
             }
             Some(target_id) => {
@@ -2889,15 +2778,10 @@ impl DesktopView {
                     // Dragged synced/clean child onto an actionable child: pin to top of custom clean tier
                     // so modified/diverged auto-front stays intact and user gets clear feedback.
                     next_custom.insert(0, dragged_id.get());
-                    self.notice = Some(if is_zh() {
-                        format!(
-                            "已将「{dragged_name}」置顶至常用首位（有改动/待同步子仓仍自动前置）"
-                        )
-                    } else {
-                        format!(
-                            "Pinned '{dragged_name}' to top of custom order (modified/diverged repos stay first)"
-                        )
-                    });
+                    self.notice = Some(tr_format!(
+                        SidebarPinnedTopCustomOrderModifiedDivergedRepos,
+                        dragged_name
+                    ));
                 } else {
                     // Snapshot every same-tier child currently ahead of `target_id` so the dragged
                     // child lands at the exact visual slot before `target_id`.
@@ -2961,7 +2845,7 @@ impl DesktopView {
         {
             self.repo_order_version = self.repo_order_version.wrapping_add(1);
             self.save_preferences();
-            self.notice = Some(tr("已恢复分组默认排序", "Restored default group order").to_owned());
+            self.notice = Some(tr!(SIDEBAR_RESTORED_DEFAULT_GROUP_ORDER).to_owned());
             cx.notify();
         }
     }
@@ -2974,13 +2858,7 @@ impl DesktopView {
         if self.nested_repo_order.remove(&parent_id.get()).is_some() {
             self.repo_order_version = self.repo_order_version.wrapping_add(1);
             self.save_preferences();
-            self.notice = Some(
-                tr(
-                    "已恢复子仓库默认排序",
-                    "Restored default nested repository order",
-                )
-                .to_owned(),
-            );
+            self.notice = Some(tr!(SIDEBAR_RESTORED_DEFAULT_NESTED_REPOSITORY_ORDER).to_owned());
             cx.notify();
         }
     }
@@ -3030,17 +2908,15 @@ impl DesktopView {
             match active.kind {
                 githalo::workspace::WriteKind::Pull => {
                     let text = match active.percent {
-                        Some(p) if is_zh() => format!("拉取 {p}%"),
-                        Some(p) => format!("Pull {p}%"),
-                        None => tr("拉取中…", "Pulling…").to_owned(),
+                        Some(p) => tr_format!(CommonPullP, p),
+                        None => tr!(COMMON_PULLING_ACTION).to_owned(),
                     };
                     Some((text, theme().accent_bg, theme().accent_border, theme().link))
                 }
                 githalo::workspace::WriteKind::Push => {
                     let text = match active.percent {
-                        Some(p) if is_zh() => format!("推送 {p}%"),
-                        Some(p) => format!("Push {p}%"),
-                        None => tr("推送中…", "Pushing…").to_owned(),
+                        Some(p) => tr_format!(CommonPushP, p),
+                        None => tr!(COMMON_PUSHING_ACTION).to_owned(),
                     };
                     Some((
                         text,
@@ -3050,7 +2926,7 @@ impl DesktopView {
                     ))
                 }
                 githalo::workspace::WriteKind::Commit => Some((
-                    tr("提交中…", "Committing…").to_owned(),
+                    tr!(SIDEBAR_COMMITTING_ACTION).to_owned(),
                     theme().brand_bg,
                     theme().brand_border,
                     theme().brand_text,
@@ -3059,7 +2935,7 @@ impl DesktopView {
             }
         } else if repo.fetching {
             Some((
-                tr("获取中…", "Fetching…").to_owned(),
+                tr!(COMMON_FETCHING_ACTION).to_owned(),
                 theme().brand_bg,
                 theme().brand_border,
                 theme().brand_text,
@@ -3070,7 +2946,7 @@ impl DesktopView {
         let status_label = if active_remote_pill.is_some() {
             None
         } else if repo.loading && !repo.has_status() {
-            Some(tr("正在读取状态…", "Loading status…").to_owned())
+            Some(tr!(SIDEBAR_LOADING_STATUS_ACTION).to_owned())
         } else {
             repo.issue.clone()
         };
@@ -3093,13 +2969,7 @@ impl DesktopView {
                     theme().remote_text,
                 )
             };
-            let tip = if is_zh() {
-                format!("关联 {wt_count} 个额外工作树 · 点击打开 Worktree 面板")
-            } else if wt_count == 1 {
-                "1 linked worktree · click to open Worktree panel".to_owned()
-            } else {
-                format!("{wt_count} linked worktrees · click to open Worktree panel")
-            };
+            let tip = tr_format!(SidebarLinkedWorktreesClickOpenWorktreePanel, wt_count);
             div()
                 .id(("repo-wt-pill", row_key))
                 .flex_shrink_0()
@@ -3146,32 +3016,17 @@ impl DesktopView {
             };
             let count_text = format_badge_count(changes.files);
             let badge_text = if changes.has_conflicts {
-                if is_zh() {
-                    format!("{count_text} 冲突")
-                } else {
-                    format!("{count_text}!")
-                }
-            } else if is_zh() {
-                format!("{count_text} 改")
+                tr_format!(SidebarCountText, count_text)
             } else {
-                format!("{count_text}M")
+                tr_format!(SidebarM, count_text)
             };
             let tip = if changes.has_conflicts {
-                if is_zh() {
-                    format!(
-                        "本地改动 {} 个文件（含冲突）· 点击查看 Commit",
-                        changes.files
-                    )
-                } else {
-                    format!(
-                        "{} local change(s) with conflicts · click to open Commit",
-                        changes.files
-                    )
-                }
-            } else if is_zh() {
-                format!("本地改动 {} 个文件 · 点击查看 Commit", changes.files)
+                tr_format!(
+                    SidebarLocalChangeConflictsClickOpenCommit,
+                    files = changes.files
+                )
             } else {
-                format!("{} local change(s) · click to open Commit", changes.files)
+                tr_format!(SidebarLocalChangeClickOpenCommit, files = changes.files)
             };
             div()
                 .id(("repo-dirty-pill", row_key))
@@ -3263,27 +3118,17 @@ impl DesktopView {
         let nested_summary = (nested_parent.is_none() && nested_total > 0).then(|| {
             let has_alert = nested_diverged > 0 || nested_dirty > 0;
             let badge_text = if nested_diverged > 0 && nested_dirty > 0 {
-                if is_zh() {
-                    format!("{nested_total} 子仓 · {nested_diverged}/{nested_dirty}")
-                } else {
-                    format!("{nested_total} sub · {nested_diverged}/{nested_dirty}")
-                }
+                tr_format!(SidebarSub, nested_total, nested_diverged, nested_dirty)
             } else if nested_diverged > 0 {
-                if is_zh() {
-                    format!("{nested_total} 子仓 · {nested_diverged}")
-                } else {
-                    format!("{nested_total} sub · {nested_diverged}")
-                }
+                tr_format!(
+                    SidebarSubNestedTotalNestedDiverged,
+                    nested_total,
+                    nested_diverged
+                )
             } else if nested_dirty > 0 {
-                if is_zh() {
-                    format!("{nested_total} 子仓 · {nested_dirty} 改")
-                } else {
-                    format!("{nested_total} sub · {nested_dirty} mod")
-                }
-            } else if is_zh() {
-                format!("{nested_total} 子仓")
+                tr_format!(SidebarSubMod, nested_total, nested_dirty)
             } else {
-                format!("{nested_total} sub")
+                tr_format!(SidebarSubNestedTotal, nested_total)
             };
             (
                 nested_expanded,
@@ -3302,7 +3147,7 @@ impl DesktopView {
         let more_btn = icon_button(
             ("repo-options", row_key),
             Icon::More,
-            tr("仓库操作", "Repository actions"),
+            tr!(SIDEBAR_REPOSITORY_ACTIONS),
         )
         .size(rems(1.25))
         .opacity(if selected { 1. } else { 0. })
@@ -3575,7 +3420,7 @@ impl DesktopView {
                 div()
                     .id(("toggle-nested", row_key))
                     .role(Role::Button)
-                    .aria_label(tr("展开或折叠子仓库", "Toggle nested repositories"))
+                    .aria_label(tr!(SIDEBAR_TOGGLE_NESTED_REPOSITORIES))
                     .tab_index(0)
                     .size(px(18.))
                     .flex_shrink_0()
@@ -3656,34 +3501,20 @@ impl DesktopView {
                                     let tip = hovered.then(|| {
                                         let mut segments = Vec::new();
                                         if nested_diverged > 0 {
-                                            segments.push(if is_zh() {
-                                                format!("{nested_diverged} 个待同步")
-                                            } else {
-                                                format!("{nested_diverged} diverged")
-                                            });
+                                            segments
+                                                .push(tr_format!(SidebarDiverged, nested_diverged));
                                         }
                                         if nested_dirty > 0 {
-                                            segments.push(if is_zh() {
-                                                format!("{nested_dirty} 个有本地改动")
-                                            } else {
-                                                format!("{nested_dirty} modified")
-                                            });
+                                            segments
+                                                .push(tr_format!(SidebarModified, nested_dirty));
                                         }
                                         if segments.is_empty() {
-                                            if is_zh() {
-                                                format!("{nested_total} 个子仓库 · 已同步")
-                                            } else {
-                                                format!("{nested_total} sub-repos · synced")
-                                            }
-                                        } else if is_zh() {
-                                            format!(
-                                                "{nested_total} 个子仓库 · {}",
-                                                segments.join(" · ")
-                                            )
+                                            tr_format!(SidebarSubReposSynced, nested_total)
                                         } else {
-                                            format!(
-                                                "{nested_total} sub-repos · {}",
-                                                segments.join(" · ")
+                                            tr_format!(
+                                                SidebarSubRepos,
+                                                nested_total,
+                                                value = segments.join(" · ")
                                             )
                                         }
                                     });
@@ -3714,25 +3545,13 @@ impl DesktopView {
         let filter_reason: Option<(String, u32, bool)> = if is_container_only {
             let text = match filter_mode {
                 RepoFilterMode::Dirty => {
-                    if is_zh() {
-                        format!("· 含 {filtered_child_matches} 个有改动子仓")
-                    } else {
-                        format!("· {filtered_child_matches} modified sub-repo(s)")
-                    }
+                    tr_format!(SidebarModifiedSubRepo, filtered_child_matches)
                 }
                 RepoFilterMode::Diverged => {
-                    if is_zh() {
-                        format!("· 含 {filtered_child_matches} 个待同步子仓")
-                    } else {
-                        format!("· {filtered_child_matches} sub-repo(s) to sync")
-                    }
+                    tr_format!(SidebarSubRepoSync, filtered_child_matches)
                 }
                 RepoFilterMode::All => {
-                    if is_zh() {
-                        format!("· 命中 {filtered_child_matches} 个子仓")
-                    } else {
-                        format!("· {filtered_child_matches} matching sub-repo(s)")
-                    }
+                    tr_format!(SidebarMatchingSubRepo, filtered_child_matches)
                 }
             };
             let fg = if filter_mode == RepoFilterMode::Dirty {
@@ -3744,15 +3563,9 @@ impl DesktopView {
         } else if filtering && filter_mode == RepoFilterMode::Dirty {
             repo.local_changes.filter(|c| c.files > 0).map(|changes| {
                 let text = if changes.has_conflicts {
-                    if is_zh() {
-                        format!("· {} 个文件改动（含冲突）", changes.files)
-                    } else {
-                        format!("· {} file(s) changed (conflicts)", changes.files)
-                    }
-                } else if is_zh() {
-                    format!("· {} 个文件改动", changes.files)
+                    tr_format!(SidebarFileChangedConflicts, files = changes.files)
                 } else {
-                    format!("· {} file(s) changed", changes.files)
+                    tr_format!(SidebarFileChanged, files = changes.files)
                 };
                 let fg = if changes.has_conflicts {
                     theme().error
@@ -3768,25 +3581,13 @@ impl DesktopView {
             repo.counts.map(|c| {
                 let text = match (c.behind > 0, c.ahead > 0) {
                     (true, true) => {
-                        if is_zh() {
-                            format!("· 待拉取 {} · 待推送 {}", c.behind, c.ahead)
-                        } else {
-                            format!("· {} pull · {} push", c.behind, c.ahead)
-                        }
+                        tr_format!(SidebarPullPush, behind = c.behind, ahead = c.ahead)
                     }
                     (true, false) => {
-                        if is_zh() {
-                            format!("· 待拉取 {}", c.behind)
-                        } else {
-                            format!("· {} to pull", c.behind)
-                        }
+                        tr_format!(SidebarPull, behind = c.behind)
                     }
                     (false, true) => {
-                        if is_zh() {
-                            format!("· 待推送 {}", c.ahead)
-                        } else {
-                            format!("· {} to push", c.ahead)
-                        }
+                        tr_format!(SidebarPush, ahead = c.ahead)
                     }
                     (false, false) => String::new(),
                 };
@@ -3883,7 +3684,7 @@ impl DesktopView {
             .children(repo.historical_at.filter(|_| repo.historical).map(|time| {
                 elide(format!(
                     "{} · {}",
-                    tr("历史计数", "Cached"),
+                    tr!(SIDEBAR_CACHED),
                     format_fetch_time(time)
                 ))
                 .ml(branch_indent)
@@ -3905,9 +3706,9 @@ impl DesktopView {
     fn repo_metadata(&self, repo: &RepoRow, cx: &mut Context<Self>) -> AnyElement {
         let time = repo.last_fetch.map(format_fetch_time).unwrap_or_else(|| {
             if repo.upstream_is_local {
-                tr("本地分支", "Local").into()
+                tr!(COMMON_LOCAL).into()
             } else if repo.counts.is_some() {
-                tr("时间未知", "Unknown").into()
+                tr!(SIDEBAR_UNKNOWN).into()
             } else {
                 "—".into()
             }
@@ -3929,7 +3730,7 @@ impl DesktopView {
                 .tab_index(0)
                 .text_color(rgb(theme().warning))
                 .hover(|s| s.underline())
-                .child(tr("未设置 (绑定…)", "Unset (Bind…)"))
+                .child(tr!(SIDEBAR_UNSET_BIND))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if let Some(snap) = view.active_branch_snapshot() {
                         let ref_os = OsString::from(format!("refs/heads/{branch_name}"));
@@ -3973,7 +3774,7 @@ impl DesktopView {
                     .gap(px(4.))
                     .min_w_0()
                     .flex_1()
-                    .child(div().flex_shrink_0().child(tr("上游", "Upstream")))
+                    .child(div().flex_shrink_0().child(tr!(COMMON_UPSTREAM)))
                     .child(upstream_view),
             )
             .child(
@@ -3982,7 +3783,7 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(tr("获取", "Fetched"))
+                    .child(tr!(SIDEBAR_FETCHED))
                     .child(div().text_color(rgb(theme().muted)).child(time)),
             )
             .into_any_element()
@@ -3994,10 +3795,7 @@ impl DesktopView {
             .selected
             .and_then(|id| self.workspace.repo(id))
         else {
-            return empty(tr(
-                "选择仓库后查看项目文件",
-                "Select a repository to browse project files",
-            ));
+            return empty(tr!(SIDEBAR_SELECT_REPOSITORY_BROWSE_PROJECT_FILES));
         };
         let query = self
             .file_viewer_ui
@@ -4042,10 +3840,7 @@ impl DesktopView {
         let tree = div()
             .id("project-tree")
             .role(Role::Tree)
-            .aria_label(tr(
-                "当前仓库的项目文件",
-                "Project files in current repository",
-            ))
+            .aria_label(tr!(SIDEBAR_PROJECT_FILES_CURRENT_REPOSITORY))
             .flex()
             .flex_col()
             .flex_1()
@@ -4228,7 +4023,7 @@ impl DesktopView {
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                     .child(
-                        icon_button("project-new-file", Icon::Add, tr("新建文件…", "New File…"))
+                        icon_button("project-new-file", Icon::Add, tr!(COMMON_NEW_FILE_ACTION))
                             .size(px(23.))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_project_entry_form(
@@ -4244,7 +4039,7 @@ impl DesktopView {
                         icon_button(
                             "project-reload-tree",
                             Icon::Reload,
-                            tr("刷新项目文件树", "Refresh project files"),
+                            tr!(SIDEBAR_REFRESH_PROJECT_FILES),
                         )
                         .size(px(23.))
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -4255,7 +4050,7 @@ impl DesktopView {
                         icon_button(
                             "project-collapse-all",
                             Icon::CollapseAll,
-                            tr("折叠全部目录", "Collapse all folders"),
+                            tr!(SIDEBAR_COLLAPSE_ALL_FOLDERS),
                         )
                         .size(px(23.))
                         .on_click(cx.listener(|view, _, _, cx| {
@@ -4299,7 +4094,7 @@ impl DesktopView {
                                 icon_button(
                                     "clear-project-filter",
                                     Icon::Close,
-                                    tr("清除文件筛选", "Clear file filter"),
+                                    tr!(SIDEBAR_CLEAR_FILE_FILTER),
                                 )
                                 .size(px(17.))
                                 .on_click(cx.listener(
@@ -4315,19 +4110,13 @@ impl DesktopView {
             )
             .child(if visible_empty {
                 empty(if self.workspace.tree_loading {
-                    tr("正在读取项目文件…", "Loading project files…")
+                    tr!(SIDEBAR_LOADING_PROJECT_FILES_ACTION)
                 } else if filtering {
-                    tr(
-                        "当前已展开目录中没有匹配的文件",
-                        "No matching files in expanded folders",
-                    )
+                    tr!(SIDEBAR_NO_MATCHING_FILES_EXPANDED_FOLDERS)
                 } else if self.workspace.message.is_some() {
-                    tr("项目文件不可用", "Project files unavailable")
+                    tr!(SIDEBAR_PROJECT_FILES_UNAVAILABLE)
                 } else {
-                    tr(
-                        "仓库中没有可显示的文件",
-                        "No files to display in repository",
-                    )
+                    tr!(SIDEBAR_NO_FILES_DISPLAY_REPOSITORY)
                 })
                 .into_any_element()
             } else {
@@ -4341,7 +4130,7 @@ impl DesktopView {
                             .px(px(10.))
                             .pb(px(6.))
                             .text_color(rgb(theme().subtle))
-                            .child(tr("正在读取目录…", "Loading directory…")),
+                            .child(tr!(SIDEBAR_LOADING_DIRECTORY_ACTION)),
                     )
                 },
             )
@@ -4464,15 +4253,9 @@ fn repo_hover_summary(repo: &RepoRow) -> String {
         && changes.files > 0
     {
         parts.push(if changes.has_conflicts {
-            if is_zh() {
-                format!("本地改动 {} 个文件（含冲突）", changes.files)
-            } else {
-                format!("{} local change(s) (conflicts)", changes.files)
-            }
-        } else if is_zh() {
-            format!("本地改动 {} 个文件", changes.files)
+            tr_format!(SidebarLocalChangeConflicts, files = changes.files)
         } else {
-            format!("{} local change(s)", changes.files)
+            tr_format!(SidebarLocalChange, files = changes.files)
         });
     }
     if let Some(counts) = repo.counts
@@ -4501,7 +4284,7 @@ fn repo_hover_summary(repo: &RepoRow) -> String {
 mod tests {
     use std::path::PathBuf;
 
-    use githalo::worktree::{SyncCounts, WorktreeId, WorktreeTarget};
+    use githalo::worktree::{SyncCounts, SyncStatus, WorktreeId, WorktreeTarget};
 
     use super::*;
 
@@ -4528,7 +4311,18 @@ mod tests {
 
     #[test]
     fn nested_children_prioritize_diverged_then_blocking_issue_then_alphabetical() {
-        let alpha_detached = fake_repo(1, "ab-test", "84af1777", None, Some("分离 HEAD"));
+        let mut alpha_detached = RepoRow::test_with_status(
+            WorktreeTarget {
+                id: WorktreeId::new(1).unwrap(),
+                root: "/work/projects/ab-test".into(),
+                path_revision: 1,
+            },
+            SyncStatus::DetachedHead {
+                head_oid: "84af1777".repeat(5),
+            },
+        );
+        // Sorting depends on the snapshot, even if the wording changes.
+        alpha_detached.issue = Some("HEAD is not on a branch".into());
         let beta_synced = fake_repo(
             2,
             "base-api",

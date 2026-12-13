@@ -1,3 +1,6 @@
+use githalo::i18n::LocalizedText;
+use githalo::tr;
+use githalo::tr_format;
 use std::cell::Cell;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -7,7 +10,7 @@ use std::time::Duration;
 
 use githalo::branch_ops::BranchSnapshot;
 use githalo::history_ops::RevertStatus;
-use githalo::i18n::{is_zh, tr};
+use githalo::i18n::{GROUP_NAME, GROUP_NAME_REQUIRED};
 use githalo::merge_ops::MergeStatus;
 use githalo::rebase_ops::RebaseStatus;
 use githalo::repo_admin::LinkedWorktreeInfo;
@@ -150,7 +153,7 @@ pub(super) enum Dialog {
     GroupName {
         group: Option<GroupId>,
         input: Entity<TextField>,
-        error: Option<SharedString>,
+        error: Option<LocalizedText>,
     },
     DeleteGroup {
         id: GroupId,
@@ -1259,10 +1262,10 @@ impl DesktopView {
             prompt: Some(
                 match operation {
                     PathOperation::Add(_) => {
-                        tr("选择本地仓库目录", "Select local repository directory")
+                        tr!(DIALOG_SELECT_LOCAL_REPOSITORY_DIRECTORY)
                     }
                     PathOperation::Repair(_) => {
-                        tr("选择新的仓库目录", "Select new repository directory")
+                        tr!(DIALOG_SELECT_NEW_REPOSITORY_DIRECTORY)
                     }
                 }
                 .into(),
@@ -1287,20 +1290,11 @@ impl DesktopView {
                     },
                     Ok(Ok(None)) => {}
                     Ok(Err(error)) => {
-                        view.notice = Some(if is_zh() {
-                            format!("目录选择失败：{error}")
-                        } else {
-                            format!("Failed to select directory: {error}")
-                        });
+                        view.notice = Some(tr_format!(DialogFailedSelectDirectory, error));
                     }
                     Err(_) => {
-                        view.notice = Some(
-                            tr(
-                                "目录选择器已关闭，请重试",
-                                "Directory picker closed, please try again",
-                            )
-                            .into(),
-                        );
+                        view.notice =
+                            Some(tr!(DIALOG_DIRECTORY_PICKER_CLOSED_PLEASE_TRY_AGAIN).into());
                     }
                 }
                 cx.notify();
@@ -1323,7 +1317,7 @@ impl DesktopView {
                     .find(|row| row.id == Some(group))
             })
             .map_or_else(String::new, |row| row.name.clone());
-        let input = cx.new(|cx| TextField::new("分组名称", name, true, cx));
+        let input = cx.new(|cx| TextField::new(GROUP_NAME, name, true, cx));
         self.close_popup_menu(cx);
         self.remember_focus(window, cx);
         input.focus_handle(cx).focus(window, cx);
@@ -1363,7 +1357,7 @@ impl DesktopView {
         }
         let name = field.text().trim().to_string();
         if name.is_empty() {
-            *error = Some("请输入分组名称".into());
+            *error = Some(GROUP_NAME_REQUIRED);
             input.focus_handle(cx).focus(window, cx);
             cx.notify();
             return;
@@ -1460,8 +1454,8 @@ impl DesktopView {
         match kind {
             MenuKind::EditorTools => self.editor_tools(cx),
             MenuKind::HistoryScope => [
-                (true, tr("当前分支", "Current branch")),
-                (false, tr("全部分支", "All branches")),
+                (true, tr!(COMMON_CURRENT_BRANCH)),
+                (false, tr!(COMMON_ALL_BRANCHES)),
             ]
             .into_iter()
             .map(|(head, label)| {
@@ -1521,7 +1515,7 @@ impl DesktopView {
                 add_worktree(None, cx),
                 menu_item(
                     "clone-repo",
-                    tr("克隆远程仓库（Clone）…", "Clone Repository…"),
+                    tr!(DIALOG_CLONE_REPOSITORY_ACTION),
                     None,
                     cx,
                     |view, _, window, cx| {
@@ -1530,7 +1524,7 @@ impl DesktopView {
                 ),
                 menu_item(
                     "init-repo",
-                    tr("初始化新仓库（Init）…", "Initialize New Repository…"),
+                    tr!(DIALOG_INITIALIZE_NEW_REPOSITORY_ACTION),
                     None,
                     cx,
                     |view, _, window, cx| {
@@ -1540,7 +1534,7 @@ impl DesktopView {
                 menu_rule(),
                 menu_item(
                     "create-group",
-                    tr("新建分组…", "New Group…"),
+                    tr!(GROUP_NEW_ACTION),
                     None,
                     cx,
                     |view, _, window, cx| {
@@ -1558,7 +1552,7 @@ impl DesktopView {
                 if let Some(id) = group {
                     items.push(menu_item(
                         "rename-group",
-                        tr("重命名分组…", "Rename Group…"),
+                        tr!(DIALOG_RENAME_GROUP_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| view.open_group_name(Some(id), window, cx),
@@ -1567,7 +1561,7 @@ impl DesktopView {
                     if has_members {
                         items.push(menu_item(
                             "clear-group",
-                            tr("清空组内仓库…", "Clear Group Repositories…"),
+                            tr!(DIALOG_CLEAR_GROUP_REPOSITORIES_ACTION),
                             None,
                             cx,
                             move |view, _, window, cx| {
@@ -1577,7 +1571,7 @@ impl DesktopView {
                     }
                     items.push(menu_item(
                         "delete-group",
-                        tr("删除分组…", "Delete Group…"),
+                        tr!(DIALOG_DELETE_GROUP_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1596,7 +1590,7 @@ impl DesktopView {
                         menu_rule(),
                         menu_item(
                             "clear-ungrouped",
-                            tr("清空未分组…", "Clear Ungrouped…"),
+                            tr!(DIALOG_CLEAR_UNGROUPED_ACTION),
                             None,
                             cx,
                             move |view, _, window, cx| {
@@ -1623,7 +1617,7 @@ impl DesktopView {
                     .is_some_and(|n| !n.children.is_empty());
                 let mut items = vec![menu_item(
                     "refresh-repo",
-                    tr("获取远端更新（Fetch）", "Fetch Repository"),
+                    tr!(DIALOG_FETCH_REPOSITORY),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -1634,7 +1628,7 @@ impl DesktopView {
                 if has_nested {
                     items.push(menu_item(
                         "refresh-with-nested",
-                        tr("刷新主仓及全部子仓库", "Fetch Repo & All Nested"),
+                        tr!(DIALOG_FETCH_REPO_ALL_NESTED),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1645,7 +1639,7 @@ impl DesktopView {
                 }
                 items.extend([menu_item(
                     "pin-repo-top",
-                    tr("移到最前（常用置顶）", "Move to Top (Pin)"),
+                    tr!(DIALOG_MOVE_TOP_PIN),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -1661,9 +1655,9 @@ impl DesktopView {
                     items.push(menu_item(
                         "reset-repo-order",
                         if nested_parent.is_some() {
-                            tr("恢复子仓默认排序", "Reset Nested Sort Order")
+                            tr!(DIALOG_RESET_NESTED_SORT_ORDER)
                         } else {
-                            tr("恢复分组默认排序", "Reset Group Sort Order")
+                            tr!(DIALOG_RESET_GROUP_SORT_ORDER)
                         },
                         None,
                         cx,
@@ -1680,7 +1674,7 @@ impl DesktopView {
                 items.extend([
                     menu_item(
                         "scan-nested",
-                        tr("扫描子仓库…", "Scan Nested Repositories…"),
+                        tr!(DIALOG_SCAN_NESTED_REPOSITORIES_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1690,7 +1684,7 @@ impl DesktopView {
                     ),
                     menu_item(
                         "copy-path",
-                        tr("复制仓库路径", "Copy Repository Path"),
+                        tr!(COMMON_COPY_REPOSITORY_PATH),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1700,7 +1694,7 @@ impl DesktopView {
                     ),
                     menu_item(
                         "repair-path",
-                        tr("重新定位仓库路径…", "Relocate Repository Path…"),
+                        tr!(DIALOG_RELOCATE_REPOSITORY_PATH_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1714,12 +1708,9 @@ impl DesktopView {
                         menu_item(
                             "configure-repo-git-path",
                             if has_custom {
-                                tr(
-                                    "配置 Git 版本（已自定义）…",
-                                    "Configure Git Version (Custom)…",
-                                )
+                                tr!(DIALOG_CONFIGURE_GIT_VERSION_CUSTOM_ACTION)
                             } else {
-                                tr("配置 Git 版本…", "Configure Git Version…")
+                                tr!(DIALOG_CONFIGURE_GIT_VERSION_ACTION)
                             },
                             None,
                             cx,
@@ -1738,15 +1729,13 @@ impl DesktopView {
                         let repo_name = repo.name.clone();
                         let repo_root = repo.target.root.clone();
                         let proxy_label = match self.lookup_repo_proxy_override(&repo_root) {
-                            Some((_, githalo::proxy::RepoProxyRule::Direct)) => tr(
-                                "配置项目代理（直连）…",
-                                "Configure Repository Proxy (Direct)…",
-                            ),
-                            Some((_, githalo::proxy::RepoProxyRule::Custom(_))) => tr(
-                                "配置项目代理（已自定义）…",
-                                "Configure Repository Proxy (Custom)…",
-                            ),
-                            None => tr("配置项目代理…", "Configure Repository Proxy…"),
+                            Some((_, githalo::proxy::RepoProxyRule::Direct)) => {
+                                tr!(DIALOG_CONFIGURE_REPOSITORY_PROXY_DIRECT_ACTION)
+                            }
+                            Some((_, githalo::proxy::RepoProxyRule::Custom(_))) => {
+                                tr!(DIALOG_CONFIGURE_REPOSITORY_PROXY_CUSTOM_ACTION)
+                            }
+                            None => tr!(COMMON_CONFIGURE_REPOSITORY_PROXY_ACTION),
                         };
                         menu_item(
                             "configure-repo-proxy",
@@ -1768,7 +1757,7 @@ impl DesktopView {
                 if let Some(parent_id) = nested_parent {
                     items.push(menu_item(
                         "detach-nested",
-                        tr("移出父仓库子树", "Detach from Parent Repo"),
+                        tr!(DIALOG_DETACH_PARENT_REPO),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1788,7 +1777,7 @@ impl DesktopView {
                         menu_rule(),
                         menu_item(
                             "membership",
-                            tr("管理所属分组…", "Manage Groups…"),
+                            tr!(DIALOG_MANAGE_GROUPS_ACTION),
                             None,
                             cx,
                             move |view, _, _, cx| {
@@ -1812,7 +1801,7 @@ impl DesktopView {
                     {
                         items.push(menu_item(
                             "move-repo",
-                            tr("移到其他分组…", "Move to Another Group…"),
+                            tr!(DIALOG_MOVE_ANOTHER_GROUP_ACTION),
                             None,
                             cx,
                             move |view, _, _, cx| {
@@ -1828,7 +1817,7 @@ impl DesktopView {
                     }
                     items.push(menu_item(
                         "remove-member",
-                        tr("移出当前分组", "Remove from This Group"),
+                        tr!(DIALOG_REMOVE_GROUP),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1841,7 +1830,7 @@ impl DesktopView {
                     menu_rule(),
                     menu_item(
                         "remove-repo",
-                        tr("从列表移除仓库…", "Remove Repository…"),
+                        tr!(DIALOG_REMOVE_REPOSITORY_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -1928,7 +1917,7 @@ impl DesktopView {
             .flex_col()
             .gap(px(13.))
             .p(px(16.));
-        let cancel = text_button("dialog-cancel", tr("取消", "Cancel"), false)
+        let cancel = text_button("dialog-cancel", tr!(COMMON_CANCEL), false)
             .on_click(cx.listener(|view, _, window, cx| view.close_overlay(window, cx)));
         let buttons = div()
             .flex()
@@ -1943,137 +1932,97 @@ impl DesktopView {
                 error,
             } => {
                 let title = if group.is_some() {
-                    tr("重命名分组", "Rename Group")
+                    tr!(GROUP_RENAME)
                 } else {
-                    tr("新建分组", "New Group")
+                    tr!(GROUP_NEW)
                 };
-                container = container
-                    .key_context("GroupNameDialog")
-                    .aria_label(title)
-                    .on_action(cx.listener(|view, _: &Confirm, window, cx| {
-                        view.confirm_group_name(window, cx)
-                    }))
-                    .child(dialog_heading(title))
-                    .child(input.clone())
-                    .children(
-                        error
-                            .clone()
-                            .map(|message| div().text_color(rgb(theme().error)).child(message)),
-                    )
-                    .child(
-                        buttons.child(
-                            text_button(
-                                "dialog-save",
-                                if group.is_some() {
-                                    tr("保存", "Save")
-                                } else {
-                                    tr("创建", "Create")
-                                },
-                                true,
-                            )
-                            .on_click(cx.listener(
-                                |view, _, window, cx| view.confirm_group_name(window, cx),
-                            )),
-                        ),
-                    );
+                container =
+                    container
+                        .key_context("GroupNameDialog")
+                        .aria_label(title)
+                        .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                            view.confirm_group_name(window, cx)
+                        }))
+                        .child(dialog_heading(title))
+                        .child(input.clone())
+                        .children(error.map(|message| {
+                            div().text_color(rgb(theme().error)).child(message.get())
+                        }))
+                        .child(
+                            buttons.child(
+                                text_button(
+                                    "dialog-save",
+                                    if group.is_some() {
+                                        tr!(COMMON_SAVE)
+                                    } else {
+                                        tr!(DIALOG_CREATE)
+                                    },
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| view.confirm_group_name(window, cx),
+                                )),
+                            ),
+                        );
             }
             Dialog::DeleteGroup { id, remove_repos } => {
                 let id = *id;
                 let remove_repos = *remove_repos;
                 let group_row = self.workspace.groups.iter().find(|g| g.id == Some(id));
-                let name = group_row.map_or(tr("分组", "Group"), |row| row.name.as_str());
+                let name = group_row.map_or(tr!(DIALOG_GROUP), |row| row.name.as_str());
                 let member_count = group_row.map_or(0, |row| row.members.len());
                 let (impact, _) = self.workspace.removal_impact_for_group(Some(id));
 
                 if member_count == 0 || impact.top_level == 0 {
                     let message = if member_count == 0 {
-                        tr(
-                            "该分组当前没有仓库，删除后仅移除此分组。",
-                            "This group is currently empty. Only the group itself will be deleted.",
-                        )
-                        .to_owned()
-                    } else if is_zh() {
-                        format!(
-                            "该分组中的 {member_count} 个仓库均同时属于其他分组，删除后它们会保留在原分组中。"
-                        )
+                        tr!(DIALOG_GROUP_CURRENTLY_EMPTY_ONLY_GROUP_ITSELF_WILL).to_owned()
                     } else {
-                        format!(
-                            "All {member_count} repositories in this group also belong to other groups and will stay there."
+                        tr_format!(
+                            DialogAllRepositoriesGroupAlsoBelongOtherGroups,
+                            member_count
                         )
                     };
                     container = container
-                        .aria_label(tr("删除分组", "Delete Group"))
-                        .child(dialog_heading(format!(
-                            "{} \"{name}\"",
-                            tr("删除", "Delete")
-                        )))
+                        .aria_label(tr!(DIALOG_DELETE_GROUP))
+                        .child(dialog_heading(tr_format!(DialogDelete, name)))
                         .child(div().text_color(rgb(theme().muted)).child(message))
                         .child(
                             buttons.child(
-                                text_button(
-                                    "dialog-delete-group",
-                                    tr("删除分组", "Delete Group"),
-                                    false,
-                                )
-                                .text_color(rgb(theme().error))
-                                .on_click(cx.listener(
-                                    move |view, _, window, cx| {
+                                text_button("dialog-delete-group", tr!(DIALOG_DELETE_GROUP), false)
+                                    .text_color(rgb(theme().error))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
                                         view.close_overlay(window, cx);
                                         view.dispatch(Action::DeleteGroup(id), cx);
-                                    },
-                                )),
+                                    })),
                             ),
                         );
                 } else {
-                    let remove_desc = if is_zh() {
+                    let remove_desc = {
                         let mut text = if impact.nested > 0 {
-                            format!(
-                                "从列表移除仅属于此分组的 {} 个仓库及 {} 个纳管子仓库",
-                                impact.top_level, impact.nested
+                            tr_format!(
+                                DialogRemoveExclusiveRepositoriesNestedRepositoriesList,
+                                top_level = impact.top_level,
+                                nested = impact.nested
                             )
                         } else {
-                            format!("从列表移除仅属于此分组的 {} 个仓库", impact.top_level)
-                        };
-                        if impact.kept_in_other_groups > 0 {
-                            text.push_str(&format!(
-                                "；另有 {} 个跨组仓库保留在其他分组中",
-                                impact.kept_in_other_groups
-                            ));
-                        }
-                        text.push_str("。仅移出应用列表，不会删除磁盘文件。");
-                        text
-                    } else {
-                        let mut text = if impact.nested > 0 {
-                            format!(
-                                "Remove {} exclusive repositories and {} nested repositories from the list",
-                                impact.top_level, impact.nested
-                            )
-                        } else {
-                            format!(
-                                "Remove {} exclusive repositories from the list",
-                                impact.top_level
+                            tr_format!(
+                                DialogRemoveExclusiveRepositoriesList,
+                                top_level = impact.top_level
                             )
                         };
                         if impact.kept_in_other_groups > 0 {
-                            text.push_str(&format!(
-                                "; {} shared repositories stay in their other groups",
-                                impact.kept_in_other_groups
+                            text.push_str(&tr_format!(
+                                DialogSharedRepositoriesStayTheirOtherGroups,
+                                kept_in_other_groups = impact.kept_in_other_groups
                             ));
                         }
-                        text.push_str(". Files on disk are untouched.");
+                        text.push_str(tr!(DIALOG_FILES_DISK_ARE_UNTOUCHED));
                         text
                     };
-                    let keep_desc = if is_zh() {
-                        format!(
-                            "只解除分组关系，仅属于此分组的 {} 个仓库将移入“未分组”。",
-                            impact.top_level
-                        )
-                    } else {
-                        format!(
-                            "Only remove memberships. {} exclusive repositories will move to Ungrouped.",
-                            impact.top_level
-                        )
-                    };
+                    let keep_desc = tr_format!(
+                        DialogUngroupExclusiveRepositories,
+                        top_level = impact.top_level
+                    );
 
                     let option_card = |elem_id: &'static str,
                                        selected: bool,
@@ -2160,17 +2109,14 @@ impl DesktopView {
                     };
 
                     let confirm_label = if remove_repos {
-                        tr("删除分组并移除仓库", "Delete Group & Remove")
+                        tr!(DIALOG_DELETE_GROUP_REMOVE)
                     } else {
-                        tr("仅删除分组", "Delete Group Only")
+                        tr!(DIALOG_DELETE_GROUP_ONLY)
                     };
                     container = container
                         .w(px(436.))
-                        .aria_label(tr("删除分组", "Delete Group"))
-                        .child(dialog_heading(format!(
-                            "{} \"{name}\"",
-                            tr("删除", "Delete")
-                        )))
+                        .aria_label(tr!(DIALOG_DELETE_GROUP))
+                        .child(dialog_heading(tr_format!(DialogDelete, name)))
                         .child(
                             div()
                                 .flex()
@@ -2179,20 +2125,14 @@ impl DesktopView {
                                 .child(option_card(
                                     "delete-group-remove-repos",
                                     remove_repos,
-                                    tr(
-                                        "删除分组并移除组内仓库",
-                                        "Delete Group & Remove Repositories",
-                                    ),
+                                    tr!(DIALOG_DELETE_GROUP_REMOVE_REPOSITORIES),
                                     remove_desc,
                                     true,
                                 ))
                                 .child(option_card(
                                     "delete-group-keep-repos",
                                     !remove_repos,
-                                    tr(
-                                        "仅删除分组，仓库移入“未分组”",
-                                        "Delete Group Only (Move to Ungrouped)",
-                                    ),
+                                    tr!(DIALOG_DELETE_GROUP_ONLY_MOVE_UNGROUPED),
                                     keep_desc,
                                     false,
                                 )),
@@ -2225,95 +2165,61 @@ impl DesktopView {
                         .groups
                         .iter()
                         .find(|row| row.id == Some(id))
-                        .map_or(tr("分组", "Group"), |row| row.name.as_str());
-                    let heading = if is_zh() {
-                        format!("清空分组 \"{name}\"")
-                    } else {
-                        format!("Clear Group \"{name}\"")
-                    };
-                    let summary = if is_zh() {
+                        .map_or(tr!(DIALOG_GROUP), |row| row.name.as_str());
+                    let heading = tr_format!(DialogClearGroup, name);
+                    let summary = {
                         let mut text = if impact.top_level == 0 {
-                            format!(
-                                "将解除该分组内全部 {} 个跨组仓库的成员关系（它们会保留在其他分组中）。分组本身将保留为空分组。",
-                                impact.kept_in_other_groups
+                            tr_format!(
+                                DialogUnlinkAllSharedRepositoriesGroupTheyRemain,
+                                kept_in_other_groups = impact.kept_in_other_groups
                             )
                         } else if impact.nested > 0 {
-                            format!(
-                                "将从列表移除仅属于此分组的 {} 个仓库及 {} 个纳管子仓库，并保留空分组。",
-                                impact.top_level, impact.nested
+                            tr_format!(
+                                DialogRemoveExclusiveRepositoriesNestedRepositoriesListKeeping,
+                                top_level = impact.top_level,
+                                nested = impact.nested
                             )
                         } else {
-                            format!(
-                                "将从列表移除仅属于此分组的 {} 个仓库，并保留空分组。",
-                                impact.top_level
+                            tr_format!(
+                                DialogRemoveExclusiveRepositoriesListKeepingGroupEmpty,
+                                top_level = impact.top_level
                             )
                         };
                         if impact.top_level > 0 && impact.kept_in_other_groups > 0 {
-                            text.push_str(&format!(
-                                "另有 {} 个跨组仓库仅解除本组关联，将继续保留在其他分组中。",
-                                impact.kept_in_other_groups
-                            ));
-                        }
-                        text
-                    } else {
-                        let mut text = if impact.top_level == 0 {
-                            format!(
-                                "Unlink all {} shared repositories from this group (they remain in their other groups) and keep the group empty.",
-                                impact.kept_in_other_groups
-                            )
-                        } else if impact.nested > 0 {
-                            format!(
-                                "Remove {} exclusive repositories and {} nested repositories from the list, keeping this group empty.",
-                                impact.top_level, impact.nested
-                            )
-                        } else {
-                            format!(
-                                "Remove {} exclusive repositories from the list, keeping this group empty.",
-                                impact.top_level
-                            )
-                        };
-                        if impact.top_level > 0 && impact.kept_in_other_groups > 0 {
-                            text.push_str(&format!(
-                                " {} shared repositories stay in their other groups.",
-                                impact.kept_in_other_groups
+                            text.push_str(&tr_format!(
+                                DialogSharedRepositoriesStayTheirOtherGroupsKeptInOtherGroups,
+                                kept_in_other_groups = impact.kept_in_other_groups
                             ));
                         }
                         text
                     };
-                    (heading, summary, tr("清空分组", "Clear Group"))
+                    (heading, summary, tr!(DIALOG_CLEAR_GROUP_DIALOG))
                 } else {
-                    let heading = tr("清空“未分组”", "Clear Ungrouped").to_owned();
-                    let summary = if is_zh() {
-                        if impact.nested > 0 {
-                            format!(
-                                "将从应用列表移除“未分组”中的 {} 个仓库及 {} 个纳管子仓库。",
-                                impact.top_level, impact.nested
-                            )
-                        } else {
-                            format!("将从应用列表移除“未分组”中的 {} 个仓库。", impact.top_level)
-                        }
-                    } else if impact.nested > 0 {
-                        format!(
-                            "Remove {} ungrouped repositories and {} nested repositories from the list.",
-                            impact.top_level, impact.nested
+                    let heading = tr!(DIALOG_CLEAR_UNGROUPED).to_owned();
+                    let summary = if impact.nested > 0 {
+                        tr_format!(
+                            DialogRemoveUngroupedRepositoriesNestedRepositoriesList,
+                            top_level = impact.top_level,
+                            nested = impact.nested
                         )
                     } else {
-                        format!(
-                            "Remove {} ungrouped repositories from the list.",
-                            impact.top_level
+                        tr_format!(
+                            DialogRemoveUngroupedRepositoriesList,
+                            top_level = impact.top_level
                         )
                     };
-                    (heading, summary, tr("清空未分组", "Clear Ungrouped"))
+                    (heading, summary, tr!(DIALOG_CLEAR_UNGROUPED_DIALOG))
                 };
                 container = container
                     .w(px(410.))
                     .aria_label(heading.clone())
                     .child(dialog_heading(heading))
                     .child(div().text_color(rgb(theme().text)).child(summary))
-                    .child(div().text_color(rgb(theme().muted)).child(tr(
-                        "仅从应用列表移除登记，不会删除磁盘上的任何文件。之后可随时重新添加。",
-                        "Files on disk are untouched. You can add these repositories again later.",
-                    )))
+                    .child(
+                        div()
+                            .text_color(rgb(theme().muted))
+                            .child(tr!(DIALOG_FILES_DISK_ARE_UNTOUCHED_YOU_CAN_ADD)),
+                    )
                     .child(
                         buttons.child(
                             text_button("dialog-clear-group", confirm_label, false)
@@ -2341,32 +2247,23 @@ impl DesktopView {
                     container = container.w(px(416.));
                 }
                 container = container
-                    .aria_label(tr("从列表移除仓库", "Remove Repository"))
-                    .child(dialog_heading(tr("从列表移除仓库", "Remove Repository")))
+                    .aria_label(tr!(DIALOG_REMOVE_REPOSITORY))
+                    .child(dialog_heading(tr!(DIALOG_REMOVE_REPOSITORY)))
                     .children(path.map(|path| div().text_color(rgb(theme().muted)).child(path)))
                     .when(exclusive_nested > 0, |dlg| {
-                        let title = if is_zh() {
-                            format!("同时移除其独有的 {exclusive_nested} 个纳管子仓库")
-                        } else {
-                            format!("Also remove {exclusive_nested} exclusive nested repositories")
-                        };
+                        let title = tr_format!(
+                            DialogAlsoRemoveExclusiveNestedRepositories,
+                            exclusive_nested
+                        );
                         let hint = if remove_nested {
-                            if is_zh() {
-                                format!(
-                                    "父仓库及 {exclusive_nested} 个独有子仓库将一并从应用列表移除，不会散落到“未分组”。"
-                                )
-                            } else {
-                                format!(
-                                    "The parent and its {exclusive_nested} exclusive nested repositories will be removed together."
-                                )
-                            }
-                        } else if is_zh() {
-                            format!(
-                                "仅移除父仓库，这 {exclusive_nested} 个子仓库将脱离嵌套并移入“未分组”。"
+                            tr_format!(
+                                DialogParentItsExclusiveNestedRepositoriesWillBe,
+                                exclusive_nested
                             )
                         } else {
-                            format!(
-                                "Only the parent will be removed; the {exclusive_nested} nested repositories will move to Ungrouped."
+                            tr_format!(
+                                DialogOnlyParentWillBeRemovedNestedRepositories,
+                                exclusive_nested
                             )
                         };
                         dlg.child(
@@ -2456,13 +2353,14 @@ impl DesktopView {
                                 })),
                         )
                     })
-                    .child(div().text_color(rgb(theme().muted)).child(tr(
-                        "仅从应用列表移除，不会删除磁盘文件。之后可随时重新添加。",
-                        "Files on disk are untouched. You can add this repository again later.",
-                    )))
+                    .child(
+                        div()
+                            .text_color(rgb(theme().muted))
+                            .child(tr!(DIALOG_FILES_DISK_ARE_UNTOUCHED_YOU_CAN_ADD_DIALOG)),
+                    )
                     .child(
                         buttons.child(
-                            text_button("dialog-remove-repo", tr("移除", "Remove"), false)
+                            text_button("dialog-remove-repo", tr!(COMMON_REMOVE), false)
                                 .text_color(rgb(theme().error))
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     view.close_overlay(window, cx);
@@ -2480,25 +2378,25 @@ impl DesktopView {
             }
             Dialog::NewBranch(form) => {
                 container = container
-                    .aria_label(tr("新建分支", "New Branch"))
+                    .aria_label(tr!(COMMON_NEW_BRANCH))
                     .w(px(460.))
                     .child(self.new_branch_dialog(form, cx));
             }
             Dialog::SetUpstream(form) => {
                 container = container
-                    .aria_label(tr("设置分支上游跟踪", "Set Upstream Branch"))
+                    .aria_label(tr!(COMMON_SET_UPSTREAM_BRANCH))
                     .w(px(480.))
                     .child(self.set_upstream_dialog(form, viewport_height, cx));
             }
             Dialog::GitReview { kind, target } => {
                 container = container
-                    .aria_label(tr("确认 Git 操作", "Confirm Git Operation"))
+                    .aria_label(tr!(DIALOG_CONFIRM_GIT_OPERATION))
                     .w((viewport_width - px(48.)).min(px(640.)))
                     .child(self.git_review_dialog(kind, target, viewport_height, cx));
             }
             Dialog::SaveStash(form) => {
                 container = container
-                    .aria_label(tr("保存 Stash", "Save Stash"))
+                    .aria_label(tr!(COMMON_SAVE_STASH))
                     .w(px(500.))
                     .max_h(viewport_height - px(24.))
                     .overflow_y_scroll()
@@ -2514,255 +2412,255 @@ impl DesktopView {
             }
             Dialog::CherryPick(form) => {
                 container = container
-                    .aria_label(tr("确认 Cherry-pick", "Confirm Cherry-pick"))
+                    .aria_label(tr!(CHERRY_PICK_CONFIRM))
                     .w(px(580.))
                     .child(self.cherry_pick_dialog(form, viewport_height, cx));
             }
             Dialog::BatchCherryPick(form) => {
                 container = container
-                    .aria_label(tr("批量 Cherry-pick", "Batch Cherry-pick"))
+                    .aria_label(tr!(DIALOG_BATCH_CHERRY_PICK))
                     .w(px(580.))
                     .child(self.batch_cherry_pick_dialog(form, viewport_height, cx));
             }
             Dialog::BatchRevert(form) => {
                 container = container
-                    .aria_label(tr("批量 Revert", "Batch Revert"))
+                    .aria_label(tr!(DIALOG_BATCH_REVERT))
                     .w(px(580.))
                     .child(self.batch_revert_dialog(form, viewport_height, cx));
             }
             Dialog::AbortCherryPick(dialog) => {
                 container = container
-                    .aria_label(tr("中止 Cherry-pick", "Abort Cherry-pick"))
+                    .aria_label(tr!(COMMON_ABORT_CHERRY_PICK))
                     .w(px(460.))
                     .child(self.abort_cherry_pick_dialog(dialog, cx));
             }
             Dialog::UndoCommit(dialog) => {
                 container = container
-                    .aria_label(tr("撤销最近提交", "Undo Last Commit"))
+                    .aria_label(tr!(DIALOG_UNDO_LAST_COMMIT))
                     .w(px(460.))
                     .child(self.undo_commit_dialog(dialog, cx));
             }
             Dialog::Reset(form) => {
                 container = container
-                    .aria_label(tr("重置当前分支", "Reset Branch"))
+                    .aria_label(tr!(DIALOG_RESET_BRANCH))
                     .w(px(540.))
                     .child(self.reset_dialog(form, viewport_height, cx));
             }
             Dialog::Revert(form) => {
                 container = container
-                    .aria_label(tr("确认 Revert", "Confirm Revert"))
+                    .aria_label(tr!(REVERT_CONFIRM))
                     .w(px(540.))
                     .child(self.revert_dialog(form, viewport_height, cx));
             }
             Dialog::Merge(form) => {
                 container = container
-                    .aria_label(tr("确认合并分支", "Confirm Merge"))
+                    .aria_label(tr!(DIALOG_CONFIRM_MERGE))
                     .w(px(520.))
                     .child(self.merge_dialog(form, viewport_height, cx));
             }
             Dialog::AbortMerge(status) => {
                 container = container
-                    .aria_label(tr("中止合并", "Abort Merge"))
+                    .aria_label(tr!(COMMON_ABORT_MERGE))
                     .w(px(460.))
                     .child(self.abort_merge_dialog(status, cx));
             }
             Dialog::AbortRevert(status) => {
                 container = container
-                    .aria_label(tr("中止 Revert", "Abort Revert"))
+                    .aria_label(tr!(COMMON_ABORT_REVERT))
                     .w(px(460.))
                     .child(self.abort_revert_dialog(status, cx));
             }
             Dialog::CreateTag(form) => {
                 container = container
-                    .aria_label(tr("新建标签", "Create Tag"))
+                    .aria_label(tr!(COMMON_CREATE_TAG))
                     .w(px(440.))
                     .child(self.create_tag_dialog(form, cx));
             }
             Dialog::DeleteTag(dialog) => {
                 container = container
-                    .aria_label(tr("删除本地标签", "Delete Local Tag"))
+                    .aria_label(tr!(DIALOG_DELETE_LOCAL_TAG))
                     .w(px(440.))
                     .child(self.delete_tag_dialog(dialog, cx));
             }
             Dialog::CreateBranchAt(form) => {
                 container = container
-                    .aria_label(tr("从此提交新建分支", "Create Branch from Commit"))
+                    .aria_label(tr!(COMMON_CREATE_BRANCH_COMMIT))
                     .w(px(460.))
                     .child(self.create_branch_at_dialog(form, cx));
             }
             Dialog::RenameBranch(form) => {
                 container = container
-                    .aria_label(tr("重命名分支", "Rename Branch"))
+                    .aria_label(tr!(DIALOG_RENAME_BRANCH))
                     .w(px(440.))
                     .child(self.rename_branch_dialog(form, cx));
             }
             Dialog::DeleteBranch(form) => {
                 container = container
-                    .aria_label(tr("删除分支", "Delete Branch"))
+                    .aria_label(tr!(COMMON_DELETE_BRANCH))
                     .w(px(440.))
                     .child(self.delete_branch_dialog(form, cx));
             }
             Dialog::CheckoutRemote(form) => {
                 container = container
-                    .aria_label(tr("检出远端分支", "Checkout Remote Branch"))
+                    .aria_label(tr!(DIALOG_CHECKOUT_REMOTE_BRANCH))
                     .w(px(460.))
                     .child(self.checkout_remote_dialog(form, cx));
             }
             Dialog::DeleteRemoteBranch(dialog) => {
                 container = container
-                    .aria_label(tr("删除远端分支", "Delete Remote Branch"))
+                    .aria_label(tr!(DIALOG_DELETE_REMOTE_BRANCH))
                     .w(px(460.))
                     .child(self.delete_remote_branch_dialog(dialog, cx));
             }
             Dialog::CheckoutAndRebase(dialog) => {
                 container = container
-                    .aria_label(tr("检出并 Rebase", "Checkout and Rebase"))
+                    .aria_label(tr!(DIALOG_CHECKOUT_REBASE))
                     .w(px(480.))
                     .child(self.checkout_and_rebase_dialog(dialog, cx));
             }
             Dialog::ProjectEntryName(form) => {
                 container = container
-                    .aria_label(tr("文件或文件夹名称", "File or Folder Name"))
+                    .aria_label(tr!(DIALOG_FILE_OR_FOLDER_NAME))
                     .w(px(460.))
                     .child(self.project_entry_form_dialog(form, cx));
             }
             Dialog::DeleteProjectEntry(dialog) => {
                 container = container
-                    .aria_label(tr("删除文件或文件夹", "Delete File or Folder"))
+                    .aria_label(tr!(DIALOG_DELETE_FILE_OR_FOLDER))
                     .w(px(460.))
                     .child(self.delete_project_entry_dialog(dialog, cx));
             }
             Dialog::GutterHunkPreview(dialog) => {
                 container = container
-                    .aria_label(tr("行级变更对比", "Line Change Diff"))
+                    .aria_label(tr!(COMMON_LINE_CHANGE_DIFF))
                     .w((viewport_width - px(48.)).min(px(640.)))
                     .child(self.gutter_hunk_preview_dialog(dialog, cx));
             }
             Dialog::ResolveConflict(dialog) => {
                 container = container
-                    .aria_label(tr("三方冲突解决", "3-Way Conflict Resolution"))
+                    .aria_label(tr!(DIALOG_3_WAY_CONFLICT_RESOLUTION))
                     .w((viewport_width - px(48.)).min(px(880.)))
                     .child(self.resolve_conflict_dialog(dialog, viewport_height, cx));
             }
             Dialog::RollbackFile(dialog) => {
                 container = container
-                    .aria_label(tr("回滚本地改动", "Rollback Local Changes"))
+                    .aria_label(tr!(DIALOG_ROLLBACK_LOCAL_CHANGES))
                     .w(px(480.))
                     .child(self.rollback_dialog(dialog, cx));
             }
             Dialog::AmendCommit(dialog) => {
                 container = container
-                    .aria_label(tr("确认 Amend 提交", "Confirm Amend Commit"))
+                    .aria_label(tr!(DIALOG_CONFIRM_AMEND_COMMIT))
                     .w(px(500.))
                     .child(self.amend_dialog(dialog, cx));
             }
             Dialog::Rebase(form) => {
                 container = container
-                    .aria_label(tr("确认 Rebase 分支", "Confirm Rebase"))
+                    .aria_label(tr!(DIALOG_CONFIRM_REBASE))
                     .w(px(540.))
                     .child(self.rebase_dialog(form, viewport_height, cx));
             }
             Dialog::InteractiveRebase(form) => {
                 container = container
-                    .aria_label(tr("交互式 Rebase", "Interactive Rebase"))
+                    .aria_label(tr!(COMMON_INTERACTIVE_REBASE))
                     .w((viewport_width - px(48.)).min(px(780.)))
                     .child(self.interactive_rebase_dialog(form, viewport_height, cx));
             }
             Dialog::AbortRebase(status) => {
                 container = container
-                    .aria_label(tr("中止 Rebase", "Abort Rebase"))
+                    .aria_label(tr!(COMMON_ABORT_REBASE))
                     .w(px(460.))
                     .child(self.abort_rebase_dialog(status, cx));
             }
             Dialog::Shelve(form) => {
                 container = container
-                    .aria_label(tr("搁置改动到 Shelf", "Shelve Changes"))
+                    .aria_label(tr!(COMMON_SHELVE_CHANGES))
                     .w(px(480.))
                     .child(self.shelve_dialog(form, cx));
             }
             Dialog::Unshelve(dialog) => {
                 container = container
-                    .aria_label(tr("从 Shelf 恢复改动", "Unshelve Changes"))
+                    .aria_label(tr!(DIALOG_UNSHELVE_CHANGES))
                     .w(px(480.))
                     .child(self.unshelve_dialog(dialog, cx));
             }
             Dialog::DeleteShelf(dialog) => {
                 container = container
-                    .aria_label(tr("删除 Shelf 条目", "Delete Shelf Entry"))
+                    .aria_label(tr!(COMMON_DELETE_SHELF_ENTRY))
                     .w(px(440.))
                     .child(self.delete_shelf_dialog(dialog, cx));
             }
             Dialog::CloneRepo(form) => {
                 container = container
-                    .aria_label(tr("克隆远程仓库", "Clone Repository"))
+                    .aria_label(tr!(DIALOG_CLONE_REPOSITORY))
                     .w(px(500.))
                     .child(self.clone_repo_dialog(form, cx));
             }
             Dialog::InitRepo(form) => {
                 container = container
-                    .aria_label(tr("初始化新仓库", "Initialize Repository"))
+                    .aria_label(tr!(DIALOG_INITIALIZE_REPOSITORY))
                     .w(px(480.))
                     .child(self.init_repo_dialog(form, cx));
             }
             Dialog::Remotes(form) => {
                 container = container
-                    .aria_label(tr("管理远端仓库", "Manage Remotes"))
+                    .aria_label(tr!(DIALOG_MANAGE_REMOTES))
                     .w(px(560.))
                     .child(self.remotes_dialog(form, viewport_height, cx));
             }
             Dialog::GitPathConfig(dialog) => {
                 container = container
-                    .aria_label(tr("配置 Git 版本", "Configure Git Version"))
+                    .aria_label(tr!(DIALOG_CONFIGURE_GIT_VERSION))
                     .w(px(520.))
                     .child(self.git_path_config_dialog(dialog, cx));
             }
             Dialog::ProxyConfig(dialog) => {
                 container = container
-                    .aria_label(tr("配置网络代理", "Configure Network Proxy"))
+                    .aria_label(tr!(DIALOG_CONFIGURE_NETWORK_PROXY))
                     .w(px(540.))
                     .child(self.proxy_config_dialog(dialog, cx));
             }
             Dialog::CreateWorktree(form) => {
                 container = container
-                    .aria_label(tr("新建关联工作树", "Create Linked Worktree"))
+                    .aria_label(tr!(DIALOG_CREATE_LINKED_WORKTREE))
                     .w(px(520.))
                     .child(self.create_worktree_dialog(form, cx));
             }
             Dialog::RemoveWorktree(form) => {
                 container = container
-                    .aria_label(tr("移除关联工作树", "Remove Linked Worktree"))
+                    .aria_label(tr!(DIALOG_REMOVE_LINKED_WORKTREE))
                     .w(px(460.))
                     .child(self.remove_worktree_dialog(form, cx));
             }
             Dialog::SyncWorktree(form) => {
                 container = container
-                    .aria_label(tr("同步主工作树", "Sync with Main Worktree"))
+                    .aria_label(tr!(COMMON_SYNC_MAIN_WORKTREE))
                     .w(px(520.))
                     .child(self.sync_worktree_dialog(form, viewport_height, cx));
             }
             Dialog::FileInspect(dialog) => {
                 container = container
-                    .aria_label(tr("文件历史与 Blame 归属", "File History & Blame"))
+                    .aria_label(tr!(DIALOG_FILE_HISTORY_BLAME))
                     .w((viewport_width - px(48.)).min(px(1080.)))
                     .max_w(px(1280.))
                     .child(self.file_inspect_dialog(dialog, viewport_height, cx));
             }
             Dialog::CompareRevisions(dialog) => {
                 container = container
-                    .aria_label(tr("修订比较", "Compare Revisions"))
+                    .aria_label(tr!(DIALOG_COMPARE_REVISIONS))
                     .w((viewport_width - px(48.)).min(px(860.)))
                     .child(self.compare_revisions_dialog(dialog, viewport_height, cx));
             }
             Dialog::Tags(dialog) => {
                 container = container
-                    .aria_label(tr("标签管理与推送", "Manage & Push Tags"))
+                    .aria_label(tr!(DIALOG_MANAGE_PUSH_TAGS))
                     .w(px(560.))
                     .child(self.tags_dialog(dialog, viewport_height, cx));
             }
             Dialog::AdoptNested(form) => {
                 container = container
                     .key_context("GroupNameDialog")
-                    .aria_label(tr("纳管子仓库", "Adopt Nested Repositories"))
+                    .aria_label(tr!(DIALOG_ADOPT_NESTED_REPOSITORIES))
                     .w(px(580.))
                     .on_action(cx.listener(|view, _: &Confirm, window, cx| {
                         view.submit_adopt_nested(window, cx);
@@ -2771,25 +2669,25 @@ impl DesktopView {
             }
             Dialog::ExtractSelectedChanges(form) => {
                 container = container
-                    .aria_label(tr("将选定更改提取为独立提交", "Extract Selected Changes"))
+                    .aria_label(tr!(DIALOG_EXTRACT_SELECTED_CHANGES))
                     .w(px(520.))
                     .child(self.extract_changes_dialog(form, cx));
             }
             Dialog::DropSelectedChanges(form) => {
                 container = container
-                    .aria_label(tr("丢弃选定更改", "Drop Selected Changes"))
+                    .aria_label(tr!(DIALOG_DROP_SELECTED_CHANGES))
                     .w(px(480.))
                     .child(self.drop_changes_dialog(form, cx));
             }
             Dialog::GetFromRevision(form) => {
                 container = container
-                    .aria_label(tr("从此修订获取文件", "Get from Revision"))
+                    .aria_label(tr!(COMMON_GET_REVISION))
                     .w(px(480.))
                     .child(self.get_from_revision_dialog(form, cx));
             }
             Dialog::CreatePatch(form) => {
                 container = container
-                    .aria_label(tr("创建补丁", "Create Patch"))
+                    .aria_label(tr!(DIALOG_CREATE_PATCH))
                     .w((viewport_width - px(96.)).clamp(px(560.), px(780.)))
                     .child(self.create_patch_dialog(form, viewport_height, cx));
             }
@@ -2797,7 +2695,7 @@ impl DesktopView {
                 let dialog_w = (viewport_width - px(48.)).clamp(px(580.), px(740.));
                 let dialog_h = (viewport_height - px(64.)).clamp(px(390.), px(548.));
                 container = container
-                    .aria_label(tr("视图与偏好设置", "Settings"))
+                    .aria_label(tr!(DIALOG_SETTINGS))
                     .w(dialog_w)
                     .h(dialog_h)
                     .p(px(0.))
@@ -2809,25 +2707,25 @@ impl DesktopView {
             }
             Dialog::About => {
                 container = container
-                    .aria_label(tr("关于 GitHalo", "About GitHalo"))
+                    .aria_label(tr!(COMMON_ABOUT_GITHALO))
                     .w(px(460.))
                     .child(self.about_dialog(cx));
             }
             Dialog::Shortcuts => {
                 container = container
-                    .aria_label(tr("快捷键一览", "Keyboard Shortcuts"))
+                    .aria_label(tr!(COMMON_KEYBOARD_SHORTCUTS))
                     .w(px(560.))
                     .child(self.shortcuts_dialog(cx));
             }
             Dialog::AppUpdate => {
                 container = container
-                    .aria_label(tr("软件更新", "Software Update"))
+                    .aria_label(tr!(COMMON_SOFTWARE_UPDATE))
                     .w(px(500.))
                     .child(self.app_update_dialog(cx));
             }
             Dialog::UnsavedChanges(action) => {
                 container = container
-                    .aria_label(tr("未保存的更改", "Unsaved Changes"))
+                    .aria_label(tr!(COMMON_UNSAVED_CHANGES))
                     .w(px(480.))
                     .child(self.unsaved_changes_dialog(action, cx));
             }
@@ -2884,7 +2782,7 @@ pub(super) fn menu_item(
 fn add_worktree(group: Option<GroupId>, cx: &mut Context<DesktopView>) -> AnyElement {
     menu_item(
         "add-worktree",
-        tr("添加本地仓库…", "Add Local Repository…"),
+        tr!(COMMON_ADD_LOCAL_REPOSITORY_ACTION),
         None,
         cx,
         move |view, _, window, cx| {
@@ -2920,7 +2818,7 @@ impl DesktopView {
             let p = patch.clone();
             items.push(menu_item(
                 "diff-copy-selection",
-                format!("{} ({copy_key})", tr("复制", "Copy")),
+                format!("{} ({copy_key})", tr!(COMMON_COPY)),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -2935,7 +2833,7 @@ impl DesktopView {
         if let Some(line_code) = clicked_row.and_then(|r| patch.code_line_at(side, r)) {
             items.push(menu_item(
                 "diff-copy-line",
-                tr("复制此行代码", "Copy This Line"),
+                tr!(DIALOG_COPY_LINE),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -2953,12 +2851,9 @@ impl DesktopView {
             DiffSelectionSide::SplitLeft | DiffSelectionSide::SplitRight => {
                 let p_left = patch.clone();
                 let left_label = if side == DiffSelectionSide::SplitLeft {
-                    format!(
-                        "{} ({select_all_key})",
-                        tr("全选左侧代码", "Select All Left")
-                    )
+                    format!("{} ({select_all_key})", tr!(DIALOG_SELECT_ALL_LEFT))
                 } else {
-                    tr("全选左侧代码", "Select All Left").to_owned()
+                    tr!(DIALOG_SELECT_ALL_LEFT).to_owned()
                 };
                 items.push(menu_item(
                     "diff-select-all-left",
@@ -2974,12 +2869,9 @@ impl DesktopView {
 
                 let p_right = patch.clone();
                 let right_label = if side == DiffSelectionSide::SplitRight {
-                    format!(
-                        "{} ({select_all_key})",
-                        tr("全选右侧代码", "Select All Right")
-                    )
+                    format!("{} ({select_all_key})", tr!(DIALOG_SELECT_ALL_RIGHT))
                 } else {
-                    tr("全选右侧代码", "Select All Right").to_owned()
+                    tr!(DIALOG_SELECT_ALL_RIGHT).to_owned()
                 };
                 items.push(menu_item(
                     "diff-select-all-right",
@@ -2997,7 +2889,7 @@ impl DesktopView {
                 let p_all = patch.clone();
                 items.push(menu_item(
                     "diff-select-all-unified",
-                    format!("{} ({select_all_key})", tr("全选代码", "Select All Code")),
+                    format!("{} ({select_all_key})", tr!(DIALOG_SELECT_ALL_CODE)),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -3014,7 +2906,7 @@ impl DesktopView {
             items.push(menu_rule());
             items.push(menu_item(
                 "diff-clear-selection",
-                tr("清除选区", "Clear Selection"),
+                tr!(DIALOG_CLEAR_SELECTION),
                 None,
                 cx,
                 move |view, _, window, cx| {

@@ -1,12 +1,14 @@
 //! Context menu, multi-tab Diff / Repository Version viewers, and dialogs for changed files
 //! inside the Commit Log details tree (Rebased 1.1.24 parity).
 
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use githalo::diff_apply;
 use githalo::history::{self, ChangedFile};
-use githalo::i18n::{is_zh, tr};
 use githalo::workspace::{Action, ProjectFileContent, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -36,18 +38,10 @@ fn local_compare_apply_tooltip(kind: DiffBlockKind) -> String {
     };
     match kind {
         DiffBlockKind::Modified => {
-            if is_zh() {
-                format!("应用左侧更改到本地（按住 {mod_key} 追加）")
-            } else {
-                format!("Accept left change into local file (Hold {mod_key} to append)")
-            }
+            tr_format!(ChangeAcceptLeftChangeIntoLocalFileHoldAppend, mod_key)
         }
-        DiffBlockKind::Added => tr("移除本地多出的更改", "Remove local addition").to_owned(),
-        DiffBlockKind::Removed => tr(
-            "恢复左侧已删除内容到本地",
-            "Restore deleted lines to local file",
-        )
-        .to_owned(),
+        DiffBlockKind::Added => tr!(CHANGE_REMOVE_LOCAL_ADDITION).to_owned(),
+        DiffBlockKind::Removed => tr!(CHANGE_RESTORE_DELETED_LINES_LOCAL_FILE).to_owned(),
     }
 }
 
@@ -470,27 +464,15 @@ impl DesktopView {
             && parent_oid.is_none()
             && item.total_commit_files > 1;
         let rewrite_disabled_reason = if !writable {
-            Some(tr("工作树正在执行操作", "Worktree is busy").to_owned())
+            Some(tr!(CHANGE_WORKTREE_BUSY).to_owned())
         } else if !is_single {
-            Some(tr("仅支持单条提交", "Requires a single selected commit").to_owned())
+            Some(tr!(CHANGE_REQUIRES_SINGLE_SELECTED_COMMIT).to_owned())
         } else if is_merge {
-            Some(
-                tr(
-                    "合并提交不支持拆分或丢弃部分文件",
-                    "Not available for merge commits",
-                )
-                .to_owned(),
-            )
+            Some(tr!(CHANGE_NOT_AVAILABLE_MERGE_COMMITS).to_owned())
         } else if parent_oid.is_some() {
-            Some(tr("请在主变更列表操作", "Use the primary change list").to_owned())
+            Some(tr!(CHANGE_USE_PRIMARY_CHANGE_LIST).to_owned())
         } else if item.total_commit_files <= 1 {
-            Some(
-                tr(
-                    "已包含提交的全部更改",
-                    "All changes in the commit are selected",
-                )
-                .to_owned(),
-            )
+            Some(tr!(CHANGE_ALL_CHANGES_COMMIT_ARE_SELECTED).to_owned())
         } else {
             None
         };
@@ -515,7 +497,7 @@ impl DesktopView {
             let p_oid = parent_oid.clone();
             items.push(ctx_item(
                 "chg-show-diff",
-                tr("显示差异", "Show Diff"),
+                tr!(CHANGE_SHOW_DIFF),
                 Some(shortcut_diff),
                 None,
                 true,
@@ -548,7 +530,7 @@ impl DesktopView {
             let p_oid = parent_oid.clone();
             items.push(ctx_item(
                 "chg-show-diff-new-tab",
-                tr("在新标签页中显示差异", "Show Diff in a New Tab"),
+                tr!(CHANGE_SHOW_DIFF_NEW_TAB),
                 None,
                 None,
                 true,
@@ -575,7 +557,7 @@ impl DesktopView {
             let enabled = !is_deleted_in_commit || has_local_file;
             items.push(ctx_item(
                 "chg-compare-local",
-                tr("与本地文件比较", "Compare with Local"),
+                tr!(CHANGE_COMPARE_LOCAL),
                 None,
                 None,
                 enabled,
@@ -604,7 +586,7 @@ impl DesktopView {
             let enabled = !is_added || has_local_file;
             items.push(ctx_item(
                 "chg-compare-before-local",
-                tr("变更前与本地比较", "Compare Before with Local"),
+                tr!(CHANGE_COMPARE_BEFORE_LOCAL),
                 None,
                 None,
                 enabled,
@@ -627,11 +609,10 @@ impl DesktopView {
         {
             let edit_p = edit_local_path.clone();
             let enabled = edit_p.is_some();
-            let sub = (!enabled)
-                .then(|| tr("本地工作区不存在此文件", "File does not exist locally").to_owned());
+            let sub = (!enabled).then(|| tr!(CHANGE_FILE_DOES_NOT_EXIST_LOCALLY).to_owned());
             items.push(ctx_item(
                 "chg-edit-source",
-                tr("编辑源文件", "Edit Source"),
+                tr!(CHANGE_EDIT_SOURCE),
                 Some(shortcut_edit),
                 sub,
                 enabled,
@@ -652,12 +633,10 @@ impl DesktopView {
             let oid = primary_oid.clone();
             let p = file.path.clone();
             let enabled = !oid.is_empty() && !is_deleted_in_commit;
-            let sub = is_deleted_in_commit.then(|| {
-                tr("该文件在此提交中已删除", "File was deleted in this commit").to_owned()
-            });
+            let sub = is_deleted_in_commit.then(|| tr!(CHANGE_FILE_WAS_DELETED_COMMIT).to_owned());
             items.push(ctx_item(
                 "chg-open-repo-version",
-                tr("打开仓库版本", "Open Repository Version"),
+                tr!(CHANGE_OPEN_REPOSITORY_VERSION),
                 None,
                 sub,
                 enabled,
@@ -680,7 +659,7 @@ impl DesktopView {
             let p_oid = parent_oid.clone();
             items.push(ctx_item(
                 "chg-revert-selected",
-                tr("还原选定更改", "Revert Selected Changes"),
+                tr!(CHANGE_REVERT_SELECTED_CHANGES),
                 None,
                 None,
                 writable && !o.is_empty(),
@@ -709,7 +688,7 @@ impl DesktopView {
             let p_oid = parent_oid.clone();
             items.push(ctx_item(
                 "chg-cherry-pick-selected",
-                tr("拣选选定更改", "Cherry-Pick Selected Changes"),
+                tr!(CHANGE_CHERRY_PICK_SELECTED_CHANGES),
                 None,
                 None,
                 writable && !o.is_empty(),
@@ -737,10 +716,7 @@ impl DesktopView {
             let f = file.clone();
             items.push(ctx_item(
                 "chg-extract-selected",
-                tr(
-                    "将选定更改提取为独立提交…",
-                    "Extract Selected Changes to Separate Commit…",
-                ),
+                tr!(CHANGE_EXTRACT_SELECTED_CHANGES_SEPARATE_COMMIT_ACTION),
                 None,
                 rewrite_disabled_reason.clone(),
                 can_rewrite_single,
@@ -764,7 +740,7 @@ impl DesktopView {
             let f = file.clone();
             items.push(ctx_item(
                 "chg-drop-selected",
-                tr("丢弃选定更改…", "Drop Selected Changes…"),
+                tr!(CHANGE_DROP_SELECTED_CHANGES_ACTION),
                 None,
                 rewrite_disabled_reason,
                 can_rewrite_single,
@@ -792,7 +768,7 @@ impl DesktopView {
             let p_oid = parent_oid.clone();
             items.push(ctx_item(
                 "chg-create-patch",
-                tr("创建补丁…", "Create Patch…"),
+                tr!(CHANGE_CREATE_PATCH_ACTION),
                 None,
                 None,
                 !o.is_empty(),
@@ -817,7 +793,7 @@ impl DesktopView {
             let f = file.clone();
             items.push(ctx_item(
                 "chg-get-from-revision",
-                tr("从此修订获取文件…", "Get from Revision…"),
+                tr!(CHANGE_GET_REVISION_ACTION),
                 None,
                 None,
                 writable && !oid.is_empty(),
@@ -844,7 +820,7 @@ impl DesktopView {
             let p = file.path.clone();
             items.push(ctx_item(
                 "chg-history-up-to-here",
-                tr("截至此处的历史记录", "History Up to Here"),
+                tr!(CHANGE_HISTORY_UP_HERE),
                 None,
                 None,
                 true,
@@ -858,7 +834,7 @@ impl DesktopView {
 
         items.push(ctx_item(
             "chg-show-changes-to-parents",
-            tr("显示相对于父提交的更改", "Show Changes to Parents"),
+            tr!(CHANGE_SHOW_CHANGES_PARENTS),
             None,
             None,
             true,
@@ -880,7 +856,7 @@ impl DesktopView {
             let rel = file.path.display().to_string();
             items.push(ctx_item(
                 "chg-copy-rel-path",
-                tr("复制相对路径", "Copy Relative Path"),
+                tr!(COMMON_COPY_RELATIVE_PATH),
                 None,
                 None,
                 true,
@@ -888,7 +864,7 @@ impl DesktopView {
                 cx,
                 move |view, _, window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()));
-                    view.notice = Some(tr("已复制相对路径", "Copied relative path").to_owned());
+                    view.notice = Some(tr!(CHANGE_COPIED_RELATIVE_PATH).to_owned());
                     view.close_overlay(window, cx);
                 },
             ));
@@ -898,7 +874,7 @@ impl DesktopView {
             let abs = target.root.join(&file.path).display().to_string();
             items.push(ctx_item(
                 "chg-copy-abs-path",
-                tr("复制绝对路径", "Copy Absolute Path"),
+                tr!(COMMON_COPY_ABSOLUTE_PATH),
                 None,
                 None,
                 true,
@@ -906,7 +882,7 @@ impl DesktopView {
                 cx,
                 move |view, _, window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(abs.clone()));
-                    view.notice = Some(tr("已复制绝对路径", "Copied absolute path").to_owned());
+                    view.notice = Some(tr!(CHANGE_COPIED_ABSOLUTE_PATH).to_owned());
                     view.close_overlay(window, cx);
                 },
             ));
@@ -918,9 +894,9 @@ impl DesktopView {
             items.push(ctx_item(
                 "chg-reveal-finder",
                 if cfg!(target_os = "macos") {
-                    tr("在 Finder 中显示", "Reveal in Finder")
+                    tr!(COMMON_REVEAL_FINDER)
                 } else {
-                    tr("在文件管理器中显示", "Show in File Manager")
+                    tr!(CHANGE_SHOW_FILE_MANAGER)
                 },
                 None,
                 None,
@@ -985,11 +961,7 @@ impl DesktopView {
             let p_oid = parent_oid.clone();
             items.push(ctx_item(
                 "chg-dir-revert",
-                if is_zh() {
-                    format!("还原此目录的 {count} 个文件更改")
-                } else {
-                    format!("Revert {count} Selected Changes")
-                },
+                tr_format!(ChangeRevertSelectedChangesCount, count),
                 None,
                 None,
                 writable && !o.is_empty() && !f.is_empty(),
@@ -1018,11 +990,7 @@ impl DesktopView {
             let p_oid = parent_oid.clone();
             items.push(ctx_item(
                 "chg-dir-pick",
-                if is_zh() {
-                    format!("拣选此目录的 {count} 个文件更改")
-                } else {
-                    format!("Cherry-Pick {count} Selected Changes")
-                },
+                tr_format!(ChangeCherryPickSelectedChangesCount, count),
                 None,
                 None,
                 writable && !o.is_empty() && !f.is_empty(),
@@ -1050,10 +1018,7 @@ impl DesktopView {
             let f = files.clone();
             items.push(ctx_item(
                 "chg-dir-extract",
-                tr(
-                    "将此目录更改提取为独立提交…",
-                    "Extract Selected Changes to Separate Commit…",
-                ),
+                tr!(CHANGE_EXTRACT_SELECTED_CHANGES_SEPARATE_COMMIT_ACTION_CHANGE),
                 None,
                 None,
                 can_rewrite,
@@ -1071,7 +1036,7 @@ impl DesktopView {
             let f = files.clone();
             items.push(ctx_item(
                 "chg-dir-drop",
-                tr("丢弃此目录更改…", "Drop Selected Changes…"),
+                tr!(CHANGE_DROP_SELECTED_CHANGES_ACTION_CHANGE),
                 None,
                 None,
                 can_rewrite,
@@ -1092,7 +1057,7 @@ impl DesktopView {
             let p_oid = parent_oid.clone();
             items.push(ctx_item(
                 "chg-dir-patch",
-                tr("从此目录创建补丁…", "Create Patch…"),
+                tr!(CHANGE_CREATE_PATCH_ACTION_CHANGE),
                 None,
                 None,
                 !o.is_empty() && !f.is_empty(),
@@ -1117,7 +1082,7 @@ impl DesktopView {
             let f = files.clone();
             items.push(ctx_item(
                 "chg-dir-get-rev",
-                tr("从此修订获取目录文件…", "Get from Revision…"),
+                tr!(CHANGE_GET_REVISION_ACTION_CHANGE),
                 None,
                 None,
                 writable && !oid.is_empty() && !f.is_empty(),
@@ -1137,7 +1102,7 @@ impl DesktopView {
 
         items.push(ctx_item(
             "chg-dir-show-parents",
-            tr("显示相对于父提交的更改", "Show Changes to Parents"),
+            tr!(CHANGE_SHOW_CHANGES_PARENTS),
             None,
             None,
             true,
@@ -1158,7 +1123,7 @@ impl DesktopView {
             let rel = dir_target.dir_path.display().to_string();
             items.push(ctx_item(
                 "chg-dir-copy-rel",
-                tr("复制目录相对路径", "Copy Relative Path"),
+                tr!(CHANGE_COPY_RELATIVE_PATH),
                 None,
                 None,
                 true,
@@ -1166,8 +1131,7 @@ impl DesktopView {
                 cx,
                 move |view, _, window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(rel.clone()));
-                    view.notice =
-                        Some(tr("已复制目录相对路径", "Copied directory path").to_owned());
+                    view.notice = Some(tr!(CHANGE_COPIED_DIRECTORY_PATH).to_owned());
                     view.close_overlay(window, cx);
                 },
             ));
@@ -1179,9 +1143,9 @@ impl DesktopView {
             items.push(ctx_item(
                 "chg-dir-reveal",
                 if cfg!(target_os = "macos") {
-                    tr("在 Finder 中显示", "Reveal in Finder")
+                    tr!(COMMON_REVEAL_FINDER)
                 } else {
-                    tr("在文件管理器中显示", "Show in File Manager")
+                    tr!(CHANGE_SHOW_FILE_MANAGER)
                 },
                 None,
                 None,
@@ -1267,11 +1231,7 @@ impl DesktopView {
             )
         };
         let badge = if oids.len() > 1 {
-            if is_zh() {
-                format!("{} 条提交差异", oids.len())
-            } else {
-                format!("{} commits diff", oids.len())
-            }
+            tr_format!(ChangeCommitsDiff, count = oids.len())
         } else {
             format!("Diff · {primary}")
         };
@@ -1522,9 +1482,7 @@ impl DesktopView {
                             *raw_diff = None;
                             *patch = None;
                             *ignored_ws_empty = ignore_whitespace;
-                            *empty_notice = Some(
-                                tr("此文件没有文本差异", "No text diff for this file").to_owned(),
-                            );
+                            *empty_notice = Some(tr!(COMMON_NO_TEXT_DIFF_FILE).to_owned());
                         }
                         Ok(diff_text) => {
                             let (parsed, job) =
@@ -1586,15 +1544,9 @@ impl DesktopView {
 
         let name = file_name(&file.path);
         let title = if use_before {
-            if is_zh() {
-                format!("{name} (变更前↔本地)")
-            } else {
-                format!("{name} (Before↔Local)")
-            }
-        } else if is_zh() {
-            format!("{name} (↔本地)")
+            tr_format!(ChangeBeforeLocal, name)
         } else {
-            format!("{name} (↔Local)")
+            tr_format!(ChangeLocal, name)
         };
         let tooltip = if use_before {
             format!("{} · {} (Before) ↔ Local", file.path.display(), primary)
@@ -1602,15 +1554,9 @@ impl DesktopView {
             format!("{} · {} ↔ Local", file.path.display(), primary)
         };
         let badge = if use_before {
-            if is_zh() {
-                format!("{primary} 变更前 ↔ 本地文件")
-            } else {
-                format!("{primary} (Before) ↔ Local")
-            }
-        } else if is_zh() {
-            format!("{primary} ↔ 本地文件")
+            tr_format!(ChangeBeforeLocalPrimary, primary)
         } else {
-            format!("{primary} ↔ Local")
+            tr_format!(ChangeLocalPrimary, primary)
         };
 
         let id = self.custom_tabs.alloc_id();
@@ -1752,11 +1698,8 @@ impl DesktopView {
                                 *patch = None;
                                 *ignored_ws_empty = false;
                                 *empty_notice = Some(
-                                    tr(
-                                        "所选修订与当前本地工作区均不存在此文件",
-                                        "File does not exist in either the selected revision or local working tree",
-                                    )
-                                    .to_owned(),
+                                    tr!(CHANGE_FILE_DOES_NOT_EXIST_EITHER_SELECTED_REVISION)
+                                        .to_owned(),
                                 );
                             } else if cmp.diff.trim().is_empty() {
                                 *error = None;
@@ -1765,15 +1708,12 @@ impl DesktopView {
                                 *patch = None;
                                 *ignored_ws_empty = ignore_whitespace;
                                 *empty_notice = Some(
-                                    tr(
-                                        "所选版本与当前本地文件内容完全一致（无差异）",
-                                        "Contents are identical to the local working-tree file",
-                                    )
-                                    .to_owned(),
+                                    tr!(CHANGE_CONTENTS_ARE_IDENTICAL_LOCAL_WORKING_TREE_FILE)
+                                        .to_owned(),
                                 );
                             } else {
-                                let applicable = !ignore_whitespace
-                                    && diff_apply::is_diff_applicable(&cmp.diff);
+                                let applicable =
+                                    !ignore_whitespace && diff_apply::is_diff_applicable(&cmp.diff);
                                 let (parsed, job) =
                                     ParsedPatch::for_path_async(&cmp.diff, Some(path.as_path()));
                                 let rc = Rc::new(parsed);
@@ -1983,15 +1923,9 @@ impl DesktopView {
                             }
                         }
                         view.notice = Some(if append {
-                            if is_zh() {
-                                format!("已将左侧差异块追加到本地 {}", local_path.display())
-                            } else {
-                                format!("Appended left block to {}", local_path.display())
-                            }
-                        } else if is_zh() {
-                            format!("已将左侧差异块应用到本地 {}", local_path.display())
+                            tr_format!(ChangeAppendedLeftBlock, local_path = local_path.display())
                         } else {
-                            format!("Applied left block to {}", local_path.display())
+                            tr_format!(ChangeAppliedLeftBlock, local_path = local_path.display())
                         });
                         // Reload diff seamlessly (keep current scroll & content while recomputing)
                         view.load_local_compare_tab_async(
@@ -2080,11 +2014,10 @@ impl DesktopView {
             let _ = this.update(cx, |view, cx| {
                 match res {
                     Ok(()) => {
-                        view.notice = Some(if is_zh() {
-                            format!("已撤销对 {} 的差异块应用", local_path.display())
-                        } else {
-                            format!("Undid block apply on {}", local_path.display())
-                        });
+                        view.notice = Some(tr_format!(
+                            ChangeUndidBlockApply,
+                            local_path = local_path.display()
+                        ));
                         view.load_local_compare_tab_async(
                             tab_id, target, oids, file, use_before, parent_oid, cx,
                         );
@@ -2245,7 +2178,7 @@ impl DesktopView {
                         div()
                             .id(("close-custom-tab", close_id as usize))
                             .role(Role::Button)
-                            .aria_label(tr("关闭标签页", "Close tab"))
+                            .aria_label(tr!(CHANGE_CLOSE_TAB))
                             .size(px(16.))
                             .rounded(px(3.))
                             .flex()
@@ -2304,15 +2237,7 @@ impl DesktopView {
                         p.unified_block_rows.len()
                     }
                 });
-                let diff_count_label = (diff_count > 0).then(|| {
-                    if is_zh() {
-                        format!("{diff_count} 处差异")
-                    } else if diff_count == 1 {
-                        "1 difference".to_owned()
-                    } else {
-                        format!("{diff_count} differences")
-                    }
-                });
+                let diff_count_label = (diff_count > 0).then(|| tr_format!(DiffCount, diff_count));
 
                 let undo_count = undo_stack.len();
                 let local_actions = match source.as_ref() {
@@ -2354,7 +2279,7 @@ impl DesktopView {
                         command_button("custom-diff-prev", "↑", false, diff_count > 0)
                             .h(px(23.))
                             .px(px(6.))
-                            .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                            .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
                             .when(diff_count > 0, |btn| {
                                 btn.on_click(cx.listener(move |view, _, _, cx| {
                                     view.jump_custom_diff_block(tab_id, -1, cx);
@@ -2365,7 +2290,7 @@ impl DesktopView {
                         command_button("custom-diff-next", "↓", false, diff_count > 0)
                             .h(px(23.))
                             .px(px(6.))
-                            .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                            .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
                             .when(diff_count > 0, |btn| {
                                 btn.on_click(cx.listener(move |view, _, _, cx| {
                                     view.jump_custom_diff_block(tab_id, 1, cx);
@@ -2398,20 +2323,12 @@ impl DesktopView {
                             .child(lbl)
                     }))
                     .when(undo_count > 0, |bar| {
-                        let undo_label = if is_zh() {
-                            format!("撤销 ({undo_count})")
-                        } else {
-                            format!("Undo ({undo_count})")
-                        };
+                        let undo_label = tr_format!(CommonUndo, undo_count);
                         bar.child(
                             command_button("custom-diff-undo", undo_label, false, undo_enabled)
                                 .h(px(23.))
                                 .tooltip(tooltip(
-                                    tr(
-                                        "撤销上一次应用到本地文件的差异块",
-                                        "Undo last applied diff block on local file",
-                                    )
-                                    .to_owned(),
+                                    tr!(CHANGE_UNDO_LAST_APPLIED_DIFF_BLOCK_LOCAL_FILE).to_owned(),
                                 ))
                                 .when(undo_enabled, |btn| {
                                     btn.on_click(cx.listener(move |view, _, _, cx| {
@@ -2423,7 +2340,7 @@ impl DesktopView {
                     .child(
                         command_button(
                             "custom-diff-refresh",
-                            tr("刷新", "Refresh"),
+                            tr!(CHANGE_REFRESH),
                             false,
                             refresh_enabled,
                         )
@@ -2448,7 +2365,7 @@ impl DesktopView {
                             b.child(
                                 command_button(
                                     "custom-diff-edit-local",
-                                    tr("编辑本地", "Edit Local"),
+                                    tr!(CHANGE_EDIT_LOCAL),
                                     false,
                                     true,
                                 )
@@ -2470,7 +2387,7 @@ impl DesktopView {
                             b.child(
                                 command_button(
                                     "custom-diff-restore-rev",
-                                    tr("恢复此版本", "Get Version"),
+                                    tr!(CHANGE_GET_VERSION),
                                     false,
                                     writable,
                                 )
@@ -2504,9 +2421,9 @@ impl DesktopView {
                         command_button(
                             "custom-diff-toggle-mode",
                             if self.diff_side_by_side {
-                                tr("并排", "Side-by-Side")
+                                tr!(CHANGE_SIDE_SIDE)
                             } else {
-                                tr("统一", "Unified")
+                                tr!(COMMON_UNIFIED_CHANGE)
                             },
                             false,
                             true,
@@ -2523,7 +2440,7 @@ impl DesktopView {
                         icon_button(
                             "custom-diff-fullscreen",
                             Icon::Maximize,
-                            tr("全屏查看完整文件对比", "Fullscreen Full-File Diff"),
+                            tr!(COMMON_FULLSCREEN_FULL_FILE_DIFF),
                         )
                         .size(px(23.))
                         .on_click(cx.listener(
@@ -2539,16 +2456,12 @@ impl DesktopView {
                         )),
                     )
                     .child(
-                        icon_button(
-                            "custom-diff-close-btn",
-                            Icon::Close,
-                            tr("关闭标签页", "Close tab"),
-                        )
-                        .size(px(23.))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.custom_tabs.close(tab_id);
-                            cx.notify();
-                        })),
+                        icon_button("custom-diff-close-btn", Icon::Close, tr!(CHANGE_CLOSE_TAB))
+                            .size(px(23.))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.custom_tabs.close(tab_id);
+                                cx.notify();
+                            })),
                     );
 
                 let body = self.render_custom_diff_body(
@@ -2605,14 +2518,10 @@ impl DesktopView {
                         truncated: true,
                         total_bytes,
                         ..
-                    }) => Some(if is_zh() {
-                        format!("文件较大（{}），仅预览前 2 MiB", format_bytes(*total_bytes))
-                    } else {
-                        format!(
-                            "Large file ({}), showing first 2 MiB",
-                            format_bytes(*total_bytes)
-                        )
-                    }),
+                    }) => Some(tr_format!(
+                        ChangeLargeFileShowingFirst2Mib,
+                        value = format_bytes(*total_bytes)
+                    )),
                     _ => None,
                 };
                 let writable = self.daily_can_write();
@@ -2627,11 +2536,7 @@ impl DesktopView {
                     .border_b_1()
                     .border_color(rgb(theme().border))
                     .child(pill(
-                        if is_zh() {
-                            format!("只读快照 · {short_oid}")
-                        } else {
-                            format!("Read-only · {short_oid}")
-                        },
+                        tr_format!(ChangeReadOnly, short_oid),
                         theme().accent_bg,
                         theme().accent_border,
                         theme().link,
@@ -2650,7 +2555,7 @@ impl DesktopView {
                     .child(
                         command_button(
                             "repo-ver-compare-local",
-                            tr("与本地比较", "Compare with Local"),
+                            tr!(COMMON_COMPARE_LOCAL),
                             false,
                             true,
                         )
@@ -2669,7 +2574,7 @@ impl DesktopView {
                     .child(
                         command_button(
                             "repo-ver-get",
-                            tr("恢复到本地…", "Get from Revision…"),
+                            tr!(CHANGE_GET_REVISION_ACTION_DETAIL),
                             false,
                             writable,
                         )
@@ -2688,15 +2593,9 @@ impl DesktopView {
                     )
                     .when(has_copy_text, |bar| {
                         bar.child(
-                            command_button(
-                                "repo-ver-copy",
-                                tr("复制全文", "Copy All"),
-                                false,
-                                true,
-                            )
-                            .h(px(23.))
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| {
+                            command_button("repo-ver-copy", tr!(CHANGE_COPY_ALL), false, true)
+                                .h(px(23.))
+                                .on_click(cx.listener(move |view, _, _, cx| {
                                     if let Some(tab) =
                                         view.custom_tabs.tabs.iter().find(|t| t.id == tab_id)
                                         && let CustomMainTabKind::RepoVersion {
@@ -2707,18 +2606,15 @@ impl DesktopView {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             content.clone(),
                                         ));
-                                        view.notice = Some(
-                                            tr("已复制快照内容", "Copied revision content")
-                                                .to_owned(),
-                                        );
+                                        view.notice =
+                                            Some(tr!(CHANGE_COPIED_REVISION_CONTENT).to_owned());
                                         cx.notify();
                                     }
-                                },
-                            )),
+                                })),
                         )
                     })
                     .child(
-                        icon_button("repo-ver-close", Icon::Close, tr("关闭标签页", "Close tab"))
+                        icon_button("repo-ver-close", Icon::Close, tr!(CHANGE_CLOSE_TAB))
                             .size(px(23.))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.custom_tabs.close(tab_id);
@@ -2727,7 +2623,7 @@ impl DesktopView {
                     );
 
                 let body: AnyElement = if *loading {
-                    empty(tr("正在读取仓库版本…", "Loading repository version…")).into_any_element()
+                    empty(tr!(CHANGE_LOADING_REPOSITORY_VERSION_ACTION)).into_any_element()
                 } else if let Some(err) = error {
                     empty(err.clone()).into_any_element()
                 } else if let Some(ed) = editor {
@@ -2740,20 +2636,13 @@ impl DesktopView {
                         .child(ed.clone())
                         .into_any_element()
                 } else if let Some(ProjectFileContent::Binary { total_bytes }) = content {
-                    empty(if is_zh() {
-                        format!(
-                            "二进制文件快照（{}），暂不支持文本预览",
-                            format_bytes(*total_bytes)
-                        )
-                    } else {
-                        format!(
-                            "Binary snapshot ({}), text preview unavailable",
-                            format_bytes(*total_bytes)
-                        )
-                    })
+                    empty(tr_format!(
+                        ChangeBinarySnapshotTextPreviewUnavailable,
+                        value = format_bytes(*total_bytes)
+                    ))
                     .into_any_element()
                 } else {
-                    empty(tr("无法显示此快照", "Unable to display snapshot")).into_any_element()
+                    empty(tr!(CHANGE_CANNOT_DISPLAY_SNAPSHOT)).into_any_element()
                 };
 
                 div()
@@ -2834,7 +2723,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if loading && patch.is_none() {
-            empty(tr("正在计算差异…", "Computing diff…")).into_any_element()
+            empty(tr!(CHANGE_COMPUTING_DIFF_ACTION)).into_any_element()
         } else if let Some(err) = error {
             empty(err.clone()).into_any_element()
         } else if let Some(parsed) = patch.clone() {
@@ -2893,7 +2782,7 @@ impl DesktopView {
                 Some(self.diff_selection_host(cx)),
             )
         } else if loading {
-            empty(tr("正在计算差异…", "Computing diff…")).into_any_element()
+            empty(tr!(CHANGE_COMPUTING_DIFF_ACTION)).into_any_element()
         } else if ignored_ws_empty && self.diff_ignore_whitespace {
             let empty_id = if list_id.starts_with("fullscreen") {
                 "fs-custom-diff-ws-empty"
@@ -2905,7 +2794,7 @@ impl DesktopView {
             empty(
                 empty_notice
                     .clone()
-                    .unwrap_or_else(|| tr("没有差异", "No differences").to_owned()),
+                    .unwrap_or_else(|| tr!(CHANGE_NO_DIFFERENCES).to_owned()),
             )
             .into_any_element()
         }
@@ -2921,10 +2810,10 @@ impl DesktopView {
                 .child(
                     self.fullscreen_header_shell(cx).child(
                         self.fullscreen_drag_region()
-                            .child(elide(tr("文件对比", "File Diff")).flex_1().min_w_0()),
+                            .child(elide(tr!(CHANGE_FILE_DIFF)).flex_1().min_w_0()),
                     ),
                 )
-                .child(empty(tr("对比标签页已关闭", "Diff tab is closed")));
+                .child(empty(tr!(CHANGE_DIFF_TAB_CLOSED)));
         };
         let CustomMainTabKind::Diff {
             path,
@@ -2954,10 +2843,10 @@ impl DesktopView {
                 .child(
                     self.fullscreen_header_shell(cx).child(
                         self.fullscreen_drag_region()
-                            .child(elide(tr("文件对比", "File Diff")).flex_1().min_w_0()),
+                            .child(elide(tr!(CHANGE_FILE_DIFF)).flex_1().min_w_0()),
                     ),
                 )
-                .child(empty(tr("不支持全屏的标签页类型", "Unsupported tab kind")));
+                .child(empty(tr!(CHANGE_UNSUPPORTED_TAB_KIND)));
         };
         let diff_count = patch.as_ref().map_or(0, |p| {
             if self.diff_side_by_side {
@@ -2966,15 +2855,7 @@ impl DesktopView {
                 p.unified_block_rows.len()
             }
         });
-        let diff_count_label = (diff_count > 0).then(|| {
-            if is_zh() {
-                format!("{diff_count} 处差异")
-            } else if diff_count == 1 {
-                "1 difference".to_owned()
-            } else {
-                format!("{diff_count} differences")
-            }
-        });
+        let diff_count_label = (diff_count > 0).then(|| tr_format!(DiffCount, diff_count));
         let undo_count = undo_stack.len();
         let local_actions = match source.as_ref() {
             DiffTabSource::LocalCompare {
@@ -3007,7 +2888,7 @@ impl DesktopView {
                 command_button("fs-custom-diff-prev", "↑", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
-                    .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                    .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(move |view, _, _, cx| {
                             view.jump_custom_diff_block(tab_id, -1, cx);
@@ -3018,7 +2899,7 @@ impl DesktopView {
                 command_button("fs-custom-diff-next", "↓", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
-                    .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                    .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(move |view, _, _, cx| {
                             view.jump_custom_diff_block(tab_id, 1, cx);
@@ -3045,7 +2926,7 @@ impl DesktopView {
                                 .flex_shrink_0()
                                 .text_size(px(11.))
                                 .text_color(rgb(theme().subtle))
-                                .child(tr("加载中…", "Loading…")),
+                                .child(tr!(COMMON_LOADING_ACTION)),
                         )
                     })
                     .when_some(diff_count_label, |bar, lbl| {
@@ -3060,20 +2941,12 @@ impl DesktopView {
                     }),
             )
             .when(undo_count > 0, |bar| {
-                let undo_label = if is_zh() {
-                    format!("撤销 ({undo_count})")
-                } else {
-                    format!("Undo ({undo_count})")
-                };
+                let undo_label = tr_format!(CommonUndo, undo_count);
                 bar.child(
                     command_button("fs-custom-diff-undo", undo_label, false, undo_enabled)
                         .h(px(23.))
                         .tooltip(tooltip(
-                            tr(
-                                "撤销上一次应用到本地文件的差异块",
-                                "Undo last applied diff block on local file",
-                            )
-                            .to_owned(),
+                            tr!(CHANGE_UNDO_LAST_APPLIED_DIFF_BLOCK_LOCAL_FILE).to_owned(),
                         ))
                         .when(undo_enabled, |btn| {
                             btn.on_click(cx.listener(move |view, _, _, cx| {
@@ -3085,7 +2958,7 @@ impl DesktopView {
             .child(
                 command_button(
                     "fs-custom-diff-refresh",
-                    tr("刷新", "Refresh"),
+                    tr!(CHANGE_REFRESH),
                     false,
                     refresh_enabled,
                 )
@@ -3109,7 +2982,7 @@ impl DesktopView {
                     b.child(
                         command_button(
                             "fs-custom-diff-edit-local",
-                            tr("编辑本地", "Edit Local"),
+                            tr!(CHANGE_EDIT_LOCAL),
                             false,
                             true,
                         )
@@ -3127,7 +3000,7 @@ impl DesktopView {
                     b.child(
                         command_button(
                             "fs-custom-diff-restore-rev",
-                            tr("恢复此版本", "Get Version"),
+                            tr!(CHANGE_GET_VERSION),
                             false,
                             writable,
                         )
@@ -3217,10 +3090,7 @@ impl DesktopView {
             .unwrap_or_default();
         let message_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "输入拆分出的新提交说明…",
-                    "Commit message for extracted changes…",
-                ),
+                msg::CHANGE_COMMIT_MESSAGE_EXTRACTED_CHANGES_ACTION,
                 default_msg,
                 true,
                 cx,
@@ -3253,10 +3123,10 @@ impl DesktopView {
             .take(5)
             .map(|f| f.path.display().to_string())
             .collect::<Vec<_>>()
-            .join("、");
+            .join(tr!(LIST_SEPARATOR));
         let more = form.files.len().saturating_sub(5);
         let files_line = if more > 0 {
-            format!("{file_preview} 等 {} 个文件", form.files.len())
+            tr_format!(ChangeMoreFilesTotal, file_preview, count = form.files.len())
         } else {
             file_preview
         };
@@ -3269,23 +3139,17 @@ impl DesktopView {
             .on_action(cx.listener(|view, _: &Confirm, window, cx| {
                 view.submit_extract_changes(window, cx);
             }))
-            .child(dialog_heading(tr(
-                "将选定更改提取为独立提交",
-                "Extract Selected Changes to Separate Commit",
+            .child(dialog_heading(tr!(
+                CHANGE_EXTRACT_SELECTED_CHANGES_SEPARATE_COMMIT
             )))
             .child(
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(theme().muted))
-                    .child(if is_zh() {
-                        format!(
-                            "从提交 {short} 中拆出以下更改并形成紧随其后的新提交（纯对象树重写，不改动当前工作区）："
-                        )
-                    } else {
-                        format!(
-                            "Extract the selected changes from {short} into a new commit right after it (in-memory tree split without modifying your working tree):"
-                        )
-                    }),
+                    .child(tr_format!(
+                        ChangeExtractSelectedChangesIntoNewCommitRight,
+                        short
+                    )),
             )
             .child(
                 div()
@@ -3300,14 +3164,15 @@ impl DesktopView {
                     .child(files_line),
             )
             .child(div().h(px(92.)).child(form.message_input.clone()))
-            .children(
-                form.error
-                    .clone()
-                    .map(|e| div().text_size(px(12.)).text_color(rgb(theme().error)).child(e)),
-            )
+            .children(form.error.clone().map(|e| {
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(theme().error))
+                    .child(e)
+            }))
             .child(self.review_buttons(
                 "confirm-extract-changes",
-                tr("提取为独立提交", "Extract Commit"),
+                tr!(CHANGE_EXTRACT_COMMIT),
                 enabled,
                 Self::submit_extract_changes,
                 cx,
@@ -3327,7 +3192,7 @@ impl DesktopView {
         }
         let msg = form.message_input.read(cx).text().trim().to_owned();
         if msg.is_empty() {
-            form.error = Some(tr("请输入新提交的说明", "Please enter a commit message").into());
+            form.error = Some(tr!(CHANGE_PLEASE_ENTER_COMMIT_MESSAGE).into());
             cx.notify();
             return;
         }
@@ -3393,25 +3258,16 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr(
-                "确认丢弃选定更改",
-                "Drop Selected Changes",
-            )))
+            .child(dialog_heading(tr!(CHANGE_DROP_SELECTED_CHANGES)))
             .child(
                 div()
                     .text_size(px(12.5))
                     .text_color(rgb(theme().text))
-                    .child(if is_zh() {
-                        format!(
-                            "将从提交 {short} 中永久移除以下 {} 个文件的更改：",
-                            form.files.len()
-                        )
-                    } else {
-                        format!(
-                            "Remove changes to the following {} file(s) from commit {short}:",
-                            form.files.len()
-                        )
-                    }),
+                    .child(tr_format!(
+                        ChangeRemoveFromCommit,
+                        short,
+                        count = form.files.len()
+                    )),
             )
             .child(
                 div()
@@ -3439,20 +3295,14 @@ impl DesktopView {
                     .text_size(px(11.5))
                     .text_color(rgb(theme().warning))
                     .child(if form.is_head {
-                        tr(
-                            "此操作会改写当前 HEAD 提交并同步还原对应文件。若该提交已推送至远端，后续需谨慎同步。",
-                            "This rewrites HEAD and restores the affected files. Be careful if this commit was already pushed.",
-                        )
+                        tr!(CHANGE_REWRITES_HEAD_RESTORES_AFFECTED_FILES_BE_CAREFUL)
                     } else {
-                        tr(
-                            "此操作会改写历史并通过 Rebase 重放后续提交（要求工作区干净）；若发生冲突将暂停等待解决。",
-                            "This rewrites history and replays later commits via rebase (requires a clean working tree).",
-                        )
+                        tr!(CHANGE_REWRITES_HISTORY_REPLAYS_LATER_COMMITS_VIA_REBASE)
                     }),
             )
             .child(self.review_buttons(
                 "confirm-drop-changes",
-                tr("确认丢弃更改", "Drop Changes"),
+                tr!(CHANGE_DROP_CHANGES),
                 enabled,
                 Self::submit_drop_changes,
                 cx,
@@ -3530,22 +3380,16 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr("从此修订获取文件", "Get from Revision")))
+            .child(dialog_heading(tr!(COMMON_GET_REVISION)))
             .child(
                 div()
                     .text_size(px(12.5))
                     .text_color(rgb(theme().text))
-                    .child(if is_zh() {
-                        format!(
-                            "将用提交 {short} 中的版本覆盖当前工作区的以下 {} 个文件（若该修订已删除文件，则会移除本地文件）：",
-                            form.files.len()
-                        )
-                    } else {
-                        format!(
-                            "Overwrite the following {} working-tree file(s) with their version from {short} (or remove locally if deleted in that revision):",
-                            form.files.len()
-                        )
-                    }),
+                    .child(tr_format!(
+                        ChangeRestoreRevision,
+                        short,
+                        count = form.files.len()
+                    )),
             )
             .child(
                 div()
@@ -3573,15 +3417,12 @@ impl DesktopView {
                         .border_color(rgb(theme().warn_border))
                         .text_size(px(11.5))
                         .text_color(rgb(theme().warning))
-                        .child(tr(
-                            "注意：检测到目标文件在当前工作区存在未提交修改，覆盖后这些本地修改将被替换。",
-                            "Warning: target file(s) have uncommitted local edits that will be overwritten.",
-                        )),
+                        .child(tr!(CHANGE_OVERWRITE_WARNING)),
                 )
             })
             .child(self.review_buttons(
                 "confirm-get-from-revision",
-                tr("确认获取并覆盖", "Get from Revision"),
+                tr!(CHANGE_GET_REVISION),
                 enabled,
                 Self::submit_get_from_revision,
                 cx,
@@ -3664,10 +3505,7 @@ impl DesktopView {
                     dialog.loading = false;
                     match result {
                         Ok(text) if text.trim().is_empty() => {
-                            dialog.error = Some(
-                                tr("所选文件没有可导出的补丁差异", "No patch diff generated")
-                                    .to_owned(),
-                            );
+                            dialog.error = Some(tr!(CHANGE_NO_PATCH_DIFF_GENERATED).to_owned());
                         }
                         Ok(text) => {
                             dialog.patch_text = Some(text);
@@ -3694,18 +3532,19 @@ impl DesktopView {
         let stats = form.patch_text.as_ref().map(|text| {
             let lines = text.lines().count();
             let bytes = format_bytes(text.len() as u64);
-            if is_zh() {
-                format!("{} 个文件 · {lines} 行 · {bytes}", form.files.len())
-            } else {
-                format!("{} file(s) · {lines} lines · {bytes}", form.files.len())
-            }
+            tr_format!(
+                ChangePatchStatistics,
+                count = form.files.len(),
+                lines,
+                bytes
+            )
         });
         let has_patch = form.patch_text.is_some();
 
         let preview: AnyElement = if form.loading {
             div()
                 .h(preview_h)
-                .child(empty(tr("正在生成补丁…", "Generating patch…")))
+                .child(empty(tr!(CHANGE_GENERATING_PATCH_ACTION)))
                 .into_any_element()
         } else if let Some(err) = &form.error {
             div()
@@ -3719,9 +3558,9 @@ impl DesktopView {
             let truncated = total_lines > PREVIEW_LINE_CAP;
             let mut snippet = lines.join("\n");
             if truncated {
-                snippet.push_str(&format!(
-                    "\n… ({} more lines omitted from preview)",
-                    total_lines - PREVIEW_LINE_CAP
+                snippet.push_str(&tr_format!(
+                    ChangeOmittedLines,
+                    value = total_lines - PREVIEW_LINE_CAP
                 ));
             }
             div()
@@ -3742,7 +3581,7 @@ impl DesktopView {
         } else {
             div()
                 .h(preview_h)
-                .child(empty(tr("无补丁内容", "No patch content")))
+                .child(empty(tr!(CHANGE_NO_PATCH_CONTENT)))
                 .into_any_element()
         };
 
@@ -3755,10 +3594,7 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .child(dialog_heading(tr(
-                        "创建补丁（Create Patch）",
-                        "Create Patch",
-                    )))
+                    .child(dialog_heading(tr!(CHANGE_CREATE_PATCH)))
                     .children(
                         stats.map(|s| {
                             pill(s, theme().accent_bg, theme().accent_border, theme().link)
@@ -3779,14 +3615,14 @@ impl DesktopView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        text_button("close-create-patch", tr("关闭", "Close"), false).on_click(
+                        text_button("close-create-patch", tr!(COMMON_CLOSE), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
                     .child(
                         command_button(
                             "copy-create-patch",
-                            tr("复制到剪贴板", "Copy to Clipboard"),
+                            tr!(CHANGE_COPY_CLIPBOARD),
                             false,
                             has_patch,
                         )
@@ -3797,10 +3633,8 @@ impl DesktopView {
                                     && let Some(text) = d.patch_text.clone()
                                 {
                                     cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                    d.saved_notice = Some(
-                                        tr("已复制补丁到剪贴板", "Copied patch to clipboard")
-                                            .to_owned(),
-                                    );
+                                    d.saved_notice =
+                                        Some(tr!(CHANGE_COPIED_PATCH_CLIPBOARD).to_owned());
                                     cx.notify();
                                 }
                             }))
@@ -3809,7 +3643,7 @@ impl DesktopView {
                     .child(
                         command_button(
                             "save-create-patch",
-                            tr("保存为 .patch 文件…", "Save to File…"),
+                            tr!(CHANGE_SAVE_FILE_ACTION),
                             true,
                             has_patch,
                         )
@@ -3844,18 +3678,14 @@ impl DesktopView {
             let _ = this.update(cx, |view, cx| {
                 match write_res {
                     Ok(()) => {
-                        let msg = if is_zh() {
-                            format!("已保存补丁至 {}", dest.display())
-                        } else {
-                            format!("Saved patch to {}", dest.display())
-                        };
+                        let msg = tr_format!(ChangeSavedPatch, dest = dest.display());
                         if let Some(Overlay::Dialog(Dialog::CreatePatch(d))) = &mut view.overlay {
                             d.saved_notice = Some(msg.clone());
                         }
                         view.notice = Some(msg);
                     }
                     Err(e) => {
-                        let msg = format!("无法写入补丁文件（{e}）");
+                        let msg = tr_format!(CommonFailedWritePatchFile, e);
                         if let Some(Overlay::Dialog(Dialog::CreatePatch(d))) = &mut view.overlay {
                             d.error = Some(msg);
                         }
@@ -3900,13 +3730,7 @@ impl DesktopView {
             self.custom_tabs.active_id = None;
             self.open_project_file_tab(path, true, window, cx);
         } else {
-            self.notice = Some(
-                tr(
-                    "本地工作区不存在该文件",
-                    "File does not exist in local working tree",
-                )
-                .to_owned(),
-            );
+            self.notice = Some(tr!(CHANGE_FILE_DOES_NOT_EXIST_LOCAL_WORKING_TREE).to_owned());
             cx.notify();
         }
     }

@@ -1,8 +1,10 @@
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use githalo::i18n::{is_zh, tr};
 use githalo::shelf::{ShelfEntry, ShelfSnapshot};
 use githalo::workspace::{Action, Panel, ShelfAction};
 use githalo::worktree::WorktreeTarget;
@@ -216,20 +218,13 @@ impl DesktopView {
             return;
         };
         let default_name = if paths.len() == 1 {
-            if is_zh() {
-                format!("搁置 {}", paths[0].display())
-            } else {
-                format!("Shelve {}", paths[0].display())
-            }
+            tr_format!(ShelfPanelShelve, value = paths[0].display())
         } else {
             String::new()
         };
         let name_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "可选：Shelf 说明（留空自动命名）",
-                    "Optional: Shelf name (auto-named if empty)",
-                ),
+                msg::SHELF_PANEL_OPTIONAL_SHELF_NAME_AUTO_NAMED_EMPTY,
                 default_name,
                 false,
                 cx,
@@ -330,17 +325,10 @@ impl DesktopView {
                                                             .text_color(rgb(theme().subtle))
                                                             .child(format!(
                                                                 "{} · {}",
-                                                                if is_zh() {
-                                                                    format!(
-                                                                        "{} 文件",
-                                                                        entry.files.len()
-                                                                    )
-                                                                } else {
-                                                                    format!(
-                                                                        "{} files",
-                                                                        entry.files.len()
-                                                                    )
-                                                                },
+                                                                tr_format!(
+                                                                    ShelfPanelFiles,
+                                                                    count = entry.files.len()
+                                                                ),
                                                                 saved_at_label(
                                                                     entry.created_at_secs as i64
                                                                 )
@@ -376,11 +364,9 @@ impl DesktopView {
                 .py(px(4.))
                 .into_any_element()
             }
-            _ if state.loading => {
-                empty(tr("正在读取 Shelf…", "Loading shelves…")).into_any_element()
-            }
-            Some(_) => empty(tr("暂无 Shelf 条目", "No saved shelves")).into_any_element(),
-            None => empty(tr("暂未读取到 Shelf 列表", "Shelf list unavailable")).into_any_element(),
+            _ if state.loading => empty(tr!(SHELF_PANEL_LOADING_SHELVES_ACTION)).into_any_element(),
+            Some(_) => empty(tr!(SHELF_PANEL_NO_SAVED_SHELVES)).into_any_element(),
+            None => empty(tr!(SHELF_PANEL_SHELF_LIST_UNAVAILABLE)).into_any_element(),
         };
 
         div()
@@ -450,7 +436,7 @@ impl DesktopView {
                                                     .role(Role::CheckBox)
                                                     .aria_label(format!(
                                                         "{} {}",
-                                                        tr("恢复文件", "Restore file"),
+                                                        tr!(SHELF_PANEL_RESTORE_FILE),
                                                         file.path.display()
                                                     ))
                                                     .aria_toggled(if checked {
@@ -513,14 +499,8 @@ impl DesktopView {
                 .py(px(4.))
                 .into_any_element()
             }
-            Some(_) => {
-                empty(tr("此 Shelf 不包含文件", "This shelf has no files")).into_any_element()
-            }
-            None => empty(tr(
-                "选择 Shelf 条目查看文件",
-                "Select a shelf entry to view files",
-            ))
-            .into_any_element(),
+            Some(_) => empty(tr!(SHELF_PANEL_SHELF_HAS_NO_FILES)).into_any_element(),
+            None => empty(tr!(SHELF_PANEL_SELECT_SHELF_ENTRY_VIEW_FILES)).into_any_element(),
         }
     }
 
@@ -533,7 +513,7 @@ impl DesktopView {
         };
         vec![menu_item(
             "delete-shelf-entry",
-            tr("删除此 Shelf…", "Delete this shelf…"),
+            tr!(SHELF_PANEL_DELETE_SHELF_ACTION),
             None,
             cx,
             move |v, _, w, cx| {
@@ -558,29 +538,26 @@ impl DesktopView {
             return if let Some(error) = &state.error {
                 workspace_empty(
                     Icon::Shelve,
-                    tr("无法读取 Shelf", "Could not load shelves"),
+                    tr!(SHELF_PANEL_FAILED_LOAD_SHELVES),
                     error.clone(),
                 )
                 .child(
-                    text_button("retry-shelf", tr("重试", "Retry"), false).on_click(
+                    text_button("retry-shelf", tr!(COMMON_RETRY), false).on_click(
                         cx.listener(|v, _, _, cx| v.dispatch_shelf(ShelfAction::Reload, cx)),
                     ),
                 )
             } else if state.loading {
-                workspace_empty(Icon::Refresh, tr("正在读取 Shelf", "Loading shelves"), "")
+                workspace_empty(Icon::Refresh, tr!(SHELF_PANEL_LOADING_SHELVES), "")
             } else {
                 workspace_empty(
                     Icon::Shelve,
-                    tr("还没有搁置的改动", "No shelved changes yet"),
-                    tr(
-                        "把正在进行的更改存为命名补丁，之后可以选择要恢复的文件。",
-                        "Save a named patch, then choose which files to restore.",
-                    ),
+                    tr!(SHELF_PANEL_NO_SHELVED_CHANGES_YET),
+                    tr!(SHELF_PANEL_SAVE_NAMED_PATCH_THEN_CHOOSE_WHICH_FILES_RESTORE),
                 )
                 .child(
                     command_button(
                         "first-shelf",
-                        tr("搁置改动…", "Shelve changes…"),
+                        tr!(SHELF_PANEL_SHELVE_CHANGES_ACTION),
                         true,
                         self.daily_can_write(),
                     )
@@ -599,18 +576,14 @@ impl DesktopView {
             .unwrap_or_else(|| "Diff".to_owned());
         let count = self.shelf_ui.checked_files.len();
         let writable = self.daily_can_write() && !state.loading && count > 0;
-        let label = if is_zh() {
-            format!("恢复所选文件（{count}）…")
-        } else {
-            format!("Restore selected ({count})…")
-        };
+        let label = tr_format!(ShelfPanelRestoreSelectedAction, count);
         let sub = format!(
             "Shelf  ·  {}  ·  {}",
             entry.branch,
             saved_at_label(entry.created_at_secs as i64)
         );
         let content = if state.diff_loading {
-            empty(tr("正在读取 Shelf 补丁…", "Loading Shelf patch…")).into_any_element()
+            empty(tr!(SHELF_PANEL_LOADING_SHELF_PATCH_ACTION)).into_any_element()
         } else if let Some((_, patch)) = self.shelf_ui.patch.clone() {
             let weak = cx.entity().downgrade();
             let on_expand_omitted: ExpandOmittedFn = Rc::new(
@@ -631,18 +604,14 @@ impl DesktopView {
                 patch,
                 self.diff_side_by_side,
                 &self.shelf_ui.diff_scroll,
-                tr("变更前（Before）", "Before"),
-                tr("Shelf 补丁", "Shelved"),
+                tr!(COMMON_BEFORE),
+                tr!(SHELF_PANEL_SHELVED),
                 None,
                 Some(on_expand_omitted),
                 Some(self.diff_selection_host(cx)),
             )
         } else {
-            empty(tr(
-                "选择 Shelf 文件后预览补丁 Diff",
-                "Select a Shelf file to preview its Diff",
-            ))
-            .into_any_element()
+            empty(tr!(SHELF_PANEL_SELECT_SHELF_FILE_PREVIEW_ITS_DIFF)).into_any_element()
         };
         div()
             .flex()
@@ -684,7 +653,7 @@ impl DesktopView {
                         icon_button(
                             "shelf-more",
                             Icon::More,
-                            tr("更多 Shelf 操作", "More shelf actions"),
+                            tr!(SHELF_PANEL_MORE_SHELF_ACTIONS),
                         )
                         .on_click(cx.listener(
                             |v, e: &gpui::ClickEvent, w, cx| {
@@ -701,7 +670,7 @@ impl DesktopView {
                     .text_color(rgb(theme().muted))
                     .child(format!(
                         "{}  ·  {}",
-                        tr("补丁文件", "Patch files"),
+                        tr!(SHELF_PANEL_PATCH_FILES),
                         entry.files.len()
                     )),
             )
@@ -731,7 +700,7 @@ impl DesktopView {
                         icon_button(
                             "fullscreen-shelf-diff",
                             Icon::Maximize,
-                            tr("全屏查看补丁对比", "Fullscreen Patch Diff"),
+                            tr!(SHELF_PANEL_FULLSCREEN_PATCH_DIFF),
                         )
                         .size(px(23.))
                         .when(state.selected_file.is_some(), |btn| {
@@ -748,24 +717,20 @@ impl DesktopView {
                     ),
             )
             .child(if let Some(err) = &state.error {
-                workspace_empty(
-                    Icon::File,
-                    tr("无法读取文件补丁", "Could not load patch"),
-                    err.clone(),
-                )
-                .child(
-                    text_button("retry-shelf-file", tr("重试", "Retry"), false).on_click(
-                        cx.listener(|v, _, _, cx| {
-                            if let (Some(entry), Some(file)) = (
-                                v.workspace.shelves.selected.clone(),
-                                v.workspace.shelves.selected_file.clone(),
-                            ) {
-                                v.dispatch_shelf(ShelfAction::SelectFile { entry, file }, cx);
-                            }
-                        }),
-                    ),
-                )
-                .into_any_element()
+                workspace_empty(Icon::File, tr!(SHELF_PANEL_FAILED_LOAD_PATCH), err.clone())
+                    .child(
+                        text_button("retry-shelf-file", tr!(COMMON_RETRY), false).on_click(
+                            cx.listener(|v, _, _, cx| {
+                                if let (Some(entry), Some(file)) = (
+                                    v.workspace.shelves.selected.clone(),
+                                    v.workspace.shelves.selected_file.clone(),
+                                ) {
+                                    v.dispatch_shelf(ShelfAction::SelectFile { entry, file }, cx);
+                                }
+                            }),
+                        ),
+                    )
+                    .into_any_element()
             } else {
                 content
             })
@@ -782,22 +747,15 @@ impl DesktopView {
                 .bg(rgb(theme().panel))
                 .child(
                     self.fullscreen_header_shell(cx).child(
-                        self.fullscreen_drag_region().child(
-                            elide(tr("Shelf 补丁对比", "Shelf Patch Diff"))
-                                .flex_1()
-                                .min_w_0(),
-                        ),
+                        self.fullscreen_drag_region()
+                            .child(elide(tr!(SHELF_PANEL_SHELF_PATCH_DIFF)).flex_1().min_w_0()),
                     ),
                 )
-                .child(empty(tr("未选择 Shelf 文件", "No shelf file selected")));
+                .child(empty(tr!(SHELF_PANEL_NO_SHELF_FILE_SELECTED)));
         };
         let count = self.shelf_ui.checked_files.len();
         let writable = self.daily_can_write() && !state.loading && count > 0;
-        let label = if is_zh() {
-            format!("恢复所选文件（{count}）…")
-        } else {
-            format!("Restore selected ({count})…")
-        };
+        let label = tr_format!(ShelfPanelRestoreSelectedAction, count);
         let current_idx = entry.files.iter().position(|f| f == &file);
         let prev_file = current_idx
             .filter(|&i| i > 0)
@@ -819,7 +777,7 @@ impl DesktopView {
                 command_button("fs-shelf-prev-diff", "↑", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
-                    .tooltip(tooltip(tr("上一处差异", "Previous difference").to_owned()))
+                    .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(|view, _, _, cx| {
                             view.jump_shelf_diff_block(-1, cx);
@@ -830,7 +788,7 @@ impl DesktopView {
                 command_button("fs-shelf-next-diff", "↓", false, diff_count > 0)
                     .h(px(23.))
                     .px(px(6.))
-                    .tooltip(tooltip(tr("下一处差异", "Next difference").to_owned()))
+                    .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
                     .when(diff_count > 0, |btn| {
                         btn.on_click(cx.listener(|view, _, _, cx| {
                             view.jump_shelf_diff_block(1, cx);
@@ -848,7 +806,7 @@ impl DesktopView {
                 command_button("fs-shelf-prev-file", "←", false, prev_file.is_some())
                     .h(px(23.))
                     .px(px(7.))
-                    .tooltip(tooltip(tr("上一个文件", "Previous file").to_owned()))
+                    .tooltip(tooltip(tr!(COMMON_PREVIOUS_FILE).to_owned()))
                     .when_some(prev_file, |btn, prev| {
                         let e = entry.clone();
                         btn.on_click(cx.listener(move |view, _, _, cx| {
@@ -875,7 +833,7 @@ impl DesktopView {
                 command_button("fs-shelf-next-file", "→", false, next_file.is_some())
                     .h(px(23.))
                     .px(px(7.))
-                    .tooltip(tooltip(tr("下一个文件", "Next file").to_owned()))
+                    .tooltip(tooltip(tr!(COMMON_NEXT_FILE).to_owned()))
                     .when_some(next_file, |btn, next| {
                         let e = entry.clone();
                         btn.on_click(cx.listener(move |view, _, _, cx| {
@@ -935,7 +893,7 @@ impl DesktopView {
                 icon_button(
                     "fs-shelf-more",
                     Icon::More,
-                    tr("更多 Shelf 操作", "More shelf actions"),
+                    tr!(SHELF_PANEL_MORE_SHELF_ACTIONS),
                 )
                 .size(px(23.))
                 .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
@@ -944,44 +902,36 @@ impl DesktopView {
             );
 
         let body = if let Some(err) = &state.error {
-            workspace_empty(
-                Icon::File,
-                tr("无法读取文件补丁", "Could not load patch"),
-                err.clone(),
-            )
-            .child(
-                text_button("fs-retry-shelf-file", tr("重试", "Retry"), false).on_click(
-                    cx.listener(|v, _, _, cx| {
-                        if let (Some(entry), Some(file)) = (
-                            v.workspace.shelves.selected.clone(),
-                            v.workspace.shelves.selected_file.clone(),
-                        ) {
-                            v.dispatch_shelf(ShelfAction::SelectFile { entry, file }, cx);
-                        }
-                    }),
-                ),
-            )
-            .into_any_element()
+            workspace_empty(Icon::File, tr!(SHELF_PANEL_FAILED_LOAD_PATCH), err.clone())
+                .child(
+                    text_button("fs-retry-shelf-file", tr!(COMMON_RETRY), false).on_click(
+                        cx.listener(|v, _, _, cx| {
+                            if let (Some(entry), Some(file)) = (
+                                v.workspace.shelves.selected.clone(),
+                                v.workspace.shelves.selected_file.clone(),
+                            ) {
+                                v.dispatch_shelf(ShelfAction::SelectFile { entry, file }, cx);
+                            }
+                        }),
+                    ),
+                )
+                .into_any_element()
         } else if state.diff_loading {
-            empty(tr("正在读取 Shelf 补丁…", "Loading Shelf patch…")).into_any_element()
+            empty(tr!(SHELF_PANEL_LOADING_SHELF_PATCH_ACTION)).into_any_element()
         } else if let Some((_, patch)) = self.shelf_ui.patch.clone() {
             render_patch_view_with_options(
                 "fullscreen-shelf-patch-lines",
                 patch,
                 self.diff_side_by_side,
                 &self.shelf_ui.diff_scroll,
-                tr("变更前（Before）", "Before"),
-                tr("Shelf 补丁", "Shelved"),
+                tr!(COMMON_BEFORE),
+                tr!(SHELF_PANEL_SHELVED),
                 None,
                 None,
                 Some(self.diff_selection_host(cx)),
             )
         } else {
-            empty(tr(
-                "选择 Shelf 文件后预览补丁 Diff",
-                "Select a Shelf file to preview its Diff",
-            ))
-            .into_any_element()
+            empty(tr!(SHELF_PANEL_SELECT_SHELF_FILE_PREVIEW_ITS_DIFF)).into_any_element()
         };
 
         div()
@@ -996,17 +946,13 @@ impl DesktopView {
     pub(super) fn shelve_dialog(&self, form: &ShelveForm, cx: &mut Context<Self>) -> Div {
         let enabled = self.daily_can_write() && self.active_worktree() == Some(&form.target);
         let scope = if form.paths.is_empty() {
-            tr(
-                "当前仓库全部非冲突改动",
-                "All non-conflicted changes in this repository",
-            )
-            .to_owned()
+            tr!(SHELF_PANEL_ALL_NON_CONFLICTED_CHANGES_REPOSITORY).to_owned()
         } else {
             form.paths
                 .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
-                .join(if is_zh() { "、" } else { ", " })
+                .join(tr!(LIST_SEPARATOR))
         };
         div()
             .key_context("GroupNameDialog")
@@ -1014,18 +960,20 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .on_action(cx.listener(|view, _: &Confirm, window, cx| view.submit_shelve(window, cx)))
-            .child(dialog_heading(tr("搁置改动到 Shelf", "Shelve Changes")))
+            .child(dialog_heading(tr!(COMMON_SHELVE_CHANGES)))
             .child(review_detail(
-                tr("仓库", "Repository"),
-                githalo::platform::display_path(&form.target.root).display().to_string(),
+                tr!(COMMON_REPOSITORY),
+                githalo::platform::display_path(&form.target.root)
+                    .display()
+                    .to_string(),
             ))
-            .child(review_detail(tr("搁置范围", "Scope"), scope))
+            .child(review_detail(tr!(SHELF_PANEL_SCOPE), scope))
             .child(form.name_input.clone())
             .child(
                 div()
                     .id("shelve-keep-local")
                     .role(Role::CheckBox)
-                    .aria_label(tr("保留本地改动", "Keep local changes"))
+                    .aria_label(tr!(SHELF_PANEL_KEEP_LOCAL_CHANGES))
                     .aria_toggled(if form.keep_local {
                         Toggled::True
                     } else {
@@ -1040,10 +988,7 @@ impl DesktopView {
                     .py(px(3.))
                     .hover(|r| r.bg(rgb(theme().hover)))
                     .child(check_indicator(form.keep_local))
-                    .child(tr(
-                        "仅保存补丁副本，保留本地工作区改动",
-                        "Save patch copy only and keep local working-tree changes",
-                    ))
+                    .child(tr!(SHELF_PANEL_SAVE_PATCH_COPY_ONLY_KEEP_LOCAL_WORKING))
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::Shelve(form))) = &mut view.overlay {
                             form.keep_local = !form.keep_local;
@@ -1055,14 +1000,13 @@ impl DesktopView {
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb(theme().subtle))
-                    .child(tr(
-                        "Shelf 以独立补丁保存，不影响 git stash list。",
-                        "Shelves are stored as standalone patches without modifying git stash list.",
+                    .child(tr!(
+                        SHELF_PANEL_SHELVES_ARE_STORED_STANDALONE_PATCHES_WITHOUT_MODIFYING
                     )),
             )
             .child(self.review_buttons(
                 "confirm-shelve",
-                tr("搁置到 Shelf", "Shelve"),
+                tr!(SHELF_PANEL_SHELVE_SHELF_PANEL),
                 enabled,
                 Self::submit_shelve,
                 cx,
@@ -1102,27 +1046,20 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr(
-                "从 Shelf 恢复改动（Unshelve）",
-                "Unshelve Changes",
-            )))
+            .child(dialog_heading(tr!(SHELF_PANEL_UNSHELVE_CHANGES)))
             .child(review_detail(
-                tr("仓库", "Repository"),
+                tr!(COMMON_REPOSITORY),
                 githalo::platform::display_path(&dialog.snapshot.worktree().root)
                     .display()
                     .to_string(),
             ))
             .child(review_detail(
-                tr("Shelf 条目", "Shelf Entry"),
+                tr!(SHELF_PANEL_SHELF_ENTRY),
                 dialog.entry.name.clone(),
             ))
             .child(review_detail(
-                tr("本次恢复", "Restore files"),
-                if is_zh() {
-                    format!("{} 个文件", paths.len())
-                } else {
-                    format!("{} files", paths.len())
-                },
+                tr!(SHELF_PANEL_RESTORE_FILES),
+                tr_format!(CommonFiles, count = paths.len()),
             ))
             .child(
                 div()
@@ -1132,17 +1069,18 @@ impl DesktopView {
                     .children(paths.iter().map(|p| elide(p.display().to_string()))),
             )
             .when(partial, |d| {
-                d.child(div().text_color(rgb(theme().muted)).child(tr(
-                    "部分恢复将保留完整 Shelf 条目。",
-                    "Restoring part of a shelf keeps the full entry.",
-                )))
+                d.child(
+                    div()
+                        .text_color(rgb(theme().muted))
+                        .child(tr!(SHELF_PANEL_RESTORING_PART_SHELF_KEEPS_FULL_ENTRY)),
+                )
             })
             .when(!partial, |d| {
                 d.child(
                     div()
                         .id("unshelve-keep-entry")
                         .role(Role::CheckBox)
-                        .aria_label(tr("恢复后保留条目", "Keep shelf entry"))
+                        .aria_label(tr!(SHELF_PANEL_KEEP_SHELF_ENTRY))
                         .aria_toggled(if keep_entry {
                             Toggled::True
                         } else {
@@ -1157,10 +1095,7 @@ impl DesktopView {
                         .py(px(3.))
                         .hover(|r| r.bg(rgb(theme().hover)))
                         .child(check_indicator(keep_entry))
-                        .child(tr(
-                            "恢复成功后仍保留此 Shelf 条目",
-                            "Keep this shelf entry after restoring",
-                        ))
+                        .child(tr!(SHELF_PANEL_KEEP_SHELF_ENTRY_AFTER_RESTORING))
                         .on_click(cx.listener(|view, _, _, cx| {
                             if let Some(Overlay::Dialog(Dialog::Unshelve(dialog))) =
                                 &mut view.overlay
@@ -1178,14 +1113,14 @@ impl DesktopView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-unshelve", tr("取消", "Cancel"), false).on_click(
+                        text_button("cancel-unshelve", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
                     .child(
                         command_button(
                             "confirm-unshelve",
-                            tr("确认恢复", "Unshelve"),
+                            tr!(SHELF_PANEL_UNSHELVE),
                             true,
                             enabled,
                         )
@@ -1220,14 +1155,13 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr("删除 Shelf 条目", "Delete Shelf Entry")))
+            .child(dialog_heading(tr!(COMMON_DELETE_SHELF_ENTRY)))
             .child(review_detail(
-                tr("Shelf 条目", "Shelf Entry"),
+                tr!(SHELF_PANEL_SHELF_ENTRY),
                 dialog.entry.name.clone(),
             ))
-            .child(div().text_color(rgb(theme().muted)).child(tr(
-                "删除后该 Shelf 补丁将永久移除，不可撤销。",
-                "This shelf patch will be permanently removed and cannot be undone.",
+            .child(div().text_color(rgb(theme().muted)).child(tr!(
+                SHELF_PANEL_SHELF_PATCH_WILL_BE_PERMANENTLY_REMOVED_CANNOT
             )))
             .child(
                 div()
@@ -1236,14 +1170,14 @@ impl DesktopView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-delete-shelf", tr("取消", "Cancel"), false).on_click(
+                        text_button("cancel-delete-shelf", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
                     .child(
                         danger_button(
                             "confirm-delete-shelf",
-                            tr("删除 Shelf", "Delete Shelf"),
+                            tr!(SHELF_PANEL_DELETE_SHELF),
                             enabled,
                         )
                         .when(enabled, |btn| {

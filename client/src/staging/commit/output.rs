@@ -1,7 +1,8 @@
 //! Only commit diagnostics are text. Other staging commands can return binary
 //! data, so their input/output helpers must not truncate the response.
 
-use crate::{git::redact_urls_in_text, i18n::tr, wsl::GitCommandExt as _};
+use crate::tr;
+use crate::{git::redact_urls_in_text, wsl::GitCommandExt as _};
 use std::{
     collections::VecDeque,
     io::{self, Read, Write},
@@ -40,8 +41,7 @@ fn diagnostics(mut input: impl Read) -> io::Result<Vec<u8>> {
         tail.extend(&buf[..n]);
     }
     if truncated {
-        output
-            .extend_from_slice(tr("\n… 已省略部分输出 …\n", "\n… Output truncated …\n").as_bytes());
+        output.extend_from_slice(tr!(COMMIT_OUTPUT_TRUNCATED).as_bytes());
     }
     output.extend(tail);
     Ok(output)

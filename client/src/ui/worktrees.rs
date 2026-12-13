@@ -1,3 +1,6 @@
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
@@ -5,7 +8,6 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use githalo::git;
-use githalo::i18n::{is_zh, tr};
 use githalo::repo_admin::{
     LinkedWorktreeInfo, WorktreeMetrics, WorktreeOpState, WorktreeSyncStrategy,
 };
@@ -34,9 +36,8 @@ pub(super) struct WorktreesUi {
 
 impl WorktreesUi {
     pub(super) fn new(cx: &mut Context<DesktopView>) -> Self {
-        let filter_input = cx.new(|cx| {
-            TextField::search(tr("筛选分支或工作树目录…", "Filter branch or folder…"), cx)
-        });
+        let filter_input =
+            cx.new(|cx| TextField::search(msg::WORKTREE_FILTER_BRANCH_OR_FOLDER_ACTION, cx));
         cx.subscribe(&filter_input, |view, _, _: &text_field::Changed, cx| {
             view.worktrees_ui
                 .scroll
@@ -49,12 +50,6 @@ impl WorktreesUi {
             scroll: UniformListScrollHandle::new(),
             filter_input,
         }
-    }
-
-    pub(super) fn refresh_placeholder(&self, cx: &mut Context<DesktopView>) {
-        self.filter_input.update(cx, |field, cx| {
-            field.set_placeholder(tr("筛选分支或工作树目录…", "Filter branch or folder…"), cx);
-        });
     }
 }
 
@@ -100,10 +95,7 @@ impl DesktopView {
 
     pub(super) fn worktrees_panel(&self, cx: &mut Context<Self>) -> Div {
         let Some(owner) = self.workspace.owner_target() else {
-            return empty(tr(
-                "选择仓库后查看关联工作树",
-                "Select a repository to view worktrees",
-            ));
+            return empty(tr!(WORKTREE_SELECT_REPOSITORY_VIEW_WORKTREES));
         };
         let state = &self.workspace.repo_ops;
         let active_root = self.active_worktree().map(|t| t.root.clone());
@@ -118,7 +110,7 @@ impl DesktopView {
         let main_branch_label = worktrees
             .and_then(|list| list.iter().find(|w| w.is_main))
             .map(worktree_display_branch)
-            .unwrap_or_else(|| tr("主工作树", "main").to_owned());
+            .unwrap_or_else(|| tr!(WORKTREE_MAIN).to_owned());
 
         let total_count = worktrees.map_or(0, |list| list.len());
         let linked_count = worktrees.map_or(0, |list| list.iter().filter(|w| !w.is_main).count());
@@ -208,24 +200,21 @@ impl DesktopView {
                                 .text_size(rems(0.73))
                                 .line_height(rems(1.18))
                                 .text_color(rgb(theme().muted))
-                                .child(tr(
-                                    "当前仅有主工作树。通过外部工具或「新建…」创建的关联工作树会自动出现在这里，点击即可无感切入审查代码与提交。",
-                                    "Only the main worktree exists. Linked worktrees created by external tools or via New… appear here for instant review and commit.",
+                                .child(tr!(
+                                    WORKTREE_ONLY_MAIN_WORKTREE_EXISTS_LINKED_WORKTREES_CREATED
                                 )),
                         )
                     })
                     .into_any_element()
             }
             Some(_) if !tokens.is_empty() => {
-                empty(tr("没有匹配的工作树", "No matching worktrees")).into_any_element()
+                empty(tr!(WORKTREE_NO_MATCHING_WORKTREES)).into_any_element()
             }
-            Some(_) => empty(tr("暂无工作树记录", "No worktrees found")).into_any_element(),
+            Some(_) => empty(tr!(WORKTREE_NO_WORKTREES_FOUND)).into_any_element(),
             None if state.worktrees_loading => {
-                empty(tr("正在读取关联工作树…", "Loading worktrees…")).into_any_element()
+                empty(tr!(WORKTREE_LOADING_WORKTREES_ACTION)).into_any_element()
             }
-            None => {
-                empty(tr("暂未读取到工作树列表", "Worktree list unavailable")).into_any_element()
-            }
+            None => empty(tr!(WORKTREE_LIST_UNAVAILABLE)).into_any_element(),
         };
 
         let reload_target = owner.clone();
@@ -273,7 +262,7 @@ impl DesktopView {
                         icon_button(
                             "reload-worktrees",
                             Icon::Reload,
-                            tr("刷新工作树列表", "Reload worktrees"),
+                            tr!(WORKTREE_RELOAD_WORKTREES),
                         )
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.dispatch_repo_op(
@@ -285,15 +274,20 @@ impl DesktopView {
                         })),
                     )
                     .child(
-                        command_button("new-worktree-panel", tr("新建…", "New…"), true, writable)
-                            .h(px(23.))
-                            .px(px(8.))
-                            .text_size(rems(0.74))
-                            .when(writable, |btn| {
-                                btn.on_click(cx.listener(|v, _, w, cx| {
-                                    v.open_create_worktree_dialog(None, w, cx);
-                                }))
-                            }),
+                        command_button(
+                            "new-worktree-panel",
+                            tr!(WORKTREE_NEW_ACTION),
+                            true,
+                            writable,
+                        )
+                        .h(px(23.))
+                        .px(px(8.))
+                        .text_size(rems(0.74))
+                        .when(writable, |btn| {
+                            btn.on_click(cx.listener(|v, _, w, cx| {
+                                v.open_create_worktree_dialog(None, w, cx);
+                            }))
+                        }),
                     ),
             )
             .when_some(active_linked_name, |col, linked_name| {
@@ -309,29 +303,20 @@ impl DesktopView {
                         .gap(px(6.))
                         .child(icon(Icon::Branch, theme().brand_text))
                         .child(
-                            elide(if is_zh() {
-                                format!("当前切入：{linked_name}")
-                            } else {
-                                format!("Active: {linked_name}")
-                            })
-                            .flex_1()
-                            .text_size(rems(0.73))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme().brand_text)),
+                            elide(tr_format!(WorktreeActive, linked_name))
+                                .flex_1()
+                                .text_size(rems(0.73))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme().brand_text)),
                         )
                         .child(
-                            command_button(
-                                "back-to-main-wt",
-                                tr("回主工作树", "Back to Main"),
-                                false,
-                                true,
-                            )
-                            .h(px(20.))
-                            .px(px(6.))
-                            .text_size(rems(0.68))
-                            .on_click(cx.listener(|v, _, w, cx| {
-                                v.select_linked_worktree(None, false, w, cx);
-                            })),
+                            command_button("back-to-main-wt", tr!(WORKTREE_BACK_MAIN), false, true)
+                                .h(px(20.))
+                                .px(px(6.))
+                                .text_size(rems(0.68))
+                                .on_click(cx.listener(|v, _, w, cx| {
+                                    v.select_linked_worktree(None, false, w, cx);
+                                })),
                         ),
                 )
             })
@@ -347,19 +332,15 @@ impl DesktopView {
                         .items_center()
                         .gap(px(6.))
                         .child(
-                            elide(if is_zh() {
-                                format!("发现 {prunable_count} 条已失效工作树记录")
-                            } else {
-                                format!("{prunable_count} stale prunable worktree(s)")
-                            })
-                            .flex_1()
-                            .text_size(rems(0.73))
-                            .text_color(rgb(theme().warning)),
+                            elide(tr_format!(WorktreeStalePrunableWorktreeS, prunable_count))
+                                .flex_1()
+                                .text_size(rems(0.73))
+                                .text_color(rgb(theme().warning)),
                         )
                         .child(
                             command_button(
                                 "prune-worktrees-banner",
-                                tr("清理", "Prune"),
+                                tr!(WORKTREE_PRUNE),
                                 false,
                                 writable,
                             )
@@ -427,7 +408,7 @@ impl DesktopView {
             .and_then(|(_, list)| list.iter().find(|w| w.is_main));
         let main_branch_name = main_wt
             .map(worktree_display_branch)
-            .unwrap_or_else(|| tr("主工作树", "main").to_owned());
+            .unwrap_or_else(|| tr!(WORKTREE_MAIN).to_owned());
 
         let mut items = Vec::new();
 
@@ -436,10 +417,7 @@ impl DesktopView {
                 let resolve_path = wt.path.clone();
                 items.push(menu_item(
                     "wt-menu-resolve",
-                    tr(
-                        "处理冲突 / 继续操作（Commit）…",
-                        "Resolve Conflicts / Continue…",
-                    ),
+                    tr!(WORKTREE_RESOLVE_CONFLICTS_CONTINUE_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -452,7 +430,7 @@ impl DesktopView {
                 let switch_path = wt.path.clone();
                 items.push(menu_item(
                     "wt-menu-switch",
-                    tr("切换到此工作树", "Switch to This Worktree"),
+                    tr!(WORKTREE_SWITCH_WORKTREE),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -464,7 +442,7 @@ impl DesktopView {
             let commit_path = wt.path.clone();
             items.push(menu_item(
                 "wt-menu-commit",
-                tr("查看本地改动（Commit）", "View Local Changes (Commit)"),
+                tr!(WORKTREE_VIEW_LOCAL_CHANGES_COMMIT),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -475,11 +453,7 @@ impl DesktopView {
 
             if !wt.is_main && writable && !is_conflicted_or_busy && behind_main > 0 {
                 let sync_path = wt.path.clone();
-                let sync_label = if is_zh() {
-                    format!("同步主工作树（拉平 {main_branch_name}，↓{behind_main}）…")
-                } else {
-                    format!("Sync with {main_branch_name} (↓{behind_main})…")
-                };
+                let sync_label = tr_format!(WorktreeSyncAction, main_branch_name, behind_main);
                 items.push(menu_item(
                     "wt-menu-sync-main",
                     sync_label,
@@ -502,13 +476,13 @@ impl DesktopView {
                 let to_oid = wt_oid.clone();
                 let main_label = format!(
                     "{} ({})",
-                    tr("主工作树", "Main"),
+                    tr!(WORKTREE_MAIN_WORKTREE),
                     worktree_display_branch(main_wt)
                 );
                 let wt_label = worktree_display_branch(wt);
                 items.push(menu_item(
                     "wt-menu-compare-main",
-                    tr("与主工作树对比差异…", "Compare with Main Worktree…"),
+                    tr!(WORKTREE_COMPARE_MAIN_WORKTREE_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -530,11 +504,7 @@ impl DesktopView {
                 && self.workspace.active_branch() != Some(wt_branch.as_str())
             {
                 let source_ref = OsString::from(format!("refs/heads/{wt_branch}"));
-                let label = if is_zh() {
-                    format!("合并 '{wt_branch}' 到当前工作树…")
-                } else {
-                    format!("Merge '{wt_branch}' into Active Worktree…")
-                };
+                let label = tr_format!(WorktreeMergeIntoActiveWorktreeAction, wt_branch);
                 items.push(menu_item(
                     "wt-menu-merge",
                     label,
@@ -553,7 +523,7 @@ impl DesktopView {
             let term_path = wt.path.clone();
             items.push(menu_item(
                 "wt-menu-terminal",
-                tr("在终端中打开", "Open in Terminal"),
+                tr!(WORKTREE_OPEN_TERMINAL),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -569,9 +539,9 @@ impl DesktopView {
             items.push(menu_item(
                 "wt-menu-reveal",
                 if cfg!(target_os = "macos") {
-                    tr("在 Finder 中显示", "Reveal in Finder")
+                    tr!(COMMON_REVEAL_FINDER)
                 } else {
-                    tr("在文件管理器中显示", "Reveal in File Manager")
+                    tr!(COMMON_REVEAL_FILE_MANAGER)
                 },
                 None,
                 cx,
@@ -590,7 +560,7 @@ impl DesktopView {
             .into_owned();
         items.push(menu_item(
             "wt-menu-copy-path",
-            tr("复制路径", "Copy Path"),
+            tr!(WORKTREE_COPY_PATH),
             None,
             cx,
             move |view, _, window, cx| {
@@ -604,7 +574,7 @@ impl DesktopView {
             let pin_path = wt.path.clone();
             items.push(menu_item(
                 "wt-menu-pin-board",
-                tr("固定到左侧仓库列表", "Pin to Repository Board"),
+                tr!(WORKTREE_PIN_REPOSITORY_BOARD),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -628,9 +598,9 @@ impl DesktopView {
                 items.push(menu_item(
                     "wt-menu-lock",
                     if is_locked {
-                        tr("解锁工作树", "Unlock Worktree")
+                        tr!(WORKTREE_UNLOCK_WORKTREE)
                     } else {
-                        tr("锁定工作树", "Lock Worktree")
+                        tr!(WORKTREE_LOCK_WORKTREE)
                     },
                     None,
                     cx,
@@ -659,7 +629,7 @@ impl DesktopView {
                     let wt_remove = wt.clone();
                     items.push(menu_item(
                         "wt-menu-remove",
-                        tr("移除工作树…", "Remove Worktree…"),
+                        tr!(WORKTREE_REMOVE_WORKTREE_ACTION),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -674,7 +644,7 @@ impl DesktopView {
                 let prune_target = owner;
                 items.push(menu_item(
                     "wt-menu-prune",
-                    tr("清理失效记录（Prune）", "Prune Stale Entry"),
+                    tr!(WORKTREE_PRUNE_STALE_ENTRY),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -715,10 +685,7 @@ impl DesktopView {
         };
         let path_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "新关联工作树目录路径（绝对路径）",
-                    "New linked worktree directory (absolute path)",
-                ),
+                msg::WORKTREE_NEW_LINKED_WORKTREE_DIRECTORY_ABSOLUTE_PATH,
                 initial_path.clone(),
                 false,
                 cx,
@@ -726,20 +693,14 @@ impl DesktopView {
         });
         let new_branch_input = cx.new(|cx| {
             TextField::new(
-                tr("可选：新建分支名（-b）", "Optional: new branch (-b)"),
+                msg::WORKTREE_OPTIONAL_NEW_BRANCH_B,
                 String::new(),
                 false,
                 cx,
             )
         });
-        let start_ref_input = cx.new(|cx| {
-            TextField::new(
-                tr("检出分支或起点引用", "Branch or start ref"),
-                initial_ref,
-                false,
-                cx,
-            )
-        });
+        let start_ref_input =
+            cx.new(|cx| TextField::new(msg::WORKTREE_BRANCH_OR_START_REF, initial_ref, false, cx));
 
         let owner_root = owner.root.clone();
         cx.subscribe(
@@ -793,19 +754,13 @@ impl DesktopView {
             .on_action(cx.listener(|view, _: &Confirm, window, cx| {
                 view.submit_create_worktree(window, cx);
             }))
-            .child(dialog_heading(tr(
-                "新建关联工作树（Git Worktree）",
-                "Create Linked Worktree",
-            )))
+            .child(dialog_heading(tr!(WORKTREE_CREATE_LINKED_WORKTREE)))
             .child(
                 div()
                     .text_size(rems(0.75))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme().muted))
-                    .child(tr(
-                        "新分支名称（留空则直接检出起点）",
-                        "New branch name (optional)",
-                    )),
+                    .child(tr!(WORKTREE_NEW_BRANCH_NAME_OPTIONAL)),
             )
             .child(form.new_branch_input.clone())
             .child(
@@ -813,7 +768,7 @@ impl DesktopView {
                     .text_size(rems(0.75))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme().muted))
-                    .child(tr("目录路径", "Worktree directory")),
+                    .child(tr!(WORKTREE_DIRECTORY)),
             )
             .child(
                 div()
@@ -824,7 +779,7 @@ impl DesktopView {
                     .child(
                         command_button(
                             "pick-worktree-dir",
-                            tr("选择目录…", "Browse…"),
+                            tr!(WORKTREE_BROWSE_ACTION),
                             false,
                             writable,
                         )
@@ -840,17 +795,14 @@ impl DesktopView {
                     .text_size(rems(0.75))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(rgb(theme().muted))
-                    .child(tr("检出分支或起始引用", "Branch or start ref")),
+                    .child(tr!(WORKTREE_BRANCH_OR_START_REF_WORKTREE)),
             )
             .child(form.start_ref_input.clone())
             .child(
                 div()
                     .id("wt-switch-after-toggle")
                     .role(Role::CheckBox)
-                    .aria_label(tr(
-                        "创建后立即切换到此工作树",
-                        "Switch to new worktree immediately",
-                    ))
+                    .aria_label(tr!(WORKTREE_SWITCH_NEW_WORKTREE_IMMEDIATELY))
                     .aria_toggled(if form.switch_after {
                         Toggled::True
                     } else {
@@ -861,10 +813,7 @@ impl DesktopView {
                     .items_center()
                     .gap(px(6.))
                     .child(check_indicator(form.switch_after))
-                    .child(tr(
-                        "创建后立即切换到此工作树",
-                        "Switch to new worktree after creation",
-                    ))
+                    .child(tr!(WORKTREE_SWITCH_NEW_WORKTREE_AFTER_CREATION))
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::CreateWorktree(form))) =
                             &mut view.overlay
@@ -878,7 +827,7 @@ impl DesktopView {
                 div()
                     .id("wt-pin-board-toggle")
                     .role(Role::CheckBox)
-                    .aria_label(tr("同时固定到左侧仓库列表", "Pin to repository board"))
+                    .aria_label(tr!(WORKTREE_PIN_REPOSITORY_BOARD_WORKTREE))
                     .aria_toggled(if form.register_in_board {
                         Toggled::True
                     } else {
@@ -889,10 +838,7 @@ impl DesktopView {
                     .items_center()
                     .gap(px(6.))
                     .child(check_indicator(form.register_in_board))
-                    .child(tr(
-                        "同时固定到左侧仓库列表",
-                        "Pin to repository board automatically",
-                    ))
+                    .child(tr!(WORKTREE_PIN_REPOSITORY_BOARD_AUTOMATICALLY))
                     .on_click(cx.listener(|view, _, _, cx| {
                         if let Some(Overlay::Dialog(Dialog::CreateWorktree(form))) =
                             &mut view.overlay
@@ -913,14 +859,14 @@ impl DesktopView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-create-wt", tr("取消", "Cancel"), false).on_click(
+                        text_button("cancel-create-wt", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
                     .child(
                         command_button(
                             "confirm-create-wt",
-                            tr("创建工作树", "Create Worktree"),
+                            tr!(WORKTREE_CREATE_WORKTREE),
                             true,
                             writable,
                         )
@@ -943,7 +889,7 @@ impl DesktopView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(tr("选择关联工作树存放目录", "Select directory for worktree").into()),
+            prompt: Some(tr!(WORKTREE_SELECT_DIRECTORY_WORKTREE).into()),
         });
         cx.spawn(async move |view, cx| {
             let result = prompt.await;
@@ -1017,13 +963,7 @@ impl DesktopView {
         let new_branch = form.new_branch_input.read(cx).text().trim().to_owned();
         let start_ref = form.start_ref_input.read(cx).text().trim().to_owned();
         if path.is_empty() || start_ref.is_empty() {
-            form.error = Some(
-                tr(
-                    "请填写新工作树路径和起始引用",
-                    "Enter a worktree path and branch/start ref",
-                )
-                .into(),
-            );
+            form.error = Some(tr!(WORKTREE_ENTER_WORKTREE_PATH_BRANCH_START_REF).into());
             cx.notify();
             return;
         }
@@ -1094,16 +1034,13 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr(
-                "移除关联工作树？",
-                "Remove linked worktree?",
-            )))
+            .child(dialog_heading(tr!(WORKTREE_REMOVE_LINKED_WORKTREE)))
             .child(review_detail(
-                tr("目录", "Directory"),
+                tr!(WORKTREE_DIRECTORY_WORKTREE),
                 abbreviate_home_path(&wt.path.to_string_lossy()),
             ))
             .child(review_detail(
-                tr("分支", "Branch"),
+                tr!(WORKTREE_BRANCH),
                 worktree_display_branch(wt),
             ))
             .when(dirty_count > 0, |col| {
@@ -1117,23 +1054,14 @@ impl DesktopView {
                         .border_color(rgb(theme().warn_border))
                         .text_size(rems(0.75))
                         .text_color(rgb(theme().warning))
-                        .child(if is_zh() {
-                            format!(
-                                "此工作树包含 {dirty_count} 个未提交改动文件；不勾选「强制移除」时 Git 会拒绝删除。"
-                            )
-                        } else {
-                            format!(
-                                "This worktree has {dirty_count} uncommitted file(s); Git refuses removal unless forced."
-                            )
-                        }),
+                        .child(tr_format!(
+                            WorktreeHasUncommittedFileGitRefuses,
+                            dirty_count
+                        )),
                 )
             })
             .when_some(branch_label, |col, branch| {
-                let delete_label = if is_zh() {
-                    format!("同时删除本地分支 '{branch}'")
-                } else {
-                    format!("Also delete local branch '{branch}'")
-                };
+                let delete_label = tr_format!(WorktreeAlsoDeleteLocalBranch, branch);
                 col.child(
                     div()
                         .id("wt-remove-delete-branch")
@@ -1167,10 +1095,7 @@ impl DesktopView {
                         div()
                             .id("wt-remove-force-branch")
                             .role(Role::CheckBox)
-                            .aria_label(tr(
-                                "强制删除未合并分支 (-D)",
-                                "Force delete unmerged branch (-D)",
-                            ))
+                            .aria_label(tr!(WORKTREE_FORCE_DELETE_UNMERGED_BRANCH_D))
                             .aria_toggled(if form.force_delete_branch {
                                 Toggled::True
                             } else {
@@ -1184,10 +1109,7 @@ impl DesktopView {
                             .text_size(rems(0.76))
                             .text_color(rgb(theme().muted))
                             .child(check_indicator(form.force_delete_branch))
-                            .child(tr(
-                                "强制删除未合并分支 (-D)",
-                                "Force delete unmerged branch (-D)",
-                            ))
+                            .child(tr!(WORKTREE_FORCE_DELETE_UNMERGED_BRANCH_D))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(Overlay::Dialog(Dialog::RemoveWorktree(form))) =
                                     &mut view.overlay
@@ -1204,10 +1126,7 @@ impl DesktopView {
                     div()
                         .id("wt-remove-force-dir")
                         .role(Role::CheckBox)
-                        .aria_label(tr(
-                            "强制移除（丢弃未提交改动 / --force）",
-                            "Force remove (discard uncommitted changes)",
-                        ))
+                        .aria_label(tr!(WORKTREE_FORCE_REMOVE_DISCARD_UNCOMMITTED_CHANGES))
                         .aria_toggled(if form.force_remove {
                             Toggled::True
                         } else {
@@ -1220,10 +1139,7 @@ impl DesktopView {
                         .text_size(rems(0.76))
                         .text_color(rgb(theme().error))
                         .child(check_indicator(form.force_remove))
-                        .child(tr(
-                            "强制移除（丢弃未提交改动 / --force）",
-                            "Force remove (discard uncommitted changes)",
-                        ))
+                        .child(tr!(WORKTREE_FORCE_REMOVE_DISCARD_UNCOMMITTED_CHANGES))
                         .on_click(cx.listener(|view, _, _, cx| {
                             if let Some(Overlay::Dialog(Dialog::RemoveWorktree(form))) =
                                 &mut view.overlay
@@ -1240,38 +1156,34 @@ impl DesktopView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-remove-wt", tr("取消", "Cancel"), false).on_click(
+                        text_button("cancel-remove-wt", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
                     .child(
-                        danger_button(
-                            "confirm-remove-wt",
-                            tr("移除工作树", "Remove Worktree"),
-                            writable,
-                        )
-                        .when(writable, |btn| {
-                            let target = form.target.clone();
-                            let path = wt.path.clone();
-                            let force = form.force_remove;
-                            let delete_branch = form
-                                .delete_branch
-                                .then(|| wt.branch.clone())
-                                .flatten()
-                                .map(|b| (b, form.force_delete_branch));
-                            btn.on_click(cx.listener(move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.dispatch_repo_op(
-                                    RepoOpAction::RemoveLinkedWorktree {
-                                        target: target.clone(),
-                                        path: path.clone(),
-                                        force,
-                                        delete_branch: delete_branch.clone(),
-                                    },
-                                    cx,
-                                );
-                            }))
-                        }),
+                        danger_button("confirm-remove-wt", tr!(WORKTREE_REMOVE_WORKTREE), writable)
+                            .when(writable, |btn| {
+                                let target = form.target.clone();
+                                let path = wt.path.clone();
+                                let force = form.force_remove;
+                                let delete_branch = form
+                                    .delete_branch
+                                    .then(|| wt.branch.clone())
+                                    .flatten()
+                                    .map(|b| (b, form.force_delete_branch));
+                                btn.on_click(cx.listener(move |view, _, window, cx| {
+                                    view.close_overlay(window, cx);
+                                    view.dispatch_repo_op(
+                                        RepoOpAction::RemoveLinkedWorktree {
+                                            target: target.clone(),
+                                            path: path.clone(),
+                                            force,
+                                            delete_branch: delete_branch.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                            }),
                     ),
             )
     }
@@ -1427,11 +1339,7 @@ impl DesktopView {
                         ))
                         .when(preview.behind_count > 0, |row| {
                             row.child(pill(
-                                if is_zh() {
-                                    format!("落后 {} 提交", preview.behind_count)
-                                } else {
-                                    format!("{} behind", preview.behind_count)
-                                },
+                                tr_format!(WorktreeBehind, behind_count = preview.behind_count),
                                 theme().accent_bg,
                                 theme().accent_border,
                                 theme().link,
@@ -1439,11 +1347,7 @@ impl DesktopView {
                         })
                         .when(preview.ahead_count > 0, |row| {
                             row.child(pill(
-                                if is_zh() {
-                                    format!("领先 {} 提交", preview.ahead_count)
-                                } else {
-                                    format!("{} ahead", preview.ahead_count)
-                                },
+                                tr_format!(WorktreeAhead, ahead_count = preview.ahead_count),
                                 theme().chrome,
                                 theme().border,
                                 theme().muted,
@@ -1458,27 +1362,15 @@ impl DesktopView {
                     let main_base_ref = form.main_base_ref.clone();
                     let main_base_oid = form.main_base_oid.clone();
                     let banner_text = if alt.is_remote {
-                        if is_zh() {
-                            format!("远端基准 {} 有更近提交，可切换同步基准", alt.display)
-                        } else {
-                            format!("{} is ahead of local base", alt.display)
-                        }
-                    } else if is_zh() {
-                        format!(
-                            "当前以远端 {} 为基准，可切回主工作树 {}",
-                            preview.base.display, alt.display
-                        )
+                        tr_format!(WorktreeAheadLocalBase, display = alt.display)
                     } else {
-                        format!(
-                            "Syncing against {}; switch back to {}",
-                            preview.base.display, alt.display
+                        tr_format!(
+                            WorktreeSyncingAgainstSwitchBack,
+                            display = preview.base.display,
+                            display_other = alt.display
                         )
                     };
-                    let btn_label = if is_zh() {
-                        format!("改用 {}", alt.display)
-                    } else {
-                        format!("Use {}", alt.display)
-                    };
+                    let btn_label = tr_format!(WorktreeUse, display = alt.display);
                     col = col.child(
                         div()
                             .px(px(8.))
@@ -1534,38 +1426,21 @@ impl DesktopView {
                             .border_color(rgb(theme().success_border))
                             .text_size(rems(0.76))
                             .text_color(rgb(theme().success))
-                            .child(if is_zh() {
-                                format!(
-                                    "当前分支已包含 {} 的全部最新提交，无需拉平。",
-                                    preview.base.display
-                                )
-                            } else {
-                                format!(
-                                    "This worktree is already up to date with {}.",
-                                    preview.base.display
-                                )
-                            }),
+                            .child(tr_format!(
+                                WorktreeAlreadyUpDate,
+                                display = preview.base.display
+                            )),
                     );
                 } else {
                     let preview_header =
                         if preview.behind_count > preview.incoming_commits.len() as u64 {
-                            if is_zh() {
-                                format!(
-                                    "待拉入提交（共 {} 条，仅显示最新 {} 条）",
-                                    preview.behind_count,
-                                    preview.incoming_commits.len()
-                                )
-                            } else {
-                                format!(
-                                    "Incoming commits ({} total, showing latest {})",
-                                    preview.behind_count,
-                                    preview.incoming_commits.len()
-                                )
-                            }
-                        } else if is_zh() {
-                            format!("待拉入提交（{} 条）", preview.behind_count)
+                            tr_format!(
+                                WorktreeIncomingCommitsTotalShowingLatest,
+                                behind_count = preview.behind_count,
+                                count = preview.incoming_commits.len()
+                            )
                         } else {
-                            format!("Incoming commits ({})", preview.behind_count)
+                            tr_format!(WorktreeIncomingCommits, behind_count = preview.behind_count)
                         };
 
                     col = col.child(
@@ -1659,7 +1534,7 @@ impl DesktopView {
                                         )
                                         .when(recommended, |row| {
                                             row.child(pill(
-                                                tr("推荐", "Recommended"),
+                                                tr!(COMMON_RECOMMENDED),
                                                 theme().success_bg,
                                                 theme().success_border,
                                                 theme().success,
@@ -1688,38 +1563,24 @@ impl DesktopView {
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(theme().muted))
-                            .child(tr("拉平策略：", "Sync Strategy:")),
+                            .child(tr!(WORKTREE_SYNC_STRATEGY)),
                     );
                     if preview.ahead_count == 0 {
                         strategies_box = strategies_box
                             .child(strategy_card(
                                 "wt-sync-strategy-ff",
                                 WorktreeSyncStrategy::FastForward,
-                                if is_zh() {
-                                    format!("快进拉平至 {base_name}（Fast-Forward）")
-                                } else {
-                                    format!("Fast-forward to {base_name}")
-                                },
-                                tr(
-                                    "当前分支没有独有提交，指针直接无损快进到基准提交，历史最干净。",
-                                    "No local ahead commits; advances HEAD cleanly without merge commits.",
-                                )
-                                .to_owned(),
+                                tr_format!(WorktreeFastForward, base_name),
+                                tr!(WORKTREE_NO_LOCAL_AHEAD_COMMITS_ADVANCES_HEAD_CLEANLY)
+                                    .to_owned(),
                                 preview.recommended == WorktreeSyncStrategy::FastForward,
                             ))
                             .child(strategy_card(
                                 "wt-sync-strategy-merge",
                                 WorktreeSyncStrategy::Merge,
-                                if is_zh() {
-                                    format!("合并 {base_name} 进当前分支（Merge）")
-                                } else {
-                                    format!("Merge {base_name} into this branch")
-                                },
-                                tr(
-                                    "按标准三方/默认合并拉平基准提交。",
-                                    "Run a standard Git merge against the selected base.",
-                                )
-                                .to_owned(),
+                                tr_format!(WorktreeMergeIntoBranch, base_name),
+                                tr!(WORKTREE_RUN_STANDARD_GIT_MERGE_AGAINST_SELECTED_BASE)
+                                    .to_owned(),
                                 preview.recommended == WorktreeSyncStrategy::Merge,
                             ));
                     } else {
@@ -1727,36 +1588,15 @@ impl DesktopView {
                             .child(strategy_card(
                                 "wt-sync-strategy-rebase",
                                 WorktreeSyncStrategy::Rebase,
-                                if is_zh() {
-                                    format!("变基重放到 {base_name}（Rebase）")
-                                } else {
-                                    format!("Rebase onto {base_name}")
-                                },
-                                if is_zh() {
-                                    format!(
-                                        "将当前分支独有的 {} 个提交重放到 {base_name} 之上，保持线性历史。",
-                                        preview.ahead_count
-                                    )
-                                } else {
-                                    format!(
-                                        "Replay {} local commit(s) cleanly on top of {base_name}.",
-                                        preview.ahead_count
-                                    )
-                                },
+                                tr_format!(WorktreeRebaseOnto, base_name),
+                                tr_format!(WorktreeReplayLocalCommitCleanlyTop, ahead_count = preview.ahead_count, base_name),
                                 preview.recommended == WorktreeSyncStrategy::Rebase,
                             ))
                             .child(strategy_card(
                                 "wt-sync-strategy-merge",
                                 WorktreeSyncStrategy::Merge,
-                                if is_zh() {
-                                    format!("合并 {base_name} 进当前分支（Merge）")
-                                } else {
-                                    format!("Merge {base_name} into this branch")
-                                },
-                                tr(
-                                    "生成合并提交拉平基准更新，不改写已有提交哈希（适合已推远端分支）。",
-                                    "Create a merge commit without rewriting published history.",
-                                )
+                                tr_format!(WorktreeMergeIntoBranch, base_name),
+                                tr!(WORKTREE_CREATE_MERGE_COMMIT_WITHOUT_REWRITING_PUBLISHED_HISTORY)
                                 .to_owned(),
                                 preview.recommended == WorktreeSyncStrategy::Merge,
                             ));
@@ -1775,9 +1615,8 @@ impl DesktopView {
                                 .text_size(rems(0.72))
                                 .line_height(rems(1.12))
                                 .text_color(rgb(theme().warning))
-                                .child(tr(
-                                    "提示：当前分支已配置远程上游，Rebase 会改写本地提交哈希，后续推送需要使用「--force-with-lease」。",
-                                    "Note: This branch tracks an upstream remote. Rebase rewrites commits, so future pushes require --force-with-lease.",
+                                .child(tr!(
+                                    WORKTREE_NOTE_BRANCH_TRACKS_UPSTREAM_REMOTE_REBASE_REWRITES
                                 )),
                         );
                     }
@@ -1795,27 +1634,17 @@ impl DesktopView {
                                     .text_size(rems(0.72))
                                     .line_height(rems(1.12))
                                     .text_color(rgb(theme().warning))
-                                    .child(if is_zh() {
-                                        format!(
-                                            "当前工作树有 {} 个未提交改动；Merge 若与待拉入提交触及同一文件会安全中止，建议改用 Rebase / 快进（支持 --autostash）或先在 Commit 面板处理。",
-                                            preview.local_changes.files
-                                        )
-                                    } else {
-                                        format!(
-                                            "{} uncommitted change(s) present; merge will safely abort if incoming commits touch the same files. Consider Rebase/FF with --autostash or committing first.",
-                                            preview.local_changes.files
-                                        )
-                                    }),
+                                    .child(tr_format!(
+                                        WorktreeMergeDirtyWarning,
+                                        files = preview.local_changes.files
+                                    )),
                             );
                         } else {
                             col = col.child(
                                 div()
                                     .id("wt-sync-autostash")
                                     .role(Role::CheckBox)
-                                    .aria_label(tr(
-                                        "自动暂存并在同步后恢复未提交改动（--autostash）",
-                                        "Automatically stash and reapply uncommitted changes (--autostash)",
-                                    ))
+                                    .aria_label(tr!(WORKTREE_AUTOMATICALLY_STASH_REAPPLY_UNCOMMITTED_CHANGES_AUTOSTASH))
                                     .aria_toggled(if autostash {
                                         Toggled::True
                                     } else {
@@ -1837,17 +1666,7 @@ impl DesktopView {
                                         div()
                                             .flex_1()
                                             .text_size(rems(0.74))
-                                            .child(if is_zh() {
-                                                format!(
-                                                    "自动暂存并在同步后恢复未提交改动（--autostash，{} 个文件）",
-                                                    preview.local_changes.files
-                                                )
-                                            } else {
-                                                format!(
-                                                    "Auto-stash and reapply {} uncommitted file(s) (--autostash)",
-                                                    preview.local_changes.files
-                                                )
-                                            }),
+                                            .child(tr_format!(WorktreeAutoStashReapplyUncommittedFileAutostash, files = preview.local_changes.files)),
                                     )
                                     .on_click(cx.listener(|view, _, _, cx| {
                                         if let Some(Overlay::Dialog(Dialog::SyncWorktree(form))) =
@@ -1870,9 +1689,8 @@ impl DesktopView {
                             .text_size(rems(0.71))
                             .line_height(rems(1.12))
                             .text_color(rgb(theme().subtle))
-                            .child(tr(
-                                "隔离与冲突保障：同步仅在当前工作树目录中运行，不会影响主工作树；如发生冲突将自动切入 Commit 面板并打开冲突横幅（支持三方解冲突、跳过或随时 Abort 回滚）。",
-                                "Isolation & Conflict Safety: Sync runs only in this worktree without affecting main. Any conflict switches directly to Commit with three-way resolution and full Abort recovery.",
+                            .child(tr!(
+                                WORKTREE_ISOLATION_CONFLICT_SAFETY_SYNC_RUNS_ONLY_WORKTREE
                             )),
                     );
                 }
@@ -1881,24 +1699,21 @@ impl DesktopView {
             }
             None => div().text_color(rgb(theme().subtle)).child(
                 if state.preparing {
-                    tr(
-                        "正在计算提交差异并生成同步预览…",
-                        "Calculating sync preview…",
-                    )
+                    tr!(WORKTREE_CALCULATING_SYNC_PREVIEW_ACTION)
                 } else {
-                    state.error.as_deref().unwrap_or(tr(
-                        "预览已过期，请关闭并重新打开同步窗口",
-                        "Preview stale; please reopen",
-                    ))
+                    state
+                        .error
+                        .as_deref()
+                        .unwrap_or(tr!(WORKTREE_PREVIEW_STALE_PLEASE_REOPEN))
                 }
                 .to_owned(),
             ),
         };
 
         let confirm_label = match strategy {
-            WorktreeSyncStrategy::FastForward => tr("快进拉平", "Fast-Forward"),
-            WorktreeSyncStrategy::Rebase => tr("开始 Rebase 同步", "Start Rebase Sync"),
-            WorktreeSyncStrategy::Merge => tr("开始 Merge 同步", "Start Merge Sync"),
+            WorktreeSyncStrategy::FastForward => tr!(WORKTREE_FAST_FORWARD_WORKTREE),
+            WorktreeSyncStrategy::Rebase => tr!(WORKTREE_START_REBASE_SYNC),
+            WorktreeSyncStrategy::Merge => tr!(WORKTREE_START_MERGE_SYNC),
         };
 
         div()
@@ -1906,10 +1721,7 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .min_h_0()
-            .child(dialog_heading(tr(
-                "同步主工作树",
-                "Sync with Main Worktree",
-            )))
+            .child(dialog_heading(tr!(COMMON_SYNC_MAIN_WORKTREE)))
             .child(
                 div()
                     .id("wt-sync-review-body")
@@ -1920,7 +1732,7 @@ impl DesktopView {
                     .flex_col()
                     .gap(px(8.))
                     .child(review_detail(
-                        tr("目标工作树", "Target Worktree"),
+                        tr!(WORKTREE_TARGET_WORKTREE),
                         githalo::platform::display_path(&form.target.root)
                             .display()
                             .to_string(),
@@ -1934,7 +1746,7 @@ impl DesktopView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-sync-wt", tr("取消", "Cancel"), false).on_click(
+                        text_button("cancel-sync-wt", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
@@ -2043,22 +1855,11 @@ fn render_worktree_row(
         .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
             let tip = hovered.then(|| {
                 if is_prunable {
-                    if is_zh() {
-                        format!("{full_path} · 工作树目录已丢失，可清理失效记录")
-                    } else {
-                        format!("{full_path} · Missing directory (prunable)")
-                    }
+                    tr_format!(WorktreeMissingDirectoryPrunable, full_path)
                 } else if is_active {
-                    if is_zh() {
-                        format!("{full_path} · 当前激活工作树")
-                    } else {
-                        format!("{full_path} · Active worktree")
-                    }
+                    tr_format!(WorktreeActiveWorktree, full_path)
                 } else {
-                    format!(
-                        "{full_path} · {}",
-                        tr("点击切换至此工作树", "Click to switch")
-                    )
+                    format!("{full_path} · {}", tr!(WORKTREE_CLICK_SWITCH))
                 }
             });
             view.set_hovered_hint(tip, cx);
@@ -2091,25 +1892,21 @@ fn render_worktree_row(
         );
     }
 
-    let more_btn = icon_button(
-        ("wt-more", idx),
-        Icon::More,
-        tr("工作树操作", "Worktree actions"),
-    )
-    .size(rems(1.25))
-    .opacity(if is_active { 1. } else { 0. })
-    .group_hover("wt-row", |s| s.opacity(1.))
-    .on_click(
-        cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-            cx.stop_propagation();
-            view.open_menu(
-                MenuKind::WorktreeItem(wt_for_more.clone()),
-                event.position(),
-                window,
-                cx,
-            );
-        }),
-    );
+    let more_btn = icon_button(("wt-more", idx), Icon::More, tr!(WORKTREE_ACTIONS))
+        .size(rems(1.25))
+        .opacity(if is_active { 1. } else { 0. })
+        .group_hover("wt-row", |s| s.opacity(1.))
+        .on_click(
+            cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                view.open_menu(
+                    MenuKind::WorktreeItem(wt_for_more.clone()),
+                    event.position(),
+                    window,
+                    cx,
+                );
+            }),
+        );
 
     let mut top_row = div()
         .flex()
@@ -2134,7 +1931,7 @@ fn render_worktree_row(
 
     if wt.is_main {
         top_row = top_row.child(pill(
-            tr("主", "Main"),
+            tr!(WORKTREE_MAIN_DETAIL),
             theme().accent_bg,
             theme().accent_border,
             theme().link,
@@ -2142,7 +1939,7 @@ fn render_worktree_row(
     }
     if is_active {
         top_row = top_row.child(pill(
-            tr("当前", "Active"),
+            tr!(WORKTREE_ACTIVE_DETAIL),
             theme().brand_bg,
             theme().brand_border,
             theme().brand_text,
@@ -2150,53 +1947,29 @@ fn render_worktree_row(
     }
     let op_badge = match (in_progress, has_conflicts) {
         (Some(WorktreeOpState::Rebase), true) => Some((
-            tr("Rebase 冲突", "Rebase Conflict"),
-            tr(
-                "当前工作树正停在 Rebase 冲突中\n点击切入 Commit 面板解决冲突",
-                "Rebase stopped with conflicts\nClick to resolve in Commit",
-            ),
+            tr!(COMMON_REBASE_CONFLICT),
+            tr!(WORKTREE_REBASE_STOPPED_CONFLICTS),
         )),
-        (Some(WorktreeOpState::Rebase), false) => Some((
-            tr("Rebase 中", "Rebasing"),
-            tr(
-                "当前工作树有未完成的 Rebase\n点击切入 Commit 面板继续或中止",
-                "Rebase in progress\nClick to continue or abort",
-            ),
-        )),
+        (Some(WorktreeOpState::Rebase), false) => {
+            Some((tr!(WORKTREE_REBASING), tr!(WORKTREE_REBASE_PROGRESS)))
+        }
         (Some(WorktreeOpState::Merge), true) => Some((
-            tr("合并冲突", "Merge Conflict"),
-            tr(
-                "当前工作树存在合并冲突\n点击切入 Commit 面板解决冲突",
-                "Merge stopped with conflicts\nClick to resolve in Commit",
-            ),
+            tr!(COMMON_MERGE_CONFLICT),
+            tr!(WORKTREE_MERGE_STOPPED_CONFLICTS),
         )),
-        (Some(WorktreeOpState::Merge), false) => Some((
-            tr("合并中", "Merging"),
-            tr(
-                "当前工作树有待完成的合并提交\n点击切入 Commit 面板完成或中止",
-                "Merge ready to complete\nClick to complete or abort",
-            ),
-        )),
+        (Some(WorktreeOpState::Merge), false) => {
+            Some((tr!(WORKTREE_MERGING), tr!(WORKTREE_MERGE_READY_COMPLETE)))
+        }
         (Some(WorktreeOpState::CherryPick), _) => Some((
-            tr("摘取中", "Cherry-picking"),
-            tr(
-                "当前工作树有未完成的 Cherry-pick\n点击切入 Commit 面板继续或中止",
-                "Cherry-pick in progress\nClick to continue or abort",
-            ),
+            tr!(WORKTREE_CHERRY_PICKING),
+            tr!(WORKTREE_CHERRY_PICK_PROGRESS),
         )),
-        (Some(WorktreeOpState::Revert), _) => Some((
-            tr("还原中", "Reverting"),
-            tr(
-                "当前工作树有未完成的 Revert\n点击切入 Commit 面板继续或中止",
-                "Revert in progress\nClick to continue or abort",
-            ),
-        )),
+        (Some(WorktreeOpState::Revert), _) => {
+            Some((tr!(WORKTREE_REVERTING), tr!(WORKTREE_REVERT_PROGRESS)))
+        }
         (None, true) => Some((
-            tr("冲突中", "Conflicts"),
-            tr(
-                "当前工作树存在未解决冲突\n点击切入 Commit 面板解决冲突",
-                "Unresolved conflicts in working tree\nClick to resolve in Commit",
-            ),
+            tr!(WORKTREE_CONFLICTS),
+            tr!(WORKTREE_UNRESOLVED_CONFLICTS_WORKING_TREE),
         )),
         (None, false) => None,
     };
@@ -2236,17 +2009,9 @@ fn render_worktree_row(
             .filter(|s| !s.is_empty())
         {
             Some(reason) => {
-                if is_zh() {
-                    format!("工作树已锁定：{reason}\n锁定后不可被自动清理或常规移除")
-                } else {
-                    format!("Worktree locked: {reason}\nProtected from pruning and normal removal")
-                }
+                tr_format!(WorktreeLocked, reason)
             }
-            None => tr(
-                "工作树已锁定：受保护不可被自动清理或常规移除",
-                "Worktree locked: protected from pruning and normal removal",
-            )
-            .to_owned(),
+            None => tr!(WORKTREE_LOCKED_PROTECTED_PRUNING_NORMAL_REMOVAL).to_owned(),
         };
         top_row = top_row.child(
             div()
@@ -2254,7 +2019,7 @@ fn render_worktree_row(
                 .flex_shrink_0()
                 .tooltip(tooltip(lock_tip))
                 .child(pill(
-                    tr("已锁定", "Locked"),
+                    tr!(WORKTREE_LOCKED_WORKTREE),
                     theme().remote_bg,
                     theme().remote_border,
                     theme().remote_text,
@@ -2269,19 +2034,9 @@ fn render_worktree_row(
             .filter(|s| !s.is_empty())
         {
             Some(reason) => {
-                if is_zh() {
-                    format!("工作树目录已失效：{reason}\n可使用上方「清理」或右键清理移除记录")
-                } else {
-                    format!(
-                        "Stale prunable worktree: {reason}\nUse Prune above or from menu to clean up"
-                    )
-                }
+                tr_format!(WorktreeStalePrunableWorktree, reason)
             }
-            None => tr(
-                "工作树目录已丢失或失效，可执行清理（Prune）",
-                "Missing or stale worktree directory; safe to prune",
-            )
-            .to_owned(),
+            None => tr!(WORKTREE_MISSING_OR_STALE_WORKTREE_DIRECTORY_SAFE_PRUNE).to_owned(),
         };
         top_row = top_row.child(
             div()
@@ -2289,7 +2044,7 @@ fn render_worktree_row(
                 .flex_shrink_0()
                 .tooltip(tooltip(prune_tip))
                 .child(pill(
-                    tr("已失效", "Prunable"),
+                    tr!(WORKTREE_PRUNABLE),
                     theme().danger_bg,
                     theme().danger_border,
                     theme().error,
@@ -2328,27 +2083,12 @@ fn render_worktree_row(
             changes.files.to_string()
         };
         let dirty_tip = if changes.has_conflicts {
-            if is_zh() {
-                format!(
-                    "{} 个本地改动（含未解决冲突）\n点击切入并打开 Commit 解决冲突",
-                    changes.files
-                )
-            } else {
-                format!(
-                    "{} local change(s) with unresolved conflicts\nClick to switch and resolve in Commit",
-                    changes.files
-                )
-            }
-        } else if is_zh() {
-            format!(
-                "{} 个未提交本地改动\n点击切入并打开 Commit 面板",
-                changes.files
+            tr_format!(
+                WorktreeLocalChangeUnresolvedConflicts,
+                files = changes.files
             )
         } else {
-            format!(
-                "{} uncommitted local change(s)\nClick to switch and open Commit",
-                changes.files
-            )
+            tr_format!(WorktreeUncommittedLocalChange, files = changes.files)
         };
         bottom_row = bottom_row.child(
             div()
@@ -2392,21 +2132,9 @@ fn render_worktree_row(
                 !wt.is_main && clickable && writable && in_progress.is_none() && !has_conflicts;
             let sync_path = wt.path.clone();
             let behind_tip = if sync_clickable {
-                if is_zh() {
-                    format!(
-                        "落后主工作树（{main_branch}）{behind} 个提交\n并非远程分支差异 · 点击打开同步/拉平窗口"
-                    )
-                } else {
-                    format!(
-                        "{behind} commit(s) behind main worktree ({main_branch})\nNot remote tracking divergence · Click to sync"
-                    )
-                }
-            } else if is_zh() {
-                format!("落后主工作树（{main_branch}）{behind} 个提交\n并非远程分支差异")
+                tr_format!(WorktreeBehindMainSync, main_branch, behind)
             } else {
-                format!(
-                    "{behind} commit(s) behind main worktree ({main_branch})\nNot remote tracking divergence"
-                )
+                tr_format!(WorktreeBehindMain, main_branch, behind)
             };
             bottom_row = bottom_row.child(
                 div()
@@ -2436,13 +2164,7 @@ fn render_worktree_row(
             );
         }
         if ahead > 0 {
-            let ahead_tip = if is_zh() {
-                format!("领先主工作树（{main_branch}）{ahead} 个提交\n尚未合并到主工作树")
-            } else {
-                format!(
-                    "{ahead} commit(s) ahead of main worktree ({main_branch})\nNot yet merged into main worktree"
-                )
-            };
+            let ahead_tip = tr_format!(WorktreeCommitAheadMainWorktree, main_branch, ahead);
             bottom_row = bottom_row.child(
                 div()
                     .id(("wt-ahead-badge", idx))
@@ -2547,13 +2269,7 @@ fn open_in_terminal(dir: &Path) -> Result<(), String> {
             .stderr(Stdio::null())
             .spawn()
             .map(|_| ())
-            .map_err(|e| {
-                if is_zh() {
-                    format!("无法打开终端（{e}）")
-                } else {
-                    format!("Failed to launch Terminal ({e})")
-                }
-            })
+            .map_err(|e| tr_format!(WorktreeFailedLaunchTerminal, e))
     }
     #[cfg(target_os = "windows")]
     {
@@ -2588,10 +2304,6 @@ fn open_in_terminal(dir: &Path) -> Result<(), String> {
                 return Ok(());
             }
         }
-        Err(if is_zh() {
-            "未找到可用的系统终端应用".to_owned()
-        } else {
-            "No supported terminal emulator found".to_owned()
-        })
+        Err(tr!(WORKTREE_NO_SUPPORTED_TERMINAL_EMULATOR_FOUND).to_owned())
     }
 }

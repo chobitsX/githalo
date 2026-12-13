@@ -4,6 +4,8 @@
 //!   使 `git_command` / `bare_git_command` 与侧边栏悬停摘要在热路径上完全零磁盘 I/O。
 //! - 仅作用于运行时进程环境变量与 `GIT_CONFIG_COUNT`，绝不修改用户仓库的 `.git/config`。
 
+use crate::tr;
+use crate::tr_format;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -13,7 +15,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::git_env::{expand_tilde, match_key_starts_with, path_match_key};
-use crate::i18n::{AppPreferences, is_zh, tr};
+use crate::i18n::AppPreferences;
 use crate::wsl::GitCommandExt as _;
 
 mod probe;
@@ -52,9 +54,9 @@ impl GlobalProxyMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => tr("跟随系统默认", "System Default"),
-            Self::Direct => tr("强制直连", "Direct (Bypass Proxy)"),
-            Self::Custom => tr("自定义代理", "Custom Proxy"),
+            Self::System => tr!(COMMON_SYSTEM_DEFAULT),
+            Self::Direct => tr!(PROXY_DIRECT_BYPASS_PROXY),
+            Self::Custom => tr!(COMMON_CUSTOM_PROXY),
         }
     }
 }
@@ -71,7 +73,7 @@ pub enum RepoProxyRule {
 impl RepoProxyRule {
     pub fn display_value(&self) -> String {
         match self {
-            Self::Direct => tr("强制直连（绕过代理）", "Direct (Bypass Proxy)").to_owned(),
+            Self::Direct => tr!(PROXY_DIRECT_BYPASS_PROXY_PROXY).to_owned(),
             Self::Custom(url) => redact_proxy_url(url),
         }
     }
@@ -156,14 +158,10 @@ impl EffectiveProxy {
     pub fn hover_summary(&self) -> Option<String> {
         match &self.policy {
             EffectiveProxyPolicy::SystemDefault => None,
-            EffectiveProxyPolicy::Direct => Some(tr("代理：直连", "Proxy: Direct").to_owned()),
+            EffectiveProxyPolicy::Direct => Some(tr!(PROXY_DIRECT).to_owned()),
             EffectiveProxyPolicy::Custom { url, .. } => {
                 let safe = redact_proxy_url(url);
-                Some(if is_zh() {
-                    format!("代理：{safe}")
-                } else {
-                    format!("Proxy: {safe}")
-                })
+                Some(tr_format!(ProxyProxy, safe))
             }
         }
     }
@@ -171,8 +169,8 @@ impl EffectiveProxy {
     /// 返回适用于菜单或状态芯片的简短脱敏标签（不含「代理：」前缀）。
     pub fn short_label(&self) -> String {
         match &self.policy {
-            EffectiveProxyPolicy::SystemDefault => tr("跟随系统默认", "System Default").to_owned(),
-            EffectiveProxyPolicy::Direct => tr("强制直连", "Direct").to_owned(),
+            EffectiveProxyPolicy::SystemDefault => tr!(COMMON_SYSTEM_DEFAULT).to_owned(),
+            EffectiveProxyPolicy::Direct => tr!(COMMON_DIRECT).to_owned(),
             EffectiveProxyPolicy::Custom { url, .. } => redact_proxy_url(url),
         }
     }
@@ -241,16 +239,10 @@ impl ProxyRoutingStore {
             .unwrap_or_else(|poison| poison.into_inner());
         match state.status {
             RoutingStatus::Ready => Ok(state.active.clone()),
-            RoutingStatus::Applying => Err(tr(
-                "代理设置仍在应用，请稍后重试",
-                "Proxy settings are still being applied. Try again shortly.",
-            )
-            .to_owned()),
-            RoutingStatus::Failed => Err(tr(
-                "代理设置应用失败，请重新保存设置",
-                "Proxy settings could not be applied. Save them again to retry.",
-            )
-            .to_owned()),
+            RoutingStatus::Applying => {
+                Err(tr!(PROXY_SETTINGS_ARE_STILL_BEING_APPLIED_TRY).to_owned())
+            }
+            RoutingStatus::Failed => Err(tr!(PROXY_SETTINGS_COULD_NOT_BE_APPLIED_SAVE).to_owned()),
         }
     }
 
@@ -536,56 +528,32 @@ impl ParsedProxyUrl {
 fn parse_proxy_parts(raw: &str) -> Result<ParsedProxyUrl, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(tr(
-            "请输入代理服务器地址（如 http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080）",
-            "Enter a proxy URL (e.g. http://127.0.0.1:7890 or socks5h://127.0.0.1:1080)",
-        )
-        .to_owned());
+        return Err(tr!(PROXY_ENTER_PROXY_URL_E_G_HTTP_127).to_owned());
     }
     if trimmed
         .bytes()
         .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
-        return Err(tr(
-            "代理地址不能包含空格或控制字符",
-            "Proxy URL cannot contain whitespace or control characters",
-        )
-        .to_owned());
+        return Err(tr!(PROXY_URL_CANNOT_CONTAIN_WHITESPACE_OR_CONTROL_CHARACTERS).to_owned());
     }
 
     let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
-        return Err(tr(
-            "代理地址须以 http://、https://、socks5:// 或 socks5h:// 开头",
-            "Proxy URL must start with http://, https://, socks5://, or socks5h://",
-        )
-        .to_owned());
+        return Err(tr!(PROXY_URL_MUST_START_HTTP_HTTPS_SOCKS5).to_owned());
     };
     let scheme = raw_scheme.to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
-        return Err(tr(
-            "仅支持 http://、https://、socks5:// 或 socks5h:// 代理协议",
-            "Only http://, https://, socks5://, and socks5h:// proxy schemes are supported",
-        )
-        .to_owned());
+        return Err(tr!(PROXY_ONLY_HTTP_HTTPS_SOCKS5_SOCKS5H_PROXY_SCHEMES).to_owned());
     }
 
     let rest = rest.strip_suffix('/').unwrap_or(rest);
     if rest.is_empty() || rest.contains(['/', '?', '#', '\\']) {
-        return Err(tr(
-            "代理地址格式无效，请使用 scheme://host:port 格式",
-            "Invalid proxy URL format; expected scheme://host:port",
-        )
-        .to_owned());
+        return Err(tr!(PROXY_INVALID_PROXY_URL_FORMAT_EXPECTED_SCHEME_HOST_PORT).to_owned());
     }
 
     let (userinfo, host_port) = match rest.rsplit_once('@') {
         Some((user, hp)) => {
             if user.is_empty() {
-                return Err(tr(
-                    "代理认证用户名不能为空",
-                    "Proxy authentication username cannot be empty",
-                )
-                .to_owned());
+                return Err(tr!(PROXY_AUTHENTICATION_USERNAME_CANNOT_BE_EMPTY).to_owned());
             }
             (Some(user.to_owned()), hp)
         }
@@ -594,52 +562,30 @@ fn parse_proxy_parts(raw: &str) -> Result<ParsedProxyUrl, String> {
 
     let (host, port_raw) = if let Some(after_bracket) = host_port.strip_prefix('[') {
         let Some((ipv6, suffix)) = after_bracket.split_once(']') else {
-            return Err(tr(
-                "IPv6 代理主机括号未闭合",
-                "Unclosed bracket in IPv6 proxy host",
-            )
-            .to_owned());
+            return Err(tr!(PROXY_UNCLOSED_BRACKET_IPV6_PROXY_HOST).to_owned());
         };
         let Some(port_str) = suffix.strip_prefix(':') else {
-            return Err(tr(
-                "请在代理主机后指定端口号（例如 :7890）",
-                "Specify a port number after the proxy host (e.g. :7890)",
-            )
-            .to_owned());
+            return Err(tr!(PROXY_SPECIFY_PORT_NUMBER_AFTER_PROXY_HOST_E).to_owned());
         };
         (ipv6, port_str)
     } else {
         let Some((h, p)) = host_port.rsplit_once(':') else {
-            return Err(tr(
-                "请在代理主机后指定端口号（例如 :7890）",
-                "Specify a port number after the proxy host (e.g. :7890)",
-            )
-            .to_owned());
+            return Err(tr!(PROXY_SPECIFY_PORT_NUMBER_AFTER_PROXY_HOST_E).to_owned());
         };
         if h.contains(':') {
-            return Err(tr(
-                "IPv6 地址请使用方括号包裹，例如 http://[::1]:7890",
-                "Wrap IPv6 hosts in brackets, e.g. http://[::1]:7890",
-            )
-            .to_owned());
+            return Err(tr!(PROXY_WRAP_IPV6_HOSTS_BRACKETS_E_G_HTTP).to_owned());
         }
         (h, p)
     };
 
     if host.is_empty() || host.contains(['@', '[', ']']) {
-        return Err(tr("代理主机名无效", "Invalid proxy hostname").to_owned());
+        return Err(tr!(PROXY_INVALID_PROXY_HOSTNAME).to_owned());
     }
     let port = port_raw
         .parse::<u16>()
         .ok()
         .filter(|&p| p > 0)
-        .ok_or_else(|| {
-            tr(
-                "代理端口号无效（需为 1–65535 之间的整数）",
-                "Invalid proxy port (expected an integer between 1 and 65535)",
-            )
-            .to_owned()
-        })?;
+        .ok_or_else(|| tr!(PROXY_INVALID_PROXY_PORT_EXPECTED_INTEGER_BETWEEN_1_65535).to_owned())?;
 
     Ok(ParsedProxyUrl {
         scheme,
@@ -657,11 +603,7 @@ pub fn validate_proxy_url(raw: &str) -> Result<String, String> {
 /// 校验并规范化 `no_proxy` 列表，按逗号分隔清洗空白与空项。
 pub fn validate_no_proxy(raw: &str) -> Result<String, String> {
     if raw.bytes().any(|b| b.is_ascii_control()) {
-        return Err(tr(
-            "绕过代理列表中不能包含换行或控制字符",
-            "Bypass list cannot contain line breaks or control characters",
-        )
-        .to_owned());
+        return Err(tr!(PROXY_BYPASS_LIST_CANNOT_CONTAIN_LINE_BREAKS_OR).to_owned());
     }
     let items: Vec<&str> = raw
         .split([',', ';', ' ', '\t'])

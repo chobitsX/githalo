@@ -237,7 +237,7 @@ fn long_worktree_root_matches_native_git_or_reports_its_path_limit() {
         assert!(
             repo_admin::init_repository(&root, Some("main"))
                 .unwrap_err()
-                .contains("仓库根目录")
+                .contains("repository path")
         );
     }
 }

@@ -1,3 +1,6 @@
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
@@ -19,7 +22,7 @@ use githalo::git_env::{
 use githalo::history::ChangedFile;
 use githalo::i18n::{
     AUTO_FETCH_INTERVALS, AutoFetchInterval, AutoFetchScope, CommitDetailsPosition,
-    CommitTimeFormat, LanguagePreference, is_zh, tr,
+    CommitTimeFormat, LanguagePreference,
 };
 use githalo::proxy::{
     EffectiveProxy, EffectiveProxyPolicy, EffectiveProxySource, GlobalProxyMode, ProxyProbeResult,
@@ -466,10 +469,7 @@ impl DesktopView {
         let last_auto_dest = (!default_dir.is_empty()).then(|| default_dir.clone());
         let url_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "仓库地址（HTTPS / SSH / 本地路径）",
-                    "Repository URL (HTTPS / SSH / local path)",
-                ),
+                msg::SETTINGS_REPOSITORY_URL_HTTPS_SSH_LOCAL_PATH,
                 String::new(),
                 false,
                 cx,
@@ -477,10 +477,7 @@ impl DesktopView {
         });
         let dest_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "目标空目录路径（绝对路径）",
-                    "Empty destination directory (absolute path)",
-                ),
+                msg::SETTINGS_EMPTY_DESTINATION_DIRECTORY_ABSOLUTE_PATH,
                 default_dir,
                 false,
                 cx,
@@ -488,10 +485,7 @@ impl DesktopView {
         });
         let branch_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "可选：指定检出分支（留空使用默认分支）",
-                    "Optional: branch to checkout (default if empty)",
-                ),
+                msg::SETTINGS_OPTIONAL_BRANCH_CHECKOUT_DEFAULT_EMPTY,
                 String::new(),
                 false,
                 cx,
@@ -499,10 +493,7 @@ impl DesktopView {
         });
         let proxy_url_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080",
-                    "http://127.0.0.1:7890 or socks5h://127.0.0.1:1080",
-                ),
+                msg::SETTINGS_HTTP_127_0_0_1_7890_OR,
                 String::new(),
                 false,
                 cx,
@@ -604,7 +595,7 @@ impl DesktopView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(tr("选择克隆目标目录", "Select Clone Destination").into()),
+            prompt: Some(tr!(SETTINGS_SELECT_CLONE_DESTINATION).into()),
         });
         cx.spawn(async move |view, cx| {
             let result = prompt.await;
@@ -648,7 +639,7 @@ impl DesktopView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(tr("选择新仓库目录", "Select Repository Directory").into()),
+            prompt: Some(tr!(SETTINGS_SELECT_REPOSITORY_DIRECTORY).into()),
         });
         cx.spawn(async move |view, cx| {
             let result = prompt.await;
@@ -679,23 +670,14 @@ impl DesktopView {
     ) {
         let dir_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "新仓库目录路径（绝对路径）",
-                    "New repository directory (absolute path)",
-                ),
+                msg::SETTINGS_NEW_REPOSITORY_DIRECTORY_ABSOLUTE_PATH,
                 String::new(),
                 false,
                 cx,
             )
         });
-        let branch_input = cx.new(|cx| {
-            TextField::new(
-                tr("初始分支名", "Initial branch"),
-                "main".to_owned(),
-                false,
-                cx,
-            )
-        });
+        let branch_input =
+            cx.new(|cx| TextField::new(msg::SETTINGS_INITIAL_BRANCH, "main".to_owned(), false, cx));
         self.open_confirmation(
             Dialog::InitRepo(InitRepoForm {
                 group,
@@ -717,10 +699,7 @@ impl DesktopView {
     ) {
         let name_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "远端名称（如 origin / upstream）",
-                    "Remote name (e.g. origin / upstream)",
-                ),
+                msg::SETTINGS_REMOTE_NAME_E_G_ORIGIN_UPSTREAM,
                 String::new(),
                 false,
                 cx,
@@ -728,7 +707,7 @@ impl DesktopView {
         });
         let url_input = cx.new(|cx| {
             TextField::new(
-                tr("远端地址（URL 或本地路径）", "Remote URL or local path"),
+                msg::SETTINGS_REMOTE_URL_OR_LOCAL_PATH,
                 String::new(),
                 false,
                 cx,
@@ -757,15 +736,12 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .on_action(cx.listener(|view, _: &Confirm, window, cx| view.submit_clone(window, cx)))
-            .child(dialog_heading(tr(
-                "克隆远程仓库（Clone）",
-                "Clone Repository",
-            )))
+            .child(dialog_heading(tr!(SETTINGS_CLONE_REPOSITORY)))
             .child(
                 div()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(tr("远端地址", "Remote URL")),
+                    .child(tr!(COMMON_REMOTE_URL)),
             )
             .child(form.url_input.clone())
             .child(
@@ -778,17 +754,14 @@ impl DesktopView {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(tr("本地目标目录", "Destination directory")),
+                            .child(tr!(SETTINGS_DESTINATION_DIRECTORY)),
                     )
                     .when(has_default_dir && !form.dest_customized, |row| {
                         row.child(
                             div()
                                 .text_size(px(11.))
                                 .text_color(rgb(theme().subtle))
-                                .child(tr(
-                                    "已按默认仓库目录自动补全",
-                                    "Auto-filled from default directory",
-                                )),
+                                .child(tr!(SETTINGS_AUTO_FILLED_DEFAULT_DIRECTORY)),
                         )
                     }),
             )
@@ -799,7 +772,7 @@ impl DesktopView {
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().child(form.dest_input.clone()))
                     .child(
-                        text_button("clone-browse-dest", tr("浏览…", "Browse…"), false)
+                        text_button("clone-browse-dest", tr!(SETTINGS_BROWSE_ACTION), false)
                             .when(!enabled, |btn| btn.opacity(0.5))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if !view.workspace.repo_ops.admin_busy {
@@ -813,9 +786,8 @@ impl DesktopView {
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(theme().subtle))
-                        .child(tr(
-                            "提示：可在「偏好设置 → Git 设置」中配置默认本地仓库目录",
-                            "Tip: Set a default repository directory in Settings → Git",
+                        .child(tr!(
+                            SETTINGS_TIP_SET_DEFAULT_REPOSITORY_DIRECTORY_SETTINGS_GIT
                         )),
                 )
             })
@@ -823,7 +795,7 @@ impl DesktopView {
                 div()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(tr("分支名称", "Branch name")),
+                    .child(tr!(COMMON_BRANCH_NAME)),
             )
             .child(form.branch_input.clone())
             .child(self.clone_proxy_section(form, cx))
@@ -834,7 +806,7 @@ impl DesktopView {
             )
             .child(self.review_buttons(
                 "confirm-clone-repo",
-                tr("开始克隆", "Clone"),
+                tr!(SETTINGS_CLONE),
                 enabled,
                 Self::submit_clone,
                 cx,
@@ -845,21 +817,17 @@ impl DesktopView {
         let inherited_summary = (form.proxy_mode == CloneProxyMode::Inherit).then(|| {
             let dest = githalo::platform::repository_path_input(form.dest_input.read(cx).text());
             if self.proxy_settings_applying {
-                tr("正在应用代理设置…", "Applying proxy settings…").to_owned()
+                tr!(SETTINGS_APPLYING_PROXY_SETTINGS_ACTION).to_owned()
             } else if dest.is_empty() {
-                tr(
-                    "填写目标目录后显示代理来源",
-                    "Enter a destination to see its proxy source",
-                )
-                .to_owned()
+                tr!(SETTINGS_ENTER_DESTINATION_SEE_ITS_PROXY_SOURCE).to_owned()
             } else {
                 proxy_source_summary(effective_proxy_for(Some(Path::new(dest))))
             }
         });
         let proxy_modes = [
-            (CloneProxyMode::Inherit, tr("继承代理", "Inherit Proxy")),
-            (CloneProxyMode::Direct, tr("强制直连", "Direct")),
-            (CloneProxyMode::Custom, tr("自定义代理", "Custom Proxy")),
+            (CloneProxyMode::Inherit, tr!(SETTINGS_INHERIT_PROXY)),
+            (CloneProxyMode::Direct, tr!(COMMON_DIRECT)),
+            (CloneProxyMode::Custom, tr!(COMMON_CUSTOM_PROXY)),
         ];
         div()
             .flex()
@@ -875,14 +843,14 @@ impl DesktopView {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(tr("网络代理", "Network Proxy")),
+                            .child(tr!(SETTINGS_NETWORK_PROXY)),
                     )
                     .when_some(inherited_summary, |row, summary| {
                         row.child(
                             elide(summary)
-                            .max_w(px(280.))
-                            .text_size(px(11.))
-                            .text_color(rgb(theme().subtle)),
+                                .max_w(px(280.))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle)),
                         )
                     }),
             )
@@ -896,29 +864,32 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(3.))
-                    .children(proxy_modes.into_iter().enumerate().map(|(idx, (mode, label))| {
-                        let active = form.proxy_mode == mode;
-                        segmented_option_tab(("clone-proxy-mode", idx), label, active).on_click(
-                            cx.listener(move |view, _, _, cx| {
-                                if let Some(Overlay::Dialog(Dialog::CloneRepo(form))) =
-                                    &mut view.overlay
-                                {
-                                    form.proxy_mode = mode;
-                                    form.error = None;
-                                    cx.notify();
-                                }
+                    .children(
+                        proxy_modes
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, (mode, label))| {
+                                let active = form.proxy_mode == mode;
+                                segmented_option_tab(("clone-proxy-mode", idx), label, active)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Some(Overlay::Dialog(Dialog::CloneRepo(form))) =
+                                            &mut view.overlay
+                                        {
+                                            form.proxy_mode = mode;
+                                            form.error = None;
+                                            cx.notify();
+                                        }
+                                    }))
                             }),
-                        )
-                    })),
+                    ),
             )
             .when(form.proxy_mode == CloneProxyMode::Custom, |col| {
                 col.child(form.proxy_url_input.clone()).child(
                     div()
                         .text_size(px(10.5))
                         .text_color(rgb(theme().subtle))
-                        .child(tr(
-                            "支持 http://、https://、socks5://、socks5h://（内网域名解析推荐 socks5h://）",
-                            "Supports http://, https://, socks5://, socks5h:// (socks5h:// recommended for remote DNS)",
+                        .child(tr!(
+                            SETTINGS_SUPPORTS_HTTP_HTTPS_SOCKS5_SOCKS5H_SOCKS5H_RECOMMENDED
                         )),
                 )
             })
@@ -952,10 +923,7 @@ impl DesktopView {
                             div()
                                 .text_size(px(11.5))
                                 .text_color(rgb(theme().muted))
-                                .child(tr(
-                                    "克隆后保存为该仓库的独立代理设置",
-                                    "Save as repository-specific proxy after clone",
-                                )),
+                                .child(tr!(SETTINGS_SAVE_REPOSITORY_SPECIFIC_PROXY_AFTER_CLONE)),
                         ),
                 )
             })
@@ -979,12 +947,12 @@ impl DesktopView {
         let dest = githalo::platform::repository_path_input(form.dest_input.read(cx).text());
         let branch = form.branch_input.read(cx).text().trim().to_owned();
         if url.is_empty() {
-            form.error = Some(tr("请输入仓库地址", "Enter a repository URL").into());
+            form.error = Some(tr!(SETTINGS_ENTER_REPOSITORY_URL).into());
             cx.notify();
             return;
         }
         if dest.is_empty() {
-            form.error = Some(tr("请输入目标目录路径", "Enter a destination directory").into());
+            form.error = Some(tr!(SETTINGS_ENTER_DESTINATION_DIRECTORY).into());
             cx.notify();
             return;
         }
@@ -1026,15 +994,12 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .on_action(cx.listener(|view, _: &Confirm, window, cx| view.submit_init(window, cx)))
-            .child(dialog_heading(tr(
-                "初始化新 Git 仓库（Init）",
-                "Initialize New Git Repository",
-            )))
+            .child(dialog_heading(tr!(SETTINGS_INITIALIZE_NEW_GIT_REPOSITORY)))
             .child(
                 div()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(tr("仓库目录", "Repository directory")),
+                    .child(tr!(SETTINGS_REPOSITORY_DIRECTORY)),
             )
             .child(
                 div()
@@ -1043,7 +1008,7 @@ impl DesktopView {
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().child(form.dir_input.clone()))
                     .child(
-                        text_button("init-browse-dir", tr("浏览…", "Browse…"), false)
+                        text_button("init-browse-dir", tr!(SETTINGS_BROWSE_ACTION), false)
                             .when(!enabled, |btn| btn.opacity(0.5))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if !view.workspace.repo_ops.admin_busy {
@@ -1056,7 +1021,7 @@ impl DesktopView {
                 div()
                     .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
-                    .child(tr("分支名称", "Branch name")),
+                    .child(tr!(COMMON_BRANCH_NAME)),
             )
             .child(form.branch_input.clone())
             .children(
@@ -1066,7 +1031,7 @@ impl DesktopView {
             )
             .child(self.review_buttons(
                 "confirm-init-repo",
-                tr("初始化并添加", "Initialize & Add"),
+                tr!(SETTINGS_INITIALIZE_ADD),
                 enabled,
                 Self::submit_init,
                 cx,
@@ -1086,7 +1051,7 @@ impl DesktopView {
         let dir = githalo::platform::repository_path_input(form.dir_input.read(cx).text());
         let branch = form.branch_input.read(cx).text().trim().to_owned();
         if dir.is_empty() {
-            form.error = Some(tr("请输入目标目录路径", "Enter a directory path").into());
+            form.error = Some(tr!(SETTINGS_ENTER_DIRECTORY_PATH).into());
             cx.notify();
             return;
         }
@@ -1128,17 +1093,49 @@ impl DesktopView {
             let expected = remote.clone();
             let enabled = writable && remotes.is_some_and(|list| list.contains(remote));
             let target = form.target.clone();
-            return div().flex().flex_col().gap(px(12.))
-                .child(dialog_heading(tr("移除远端仓库？", "Remove remote?")))
-                .child(review_detail(tr("远端名称","Remote"),remote.name.clone()))
-                .child(review_detail(tr("地址","URL"),remote.fetch_url.clone()))
-                .child(div().text_color(rgb(theme().muted)).child(tr("此操作会移除本地远端配置及其跟踪引用。服务器上的仓库会保留。","This removes the local remote and its tracking refs. The repository on the server is kept.")))
-                .child(div().flex().justify_end().gap(px(8.))
-                    .child(text_button("cancel-remove-remote",tr("取消","Cancel"),false).on_click(cx.listener(|v,_,_,cx|{v.cancel_admin_removal(cx);})))
-                    .child(danger_button("confirm-remove-remote",tr("移除远端","Remove remote"),enabled).when(enabled,|b|b.on_click(cx.listener(move|v,_,_,cx|{
-                        if !v.cancel_admin_removal(cx){return}
-                        v.dispatch_repo_op(RepoOpAction::RemoveRemote{target:target.clone(),name:expected.name.clone()},cx);
-                    })))));
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(dialog_heading(tr!(SETTINGS_REMOVE_REMOTE)))
+                .child(review_detail(tr!(COMMON_REMOTE), remote.name.clone()))
+                .child(review_detail(tr!(SETTINGS_URL), remote.fetch_url.clone()))
+                .child(div().text_color(rgb(theme().muted)).child(tr!(
+                    SETTINGS_REMOVES_LOCAL_REMOTE_ITS_TRACKING_REFS_REPOSITORY
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            text_button("cancel-remove-remote", tr!(COMMON_CANCEL), false)
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    v.cancel_admin_removal(cx);
+                                })),
+                        )
+                        .child(
+                            danger_button(
+                                "confirm-remove-remote",
+                                tr!(SETTINGS_REMOVE_REMOTE_SETTINGS),
+                                enabled,
+                            )
+                            .when(enabled, |b| {
+                                b.on_click(cx.listener(move |v, _, _, cx| {
+                                    if !v.cancel_admin_removal(cx) {
+                                        return;
+                                    }
+                                    v.dispatch_repo_op(
+                                        RepoOpAction::RemoveRemote {
+                                            target: target.clone(),
+                                            name: expected.name.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                            }),
+                        ),
+                );
         }
         let list_view = match remotes {
             Some(list) if !list.is_empty() => div()
@@ -1188,7 +1185,7 @@ impl DesktopView {
                                 }),
                         )
                         .child(
-                            danger_button(("remove-remote", idx), tr("删除", "Remove"), writable)
+                            danger_button(("remove-remote", idx), tr!(SETTINGS_REMOVE), writable)
                                 .h(px(23.))
                                 .text_size(px(11.5))
                                 .when(writable, |btn| {
@@ -1205,25 +1202,20 @@ impl DesktopView {
                         )
                 }))
                 .into_any_element(),
-            Some(_) => {
-                empty(tr("当前仓库未配置任何远端", "No remotes configured")).into_any_element()
-            }
+            Some(_) => empty(tr!(SETTINGS_NO_REMOTES_CONFIGURED)).into_any_element(),
             None if state.remotes_loading => {
-                empty(tr("正在读取远端配置…", "Loading remotes…")).into_any_element()
+                empty(tr!(SETTINGS_LOADING_REMOTES_ACTION)).into_any_element()
             }
-            None => empty(tr("无法读取远端配置", "Unable to load remotes")).into_any_element(),
+            None => empty(tr!(SETTINGS_CANNOT_LOAD_REMOTES)).into_any_element(),
         };
 
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr(
-                "管理远端仓库（Remotes）",
-                "Manage Remotes",
-            )))
+            .child(dialog_heading(tr!(SETTINGS_MANAGE_REMOTES)))
             .child(review_detail(
-                tr("仓库", "Repository"),
+                tr!(COMMON_REPOSITORY),
                 githalo::platform::display_path(&form.target.root)
                     .display()
                     .to_string(),
@@ -1244,7 +1236,7 @@ impl DesktopView {
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme().muted))
-                            .child(tr("添加或更新远端", "Add or Update Remote")),
+                            .child(tr!(SETTINGS_ADD_OR_UPDATE_REMOTE)),
                     )
                     .child(form.name_input.clone())
                     .child(form.url_input.clone())
@@ -1261,7 +1253,7 @@ impl DesktopView {
                             .child(
                                 command_button(
                                     "add-remote-btn",
-                                    tr("添加远端", "Add Remote"),
+                                    tr!(SETTINGS_ADD_REMOTE),
                                     true,
                                     writable,
                                 )
@@ -1274,7 +1266,7 @@ impl DesktopView {
                             .child(
                                 command_button(
                                     "update-remote-btn",
-                                    tr("更新已有地址", "Update URL"),
+                                    tr!(SETTINGS_UPDATE_URL),
                                     false,
                                     writable,
                                 )
@@ -1288,7 +1280,7 @@ impl DesktopView {
             )
             .child(
                 div().flex().justify_end().child(
-                    text_button("close-remotes", tr("完成", "Done"), false).on_click(
+                    text_button("close-remotes", tr!(COMMON_DONE), false).on_click(
                         cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                     ),
                 ),
@@ -1312,7 +1304,7 @@ impl DesktopView {
         let name = form.name_input.read(cx).text().trim().to_owned();
         let url = form.url_input.read(cx).text().trim().to_owned();
         if name.is_empty() || url.is_empty() {
-            form.error = Some(tr("请填写远端名称与地址", "Enter both remote name and URL").into());
+            form.error = Some(tr!(SETTINGS_ENTER_BOTH_REMOTE_NAME_URL).into());
             cx.notify();
             return;
         }
@@ -1356,10 +1348,7 @@ impl DesktopView {
         };
         let filter_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "过滤作者 / Hash / 代码，或输入 :行号 跳转…",
-                    "Filter author / hash / code, or :line to jump…",
-                ),
+                msg::SETTINGS_FILTER_AUTHOR_HASH_CODE_OR_LINE_JUMP_ACTION,
                 String::new(),
                 false,
                 cx,
@@ -1457,7 +1446,7 @@ impl DesktopView {
                 from_oid: from_oid.clone(),
                 to_oid: String::new(),
                 from_label: Some(from_label),
-                to_label: Some(tr("当前工作树", "Working Tree").to_owned()),
+                to_label: Some(tr!(SETTINGS_WORKING_TREE).to_owned()),
                 to_working_tree: true,
                 files_scroll: UniformListScrollHandle::new(),
                 diff_scroll: UniformListScrollHandle::new(),
@@ -1505,13 +1494,10 @@ impl DesktopView {
             cx,
         );
         if !force_diff_tab {
-            self.notice = Some(if is_zh() {
-                format!("提交 {short_oid} 超出当前日志加载范围，已在新标签页打开该提交的文件差异")
-            } else {
-                format!(
-                    "Commit {short_oid} is outside loaded log; opened its file diff in a new tab"
-                )
-            });
+            self.notice = Some(tr_format!(
+                SettingsCommitOutsideLoadedLogOpenedItsFile,
+                short_oid
+            ));
             cx.notify();
         }
     }
@@ -1597,15 +1583,9 @@ impl DesktopView {
                         .border_1()
                         .border_color(rgb(theme().border))
                         .child(empty(if blame_total == 0 {
-                            tr(
-                                "当前修订没有可显示的 Blame 归属信息",
-                                "No Blame annotations available for this revision",
-                            )
+                            tr!(SETTINGS_NO_BLAME_ANNOTATIONS_AVAILABLE_REVISION)
                         } else {
-                            tr(
-                                "没有匹配当前筛选条件的 Blame 行",
-                                "No Blame lines match filter",
-                            )
+                            tr!(SETTINGS_NO_BLAME_LINES_MATCH_FILTER)
                         }))
                         .into_any_element()
                 } else {
@@ -1632,21 +1612,21 @@ impl DesktopView {
                                 .w(px(74.))
                                 .px(px(6.))
                                 .flex_shrink_0()
-                                .child(tr("提交", "Commit")),
+                                .child(tr!(SETTINGS_COMMIT)),
                         )
                         .child(
                             div()
                                 .w(px(96.))
                                 .px(px(4.))
                                 .flex_shrink_0()
-                                .child(tr("作者", "Author")),
+                                .child(tr!(COMMON_AUTHOR)),
                         )
                         .child(
                             div()
                                 .w(px(84.))
                                 .px(px(4.))
                                 .flex_shrink_0()
-                                .child(tr("日期", "Date")),
+                                .child(tr!(SETTINGS_DATE)),
                         )
                         .child(
                             div()
@@ -1657,14 +1637,14 @@ impl DesktopView {
                                 .border_r_1()
                                 .border_color(rgb(theme().border))
                                 .text_align(gpui::TextAlign::Right)
-                                .child(tr("行号", "Line")),
+                                .child(tr!(SETTINGS_LINE)),
                         )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(10.))
-                                .child(tr("代码内容", "Code")),
+                                .child(tr!(SETTINGS_CODE)),
                         );
 
                     let list = uniform_list(
@@ -1765,47 +1745,10 @@ impl DesktopView {
                                                 "Ctrl+"
                                             };
                                             if meta.summary.is_empty() {
-                                                if is_zh() {
-                                                    format!(
-                                                        "{} · {} · {}（归属 {} 行）\n点击查看提交 · {mod_key}点击查看此文件差异",
-                                                        meta.short_oid,
-                                                        meta.author,
-                                                        meta.date,
-                                                        meta.line_count
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "{} · {} · {} ({} lines)\nClick to locate commit · {mod_key}Click to open file diff",
-                                                        meta.short_oid,
-                                                        meta.author,
-                                                        meta.date,
-                                                        meta.line_count
-                                                    )
-                                                }
-                                            } else if is_zh() {
-                                                format!(
-                                                    "{}  {}\n{} · {}（归属 {} 行）· 点击定位提交 / {mod_key}点击看差异",
-                                                    meta.short_oid,
-                                                    meta.summary,
-                                                    meta.author,
-                                                    meta.date,
-                                                    meta.line_count
-                                                )
-                                            } else {
-                                                format!(
-                                                    "{}  {}\n{} · {} ({} lines) · Click to locate / {mod_key}Click for diff",
-                                                    meta.short_oid,
-                                                    meta.summary,
-                                                    meta.author,
-                                                    meta.date,
-                                                    meta.line_count
-                                                )
-                                            }
+                                                tr_format!(SettingsLines, short_oid = meta.short_oid, author = meta.author, date = meta.date, line_count = meta.line_count, mod_key)
+                                            } else { tr_format!(SettingsShortOidSummaryAuthorDateLineCountModKey, short_oid = meta.short_oid, summary = meta.summary, author = meta.author, date = meta.date, line_count = meta.line_count, mod_key) }
                                         } else {
-                                            tr(
-                                                "点击定位此提交或查看差异",
-                                                "Click to locate commit or view diff",
-                                            )
+                                            tr!(SETTINGS_CLICK_LOCATE_COMMIT_OR_VIEW_DIFF)
                                             .to_owned()
                                         };
                                         div()
@@ -2019,12 +1962,9 @@ impl DesktopView {
                         .border_1()
                         .border_color(rgb(theme().border))
                         .child(empty(if history_total == 0 {
-                            tr(
-                                "没有找到该文件的提交历史",
-                                "No commit history found for this file",
-                            )
+                            tr!(SETTINGS_NO_COMMIT_HISTORY_FOUND_FILE)
                         } else {
-                            tr("没有匹配当前筛选条件的提交记录", "No commits match filter")
+                            tr!(SETTINGS_NO_COMMITS_MATCH_FILTER)
                         }))
                         .into_any_element()
                 } else {
@@ -2156,7 +2096,7 @@ impl DesktopView {
                                                     .child(
                                                         command_button(
                                                             ("fh-cmp", raw_idx),
-                                                            tr("与本地比较", "Compare Local"),
+                                                            tr!(SETTINGS_COMPARE_LOCAL),
                                                             false,
                                                             true,
                                                         )
@@ -2185,7 +2125,7 @@ impl DesktopView {
                                                     .child(
                                                         command_button(
                                                             ("fh-rev", raw_idx),
-                                                            tr("查看版本", "Open Version"),
+                                                            tr!(SETTINGS_OPEN_VERSION),
                                                             false,
                                                             true,
                                                         )
@@ -2208,7 +2148,7 @@ impl DesktopView {
                                                     .child(
                                                         command_button(
                                                             ("fh-jump", raw_idx),
-                                                            tr("定位提交", "Locate"),
+                                                            tr!(SETTINGS_LOCATE),
                                                             false,
                                                             true,
                                                         )
@@ -2256,9 +2196,8 @@ impl DesktopView {
                 .bg(rgb(theme().panel))
                 .border_1()
                 .border_color(rgb(theme().border))
-                .child(empty(tr(
-                    "正在并行读取文件历史与 Blame 归属…",
-                    "Loading file history and Blame annotations…",
+                .child(empty(tr!(
+                    SETTINGS_LOADING_FILE_HISTORY_BLAME_ANNOTATIONS_ACTION
                 )))
                 .into_any_element(),
             (None, _) => div()
@@ -2267,7 +2206,7 @@ impl DesktopView {
                 .bg(rgb(theme().panel))
                 .border_1()
                 .border_color(rgb(theme().border))
-                .child(empty(tr("无法读取文件信息", "Unable to read file info")))
+                .child(empty(tr!(SETTINGS_CANNOT_READ_FILE_INFO)))
                 .into_any_element(),
         };
 
@@ -2282,36 +2221,24 @@ impl DesktopView {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| dialog.path.display().to_string());
         let blame_tab_label = if blame_total > 0 {
-            if is_zh() {
-                format!("Blame 归属 · {blame_total} 行")
-            } else {
-                format!("Blame · {blame_total} lines")
-            }
+            tr_format!(SettingsBlameLines, blame_total)
         } else {
-            tr("Blame 归属", "Blame").to_owned()
+            tr!(SETTINGS_BLAME).to_owned()
         };
         let history_tab_label = if history_total > 0 {
-            if is_zh() {
-                format!("文件历史 · {history_total} 条")
-            } else {
-                format!("History · {history_total}")
-            }
+            tr_format!(SettingsHistory, history_total)
         } else {
-            tr("文件历史", "File History").to_owned()
+            tr!(SETTINGS_FILE_HISTORY).to_owned()
         };
 
         let filter_badge = if dialog.show_blame && is_filtering_blame {
-            Some(if is_zh() {
-                format!("匹配 {blame_visible} / {blame_total} 行")
-            } else {
-                format!("{blame_visible} / {blame_total} lines")
-            })
+            Some(tr_format!(
+                SettingsLinesBlameVisibleBlameTotal,
+                blame_visible,
+                blame_total
+            ))
         } else if !dialog.show_blame && is_filtering_history {
-            Some(if is_zh() {
-                format!("匹配 {history_visible} / {history_total} 条")
-            } else {
-                format!("{history_visible} / {history_total} commits")
-            })
+            Some(tr_format!(SettingsCommits, history_visible, history_total))
         } else {
             None
         };
@@ -2369,46 +2296,32 @@ impl DesktopView {
                             .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(rgb(theme().subtle))
-                            .child(if is_zh() {
-                                format!("归属 {n} 行")
-                            } else {
-                                format!("{n} lines")
-                            }),
+                            .child(tr_format!(SettingsLinesN, n)),
                     )
                 })
                 .child(
-                    command_button(
-                        "inspect-copy-oid",
-                        tr("复制 Hash", "Copy Hash"),
-                        false,
-                        true,
-                    )
-                    .h(px(24.))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_oid.clone()));
-                        view.notice = Some(tr("已复制提交 Hash", "Copied commit hash").to_owned());
-                        cx.notify();
-                    })),
+                    command_button("inspect-copy-oid", tr!(SETTINGS_COPY_HASH), false, true)
+                        .h(px(24.))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_oid.clone()));
+                            view.notice = Some(tr!(SETTINGS_COPIED_COMMIT_HASH).to_owned());
+                            cx.notify();
+                        })),
                 )
                 .child(
-                    command_button(
-                        "inspect-jump-log",
-                        tr("在日志中定位", "Locate in Log"),
-                        false,
-                        true,
-                    )
-                    .h(px(24.))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.open_blame_commit(
-                            jump_target.clone(),
-                            &jump_oid,
-                            jump_short.as_ref(),
-                            jump_path.clone(),
-                            false,
-                            window,
-                            cx,
-                        );
-                    })),
+                    command_button("inspect-jump-log", tr!(SETTINGS_LOCATE_LOG), false, true)
+                        .h(px(24.))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.open_blame_commit(
+                                jump_target.clone(),
+                                &jump_oid,
+                                jump_short.as_ref(),
+                                jump_path.clone(),
+                                false,
+                                window,
+                                cx,
+                            );
+                        })),
                 )
                 .into_any_element()
         } else {
@@ -2417,18 +2330,7 @@ impl DesktopView {
                 .min_w_0()
                 .text_size(px(11.5))
                 .text_color(rgb(theme().subtle))
-                .child(tr(
-                    concat!(
-                        "点击蓝色提交 Hash 直达该提交（",
-                        primary_key!(),
-                        "点击新标签页看差异）· 点击行内高亮同提交归属行 · 输入 :行号 跳行"
-                    ),
-                    concat!(
-                        "Click commit hash to open commit (",
-                        primary_key!(),
-                        "Click for diff tab) · Click row to highlight commit · Type :line to jump"
-                    ),
-                ))
+                .child(tr!(SETTINGS_CLICK_COMMIT_HASH_OPEN_COMMIT_CLICK_DIFF))
                 .into_any_element()
         };
 
@@ -2457,7 +2359,7 @@ impl DesktopView {
                             .text_color(rgb(theme().muted)),
                     )
                     .child(
-                        icon_button("close-file-inspect-x", Icon::Close, tr("关闭", "Close"))
+                        icon_button("close-file-inspect-x", Icon::Close, tr!(COMMON_CLOSE))
                             .size(px(24.))
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
@@ -2538,7 +2440,7 @@ impl DesktopView {
                         bar.child(
                             command_button(
                                 "inspect-clear-sel",
-                                tr("清除高亮", "Clear Highlight"),
+                                tr!(SETTINGS_CLEAR_HIGHLIGHT),
                                 false,
                                 true,
                             )
@@ -2570,7 +2472,7 @@ impl DesktopView {
                     .pt(px(2.))
                     .child(selected_footer)
                     .child(
-                        text_button("close-file-inspect", tr("关闭", "Close"), false).on_click(
+                        text_button("close-file-inspect", tr!(COMMON_CLOSE), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     ),
@@ -2600,7 +2502,7 @@ impl DesktopView {
         });
         let to_short = dialog.to_label.clone().unwrap_or_else(|| {
             if dialog.to_working_tree {
-                tr("当前工作树", "Working Tree").to_owned()
+                tr!(SETTINGS_WORKING_TREE).to_owned()
             } else {
                 dialog.to_oid.get(..8).unwrap_or(&dialog.to_oid).to_owned()
             }
@@ -2611,15 +2513,9 @@ impl DesktopView {
             Some(data) => {
                 let left_content: AnyElement = if data.files.is_empty() {
                     empty(if to_wt {
-                        tr(
-                            "与当前工作树没有文件差异",
-                            "No differences with Working Tree",
-                        )
+                        tr!(SETTINGS_NO_DIFFERENCES_WORKING_TREE)
                     } else {
-                        tr(
-                            "两次修订之间没有文件差异",
-                            "No file differences between revisions",
-                        )
+                        tr!(SETTINGS_NO_FILE_DIFFERENCES_BETWEEN_REVISIONS)
                     })
                     .into_any_element()
                 } else {
@@ -2731,7 +2627,7 @@ impl DesktopView {
                     div()
                         .p(px(4.))
                         .text_color(rgb(theme().subtle))
-                        .child(tr("正在读取差异…", "Loading diff…"))
+                        .child(tr!(SETTINGS_LOADING_DIFF_ACTION))
                         .into_any_element()
                 } else if let Some(diff) = &data.diff {
                     let cached_lines: Rc<Vec<CompareDiffLine>> = {
@@ -2808,10 +2704,7 @@ impl DesktopView {
                     div()
                         .p(px(4.))
                         .text_color(rgb(theme().subtle))
-                        .child(tr(
-                            "点击左侧文件查看差异",
-                            "Select a file on the left to inspect diff",
-                        ))
+                        .child(tr!(SETTINGS_SELECT_FILE_LEFT_INSPECT_DIFF))
                         .into_any_element()
                 };
 
@@ -2839,14 +2732,11 @@ impl DesktopView {
             }
             None if state.compare_loading => div()
                 .h(body_h)
-                .child(empty(tr("正在比较文件变更…", "Comparing file changes…")))
+                .child(empty(tr!(SETTINGS_COMPARING_FILE_CHANGES_ACTION)))
                 .into_any_element(),
             None => div()
                 .h(body_h)
-                .child(empty(tr(
-                    "无法读取比较结果",
-                    "Unable to load comparison result",
-                )))
+                .child(empty(tr!(SETTINGS_CANNOT_LOAD_COMPARISON_RESULT)))
                 .into_any_element(),
         };
 
@@ -2867,12 +2757,9 @@ impl DesktopView {
                     .items_center()
                     .gap(px(7.))
                     .child(dialog_heading(if to_wt {
-                        tr(
-                            "与工作树对比（Diff with Working Tree）",
-                            "Diff with Working Tree",
-                        )
+                        tr!(SETTINGS_DIFF_WORKING_TREE)
                     } else {
-                        tr("修订比较（Compare Revisions）", "Compare Revisions")
+                        tr!(SETTINGS_COMPARE_REVISIONS)
                     }))
                     .child(pill(
                         from_short,
@@ -2892,7 +2779,7 @@ impl DesktopView {
                         bar.child(
                             command_button(
                                 "compare-revisions-fullscreen",
-                                tr("全屏全文对比", "Fullscreen Full-File"),
+                                tr!(SETTINGS_FULLSCREEN_FULL_FILE),
                                 true,
                                 true,
                             )
@@ -2938,7 +2825,7 @@ impl DesktopView {
             .child(body)
             .child(
                 div().flex().justify_end().child(
-                    text_button("close-compare-revisions", tr("关闭", "Close"), false).on_click(
+                    text_button("close-compare-revisions", tr!(COMMON_CLOSE), false).on_click(
                         cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                     ),
                 ),
@@ -3010,9 +2897,8 @@ impl DesktopView {
             div()
                 .text_size(px(11.5))
                 .text_color(rgb(theme().subtle))
-                .child(tr(
-                    "未配置远端，无法推送标签（可在 Remotes 中添加）",
-                    "No remote configured for pushing tags (add one in Remotes)",
+                .child(tr!(
+                    SETTINGS_NO_REMOTE_CONFIGURED_PUSHING_TAGS_ADD_ONE_REMOTES
                 ))
         } else {
             div()
@@ -3024,7 +2910,7 @@ impl DesktopView {
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(theme().muted))
-                        .child(tr("推送目标远端：", "Push remote:")),
+                        .child(tr!(SETTINGS_PUSH_REMOTE)),
                 )
                 .children(remotes.iter().enumerate().map(|(idx, r)| {
                     let selected = active_remote.as_deref() == Some(r.name.as_str());
@@ -3070,7 +2956,7 @@ impl DesktopView {
         let list_view = match tags {
             _ if self.workspace.repo_ops.tags_loading => div()
                 .text_color(rgb(theme().subtle))
-                .child(tr("正在读取标签列表…", "Loading tags…"))
+                .child(tr!(SETTINGS_LOADING_TAGS_ACTION))
                 .into_any_element(),
             Some(list) if !list.is_empty() => {
                 let count = list.len();
@@ -3167,7 +3053,7 @@ impl DesktopView {
                                             .child(
                                                 command_button(
                                                     ("push-tag-row", idx),
-                                                    tr("推送", "Push"),
+                                                    tr!(COMMON_PUSH),
                                                     highlighted,
                                                     can_push,
                                                 )
@@ -3196,7 +3082,7 @@ impl DesktopView {
                                             .child(
                                                 danger_button(
                                                     ("delete-tag-row", idx),
-                                                    tr("删除…", "Delete…"),
+                                                    tr!(SETTINGS_DELETE_ACTION),
                                                     writable,
                                                 )
                                                 .h(px(24.))
@@ -3229,10 +3115,7 @@ impl DesktopView {
             _ => div()
                 .py(px(16.))
                 .text_color(rgb(theme().subtle))
-                .child(tr(
-                    "当前仓库尚无本地标签（可在提交日志右键某条提交新建标签）",
-                    "No local tags yet (right-click a commit in Log to create one)",
-                ))
+                .child(tr!(SETTINGS_NO_LOCAL_TAGS_YET_RIGHT_CLICK_COMMIT))
                 .into_any_element(),
         };
 
@@ -3240,12 +3123,9 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr(
-                "标签管理与推送（Tags）",
-                "Manage & Push Tags",
-            )))
+            .child(dialog_heading(tr!(SETTINGS_MANAGE_PUSH_TAGS)))
             .child(review_detail(
-                tr("仓库", "Repository"),
+                tr!(COMMON_REPOSITORY),
                 githalo::platform::display_path(&dialog.target.root)
                     .display()
                     .to_string(),
@@ -3254,7 +3134,7 @@ impl DesktopView {
             .child(list_view)
             .child(
                 div().flex().justify_end().child(
-                    text_button("close-tags-dialog", tr("关闭", "Close"), false).on_click(
+                    text_button("close-tags-dialog", tr!(COMMON_CLOSE), false).on_click(
                         cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                     ),
                 ),
@@ -3359,11 +3239,7 @@ impl DesktopView {
     pub(super) fn remove_repo_git_override(&mut self, root: &Path, cx: &mut Context<Self>) {
         if self.remove_repo_git_override_keys(root) {
             self.apply_and_save_git_paths(
-                tr(
-                    "已移除项目 Git 覆盖，改用默认 Git",
-                    "Removed repository Git override; using default Git",
-                )
-                .to_owned(),
+                tr!(SETTINGS_REMOVED_REPOSITORY_GIT_OVERRIDE_USING_DEFAULT_GIT).to_owned(),
                 cx,
             );
         }
@@ -3373,11 +3249,7 @@ impl DesktopView {
         if !self.git_path.is_empty() {
             self.git_path.clear();
             self.apply_and_save_git_paths(
-                tr(
-                    "已恢复使用系统 PATH 中的默认 Git",
-                    "Restored default Git from system PATH",
-                )
-                .to_owned(),
+                tr!(SETTINGS_RESTORED_DEFAULT_GIT_SYSTEM_PATH).to_owned(),
                 cx,
             );
         }
@@ -3401,20 +3273,11 @@ impl DesktopView {
             .as_ref()
             .is_some_and(|(_, _, root)| githalo::wsl::is_wsl_path(root));
         let placeholder = if is_wsl_repo {
-            tr(
-                "输入 WSL2 内的 Linux Git 路径（如 /usr/bin/git）；留空自动使用发行版默认 git",
-                "Linux git path inside WSL2 (e.g. /usr/bin/git); empty uses distro default",
-            )
+            msg::SETTINGS_LINUX_GIT_PATH_INSIDE_WSL2_E_G
         } else if cfg!(windows) {
-            tr(
-                "输入 Git 安装目录（如 C:\\Program Files\\Git）或 git.exe 路径；留空使用默认",
-                "Git install dir (e.g. C:\\Program Files\\Git) or git.exe; empty for default",
-            )
+            msg::SETTINGS_GIT_INSTALL_DIR_E_G_C_PROGRAM
         } else {
-            tr(
-                "输入 Git 安装目录（如 /opt/homebrew）或 git 可执行文件路径；留空使用默认",
-                "Git install dir (e.g. /opt/homebrew) or git binary path; empty for default",
-            )
+            msg::SETTINGS_GIT_INSTALL_DIR_E_G_OPT_HOMEBREW
         };
         let path_input = cx.new(|cx| TextField::new(placeholder, initial, false, cx));
         cx.subscribe(&path_input, |view, _, _: &text_field::Changed, cx| {
@@ -3475,13 +3338,10 @@ impl DesktopView {
                     let _ =
                         tx.send_blocking(probe_git_executable_for_repo(repo_root.as_deref(), &raw));
                 });
-            let result = rx.recv().await.unwrap_or_else(|_| {
-                Err(tr(
-                    "无法完成 Git 版本检测",
-                    "Could not finish checking the Git version",
-                )
-                .into())
-            });
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(tr!(SETTINGS_FAILED_FINISH_CHECKING_GIT_VERSION).into()));
             let _ = view.update(cx, |view, cx| {
                 if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut view.overlay
                     && d.probe_seq == seq
@@ -3509,9 +3369,9 @@ impl DesktopView {
             multiple: false,
             prompt: Some(
                 if pick_file {
-                    tr("选择 Git 可执行文件", "Select Git Executable")
+                    tr!(SETTINGS_SELECT_GIT_EXECUTABLE)
                 } else {
-                    tr("选择 Git 安装目录", "Select Git Installation Directory")
+                    tr!(SETTINGS_SELECT_GIT_INSTALLATION_DIRECTORY)
                 }
                 .into(),
             ),
@@ -3548,22 +3408,14 @@ impl DesktopView {
             .map(|w| w.distro);
         let (title, subtitle) = match &dialog.repo {
             Some((_, name, root)) => (
-                if is_zh() {
-                    format!("配置项目 Git 版本 · {name}")
-                } else {
-                    format!("Configure Git Version · {name}")
-                },
+                tr_format!(SettingsConfigureGitVersion, name),
                 githalo::platform::display_path(root)
                     .to_string_lossy()
                     .into_owned(),
             ),
             None => (
-                tr("配置全局默认 Git 目录", "Configure Default Git Path").to_owned(),
-                tr(
-                    "应用于所有未单独覆盖的项目（留空则使用系统 PATH 中的 git）",
-                    "Applies to all repositories without a per-project override (empty uses git from PATH)",
-                )
-                .to_owned(),
+                tr!(SETTINGS_CONFIGURE_DEFAULT_GIT_PATH).to_owned(),
+                tr!(SETTINGS_APPLIES_ALL_REPOSITORIES_WITHOUT_PER_PROJECT_OVERRIDE).to_owned(),
             ),
         };
 
@@ -3573,41 +3425,22 @@ impl DesktopView {
                 return None;
             }
             match effective_override_for(root) {
-                Some(eff) if eff.inherited => Some(if is_zh() {
-                    format!(
-                        "当前未单独设置，正继承父目录（{}）的配置：{}",
-                        eff.matched_repo_root, eff.configured_git_path
-                    )
-                } else {
-                    format!(
-                        "Inheriting parent override ({}): {}",
-                        eff.matched_repo_root, eff.configured_git_path
-                    )
-                }),
+                Some(eff) if eff.inherited => Some(tr_format!(
+                    SettingsInheritingParentOverride,
+                    matched_repo_root = eff.matched_repo_root,
+                    configured_git_path = eff.configured_git_path
+                )),
                 _ if wsl_distro.is_some() => {
                     let distro = wsl_distro.as_deref().unwrap_or("WSL2");
-                    Some(if is_zh() {
-                        format!(
-                            "当前仓库位于 WSL2（{distro}），留空将自动调用该发行版内置 Git（不跟随 Windows 全局 Git）"
-                        )
-                    } else {
-                        format!(
-                            "WSL2 ({distro}) repository: empty automatically uses the distribution's native git (does not inherit Windows global Git)"
-                        )
-                    })
+                    Some(tr_format!(
+                        SettingsWsl2RepositoryEmptyAutomaticallyUsesDistribution,
+                        distro
+                    ))
                 }
                 _ => Some(if !self.git_path.trim().is_empty() {
-                    if is_zh() {
-                        format!("当前跟随全局默认 Git：{}", self.git_path)
-                    } else {
-                        format!("Following global Git: {}", self.git_path)
-                    }
+                    tr_format!(SettingsFollowingGlobalGit, git_path = self.git_path)
                 } else {
-                    tr(
-                        "当前跟随全局默认（系统 PATH 中的 git）",
-                        "Following global default (git from system PATH)",
-                    )
-                    .to_owned()
+                    tr!(SETTINGS_FOLLOWING_GLOBAL_DEFAULT_GIT_SYSTEM_PATH).to_owned()
                 }),
             }
         });
@@ -3622,7 +3455,7 @@ impl DesktopView {
                 .border_color(rgb(theme().border))
                 .text_size(px(11.5))
                 .text_color(rgb(theme().muted))
-                .child(tr("正在检测 Git 版本…", "Probing Git executable…"))
+                .child(tr!(SETTINGS_PROBING_GIT_EXECUTABLE_ACTION))
         } else if let Some(result) = &dialog.probe_result {
             match result {
                 Ok(info) => div()
@@ -3642,18 +3475,16 @@ impl DesktopView {
                             .text_color(rgb(theme().brand_text))
                             .child(if info.is_system_default {
                                 if let Some(distro) = wsl_distro.as_deref() {
-                                    if is_zh() {
-                                        format!(
-                                            "已检测到 WSL2（{distro}）默认：{}",
-                                            info.version_line
-                                        )
-                                    } else {
-                                        format!("WSL2 ({distro}) default: {}", info.version_line)
-                                    }
-                                } else if is_zh() {
-                                    format!("已检测到系统默认：{}", info.version_line)
+                                    tr_format!(
+                                        SettingsWsl2Default,
+                                        distro,
+                                        version_line = info.version_line
+                                    )
                                 } else {
-                                    format!("System default: {}", info.version_line)
+                                    tr_format!(
+                                        SettingsSystemDefault,
+                                        version_line = info.version_line
+                                    )
                                 }
                             } else {
                                 info.version_line.clone()
@@ -3728,10 +3559,7 @@ impl DesktopView {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(tr(
-                                "Git 目录或可执行文件路径",
-                                "Git directory or executable path",
-                            )),
+                            .child(tr!(SETTINGS_GIT_DIRECTORY_OR_EXECUTABLE_PATH)),
                     )
                     .child(
                         div()
@@ -3741,7 +3569,7 @@ impl DesktopView {
                             .child(
                                 text_button(
                                     "git-path-browse-dir",
-                                    tr("选择目录…", "Folder…"),
+                                    tr!(SETTINGS_FOLDER_ACTION),
                                     false,
                                 )
                                 .on_click(cx.listener(
@@ -3753,7 +3581,7 @@ impl DesktopView {
                             .child(
                                 text_button(
                                     "git-path-browse-file",
-                                    tr("选择文件…", "File…"),
+                                    tr!(SETTINGS_FILE_ACTION),
                                     false,
                                 )
                                 .on_click(cx.listener(
@@ -3785,12 +3613,12 @@ impl DesktopView {
                                 "git-path-reset-default",
                                 if dialog.repo.is_some() {
                                     if wsl_distro.is_some() {
-                                        tr("使用 WSL2 默认", "Use WSL2 Default")
+                                        tr!(SETTINGS_USE_WSL2_DEFAULT)
                                     } else {
-                                        tr("取消项目覆盖", "Use Global Default")
+                                        tr!(SETTINGS_USE_GLOBAL_DEFAULT)
                                     }
                                 } else {
-                                    tr("恢复系统默认", "Use System PATH")
+                                    tr!(SETTINGS_USE_SYSTEM_PATH)
                                 },
                                 false,
                             )
@@ -3805,17 +3633,18 @@ impl DesktopView {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                text_button("cancel-git-path", tr("取消", "Cancel"), false)
-                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                text_button("cancel-git-path", tr!(COMMON_CANCEL), false).on_click(
+                                    cx.listener(move |view, _, window, cx| {
                                         if return_to_settings {
                                             view.open_settings_dialog(window, cx);
                                         } else {
                                             view.close_overlay(window, cx);
                                         }
-                                    })),
+                                    }),
+                                ),
                             )
                             .child(
-                                text_button("save-git-path", tr("保存", "Save"), true).on_click(
+                                text_button("save-git-path", tr!(COMMON_SAVE), true).on_click(
                                     cx.listener(|view, _, window, cx| {
                                         view.submit_git_path_config(window, cx);
                                     }),
@@ -3857,13 +3686,7 @@ impl DesktopView {
             let error = match &dialog.probe_result {
                 Some(Ok(_)) => None,
                 Some(Err(error)) => Some(error.clone()),
-                None => Some(
-                    tr(
-                        "请等待 Git 版本检测完成",
-                        "Wait for the Git version check to finish",
-                    )
-                    .into(),
-                ),
+                None => Some(tr!(SETTINGS_WAIT_GIT_VERSION_CHECK_FINISH).into()),
             };
             if let Some(error) = error {
                 if let Some(Overlay::Dialog(Dialog::GitPathConfig(d))) = &mut self.overlay {
@@ -3878,31 +3701,19 @@ impl DesktopView {
             Some((_, name, root)) => {
                 self.remove_repo_git_override_keys(&root);
                 if raw.is_empty() {
-                    if is_zh() {
-                        format!("已移除「{name}」的独立 Git 配置，改用默认 Git")
-                    } else {
-                        format!("Cleared custom Git path for {name}")
-                    }
+                    tr_format!(SettingsClearedCustomGitPath, name)
                 } else {
                     self.repo_git_paths
                         .insert(root.to_string_lossy().into_owned(), raw);
-                    if is_zh() {
-                        format!("已为「{name}」更新 Git 路径")
-                    } else {
-                        format!("Updated Git path for {name}")
-                    }
+                    tr_format!(SettingsUpdatedGitPath, name)
                 }
             }
             None => {
                 self.git_path = raw.clone();
                 if raw.is_empty() {
-                    tr(
-                        "已恢复使用系统 PATH 中的默认 Git",
-                        "Restored default Git from system PATH",
-                    )
-                    .to_owned()
+                    tr!(SETTINGS_RESTORED_DEFAULT_GIT_SYSTEM_PATH).to_owned()
                 } else {
-                    tr("已更新全局默认 Git 路径", "Updated default Git path").to_owned()
+                    tr!(SETTINGS_UPDATED_DEFAULT_GIT_PATH).to_owned()
                 }
             }
         };
@@ -3959,11 +3770,7 @@ impl DesktopView {
         let root_key = root.to_string_lossy().into_owned();
         let summary = rule.display_value();
         self.repo_proxies.insert(root_key, rule);
-        let notice = if is_zh() {
-            format!("已保存新克隆仓库的独立代理设置：{summary}")
-        } else {
-            format!("Saved repository proxy override for cloned repo: {summary}")
-        };
+        let notice = tr_format!(SettingsSavedRepositoryProxyOverrideClonedRepo, summary);
         self.apply_and_save_proxy_settings(notice, cx);
     }
 
@@ -3973,7 +3780,7 @@ impl DesktopView {
         let update = begin_settings_update();
         let (saved_tx, saved_rx) = async_channel::bounded(1);
         self.save_preferences_with_completion(Some(saved_tx));
-        self.notice = Some(tr("正在应用代理设置…", "Applying proxy settings…").to_owned());
+        self.notice = Some(tr!(SETTINGS_APPLYING_PROXY_SETTINGS_ACTION).to_owned());
         self.apply_proxy_settings_in_background(update, settings, Some((notice, saved_rx)), cx);
     }
 
@@ -4008,19 +3815,17 @@ impl DesktopView {
             let Some((notice, saved_rx)) = save else {
                 return;
             };
-            let saved = saved_rx.recv().await.unwrap_or_else(|_| {
-                Err(tr("偏好写入任务不可用", "Preferences writer unavailable").to_owned())
-            });
+            let saved = saved_rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(tr!(SETTINGS_PREFERENCES_WRITER_UNAVAILABLE).to_owned()));
             let _ = view.update(cx, |view, cx| {
                 if view.proxy_settings_generation == generation {
                     view.notice = Some(match saved {
                         Ok(()) => notice,
                         Err(error) => format!(
                             "{} ({error})",
-                            tr(
-                                "代理设置已在本次运行中生效，保存失败",
-                                "Proxy settings applied for this session. Saving failed",
-                            )
+                            tr!(SETTINGS_PROXY_SETTINGS_APPLIED_SESSION_SAVING_FAILED)
                         ),
                     });
                     cx.notify();
@@ -4034,11 +3839,7 @@ impl DesktopView {
     pub(super) fn remove_repo_proxy_override(&mut self, root: &Path, cx: &mut Context<Self>) {
         if self.remove_repo_proxy_override_keys(root) {
             self.apply_and_save_proxy_settings(
-                tr(
-                    "已移除仓库代理覆盖，恢复继承代理",
-                    "Removed repository proxy override and restored inheritance",
-                )
-                .to_owned(),
+                tr!(SETTINGS_REMOVED_REPOSITORY_PROXY_OVERRIDE_RESTORED_INHERITANCE).to_owned(),
                 cx,
             );
         }
@@ -4053,11 +3854,7 @@ impl DesktopView {
             self.proxy_url.clear();
             self.proxy_no_proxy.clear();
             self.apply_and_save_proxy_settings(
-                tr(
-                    "已恢复使用系统与 Git 默认网络设置",
-                    "Restored system & Git default proxy behavior",
-                )
-                .to_owned(),
+                tr!(SETTINGS_RESTORED_SYSTEM_GIT_DEFAULT_PROXY_BEHAVIOR).to_owned(),
                 cx,
             );
         }
@@ -4066,17 +3863,9 @@ impl DesktopView {
     fn toggle_proxy_apply_to_updates(&mut self, cx: &mut Context<Self>) {
         self.proxy_apply_to_updates = !self.proxy_apply_to_updates;
         let notice = if self.proxy_apply_to_updates {
-            tr(
-                "已开启：软件更新将使用全局代理设置",
-                "Enabled global proxy policy for software updates",
-            )
-            .to_owned()
+            tr!(SETTINGS_ENABLED_GLOBAL_PROXY_POLICY_SOFTWARE_UPDATES).to_owned()
         } else {
-            tr(
-                "已关闭：软件更新恢复使用系统代理检测",
-                "Disabled custom proxy for software updates; using system detection",
-            )
-            .to_owned()
+            tr!(SETTINGS_DISABLED_CUSTOM_PROXY_SOFTWARE_UPDATES_USING_SYSTEM_DETECTION).to_owned()
         };
         self.apply_and_save_proxy_settings(notice, cx);
     }
@@ -4109,23 +3898,11 @@ impl DesktopView {
             ),
         };
 
-        let url_input = cx.new(|cx| {
-            TextField::new(
-                tr(
-                    "http://127.0.0.1:7890 或 socks5h://127.0.0.1:1080",
-                    "http://127.0.0.1:7890 or socks5h://127.0.0.1:1080",
-                ),
-                initial_url,
-                false,
-                cx,
-            )
-        });
+        let url_input = cx
+            .new(|cx| TextField::new(msg::SETTINGS_HTTP_127_0_0_1_7890_OR, initial_url, false, cx));
         let no_proxy_input = cx.new(|cx| {
             TextField::new(
-                tr(
-                    "可选：localhost,127.0.0.1,.corp.local",
-                    "Optional: localhost,127.0.0.1,.corp.local",
-                ),
+                msg::SETTINGS_OPTIONAL_LOCALHOST_127_0_0_1_CORP_LOCAL,
                 initial_no_proxy,
                 false,
                 cx,
@@ -4274,9 +4051,10 @@ impl DesktopView {
             });
 
         cx.spawn(async move |view, cx| {
-            let result = rx.recv().await.unwrap_or_else(|_| {
-                Err(tr("代理连通性测试中断", "Proxy connectivity probe interrupted").into())
-            });
+            let result = rx
+                .recv()
+                .await
+                .unwrap_or_else(|_| Err(tr!(SETTINGS_PROXY_CONNECTIVITY_PROBE_INTERRUPTED).into()));
             let _ = view.update(cx, |view, cx| {
                 if let Some(Overlay::Dialog(Dialog::ProxyConfig(d))) = &mut view.overlay
                     && d.probe_cancel
@@ -4306,22 +4084,14 @@ impl DesktopView {
 
         let (title, subtitle) = match &dialog.repo {
             Some((_, name, root)) => (
-                if is_zh() {
-                    format!("配置项目网络代理 · {name}")
-                } else {
-                    format!("Configure Repository Proxy · {name}")
-                },
+                tr_format!(SettingsConfigureRepositoryProxy, name),
                 githalo::platform::display_path(root)
                     .to_string_lossy()
                     .into_owned(),
             ),
             None => (
-                tr("配置全局默认网络代理", "Configure Default Network Proxy").to_owned(),
-                tr(
-                    "作用于所有未单独覆写的 Git 仓库（支持 HTTP / HTTPS / SOCKS5）",
-                    "Applies to all repositories without a per-repo override (HTTP / HTTPS / SOCKS5)",
-                )
-                .to_owned(),
+                tr!(SETTINGS_CONFIGURE_DEFAULT_NETWORK_PROXY).to_owned(),
+                tr!(SETTINGS_APPLIES_ALL_REPOSITORIES_WITHOUT_PER_REPO_OVERRIDE).to_owned(),
             ),
         };
 
@@ -4331,7 +4101,7 @@ impl DesktopView {
             .filter(|_| dialog.mode == ProxyDialogMode::Default)
             .map(|(_, _, root)| {
                 if self.proxy_settings_applying {
-                    tr("正在应用代理设置…", "Applying proxy settings…").to_owned()
+                    tr!(SETTINGS_APPLYING_PROXY_SETTINGS_ACTION).to_owned()
                 } else {
                     proxy_source_summary(inherited_proxy_for(root))
                 }
@@ -4339,18 +4109,15 @@ impl DesktopView {
 
         let mode_options = if is_repo {
             [
-                (ProxyDialogMode::Default, tr("继承代理", "Inherit Proxy")),
-                (ProxyDialogMode::Direct, tr("强制直连", "Direct")),
-                (ProxyDialogMode::Custom, tr("自定义代理", "Custom Proxy")),
+                (ProxyDialogMode::Default, tr!(SETTINGS_INHERIT_PROXY)),
+                (ProxyDialogMode::Direct, tr!(COMMON_DIRECT)),
+                (ProxyDialogMode::Custom, tr!(COMMON_CUSTOM_PROXY)),
             ]
         } else {
             [
-                (
-                    ProxyDialogMode::Default,
-                    tr("跟随系统默认", "System Default"),
-                ),
-                (ProxyDialogMode::Direct, tr("强制直连", "Direct")),
-                (ProxyDialogMode::Custom, tr("自定义代理", "Custom Proxy")),
+                (ProxyDialogMode::Default, tr!(COMMON_SYSTEM_DEFAULT)),
+                (ProxyDialogMode::Direct, tr!(COMMON_DIRECT)),
+                (ProxyDialogMode::Custom, tr!(COMMON_CUSTOM_PROXY)),
             ]
         };
 
@@ -4363,40 +4130,18 @@ impl DesktopView {
             .as_ref()
             .and_then(|insp| insp.local_git_http_proxy.as_ref())
             .map(|local_proxy| {
-                if is_zh() {
-                    format!(
-                        "该仓库 .git/config 已有本地 http.proxy（{local_proxy}）；选择「强制直连」或「自定义代理」将在运行时覆盖它，不会改写 .git/config"
-                    )
-                } else {
-                    format!(
-                        "Local .git/config defines http.proxy ({local_proxy}); selecting Direct or Custom overrides it at runtime without modifying .git/config"
-                    )
-                }
+                tr_format!(SettingsLocalGitConfigDefinesHttpProxySelecting, local_proxy)
             });
 
         let ssh_only_note = dialog
             .inspection
             .as_ref()
             .filter(|insp| insp.ssh_only_remotes)
-            .map(|_| {
-                tr(
-                    "检测到当前仓库仅配置了 SSH 远端：此处代理仅对 HTTP/HTTPS 远端与 Git LFS 生效；SSH 远端请通过 ~/.ssh/config 的 ProxyCommand 配置",
-                    "This repository currently uses SSH remotes only: HTTP/SOCKS proxies apply only to HTTP/HTTPS remotes and Git LFS; configure SSH proxies via ProxyCommand in ~/.ssh/config",
-                )
-                .to_owned()
-            });
+            .map(|_| tr!(SETTINGS_REPOSITORY_CURRENTLY_USES_SSH_REMOTES_ONLY_HTTP).to_owned());
 
-        let wsl_nat_note = wsl_distro.as_deref().map(|distro| {
-            if is_zh() {
-                format!(
-                    "WSL2（{distro}）提示：若代理运行在 Windows 宿主机且 WSL2 为 NAT 网络模式，127.0.0.1 无法直连宿主机，请使用镜像网络或宿主机 IP"
-                )
-            } else {
-                format!(
-                    "WSL2 ({distro}) tip: in NAT networking mode, 127.0.0.1 cannot reach proxies on the Windows host; use mirrored networking or the host IP"
-                )
-            }
-        });
+        let wsl_nat_note = wsl_distro
+            .as_deref()
+            .map(|distro| tr_format!(SettingsWsl2TipNatNetworkingMode1270, distro));
 
         let tests_remote = dialog
             .inspection
@@ -4408,9 +4153,9 @@ impl DesktopView {
         let probe_banner = if probing {
             Some(proxy_info_banner(
                 if tests_remote {
-                    tr("正在连接 Git 远端…", "Connecting to the Git remote…")
+                    tr!(SETTINGS_CONNECTING_GIT_REMOTE_ACTION)
                 } else {
-                    tr("正在测试代理端口…", "Testing the proxy port…")
+                    tr!(SETTINGS_TESTING_PROXY_PORT_ACTION)
                 }
                 .to_owned(),
                 None,
@@ -4475,7 +4220,7 @@ impl DesktopView {
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
-                            .child(tr("代理策略", "Proxy Policy")),
+                            .child(tr!(SETTINGS_PROXY_POLICY)),
                     )
                     .child(
                         div()
@@ -4516,24 +4261,15 @@ impl DesktopView {
                         .line_height(px(16.))
                         .text_color(rgb(theme().subtle))
                         .child(if is_repo {
-                            tr(
-                                "将使用全局代理策略或父仓库继承规则，不单独覆盖此仓库。",
-                                "Follows the global proxy settings or parent repository inheritance.",
-                            )
+                            tr!(SETTINGS_FOLLOWS_GLOBAL_PROXY_SETTINGS_OR_PARENT_REPOSITORY_INHERITANCE)
                         } else {
-                            tr(
-                                "完全尊重系统代理环境变量与用户 .gitconfig 配置，GitHalo 不做额外注入。",
-                                "Respects system environment proxy variables and .gitconfig without overrides.",
-                            )
+                            tr!(SETTINGS_PROXY_SYSTEM_DESCRIPTION)
                         }),
                 )
             })
             .when(dialog.mode == ProxyDialogMode::Direct, |col| {
                 col.child(proxy_info_banner(
-                    tr(
-                        "强制直连：忽略系统环境变量、全局代理及 .gitconfig 中的 http.proxy，适合内网或直连仓库。",
-                        "Direct mode bypasses system proxy variables, global proxy, and .gitconfig http.proxy.",
-                    )
+                    tr!(SETTINGS_DIRECT_MODE_BYPASSES_SYSTEM_PROXY_VARIABLES_GLOBAL)
                     .to_owned(),
                     None,
                     theme().accent_bg,
@@ -4557,7 +4293,7 @@ impl DesktopView {
                                     div()
                                         .text_size(px(12.))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .child(tr("代理服务器地址", "Proxy Server URL")),
+                                        .child(tr!(SETTINGS_PROXY_SERVER_URL)),
                                 )
                                 .child(
                                     div()
@@ -4584,16 +4320,13 @@ impl DesktopView {
                                         div()
                                             .text_size(px(12.))
                                             .font_weight(FontWeight::MEDIUM)
-                                            .child(tr(
-                                                "绕过代理的主机列表（No Proxy）",
-                                                "Bypass Proxy Hosts (No Proxy)",
-                                            )),
+                                            .child(tr!(SETTINGS_BYPASS_PROXY_HOSTS_NO_PROXY)),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(10.5))
                                             .text_color(rgb(theme().subtle))
-                                            .child(tr("逗号分隔", "Comma-separated")),
+                                            .child(tr!(SETTINGS_COMMA_SEPARATED)),
                                     ),
                             )
                             .child(dialog.no_proxy_input.clone()),
@@ -4604,10 +4337,7 @@ impl DesktopView {
                         div()
                             .text_size(px(10.5))
                             .text_color(rgb(theme().warning))
-                            .child(tr(
-                                "代理凭据会以明文保存在本机偏好设置中。状态和错误提示会隐藏密码。",
-                                "Proxy credentials are stored as plain text in local preferences. Status and error messages mask the password.",
-                            )),
+                            .child(tr!(SETTINGS_PROXY_CREDENTIALS_ARE_STORED_PLAIN_TEXT_LOCAL)),
                     )
                 })
             })
@@ -4664,11 +4394,11 @@ impl DesktopView {
                                     command_button(
                                         "proxy-dialog-test",
                                         if probing {
-                                            tr("测试中…", "Testing…")
+                                            tr!(SETTINGS_TESTING_ACTION)
                                         } else if tests_remote {
-                                            tr("测试 Git 远端", "Test Git Remote")
+                                            tr!(SETTINGS_TEST_GIT_REMOTE)
                                         } else {
-                                            tr("测试代理端口", "Test Proxy Port")
+                                            tr!(SETTINGS_TEST_PROXY_PORT)
                                         },
                                         false,
                                         test_enabled,
@@ -4685,9 +4415,9 @@ impl DesktopView {
                                     text_button(
                                         "proxy-dialog-reset",
                                         if is_repo {
-                                            tr("恢复继承", "Restore Inheritance")
+                                            tr!(SETTINGS_RESTORE_INHERITANCE)
                                         } else {
-                                            tr("恢复系统默认", "Use System")
+                                            tr!(SETTINGS_USE_SYSTEM)
                                         },
                                         false,
                                     )
@@ -4703,7 +4433,7 @@ impl DesktopView {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                text_button("cancel-proxy-config", tr("取消", "Cancel"), false)
+                                text_button("cancel-proxy-config", tr!(COMMON_CANCEL), false)
                                     .on_click(cx.listener(move |view, _, window, cx| {
                                         if return_to_settings {
                                             view.open_settings_dialog(window, cx);
@@ -4713,7 +4443,7 @@ impl DesktopView {
                                     })),
                             )
                             .child(
-                                text_button("save-proxy-config", tr("保存", "Save"), true)
+                                text_button("save-proxy-config", tr!(COMMON_SAVE), true)
                                     .on_click(cx.listener(|view, _, window, cx| {
                                         view.submit_proxy_config(window, cx);
                                     })),
@@ -4773,21 +4503,13 @@ impl DesktopView {
                 self.remove_repo_proxy_override_keys(&root);
                 match rule {
                     None => {
-                        if is_zh() {
-                            format!("已移除「{name}」的独立代理配置，恢复继承代理")
-                        } else {
-                            format!("Cleared proxy override for {name}")
-                        }
+                        tr_format!(SettingsClearedProxyOverride, name)
                     }
                     Some(rule) => {
                         let summary = rule.display_value();
                         self.repo_proxies
                             .insert(root.to_string_lossy().into_owned(), rule);
-                        if is_zh() {
-                            format!("已更新「{name}」代理策略：{summary}")
-                        } else {
-                            format!("Updated proxy for {name}: {summary}")
-                        }
+                        tr_format!(SettingsUpdatedProxy, name, summary)
                     }
                 }
             }
@@ -4831,23 +4553,15 @@ impl DesktopView {
                 self.proxy_url = next_url;
                 self.proxy_no_proxy = next_no_proxy;
                 match self.proxy_mode {
-                    GlobalProxyMode::System => tr(
-                        "已恢复使用系统与 Git 默认网络设置",
-                        "Restored system & Git default proxy behavior",
-                    )
-                    .to_owned(),
-                    GlobalProxyMode::Direct => tr(
-                        "全局网络策略已设为强制直连",
-                        "Global proxy policy set to Direct",
-                    )
-                    .to_owned(),
+                    GlobalProxyMode::System => {
+                        tr!(SETTINGS_RESTORED_SYSTEM_GIT_DEFAULT_PROXY_BEHAVIOR).to_owned()
+                    }
+                    GlobalProxyMode::Direct => {
+                        tr!(SETTINGS_GLOBAL_PROXY_POLICY_SET_DIRECT).to_owned()
+                    }
                     GlobalProxyMode::Custom => {
                         let safe = redact_proxy_url(&self.proxy_url);
-                        if is_zh() {
-                            format!("已更新全局代理：{safe}")
-                        } else {
-                            format!("Updated global proxy: {safe}")
-                        }
+                        tr_format!(SettingsUpdatedGlobalProxy, safe)
                     }
                 }
             }
@@ -4869,86 +4583,64 @@ impl DesktopView {
             (
                 SettingsSection::Appearance,
                 Icon::Eye,
-                tr("外观与语言", "Appearance & language"),
+                tr!(SETTINGS_APPEARANCE_LANGUAGE),
             ),
             (
                 SettingsSection::CodeAndDiff,
                 Icon::Compare,
-                tr("代码与差异", "Code & Diff"),
+                tr!(SETTINGS_CODE_DIFF),
             ),
-            (
-                SettingsSection::General,
-                Icon::Branch,
-                tr("Git 设置", "Git"),
-            ),
+            (SettingsSection::General, Icon::Branch, tr!(SETTINGS_GIT)),
             (
                 SettingsSection::NetworkProxy,
                 Icon::Globe,
-                tr("网络代理", "Network Proxy"),
+                tr!(SETTINGS_NETWORK_PROXY),
             ),
             (
                 SettingsSection::Workspace,
                 Icon::PanelLeft,
-                tr("工作区布局", "Workspace"),
+                tr!(SETTINGS_WORKSPACE),
             ),
             (
                 SettingsSection::Updates,
                 Icon::Download,
-                tr("更新", "Updates"),
+                tr!(SETTINGS_UPDATES),
             ),
             (
                 SettingsSection::Shortcuts,
                 Icon::Target,
-                tr("快捷键", "Shortcuts"),
+                tr!(SETTINGS_SHORTCUTS),
             ),
         ];
 
         let (page_title, page_subtitle) = match active_section {
             SettingsSection::Appearance => (
-                tr("外观与语言", "Appearance & language"),
-                tr(
-                    "选择主题、缩放比例与显示语言",
-                    "Choose a theme, interface scale and display language",
-                ),
+                tr!(SETTINGS_APPEARANCE_LANGUAGE),
+                tr!(SETTINGS_CHOOSE_THEME_INTERFACE_SCALE_DISPLAY_LANGUAGE),
             ),
             SettingsSection::CodeAndDiff => (
-                tr("代码与差异", "Code & Diff"),
-                tr(
-                    "统一配置代码字体、字号、行距、Tab 宽度、Diff 行为与编辑器默认项",
-                    "Configure code typography, tab width, diff behavior & editor defaults",
-                ),
+                tr!(SETTINGS_CODE_DIFF),
+                tr!(SETTINGS_CONFIGURE_CODE_TYPOGRAPHY_TAB_WIDTH_DIFF_BEHAVIOR),
             ),
             SettingsSection::General => (
-                tr("Git 设置", "Git Settings"),
-                tr(
-                    "配置拉取策略、自动获取、默认仓库目录及 Git 安装路径",
-                    "Configure pull strategy, auto-fetch, default repository directory, and Git executables",
-                ),
+                tr!(SETTINGS_GIT_SETTINGS),
+                tr!(SETTINGS_CONFIGURE_PULL_STRATEGY_AUTO_FETCH_DEFAULT_REPOSITORY),
             ),
             SettingsSection::NetworkProxy => (
-                tr("网络代理", "Network Proxy"),
-                tr(
-                    "管理 HTTP、HTTPS 和 SOCKS5 代理",
-                    "Manage HTTP, HTTPS, and SOCKS5 proxies",
-                ),
+                tr!(SETTINGS_NETWORK_PROXY),
+                tr!(SETTINGS_MANAGE_HTTP_HTTPS_SOCKS5_PROXIES),
             ),
             SettingsSection::Updates => (
-                tr("软件更新", "Software updates"),
-                tr("当前版本与自动检查", "Current version and automatic checks"),
+                tr!(SETTINGS_SOFTWARE_UPDATES),
+                tr!(SETTINGS_CURRENT_VERSION_AUTOMATIC_CHECKS),
             ),
             SettingsSection::Workspace => (
-                tr("工作区与面板布局", "Workspace & Layout"),
-                tr(
-                    "设置分支面板、提交时间和提交详情位置",
-                    "Customize branch panels, commit timestamps and the details layout",
-                ),
+                tr!(SETTINGS_WORKSPACE_LAYOUT),
+                tr!(SETTINGS_CUSTOMIZE_BRANCH_PANELS_COMMIT_TIMESTAMPS_DETAILS_LAYOUT),
             ),
             SettingsSection::Shortcuts => (
-                tr("键盘快捷键", "Keyboard Shortcuts"),
-                tr(
-                    "常用导航、Git 操作与编辑快捷键速查",
-                    "Quick reference for navigation, Git actions, and editor shortcuts",
-                ),
+                tr!(SETTINGS_KEYBOARD_SHORTCUTS),
+                tr!(SETTINGS_QUICK_REFERENCE_NAVIGATION_GIT_ACTIONS_EDITOR_SHORTCUTS),
             ),
         };
 
@@ -4992,7 +4684,7 @@ impl DesktopView {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme().text))
-                                    .child(tr("偏好设置", "Preferences")),
+                                    .child(tr!(SETTINGS_PREFERENCES)),
                             )
                             .child(
                                 div()
@@ -5100,7 +4792,7 @@ impl DesktopView {
                             .text_size(px(11.))
                             .text_color(rgb(theme().muted))
                             .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
-                            .child(tr("关于", "About"))
+                            .child(tr!(SETTINGS_ABOUT))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_confirmation(Dialog::About, window, cx);
                             })),
@@ -5159,7 +4851,7 @@ impl DesktopView {
                         div()
                             .id("settings-close-x")
                             .role(Role::Button)
-                            .aria_label(tr("关闭设置", "Close Settings"))
+                            .aria_label(tr!(SETTINGS_CLOSE_SETTINGS))
                             .tab_index(0)
                             .size(px(26.))
                             .rounded(px(6.))
@@ -5212,14 +4904,14 @@ impl DesktopView {
                                     .text_size(px(11.))
                                     .text_color(rgb(theme().subtle))
                                     .child(if proxy_applying {
-                                        tr("正在应用代理设置…", "Applying proxy settings…")
+                                        tr!(SETTINGS_APPLYING_PROXY_SETTINGS_ACTION)
                                     } else {
-                                        tr("更改将自动保存", "Changes save automatically")
+                                        tr!(SETTINGS_CHANGES_SAVE_AUTOMATICALLY)
                                     }),
                             ),
                     )
                     .child(
-                        text_button("close-settings-dialog", tr("完成", "Done"), true).on_click(
+                        text_button("close-settings-dialog", tr!(COMMON_DONE), true).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     ),
@@ -5248,15 +4940,13 @@ impl DesktopView {
                 .child(control)
         };
         let themes = [
-            (ThemePreference::System, tr("跟随系统", "System")),
-            (ThemePreference::Light, tr("浅色", "Light")),
-            (ThemePreference::Dark, tr("深色", "Dark")),
+            (ThemePreference::System, tr!(SYSTEM)),
+            (ThemePreference::Light, tr!(SETTINGS_LIGHT)),
+            (ThemePreference::Dark, tr!(SETTINGS_DARK)),
         ];
-        let langs = [
-            (LanguagePreference::System, tr("跟随系统", "System")),
-            (LanguagePreference::ZhCn, "简体中文"),
-            (LanguagePreference::EnUs, "English"),
-        ];
+        let langs = LanguagePreference::ALL
+            .iter()
+            .map(|&pref| (pref, pref.label()));
         let choices = || {
             div()
                 .flex()
@@ -5270,7 +4960,7 @@ impl DesktopView {
             .flex()
             .flex_col()
             .child(row(
-                tr("主题", "Theme"),
+                tr!(SETTINGS_THEME),
                 choices()
                     .children(themes.into_iter().enumerate().map(|(i, (value, label))| {
                         text_button(("settings-theme", i), label, self.theme_pref == value)
@@ -5280,27 +4970,27 @@ impl DesktopView {
                     .into_any_element(),
             ))
             .child(row(
-                tr("界面缩放", "Interface scale"),
+                tr!(SETTINGS_INTERFACE_SCALE),
                 div()
                     .flex()
                     .items_center()
                     .gap(px(5.))
                     .child(
                         command_button("settings-zoom-out", "−", false, self.ui_scale > 90)
-                            .aria_label(tr("缩小界面", "Zoom out"))
+                            .aria_label(tr!(SETTINGS_ZOOM_OUT))
                             .when(self.ui_scale > 90, |b| {
                                 b.on_click(cx.listener(|v, _, w, cx| v.step_ui_scale(-5, w, cx)))
                             }),
                     )
                     .child(
                         text_button("settings-zoom-reset", format!("{}%", self.ui_scale), false)
-                            .aria_label(tr("重置为 100%", "Reset to 100%"))
-                            .tooltip(tooltip(tr("重置为 100%", "Reset to 100%").to_owned()))
+                            .aria_label(tr!(SETTINGS_RESET_100))
+                            .tooltip(tooltip(tr!(SETTINGS_RESET_100).to_owned()))
                             .on_click(cx.listener(|v, _, w, cx| v.set_ui_scale(100, w, cx))),
                     )
                     .child(
                         command_button("settings-zoom-in", "+", false, self.ui_scale < 130)
-                            .aria_label(tr("放大界面", "Zoom in"))
+                            .aria_label(tr!(SETTINGS_ZOOM))
                             .when(self.ui_scale < 130, |b| {
                                 b.on_click(cx.listener(|v, _, w, cx| v.step_ui_scale(5, w, cx)))
                             }),
@@ -5308,9 +4998,9 @@ impl DesktopView {
                     .into_any_element(),
             ))
             .child(row(
-                tr("显示语言", "Display language"),
+                tr!(SETTINGS_DISPLAY_LANGUAGE),
                 choices()
-                    .children(langs.into_iter().enumerate().map(|(i, (value, label))| {
+                    .children(langs.enumerate().map(|(i, (value, label))| {
                         text_button(("settings-lang", i), label, self.language_pref == value)
                             .aria_selected(self.language_pref == value)
                             .on_click(cx.listener(move |v, _, _, cx| v.set_language(value, cx)))
@@ -5330,12 +5020,12 @@ impl DesktopView {
         let ws_rgba = gpui::rgba(t.code_whitespace_rgba);
         let trailing_rgba = gpui::rgba(t.code_trailing_ws_rgba);
         let line_height_label = match self.code_line_height {
-            CodeLineHeight::Compact => tr("紧凑 1.45×", "Compact 1.45×"),
-            CodeLineHeight::Default => tr("标准 1.60×", "Standard 1.60×"),
-            CodeLineHeight::Relaxed => tr("舒展 1.75×", "Relaxed 1.75×"),
+            CodeLineHeight::Compact => tr!(SETTINGS_COMPACT_1_45),
+            CodeLineHeight::Default => tr!(SETTINGS_STANDARD_1_60),
+            CodeLineHeight::Relaxed => tr!(SETTINGS_RELAXED_1_75),
         };
         let font_summary = if self.code_font_family.trim().is_empty() {
-            tr("系统默认等宽", "System Mono").to_owned()
+            tr!(SETTINGS_SYSTEM_MONO).to_owned()
         } else {
             self.code_font_family.clone()
         };
@@ -5506,9 +5196,9 @@ impl DesktopView {
 
         let size_presets = [12u16, 14, 16, 18];
         let line_heights = [
-            (CodeLineHeight::Compact, tr("紧凑 1.45×", "Compact 1.45×")),
-            (CodeLineHeight::Default, tr("标准 1.60×", "Standard 1.60×")),
-            (CodeLineHeight::Relaxed, tr("舒展 1.75×", "Relaxed 1.75×")),
+            (CodeLineHeight::Compact, tr!(SETTINGS_COMPACT_1_45)),
+            (CodeLineHeight::Default, tr!(SETTINGS_STANDARD_1_60)),
+            (CodeLineHeight::Relaxed, tr!(SETTINGS_RELAXED_1_75)),
         ];
         let tab_sizes = [2u8, 4, 8];
 
@@ -5543,7 +5233,7 @@ impl DesktopView {
                             .items_center()
                             .justify_between()
                             .gap(px(8.))
-                            .child(settings_section_label(tr("实时预览", "LIVE PREVIEW")))
+                            .child(settings_section_label(tr!(SETTINGS_LIVE_PREVIEW)))
                             .child(
                                 div()
                                     .flex()
@@ -5560,7 +5250,7 @@ impl DesktopView {
                                     .child(
                                         command_button(
                                             "settings-code-reset",
-                                            tr("重置排版", "Reset"),
+                                            tr!(SETTINGS_RESET),
                                             false,
                                             typo_modified,
                                         )
@@ -5581,7 +5271,7 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(settings_section_label(tr("代码排版", "CODE TYPOGRAPHY")))
+                    .child(settings_section_label(tr!(SETTINGS_CODE_TYPOGRAPHY)))
                     .child(
                         settings_card()
                             .child(
@@ -5614,7 +5304,7 @@ impl DesktopView {
                                                                     .text_size(px(12.5))
                                                                     .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(rgb(t.text))
-                                                                    .child(tr("代码字号", "Code Font Size")),
+                                                                    .child(tr!(COMMON_CODE_FONT_SIZE)),
                                                             )
                                                             .child(
                                                                 div()
@@ -5634,10 +5324,7 @@ impl DesktopView {
                                                         div()
                                                             .text_size(px(11.))
                                                             .text_color(rgb(t.subtle))
-                                                            .child(tr(
-                                                                "统一作用于 Diff 对比、内置编辑器、Blame 注释与冲突预览",
-                                                                "Applies across diffs, built-in editor, blame & conflict previews",
-                                                            )),
+                                                            .child(tr!(SETTINGS_APPLIES_ACROSS_DIFFS_BUILT_EDITOR_BLAME_CONFLICT_PREVIEWS)),
                                                     ),
                                             )
                                             .child(
@@ -5653,7 +5340,7 @@ impl DesktopView {
                                                             false,
                                                             self.code_font_size > MIN_CODE_FONT_SIZE,
                                                         )
-                                                        .aria_label(tr("减小代码字号", "Decrease code font size"))
+                                                        .aria_label(tr!(SETTINGS_DECREASE_CODE_FONT_SIZE))
                                                         .when(
                                                             self.code_font_size > MIN_CODE_FONT_SIZE,
                                                             |b| {
@@ -5670,10 +5357,7 @@ impl DesktopView {
                                                             false,
                                                         )
                                                         .tooltip(tooltip(
-                                                            tr(
-                                                                "点击重置为默认 13px",
-                                                                "Reset to default 13px",
-                                                            )
+                                                            tr!(SETTINGS_RESET_DEFAULT_13PX)
                                                             .to_owned(),
                                                         ))
                                                         .on_click(cx.listener(|v, _, _, cx| {
@@ -5690,7 +5374,7 @@ impl DesktopView {
                                                             false,
                                                             self.code_font_size < MAX_CODE_FONT_SIZE,
                                                         )
-                                                        .aria_label(tr("增大代码字号", "Increase code font size"))
+                                                        .aria_label(tr!(SETTINGS_INCREASE_CODE_FONT_SIZE))
                                                         .when(
                                                             self.code_font_size < MAX_CODE_FONT_SIZE,
                                                             |b| {
@@ -5712,7 +5396,7 @@ impl DesktopView {
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(rgb(t.muted))
-                                                    .child(tr("常用字号:", "Presets:")),
+                                                    .child(tr!(SETTINGS_PRESETS)),
                                             )
                                             .children(size_presets.into_iter().enumerate().map(
                                                 |(i, sz)| {
@@ -5754,16 +5438,13 @@ impl DesktopView {
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(t.text))
-                                                    .child(tr("行距密度", "Line Height")),
+                                                    .child(tr!(SETTINGS_LINE_HEIGHT)),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(rgb(t.subtle))
-                                                    .child(tr(
-                                                        "同步调整 Diff 与编辑器行高",
-                                                        "Controls vertical rhythm across diff and editor rows",
-                                                    )),
+                                                    .child(tr!(SETTINGS_CONTROLS_VERTICAL_RHYTHM_ACROSS_DIFF_EDITOR_ROWS)),
                                             ),
                                     )
                                     .child(
@@ -5813,16 +5494,13 @@ impl DesktopView {
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(t.text))
-                                                    .child(tr("Tab 缩进宽度", "Tab Width")),
+                                                    .child(tr!(SETTINGS_TAB_WIDTH)),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.))
                                                     .text_color(rgb(t.subtle))
-                                                    .child(tr(
-                                                        "Diff 制表符视觉展开与编辑器默认缩进宽度",
-                                                        "Visual tab stop width in diffs and default editor indent",
-                                                    )),
+                                                    .child(tr!(SETTINGS_VISUAL_TAB_STOP_WIDTH_DIFFS_DEFAULT_EDITOR_INDENT)),
                                             ),
                                     )
                                     .child(
@@ -5836,11 +5514,7 @@ impl DesktopView {
                                             .p(px(3.))
                                             .children(tab_sizes.into_iter().enumerate().map(
                                                 |(i, sz)| {
-                                                    let label = if is_zh() {
-                                                        format!("{sz} 空格")
-                                                    } else {
-                                                        format!("{sz} spaces")
-                                                    };
+                                                    let label = tr_format!(SettingsSpaces, sz);
                                                     text_button(
                                                         ("settings-code-tab", i),
                                                         label,
@@ -5882,16 +5556,13 @@ impl DesktopView {
                                                             .text_size(px(12.5))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(rgb(t.text))
-                                                            .child(tr("代码等宽字体", "Code Font Family")),
+                                                            .child(tr!(SETTINGS_CODE_FONT_FAMILY)),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(px(11.))
                                                             .text_color(rgb(t.subtle))
-                                                            .child(tr(
-                                                                "自动筛选本机已安装的编程与等宽字体，可实时预览字形",
-                                                                "Installed monospace fonts detected on this system",
-                                                            )),
+                                                            .child(tr!(SETTINGS_INSTALLED_MONOSPACE_FONTS_DETECTED_SYSTEM)),
                                                     ),
                                             )
                                             .child(pill(
@@ -5917,7 +5588,7 @@ impl DesktopView {
                                             .child(
                                                 text_button(
                                                     "settings-code-font-system",
-                                                    tr("跟随系统默认", "System Default"),
+                                                    tr!(COMMON_SYSTEM_DEFAULT),
                                                     self.code_font_family.trim().is_empty(),
                                                 )
                                                 .h(px(24.))
@@ -5960,19 +5631,13 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(settings_section_label(tr("差异对比视图", "DIFF VIEWER")))
+                    .child(settings_section_label(tr!(SETTINGS_DIFF_VIEWER)))
                     .child(
                         settings_card()
                             .child(settings_toggle_row(
                                 "settings-toggle-split-diff",
-                                tr(
-                                    "默认左右并排对比（Side-by-Side）",
-                                    "Side-by-Side Diff by Default",
-                                ),
-                                tr(
-                                    "并排对比变更并启用词级行内差异高亮；关闭则使用统一视图",
-                                    "Compare old and new side by side with inline word highlights",
-                                ),
+                                tr!(SETTINGS_SIDE_SIDE_DIFF_DEFAULT),
+                                tr!(SETTINGS_COMPARE_OLD_NEW_SIDE_SIDE_INLINE_WORD_HIGHLIGHTS),
                                 None,
                                 self.diff_side_by_side,
                                 false,
@@ -5982,14 +5647,8 @@ impl DesktopView {
                             ))
                             .child(settings_toggle_row(
                                 "settings-toggle-ignore-ws",
-                                tr(
-                                    "忽略空白字符变更",
-                                    "Ignore Whitespace Changes",
-                                ),
-                                tr(
-                                    "过滤纯缩进、空格或换行空白差异；工作区启用时仅允许整文件暂存/取消暂存",
-                                    "Hide whitespace-only diffs; working tree stages whole files while active",
-                                ),
+                                tr!(COMMON_IGNORE_WHITESPACE_CHANGES),
+                                tr!(SETTINGS_HIDE_WHITESPACE_ONLY_DIFFS_WORKING_TREE_STAGES),
                                 None,
                                 self.diff_ignore_whitespace,
                                 true,
@@ -6002,11 +5661,8 @@ impl DesktopView {
                             ))
                             .child(settings_toggle_row(
                                 "settings-toggle-show-ws",
-                                tr("显示空白字符", "Show Whitespace Characters"),
-                                tr(
-                                    "在 Diff 与代码编辑器中以淡色圆点和箭头标记空格、Tab 及行尾空白，不影响复制与保存",
-                                    "Render subtle markers for spaces, tabs & trailing spaces without affecting copy/save",
-                                ),
+                                tr!(COMMON_SHOW_WHITESPACE_CHARACTERS),
+                                tr!(SETTINGS_RENDER_SUBTLE_MARKERS_SPACES_TABS_TRAILING_SPACES),
                                 None,
                                 self.diff_show_whitespace,
                                 true,
@@ -6021,19 +5677,13 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(settings_section_label(tr(
-                        "内置编辑器默认偏好",
-                        "CODE EDITOR DEFAULTS",
-                    )))
+                    .child(settings_section_label(tr!(SETTINGS_CODE_EDITOR_DEFAULTS)))
                     .child(
                         settings_card()
                             .child(settings_toggle_row(
                                 "settings-ed-soft-wrap",
-                                tr("默认自动折行（Soft Wrap）", "Soft Wrap by Default"),
-                                tr(
-                                    "长代码行自动按视口宽度折行，也可在编辑器状态栏单独切换",
-                                    "Wrap long lines to the editor viewport width by default",
-                                ),
+                                tr!(SETTINGS_SOFT_WRAP_DEFAULT),
+                                tr!(SETTINGS_WRAP_LONG_LINES_EDITOR_VIEWPORT_WIDTH_DEFAULT),
                                 None,
                                 self.editor_soft_wrap,
                                 false,
@@ -6043,11 +5693,8 @@ impl DesktopView {
                             ))
                             .child(settings_toggle_row(
                                 "settings-ed-line-numbers",
-                                tr("默认显示行号", "Show Line Numbers by Default"),
-                                tr(
-                                    "在内置代码编辑器左侧边栏显示代码行号",
-                                    "Show line numbers in the code editor gutter by default",
-                                ),
+                                tr!(SETTINGS_SHOW_LINE_NUMBERS_DEFAULT),
+                                tr!(SETTINGS_SHOW_LINE_NUMBERS_CODE_EDITOR_GUTTER_DEFAULT),
                                 None,
                                 self.editor_show_line_numbers,
                                 true,
@@ -6060,11 +5707,8 @@ impl DesktopView {
                             ))
                             .child(settings_toggle_row(
                                 "settings-ed-git-markers",
-                                tr("默认显示 Git 行变更标记", "Show Git Gutter Markers"),
-                                tr(
-                                    "在编辑区行号旁标示相对 HEAD 的新增、修改与删除标记",
-                                    "Show added, modified & deleted line indicators against HEAD",
-                                ),
+                                tr!(SETTINGS_SHOW_GIT_GUTTER_MARKERS),
+                                tr!(SETTINGS_SHOW_ADDED_MODIFIED_DELETED_LINE_INDICATORS_AGAINST_HEAD),
                                 None,
                                 self.editor_show_git_markers,
                                 true,
@@ -6077,14 +5721,8 @@ impl DesktopView {
                             ))
                             .child(settings_toggle_row(
                                 "settings-ed-inline-blame",
-                                tr(
-                                    "默认开启行内 Git Blame",
-                                    "Inline Git Blame by Default",
-                                ),
-                                tr(
-                                    "在光标所在行行尾显示最近提交作者、时间与摘要",
-                                    "Show inline commit author, relative time & summary on the active line",
-                                ),
+                                tr!(SETTINGS_INLINE_GIT_BLAME_DEFAULT),
+                                tr!(SETTINGS_SHOW_INLINE_COMMIT_AUTHOR_RELATIVE_TIME_SUMMARY),
                                 None,
                                 self.editor_show_inline_blame,
                                 true,
@@ -6101,17 +5739,14 @@ impl DesktopView {
 
     fn settings_general_pane(&self, cx: &mut Context<Self>) -> Div {
         let strategies = [
-            (
-                PullStrategy::FastForwardOnly,
-                Some(tr("推荐", "Recommended")),
-            ),
+            (PullStrategy::FastForwardOnly, Some(tr!(COMMON_RECOMMENDED))),
             (PullStrategy::Merge, None),
             (PullStrategy::Rebase, None),
         ];
 
         let auto_fetch_enabled = self.auto_fetch_interval != AutoFetchInterval::Off;
         let scopes = [
-            (AutoFetchScope::ActiveRepo, Some(tr("推荐", "Recommended"))),
+            (AutoFetchScope::ActiveRepo, Some(tr!(COMMON_RECOMMENDED))),
             (AutoFetchScope::ActiveAndVisibleTopLevel, None),
         ];
 
@@ -6124,10 +5759,7 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(settings_section_label(tr(
-                        "默认 PULL 更新策略",
-                        "DEFAULT PULL STRATEGY",
-                    )))
+                    .child(settings_section_label(tr!(SETTINGS_DEFAULT_PULL_STRATEGY)))
                     .child(
                         settings_card().children(strategies.into_iter().enumerate().map(
                             |(idx, (strategy, badge))| {
@@ -6218,10 +5850,7 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(settings_section_label(tr(
-                        "自动获取远端更新",
-                        "AUTOMATIC FETCH",
-                    )))
+                    .child(settings_section_label(tr!(SETTINGS_AUTOMATIC_FETCH)))
                     .child(
                         settings_card()
                             .child(
@@ -6242,7 +5871,7 @@ impl DesktopView {
                                                     .text_size(px(12.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(theme().text))
-                                                    .child(tr("检查频率", "Fetch Interval")),
+                                                    .child(tr!(SETTINGS_FETCH_INTERVAL)),
                                             )
                                             .child(
                                                 div()
@@ -6282,10 +5911,7 @@ impl DesktopView {
                                             .text_size(px(11.5))
                                             .line_height(px(16.))
                                             .text_color(rgb(theme().subtle))
-                                            .child(tr(
-                                                "窗口位于前台时在后台静默同步远端更新；断网自动退避，切仓或切回窗口时按需补刷",
-                                                "Silently fetches remote updates while active; backs off automatically offline and catches up on repository switch or window focus",
-                                            )),
+                                            .child(tr!(SETTINGS_SILENTLY_FETCHES_REMOTE_UPDATES_WHILE_ACTIVE_BACKS)),
                                     ),
                             )
                             .children(scopes.into_iter().enumerate().map(|(idx, (scope, badge))| {
@@ -6387,13 +6013,7 @@ impl DesktopView {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(
-                tr(
-                    "选择默认本地仓库目录",
-                    "Select Default Local Repository Directory",
-                )
-                .into(),
-            ),
+            prompt: Some(tr!(SETTINGS_SELECT_DEFAULT_LOCAL_REPOSITORY_DIRECTORY).into()),
         });
         cx.spawn(async move |view, cx| {
             let result = prompt.await;
@@ -6405,14 +6025,10 @@ impl DesktopView {
                 {
                     view.default_clone_dir = picked.to_string_lossy().into_owned();
                     view.save_preferences();
-                    view.notice = Some(if is_zh() {
-                        format!("已设置默认本地仓库目录：{}", view.default_clone_dir)
-                    } else {
-                        format!(
-                            "Default local repository directory set to {}",
-                            view.default_clone_dir
-                        )
-                    });
+                    view.notice = Some(tr_format!(
+                        SettingsDefaultLocalRepositoryDirectorySet,
+                        default_clone_dir = view.default_clone_dir
+                    ));
                 }
                 cx.notify();
             });
@@ -6424,13 +6040,7 @@ impl DesktopView {
         if !self.default_clone_dir.is_empty() {
             self.default_clone_dir.clear();
             self.save_preferences();
-            self.notice = Some(
-                tr(
-                    "已清除默认本地仓库目录",
-                    "Default local repository directory cleared",
-                )
-                .to_owned(),
-            );
+            self.notice = Some(tr!(SETTINGS_DEFAULT_LOCAL_REPOSITORY_DIRECTORY_CLEARED).to_owned());
             cx.notify();
         }
     }
@@ -6441,21 +6051,14 @@ impl DesktopView {
         let path_label = if has_default {
             trimmed.to_owned()
         } else {
-            tr(
-                "未设置（克隆远程仓库时手动填写或浏览选择目录）",
-                "Not set (enter or browse destination manually when cloning)",
-            )
-            .to_owned()
+            tr!(SETTINGS_NOT_SET_ENTER_OR_BROWSE_DESTINATION_MANUALLY).to_owned()
         };
 
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(settings_section_label(tr(
-                "默认本地仓库目录",
-                "DEFAULT REPOSITORY DIRECTORY",
-            )))
+            .child(settings_section_label(tr!(SETTINGS_DEFAULT_REPOSITORY_DIRECTORY)))
             .child(
                 settings_card().child(
                     div()
@@ -6477,10 +6080,7 @@ impl DesktopView {
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(theme().text))
-                                        .child(tr(
-                                            "默认本地仓库目录",
-                                            "Default Local Repository Directory",
-                                        )),
+                                        .child(tr!(SETTINGS_DEFAULT_LOCAL_REPOSITORY_DIRECTORY)),
                                 )
                                 .child(
                                     elide(path_label)
@@ -6498,10 +6098,7 @@ impl DesktopView {
                                             .text_size(px(11.))
                                             .line_height(px(15.))
                                             .text_color(rgb(theme().subtle))
-                                            .child(tr(
-                                                "克隆远程仓库时自动补全为「默认目录 / 仓库名」",
-                                                "Automatically fills Destination as <default dir>/<repo name> when cloning",
-                                            )),
+                                            .child(tr!(SETTINGS_AUTOMATICALLY_FILLS_DESTINATION_DEFAULT_DIR_REPO_NAME)),
                                     )
                                 }),
                         )
@@ -6515,7 +6112,7 @@ impl DesktopView {
                                     row.child(
                                         text_button(
                                             "settings-clear-default-clone-dir",
-                                            tr("清除", "Clear"),
+                                            tr!(SETTINGS_CLEAR),
                                             false,
                                         )
                                         .on_click(cx.listener(|view, _, _, cx| {
@@ -6526,7 +6123,7 @@ impl DesktopView {
                                 .child(
                                     text_button(
                                         "settings-browse-default-clone-dir",
-                                        tr("选择目录…", "Choose Folder…"),
+                                        tr!(SETTINGS_CHOOSE_FOLDER_ACTION),
                                         false,
                                     )
                                     .on_click(cx.listener(|view, _, _, cx| {
@@ -6543,11 +6140,11 @@ impl DesktopView {
         let global_path_label = if has_global_custom {
             self.git_path.clone()
         } else {
-            tr("跟随系统 PATH 中的 git", "System default (git from PATH)").to_owned()
+            tr!(SETTINGS_SYSTEM_DEFAULT_GIT_PATH).to_owned()
         };
         let global_version_chip = if self.git_probing {
             Some((
-                tr("检测中…", "Probing…").to_owned(),
+                tr!(SETTINGS_PROBING_ACTION).to_owned(),
                 theme().sidebar_bg,
                 theme().border,
                 theme().subtle,
@@ -6561,7 +6158,7 @@ impl DesktopView {
                     theme().brand_text,
                 )),
                 Some(Err(_)) => Some((
-                    tr("路径不可用", "Unavailable").to_owned(),
+                    tr!(SETTINGS_UNAVAILABLE).to_owned(),
                     theme().danger_bg,
                     theme().danger_border,
                     theme().error,
@@ -6627,7 +6224,7 @@ impl DesktopView {
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(rgb(theme().text))
-                                        .child(tr("全局默认 Git", "Default Git Executable")),
+                                        .child(tr!(SETTINGS_DEFAULT_GIT_EXECUTABLE)),
                                 )
                                 .when_some(global_version_chip, |row, (text, bg, border, fg)| {
                                     row.child(pill(text, bg, border, fg))
@@ -6650,7 +6247,7 @@ impl DesktopView {
                             row.child(
                                 text_button(
                                     "settings-clear-global-git",
-                                    tr("恢复默认", "Reset"),
+                                    tr!(SETTINGS_RESET_SETTINGS),
                                     false,
                                 )
                                 .on_click(cx.listener(
@@ -6663,7 +6260,7 @@ impl DesktopView {
                         .child(
                             text_button(
                                 "settings-edit-global-git",
-                                tr("配置…", "Configure…"),
+                                tr!(SETTINGS_CONFIGURE_ACTION),
                                 false,
                             )
                             .on_click(cx.listener(
@@ -6733,7 +6330,7 @@ impl DesktopView {
                             .child(
                                 text_button(
                                     ("settings-edit-repo-git", idx),
-                                    tr("编辑", "Edit"),
+                                    tr!(COMMON_EDIT),
                                     false,
                                 )
                                 .on_click(cx.listener(
@@ -6750,7 +6347,7 @@ impl DesktopView {
                             .child(
                                 text_button(
                                     ("settings-remove-repo-git", idx),
-                                    tr("移除", "Remove"),
+                                    tr!(COMMON_REMOVE),
                                     false,
                                 )
                                 .on_click(cx.listener(
@@ -6780,25 +6377,17 @@ impl DesktopView {
                         .text_size(px(11.))
                         .text_color(rgb(theme().subtle))
                         .child(if cfg!(windows) {
-                            tr(
-                                "也可在左侧仓库列表右键任意项目单独指定 Git 版本（子仓库自动继承父仓配置）；WSL2 仓库（\\\\wsl.localhost\\...）会自动调用对应发行版内置 Git",
-                                "Or right-click any repository in the sidebar to assign a project-specific Git (sub-repos inherit parent overrides); WSL2 repositories (\\\\wsl.localhost\\...) automatically use the distro's native git",
-                            )
+                            tr!(SETTINGS_OR_RIGHT_CLICK_ANY_REPOSITORY_SIDEBAR_ASSIGN)
                         } else {
-                            tr(
-                                "也可在左侧仓库列表右键任意项目单独指定 Git 版本（子仓库自动继承父仓配置）",
-                                "Or right-click any repository in the sidebar to assign a project-specific Git (sub-repos inherit parent overrides)",
-                            )
+                            tr!(SETTINGS_OR_RIGHT_CLICK_ANY_REPOSITORY_SIDEBAR_ASSIGN_SETTINGS)
                         }),
                 )
                 .when_some(active_repo, |row, (id, name, root)| {
                     let has_override = self.lookup_repo_git_override(&root).is_some();
                     let btn_label = if has_override {
-                        tr("配置当前仓库…", "Current Repo…").to_owned()
-                    } else if is_zh() {
-                        format!("为「{name}」配置…")
+                        tr!(SETTINGS_CURRENT_REPO_ACTION).to_owned()
                     } else {
-                        format!("Set for {name}…")
+                        tr_format!(SettingsSetAction, name)
                     };
                     row.child(
                         text_button("settings-configure-active-repo-git", btn_label, false)
@@ -6819,7 +6408,7 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(settings_section_label(tr("Git 安装目录", "GIT EXECUTABLE")))
+            .child(settings_section_label(tr!(SETTINGS_GIT_EXECUTABLE)))
             .child(card)
     }
 
@@ -6827,38 +6416,28 @@ impl DesktopView {
         let has_global_override = self.proxy_mode != GlobalProxyMode::System;
         let (mode_label, badge_bg, badge_border, badge_fg, detail_line) = match self.proxy_mode {
             GlobalProxyMode::System => (
-                tr("系统默认", "System").to_owned(),
+                tr!(SETTINGS_SYSTEM).to_owned(),
                 theme().sidebar_bg,
                 theme().border,
                 theme().muted,
-                tr(
-                    "跟随系统环境变量与用户 .gitconfig 设置",
-                    "Follows system environment variables and .gitconfig",
-                )
-                .to_owned(),
+                tr!(SETTINGS_FOLLOWS_SYSTEM_ENVIRONMENT_VARIABLES_GITCONFIG).to_owned(),
             ),
             GlobalProxyMode::Direct => (
-                tr("强制直连", "Direct").to_owned(),
+                tr!(COMMON_DIRECT).to_owned(),
                 theme().accent_bg,
                 theme().accent_border,
                 theme().link,
-                tr(
-                    "忽略环境代理与全局 http.proxy，所有未覆盖仓库直接联网",
-                    "Bypasses environment proxies and global http.proxy",
-                )
-                .to_owned(),
+                tr!(SETTINGS_BYPASSES_ENVIRONMENT_PROXIES_GLOBAL_HTTP_PROXY).to_owned(),
             ),
             GlobalProxyMode::Custom => {
                 let safe_url = redact_proxy_url(&self.proxy_url);
                 let detail = if self.proxy_no_proxy.trim().is_empty() {
                     safe_url
-                } else if is_zh() {
-                    format!("{safe_url}（绕过：{}）", self.proxy_no_proxy.trim())
                 } else {
-                    format!("{safe_url} (bypass: {})", self.proxy_no_proxy.trim())
+                    tr_format!(SettingsBypass, safe_url, value = self.proxy_no_proxy.trim())
                 };
                 (
-                    tr("自定义代理", "Custom").to_owned(),
+                    tr!(SETTINGS_CUSTOM).to_owned(),
                     theme().brand_bg,
                     theme().brand_border,
                     theme().brand_text,
@@ -6900,7 +6479,7 @@ impl DesktopView {
                                             .text_size(px(12.5))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(theme().text))
-                                            .child(tr("全局网络代理", "Global Network Proxy")),
+                                            .child(tr!(SETTINGS_GLOBAL_NETWORK_PROXY)),
                                     )
                                     .child(pill(mode_label, badge_bg, badge_border, badge_fg)),
                             )
@@ -6923,33 +6502,34 @@ impl DesktopView {
                                 row.child(
                                     text_button(
                                         "settings-clear-global-proxy",
-                                        tr("恢复默认", "Reset"),
+                                        tr!(SETTINGS_RESET_SETTINGS),
                                         false,
                                     )
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.clear_global_proxy(cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            view.clear_global_proxy(cx);
+                                        },
+                                    )),
                                 )
                             })
                             .child(
                                 text_button(
                                     "settings-edit-global-proxy",
-                                    tr("配置…", "Configure…"),
+                                    tr!(SETTINGS_CONFIGURE_ACTION),
                                     false,
                                 )
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.open_proxy_dialog(None, true, window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.open_proxy_dialog(None, true, window, cx);
+                                    },
+                                )),
                             ),
                     ),
             )
             .child(settings_toggle_row(
                 "settings-toggle-proxy-updates",
-                tr("同时用于检查与下载更新", "Apply to Software Updates"),
-                tr(
-                    "开启后检查新版本与下载安装包将优先遵循上方全局代理策略（未命中绕过列表时），保留最终系统回退",
-                    "Use the global proxy policy when checking for updates and downloading releases (with final fallback)",
-                ),
+                tr!(SETTINGS_APPLY_SOFTWARE_UPDATES),
+                tr!(SETTINGS_USE_GLOBAL_PROXY_POLICY_WHEN_CHECKING_UPDATES),
                 None,
                 self.proxy_apply_to_updates,
                 true,
@@ -6974,27 +6554,28 @@ impl DesktopView {
                             .min_w_0()
                             .text_size(px(11.))
                             .text_color(rgb(theme().subtle))
-                            .child(tr(
-                                "仓库规则优先于全局默认，子仓库继承父仓规则。可在仓库菜单中配置。",
-                                "Repository rules override the global default and pass down to nested repositories. Edit them from the repository menu.",
+                            .child(tr!(
+                                SETTINGS_REPOSITORY_RULES_OVERRIDE_GLOBAL_DEFAULT_PASS_DOWN
                             )),
                     )
                     .when_some(active_repo, |row, (id, name, root)| {
                         row.child(
                             text_button(
                                 "settings-configure-active-repo-proxy",
-                                tr("配置当前仓库…", "Configure Current Repository…"),
+                                tr!(SETTINGS_CONFIGURE_CURRENT_REPOSITORY_ACTION),
                                 false,
                             )
                             .flex_shrink_0()
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_proxy_dialog(
-                                    Some((Some(id), name.clone(), root.clone())),
-                                    true,
-                                    window,
-                                    cx,
-                                );
-                            })),
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
+                                    view.open_proxy_dialog(
+                                        Some((Some(id), name.clone(), root.clone())),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
                     }),
             )
@@ -7028,7 +6609,7 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(settings_section_label(tr("全局默认", "Global Default")))
+                    .child(settings_section_label(tr!(SETTINGS_GLOBAL_DEFAULT)))
                     .child(global_card),
             )
             .child(
@@ -7036,31 +6617,25 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(settings_section_label(tr(
-                        "仓库覆盖",
-                        "Repository Overrides",
-                    )))
+                    .child(settings_section_label(tr!(SETTINGS_REPOSITORY_OVERRIDES)))
                     .child(repo_card),
             )
     }
 
     fn settings_updates_pane(&self, cx: &mut Context<Self>) -> Div {
-        div().flex().flex_col()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(settings_section_label(tr("软件更新", "SOFTWARE UPDATE")))
-                    .child(
-                        settings_card()
-                            .child(settings_toggle_row(
+        div().flex().flex_col().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(settings_section_label(tr!(SETTINGS_SOFTWARE_UPDATE)))
+                .child(
+                    settings_card()
+                        .child(
+                            settings_toggle_row(
                                 "settings-toggle-auto-updates",
-                                tr("自动检查新版本", "Automatically Check for Updates"),
-                                tr(
-                                    "启动后及运行期间每小时在后台静默检查更新，有新版本时在右下角显示下载提示图标",
-                                    "Silently check for updates on launch and every hour; show a compact download icon in the bottom-right status bar when available",
-                                ),
+                                tr!(SETTINGS_AUTOMATICALLY_CHECK_UPDATES),
+                                tr!(SETTINGS_SILENTLY_CHECK_UPDATES_LAUNCH_EVERY_HOUR_SHOW),
                                 None,
                                 self.auto_check_updates,
                                 false,
@@ -7071,56 +6646,58 @@ impl DesktopView {
                                     cx.notify();
                                 }),
                             )
-                            .rounded_t(px(7.)))
-                            .child(
-                                div()
-                                    .border_t_1()
-                                    .border_color(rgb(theme().border))
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(theme().text))
-                                                    .child(format!(
-                                                        "{} v{}",
-                                                        tr("当前版本", "Current Version"),
-                                                        env!("CARGO_PKG_VERSION")
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(theme().subtle))
-                                                    .child(tr(
-                                                        "支持应用内下载、校验并一键重启更新",
-                                                        "Download, verify, and restart to update in-app",
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        text_button(
-                                            "settings-check-updates-now",
-                                            tr("检查更新…", "Check Now…"),
-                                            false,
+                            .rounded_t(px(7.)),
+                        )
+                        .child(
+                            div()
+                                .border_t_1()
+                                .border_color(rgb(theme().border))
+                                .px(px(14.))
+                                .py(px(11.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme().text))
+                                                .child(format!(
+                                                    "{} v{}",
+                                                    tr!(SETTINGS_CURRENT_VERSION),
+                                                    env!("CARGO_PKG_VERSION")
+                                                )),
                                         )
-                                        .on_click(cx.listener(|view, _, window, cx| {
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(theme().subtle))
+                                                .child(tr!(
+                                                    SETTINGS_DOWNLOAD_VERIFY_RESTART_UPDATE_APP
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    text_button(
+                                        "settings-check-updates-now",
+                                        tr!(SETTINGS_CHECK_NOW_ACTION),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| {
                                             view.open_update_dialog(window, cx);
-                                        })),
-                                    ),
-                            ),
-                    ),
-            )
+                                        },
+                                    )),
+                                ),
+                        ),
+                ),
+        )
     }
 
     fn settings_workspace_pane(&self, cx: &mut Context<Self>) -> Div {
@@ -7131,28 +6708,19 @@ impl DesktopView {
         };
         let show_details = self.show_commit_details;
 
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(20.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(settings_section_label(tr(
-                        "面板与提交日志",
-                        "PANELS & COMMIT LOG",
-                    )))
-                    .child(
-                        settings_card()
-                            .child(settings_toggle_row(
+        div().flex().flex_col().gap(px(20.)).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(settings_section_label(tr!(SETTINGS_PANELS_COMMIT_LOG)))
+                .child(
+                    settings_card()
+                        .child(
+                            settings_toggle_row(
                                 "settings-toggle-branches-drawer",
-                                tr("侧边栏分支与标签抽屉", "Sidebar Branches & Tags Drawer"),
-                                tr(
-                                    "在仓库列表底部显示可拖拽高度的紧凑分支树",
-                                    "Show a resizable compact branch tree below repositories",
-                                ),
+                                tr!(SETTINGS_SIDEBAR_BRANCHES_TAGS_DRAWER),
+                                tr!(SETTINGS_SHOW_RESIZABLE_COMPACT_BRANCH_TREE_BELOW_REPOSITORIES),
                                 None,
                                 self.show_branches_drawer,
                                 false,
@@ -7171,99 +6739,93 @@ impl DesktopView {
                                     cx.notify();
                                 }),
                             )
-                            .rounded_t(px(7.)))
-                            .child(settings_toggle_row(
-                                "settings-toggle-branches-panel",
-                                tr("Log 独立分支树分栏", "Standalone Log Branches Column"),
-                                tr(
-                                    "在提交图左侧展开全高分支与标签筛选分栏",
-                                    "Show a full-height Branches & Tags column beside the log",
-                                ),
-                                Some(mod_key),
-                                self.show_branches_panel,
-                                true,
-                                cx.listener(|view, _, _, cx| {
-                                    view.toggle_branches_panel(cx);
-                                }),
-                            ))
-                            .child(settings_choice_row(
-                                tr("提交时间格式", "Commit Time Format"),
-                                match self.commit_time_format {
-                                    CommitTimeFormat::Relative => tr(
-                                        "例如「5 分钟前」或「今天 14:30」",
-                                        "Examples include “5 minutes ago” and “Today 14:30”.",
-                                    ),
-                                    CommitTimeFormat::Absolute => tr(
-                                        "按本地时间显示，例如 2026-12-12 14:30",
-                                        "Local date and time, e.g. 2026-12-12 14:30",
-                                    ),
-                                },
+                            .rounded_t(px(7.)),
+                        )
+                        .child(settings_toggle_row(
+                            "settings-toggle-branches-panel",
+                            tr!(SETTINGS_STANDALONE_LOG_BRANCHES_COLUMN),
+                            tr!(SETTINGS_SHOW_FULL_HEIGHT_BRANCHES_TAGS_COLUMN_BESIDE_LOG),
+                            Some(mod_key),
+                            self.show_branches_panel,
+                            true,
+                            cx.listener(|view, _, _, cx| {
+                                view.toggle_branches_panel(cx);
+                            }),
+                        ))
+                        .child(settings_choice_row(
+                            tr!(SETTINGS_COMMIT_TIME_FORMAT),
+                            match self.commit_time_format {
+                                CommitTimeFormat::Relative => {
+                                    tr!(SETTINGS_EXAMPLES_INCLUDE_5_MINUTES_AGO_TODAY_14_30)
+                                }
+                                CommitTimeFormat::Absolute => {
+                                    tr!(SETTINGS_LOCAL_DATE_TIME_E_G_2026_12)
+                                }
+                            },
+                            [
+                                (CommitTimeFormat::Relative, tr!(SETTINGS_RELATIVE)),
+                                (CommitTimeFormat::Absolute, tr!(SETTINGS_ABSOLUTE)),
+                            ]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, (format, label))| {
+                                let active = self.commit_time_format == format;
+                                text_button(("settings-commit-time", i), label, active)
+                                    .aria_selected(active)
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        view.set_commit_time_format(format, cx);
+                                    }))
+                            }),
+                        ))
+                        .child(settings_toggle_row(
+                            "settings-toggle-details",
+                            tr!(SETTINGS_COMMIT_DETAILS_CHANGED_FILES),
+                            tr!(SETTINGS_DISPLAY_COMMIT_METADATA_CHANGED_FILES_TREE_INLINE_DIFF),
+                            None,
+                            show_details,
+                            true,
+                            cx.listener(|view, _, _, cx| {
+                                view.show_commit_details = !view.show_commit_details;
+                                view.save_preferences();
+                                view.refresh_app_menus(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            settings_choice_row(
+                                tr!(SETTINGS_COMMIT_DETAILS_POSITION),
+                                tr!(SETTINGS_DOCK_BESIDE_LOG_RIGHT_OR_BELOW_LOG),
                                 [
-                                    (CommitTimeFormat::Relative, tr("相对时间", "Relative")),
-                                    (CommitTimeFormat::Absolute, tr("固定时间", "Absolute")),
+                                    (CommitDetailsPosition::Right, Icon::PanelRight),
+                                    (CommitDetailsPosition::Bottom, Icon::PanelBottom),
                                 ]
                                 .into_iter()
                                 .enumerate()
-                                .map(|(i, (format, label))| {
-                                    let active = self.commit_time_format == format;
-                                    text_button(("settings-commit-time", i), label, active)
-                                        .aria_selected(active)
-                                        .on_click(cx.listener(move |view, _, _, cx| {
-                                            view.set_commit_time_format(format, cx);
-                                        }))
-                                }),
-                            ))
-                            .child(settings_toggle_row(
-                                "settings-toggle-details",
-                                tr("提交详情与变更文件", "Commit Details & Changed Files"),
-                                tr(
-                                    "选中提交时展示提交元信息、变更文件树与内联 Diff",
-                                    "Display commit metadata, changed files tree, and inline diff",
-                                ),
-                                None,
-                                show_details,
-                                true,
-                                cx.listener(|view, _, _, cx| {
-                                    view.show_commit_details = !view.show_commit_details;
-                                    view.save_preferences();
-                                    view.refresh_app_menus(cx);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(
-                                settings_choice_row(
-                                    tr("提交详情停靠位置", "Commit Details Position"),
-                                    tr(
-                                        "支持停靠在提交历史右侧（竖排）或下方（横向文件树 + 全宽 Diff）",
-                                        "Dock beside the log (right) or below the log (horizontal tree + wide diff)",
-                                    ),
-                                    [
-                                        (CommitDetailsPosition::Right, Icon::PanelRight),
-                                        (CommitDetailsPosition::Bottom, Icon::PanelBottom),
-                                    ]
-                                    .into_iter()
-                                    .enumerate()
-                                    .map(|(i, (pos, ico))| {
-                                        let active = self.commit_details_position == pos && show_details;
-                                        icon_text_button(
-                                            ("settings-commit-details-pos", i),
-                                            ico,
-                                            pos.label(),
-                                            active,
-                                            show_details,
-                                        )
-                                        .aria_selected(active)
-                                        .when(show_details, |btn| {
+                                .map(|(i, (pos, ico))| {
+                                    let active =
+                                        self.commit_details_position == pos && show_details;
+                                    icon_text_button(
+                                        ("settings-commit-details-pos", i),
+                                        ico,
+                                        pos.label(),
+                                        active,
+                                        show_details,
+                                    )
+                                    .aria_selected(active)
+                                    .when(
+                                        show_details,
+                                        |btn| {
                                             btn.on_click(cx.listener(move |view, _, _, cx| {
                                                 view.set_commit_details_position(pos, cx);
                                             }))
-                                        })
-                                    }),
-                                )
-                                .when(!show_details, |row| row.opacity(0.45)),
-                            ),
-                    ),
-            )
+                                        },
+                                    )
+                                }),
+                            )
+                            .when(!show_details, |row| row.opacity(0.45)),
+                        ),
+                ),
+        )
     }
 
     fn settings_shortcuts_pane(&self) -> Div {
@@ -7284,70 +6846,31 @@ impl DesktopView {
         };
 
         let nav_shortcuts: Vec<(Vec<&'static str>, &'static str)> = vec![
-            (
-                vec![m, shift, "P"],
-                tr("在更多操作中查找", "Find an action in More Actions"),
-            ),
-            (
-                vec![m, "L"],
-                tr("聚焦提交日志搜索与筛选框", "Focus Commit Log Search"),
-            ),
+            (vec![m, shift, "P"], tr!(SETTINGS_FIND_ACTION_MORE_ACTIONS)),
+            (vec![m, "L"], tr!(SETTINGS_FOCUS_COMMIT_LOG_SEARCH)),
             (
                 vec![m, "B"],
-                tr(
-                    "切换 Log 左侧独立分支分栏",
-                    "Toggle Standalone Branches Column",
-                ),
+                tr!(SETTINGS_TOGGLE_STANDALONE_BRANCHES_COLUMN),
             ),
-            (
-                vec![m, "\\"],
-                tr("显示或隐藏左侧主边栏", "Toggle Primary Sidebar"),
-            ),
+            (vec![m, "\\"], tr!(SETTINGS_TOGGLE_PRIMARY_SIDEBAR)),
             (
                 vec![m, "=", "/", "-"],
-                tr(
-                    "放大 / 缩小界面比例（0 重置）",
-                    "Zoom Interface In / Out (0 Reset)",
-                ),
+                tr!(SETTINGS_ZOOM_INTERFACE_OUT_0_RESET),
             ),
             (
                 vec![opt, m, "=", "/", "-"],
-                tr(
-                    "增大 / 减小代码字号（0 重置）",
-                    "Increase / Decrease Code Font Size (0 Reset)",
-                ),
+                tr!(SETTINGS_INCREASE_DECREASE_CODE_FONT_SIZE_0_RESET),
             ),
-            (
-                vec!["Esc"],
-                tr("关闭当前弹窗或上下文菜单", "Dismiss Dialog or Menu"),
-            ),
+            (vec!["Esc"], tr!(SETTINGS_DISMISS_DIALOG_OR_MENU)),
         ];
 
         let git_shortcuts: Vec<(Vec<&'static str>, &'static str)> = vec![
-            (
-                vec![m, "K"],
-                tr("切换到 Commit 工作区变更面板", "Open Commit Changes Panel"),
-            ),
-            (
-                vec![m, "T"],
-                tr("打开当前分支 Pull 拉取弹窗", "Pull Current Branch"),
-            ),
-            (
-                vec![m, shift, "K"],
-                tr("打开当前分支 Push 推送弹窗", "Push Current Branch"),
-            ),
-            (
-                vec![m, shift, "T"],
-                tr("获取远端更新（Fetch）", "Fetch Remote Updates"),
-            ),
-            (
-                vec!["F2"],
-                tr("在分支树中重命名选中分支", "Rename Selected Branch"),
-            ),
-            (
-                vec!["⌫"],
-                tr("在分支树中删除选中分支", "Delete Selected Branch"),
-            ),
+            (vec![m, "K"], tr!(SETTINGS_OPEN_COMMIT_CHANGES_PANEL)),
+            (vec![m, "T"], tr!(SETTINGS_PULL_CURRENT_BRANCH)),
+            (vec![m, shift, "K"], tr!(SETTINGS_PUSH_CURRENT_BRANCH)),
+            (vec![m, shift, "T"], tr!(SETTINGS_FETCH_REMOTE_UPDATES)),
+            (vec!["F2"], tr!(SETTINGS_RENAME_SELECTED_BRANCH)),
+            (vec!["⌫"], tr!(SETTINGS_DELETE_SELECTED_BRANCH)),
         ];
 
         let render_group = |title: &'static str, rows: Vec<(Vec<&'static str>, &'static str)>| {
@@ -7400,14 +6923,8 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(render_group(
-                tr("导航与视图", "NAVIGATION & VIEW"),
-                nav_shortcuts,
-            ))
-            .child(render_group(
-                tr("GIT 与分支操作", "GIT & BRANCHES"),
-                git_shortcuts,
-            ))
+            .child(render_group(tr!(SETTINGS_NAVIGATION_VIEW), nav_shortcuts))
+            .child(render_group(tr!(SETTINGS_GIT_BRANCHES), git_shortcuts))
     }
 }
 
@@ -7679,17 +7196,15 @@ fn proxy_source_summary(proxy: EffectiveProxy) -> String {
                 .file_name()
                 .map(|name| name.to_string_lossy())
                 .unwrap_or_else(|| matched_repo_root.as_str().into());
-            format!("{} {name} · {label}", tr("继承自父仓", "Inherited from"))
+            format!("{} {name} · {label}", tr!(SETTINGS_INHERITED))
         }
         EffectiveProxySource::RepositoryExplicit { .. } => {
-            format!("{} · {label}", tr("使用仓库覆盖", "Repository override"))
+            format!("{} · {label}", tr!(SETTINGS_REPOSITORY_OVERRIDE))
         }
         EffectiveProxySource::Global => {
-            format!("{} · {label}", tr("使用全局默认", "Global default"))
+            format!("{} · {label}", tr!(SETTINGS_GLOBAL_DEFAULT_SETTINGS))
         }
-        EffectiveProxySource::SystemDefault => {
-            tr("沿用 Git 与环境代理", "Git and environment proxy").to_owned()
-        }
+        EffectiveProxySource::SystemDefault => tr!(SETTINGS_GIT_ENVIRONMENT_PROXY).to_owned(),
     }
 }
 
@@ -7703,7 +7218,7 @@ fn proxy_override_row(root: &str, rule: &RepoProxyRule, cx: &mut Context<Desktop
     let edit_path = path.clone();
     let edit_name = name.clone();
     let (label, color, use_mono) = match rule {
-        RepoProxyRule::Direct => (tr("强制直连", "Direct").to_owned(), theme().link, false),
+        RepoProxyRule::Direct => (tr!(COMMON_DIRECT).to_owned(), theme().link, false),
         RepoProxyRule::Custom(url) => (redact_proxy_url(url), theme().brand_text, true),
     };
     div()
@@ -7757,7 +7272,7 @@ fn proxy_override_row(root: &str, rule: &RepoProxyRule, cx: &mut Context<Desktop
                             gpui::ElementId::from(root.to_owned()),
                             "edit-proxy-override",
                         ),
-                        tr("编辑", "Edit"),
+                        tr!(COMMON_EDIT),
                         false,
                     )
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -7775,7 +7290,7 @@ fn proxy_override_row(root: &str, rule: &RepoProxyRule, cx: &mut Context<Desktop
                             gpui::ElementId::from(root.to_owned()),
                             "remove-proxy-override",
                         ),
-                        tr("移除", "Remove"),
+                        tr!(COMMON_REMOVE),
                         false,
                     )
                     .on_click(cx.listener(move |view, _, _, cx| {

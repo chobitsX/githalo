@@ -1,3 +1,5 @@
+use crate::tr;
+use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::ffi::OsStr;
 use std::hash::{DefaultHasher, Hasher};
@@ -38,14 +40,19 @@ pub(super) fn fast_forward(preview: &RemotePreview, oid: &str) -> Result<String,
     if output.status.success() {
         return commit_oid(&state.target.root, preview.branch_ref());
     }
-    let reason = operation_failure("无法仅快进拉取", &output);
+    let reason = operation_failure(tr!(RECOVERY_FAST_FORWARD_PULL_FAILED), &output);
     let report = match recover(state, old, oid, &before) {
         Ok(false) => reason,
-        Ok(true) => format!("{reason}。已恢复快进前的暂存区和工作区，HEAD 仍是 {old}"),
+        Ok(true) => tr_format!(RecoveryRestoredIndexWorkingTreeTheirPrePull, reason, old),
         Err(error) => {
             let status = describe_unrestored(state, old, &before);
-            format!(
-                "{reason}。{status}。{error}。已保留现状，恢复参考为原 HEAD {old} 和拉取目标 {oid}"
+            tr_format!(
+                RecoveryLeftCurrentStateIntactOriginalHeadPullTarget,
+                reason,
+                status,
+                error,
+                old,
+                oid
             )
         }
     };
@@ -66,12 +73,12 @@ fn recover(
     use_stored_history(&mut ancestry);
     checked(
         ancestry.args(["merge-base", "--is-ancestor", old, incoming]),
-        "无法确认变更来自本次快进",
+        tr!(RECOVERY_FAILED_VERIFY_WHICH_CHANGES_CAME_FAST_FORWARD),
     )?;
     // A rejected ref transaction can leave the checkout at the incoming tree.
     // Only invert this transition if both comparisons show the original edits.
     if LocalChanges::read(state, incoming)? != *before {
-        return Err("暂存区或工作区含无法归于本次快进的变化".into());
+        return Err(tr!(RECOVERY_INDEX_OR_WORKING_TREE_CONTAINS_CHANGES_UNRELATED).into());
     }
     state.verify()?;
     let mut rollback = state.command();
@@ -88,11 +95,11 @@ fn recover(
             incoming,
             old,
         ]),
-        "无法安全恢复快进前的暂存区和工作区",
+        tr!(RECOVERY_FAILED_SAFELY_RESTORE_INDEX_WORKING_TREE_THEIR),
     )?;
     state.verify()?;
     if LocalChanges::read(state, old)? != *before {
-        return Err("回退后的本地状态仍有变化".into());
+        return Err(tr!(RECOVERY_LOCAL_CHANGES_REMAIN_AFTER_ROLLBACK).into());
     }
     Ok(true)
 }
@@ -100,29 +107,34 @@ fn recover(
 fn describe_unrestored(state: &WorktreeState, old: &str, before: &LocalChanges) -> String {
     let current = match state.reread() {
         Ok(current) => current,
-        Err(reason) => return format!("无法核对实际 HEAD、暂存区和工作区（{reason}）"),
+        Err(reason) => {
+            return tr_format!(RecoveryFailedVerifyHeadIndexWorkingTree, reason);
+        }
     };
     let branch = current
         .branch_ref
         .as_deref()
-        .unwrap_or_else(|| OsStr::new("分离 HEAD"));
-    let oid = current.head_oid.as_deref().unwrap_or("无提交");
-    let head = format!("实际 HEAD {oid}（{}）", branch.to_string_lossy());
+        .unwrap_or_else(|| OsStr::new(tr!(COMMON_DETACHED_HEAD)));
+    let oid = current
+        .head_oid
+        .as_deref()
+        .unwrap_or(tr!(RECOVERY_NO_COMMITS));
+    let head = tr_format!(RecoveryActualHead, oid, branch = branch.to_string_lossy());
     match LocalChanges::read(&current, old) {
         Ok(after) => {
             let index = if after.index == before.index {
-                "暂存区未变化"
+                tr!(RECOVERY_INDEX_UNCHANGED)
             } else {
-                "暂存区已变化"
+                tr!(RECOVERY_INDEX_CHANGED)
             };
             let worktree = if after.worktree == before.worktree {
-                "已跟踪文件未变化"
+                tr!(RECOVERY_TRACKED_FILES_UNCHANGED)
             } else {
-                "已跟踪文件已变化"
+                tr!(RECOVERY_TRACKED_FILES_CHANGED)
             };
-            format!("{head}，{index}，{worktree}")
+            tr_format!(RecoveryHeadIndexWorktree, head, index, worktree)
         }
-        Err(reason) => format!("{head}，无法核对暂存区和工作区（{reason}）"),
+        Err(reason) => tr_format!(RecoveryFailedVerifyIndexWorkingTree, head, reason),
     }
 }
 
@@ -163,7 +175,7 @@ fn fingerprint(command: &mut Command) -> Result<(u64, u64), String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .git_spawn()
-        .map_err(|error| format!("无法核对本地变更（{error}）"))?;
+        .map_err(|error| tr_format!(RecoveryFailedVerifyLocalChanges, error))?;
     let mut stdout = child.stdout.take().expect("piped Git output");
     let (signature, output) = std::thread::scope(|scope| {
         let reader = scope.spawn(move || -> std::io::Result<_> {
@@ -183,9 +195,12 @@ fn fingerprint(command: &mut Command) -> Result<(u64, u64), String> {
         let output = child.wait_with_output();
         (reader.join().expect("Git diff reader"), output)
     });
-    let output = output.map_err(|error| format!("无法核对本地变更（{error}）"))?;
+    let output = output.map_err(|error| tr_format!(RecoveryFailedVerifyLocalChanges, error))?;
     if !output.status.success() {
-        return Err(failure("无法核对本地变更", &output));
+        return Err(failure(
+            tr!(RECOVERY_FAILED_VERIFY_LOCAL_CHANGES_RECOVERY),
+            &output,
+        ));
     }
-    signature.map_err(|error| format!("无法核对本地变更（{error}）"))
+    signature.map_err(|error| tr_format!(RecoveryFailedVerifyLocalChanges, error))
 }

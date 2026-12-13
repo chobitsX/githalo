@@ -3,6 +3,8 @@
 //! - 所有路径识别与映射均为纯内存词法操作，零磁盘 I/O、零子进程，对非 WSL 仓库热路径零开销。
 //! - 逻辑本身与宿主机操作系统解耦，可在 macOS / Linux / Windows 上运行完整单元测试。
 
+use crate::tr;
+use crate::tr_format;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -136,6 +138,7 @@ const BASE_WSLENV_VARS: &[&str] = &[
     "GITHALO_ORIGINAL_HOOKS",
     "GITHALO_HOOK_FAILURE",
     "GITHALO_COMMIT_REF",
+    "GITHALO_COMMIT_REJECT",
     "GITHALO_COMMIT_BRANCH",
     "GITHALO_COMMIT_OLD",
     "GITHALO_COMMIT_PARENT",
@@ -221,17 +224,11 @@ pub fn resolve_wsl_git_program(distro: &str, raw: &str) -> Result<Option<String>
 
     if let Some(wsl) = parse_wsl_path_str(trimmed) {
         if !wsl.distro.eq_ignore_ascii_case(distro) {
-            return Err(if crate::i18n::is_zh() {
-                format!(
-                    "所选 Git 位于另一个 WSL 发行版（{}），与当前仓库所属发行版（{}）不一致",
-                    wsl.distro, distro
-                )
-            } else {
-                format!(
-                    "Selected Git belongs to a different WSL distribution ({}) than this repository ({})",
-                    wsl.distro, distro
-                )
-            });
+            return Err(tr_format!(
+                WslSelectedGitBelongsDifferentWslDistributionThanRepository,
+                distro = wsl.distro,
+                distro_other = distro
+            ));
         }
         return Ok(Some(wsl.linux_path));
     }
@@ -241,15 +238,10 @@ pub fn resolve_wsl_git_program(distro: &str, raw: &str) -> Result<Option<String>
     }
 
     if is_windows_drive_or_exe(trimmed) {
-        return Err(if crate::i18n::is_zh() {
-            format!(
-                "WSL2（{distro}）仓库不能使用 Windows 版 Git，请填写发行版内的 Linux 路径（如 /usr/bin/git）或留空以自动使用默认 git"
-            )
-        } else {
-            format!(
-                "WSL2 ({distro}) repositories cannot use a Windows Git binary. Enter a Linux path inside the distribution (e.g. /usr/bin/git) or leave empty to use the default git"
-            )
-        });
+        return Err(tr_format!(
+            WslWsl2RepositoriesCannotUseWindowsGitBinary,
+            distro
+        ));
     }
 
     // 允许用户填写发行版内的命令名或相对路径（例如 `git`、`~/bin/git`）
@@ -546,10 +538,7 @@ fn wsl_exec_command(distro: &str, program: &str) -> Command {
 /// Query Linux only when the Windows share cannot provide a file ID.
 #[cfg(windows)]
 pub(crate) fn directory_identity(path: &WslPath) -> Result<(u64, u64), String> {
-    let error = crate::i18n::tr(
-        "无法辨识 WSL Git 目录",
-        "Cannot identify the WSL Git directory",
-    );
+    let error = tr!(WSL_CANNOT_IDENTIFY_WSL_GIT_DIRECTORY);
     let output = crate::git::checked(
         wsl_exec_command(&path.distro, "stat")
             .args(["-L", "-c", "%d %i", "--", &path.linux_path])
@@ -575,21 +564,14 @@ pub(crate) fn worktree_destination(root: &Path, destination: PathBuf) -> Result<
         (Some(source), Some(target)) if source.distro.eq_ignore_ascii_case(&target.distro) => {
             Ok(source.to_windows_unc(&target.linux_path))
         }
-        _ => Err(crate::i18n::tr(
-            "关联工作树应位于与源仓库相同的 Git 执行环境",
-            "The linked worktree must use the same Git environment as its source repository",
-        )
-        .into()),
+        _ => Err(tr!(WSL_LINKED_WORKTREE_MUST_USE_SAME_GIT_ENVIRONMENT).into()),
     }
 }
 
 /// Express a Windows mount in the same distribution used to run Git.
 #[cfg(windows)]
 fn mounted_path(context: &WslPath, windows_path: &Path) -> Result<PathBuf, String> {
-    let error = crate::i18n::tr(
-        "无法在 WSL 中访问目标路径",
-        "Cannot access the destination path in WSL",
-    );
+    let error = tr!(WSL_CANNOT_ACCESS_DESTINATION_PATH_WSL);
     let output = crate::git::checked(
         wsl_exec_command(&context.distro, "wslpath")
             .args(["-a", "-u"])
@@ -633,15 +615,15 @@ pub fn chmod_executable_if_wsl(paths: &[PathBuf]) -> Result<(), String> {
     cmd.arg("0700").args(&linux_paths).stdin(Stdio::null());
     let mut output = cmd
         .output()
-        .map_err(|err| format!("无法在 WSL2 中设置脚本执行权限（{err}）"))?;
+        .map_err(|err| tr_format!(WslFailedSetScriptPermissionsWsl2, err))?;
     normalize_failure_output(&mut output);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
         return Err(if detail.is_empty() {
-            "无法在 WSL2 中设置脚本执行权限".into()
+            tr!(WSL_FAILED_SET_SCRIPT_PERMISSIONS_WSL2_WSL).into()
         } else {
-            format!("无法在 WSL2 中设置脚本执行权限（{detail}）")
+            tr_format!(WslFailedSetScriptPermissionsWsl2Detail, detail)
         });
     }
     Ok(())

@@ -47,6 +47,9 @@ mod toolbar;
 mod updater_ui;
 mod worktrees;
 
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -61,8 +64,8 @@ use githalo::code_style::{
 };
 use githalo::i18n::{
     self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode,
-    CommitDetailsPosition, CommitTimeFormat, LanguagePreference, MarkdownViewMode, is_zh,
-    normalize_commit_details_bottom_height, normalize_ui_scale, tr,
+    CommitDetailsPosition, CommitTimeFormat, LanguagePreference, MarkdownViewMode,
+    normalize_commit_details_bottom_height, normalize_ui_scale,
 };
 use githalo::project_files;
 use githalo::theme::{self as app_theme, ThemeMode, ThemePreference};
@@ -494,16 +497,15 @@ impl DesktopView {
             interval: prefs.auto_fetch_interval,
             scope: prefs.auto_fetch_scope,
         }));
-        let search = cx.new(|cx| {
-            TextField::search(tr("搜索提交说明、哈希…", "Search commits or hashes…"), cx)
-        });
+        let search =
+            cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
             view.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
             cx.notify();
         })
         .detach();
         let repo_filter =
-            cx.new(|cx| TextField::search(tr("搜索仓库或子仓…", "Filter repositories…"), cx));
+            cx.new(|cx| TextField::search(msg::WINDOW_FILTER_REPOSITORIES_ACTION, cx));
         cx.subscribe(&repo_filter, |view, _, _: &text_field::Changed, cx| {
             view.set_hovered_hint(None, cx);
             cx.notify();
@@ -1311,7 +1313,7 @@ impl DesktopView {
                     .id((id, 0usize))
                     .role(Role::Button)
                     .aria_selected(split)
-                    .aria_label(tr("左右对比", "Side by side"))
+                    .aria_label(tr!(WINDOW_SIDE_SIDE))
                     .tab_index(0)
                     .h(rems(1.375))
                     .px(px(8.))
@@ -1327,7 +1329,7 @@ impl DesktopView {
                     .text_color(rgb(if split { theme().text } else { theme().subtle }))
                     .when(split, |s| s.font_weight(FontWeight::MEDIUM))
                     .hover(|s| s.text_color(rgb(theme().text)))
-                    .child(tr("左右对比", "Split"))
+                    .child(tr!(WINDOW_SPLIT))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.set_diff_side_by_side(true, cx);
                     })),
@@ -1337,7 +1339,7 @@ impl DesktopView {
                     .id((id, 1usize))
                     .role(Role::Button)
                     .aria_selected(!split)
-                    .aria_label(tr("统一视图", "Unified diff"))
+                    .aria_label(tr!(WINDOW_UNIFIED_DIFF))
                     .tab_index(0)
                     .h(rems(1.375))
                     .px(px(8.))
@@ -1353,7 +1355,7 @@ impl DesktopView {
                     .text_color(rgb(if !split { theme().text } else { theme().subtle }))
                     .when(!split, |s| s.font_weight(FontWeight::MEDIUM))
                     .hover(|s| s.text_color(rgb(theme().text)))
-                    .child(tr("统一视图", "Unified"))
+                    .child(tr!(COMMON_UNIFIED))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.set_diff_side_by_side(false, cx);
                     })),
@@ -1387,7 +1389,7 @@ impl DesktopView {
             .id((id, 0usize))
             .role(Role::Button)
             .aria_selected(full_context && enabled)
-            .aria_label(tr("完整代码", "Full File"))
+            .aria_label(tr!(WINDOW_FULL_FILE))
             .tab_index(0)
             .h(rems(1.375))
             .px(px(8.))
@@ -1410,11 +1412,7 @@ impl DesktopView {
             })
             .when(enabled, |btn| {
                 btn.tooltip(tooltip(
-                    tr(
-                        "展示文件完整源码与上下文",
-                        "Show full file contents with complete context",
-                    )
-                    .to_owned(),
+                    tr!(WINDOW_SHOW_FULL_FILE_CONTENTS_COMPLETE_CONTEXT).to_owned(),
                 ))
                 .hover(move |s| s.text_color(rgb(t.text)))
                 .on_click(cx.listener(move |view, _, _, cx| {
@@ -1424,12 +1422,12 @@ impl DesktopView {
             .when(!enabled, |btn| {
                 btn.when_some(disabled_tip, |b, tip| b.tooltip(tooltip(tip.to_owned())))
             })
-            .child(tr("完整代码", "Full File"));
+            .child(tr!(WINDOW_FULL_FILE));
         let changes_btn = div()
             .id((id, 1usize))
             .role(Role::Button)
             .aria_selected(!full_context || !enabled)
-            .aria_label(tr("仅看差异", "Changes Only"))
+            .aria_label(tr!(WINDOW_CHANGES_ONLY))
             .tab_index(0)
             .h(rems(1.375))
             .px(px(8.))
@@ -1452,18 +1450,14 @@ impl DesktopView {
             })
             .when(enabled, |btn| {
                 btn.tooltip(tooltip(
-                    tr(
-                        "仅展示差异代码块及附近 3 行上下文",
-                        "Show only changed hunks with compact 3-line context",
-                    )
-                    .to_owned(),
+                    tr!(WINDOW_SHOW_ONLY_CHANGED_HUNKS_COMPACT_3_LINE_CONTEXT).to_owned(),
                 ))
                 .hover(move |s| s.text_color(rgb(t.text)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     on_changes(view, false, cx);
                 }))
             })
-            .child(tr("仅看差异", "Changes"));
+            .child(tr!(WINDOW_CHANGES));
         group = group.child(full_btn).child(changes_btn);
         group
     }
@@ -1494,7 +1488,7 @@ impl DesktopView {
                     .id((id, 0usize))
                     .role(Role::Button)
                     .aria_selected(ignore_on)
-                    .aria_label(tr("忽略空白变更", "Ignore Whitespace Changes"))
+                    .aria_label(tr!(WINDOW_IGNORE_WHITESPACE_CHANGES))
                     .tab_index(0)
                     .h(rems(1.375))
                     .px(px(7.))
@@ -1506,14 +1500,11 @@ impl DesktopView {
                     .text_color(rgb(if ignore_on { t.brand_text } else { t.subtle }))
                     .when(ignore_on, |s| s.font_weight(FontWeight::MEDIUM))
                     .tooltip(tooltip(
-                        tr(
-                            "忽略空格、制表符与缩进变化（--ignore-all-space）",
-                            "Ignore all whitespace and indentation changes (--ignore-all-space)",
-                        )
-                        .to_owned(),
+                        tr!(WINDOW_IGNORE_ALL_WHITESPACE_INDENTATION_CHANGES_IGNORE_ALL_SPACE)
+                            .to_owned(),
                     ))
                     .hover(move |s| s.text_color(rgb(t.text)))
-                    .child(tr("忽略空白", "Ignore WS"))
+                    .child(tr!(WINDOW_IGNORE_WS))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.set_diff_ignore_whitespace(!view.diff_ignore_whitespace, cx);
                     })),
@@ -1525,7 +1516,7 @@ impl DesktopView {
                 .id((id, 1usize))
                 .role(Role::Button)
                 .aria_selected(show_on)
-                .aria_label(tr("显示空白字符", "Show Whitespace Characters"))
+                .aria_label(tr!(COMMON_SHOW_WHITESPACE_CHARACTERS))
                 .tab_index(0)
                 .h(rems(1.375))
                 .px(px(7.))
@@ -1537,14 +1528,10 @@ impl DesktopView {
                 .text_color(rgb(if show_on { t.brand_text } else { t.subtle }))
                 .when(show_on, |s| s.font_weight(FontWeight::MEDIUM))
                 .tooltip(tooltip(
-                    tr(
-                        "可视化显示空格（·）、制表符（→）与行尾空白",
-                        "Visualize spaces (·), tabs (→), and trailing whitespace",
-                    )
-                    .to_owned(),
+                    tr!(WINDOW_VISUALIZE_SPACES_TABS_TRAILING_WHITESPACE).to_owned(),
                 ))
                 .hover(move |s| s.text_color(rgb(t.text)))
-                .child(tr("空白符", "WS"))
+                .child(tr!(WINDOW_WS))
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.set_diff_show_whitespace(!view.diff_show_whitespace, cx);
                 })),
@@ -1557,7 +1544,7 @@ impl DesktopView {
                 "diff-ignore-ws",
                 checked_option(
                     self.diff_ignore_whitespace,
-                    tr("忽略空白变更", "Ignore whitespace changes"),
+                    tr!(WINDOW_IGNORE_WHITESPACE_CHANGES_WINDOW),
                 ),
                 None,
                 cx,
@@ -1568,10 +1555,7 @@ impl DesktopView {
             ),
             overlay::menu_item(
                 "diff-show-ws",
-                checked_option(
-                    self.diff_show_whitespace,
-                    tr("显示空白字符", "Show whitespace"),
-                ),
+                checked_option(self.diff_show_whitespace, tr!(WINDOW_SHOW_WHITESPACE)),
                 None,
                 cx,
                 |view, _, window, cx| {
@@ -1600,13 +1584,12 @@ impl DesktopView {
                 div()
                     .text_size(px(12.5))
                     .text_color(rgb(theme().muted))
-                    .child(tr(
-                        "此文件仅包含空白字符或缩进变更（已开启「忽略空白」）",
-                        "Only whitespace or indentation changes in this file (Ignore Whitespace is active)",
+                    .child(tr!(
+                        WINDOW_ONLY_WHITESPACE_OR_INDENTATION_CHANGES_FILE_IGNORE
                     )),
             )
             .child(
-                text_button((id, 0usize), tr("显示全部差异", "Show All Changes"), true).on_click(
+                text_button((id, 0usize), tr!(WINDOW_SHOW_ALL_CHANGES), true).on_click(
                     cx.listener(|view, _, _, cx| {
                         view.set_diff_ignore_whitespace(false, cx);
                     }),
@@ -1684,14 +1667,10 @@ impl DesktopView {
         div()
             .id("exit-fullscreen-diff")
             .role(Role::Button)
-            .aria_label(tr("返回", "Back"))
+            .aria_label(tr!(WINDOW_BACK))
             .tab_index(0)
             .tooltip(tooltip(
-                tr(
-                    "返回主界面 · 退出全屏 (Esc)",
-                    "Back to main view · Exit Fullscreen (Esc)",
-                )
-                .to_owned(),
+                tr!(WINDOW_BACK_MAIN_VIEW_EXIT_FULLSCREEN_ESC).to_owned(),
             ))
             .h(px(23.))
             .pl(px(5.))
@@ -1710,7 +1689,7 @@ impl DesktopView {
             .hover(move |s| s.bg(rgb(t.hover)))
             .focus_visible(move |s| s.border_color(rgb(t.brand)))
             .child(icon_sized(Icon::ChevronLeft, t.muted, 13.))
-            .child(tr("返回", "Back"))
+            .child(tr!(WINDOW_BACK))
             .on_click(cx.listener(|view, _, window, cx| {
                 view.exit_fullscreen_diff(window, cx);
             }))
@@ -1923,13 +1902,9 @@ impl DesktopView {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         let line_count = text.split('\n').count();
         self.notice = Some(if line_count > 1 {
-            if is_zh() {
-                format!("已复制 {line_count} 行代码")
-            } else {
-                format!("Copied {line_count} lines")
-            }
+            tr_format!(WindowCopiedLines, line_count)
         } else {
-            tr("已复制选中代码", "Copied selection").to_owned()
+            tr!(WINDOW_COPIED_SELECTION).to_owned()
         });
         cx.notify();
     }
@@ -2086,18 +2061,12 @@ impl DesktopView {
 
     pub(super) fn set_language(&mut self, pref: LanguagePreference, cx: &mut Context<Self>) {
         self.language_pref = pref;
-        i18n::apply_preference(pref);
+        let previous = i18n::current_locale();
+        if i18n::apply_preference(pref) != previous {
+            self.notice = None;
+            self.workspace.on_language_changed();
+        }
         self.save_preferences();
-        self.search.update(cx, |field, cx| {
-            field.set_placeholder(tr("搜索提交说明、哈希…", "Search commits or hashes…"), cx);
-        });
-        self.repo_filter.update(cx, |field, cx| {
-            field.set_placeholder(tr("搜索仓库或子仓…", "Filter repositories…"), cx);
-        });
-        self.branches_ui.refresh_placeholder(cx);
-        self.file_viewer_ui.refresh_placeholders(cx);
-        self.refresh_daily_placeholders(cx);
-        self.worktrees_ui.refresh_placeholder(cx);
         self.refresh_app_menus(cx);
         cx.notify();
     }
@@ -2543,7 +2512,7 @@ impl DesktopView {
                         view.notice = Some(err.clone());
                         view.open_confirmation(
                             Dialog::ErrorDetail {
-                                title: tr("保存文件失败", "Failed to Save File").to_owned(),
+                                title: tr!(WINDOW_FAILED_SAVE_FILE).to_owned(),
                                 content: err,
                             },
                             window,
@@ -2565,51 +2534,25 @@ impl DesktopView {
         };
         let count = dirty_paths.len().max(1);
         let desc = match action {
-            PendingDirtyAction::CloseFile(_) => tr(
-                "当前文件有尚未保存的修改。关闭标签页前，是否保存更改？",
-                "This file has unsaved changes. Save before closing the tab?",
-            )
-            .to_owned(),
-            PendingDirtyAction::ReloadFile(_) => tr(
-                "当前文件有尚未保存的修改。从磁盘重新加载将覆盖编辑器内容，是否先保存或直接放弃？",
-                "This file has unsaved changes. Reloading from disk will overwrite your edits.",
-            )
-            .to_owned(),
+            PendingDirtyAction::CloseFile(_) => {
+                tr!(WINDOW_FILE_HAS_UNSAVED_CHANGES_SAVE_BEFORE_CLOSING_TAB).to_owned()
+            }
+            PendingDirtyAction::ReloadFile(_) => {
+                tr!(WINDOW_FILE_HAS_UNSAVED_CHANGES_RELOADING_DISK_WILL).to_owned()
+            }
             PendingDirtyAction::SwitchRepo { .. }
             | PendingDirtyAction::SwitchLinkedWorktree { .. }
             | PendingDirtyAction::SyncWorktree { .. } => {
-                if i18n::is_zh() {
-                    format!(
-                        "当前仓库有 {count} 个文件包含未保存的修改。切换工作树前，是否先全部保存？"
-                    )
-                } else {
-                    format!(
-                        "{count} file(s) in the current worktree have unsaved changes. Save before switching?"
-                    )
-                }
+                tr_format!(WindowUnsavedSwitch, count)
             }
             PendingDirtyAction::CloseWindow => {
-                if i18n::is_zh() {
-                    format!("有 {count} 个文件包含未保存的修改。关闭窗口前，是否先全部保存？")
-                } else {
-                    format!("{count} file(s) have unsaved changes. Save before closing the window?")
-                }
+                tr_format!(WindowUnsavedClose, count)
             }
             PendingDirtyAction::QuitApp => {
-                if i18n::is_zh() {
-                    format!("有 {count} 个文件包含未保存的修改。退出应用前，是否先全部保存？")
-                } else {
-                    format!("{count} file(s) have unsaved changes. Save before quitting GitHalo?")
-                }
+                tr_format!(WindowUnsavedQuit, count)
             }
             PendingDirtyAction::RestartUpdate => {
-                if i18n::is_zh() {
-                    format!("有 {count} 个文件包含未保存的修改。重启并应用更新前，是否先全部保存？")
-                } else {
-                    format!(
-                        "{count} file(s) have unsaved changes. Save before restarting to apply the update?"
-                    )
-                }
+                tr_format!(WindowUnsavedRestart, count)
             }
         };
         let is_reload = matches!(action, PendingDirtyAction::ReloadFile(_));
@@ -2626,7 +2569,7 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(dialog_heading(tr("未保存的更改", "Unsaved Changes")))
+            .child(dialog_heading(tr!(COMMON_UNSAVED_CHANGES)))
             .child(
                 div()
                     .text_size(px(12.5))
@@ -2651,13 +2594,11 @@ impl DesktopView {
                         .text_color(rgb(theme().muted))
                         .children(listed.into_iter().map(elide))
                         .when(extra > 0, |box_div| {
-                            box_div.child(div().text_color(rgb(theme().subtle)).child(
-                                if i18n::is_zh() {
-                                    format!("… 以及另外 {extra} 个文件")
-                                } else {
-                                    format!("… and {extra} more file(s)")
-                                },
-                            ))
+                            box_div.child(
+                                div()
+                                    .text_color(rgb(theme().subtle))
+                                    .child(tr_format!(WindowMoreFile, extra)),
+                            )
                         }),
                 )
             })
@@ -2668,7 +2609,7 @@ impl DesktopView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        text_button("unsaved-cancel", tr("取消", "Cancel"), false).on_click(
+                        text_button("unsaved-cancel", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
@@ -2676,9 +2617,9 @@ impl DesktopView {
                         danger_button(
                             "unsaved-discard",
                             if is_reload {
-                                tr("放弃更改并重载", "Discard & Reload")
+                                tr!(WINDOW_DISCARD_RELOAD)
                             } else {
-                                tr("放弃更改并继续", "Discard & Continue")
+                                tr!(WINDOW_DISCARD_CONTINUE)
                             },
                             true,
                         )
@@ -2698,9 +2639,9 @@ impl DesktopView {
                             text_button(
                                 "unsaved-save-continue",
                                 if count > 1 {
-                                    tr("全部保存并继续", "Save All & Continue")
+                                    tr!(WINDOW_SAVE_ALL_CONTINUE)
                                 } else {
-                                    tr("保存并继续", "Save & Continue")
+                                    tr!(WINDOW_SAVE_CONTINUE)
                                 },
                                 true,
                             )
@@ -2754,16 +2695,16 @@ impl DesktopView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        text_button("error-detail-copy", tr("复制详情", "Copy Details"), false)
-                            .on_click(cx.listener(move |view, _, _, cx| {
+                        text_button("error-detail-copy", tr!(WINDOW_COPY_DETAILS), false).on_click(
+                            cx.listener(move |view, _, _, cx| {
                                 cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                                view.notice =
-                                    Some(tr("已复制到剪贴板", "Copied to clipboard").to_owned());
+                                view.notice = Some(tr!(WINDOW_COPIED_CLIPBOARD).to_owned());
                                 cx.notify();
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        text_button("error-detail-close", tr("关闭", "Close"), true).on_click(
+                        text_button("error-detail-close", tr!(COMMON_CLOSE), true).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     ),
@@ -2814,9 +2755,7 @@ impl DesktopView {
             .active_linked
             .as_ref()
             .filter(|w| Some(w.owner_id) == self.workspace.selected);
-        let title = selected.map_or(tr("选择仓库", "Select Repository"), |repo| {
-            repo.name.as_str()
-        });
+        let title = selected.map_or(tr!(WINDOW_SELECT_REPOSITORY), |repo| repo.name.as_str());
         let has_nested = selected.is_some_and(|repo| {
             self.workspace
                 .nested
@@ -2830,10 +2769,7 @@ impl DesktopView {
             div()
                 .id("current-branch")
                 .role(Role::Button)
-                .aria_label(format!(
-                    "{} {current}",
-                    tr("本地分支，当前", "Local branch:")
-                ))
+                .aria_label(format!("{} {current}", tr!(WINDOW_LOCAL_BRANCH)))
                 .aria_expanded(matches!(
                     self.overlay,
                     Some(Overlay::Menu {
@@ -2904,21 +2840,19 @@ impl DesktopView {
 
             let pull_label: String = if pulling {
                 match active_write.and_then(|w| w.percent) {
-                    Some(p) if i18n::is_zh() => format!("拉取 {p}%"),
-                    Some(p) => format!("Pull {p}%"),
-                    None => tr("拉取中…", "Pulling…").to_owned(),
+                    Some(p) => tr_format!(CommonPullP, p),
+                    None => tr!(COMMON_PULLING_ACTION).to_owned(),
                 }
             } else {
-                tr("拉取", "Pull").to_owned()
+                tr!(COMMON_PULL).to_owned()
             };
             let push_label: String = if pushing {
                 match active_write.and_then(|w| w.percent) {
-                    Some(p) if i18n::is_zh() => format!("推送 {p}%"),
-                    Some(p) => format!("Push {p}%"),
-                    None => tr("推送中…", "Pushing…").to_owned(),
+                    Some(p) => tr_format!(CommonPushP, p),
+                    None => tr!(COMMON_PUSHING_ACTION).to_owned(),
                 }
             } else {
-                tr("推送", "Push").to_owned()
+                tr!(COMMON_PUSH).to_owned()
             };
 
             let pull_tip = format_remote_action_tip(
@@ -3036,15 +2970,11 @@ impl DesktopView {
                         "refresh-current",
                         Icon::Refresh,
                         if fetching {
-                            tr("获取中…", "Fetching…").to_owned()
+                            tr!(COMMON_FETCHING_ACTION).to_owned()
                         } else {
-                            tr("获取", "Fetch").to_owned()
+                            tr!(WINDOW_FETCH).to_owned()
                         },
-                        tr(
-                            concat!("获取远端更新 (", primary_key!(shift), "T)"),
-                            concat!("Fetch Remote Updates (", primary_key!(shift), "T)"),
-                        )
-                        .to_owned(),
+                        tr!(WINDOW_FETCH_REMOTE_UPDATES_T).to_owned(),
                         !fetching,
                         fetching.then_some(theme().brand_bg),
                         fetching.then_some(theme().brand_text),
@@ -3132,7 +3062,7 @@ impl DesktopView {
                             .id("worktree-picker")
                             .role(Role::Button)
                             .aria_expanded(repo_picker_open)
-                            .aria_label(format!("{} {title}", tr("选择仓库，当前", "Repository:")))
+                            .aria_label(format!("{} {title}", tr!(WINDOW_REPOSITORY)))
                             .tab_index(0)
                             .flex()
                             .items_center()
@@ -3205,7 +3135,7 @@ impl DesktopView {
                             icon_button(
                                 "exit-linked-wt",
                                 Icon::Close,
-                                tr("回到主工作树", "Return to main repository"),
+                                tr!(WINDOW_RETURN_MAIN_REPOSITORY),
                             )
                             .size(px(16.))
                             .on_click(cx.listener(
@@ -3227,10 +3157,7 @@ impl DesktopView {
                     .relative()
                     .when(self.has_update_notice(), |button| {
                         button
-                            .aria_description(tr(
-                                "菜单中有软件更新",
-                                "Software update in More Actions",
-                            ))
+                            .aria_description(tr!(WINDOW_SOFTWARE_UPDATE_MORE_ACTIONS))
                             .child(
                                 div()
                                     .absolute()
@@ -3270,12 +3197,13 @@ impl DesktopView {
                     .text_size(rems(1.75))
                     .line_height(rems(2.2))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("打开你的第一个仓库", "Open your first repository")),
+                    .child(tr!(WINDOW_OPEN_FIRST_REPOSITORY)),
             )
-            .child(div().text_color(rgb(theme().muted)).child(tr(
-                "将本地仓库文件夹拖到窗口，或选择一种方式开始。",
-                "Drop a local repository folder here, or choose how to get started.",
-            )))
+            .child(
+                div()
+                    .text_color(rgb(theme().muted))
+                    .child(tr!(WINDOW_DROP_LOCAL_REPOSITORY_FOLDER_HERE_OR_CHOOSE)),
+            )
             .child(
                 div()
                     .mt(px(4.))
@@ -3285,7 +3213,7 @@ impl DesktopView {
                         icon_text_button(
                             "welcome-add",
                             Icon::Folder,
-                            tr("添加本地仓库…", "Add local repository…"),
+                            tr!(WINDOW_ADD_LOCAL_REPOSITORY_ACTION),
                             true,
                             true,
                         )
@@ -3298,7 +3226,7 @@ impl DesktopView {
                         icon_text_button(
                             "welcome-clone",
                             Icon::Download,
-                            tr("克隆仓库…", "Clone repository…"),
+                            tr!(WINDOW_CLONE_REPOSITORY_ACTION),
                             false,
                             true,
                         )
@@ -3310,7 +3238,7 @@ impl DesktopView {
                 div()
                     .id("welcome-init")
                     .role(Role::Button)
-                    .aria_label(tr("初始化新仓库", "Initialize repository"))
+                    .aria_label(tr!(WINDOW_INITIALIZE_REPOSITORY))
                     .tab_index(0)
                     .px(px(8.))
                     .py(px(4.))
@@ -3318,7 +3246,7 @@ impl DesktopView {
                     .rounded(px(4.))
                     .hover(|b| b.bg(rgb(theme().brand_bg)))
                     .focus_visible(|b| b.bg(rgb(theme().brand_bg)))
-                    .child(tr("初始化新仓库…", "Initialize a new repository…"))
+                    .child(tr!(WINDOW_INITIALIZE_NEW_REPOSITORY_ACTION))
                     .on_click(cx.listener(|v, _, w, cx| v.open_init_dialog(None, w, cx))),
             )
     }
@@ -3413,20 +3341,14 @@ impl DesktopView {
                 "repo-tool",
                 Panel::Repositories,
                 Icon::Repositories,
-                tr(
-                    concat!("仓库与版本控制 (", primary_key!(), "1)"),
-                    concat!("Repositories & Git (", primary_key!(), "1)"),
-                ),
+                tr!(WINDOW_REPOSITORIES_GIT_1),
                 repo_dot_color,
             ))
             .child(button(
                 "project-tool",
                 Panel::ProjectFiles,
                 Icon::Folder,
-                tr(
-                    concat!("项目文件与代码编辑器 (", primary_key!(), "2)"),
-                    concat!("Project Files & Editor (", primary_key!(), "2)"),
-                ),
+                tr!(WINDOW_PROJECT_FILES_EDITOR_2),
                 None,
             ))
     }
@@ -3490,9 +3412,9 @@ impl DesktopView {
         };
         let detail = active.progress.as_deref().unwrap_or_else(|| {
             if is_pull {
-                tr("正在连接远端并拉取数据…", "Connecting to remote…")
+                tr!(COMMON_CONNECTING_REMOTE_ACTION)
             } else {
-                tr("正在连接远端并推送提交…", "Connecting to remote…")
+                tr!(COMMON_CONNECTING_REMOTE_ACTION_REMOTE)
             }
         });
         let pct = active.percent;
@@ -3570,7 +3492,7 @@ impl DesktopView {
                         .border_color(rgb(border))
                         .text_size(rems(0.68))
                         .text_color(rgb(accent))
-                        .child(tr("进行中…", "In progress…"))
+                        .child(tr!(WINDOW_PROGRESS_ACTION))
                         .into_any_element()
                 })
                 .into_any_element(),
@@ -3633,13 +3555,13 @@ impl DesktopView {
                     })))
                     .child(if let Some(active) = active_write {
                         match active.kind {
-                            githalo::workspace::WriteKind::Pull => tr("拉取中", "Pulling"),
-                            githalo::workspace::WriteKind::Push => tr("推送中", "Pushing"),
-                            githalo::workspace::WriteKind::Commit => tr("提交中", "Committing"),
-                            githalo::workspace::WriteKind::Other => tr("运行中", "Busy"),
+                            githalo::workspace::WriteKind::Pull => tr!(WINDOW_PULLING),
+                            githalo::workspace::WriteKind::Push => tr!(WINDOW_PUSHING),
+                            githalo::workspace::WriteKind::Commit => tr!(WINDOW_COMMITTING),
+                            githalo::workspace::WriteKind::Other => tr!(WINDOW_BUSY),
                         }
                     } else {
-                        tr("就绪", "Ready")
+                        tr!(WINDOW_READY)
                     }),
             )
             .child(self.hovered_hint_bar.clone())
@@ -3651,9 +3573,9 @@ impl DesktopView {
                     .take(180)
                     .collect();
                 let detail_title = if is_error {
-                    tr("错误详情", "Error Details").to_owned()
+                    tr!(WINDOW_ERROR_DETAILS).to_owned()
                 } else {
-                    tr("状态消息详情", "Message Details").to_owned()
+                    tr!(WINDOW_MESSAGE_DETAILS).to_owned()
                 };
                 div()
                     .min_w_0()
@@ -3671,11 +3593,7 @@ impl DesktopView {
                             .flex_1()
                             .cursor_pointer()
                             .hover(|s| s.underline())
-                            .tooltip(tooltip(if i18n::is_zh() {
-                                format!("{first_line}\n点击查看详情并复制")
-                            } else {
-                                format!("{first_line}\nClick to view and copy details")
-                            }))
+                            .tooltip(tooltip(tr_format!(WindowFirstLine, first_line)))
                             .on_click(cx.listener(move |view, _, window, cx| {
                                 view.open_confirmation(
                                     Dialog::ErrorDetail {
@@ -3690,7 +3608,7 @@ impl DesktopView {
                     )
                     .when(dismissible, |bar| {
                         bar.child(
-                            icon_button("clear-message", Icon::Close, tr("关闭消息", "Dismiss"))
+                            icon_button("clear-message", Icon::Close, tr!(WINDOW_DISMISS))
                                 .size(px(18.))
                                 .on_click(cx.listener(|view, _, _, cx| {
                                     view.notice = None;
@@ -4068,50 +3986,31 @@ fn format_remote_action_tip(
             None => write.label.clone(),
         };
     }
-    let zh = i18n::is_zh();
     let branch_suffix = active_branch
         .filter(|b| !b.is_empty() && *b != "—")
         .map(|b| format!(" {b}"))
         .unwrap_or_default();
-    let (base_zh, base_en, shortcut, count_zh, count_en, synced_zh, synced_en) = match op {
+    let (base, shortcut, count_label, synced) = match op {
         RemoteOperation::Pull => (
-            "拉取当前分支",
-            "Pull Current Branch",
+            tr!(WINDOW_PULL_CURRENT_BRANCH),
             concat!(primary_key!(), "T"),
-            "待拉取",
-            "to pull",
-            "已与上游同步",
-            "Up to date",
+            tr!(WINDOW_PULL),
+            tr!(WINDOW_UP_DATE),
         ),
         RemoteOperation::Push => (
-            "推送当前分支",
-            "Push Current Branch",
+            tr!(WINDOW_PUSH_CURRENT_BRANCH),
             concat!(primary_key!(shift), "K"),
-            "待推送",
-            "to push",
-            "暂无待推送提交",
-            "Nothing to push",
+            tr!(WINDOW_PUSH),
+            tr!(WINDOW_NOTHING_PUSH),
         ),
     };
-    let head = if zh {
-        format!("{base_zh}{branch_suffix} ({shortcut})")
-    } else {
-        format!("{base_en}{branch_suffix} ({shortcut})")
-    };
+    let head = format!("{base}{branch_suffix} ({shortcut})");
     if count > 0 && historical {
-        if zh {
-            format!("{head} · 上次缓存 {count} 个{count_zh}")
-        } else {
-            format!("{head} · {count} {count_en} (cached)")
-        }
+        tr_format!(WindowCached, head, count, count_label)
     } else if count > 0 {
-        if zh {
-            format!("{head} · {count} 个{count_zh}")
-        } else {
-            format!("{head} · {count} {count_en}")
-        }
+        tr_format!(WindowHeadCountCountLabel, head, count, count_label)
     } else if has_sync_counts && !historical {
-        format!("{head} · {}", if zh { synced_zh } else { synced_en })
+        format!("{head} · {synced}")
     } else {
         head
     }

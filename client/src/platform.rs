@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use crate::tr_format;
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::path::Path;
@@ -178,18 +180,6 @@ pub(crate) fn file_id(file: &std::fs::File) -> std::io::Result<(u64, u64)> {
 }
 
 #[cfg(windows)]
-pub(crate) fn ui_language() -> Option<crate::i18n::Locale> {
-    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
-    // The low ten bits of a LANGID identify the language across its regions.
-    let language = unsafe { GetUserDefaultUILanguage() };
-    match language & 0x03ff {
-        0 => None,
-        0x04 => Some(crate::i18n::Locale::ZhCn),
-        _ => Some(crate::i18n::Locale::EnUs),
-    }
-}
-
-#[cfg(windows)]
 pub fn open_file(path: &Path) -> Result<(), String> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
@@ -241,12 +231,10 @@ fn terminal_command(path: &Path) -> Command {
 
 #[cfg(windows)]
 pub fn open_terminal(path: &Path) -> Result<(), String> {
-    terminal_command(path).spawn().map(|_| ()).map_err(|err| {
-        format!(
-            "{} ({err})",
-            crate::i18n::tr("无法打开终端", "Failed to launch terminal")
-        )
-    })
+    terminal_command(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| tr_format!(PlatformFailedLaunchTerminal, err))
 }
 
 pub fn display_path(path: &Path) -> Cow<'_, Path> {
@@ -267,9 +255,7 @@ pub(crate) fn root_error(path: &Path, reason: String) -> String {
                 || reason.contains("File exists")
                 || reason.contains("too big"))
         {
-            return format!(
-                "{reason}。当前 Git 无法将这个长路径用作仓库根目录。请选择更靠近盘符的仓库目录。"
-            );
+            return tr_format!(PlatformGitVersionCannotUseSuchLongRepository, reason);
         }
     }
     let _ = path;

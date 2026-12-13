@@ -1,3 +1,5 @@
+use crate::tr;
+use crate::tr_format;
 use std::sync::{Arc, atomic::Ordering};
 
 use super::{Event, Panel, Workspace, daily::Effect};
@@ -118,7 +120,9 @@ impl Workspace {
                 self.stashes.selected.as_ref() != Some(e) || !snapshot.entries().contains(e)
             })
         {
-            self.daily_error("工作树或 Stash 列表已变化，请重新核对条目");
+            self.daily_error(tr!(
+                WORKSPACE_STASHES_WORKTREE_OR_STASH_LIST_CHANGED_REVIEW_ENTRY_AGAIN
+            ));
             return false;
         }
         true
@@ -212,9 +216,11 @@ impl Workspace {
                 self.write(snapshot.worktree().clone(), move || {
                     let message = match stash::save_stash(&snapshot, &options)? {
                         StashSaveOutcome::Saved { oid } => {
-                            format!("已保存 Stash（{}）", short_oid(&oid))
+                            tr_format!(WorkspaceStashesSavedStash, commit = short_oid(&oid))
                         }
-                        StashSaveOutcome::NoChanges => "没有可保存的改动".into(),
+                        StashSaveOutcome::NoChanges => {
+                            tr!(WORKSPACE_STASHES_NO_CHANGES_STASH).into()
+                        }
                     };
                     Ok(Effect::Changed(message))
                 });
@@ -229,10 +235,14 @@ impl Workspace {
                 }
                 self.write(snapshot.worktree().clone(), move || {
                     let text = match stash::restore_stash(&snapshot, &entry, &mode)? {
-                        StashRestoreOutcome::Applied => "已应用改动，原 Stash 已保留".into(),
-                        StashRestoreOutcome::Popped => "已恢复改动并移除所选 Stash".into(),
+                        StashRestoreOutcome::Applied => {
+                            tr!(WORKSPACE_STASHES_APPLIED_CHANGES_KEPT_ORIGINAL_STASH).into()
+                        }
+                        StashRestoreOutcome::Popped => {
+                            tr!(WORKSPACE_STASHES_RESTORED_CHANGES_REMOVED_SELECTED_STASH).into()
+                        }
                         StashRestoreOutcome::Branched { name } => {
-                            format!("已在分支 {name} 恢复改动")
+                            tr_format!(WorkspaceStashesRestoredChangesBranch, name)
                         }
                     };
                     Ok(Effect::Changed(text))
@@ -244,9 +254,9 @@ impl Workspace {
                 }
                 self.write(snapshot.worktree().clone(), move || {
                     stash::drop_stash(&snapshot, &entry)?;
-                    Ok(Effect::Changed(format!(
-                        "已删除 Stash（{}）",
-                        short_oid(&entry.oid)
+                    Ok(Effect::Changed(tr_format!(
+                        WorkspaceStashesDroppedStash,
+                        commit = short_oid(&entry.oid)
                     )))
                 });
             }

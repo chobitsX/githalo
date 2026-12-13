@@ -1,3 +1,5 @@
+use githalo::i18n::LocalizedText;
+use githalo::tr;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -10,7 +12,6 @@ use gpui::{
 };
 
 use super::components::{Icon, icon, icon_button, theme};
-use githalo::i18n::tr;
 
 actions!(
     text_field,
@@ -152,7 +153,7 @@ const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(450);
 
 pub(super) struct TextField {
     focus: FocusHandle,
-    placeholder: SharedString,
+    placeholder: LocalizedText,
     text: String,
     multiline: bool,
     search: bool,
@@ -189,7 +190,7 @@ struct FieldLine {
 
 impl TextField {
     pub(super) fn new(
-        placeholder: &'static str,
+        placeholder: LocalizedText,
         text: String,
         select_all: bool,
         cx: &mut Context<Self>,
@@ -197,7 +198,7 @@ impl TextField {
         let end = text.len();
         Self {
             focus: cx.focus_handle(),
-            placeholder: placeholder.into(),
+            placeholder,
             text,
             multiline: false,
             search: false,
@@ -217,14 +218,14 @@ impl TextField {
         }
     }
 
-    pub(super) fn multiline(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+    pub(super) fn multiline(placeholder: LocalizedText, cx: &mut Context<Self>) -> Self {
         Self {
             multiline: true,
             ..Self::new(placeholder, String::new(), false, cx)
         }
     }
 
-    pub(super) fn search(placeholder: &'static str, cx: &mut Context<Self>) -> Self {
+    pub(super) fn search(placeholder: LocalizedText, cx: &mut Context<Self>) -> Self {
         Self {
             search: true,
             ..Self::new(placeholder, String::new(), false, cx)
@@ -254,16 +255,6 @@ impl TextField {
 
     pub(super) fn reset(&mut self, cx: &mut Context<Self>) {
         self.set_text(String::new(), cx);
-    }
-
-    pub(super) fn set_placeholder(
-        &mut self,
-        placeholder: impl Into<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        self.placeholder = placeholder.into();
-        self.layout = None;
-        cx.notify();
     }
 
     pub(super) fn set_text(&mut self, value: String, cx: &mut Context<Self>) {
@@ -867,7 +858,7 @@ impl TextField {
     fn layout(&self, bounds: Bounds<Pixels>, focused: bool, window: &Window) -> FieldLayout {
         let style = window.text_style();
         let display = if self.text.is_empty() {
-            self.placeholder.as_ref()
+            self.placeholder.get()
         } else {
             &self.text
         };
@@ -1076,7 +1067,7 @@ impl Render for TextField {
                 "TextField"
             })
             .role(Role::TextInput)
-            .aria_label(self.placeholder.clone())
+            .aria_label(self.placeholder.get())
             .aria_value(self.text.clone())
             .track_focus(&self.focus)
             .tab_index(0)
@@ -1180,7 +1171,7 @@ impl Render for TextField {
                             icon_button(
                                 "clear-search",
                                 Icon::Close,
-                                tr("清除搜索", "Clear search"),
+                                tr!(UI_TEXT_FIELD_CLEAR_SEARCH),
                             )
                             .size(rems(1.15))
                             .on_click(cx.listener(

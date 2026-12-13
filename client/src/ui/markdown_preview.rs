@@ -3,12 +3,13 @@
 //! 解析与代码块高亮全部在后台线程池执行，主线程仅基于虚拟化 `gpui::list`
 //! 与预计算扁平样式区间进行零阻塞渲染。
 
+use githalo::tr;
+use githalo::tr_format;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use githalo::i18n::{is_zh, tr};
 use githalo::markdown::{
     self, CalloutKind, HighlightedCodeLine, MarkdownBlock, MarkdownDocument, RichText, TableAlign,
     TocEntry,
@@ -391,20 +392,39 @@ fn compute_table_column_widths(
     widths
 }
 
-fn callout_palette(kind: CalloutKind) -> (&'static str, &'static str, u32, u32, u32) {
+fn callout_palette(kind: CalloutKind) -> (&'static str, u32, u32, u32) {
     let t = theme();
     match kind {
-        CalloutKind::Note => ("说明", "Note", t.link, t.accent_bg, t.accent_border),
-        CalloutKind::Tip => ("提示", "Tip", t.success, t.success_bg, t.success_border),
+        CalloutKind::Note => (
+            tr!(MARKDOWN_PREVIEW_NOTE),
+            t.link,
+            t.accent_bg,
+            t.accent_border,
+        ),
+        CalloutKind::Tip => (
+            tr!(MARKDOWN_PREVIEW_TIP),
+            t.success,
+            t.success_bg,
+            t.success_border,
+        ),
         CalloutKind::Important => (
-            "重要",
-            "Important",
+            tr!(MARKDOWN_PREVIEW_IMPORTANT),
             t.remote_text,
             t.remote_bg,
             t.remote_border,
         ),
-        CalloutKind::Warning => ("注意", "Warning", t.warning, t.warn_bg, t.warn_border),
-        CalloutKind::Caution => ("警示", "Caution", t.error, t.danger_bg, t.danger_border),
+        CalloutKind::Warning => (
+            tr!(MARKDOWN_PREVIEW_WARNING),
+            t.warning,
+            t.warn_bg,
+            t.warn_border,
+        ),
+        CalloutKind::Caution => (
+            tr!(MARKDOWN_PREVIEW_CAUTION),
+            t.error,
+            t.danger_bg,
+            t.danger_border,
+        ),
     }
 }
 
@@ -484,7 +504,7 @@ fn render_block(
             paragraphs,
         } => {
             if let Some(kind) = callout {
-                let (zh_title, en_title, accent, bg, border) = callout_palette(*kind);
+                let (title, accent, bg, border) = callout_palette(*kind);
                 div()
                     .w_full()
                     .mb(px(12.))
@@ -503,7 +523,7 @@ fn render_block(
                             .text_size(rems(0.80))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(accent))
-                            .child(tr(zh_title, en_title)),
+                            .child(title),
                     )
                     .children(paragraphs.iter().enumerate().map(|(pi, p)| {
                         div()
@@ -603,11 +623,7 @@ fn render_block(
                     .into_any_element()
             };
 
-            let text_color = if *task == Some(true) {
-                t.muted
-            } else {
-                t.text
-            };
+            let text_color = if *task == Some(true) { t.muted } else { t.text };
 
             div()
                 .w_full()
@@ -666,14 +682,7 @@ fn render_block(
             url,
             title,
             link_url,
-        } => render_image_block(
-            block_idx,
-            alt,
-            url,
-            title,
-            link_url.as_deref(),
-            rctx,
-        ),
+        } => render_image_block(block_idx, alt, url, title, link_url.as_deref(), rctx),
 
         MarkdownBlock::ThematicBreak => div()
             .w_full()
@@ -693,17 +702,10 @@ fn render_block(
             .py(px(10.))
             .text_size(rems(0.84))
             .text_color(rgb(t.warning))
-            .child(if is_zh() {
-                format!(
-                    "文档体积较大（{:.1} KiB），已截断超出 512 KiB 部分的预览以保障流畅度；请切换到「源码」查看完整内容。",
-                    *original_bytes as f64 / 1024.0
-                )
-            } else {
-                format!(
-                    "Document is large ({:.1} KiB); preview is capped at 512 KiB for responsiveness. Switch to Source to view full contents.",
-                    *original_bytes as f64 / 1024.0
-                )
-            })
+            .child(tr_format!(
+                MarkdownPreviewDocumentLargeKibPreviewCapped512Kib,
+                size = format_args!("{:.1}", *original_bytes as f64 / 1024.0)
+            ))
             .into_any_element(),
     };
 
@@ -788,9 +790,9 @@ fn render_code_block(
                             }
                         })
                         .child(if copied {
-                            tr("✓ 已复制", "✓ Copied")
+                            tr!(MARKDOWN_PREVIEW_COPIED)
                         } else {
-                            tr("复制", "Copy")
+                            tr!(COMMON_COPY)
                         })
                         .on_click(move |_, _, cx| {
                             let payload = copy_payload.clone();
@@ -927,10 +929,7 @@ fn render_table(
                                             .text_color(rgb(t.text));
                                         align_cell_style(base, align).when_some(cell, |c, rt| {
                                             c.child(render_rich_text(
-                                                (
-                                                    "md-th",
-                                                    block_idx * 1000 + col_ix,
-                                                ),
+                                                ("md-th", block_idx * 1000 + col_ix),
                                                 rt,
                                                 weak.clone(),
                                                 t.text,
@@ -953,10 +952,8 @@ fn render_table(
                                     r.border_t_1().border_color(rgb(t.border))
                                 })
                                 .children((0..cols).map(|col_ix| {
-                                    let align = alignments
-                                        .get(col_ix)
-                                        .copied()
-                                        .unwrap_or(TableAlign::Left);
+                                    let align =
+                                        alignments.get(col_ix).copied().unwrap_or(TableAlign::Left);
                                     let cell = row.get(col_ix);
                                     let base = div()
                                         .flex_grow(1.0)
@@ -974,10 +971,7 @@ fn render_table(
                                         .text_color(rgb(t.text));
                                     align_cell_style(base, align).when_some(cell, |c, rt| {
                                         c.child(render_rich_text(
-                                            (
-                                                "md-td",
-                                                block_idx * 100_000 + row_ix * 64 + col_ix,
-                                            ),
+                                            ("md-td", block_idx * 100_000 + row_ix * 64 + col_ix),
                                             rt,
                                             weak.clone(),
                                             t.text,
@@ -995,11 +989,10 @@ fn render_table(
                                     .bg(rgb(t.md_table_header_bg))
                                     .text_size(px(11.5))
                                     .text_color(rgb(t.subtle))
-                                    .child(if is_zh() {
-                                        format!("已省略其余 {truncated_rows} 行表格数据（切换「源码」可查看全文）")
-                                    } else {
-                                        format!("{truncated_rows} more rows omitted (switch to Source to inspect)")
-                                    }),
+                                    .child(tr_format!(
+                                        MarkdownPreviewMoreRowsOmittedSwitchSourceInspect,
+                                        truncated_rows
+                                    )),
                             )
                         }),
                 ),
@@ -1063,10 +1056,9 @@ fn render_image_block(
                                     .text_size(px(12.))
                                     .text_color(rgb(theme().subtle))
                                     .child(if alt_text.is_empty() {
-                                        tr("无法加载本地图片", "Unable to load local image")
-                                            .to_owned()
+                                        tr!(MARKDOWN_PREVIEW_CANNOT_LOAD_LOCAL_IMAGE).to_owned()
                                     } else {
-                                        format!("[图片: {alt_text}]")
+                                        tr_format!(MarkdownPreviewImage, alt_text)
                                     })
                                     .into_any_element()
                             }),
@@ -1202,18 +1194,14 @@ fn render_toc_panel(
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(rgb(t.muted))
-                                .child(if is_zh() {
-                                    format!("目录 ({})", entries.len())
-                                } else {
-                                    format!("Outline ({})", entries.len())
-                                }),
+                                .child(tr_format!(MarkdownPreviewOutline, count = entries.len())),
                         ),
                 )
                 .child(
                     icon_button(
                         "md-toc-close",
                         Icon::Close,
-                        tr("收起目录大纲", "Hide Outline"),
+                        tr!(MARKDOWN_PREVIEW_HIDE_OUTLINE),
                     )
                     .size(px(20.))
                     .on_click(cx.listener(|_, _, _, cx| {
@@ -1307,9 +1295,9 @@ impl Render for MarkdownPreview {
         let show_toc = self.toc_visible && !doc.toc.is_empty();
 
         let body: AnyElement = if !self.has_loaded_once && self.parsing {
-            empty(tr("正在解析 Markdown 文档…", "Rendering Markdown preview…")).into_any_element()
+            empty(tr!(MARKDOWN_PREVIEW_RENDERING_MARKDOWN_PREVIEW_ACTION)).into_any_element()
         } else if block_count == 0 {
-            empty(tr("空白 Markdown 文档", "Empty Markdown document")).into_any_element()
+            empty(tr!(MARKDOWN_PREVIEW_EMPTY_MARKDOWN_DOCUMENT)).into_any_element()
         } else {
             let list_state = self.list_state.clone();
             let list_doc = doc.clone();

@@ -234,7 +234,7 @@ fn previews_renames_and_binary_files_and_limits_large_diffs() {
     let large = file(&files, StashPart::Untracked, large);
     let large_patch = stash::diff(&fixture.target, &entry, large).unwrap();
     let preview = large_patch
-        .strip_suffix("\n… 差异较大，仅预览前 512 KiB …")
+        .strip_suffix("\n… Large diff. Showing only the first 512 KiB …")
         .unwrap();
     assert_eq!(preview.len(), 512 * 1024);
 }

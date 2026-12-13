@@ -3,8 +3,9 @@
 
 mod ui;
 
-use githalo::i18n::{self, AppPreferences, tr};
+use githalo::i18n::{self, AppPreferences};
 use githalo::theme::{self, ThemePreference};
+use githalo::tr;
 use gpui::{
     AppContext as _, QuitMode, TitlebarOptions, WindowAppearance, WindowBounds, WindowOptions,
     point, px, size,
@@ -62,10 +63,7 @@ fn main() {
             if let Err(error) = cx.open_window(options, |window, cx| {
                 cx.new(|cx| DesktopView::new(window, prefs, startup_proxy, cx))
             }) {
-                let message = format!(
-                    "{}: {error:#}",
-                    tr("无法打开 GitHalo 窗口", "Failed to open GitHalo window")
-                );
+                let message = format!("{}: {error:#}", tr!(MAIN_FAILED_OPEN_GITHALO_WINDOW));
                 #[cfg(windows)]
                 githalo::platform::show_startup_error(&message);
                 eprintln!("{message}");

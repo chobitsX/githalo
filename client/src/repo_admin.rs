@@ -1,5 +1,8 @@
 //! Repository administration: Clone, Init, Remotes configuration, and Git Worktree management.
 
+use crate::i18n::WORKTREE_CHANGED;
+use crate::tr;
+use crate::tr_format;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
@@ -151,17 +154,22 @@ pub fn clone_repository_with_proxy(
 ) -> Result<PathBuf, String> {
     let url = url.trim();
     if url.is_empty() || url.starts_with('-') {
-        return Err("请输入有效的远端仓库地址".into());
+        return Err(tr!(REPO_ENTER_VALID_REMOTE_REPOSITORY_URL).into());
     }
     let destination = crate::platform::filesystem_path(destination);
     let destination = &*destination;
     if destination.exists() {
-        let mut entries = fs::read_dir(destination)
-            .map_err(|e| format!("无法检查目标目录 {}（{e}）", destination.display()))?;
+        let mut entries = fs::read_dir(destination).map_err(|e| {
+            tr_format!(
+                RepoFailedInspectDestinationDirectory,
+                destination = destination.display(),
+                e
+            )
+        })?;
         if entries.next().is_some() {
-            return Err(format!(
-                "目标目录 {} 非空，请选择空目录或新路径",
-                destination.display()
+            return Err(tr_format!(
+                RepoDirectoryNotEmptyChooseEmptyDirectoryOr,
+                destination = destination.display()
             ));
         }
     }
@@ -192,7 +200,7 @@ pub fn clone_repository_with_proxy(
     }
     if let Some(branch) = branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {
-            return Err("无效的分支名称".into());
+            return Err(tr!(REPO_INVALID_BRANCH_NAME).into());
         }
         cmd.args(["--branch", branch]);
     }
@@ -203,7 +211,10 @@ pub fn clone_repository_with_proxy(
     if !output.status.success() {
         return Err(crate::platform::root_error(
             destination,
-            git::redact_urls_in_text(&operation_failure("克隆仓库失败", &output)),
+            git::redact_urls_in_text(&operation_failure(
+                tr!(REPO_FAILED_CLONE_REPOSITORY),
+                &output,
+            )),
         ));
     }
     let root = git::discover(destination)?;
@@ -225,7 +236,7 @@ fn clone_default_remote(command: &mut Command) -> Result<Option<OsString>, Strin
         Some(0) => os_string(output.stdout.strip_suffix(&[0]).unwrap_or(&output.stdout)).map(Some),
         Some(1) if output.stdout.is_empty() => Ok(None),
         _ => Err(git::redact_urls_in_text(&operation_failure(
-            "无法读取克隆的默认远端名称",
+            tr!(REPO_FAILED_READ_DEFAULT_REMOTE_NAME_CLONE),
             &output,
         ))),
     }
@@ -267,7 +278,7 @@ fn restore_clone_remote_name(root: &Path, transport_origin: &OsStr) -> Result<()
         .arg(configured))?;
     if !result.status.success() {
         return Err(git::redact_urls_in_text(&operation_failure(
-            "仓库已克隆，但无法应用配置的远端名称",
+            tr!(REPO_REPOSITORY_CLONED_BUT_CONFIGURED_REMOTE_NAME_COULD),
             &result,
         )));
     }
@@ -279,19 +290,24 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
     let directory = crate::platform::filesystem_path(directory);
     let directory = &*directory;
     if directory.join(".git").exists() {
-        return Err(format!(
-            "目录 {} 已包含 .git，请直接添加为工作树",
-            directory.display()
+        return Err(tr_format!(
+            RepoDirectoryAlreadyContainsGitAddWorktree,
+            directory = directory.display()
         ));
     }
-    fs::create_dir_all(directory)
-        .map_err(|e| format!("无法创建目录 {}（{e}）", directory.display()))?;
+    fs::create_dir_all(directory).map_err(|e| {
+        tr_format!(
+            RepoFailedCreateDirectory,
+            directory = directory.display(),
+            e
+        )
+    })?;
     let mut cmd = bare_git_command(false, Some(directory));
     crate::proxy::apply_proxy_for_path(&mut cmd, Some(directory));
     cmd.args(["init", "--quiet"]);
     if let Some(branch) = initial_branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') {
-            return Err("无效的初始分支名".into());
+            return Err(tr!(REPO_INVALID_INITIAL_BRANCH_NAME).into());
         }
         cmd.arg(format!("--initial-branch={branch}"));
     }
@@ -301,7 +317,7 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
     if !output.status.success() {
         return Err(crate::platform::root_error(
             directory,
-            operation_failure("初始化仓库失败", &output),
+            operation_failure(tr!(REPO_FAILED_INITIALIZE_REPOSITORY), &output),
         ));
     }
     git::discover(directory)
@@ -310,13 +326,16 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
 /// List configured remotes and their fetch/push URLs for `target`.
 pub fn list_remotes(target: &WorktreeTarget) -> Result<Vec<RemoteEntry>, String> {
     let checkout = Checkout::read(target)?;
-    let out = checked(checkout.command().arg("remote"), "无法读取远端列表")?;
+    let out = checked(
+        checkout.command().arg("remote"),
+        tr!(COMMON_FAILED_LIST_REMOTES),
+    )?;
     let text = String::from_utf8_lossy(&out);
     let mut remotes = Vec::new();
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let fetch_url = checked(
             checkout.command().args(["remote", "get-url", "--", line]),
-            "无法读取远端拉取地址",
+            tr!(REPO_FAILED_READ_REMOTE_FETCH_URL),
         )
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
         .unwrap_or_default();
@@ -324,7 +343,7 @@ pub fn list_remotes(target: &WorktreeTarget) -> Result<Vec<RemoteEntry>, String>
             checkout
                 .command()
                 .args(["remote", "get-url", "--push", "--", line]),
-            "无法读取远端推送地址",
+            tr!(REPO_FAILED_READ_REMOTE_PUSH_URL),
         )
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
         .unwrap_or_else(|_| fetch_url.clone());
@@ -342,10 +361,10 @@ pub fn add_remote(target: &WorktreeTarget, name: &str, url: &str) -> Result<(), 
     let name = name.trim();
     let url = url.trim();
     if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
-        return Err("请输入有效的远端名称".into());
+        return Err(tr!(REPO_ENTER_VALID_REMOTE_NAME).into());
     }
     if url.is_empty() || url.starts_with('-') {
-        return Err("请输入有效的远端地址".into());
+        return Err(tr!(REPO_ENTER_VALID_REMOTE_URL).into());
     }
     let checkout = Checkout::read(target)?;
     let output = run(checkout
@@ -353,7 +372,7 @@ pub fn add_remote(target: &WorktreeTarget, name: &str, url: &str) -> Result<(), 
         .args(["remote", "add", "--", name])
         .arg(crate::platform::git_location_for(&target.root, url)))?;
     if !output.status.success() {
-        return Err(operation_failure("添加远端失败", &output));
+        return Err(operation_failure(tr!(REPO_FAILED_ADD_REMOTE), &output));
     }
     Ok(())
 }
@@ -368,7 +387,7 @@ pub fn set_remote_url(
     let name = name.trim();
     let fetch_url = fetch_url.trim();
     if name.is_empty() || fetch_url.is_empty() || fetch_url.starts_with('-') {
-        return Err("请输入有效的远端名称和地址".into());
+        return Err(tr!(REPO_ENTER_VALID_REMOTE_NAME_URL).into());
     }
     let checkout = Checkout::read(target)?;
     let output = run(checkout
@@ -376,18 +395,24 @@ pub fn set_remote_url(
         .args(["remote", "set-url", "--", name])
         .arg(crate::platform::git_location_for(&target.root, fetch_url)))?;
     if !output.status.success() {
-        return Err(operation_failure("更新远端地址失败", &output));
+        return Err(operation_failure(
+            tr!(REPO_FAILED_UPDATE_REMOTE_URL),
+            &output,
+        ));
     }
     if let Some(push) = push_url.map(str::trim).filter(|p| !p.is_empty()) {
         if push.starts_with('-') {
-            return Err("请输入有效的推送地址".into());
+            return Err(tr!(REPO_ENTER_VALID_PUSH_URL).into());
         }
         let output = run(checkout
             .command()
             .args(["remote", "set-url", "--push", "--", name])
             .arg(crate::platform::git_location_for(&target.root, push)))?;
         if !output.status.success() {
-            return Err(operation_failure("更新远端推送地址失败", &output));
+            return Err(operation_failure(
+                tr!(REPO_FAILED_UPDATE_REMOTE_PUSH_URL),
+                &output,
+            ));
         }
     }
     Ok(())
@@ -397,12 +422,12 @@ pub fn set_remote_url(
 pub fn remove_remote(target: &WorktreeTarget, name: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() || name.starts_with('-') {
-        return Err("无效的远端名称".into());
+        return Err(tr!(REPO_INVALID_REMOTE_NAME).into());
     }
     let checkout = Checkout::read(target)?;
     let output = run(checkout.command().args(["remote", "remove", "--", name]))?;
     if !output.status.success() {
-        return Err(operation_failure("删除远端失败", &output));
+        return Err(operation_failure(tr!(REPO_FAILED_REMOVE_REMOTE), &output));
     }
     Ok(())
 }
@@ -414,7 +439,7 @@ pub fn list_worktrees(target: &WorktreeTarget) -> Result<Vec<LinkedWorktreeInfo>
         checkout
             .command()
             .args(["worktree", "list", "--porcelain", "-z"]),
-        "无法读取工作树列表",
+        tr!(REPO_FAILED_LIST_WORKTREES),
     )?;
     parse_worktrees_porcelain(&target.root, &data)
 }
@@ -429,10 +454,10 @@ pub fn add_worktree(
 ) -> Result<PathBuf, String> {
     let target_ref = commit_or_branch.trim();
     if target_ref.is_empty() || target_ref.starts_with('-') {
-        return Err("请指定有效的目标分支或起始提交".into());
+        return Err(tr!(REPO_SPECIFY_VALID_TARGET_BRANCH_OR_STARTING_COMMIT).into());
     }
     if path.as_os_str().is_empty() {
-        return Err("请输入新工作树的目录路径".into());
+        return Err(tr!(REPO_ENTER_DIRECTORY_PATH_NEW_WORKTREE).into());
     }
     let destination = target.root.join(path);
     #[cfg(windows)]
@@ -442,7 +467,7 @@ pub fn add_worktree(
     cmd.arg("worktree").arg("add");
     if let Some(branch) = new_branch.map(str::trim).filter(|b| !b.is_empty()) {
         if branch.starts_with('-') || branch == "@" {
-            return Err("请输入有效的新分支名".into());
+            return Err(tr!(COMMON_ENTER_VALID_NEW_BRANCH_NAME).into());
         }
         cmd.args(["-b", branch]);
     }
@@ -451,14 +476,14 @@ pub fn add_worktree(
         .arg(target_ref);
     let output = run(&mut cmd)?;
     if !output.status.success() {
-        return Err(operation_failure("创建关联工作树失败", &output));
+        return Err(operation_failure(
+            tr!(REPO_FAILED_CREATE_LINKED_WORKTREE),
+            &output,
+        ));
     }
     git::discover(&destination).map_err(|error| {
-        let message = crate::i18n::tr(
-            "关联工作树已创建，但无法读取其位置",
-            "The linked worktree was created, but its location could not be read",
-        );
-        format!("{message}（{error}）")
+        let message = tr!(REPO_LINKED_WORKTREE_WAS_CREATED_BUT_ITS_LOCATION);
+        tr_format!(RepoMessageError, message, error)
     })
 }
 
@@ -478,7 +503,7 @@ pub fn lock_worktree(
         .arg(crate::platform::git_path_for(&target.root, worktree_path));
     let output = run(&mut cmd)?;
     if !output.status.success() {
-        return Err(operation_failure("锁定工作树失败", &output));
+        return Err(operation_failure(tr!(REPO_FAILED_LOCK_WORKTREE), &output));
     }
     Ok(())
 }
@@ -491,7 +516,7 @@ pub fn unlock_worktree(target: &WorktreeTarget, worktree_path: &Path) -> Result<
         .args(["worktree", "unlock", "--"])
         .arg(crate::platform::git_path_for(&target.root, worktree_path)))?;
     if !output.status.success() {
-        return Err(operation_failure("解锁工作树失败", &output));
+        return Err(operation_failure(tr!(REPO_FAILED_UNLOCK_WORKTREE), &output));
     }
     Ok(())
 }
@@ -511,7 +536,7 @@ pub fn remove_worktree(
         .first()
         .is_some_and(|main| main.path == canonical_target)
     {
-        return Err("不能删除主工作树".into());
+        return Err(tr!(REPO_CANNOT_REMOVE_MAIN_WORKTREE).into());
     }
     let mut cmd = checkout.command();
     cmd.args(["worktree", "remove"]);
@@ -522,7 +547,10 @@ pub fn remove_worktree(
         .arg(crate::platform::git_path_for(&target.root, worktree_path));
     let output = run(&mut cmd)?;
     if !output.status.success() {
-        return Err(operation_failure("删除关联工作树失败", &output));
+        return Err(operation_failure(
+            tr!(REPO_FAILED_REMOVE_LINKED_WORKTREE),
+            &output,
+        ));
     }
     Ok(())
 }
@@ -546,7 +574,9 @@ pub fn remove_worktree_with_branch(
     if branch.is_empty() || branch.starts_with('-') || branch == "@" {
         return Ok(RemoveWorktreeOutcome {
             branch_deleted: false,
-            branch_warning: Some("分支名称无效，已仅移除工作树目录".into()),
+            branch_warning: Some(
+                tr!(REPO_INVALID_BRANCH_NAME_ONLY_WORKTREE_DIRECTORY_WAS_REMOVED).into(),
+            ),
         });
     }
     let checkout = Checkout::read(target)?;
@@ -560,7 +590,10 @@ pub fn remove_worktree_with_branch(
     } else {
         Ok(RemoveWorktreeOutcome {
             branch_deleted: false,
-            branch_warning: Some(operation_failure("工作树已移除，但删除分支失败", &output)),
+            branch_warning: Some(operation_failure(
+                tr!(REPO_WORKTREE_REMOVED_BUT_BRANCH_COULD_NOT_BE_DELETED),
+                &output,
+            )),
         })
     }
 }
@@ -646,7 +679,7 @@ fn read_ahead_behind_commits(root: &Path, base_oid: &str, head_oid: &str) -> Opt
     let range = format!("{base_oid}...{head_oid}");
     let out = checked(
         git::read_command(root).args(["rev-list", "--left-right", "--count", &range]),
-        "读取工作树提交差异",
+        tr!(REPO_READ_WORKTREE_AHEAD_BEHIND_COUNTS),
     )
     .ok()?;
     let text = String::from_utf8_lossy(&out);
@@ -702,18 +735,18 @@ pub fn preview_worktree_sync(
     checkout.ensure_idle()?;
     let conflicts = checkout.unmerged_paths()?;
     if !conflicts.is_empty() {
-        return Err(format!(
-            "当前工作树仍有未解决的冲突文件（{}），请先解决冲突",
-            join_paths(&conflicts)
+        return Err(tr_format!(
+            RepoResolveConflictsCurrentWorktreeFirst,
+            value = join_paths(&conflicts)
         ));
     }
     let head = checkout.head()?;
     let head_oid = head
         .oid
         .as_deref()
-        .ok_or("当前工作树尚无提交，无法同步基准分支")?;
+        .ok_or(tr!(REPO_CANNOT_SYNC_BASE_BRANCH_BECAUSE_WORKTREE_HAS))?;
     if base_ref.is_some() && head.branch_ref.as_deref() == base_ref {
-        return Err("当前工作树与同步基准处于同一分支，无需同步".into());
+        return Err(tr!(REPO_WORKTREE_BASE_BRANCH_NO_SYNC_NEEDED).into());
     }
 
     let base = resolve_sync_base(&checkout, base_ref, base_oid_fallback)?;
@@ -739,7 +772,7 @@ pub fn preview_worktree_sync(
         (0, 0)
     } else {
         read_ahead_behind_commits(&target.root, &base.oid, head_oid)
-            .ok_or("无法计算当前工作树与基准分支的提交差")?
+            .ok_or(tr!(REPO_FAILED_COMPARE_WORKTREE_BASE_BRANCH))?
     };
 
     let incoming_commits = if behind_count > 0 {
@@ -788,24 +821,24 @@ pub fn execute_worktree_sync(
 ) -> Result<WorktreeSyncOutcome, String> {
     let checkout = Checkout::read(&preview.worktree)?;
     if checkout.identity != preview.identity {
-        return Err(WORKTREE_CHANGED.into());
+        return Err(WORKTREE_CHANGED.get().into());
     }
     checkout.verify_head(&preview.head)?;
     checkout.ensure_idle()?;
     let conflicts = checkout.unmerged_paths()?;
     if !conflicts.is_empty() {
-        return Err(format!(
-            "当前工作树仍有未解决的冲突文件（{}），请先处理冲突",
-            join_paths(&conflicts)
+        return Err(tr_format!(
+            CommonResolveConflictsCurrentWorktreeFirst,
+            value = join_paths(&conflicts)
         ));
     }
 
     if let Some(ref_name) = &preview.base.reference {
         if exact_ref_oid(&checkout, ref_name)? != preview.base.oid {
-            return Err("基准分支已指向新的提交，请重新打开同步预览后重试".into());
+            return Err(tr!(REPO_BASE_BRANCH_MOVED_REOPEN_SYNC_PREVIEW_TRY_AGAIN).into());
         }
     } else if commit_oid(&checkout, OsStr::new(&preview.base.oid))? != preview.base.oid {
-        return Err("基准提交已失效，请重新打开同步预览后重试".into());
+        return Err(tr!(REPO_BASE_COMMIT_NO_LONGER_VALID_REOPEN_SYNC).into());
     }
 
     if preview.behind_count == 0 {
@@ -816,14 +849,12 @@ pub fn execute_worktree_sync(
         .head
         .oid
         .as_deref()
-        .ok_or("当前工作树尚无提交，无法同步基准分支")?;
+        .ok_or(tr!(REPO_CANNOT_SYNC_BASE_BRANCH_BECAUSE_WORKTREE_HAS))?;
 
     match strategy {
         WorktreeSyncStrategy::FastForward => {
             if preview.ahead_count > 0 {
-                return Err(
-                    "当前工作树包含本地领先提交，无法直接快进合并，请选择 Rebase 或 Merge".into(),
-                );
+                return Err(tr!(REPO_LOCAL_COMMITS_PREVENT_FAST_FORWARD_CHOOSE_REBASE).into());
             }
             if autostash && preview.local_changes.files > 0 {
                 let mut cmd = checkout.write_command();
@@ -846,9 +877,15 @@ pub fn execute_worktree_sync(
             }
             let output = run(&mut cmd)?;
             if !output.status.success() {
-                return Err(operation_failure("无法快进同步主工作树", &output));
+                return Err(operation_failure(
+                    tr!(REPO_FAILED_FAST_FORWARD_MAIN_WORKTREE),
+                    &output,
+                ));
             }
-            let new_head_oid = checkout.head()?.oid.ok_or("同步后无法读取当前 HEAD")?;
+            let new_head_oid = checkout
+                .head()?
+                .oid
+                .ok_or(tr!(REPO_FAILED_READ_HEAD_AFTER_SYNCING))?;
             if new_head_oid == old_head_oid {
                 Ok(WorktreeSyncOutcome::AlreadyUpToDate)
             } else {
@@ -885,7 +922,10 @@ pub fn execute_worktree_sync(
             }
             let output = run(&mut cmd)?;
             if output.status.success() {
-                let new_head_oid = checkout.head()?.oid.ok_or("合并后无法读取当前 HEAD")?;
+                let new_head_oid = checkout
+                    .head()?
+                    .oid
+                    .ok_or(tr!(COMMON_FAILED_READ_HEAD_AFTER_MERGING))?;
                 if new_head_oid == old_head_oid {
                     return Ok(WorktreeSyncOutcome::AlreadyUpToDate);
                 }
@@ -900,7 +940,10 @@ pub fn execute_worktree_sync(
                     details: command_details(&output),
                 });
             }
-            Err(operation_failure("Merge 同步主工作树失败", &output))
+            Err(operation_failure(
+                tr!(REPO_FAILED_MERGE_MAIN_WORKTREE),
+                &output,
+            ))
         }
     }
 }
@@ -927,7 +970,10 @@ fn finish_sync_rebase(
         });
     }
     if output.status.success() {
-        let new_head_oid = checkout.head()?.oid.ok_or("同步后无法读取当前 HEAD")?;
+        let new_head_oid = checkout
+            .head()?
+            .oid
+            .ok_or(tr!(REPO_FAILED_READ_HEAD_AFTER_SYNCING))?;
         if new_head_oid == old_head_oid {
             return Ok(WorktreeSyncOutcome::AlreadyUpToDate);
         }
@@ -939,9 +985,9 @@ fn finish_sync_rebase(
     }
     Err(operation_failure(
         if fast_forward {
-            "快进同步主工作树失败"
+            tr!(REPO_FAILED_FAST_FORWARD_MAIN_WORKTREE_REPO)
         } else {
-            "Rebase 同步主工作树失败"
+            tr!(REPO_FAILED_REBASE_ONTO_MAIN_WORKTREE)
         },
         &output,
     ))
@@ -968,12 +1014,12 @@ fn resolve_sync_base(
         let short = &oid[..oid.len().min(8)];
         return Ok(SyncBaseOption {
             reference: None,
-            display: format!("主工作树 ({short})"),
+            display: tr_format!(RepoMainWorktree, short),
             oid,
             is_remote: false,
         });
     }
-    Err("未找到主工作树的基准分支或提交".into())
+    Err(tr!(REPO_NO_BASE_BRANCH_OR_COMMIT_FOUND_MAIN_WORKTREE).into())
 }
 
 fn probe_ahead_remote_upstream(
@@ -986,7 +1032,7 @@ fn probe_ahead_remote_upstream(
             .command()
             .args(["for-each-ref", "--format=%(upstream)", "--"])
             .arg(local_ref),
-        "读取基准分支上游配置",
+        tr!(REPO_READ_BASE_BRANCH_UPSTREAM_CONFIGURATION),
     )
     .ok()?;
     let upstream_bytes = data.strip_suffix(b"\n").unwrap_or(&data);
@@ -1003,7 +1049,7 @@ fn probe_ahead_remote_upstream(
         checkout
             .command()
             .args(["rev-list", "--count", &format!("{local_oid}..{remote_oid}")]),
-        "比较本地与远端基准提交差",
+        tr!(REPO_COMPARE_LOCAL_REMOTE_BASE_COMMITS),
     )
     .ok()?;
     let ahead_commits = String::from_utf8_lossy(&count_out)
@@ -1040,7 +1086,7 @@ fn read_incoming_commits(
             &range,
             "--",
         ]),
-        "读取待拉入提交列表",
+        tr!(REPO_READ_INCOMING_COMMITS),
     )?;
     if data.is_empty() {
         return Ok(Vec::new());
@@ -1053,11 +1099,11 @@ fn read_incoming_commits(
         let subject = parts
             .next()
             .map(|v| String::from_utf8_lossy(v).into_owned())
-            .ok_or_else(|| "Git 返回了不完整的提交列表".to_owned())?;
+            .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_LIST).to_owned())?;
         let author = parts
             .next()
             .map(|v| String::from_utf8_lossy(v).into_owned())
-            .ok_or_else(|| "Git 返回了不完整的提交列表".to_owned())?;
+            .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_LIST).to_owned())?;
         items.push(SyncCommitItem {
             oid,
             subject,
@@ -1080,7 +1126,10 @@ pub fn prune_worktrees(target: &WorktreeTarget) -> Result<(), String> {
     let checkout = Checkout::read(target)?;
     let output = run(checkout.command().args(["worktree", "prune"]))?;
     if !output.status.success() {
-        return Err(operation_failure("清理失效工作树记录失败", &output));
+        return Err(operation_failure(
+            tr!(REPO_FAILED_PRUNE_STALE_WORKTREE_RECORDS),
+            &output,
+        ));
     }
     Ok(())
 }
@@ -1176,7 +1225,9 @@ impl Checkout {
         let branch_ref = match head.status.code() {
             Some(0) => Some(os_string(line_content(&head.stdout)?)?),
             Some(1) => None,
-            _ => return Err(failure("无法读取当前分支", &head)),
+            _ => {
+                return Err(failure(tr!(COMMON_FAILED_READ_CURRENT_BRANCH), &head));
+            }
         };
         let oid = run(self
             .command()
@@ -1184,14 +1235,16 @@ impl Checkout {
         let oid = match oid.status.code() {
             Some(0) => Some(object_id(line_content(&oid.stdout)?)?),
             Some(1) if branch_ref.is_some() => None,
-            _ => return Err(failure("无法读取当前提交", &oid)),
+            _ => {
+                return Err(failure(tr!(COMMON_FAILED_READ_CURRENT_COMMIT), &oid));
+            }
         };
         Ok(ChangesHead { branch_ref, oid })
     }
 
     fn verify_head(&self, expected: &ChangesHead) -> Result<(), String> {
         if worktree_identity(&self.worktree.root)? != self.identity || &self.head()? != expected {
-            return Err(WORKTREE_CHANGED.into());
+            return Err(WORKTREE_CHANGED.get().into());
         }
         Ok(())
     }
@@ -1212,7 +1265,7 @@ impl Checkout {
         match output.status.code() {
             Some(0) => Ok(Some(object_id(line_content(&output.stdout)?)?)),
             Some(1) => Ok(None),
-            _ => Err(failure(&format!("无法读取 {name}"), &output)),
+            _ => Err(failure(&tr_format!(CommonFailedRead, name), &output)),
         }
     }
 
@@ -1220,17 +1273,19 @@ impl Checkout {
         if self.identity.git_dir.join("rebase-merge").is_dir()
             || self.identity.git_dir.join("rebase-apply").is_dir()
         {
-            return Err("当前工作树已有进行中的 Rebase，请先继续、跳过或中止".into());
+            return Err(tr!(COMMON_REBASE_PROGRESS_WORKTREE_CONTINUE_SKIP_OR_ABORT_FIRST).into());
         }
         for pseudo in ["CHERRY_PICK_HEAD", "MERGE_HEAD", "REVERT_HEAD"] {
             if self.pseudo_ref_oid(pseudo)?.is_some() {
-                return Err("当前工作树已有进行中的 Git 操作，请先完成或中止".into());
+                return Err(
+                    tr!(COMMON_GIT_OPERATION_PROGRESS_WORKTREE_FINISH_OR_ABORT_FIRST).into(),
+                );
             }
         }
         if self.identity.git_dir.join("SQUASH_MSG").is_file()
             || self.identity.git_dir.join("sequencer").exists()
         {
-            return Err("当前工作树已有进行中的 Git 操作，请先完成或中止".into());
+            return Err(tr!(COMMON_GIT_OPERATION_PROGRESS_WORKTREE_FINISH_OR_ABORT_FIRST).into());
         }
         Ok(())
     }
@@ -1238,13 +1293,14 @@ impl Checkout {
     fn unmerged_paths(&self) -> Result<Vec<PathBuf>, String> {
         let output = checked(
             self.command().args(["ls-files", "--unmerged", "-z", "--"]),
-            "无法检查工作树冲突",
+            tr!(COMMON_FAILED_CHECK_WORKTREE_CONFLICTS),
         )?;
         let set: BTreeSet<OsString> = output
             .split(|&byte| byte == 0)
             .filter(|row| !row.is_empty())
             .map(|row| {
-                let (_, path) = git::split_at_byte(row, b'\t').ok_or("Git 返回了无效的冲突路径")?;
+                let (_, path) = git::split_at_byte(row, b'\t')
+                    .ok_or(tr!(COMMON_GIT_RETURNED_INVALID_CONFLICT_PATH))?;
                 os_string(path)
             })
             .collect::<Result<_, _>>()?;
@@ -1252,15 +1308,13 @@ impl Checkout {
     }
 }
 
-const WORKTREE_CHANGED: &str = "工作树、当前分支或 HEAD 已变更，请重新核对操作";
-
 fn exact_ref_oid(checkout: &Checkout, reference: &OsStr) -> Result<String, String> {
     let output = checked(
         checkout
             .command()
             .args(["show-ref", "--verify", "--hash", "--"])
             .arg(reference),
-        "无法读取基准分支引用",
+        tr!(REPO_FAILED_READ_BASE_BRANCH_REFERENCE),
     )?;
     object_id(line_content(&output)?)
 }
@@ -1273,7 +1327,7 @@ fn commit_oid(checkout: &Checkout, spec: &OsStr) -> Result<String, String> {
             .command()
             .args(["rev-parse", "--verify", "--"])
             .arg(&query),
-        "无法解析基准提交",
+        tr!(REPO_FAILED_RESOLVE_BASE_COMMIT),
     )?;
     object_id(line_content(&output)?)
 }
@@ -1283,7 +1337,7 @@ fn join_paths(paths: &[PathBuf]) -> String {
         .iter()
         .map(|path| path.display().to_string())
         .collect::<Vec<_>>()
-        .join("、")
+        .join(tr!(LIST_SEPARATOR))
 }
 
 fn command_details(output: &Output) -> String {
@@ -1359,7 +1413,7 @@ fn operation_failure(task: &str, output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr = stderr.trim();
     if !stderr.is_empty() {
-        return format!("{task}（{stderr}）");
+        return tr_format!(CommonTaskStderr, task, stderr);
     }
     failure(task, output)
 }

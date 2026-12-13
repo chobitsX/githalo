@@ -8,6 +8,8 @@ mod shelves;
 mod stashes;
 mod status;
 
+use crate::tr;
+use crate::tr_format;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -1037,7 +1039,7 @@ impl Workspace {
             Action::RefreshGroup(id) => {
                 if let Some(group) = self.groups.iter().find(|g| g.id == id) {
                     let label = if id.is_none() {
-                        crate::i18n::tr("未分组", "Ungrouped").to_owned()
+                        tr!(UNGROUPED).to_owned()
                     } else {
                         group.name.clone()
                     };
@@ -1080,11 +1082,7 @@ impl Workspace {
                 let (_, affected) = self.removal_impact_for_group(Some(id));
                 if affected.iter().any(|repo_id| self.writing(*repo_id)) {
                     self.message = Some(
-                        crate::i18n::tr(
-                            "分组内有仓库正在执行 Git 操作，完成后可移除登记",
-                            "A repository in this group is running a Git operation; try again once finished",
-                        )
-                        .to_owned(),
+                        tr!(WORKSPACE_REPOSITORY_GROUP_RUNNING_GIT_OPERATION_TRY_AGAIN).to_owned(),
                     );
                     return;
                 }
@@ -1094,11 +1092,7 @@ impl Workspace {
                 let (_, affected) = self.removal_impact_for_group(group);
                 if affected.iter().any(|repo_id| self.writing(*repo_id)) {
                     self.message = Some(
-                        crate::i18n::tr(
-                            "分组内有仓库正在执行 Git 操作，完成后可移除登记",
-                            "A repository in this group is running a Git operation; try again once finished",
-                        )
-                        .to_owned(),
+                        tr!(WORKSPACE_REPOSITORY_GROUP_RUNNING_GIT_OPERATION_TRY_AGAIN).to_owned(),
                     );
                     return;
                 }
@@ -1174,22 +1168,15 @@ impl Workspace {
                                     board: db.board().map_err(|e| e.to_string())?,
                                     reload: false,
                                     notice: Some(
-                                        crate::i18n::tr(
-                                            "正在扫描文件夹内的 Git 仓库…",
-                                            "Scanning folder for Git repositories…",
-                                        )
-                                        .to_owned(),
+                                        tr!(WORKSPACE_SCANNING_FOLDER_GIT_REPOSITORIES_ACTION)
+                                            .to_owned(),
                                     ),
                                 })
                             });
                             return;
                         }
                         let err_msg = first_error.unwrap_or_else(|| {
-                            crate::i18n::tr(
-                                "所选路径不是有效的 Git 仓库目录",
-                                "Dropped path is not a valid Git repository",
-                            )
-                            .to_owned()
+                            tr!(WORKSPACE_DROPPED_PATH_NOT_VALID_GIT_REPOSITORY).to_owned()
                         });
                         store.run(move |_| Err(err_msg));
                         return;
@@ -1201,15 +1188,11 @@ impl Workspace {
                             .map_err(|e| e.to_string())?;
                         let _ = db.set_group_expanded(group, true);
                         let notice = (skipped > 0).then(|| {
-                            if crate::i18n::is_zh() {
-                                format!(
-                                    "已添加 {root_count} 个仓库，跳过 {skipped} 个非 Git 目录"
-                                )
-                            } else {
-                                format!(
-                                    "Added {root_count} repositories; skipped {skipped} non-Git item(s)"
-                                )
-                            }
+                            tr_format!(
+                                WorkspaceAddedRepositoriesSkippedNonGitItem,
+                                root_count,
+                                skipped
+                            )
                         });
                         Ok(Event::Board {
                             board: db.board().map_err(|e| e.to_string())?,
@@ -1220,7 +1203,8 @@ impl Workspace {
                 });
             }
             Action::RepairRepo { id, .. } | Action::RemoveRepo(id) if self.writing(id) => {
-                self.message = Some("此工作树正在执行 Git 操作，完成后可修改登记".into());
+                self.message =
+                    Some(tr!(WORKSPACE_WAIT_GIT_OPERATION_FINISH_BEFORE_CHANGING_WORKTREE).into());
             }
             Action::RepairRepo { id, path } => {
                 let store = self.runtime.store_handle();
@@ -1243,11 +1227,7 @@ impl Workspace {
                 let (_, affected) = self.removal_impact_for_repo(id, remove_nested);
                 if affected.iter().any(|repo_id| self.writing(*repo_id)) {
                     self.message = Some(
-                        crate::i18n::tr(
-                            "此工作树或其子仓库正在执行 Git 操作，完成后可修改登记",
-                            "This repository or one of its nested repositories is running a Git operation",
-                        )
-                        .to_owned(),
+                        tr!(WORKSPACE_REPOSITORY_OR_ONE_ITS_NESTED_REPOSITORIES_RUNNING).to_owned(),
                     );
                     return;
                 }
@@ -1409,11 +1389,7 @@ impl Workspace {
                     let roots = discover_unique_roots(paths);
                     if roots.is_empty() {
                         store.run(|_| {
-                            Err(crate::i18n::tr(
-                                "没有可纳管的有效 Git 仓库",
-                                "No valid Git repositories to adopt",
-                            )
-                            .to_owned())
+                            Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_ADOPT).to_owned())
                         });
                         return;
                     }
@@ -1454,7 +1430,7 @@ impl Workspace {
                 let label = self
                     .repo(parent)
                     .map(|r| r.name.clone())
-                    .unwrap_or_else(|| crate::i18n::tr("子仓库", "Sub-repos").to_owned());
+                    .unwrap_or_else(|| tr!(WORKSPACE_SUB_REPOS).to_owned());
                 let mut ids = vec![parent];
                 if let Some(nested) = self.nested.get(&parent) {
                     ids.extend(nested.children.iter().copied());
@@ -1475,11 +1451,7 @@ impl Workspace {
                     let roots = discover_unique_roots(paths);
                     if roots.is_empty() {
                         store.run(|_| {
-                            Err(crate::i18n::tr(
-                                "没有可导入的有效 Git 仓库",
-                                "No valid Git repositories to import",
-                            )
-                            .to_owned())
+                            Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_IMPORT).to_owned())
                         });
                         return;
                     }
@@ -1580,7 +1552,7 @@ impl Workspace {
             }
             Event::Patch(tag, data) if tag == self.patch_request => {
                 self.diff_loading = false;
-                self.diff = Some(data.unwrap_or_else(|e| format!("读取 Diff 失败（{e}）")));
+                self.diff = Some(data.unwrap_or_else(|e| tr_format!(CommonFailedReadDiff, e)));
             }
             Event::Directory(tag, path, data) if self.dir_requests.get(&path) == Some(&tag) => {
                 self.apply_directory(path, data)
@@ -1755,7 +1727,7 @@ impl Workspace {
         if !members.is_empty() {
             self.groups.push(GroupView {
                 id: None,
-                name: "未分组".into(),
+                name: tr!(UNGROUPED).into(),
                 expanded: board.ungrouped_expanded,
                 members,
             });
@@ -1905,13 +1877,7 @@ impl Workspace {
         if fresh.is_empty() {
             self.discovered_nested.remove(&target.id);
             if manual {
-                self.message = Some(
-                    crate::i18n::tr(
-                        "未在子目录中发现新的 Git 仓库",
-                        "No new nested Git repositories found",
-                    )
-                    .to_owned(),
-                );
+                self.message = Some(tr!(WORKSPACE_NO_NEW_NESTED_GIT_REPOSITORIES_FOUND).to_owned());
             }
         } else {
             self.discovered_nested.insert(target.id, fresh);
@@ -1926,13 +1892,7 @@ impl Workspace {
         outcome: NestedScanOutcome,
     ) {
         if outcome.repos.is_empty() {
-            self.message = Some(
-                crate::i18n::tr(
-                    "所选文件夹及其子目录中未找到 Git 仓库",
-                    "No Git repositories found in the dropped folder",
-                )
-                .to_owned(),
-            );
+            self.message = Some(tr!(WORKSPACE_NO_GIT_REPOSITORIES_FOUND_DROPPED_FOLDER).to_owned());
             return;
         }
         self.message = None;

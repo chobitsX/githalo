@@ -1,6 +1,8 @@
 //! Group badges and a transient explanation attached to the affected worktree.
 //! The active repository and the saved group expansion state are independent.
 use super::*;
+use githalo::tr;
+use githalo::tr_format;
 use githalo::workspace::ComparisonIssue;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -74,7 +76,7 @@ impl GroupSummary {
     pub fn label(&self, kind: BadgeKind) -> String {
         let count = self.count(kind);
         let label = match kind {
-            BadgeKind::Sync => tr("待同步", "to sync"),
+            BadgeKind::Sync => tr!(GROUP_STATUS_SYNC),
             BadgeKind::Issue => issue_label(self.common_issue),
         };
         format!("{count} {label}")
@@ -83,68 +85,56 @@ impl GroupSummary {
 
 fn issue_label(issue: Option<ComparisonIssue>) -> &'static str {
     match issue {
-        Some(ComparisonIssue::NoUpstream) => tr("未设上游", "no upstream"),
-        Some(ComparisonIssue::MissingUpstream) => tr("上游不可用", "upstream missing"),
-        Some(ComparisonIssue::DeletedUpstream) => tr("上游已删除", "upstream deleted"),
-        Some(ComparisonIssue::Detached) => tr("分离 HEAD", "detached"),
-        Some(ComparisonIssue::Unborn) => tr("尚无提交", "empty"),
-        Some(ComparisonIssue::Unavailable) => tr("路径不可用", "unavailable"),
-        Some(ComparisonIssue::FetchFailed) => tr("获取失败", "fetch failed"),
-        Some(ComparisonIssue::ReadFailed) => tr("读取失败", "read failed"),
-        None => tr("无法比较", "unavailable"),
+        Some(ComparisonIssue::NoUpstream) => tr!(GROUP_STATUS_NO_UPSTREAM),
+        Some(ComparisonIssue::MissingUpstream) => tr!(GROUP_STATUS_UPSTREAM_MISSING),
+        Some(ComparisonIssue::DeletedUpstream) => tr!(GROUP_STATUS_UPSTREAM_DELETED),
+        Some(ComparisonIssue::Detached) => tr!(GROUP_STATUS_DETACHED),
+        Some(ComparisonIssue::Unborn) => tr!(GROUP_STATUS_EMPTY),
+        Some(ComparisonIssue::Unavailable) => tr!(GROUP_STATUS_UNAVAILABLE),
+        Some(ComparisonIssue::FetchFailed) => tr!(GROUP_STATUS_FETCH_FAILED),
+        Some(ComparisonIssue::ReadFailed) => tr!(GROUP_STATUS_READ_FAILED),
+        None => tr!(GROUP_STATUS_UNAVAILABLE_GROUP_STATUS),
     }
 }
 
 fn explanation(repo: &RepoRow) -> String {
     match repo.comparison_issue() {
-        Some(ComparisonIssue::NoUpstream) => tr(
-            "未设置上游分支，无法计算领先和落后的提交数。",
-            "Set an upstream branch to compare commits ahead and behind.",
-        ),
-        Some(ComparisonIssue::MissingUpstream) => tr(
-            "找不到上游引用。请获取远端更新或检查分支设置。",
-            "Upstream ref missing. Fetch updates or check the branch settings.",
-        ),
-        Some(ComparisonIssue::DeletedUpstream) => tr(
-            "上游分支已删除。请选择新的跟踪分支。",
-            "The upstream branch was deleted. Choose a new one to track.",
-        ),
-        Some(ComparisonIssue::Detached) => tr(
-            "当前检出的是提交。切换到分支后可与上游比较。",
-            "HEAD is detached. Switch to a branch to compare with its upstream.",
-        ),
-        Some(ComparisonIssue::Unborn) => tr(
-            "当前分支还没有提交，暂时无法比较。",
-            "This branch has no commits to compare yet.",
-        ),
-        Some(ComparisonIssue::Unavailable) => tr(
-            "无法访问工作树。请检查仓库路径和访问权限。",
-            "Cannot open the worktree. Check its path and permissions.",
-        ),
-        Some(ComparisonIssue::FetchFailed) => tr(
-            "获取失败，无法确认最新同步状态。请检查连接后重试。",
-            "Fetch failed. Check the connection and retry to refresh the counts.",
-        ),
-        Some(ComparisonIssue::ReadFailed) => tr(
-            "无法读取分支状态。请检查仓库后重试。",
-            "Cannot read the branch status. Check the repository and try again.",
-        ),
+        Some(ComparisonIssue::NoUpstream) => {
+            tr!(GROUP_STATUS_SET_UPSTREAM_BRANCH_COMPARE_COMMITS_AHEAD_BEHIND)
+        }
+        Some(ComparisonIssue::MissingUpstream) => {
+            tr!(GROUP_STATUS_UPSTREAM_REF_MISSING_FETCH_UPDATES_OR_CHECK)
+        }
+        Some(ComparisonIssue::DeletedUpstream) => {
+            tr!(GROUP_STATUS_UPSTREAM_BRANCH_WAS_DELETED_CHOOSE_NEW_ONE_TRACK)
+        }
+        Some(ComparisonIssue::Detached) => {
+            tr!(GROUP_STATUS_HEAD_DETACHED_SWITCH_BRANCH_COMPARE_ITS_UPSTREAM)
+        }
+        Some(ComparisonIssue::Unborn) => tr!(GROUP_STATUS_BRANCH_HAS_NO_COMMITS_COMPARE_YET),
+        Some(ComparisonIssue::Unavailable) => {
+            tr!(GROUP_STATUS_CANNOT_OPEN_WORKTREE_CHECK_ITS_PATH_PERMISSIONS)
+        }
+        Some(ComparisonIssue::FetchFailed) => {
+            tr!(GROUP_STATUS_FETCH_FAILED_CHECK_CONNECTION_RETRY_REFRESH_COUNTS)
+        }
+        Some(ComparisonIssue::ReadFailed) => {
+            tr!(GROUP_STATUS_CANNOT_READ_BRANCH_STATUS_CHECK_REPOSITORY_TRY_AGAIN)
+        }
         None => {
             let Some(counts) = repo.counts else {
-                return tr("正在读取同步状态…", "Reading sync status…").into();
+                return tr!(GROUP_STATUS_READING_SYNC_STATUS_ACTION).into();
             };
-            let upstream = repo.upstream.as_deref().unwrap_or(tr("上游", "upstream"));
-            return if is_zh() {
-                format!(
-                    "相对 {upstream}，落后 {} 个提交，领先 {} 个提交。",
-                    counts.behind, counts.ahead
-                )
-            } else {
-                format!(
-                    "{} behind and {} ahead of {upstream}.",
-                    counts.behind, counts.ahead
-                )
-            };
+            let upstream = repo
+                .upstream
+                .as_deref()
+                .unwrap_or(tr!(GROUP_STATUS_UPSTREAM));
+            return tr_format!(
+                GroupStatusBehindAhead,
+                upstream,
+                behind = counts.behind,
+                ahead = counts.ahead
+            );
         }
     }
     .into()
@@ -189,9 +179,9 @@ impl DesktopView {
         let label = summary.label(kind);
         let count = summary.count(kind);
         let action = if active {
-            tr("收起说明 (Esc)", "Hide details (Esc)")
+            tr!(GROUP_STATUS_HIDE_DETAILS_ESC)
         } else {
-            tr("定位仓库并查看原因", "Locate and show details")
+            tr!(GROUP_STATUS_LOCATE_SHOW_DETAILS)
         };
         let tip = if count == 1
             && let Some(repo) = self.workspace.repo(first)
@@ -271,7 +261,7 @@ impl DesktopView {
         let key = scoped_repo_element_key(group, target, false);
         let mut controls = div().flex().items_center().gap(px(3.)).min_w_0();
         if self.active_worktree() != Some(&repo.target) {
-            let label = tr("查看仓库", "Open repo");
+            let label = tr!(GROUP_STATUS_OPEN_REPO);
             controls = controls.child(
                 div()
                     .id(("inspect-open", key))
@@ -296,7 +286,7 @@ impl DesktopView {
             && let Some(reference) = snapshot.branch_ref().map(OsString::from)
             && reference == OsString::from(format!("refs/heads/{}", repo.branch))
         {
-            let label = tr("设置上游…", "Set upstream…");
+            let label = tr!(GROUP_STATUS_SET_UPSTREAM_ACTION);
             let branch = repo.branch.clone();
             controls = controls.child(
                 div()
@@ -351,7 +341,7 @@ impl DesktopView {
                 .child(step(
                     "group-prev",
                     Icon::ChevronLeft,
-                    tr("上一个仓库", "Previous repository"),
+                    tr!(GROUP_STATUS_PREVIOUS_REPOSITORY),
                     detail.previous,
                 ))
                 .child(div().text_color(rgb(theme().muted)).child(format!(
@@ -362,7 +352,7 @@ impl DesktopView {
                 .child(step(
                     "group-next",
                     Icon::ChevronRight,
-                    tr("下一个仓库", "Next repository"),
+                    tr!(GROUP_STATUS_NEXT_REPOSITORY),
                     detail.next,
                 ));
         }
@@ -370,7 +360,7 @@ impl DesktopView {
             icon_button(
                 ("close-group-status", key),
                 Icon::Close,
-                tr("收起说明 (Esc)", "Hide details (Esc)"),
+                tr!(GROUP_STATUS_HIDE_DETAILS_ESC),
             )
             .size(rems(1.22))
             .on_click(window.listener_for(entity, |view, _, _, cx| {
@@ -485,7 +475,7 @@ mod tests {
     #[test]
     fn no_upstream_appears_once_in_the_status_bar() {
         let mut repo = row(1);
-        repo.issue = Some(tr("未设置上游", "No upstream").into());
+        repo.issue = Some(tr!(COMMON_NO_UPSTREAM).into());
         repo.branch = "topic".into();
         let text = repo_hover_summary(&repo);
         assert_eq!(text.matches(repo.issue.as_deref().unwrap()).count(), 1);

@@ -1,4 +1,6 @@
 use super::*;
+use crate::tr;
+use crate::tr_format;
 use crate::{history, project_files};
 
 impl Workspace {
@@ -200,7 +202,7 @@ impl Workspace {
     pub(super) fn apply_history(&mut self, result: Result<Vec<Commit>, String>) {
         self.history_loading = false;
         let commits = result.unwrap_or_else(|e| {
-            self.message = Some(format!("无法读取提交历史（{e}）"));
+            self.message = Some(tr_format!(WorkspaceDetailsFailedReadCommitHistory, e));
             vec![]
         });
         let existing_set: std::collections::HashSet<&str> =
@@ -361,7 +363,10 @@ impl Workspace {
                 self.selected_commit_bodies.clear();
                 self.changes_contiguous = true;
                 self.parent_changes.clear();
-                self.message = Some(format!("无法读取所选提交的变更（{e}）"));
+                self.message = Some(tr_format!(
+                    WorkspaceDetailsFailedReadChangesSelectedCommit,
+                    e
+                ));
             }
         }
     }
@@ -714,13 +719,7 @@ impl Workspace {
             return;
         };
         if self.writing(target.id) {
-            self.message = Some(
-                crate::i18n::tr(
-                    "当前仓库正在执行 Git 操作，请完成后再保存文件",
-                    "A Git operation is running on this repository; save once it completes",
-                )
-                .to_owned(),
-            );
+            self.message = Some(tr!(WORKSPACE_BUSY_SAVE_FILE).to_owned());
             return;
         }
         let target_clone = target.clone();
@@ -739,13 +738,7 @@ impl Workspace {
             return;
         };
         if self.writing(target.id) {
-            self.message = Some(
-                crate::i18n::tr(
-                    "当前仓库正在执行 Git 操作，请完成后再新建文件",
-                    "A Git operation is running on this repository; try again once it completes",
-                )
-                .to_owned(),
-            );
+            self.message = Some(tr!(WORKSPACE_BUSY_NEW_FILE).to_owned());
             return;
         }
         let target_clone = target.clone();
@@ -764,13 +757,7 @@ impl Workspace {
             return;
         };
         if self.writing(target.id) {
-            self.message = Some(
-                crate::i18n::tr(
-                    "当前仓库正在执行 Git 操作，请完成后再新建文件夹",
-                    "A Git operation is running on this repository; try again once it completes",
-                )
-                .to_owned(),
-            );
+            self.message = Some(tr!(WORKSPACE_BUSY_NEW_FOLDER).to_owned());
             return;
         }
         let target_clone = target.clone();
@@ -789,13 +776,7 @@ impl Workspace {
             return;
         };
         if self.writing(target.id) {
-            self.message = Some(
-                crate::i18n::tr(
-                    "当前仓库正在执行 Git 操作，请完成后再重命名",
-                    "A Git operation is running on this repository; try again once it completes",
-                )
-                .to_owned(),
-            );
+            self.message = Some(tr!(WORKSPACE_BUSY_RENAME).to_owned());
             return;
         }
         let target_clone = target.clone();
@@ -814,13 +795,7 @@ impl Workspace {
             return;
         };
         if self.writing(target.id) {
-            self.message = Some(
-                crate::i18n::tr(
-                    "当前仓库正在执行 Git 操作，请完成后再删除",
-                    "A Git operation is running on this repository; try again once it completes",
-                )
-                .to_owned(),
-            );
+            self.message = Some(tr!(WORKSPACE_BUSY_DELETE).to_owned());
             return;
         }
         let target_clone = target.clone();
@@ -873,10 +848,7 @@ impl Workspace {
                 entry.inline_blame = Some(lines);
             }
             Err(err) => {
-                self.message = Some(format!(
-                    "{}（{err}）",
-                    crate::i18n::tr("无法加载 Git Blame", "Failed to load Git Blame")
-                ));
+                self.message = Some(tr_format!(WorkspaceDetailsFailedLoadGitBlame, err));
             }
         }
     }
@@ -907,11 +879,7 @@ impl Workspace {
                     entry.loading = false;
                     entry.revision = entry.revision.saturating_add(1);
                 }
-                self.message = Some(format!(
-                    "{}{}",
-                    crate::i18n::tr("已保存文件：", "Saved file: "),
-                    path.display()
-                ));
+                self.message = Some(tr_format!(WorkspaceDetailsSavedFile, path = path.display()));
                 self.load_project_git_status();
                 self.refresh_project_file_gutter(path.clone());
                 self.load_working_changes();
@@ -925,10 +893,9 @@ impl Workspace {
                     }
                     cur = parent.parent();
                 }
-                self.message = Some(format!(
-                    "{}{}",
-                    crate::i18n::tr("已新建文件：", "Created file: "),
-                    path.display()
+                self.message = Some(tr_format!(
+                    WorkspaceDetailsCreatedFile,
+                    path = path.display()
                 ));
                 self.reload_tree();
                 self.load_working_changes();
@@ -942,10 +909,9 @@ impl Workspace {
                     }
                     cur = dir.parent();
                 }
-                self.message = Some(format!(
-                    "{}{}",
-                    crate::i18n::tr("已新建文件夹：", "Created folder: "),
-                    path.display()
+                self.message = Some(tr_format!(
+                    WorkspaceDetailsCreatedFolder,
+                    path = path.display()
                 ));
                 self.reload_tree();
                 self.load_working_changes();
@@ -965,11 +931,10 @@ impl Workspace {
                         *active = to.join(suffix);
                     }
                 }
-                self.message = Some(format!(
-                    "{}{} → {}",
-                    crate::i18n::tr("已重命名：", "Renamed: "),
-                    from.display(),
-                    to.display()
+                self.message = Some(tr_format!(
+                    WorkspaceDetailsRenamed,
+                    from = from.display(),
+                    to = to.display()
                 ));
                 self.reload_tree();
                 self.load_working_changes();
@@ -984,11 +949,7 @@ impl Workspace {
                 for p in to_close {
                     self.close_project_file(&p);
                 }
-                self.message = Some(format!(
-                    "{}{}",
-                    crate::i18n::tr("已删除：", "Deleted: "),
-                    path.display()
-                ));
+                self.message = Some(tr_format!(WorkspaceDetailsDeleted, path = path.display()));
                 self.reload_tree();
                 self.load_working_changes();
             }

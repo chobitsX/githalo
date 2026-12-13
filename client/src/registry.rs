@@ -1,5 +1,7 @@
 //! Persistent worktree registrations, repository groups, and successful fetch times.
 
+use crate::tr;
+use crate::tr_format;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
@@ -147,21 +149,28 @@ impl fmt::Display for RegistryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sqlite(error) => error.fmt(f),
-            Self::UnsupportedSchema(version) => {
-                write!(f, "当前客户端无法读取仓库登记库的版本 {version}")
-            }
-            Self::EmptyGroupName => f.write_str("请输入分组名称"),
-            Self::UnknownGroup(group) => write!(f, "分组 {} 已被移除", group.get()),
-            Self::UnknownWorktree(worktree) => {
-                write!(f, "工作树登记 {} 已被移除", worktree.get())
-            }
-            Self::RelativeWorktreeRoot(path) => {
-                write!(f, "工作树根目录需要绝对路径（{}）", path.display())
-            }
-            Self::WorktreeRootInUse(path) => {
-                write!(f, "工作树 {} 已登记", path.display())
-            }
-            Self::FetchTimeOutOfRange => f.write_str("获取时间超出可保存的范围"),
+            Self::UnsupportedSchema(version) => f.write_str(&tr_format!(
+                RegistryVersionGithaloCannotReadRepositoryDatabaseVersion,
+                version
+            )),
+            Self::EmptyGroupName => f.write_str(crate::i18n::GROUP_NAME_REQUIRED.get()),
+            Self::UnknownGroup(group) => f.write_str(&tr_format!(
+                RegistryGroupHasBeenRemoved,
+                value = group.get()
+            )),
+            Self::UnknownWorktree(worktree) => f.write_str(&tr_format!(
+                RegistryWorktreeRegistrationHasBeenRemoved,
+                value = worktree.get()
+            )),
+            Self::RelativeWorktreeRoot(path) => f.write_str(&tr_format!(
+                RegistryWorktreeRootMustBeAbsolutePath,
+                path = path.display()
+            )),
+            Self::WorktreeRootInUse(path) => f.write_str(&tr_format!(
+                RegistryWorktreeAlreadyRegistered,
+                path = path.display()
+            )),
+            Self::FetchTimeOutOfRange => f.write_str(tr!(REGISTRY_FETCH_TIMESTAMP_OUT_RANGE)),
         }
     }
 }

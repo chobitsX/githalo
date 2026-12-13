@@ -1,5 +1,11 @@
+#[path = "build/locales.rs"]
+mod locales;
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build/locales.rs");
+    println!("cargo:rerun-if-changed=locales");
+    locales::generate().expect("cannot compile translation resources");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
         || std::env::var_os("CARGO_FEATURE_DESKTOP").is_none()
     {

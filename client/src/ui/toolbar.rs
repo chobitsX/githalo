@@ -6,7 +6,9 @@ use super::components::*;
 use super::overlay::Overlay;
 use super::{Confirm, DesktopView, PaletteDown, PaletteUp, TextField, text_field};
 use actions::ToolbarAction;
-use githalo::i18n::{self, tr};
+use githalo::i18n;
+use githalo::i18n::msg;
+use githalo::tr;
 use githalo::workspace::{Workspace, WorktreeId};
 use gpui::{
     AnyElement, Context, Div, Entity, Focusable, FontWeight, Pixels, Role, ScrollStrategy,
@@ -60,9 +62,9 @@ impl PickerRow {
 
 pub(super) fn more_actions_tooltip() -> &'static str {
     if cfg!(target_os = "macos") {
-        tr("更多操作 (⇧⌘P)", "More Actions (⇧⌘P)")
+        tr!(TOOLBAR_MORE_ACTIONS_P)
     } else {
-        tr("更多操作 (Ctrl+Shift+P)", "More Actions (Ctrl+Shift+P)")
+        tr!(TOOLBAR_MORE_ACTIONS_CTRL_SHIFT_P)
     }
 }
 
@@ -115,10 +117,8 @@ impl DesktopView {
         self.remember_focus(window, cx);
         self.close_popup_menu(cx);
         let placeholder = match kind {
-            PickerKind::Repositories => {
-                tr("搜索仓库名、路径或分支…", "Search by name, path or branch…")
-            }
-            PickerKind::Actions => tr("查找操作…", "Find an action…"),
+            PickerKind::Repositories => msg::TOOLBAR_SEARCH_NAME_PATH_OR_BRANCH_ACTION,
+            PickerKind::Actions => msg::TOOLBAR_FIND_ACTION_ACTION,
         };
         let input = cx.new(|cx| TextField::search(placeholder, cx));
         cx.subscribe(&input, |view, field, _: &text_field::Changed, cx| {
@@ -248,16 +248,16 @@ impl DesktopView {
             .and_then(|w| self.workspace.repo(w.id))
             .map(|r| r.name.as_str());
         let scope_label = repo_name.map_or_else(
-            || tr("仓库", "Repositories").to_owned(),
-            |name| format!("{} · {name}", tr("当前仓库", "Current repository")),
+            || tr!(TOOLBAR_REPOSITORIES).to_owned(),
+            |name| format!("{} · {name}", tr!(TOOLBAR_CURRENT_REPOSITORY)),
         );
         let mut panel = div()
             .id("toolbar-popover")
             .role(Role::Dialog)
             .aria_label(if repositories {
-                tr("切换仓库", "Switch Repository")
+                tr!(TOOLBAR_SWITCH_REPOSITORY)
             } else {
-                tr("更多操作", "More Actions")
+                tr!(TOOLBAR_MORE_ACTIONS)
             })
             .key_context("ToolbarPicker")
             .track_focus(&self.overlay_focus)
@@ -298,7 +298,7 @@ impl DesktopView {
                     .px(px(5.))
                     .py(px(3.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("切换仓库", "Switch Repository")),
+                    .child(tr!(TOOLBAR_SWITCH_REPOSITORY)),
             );
         }
         panel = panel.child(picker.input.clone());
@@ -307,7 +307,7 @@ impl DesktopView {
             let mut menu = div()
                 .id("toolbar-action-groups")
                 .role(Role::Menu)
-                .aria_label(tr("可用操作", "Available actions"))
+                .aria_label(tr!(TOOLBAR_AVAILABLE_ACTIONS))
                 .flex()
                 .flex_col()
                 .child(section_label(&scope_label));
@@ -318,7 +318,7 @@ impl DesktopView {
                             .mt(px(3.))
                             .border_t_1()
                             .border_color(rgb(theme().border))
-                            .child(section_label(tr("应用", "Application"))),
+                            .child(section_label(tr!(TOOLBAR_APPLICATION))),
                     );
                 }
                 menu =
@@ -327,9 +327,9 @@ impl DesktopView {
             panel = panel.child(menu);
         } else if count == 0 {
             let label = match (repositories, query.is_empty()) {
-                (true, true) => tr("还没有已登记的仓库", "No repositories added yet"),
-                (true, false) => tr("没有匹配的仓库", "No matching repositories"),
-                _ => tr("没有匹配的操作", "No matching actions"),
+                (true, true) => tr!(TOOLBAR_NO_REPOSITORIES_ADDED_YET),
+                (true, false) => tr!(TOOLBAR_NO_MATCHING_REPOSITORIES),
+                _ => tr!(TOOLBAR_NO_MATCHING_ACTIONS),
             };
             panel = panel.child(
                 div()
@@ -375,9 +375,9 @@ impl DesktopView {
                         Role::Menu
                     })
                     .aria_label(if repositories {
-                        tr("仓库列表", "Repositories")
+                        tr!(COMMON_REPOSITORIES)
                     } else {
-                        tr("匹配的操作", "Matching actions")
+                        tr!(TOOLBAR_MATCHING_ACTIONS)
                     })
                     .child(list),
             );
@@ -398,16 +398,13 @@ impl DesktopView {
                             .text_size(rems(0.69))
                             .text_color(rgb(theme().muted))
                             .child(if count == 0 {
-                                tr("Esc 关闭", "Esc Close")
+                                tr!(TOOLBAR_ESC_CLOSE)
                             } else {
-                                tr(
-                                    "↑ ↓ 选择   ↵ 切换   Esc 关闭",
-                                    "↑ ↓ Select   ↵ Switch   Esc Close",
-                                )
+                                tr!(TOOLBAR_SELECT_SWITCH_ESC_CLOSE)
                             }),
                     )
                     .child(
-                        text_button("picker-add-repo", tr("添加仓库…", "Add Repository…"), false)
+                        text_button("picker-add-repo", tr!(TOOLBAR_ADD_REPOSITORY_ACTION), false)
                             .h(rems(1.5))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.run_toolbar_action(ToolbarAction::AddLocalRepo, window, cx)
@@ -491,9 +488,9 @@ impl DesktopView {
                 let current = scope == Some(*id);
                 let recent = show_recent && self.recent_repos.contains(&id.get());
                 let marker = if current {
-                    tr("当前", "Current")
+                    tr!(COMMON_CURRENT_REVIEW)
                 } else if recent {
-                    tr("最近", "Recent")
+                    tr!(TOOLBAR_RECENT)
                 } else {
                     ""
                 };

@@ -105,7 +105,7 @@ fn three_way_conflict_reads_all_stages_and_resolves_yours_theirs_and_both() {
 
     // a.txt -> AcceptYours
     let conflict_a = conflict_ops::read_conflict(&target, Path::new("a.txt")).unwrap();
-    assert_eq!(conflict_a.operation_label, "合并冲突");
+    assert_eq!(conflict_a.operation_label, "Merge Conflict");
     assert_eq!(conflict_a.base.as_ref().unwrap().content, "base-a\n");
     assert_eq!(conflict_a.yours.as_ref().unwrap().content, "yours-a\n");
     assert_eq!(conflict_a.theirs.as_ref().unwrap().content, "theirs-a\n");

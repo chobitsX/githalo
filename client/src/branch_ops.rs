@@ -1,5 +1,9 @@
 //! Explicit Git branch mutations and previews for single-ref Pull and Push.
 
+use crate::i18n::LocalizedText;
+use crate::i18n::msg;
+use crate::tr;
+use crate::tr_format;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 use std::process::{Command, Output};
@@ -21,7 +25,7 @@ pub use remote::{
 const HEADS: &[u8] = b"refs/heads/";
 const REMOTES: &[u8] = b"refs/remotes/";
 const TAGS: &[u8] = b"refs/tags/";
-const STALE: &str = "工作树、分支或操作目标已变更，请刷新后重试";
+const STALE: LocalizedText = msg::BRANCH_WORKTREE_BRANCH_OR_OPERATION_TARGET_CHANGED_REFRESH;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct WorktreeState {
@@ -40,12 +44,12 @@ impl WorktreeState {
             Some(0) => {
                 let name = line_content(&head.stdout)?;
                 if !name.starts_with(HEADS) {
-                    return Err("HEAD 没有指向本地分支".into());
+                    return Err(tr!(BRANCH_HEAD_DOES_NOT_POINT_LOCAL_BRANCH).into());
                 }
                 Some(os_string(name)?)
             }
             Some(1) => None,
-            _ => return Err(failure("无法读取 HEAD", &head)),
+            _ => return Err(failure(tr!(COMMON_FAILED_READ_HEAD), &head)),
         };
         let head_oid = match branch_ref.as_deref() {
             Some(reference) if !ref_exists(root, reference)? => None,
@@ -62,7 +66,7 @@ impl WorktreeState {
 
     fn verify(&self) -> Result<(), String> {
         if self.reread()? != *self {
-            return Err(STALE.into());
+            return Err(STALE.get().into());
         }
         Ok(())
     }
@@ -70,7 +74,7 @@ impl WorktreeState {
     fn reread(&self) -> Result<Self, String> {
         let current = Self::read(&self.target)?;
         if current.identity != self.identity {
-            return Err(STALE.into());
+            return Err(STALE.get().into());
         }
         Ok(current)
     }
@@ -163,7 +167,7 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
             "refs/remotes/",
             "refs/tags/",
         ]),
-        "无法读取分支与标签",
+        tr!(BRANCH_FAILED_READ_BRANCHES_TAGS),
     )?;
     // Git appends a newline even with a NUL-delimited format. A worktree path
     // can itself contain newlines, so consume the separator after the fields.
@@ -173,7 +177,8 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
     let mut tags = Vec::new();
     while !remaining.is_empty() {
         let mut next = || {
-            let (field, tail) = split_at_byte(remaining, 0).ok_or("Git 返回了不完整的分支记录")?;
+            let (field, tail) = split_at_byte(remaining, 0)
+                .ok_or(tr!(BRANCH_GIT_RETURNED_INCOMPLETE_BRANCH_RECORD))?;
             remaining = tail;
             Ok::<_, String>(field)
         };
@@ -187,7 +192,7 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
         remaining = remaining
             .strip_prefix(b"\n")
             .or_else(|| remaining.strip_prefix(b"\r\n"))
-            .ok_or("Git 返回了不完整的分支记录")?;
+            .ok_or(tr!(BRANCH_GIT_RETURNED_INCOMPLETE_BRANCH_RECORD))?;
 
         if !symref.is_empty() {
             continue;
@@ -254,20 +259,22 @@ pub fn create_branch(
     checkout: bool,
 ) -> Result<(), String> {
     if name.is_empty() || name.starts_with('-') || name == "@" {
-        return Err("请输入有效的新分支名".into());
+        return Err(tr!(COMMON_ENTER_VALID_NEW_BRANCH_NAME).into());
     }
     let state = &snapshot.state;
     state.verify()?;
     let checked_name = checked(
         state.command().args(["check-ref-format", "--branch", name]),
-        "无效的分支名",
+        tr!(COMMON_INVALID_BRANCH_NAME),
     )?;
     if line_content(&checked_name)? != name.as_bytes() || name == "@" {
-        return Err("请输入新的分支名".into());
+        return Err(tr!(BRANCH_ENTER_NEW_BRANCH_NAME).into());
     }
-    let start = start_oid.or(snapshot.head_oid()).ok_or("工作树尚无提交")?;
+    let start = start_oid
+        .or(snapshot.head_oid())
+        .ok_or(tr!(BRANCH_WORKTREE_HAS_NO_COMMITS))?;
     if !is_oid(start.as_bytes()) {
-        return Err("分支起点需要完整的提交 ID".into());
+        return Err(tr!(BRANCH_STARTING_POINT_REQUIRES_FULL_COMMIT_ID).into());
     }
     let start = commit_oid(&state.target.root, OsStr::new(start))?;
     state.verify()?;
@@ -289,16 +296,17 @@ pub fn create_branch(
         && let Ok(oid) = exact_ref_oid(&current, &reference)
     {
         let action = if checkout && current.branch_ref.as_deref() == Some(reference.as_os_str()) {
-            format!("已创建并切换到分支 {name}（{oid}）")
+            tr_format!(BranchCreatedSwitchedBranch, name, oid)
         } else {
-            format!("分支 {name} 已存在（{oid}）")
+            tr_format!(BranchAlreadyExists, name, oid)
         };
-        return Err(format!(
-            "{action}。{}",
-            operation_failure("Git 随后报告错误", &output)
+        return Err(tr_format!(
+            BranchActionDiagnostic,
+            action,
+            value = operation_failure(tr!(BRANCH_GIT_SUBSEQUENTLY_REPORTED_ERROR), &output)
         ));
     }
-    Err(operation_failure("无法创建分支", &output))
+    Err(operation_failure(tr!(BRANCH_FAILED_CREATE_BRANCH), &output))
 }
 
 pub fn switch_branch(snapshot: &BranchSnapshot, reference: &OsStr) -> Result<(), String> {
@@ -306,15 +314,15 @@ pub fn switch_branch(snapshot: &BranchSnapshot, reference: &OsStr) -> Result<(),
         .branches
         .iter()
         .find(|branch| branch.reference == reference)
-        .ok_or("请选择列表中的本地分支")?;
+        .ok_or(tr!(BRANCH_SELECT_LOCAL_BRANCH_LIST))?;
     // These are valid file-based refs but have another meaning to `git switch`.
     if branch.name == "-" || branch.name == "@" {
-        return Err("此分支名与 Git 的切换简写冲突".into());
+        return Err(tr!(BRANCH_NAME_CONFLICTS_GIT_CHECKOUT_SHORTHAND).into());
     }
     let state = &snapshot.state;
     state.verify()?;
     if exact_ref_oid(state, reference)? != branch.oid {
-        return Err(STALE.into());
+        return Err(STALE.get().into());
     }
     let mut command = state.command();
     let output = run(switch_command(&mut command).arg("--").arg(&branch.name))?;
@@ -325,13 +333,20 @@ pub fn switch_branch(snapshot: &BranchSnapshot, reference: &OsStr) -> Result<(),
         && current.branch_ref.as_deref() == Some(reference)
         && let Some(oid) = current.head_oid
     {
-        return Err(format!(
-            "当前已在分支 {}（{oid}）。{}",
-            branch.name.to_string_lossy(),
-            operation_failure("Git 在切换后报告错误", &output),
+        return Err(tr_format!(
+            BranchSwitchDiagnostic,
+            name = branch.name.to_string_lossy(),
+            oid,
+            value = operation_failure(
+                tr!(BRANCH_GIT_REPORTED_ERROR_AFTER_SWITCHING_BRANCHES),
+                &output
+            )
         ));
     }
-    Err(operation_failure("无法切换分支", &output))
+    Err(operation_failure(
+        tr!(BRANCH_FAILED_SWITCH_BRANCHES),
+        &output,
+    ))
 }
 
 /// Create a local branch directly from an explicit commit OID on `target`.
@@ -355,31 +370,31 @@ pub fn rename_branch(
         .branches
         .iter()
         .find(|branch| branch.reference == reference)
-        .ok_or("请选择列表中的本地分支")?;
+        .ok_or(tr!(BRANCH_SELECT_LOCAL_BRANCH_LIST))?;
     let new_name = new_name.trim();
     if new_name.is_empty() || new_name == "@" || new_name == "-" {
-        return Err("请输入有效的新分支名".into());
+        return Err(tr!(COMMON_ENTER_VALID_NEW_BRANCH_NAME).into());
     }
     let state = &snapshot.state;
     state.verify()?;
     if exact_ref_oid(state, reference)? != branch.oid {
-        return Err(STALE.into());
+        return Err(STALE.get().into());
     }
     let checked_name = checked(
         state
             .command()
             .args(["check-ref-format", "--branch", new_name]),
-        "无效的分支名",
+        tr!(COMMON_INVALID_BRANCH_NAME),
     )?;
     if line_content(&checked_name)? != new_name.as_bytes() {
-        return Err("请输入有效的新分支名".into());
+        return Err(tr!(COMMON_ENTER_VALID_NEW_BRANCH_NAME).into());
     }
     let new_ref = OsString::from(format!("refs/heads/{new_name}"));
     if new_ref == branch.reference {
-        return Err("新分支名与当前名称相同".into());
+        return Err(tr!(BRANCH_NEW_BRANCH_NAME_MATCHES_CURRENT_NAME).into());
     }
     if ref_exists(&state.target.root, &new_ref)? {
-        return Err(format!("分支 {new_name} 已存在"));
+        return Err(tr_format!(BranchAlreadyExistsNewName, new_name));
     }
     let output = run(state
         .command()
@@ -387,7 +402,7 @@ pub fn rename_branch(
         .arg(&branch.name)
         .arg(new_name))?;
     if !output.status.success() {
-        return Err(operation_failure("无法重命名分支", &output));
+        return Err(operation_failure(tr!(BRANCH_FAILED_RENAME_BRANCH), &output));
     }
     Ok(())
 }
@@ -402,20 +417,20 @@ pub fn delete_branch(
         .branches
         .iter()
         .find(|branch| branch.reference == reference)
-        .ok_or("请选择列表中的本地分支")?;
+        .ok_or(tr!(BRANCH_SELECT_LOCAL_BRANCH_LIST))?;
     let state = &snapshot.state;
     state.verify()?;
     if state.branch_ref.as_deref() == Some(reference) {
-        return Err("无法删除当前正在检出的分支".into());
+        return Err(tr!(BRANCH_CANNOT_DELETE_CURRENTLY_CHECKED_OUT_BRANCH).into());
     }
     if let Some(path) = &branch.worktree_path {
-        return Err(format!(
-            "分支已在工作树 {} 中检出，无法删除",
-            path.display()
+        return Err(tr_format!(
+            BranchCannotDeleteBranchWhileCheckedOutWorktree,
+            path = path.display()
         ));
     }
     if exact_ref_oid(state, reference)? != branch.oid {
-        return Err(STALE.into());
+        return Err(STALE.get().into());
     }
     let flag = if force { "-D" } else { "-d" };
     let output = run(state
@@ -425,9 +440,9 @@ pub fn delete_branch(
     if !output.status.success() {
         return Err(operation_failure(
             if force {
-                "无法强制删除分支"
+                tr!(BRANCH_FAILED_FORCE_DELETE_BRANCH)
             } else {
-                "无法删除分支（如分支尚未合并，可在确认后选择强制删除）"
+                tr!(BRANCH_FAILED_DELETE_BRANCH_UNMERGED_REVIEW_CHANGES_BEFORE)
             },
             &output,
         ));
@@ -447,17 +462,19 @@ pub fn list_remote_branches(target: &WorktreeTarget) -> Result<Vec<String>, Stri
             "--",
             "refs/remotes/",
         ]),
-        "无法读取远端分支",
+        tr!(BRANCH_FAILED_READ_REMOTE_BRANCHES),
     )?;
     let mut remaining = output.as_slice();
     let mut branches = Vec::new();
     while !remaining.is_empty() {
-        let (name, tail) = split_at_byte(remaining, 0).ok_or("Git 返回了不完整的远端分支记录")?;
-        let (symref, tail) = split_at_byte(tail, 0).ok_or("Git 返回了不完整的远端分支记录")?;
+        let (name, tail) = split_at_byte(remaining, 0)
+            .ok_or(tr!(BRANCH_GIT_RETURNED_INCOMPLETE_REMOTE_BRANCH_RECORD))?;
+        let (symref, tail) = split_at_byte(tail, 0)
+            .ok_or(tr!(BRANCH_GIT_RETURNED_INCOMPLETE_REMOTE_BRANCH_RECORD))?;
         remaining = tail
             .strip_prefix(b"\n")
             .or_else(|| tail.strip_prefix(b"\r\n"))
-            .ok_or("Git 返回了不完整的远端分支记录")?;
+            .ok_or(tr!(BRANCH_GIT_RETURNED_INCOMPLETE_REMOTE_BRANCH_RECORD))?;
         if !symref.is_empty() || name.is_empty() {
             continue;
         }
@@ -477,7 +494,10 @@ pub fn list_remote_branches(target: &WorktreeTarget) -> Result<Vec<String>, Stri
 
 /// 读取已配置的远端名称列表，按字节长度降序排列以支持含 `/` 远端名的最长前缀匹配。
 fn configured_remotes(state: &WorktreeState) -> Vec<String> {
-    let Ok(raw) = checked(state.command().arg("remote"), "无法读取远端列表") else {
+    let Ok(raw) = checked(
+        state.command().arg("remote"),
+        tr!(COMMON_FAILED_LIST_REMOTES),
+    ) else {
         return Vec::new();
     };
     let mut remotes: Vec<String> = String::from_utf8_lossy(&raw)
@@ -512,11 +532,11 @@ pub fn set_branch_upstream(
         .branches
         .iter()
         .find(|branch| branch.reference == reference)
-        .ok_or("请选择列表中的本地分支")?;
+        .ok_or(tr!(BRANCH_SELECT_LOCAL_BRANCH_LIST))?;
     let state = &snapshot.state;
     state.verify()?;
     if exact_ref_oid(state, reference)? != branch.oid {
-        return Err(STALE.into());
+        return Err(STALE.get().into());
     }
     let output = match upstream.map(str::trim).filter(|s| !s.is_empty()) {
         Some(target_upstream) => run(state
@@ -535,9 +555,9 @@ pub fn set_branch_upstream(
     if !output.status.success() {
         return Err(operation_failure(
             if upstream.is_some() {
-                "无法设置上游分支"
+                tr!(BRANCH_FAILED_SET_UPSTREAM_BRANCH)
             } else {
-                "无法解除上游分支"
+                tr!(BRANCH_FAILED_UNSET_UPSTREAM_BRANCH)
             },
             &output,
         ));
@@ -555,35 +575,38 @@ pub fn checkout_remote_branch(
         .remote_branches
         .iter()
         .find(|branch| branch.reference == remote_ref)
-        .ok_or("请选择列表中的远端分支")?;
+        .ok_or(tr!(BRANCH_SELECT_REMOTE_BRANCH_LIST))?;
     let local_name = local_name.trim();
     if local_name.is_empty() || local_name == "@" || local_name == "-" {
-        return Err("请输入有效的本地分支名".into());
+        return Err(tr!(BRANCH_ENTER_VALID_LOCAL_BRANCH_NAME).into());
     }
     let state = &snapshot.state;
     state.verify()?;
     if exact_ref_oid(state, remote_ref)? != remote.oid {
-        return Err(STALE.into());
+        return Err(STALE.get().into());
     }
     let checked_name = checked(
         state
             .command()
             .args(["check-ref-format", "--branch", local_name]),
-        "无效的分支名",
+        tr!(COMMON_INVALID_BRANCH_NAME),
     )?;
     if line_content(&checked_name)? != local_name.as_bytes() {
-        return Err("请输入有效的本地分支名".into());
+        return Err(tr!(BRANCH_ENTER_VALID_LOCAL_BRANCH_NAME).into());
     }
     let local_ref = OsString::from(format!("refs/heads/{local_name}"));
     if ref_exists(&state.target.root, &local_ref)? {
-        return Err(format!("本地分支 {local_name} 已存在"));
+        return Err(tr_format!(BranchLocalBranchAlreadyExists, local_name));
     }
     let mut command = state.command();
     let output = run(switch_command(&mut command)
         .args(["--track", "--create", local_name, "--"])
         .arg(remote_ref))?;
     if !output.status.success() {
-        return Err(operation_failure("无法检出远端分支", &output));
+        return Err(operation_failure(
+            tr!(BRANCH_FAILED_CHECK_OUT_REMOTE_BRANCH),
+            &output,
+        ));
     }
     Ok(())
 }
@@ -597,7 +620,7 @@ pub fn delete_remote_branch(
     let remote = remote.trim();
     let branch = branch.trim();
     if remote.is_empty() || branch.is_empty() {
-        return Err("远端名称与分支名称不能为空".into());
+        return Err(tr!(BRANCH_REMOTE_BRANCH_NAMES_CANNOT_BE_EMPTY).into());
     }
     let state = WorktreeState::read(target)?;
     let output = run(state.remote_command(OsStr::new(remote))?.args([
@@ -612,7 +635,7 @@ pub fn delete_remote_branch(
     ]))?;
     if !output.status.success() {
         return Err(crate::git::redact_urls_in_text(&operation_failure(
-            "无法删除远端分支",
+            tr!(BRANCH_FAILED_DELETE_REMOTE_BRANCH),
             &output,
         )));
     }
@@ -634,7 +657,7 @@ fn exact_ref_oid(state: &WorktreeState, reference: &OsStr) -> Result<String, Str
             .command()
             .args(["show-ref", "--verify", "--hash", "--"])
             .arg(reference),
-        "无法读取所选引用",
+        tr!(BRANCH_FAILED_READ_SELECTED_REFERENCE),
     )?;
     object_id(line_content(&output)?)
 }

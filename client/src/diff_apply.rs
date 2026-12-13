@@ -5,13 +5,25 @@
 //! - Commit workspace diff (`»` revert unstaged block in local file / unstage staged block in index;
 //!   `«` stage unstaged block into index)
 
+use crate::tr;
+use crate::tr_format;
 use std::{
     fs, io,
     path::{Component, Path},
 };
 
-/// Truncation sentinel prefix appended by `history.rs` and `staging/patch.rs` when a diff exceeds the preview limit.
-const TRUNCATED_MARKER_PREFIX: &str = "… 差异较大，仅预览前 ";
+/// A trailer is outside the patch, without a diff prefix. Keep this marker out
+/// of the translation so changing a message cannot make a partial patch writable.
+const TRUNCATED_LINE: &str = "… ";
+
+pub(crate) fn truncation_notice(full_context: bool) -> [&'static str; 4] {
+    let description = if full_context {
+        tr!(DIFF_FULL_PREVIEW_TRUNCATED)
+    } else {
+        tr!(DIFF_PREVIEW_TRUNCATED)
+    };
+    ["\n", TRUNCATED_LINE, description, " …"]
+}
 
 /// Semantic kind of a contiguous changed block inside a unified diff.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -53,7 +65,7 @@ pub struct ApplyBlockOutcome {
 
 /// Quick check whether a raw unified diff text supports byte-safe single-block application.
 pub fn is_diff_applicable(raw_diff: &str) -> bool {
-    if raw_diff.trim().is_empty() || raw_diff.contains(TRUNCATED_MARKER_PREFIX) {
+    if raw_diff.trim().is_empty() {
         return false;
     }
     let mut file_headers = 0usize;
@@ -64,7 +76,8 @@ pub fn is_diff_applicable(raw_diff: &str) -> bool {
             if file_headers > 1 {
                 return false;
             }
-        } else if line.starts_with("Binary files ")
+        } else if line.starts_with(TRUNCATED_LINE)
+            || line.starts_with("Binary files ")
             || line.starts_with("GIT binary patch")
             || line.starts_with("Subproject commit ")
         {
@@ -275,28 +288,28 @@ pub fn apply_diff_block_to_bytes(
     append: bool,
 ) -> Result<Vec<u8>, String> {
     if !is_diff_applicable(raw_diff) {
-        return Err("当前差异过大、为二进制文件或不支持单块操作".into());
+        return Err(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT).into());
     }
     if is_binary_bytes(right_bytes) {
-        return Err("目标文件为二进制文件，不支持按差异块写回".into());
+        return Err(tr!(DIFF_APPLY_CANNOT_APPLY_HUNK_BINARY_FILE).into());
     }
     let blocks = parse_diff_blocks(raw_diff);
     let block = blocks
         .get(block_index)
-        .ok_or_else(|| "所选差异块已过期，请刷新后重试".to_owned())?;
+        .ok_or_else(|| tr!(DIFF_APPLY_SELECTED_HUNK_OUT_DATE_REFRESH_TRY_AGAIN).to_owned())?;
 
     let lines: Vec<&[u8]> = right_bytes.split_inclusive(|&b| b == b'\n').collect();
     let start = block.new_offset;
     let end = start
         .checked_add(block.new_lines.len())
-        .ok_or_else(|| "差异块行号溢出".to_owned())?;
+        .ok_or_else(|| tr!(DIFF_APPLY_HUNK_LINE_NUMBER_OVERFLOW).to_owned())?;
     if end > lines.len() {
-        return Err("目标文件已被修改，行号不再匹配，请先刷新差异".into());
+        return Err(tr!(DIFF_APPLY_TARGET_FILE_CHANGED_LINE_NUMBERS_NO_LONGER).into());
     }
     for (idx, expected) in block.new_lines.iter().enumerate() {
         let actual = strip_line_ending(lines[start + idx]);
         if actual != strip_cr(expected.as_bytes()) {
-            return Err("目标文件内容已变化，请先刷新差异后再应用".into());
+            return Err(tr!(DIFF_APPLY_TARGET_FILE_CHANGED_REFRESH_DIFF_BEFORE_APPLYING).into());
         }
     }
 
@@ -339,28 +352,28 @@ pub fn apply_diff_block_to_left_bytes(
     block_index: usize,
 ) -> Result<Vec<u8>, String> {
     if !is_diff_applicable(raw_diff) {
-        return Err("当前差异过大、为二进制文件或不支持单块操作".into());
+        return Err(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT).into());
     }
     if is_binary_bytes(left_bytes) {
-        return Err("目标文件为二进制文件，不支持按差异块暂存".into());
+        return Err(tr!(DIFF_APPLY_CANNOT_STAGE_HUNK_BINARY_FILE).into());
     }
     let blocks = parse_diff_blocks(raw_diff);
     let block = blocks
         .get(block_index)
-        .ok_or_else(|| "所选差异块已过期，请刷新后重试".to_owned())?;
+        .ok_or_else(|| tr!(DIFF_APPLY_SELECTED_HUNK_OUT_DATE_REFRESH_TRY_AGAIN).to_owned())?;
 
     let lines: Vec<&[u8]> = left_bytes.split_inclusive(|&b| b == b'\n').collect();
     let start = block.old_offset;
     let end = start
         .checked_add(block.old_lines.len())
-        .ok_or_else(|| "差异块行号溢出".to_owned())?;
+        .ok_or_else(|| tr!(DIFF_APPLY_HUNK_LINE_NUMBER_OVERFLOW).to_owned())?;
     if end > lines.len() {
-        return Err("暂存区文件已被修改，行号不再匹配，请先刷新差异".into());
+        return Err(tr!(DIFF_APPLY_STAGED_FILE_CHANGED_LINE_NUMBERS_NO_LONGER).into());
     }
     for (idx, expected) in block.old_lines.iter().enumerate() {
         let actual = strip_line_ending(lines[start + idx]);
         if actual != strip_cr(expected.as_bytes()) {
-            return Err("暂存区文件内容已变化，请先刷新差异后再操作".into());
+            return Err(tr!(DIFF_APPLY_STAGED_CONTENT_CHANGED_REFRESH_DIFF_TRY_AGAIN).into());
         }
     }
 
@@ -407,9 +420,10 @@ pub fn apply_diff_block_to_local_file(
         Ok(bytes) => Some(bytes),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => {
-            return Err(format!(
-                "无法读取本地文件 {}（{err}）",
-                relative_path.display()
+            return Err(tr_format!(
+                DiffApplyFailedReadLocalFile,
+                relative_path = relative_path.display(),
+                err
             ));
         }
     };
@@ -420,11 +434,21 @@ pub fn apply_diff_block_to_local_file(
     if let Some(parent) = full_path.parent()
         && !parent.exists()
     {
-        fs::create_dir_all(parent)
-            .map_err(|err| format!("无法创建目标目录 {}（{err}）", parent.display()))?;
+        fs::create_dir_all(parent).map_err(|err| {
+            tr_format!(
+                DiffApplyFailedCreateDestinationDirectory,
+                parent = parent.display(),
+                err
+            )
+        })?;
     }
-    fs::write(&full_path, &updated)
-        .map_err(|err| format!("无法写入本地文件 {}（{err}）", relative_path.display()))?;
+    fs::write(&full_path, &updated).map_err(|err| {
+        tr_format!(
+            DiffApplyFailedWriteLocalFile,
+            relative_path = relative_path.display(),
+            err
+        )
+    })?;
 
     Ok(ApplyBlockOutcome {
         previous_bytes,
@@ -445,18 +469,29 @@ pub fn restore_local_file_bytes(
             if let Some(parent) = full_path.parent()
                 && !parent.exists()
             {
-                fs::create_dir_all(parent)
-                    .map_err(|err| format!("无法创建目标目录 {}（{err}）", parent.display()))?;
+                fs::create_dir_all(parent).map_err(|err| {
+                    tr_format!(
+                        DiffApplyFailedCreateDestinationDirectory,
+                        parent = parent.display(),
+                        err
+                    )
+                })?;
             }
-            fs::write(&full_path, bytes)
-                .map_err(|err| format!("无法撤销恢复本地文件 {}（{err}）", relative_path.display()))
+            fs::write(&full_path, bytes).map_err(|err| {
+                tr_format!(
+                    DiffApplyFailedRestoreLocalFileDuringUndo,
+                    relative_path = relative_path.display(),
+                    err
+                )
+            })
         }
         None => match fs::remove_file(&full_path) {
             Ok(()) => Ok(()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(format!(
-                "无法删除新建的本地文件 {}（{err}）",
-                relative_path.display()
+            Err(err) => Err(tr_format!(
+                DiffApplyFailedDeleteNewlyCreatedLocalFile,
+                relative_path = relative_path.display(),
+                err
             )),
         },
     }
@@ -464,18 +499,20 @@ pub fn restore_local_file_bytes(
 
 fn validate_worktree_relative_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
-        return Err("文件路径不能为空".into());
+        return Err(tr!(COMMON_FILE_PATH_CANNOT_BE_EMPTY).into());
     }
     let mut first = true;
     for component in path.components() {
         match component {
             Component::Normal(part) => {
                 if first && part == ".git" {
-                    return Err("不允许修改 .git 目录下的文件".into());
+                    return Err(tr!(DIFF_APPLY_CANNOT_MODIFY_FILES_INSIDE_GIT).into());
                 }
                 first = false;
             }
-            _ => return Err("文件路径必须位于当前仓库工作树内".into()),
+            _ => {
+                return Err(tr!(DIFF_APPLY_PATH_MUST_BE_INSIDE_CURRENT_REPOSITORY_WORKTREE).into());
+            }
         }
     }
     Ok(())
@@ -502,17 +539,17 @@ fn resolve_safe_local_target(
     worktree_root: &Path,
     relative_path: &Path,
 ) -> Result<std::path::PathBuf, String> {
-    let root_real =
-        fs::canonicalize(worktree_root).map_err(|err| format!("无法解析工作树根目录（{err}）"))?;
+    let root_real = fs::canonicalize(worktree_root)
+        .map_err(|err| tr_format!(DiffApplyFailedResolveWorktreeRoot, err))?;
     let mut cur = root_real.clone();
     for component in relative_path.components() {
         let Component::Normal(part) = component else {
-            return Err("文件路径必须位于当前仓库工作树内".into());
+            return Err(tr!(DIFF_APPLY_PATH_MUST_BE_INSIDE_CURRENT_REPOSITORY_WORKTREE).into());
         };
         cur.push(part);
         if let Ok(meta) = fs::symlink_metadata(&cur) {
             if meta.file_type().is_symlink() {
-                return Err("不支持直接对符号链接或其下路径执行单块写回".into());
+                return Err(tr!(DIFF_APPLY_CANNOT_APPLY_HUNK_OR_THROUGH_SYMBOLIC_LINK).into());
             }
         } else {
             break;
@@ -720,12 +757,21 @@ mod tests {
         );
         let err = apply_diff_block_to_bytes(b"keep\nmutated externally\n", diff, 0, false)
             .expect_err("must reject stale content");
-        assert!(err.contains("变化"));
+        assert!(err.contains("changed"));
 
         let truncated = format!("{diff}\n… 差异较大，仅预览前 512 KiB …");
         assert!(!is_diff_applicable(&truncated));
         let truncated_full = format!("{diff}\n… 差异较大，仅预览前 4 MiB …");
         assert!(!is_diff_applicable(&truncated_full));
+        let truncated_en = format!("{diff}\n… Large diff. Showing only the first 4 MiB …");
+        assert!(!is_diff_applicable(&truncated_en));
+        for full in [false, true] {
+            let mut rendered = diff.to_owned();
+            rendered.extend(truncation_notice(full));
+            assert!(!is_diff_applicable(&rendered));
+        }
+        let literal = diff.replace("+new", "+… 差异较大，仅预览前 512 KiB …");
+        assert!(is_diff_applicable(&literal));
         assert!(!is_diff_applicable(
             "diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n"
         ));

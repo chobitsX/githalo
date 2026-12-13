@@ -1,7 +1,9 @@
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::ffi::OsString;
 use std::sync::Arc;
 
-use githalo::i18n::{is_zh, tr};
 use githalo::rebase_ops::{RebaseStatus, RebaseTodoAction, RebaseTodoItem};
 use githalo::workspace::{Action, Panel, RepoOpAction, RepoOpPreview};
 use githalo::worktree::WorktreeTarget;
@@ -176,7 +178,7 @@ impl DesktopView {
             .map(|(cur, total)| format!(" · {cur}/{total}"))
             .unwrap_or_default();
         let kind_label = if status.is_interactive() {
-            tr("交互式 Rebase", "Interactive Rebase")
+            tr!(COMMON_INTERACTIVE_REBASE)
         } else {
             "Rebase"
         };
@@ -186,15 +188,8 @@ impl DesktopView {
                 theme().danger_bg,
                 theme().danger_border,
                 theme().error,
-                if is_zh() {
-                    format!("{kind_label} 冲突{step}")
-                } else {
-                    format!("{kind_label} Conflict{step}")
-                },
-                tr(
-                    "解决冲突后点击「继续 Rebase」，或跳过当前提交 / 中止恢复原分支",
-                    "Resolve conflicts then click Continue Rebase, or Skip / Abort to restore the original branch",
-                ),
+                tr_format!(RebaseDialogConflict, kind_label, step),
+                tr!(REBASE_DIALOG_RESOLVE_CONFLICTS_THEN_CLICK_CONTINUE_REBASE_OR),
             )
         } else {
             (
@@ -202,15 +197,8 @@ impl DesktopView {
                 theme().success_bg,
                 theme().success_border,
                 theme().success,
-                if is_zh() {
-                    format!("{kind_label} 就绪{step}")
-                } else {
-                    format!("{kind_label} Ready{step}")
-                },
-                tr(
-                    "冲突已解决并暂存，可继续重放后续提交",
-                    "All conflicts are resolved and staged; ready to continue replaying commits",
-                ),
+                tr_format!(RebaseDialogReady, kind_label, step),
+                tr!(REBASE_DIALOG_ALL_CONFLICTS_ARE_RESOLVED_STAGED_READY_CONTINUE),
             )
         };
 
@@ -220,7 +208,7 @@ impl DesktopView {
         let resolve_status = status.clone();
         let stopped_label = match status.stopped_oid() {
             Some(oid) => format!("{}  {}", short_oid(oid), status.stopped_subject()),
-            None => format!("基底 {}", short_oid(status.onto_oid())),
+            None => tr_format!(RebaseDialogBase, commit = short_oid(status.onto_oid())),
         };
 
         Some(
@@ -281,7 +269,7 @@ impl DesktopView {
                                             row.child(
                                                 command_button(
                                                     "open-rebase-conflicts",
-                                                    tr("查看冲突", "View Conflicts"),
+                                                    tr!(COMMON_VIEW_CONFLICTS),
                                                     false,
                                                     true,
                                                 )
@@ -299,7 +287,7 @@ impl DesktopView {
                                             icon_button(
                                                 "reload-rebase-state",
                                                 Icon::Reload,
-                                                tr("刷新 Rebase 状态", "Refresh Rebase State"),
+                                                tr!(REBASE_DIALOG_REFRESH_REBASE_STATE),
                                             )
                                             .on_click(
                                                 cx.listener(|view, _, _, cx| {
@@ -313,7 +301,7 @@ impl DesktopView {
                                         .child(
                                             command_button(
                                                 "continue-rebase",
-                                                tr("继续 Rebase", "Continue Rebase"),
+                                                tr!(REBASE_DIALOG_CONTINUE_REBASE),
                                                 !has_conflicts,
                                                 can_continue,
                                             )
@@ -336,7 +324,7 @@ impl DesktopView {
                                         .child(
                                             command_button(
                                                 "skip-rebase",
-                                                tr("跳过", "Skip"),
+                                                tr!(REBASE_DIALOG_SKIP),
                                                 false,
                                                 writable,
                                             )
@@ -359,7 +347,7 @@ impl DesktopView {
                                         .child(
                                             danger_button(
                                                 "abort-rebase",
-                                                tr("中止…", "Abort…"),
+                                                tr!(COMMON_ABORT_ACTION),
                                                 writable,
                                             )
                                             .when(
@@ -424,13 +412,13 @@ impl DesktopView {
             (
                 theme().danger_border,
                 theme().error,
-                format!("Rebase 冲突{step} · 剩 {conflicts} 个文件"),
+                tr_format!(RebaseDialogRebaseConflictsFilesRemaining, step, conflicts),
             )
         } else {
             (
                 theme().success_border,
                 theme().success,
-                format!("Rebase 就绪{step} · 可继续"),
+                tr_format!(RebaseDialogRebaseReadyContinue, step),
             )
         };
         Some(
@@ -460,7 +448,7 @@ impl DesktopView {
                         .child(
                             command_button(
                                 "sidebar-continue-rebase",
-                                "继续",
+                                tr!(COMMON_CONTINUE),
                                 conflicts == 0,
                                 can_continue,
                             )
@@ -478,33 +466,42 @@ impl DesktopView {
                             }),
                         )
                         .child(
-                            command_button("sidebar-skip-rebase", "跳过", false, writable)
-                                .h(px(24.))
-                                .text_size(px(11.5))
-                                .when(writable, |btn| {
-                                    btn.on_click(cx.listener(move |view, _, _, cx| {
-                                        view.dispatch_repo_op(
-                                            RepoOpAction::SkipRebase {
-                                                status: skip_status.clone(),
-                                            },
-                                            cx,
-                                        );
-                                    }))
-                                }),
+                            command_button(
+                                "sidebar-skip-rebase",
+                                tr!(REBASE_DIALOG_SKIP),
+                                false,
+                                writable,
+                            )
+                            .h(px(24.))
+                            .text_size(px(11.5))
+                            .when(writable, |btn| {
+                                btn.on_click(cx.listener(move |view, _, _, cx| {
+                                    view.dispatch_repo_op(
+                                        RepoOpAction::SkipRebase {
+                                            status: skip_status.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                            }),
                         )
                         .child(
-                            danger_button("sidebar-abort-rebase", "中止…", writable)
-                                .h(px(24.))
-                                .text_size(px(11.5))
-                                .when(writable, |btn| {
-                                    btn.on_click(cx.listener(move |view, _, window, cx| {
-                                        view.open_confirmation(
-                                            Dialog::AbortRebase(abort_status.clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                }),
+                            danger_button(
+                                "sidebar-abort-rebase",
+                                tr!(COMMON_ABORT_ACTION),
+                                writable,
+                            )
+                            .h(px(24.))
+                            .text_size(px(11.5))
+                            .when(writable, |btn| {
+                                btn.on_click(cx.listener(move |view, _, window, cx| {
+                                    view.open_confirmation(
+                                        Dialog::AbortRebase(abort_status.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                            }),
                         ),
                 ),
         )
@@ -550,7 +547,7 @@ impl DesktopView {
                                 theme().accent_border,
                                 theme().link,
                             ))
-                            .child(div().text_color(rgb(theme().subtle)).child("Rebase 到 →"))
+                            .child(div().text_color(rgb(theme().subtle)).child(tr!(REBASE_DIALOG_REBASE_ONTO)))
                             .child(pill(
                                 preview.onto_display().to_owned(),
                                 theme().success_bg,
@@ -559,7 +556,7 @@ impl DesktopView {
                             )),
                     )
                     .child(review_detail(
-                        "目标基底",
+                        tr!(REBASE_DIALOG_NEW_BASE),
                         short_oid(preview.onto_oid()).to_owned(),
                     ))
                     .child(
@@ -571,7 +568,7 @@ impl DesktopView {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(rgb(theme().muted))
-                                    .child(format!("待重放提交（{} 条）", preview.commits().len())),
+                                    .child(tr_format!(RebaseDialogCommitsReplay, count = preview.commits().len())),
                             )
                             .child(
                                 div()
@@ -605,7 +602,7 @@ impl DesktopView {
                                             div()
                                                 .text_size(px(11.5))
                                                 .text_color(rgb(theme().subtle))
-                                                .child("当前分支将直接快进到目标基底"),
+                                                .child(tr!(REBASE_DIALOG_CURRENT_BRANCH_WILL_FAST_FORWARD_NEW_BASE)),
                                         )
                                     }),
                             ),
@@ -614,7 +611,7 @@ impl DesktopView {
                         div()
                             .id("rebase-autostash")
                             .role(Role::CheckBox)
-                            .aria_label("自动暂存未提交改动")
+                            .aria_label(tr!(REBASE_AUTOSTASH))
                             .aria_toggled(if autostash {
                                 Toggled::True
                             } else {
@@ -629,7 +626,7 @@ impl DesktopView {
                             .py(px(3.))
                             .hover(|row| row.bg(rgb(theme().hover)))
                             .child(check_indicator(autostash))
-                            .child("自动暂存并在结束后恢复未提交改动（--autostash）")
+                            .child(tr!(REBASE_DIALOG_AUTOSTASH_DESCRIPTION))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(Overlay::Dialog(Dialog::Rebase(form))) =
                                     &mut view.overlay
@@ -642,12 +639,12 @@ impl DesktopView {
             }
             None => div().text_color(rgb(theme().subtle)).child(
                 if state.preparing {
-                    "正在读取 Rebase 预览…"
+                    tr!(REBASE_DIALOG_LOADING_REBASE_PREVIEW_ACTION)
                 } else {
                     state
                         .error
                         .as_deref()
-                        .unwrap_or("预览已更新，请重新选择分支")
+                        .unwrap_or(tr!(COMMON_PREVIEW_CHANGED_SELECT_BRANCH_AGAIN))
                 }
                 .to_owned(),
             ),
@@ -658,7 +655,7 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .min_h_0()
-            .child(dialog_heading("确认 Rebase 分支"))
+            .child(dialog_heading(tr!(REBASE_DIALOG_CONFIRM_BRANCH_REBASE)))
             .child(
                 div()
                     .id("rebase-review-body")
@@ -669,7 +666,7 @@ impl DesktopView {
                     .flex_col()
                     .gap(px(8.))
                     .child(review_detail(
-                        tr("仓库", "Repository"),
+                        tr!(COMMON_REPOSITORY),
                         githalo::platform::display_path(&form.target.root)
                             .display()
                             .to_string(),
@@ -682,25 +679,30 @@ impl DesktopView {
                     .justify_end()
                     .items_center()
                     .gap(px(8.))
-                    .child(text_button("cancel-rebase", "取消", false).on_click(
-                        cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                    ))
                     .child(
-                        command_button("confirm-rebase", "开始 Rebase", true, ready).when(
-                            ready,
-                            |btn| {
-                                btn.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.dispatch_repo_op(
-                                        RepoOpAction::ExecuteRebase {
-                                            preview_id,
-                                            autostash,
-                                        },
-                                        cx,
-                                    );
-                                    view.dismiss_overlay_after_submit(window, cx);
-                                }))
-                            },
+                        text_button("cancel-rebase", tr!(COMMON_CANCEL), false).on_click(
+                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
+                    )
+                    .child(
+                        command_button(
+                            "confirm-rebase",
+                            tr!(REBASE_DIALOG_START_REBASE),
+                            true,
+                            ready,
+                        )
+                        .when(ready, |btn| {
+                            btn.on_click(cx.listener(move |view, _, window, cx| {
+                                view.dispatch_repo_op(
+                                    RepoOpAction::ExecuteRebase {
+                                        preview_id,
+                                        autostash,
+                                    },
+                                    cx,
+                                );
+                                view.dismiss_overlay_after_submit(window, cx);
+                            }))
+                        }),
                     ),
             )
     }
@@ -730,7 +732,7 @@ impl DesktopView {
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(theme().muted))
-                        .child("按从旧到新顺序应用以下提交（可上/下调整顺序、切换 Pick / Reword / Squash / Fixup / Drop）："),
+                        .child(tr!(REBASE_DIALOG_COMMITS_RUN_OLDEST_NEWEST_REORDER_THEM_OR)),
                 )
                 .child(
                     div()
@@ -793,20 +795,23 @@ impl DesktopView {
                                             )
                                             .h(px(22.))
                                             .px(px(6.))
-                                            .when(idx + 1 < total, |btn| {
-                                                btn.on_click(cx.listener(
-                                                    move |view, _, _, cx| {
-                                                        if let Some(Overlay::Dialog(
-                                                            Dialog::InteractiveRebase(form),
-                                                        )) = &mut view.overlay
-                                                            && idx + 1 < form.rows.len()
-                                                        {
-                                                            form.rows.swap(idx, idx + 1);
-                                                            cx.notify();
-                                                        }
-                                                    },
-                                                ))
-                                            }),
+                                            .when(
+                                                idx + 1 < total,
+                                                |btn| {
+                                                    btn.on_click(cx.listener(
+                                                        move |view, _, _, cx| {
+                                                            if let Some(Overlay::Dialog(
+                                                                Dialog::InteractiveRebase(form),
+                                                            )) = &mut view.overlay
+                                                                && idx + 1 < form.rows.len()
+                                                            {
+                                                                form.rows.swap(idx, idx + 1);
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                                },
+                                            ),
                                         )
                                         .child(pill(row.kind.label(), bg, border, fg))
                                         .child(
@@ -819,12 +824,13 @@ impl DesktopView {
                                         .child(
                                             elide(row.original_subject.clone())
                                                 .flex_1()
-                                                .text_color(rgb(if row.kind == InteractiveRowKind::Drop
-                                                {
-                                                    theme().subtle
-                                                } else {
-                                                    theme().text
-                                                })),
+                                                .text_color(rgb(
+                                                    if row.kind == InteractiveRowKind::Drop {
+                                                        theme().subtle
+                                                    } else {
+                                                        theme().text
+                                                    },
+                                                )),
                                         )
                                         .child(div().flex().gap(px(3.)).children(
                                             kinds.into_iter().enumerate().map(|(k_idx, kind)| {
@@ -853,16 +859,15 @@ impl DesktopView {
                                                             if r.message_input.is_none() {
                                                                 let initial =
                                                                     r.original_subject.clone();
-                                                                r.message_input = Some(cx.new(
-                                                                    |cx| {
+                                                                r.message_input =
+                                                                    Some(cx.new(|cx| {
                                                                         TextField::new(
-                                                                            "新提交说明",
+                                                                            msg::REBASE_NEW_MESSAGE,
                                                                             initial,
                                                                             false,
                                                                             cx,
                                                                         )
-                                                                    },
-                                                                ));
+                                                                    }));
                                                             }
                                                         } else {
                                                             r.message_input = None;
@@ -880,7 +885,7 @@ impl DesktopView {
                     div()
                         .id("interactive-rebase-autostash")
                         .role(Role::CheckBox)
-                        .aria_label("自动暂存未提交改动")
+                        .aria_label(tr!(REBASE_AUTOSTASH))
                         .aria_toggled(if autostash {
                             Toggled::True
                         } else {
@@ -895,7 +900,7 @@ impl DesktopView {
                         .py(px(3.))
                         .hover(|row| row.bg(rgb(theme().hover)))
                         .child(check_indicator(autostash))
-                        .child("自动暂存并在结束后恢复未提交改动（--autostash）")
+                        .child(tr!(REBASE_DIALOG_AUTOSTASH_DESCRIPTION))
                         .on_click(cx.listener(|view, _, _, cx| {
                             if let Some(Overlay::Dialog(Dialog::InteractiveRebase(form))) =
                                 &mut view.overlay
@@ -908,12 +913,12 @@ impl DesktopView {
         } else {
             div().text_color(rgb(theme().subtle)).child(
                 if state.preparing {
-                    "正在读取可改写的提交清单…"
+                    tr!(REBASE_DIALOG_LOADING_COMMITS_REWRITE_ACTION)
                 } else {
                     state
                         .error
                         .as_deref()
-                        .unwrap_or("无法读取交互式 Rebase 范围")
+                        .unwrap_or(tr!(REBASE_DIALOG_FAILED_READ_INTERACTIVE_REBASE_RANGE))
                 }
                 .to_owned(),
             )
@@ -924,10 +929,7 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .min_h_0()
-            .child(dialog_heading(tr(
-                "交互式 Rebase（Interactive Rebase）",
-                "Interactive Rebase",
-            )))
+            .child(dialog_heading(tr!(REBASE_DIALOG_INTERACTIVE_REBASE)))
             .child(body)
             .children(
                 form.error
@@ -941,7 +943,7 @@ impl DesktopView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-interactive-rebase", tr("取消", "Cancel"), false)
+                        text_button("cancel-interactive-rebase", tr!(COMMON_CANCEL), false)
                             .on_click(
                                 cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                             ),
@@ -949,7 +951,7 @@ impl DesktopView {
                     .child(
                         command_button(
                             "confirm-interactive-rebase",
-                            tr("开始交互式 Rebase", "Start Interactive Rebase"),
+                            tr!(REBASE_DIALOG_START_INTERACTIVE_REBASE),
                             true,
                             ready,
                         )
@@ -985,13 +987,8 @@ impl DesktopView {
                     .map(|f| f.read(cx).text().trim().to_owned())
                     .unwrap_or_else(|| row.original_subject.trim().to_owned());
                 if msg.is_empty() {
-                    form.error = Some(
-                        tr(
-                            "Reword 提交的新说明不能为空，请填写或改回 Pick",
-                            "Reword commit message cannot be empty",
-                        )
-                        .into(),
-                    );
+                    form.error =
+                        Some(tr!(REBASE_DIALOG_REWORD_COMMIT_MESSAGE_CANNOT_BE_EMPTY).into());
                     cx.notify();
                     return;
                 }
@@ -999,24 +996,14 @@ impl DesktopView {
         }
         match first_kept {
             None => {
-                form.error = Some(
-                    tr(
-                        "不能将全部提交都设为 Drop，至少保留一条提交",
-                        "Cannot drop all commits; keep at least one commit",
-                    )
-                    .into(),
-                );
+                form.error =
+                    Some(tr!(REBASE_DIALOG_CANNOT_DROP_ALL_COMMITS_KEEP_LEAST_ONE_COMMIT).into());
                 cx.notify();
                 return;
             }
             Some(InteractiveRowKind::Squash | InteractiveRowKind::Fixup) => {
-                form.error = Some(
-                    tr(
-                        "第一条未丢弃的提交不能设为 Squash 或 Fixup（缺少可合并的前置提交）",
-                        "The first kept commit cannot be Squash or Fixup",
-                    )
-                    .into(),
-                );
+                form.error =
+                    Some(tr!(REBASE_DIALOG_FIRST_KEPT_COMMIT_CANNOT_BE_SQUASH_OR_FIXUP).into());
                 cx.notify();
                 return;
             }
@@ -1078,18 +1065,19 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr("中止 Rebase", "Abort Rebase")))
+            .child(dialog_heading(tr!(COMMON_ABORT_REBASE)))
             .child(review_detail(
-                tr("仓库", "Repository"),
-                githalo::platform::display_path(&status.worktree().root).display().to_string(),
+                tr!(COMMON_REPOSITORY),
+                githalo::platform::display_path(&status.worktree().root)
+                    .display()
+                    .to_string(),
             ))
             .child(review_detail(
-                tr("原分支", "Original branch"),
+                tr!(REBASE_DIALOG_ORIGINAL_BRANCH),
                 status.head_name().to_owned(),
             ))
-            .child(div().text_color(rgb(theme().muted)).child(tr(
-                "中止将放弃当前 Rebase 进度，并完整恢复到 Rebase 开始前的分支与提交状态。",
-                "Aborting discards the rebase in progress and restores the branch to its original state.",
+            .child(div().text_color(rgb(theme().muted)).child(tr!(
+                REBASE_DIALOG_ABORTING_DISCARDS_REBASE_PROGRESS_RESTORES_BRANCH_ITS
             )))
             .child(
                 div()
@@ -1098,27 +1086,23 @@ impl DesktopView {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-abort-rebase", tr("取消", "Cancel"), false).on_click(
+                        text_button("cancel-abort-rebase", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
                     .child(
-                        danger_button(
-                            "confirm-abort-rebase",
-                            tr("中止 Rebase", "Abort Rebase"),
-                            enabled,
-                        )
-                        .when(enabled, |btn| {
-                            btn.on_click(cx.listener(move |view, _, window, cx| {
-                                view.close_overlay(window, cx);
-                                view.dispatch_repo_op(
-                                    RepoOpAction::AbortRebase {
-                                        status: status.clone(),
-                                    },
-                                    cx,
-                                );
-                            }))
-                        }),
+                        danger_button("confirm-abort-rebase", tr!(COMMON_ABORT_REBASE), enabled)
+                            .when(enabled, |btn| {
+                                btn.on_click(cx.listener(move |view, _, window, cx| {
+                                    view.close_overlay(window, cx);
+                                    view.dispatch_repo_op(
+                                        RepoOpAction::AbortRebase {
+                                            status: status.clone(),
+                                        },
+                                        cx,
+                                    );
+                                }))
+                            }),
                     ),
             )
     }

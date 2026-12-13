@@ -195,7 +195,7 @@ fn rebase_conflict_recovery_supports_continue_skip_and_abort_across_fresh_reads(
     let status1 = rebase_ops::read_state(&target1).unwrap().unwrap();
     assert_eq!(status1.conflicts(), &[PathBuf::from("shared.txt")]);
     let conflict = conflict_ops::read_conflict(&target1, Path::new("shared.txt")).unwrap();
-    assert_eq!(conflict.operation_label, "Rebase 冲突");
+    assert_eq!(conflict.operation_label, "Rebase Conflict");
     conflict_ops::resolve_conflict(&conflict, &ConflictStrategy::KeepBothYoursFirst).unwrap();
 
     let ready1 = rebase_ops::read_state(&target1).unwrap().unwrap();

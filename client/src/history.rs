@@ -1,3 +1,5 @@
+use crate::tr;
+use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -54,33 +56,24 @@ pub struct Commit {
 fn format_fallback_relative_label(
     fallback_date: &str,
     today: chrono::NaiveDate,
-    zh: bool,
+    locale: crate::i18n::Locale,
 ) -> Option<String> {
     let commit_date = chrono::NaiveDate::parse_from_str(fallback_date.trim(), "%Y-%m-%d").ok()?;
     let diff = today.signed_duration_since(commit_date).num_days();
     if diff == 0 {
-        Some(if zh { "今天" } else { "Today" }.to_owned())
+        Some(tr!(TIME_TODAY, locale).to_owned())
     } else if diff == 1 {
-        Some(if zh { "昨天" } else { "Yesterday" }.to_owned())
+        Some(tr!(TIME_YESTERDAY, locale).to_owned())
     } else if (2..7).contains(&diff) {
-        Some(if zh {
-            format!("{diff} 天前")
-        } else {
-            format!("{diff}d ago")
-        })
+        Some(tr_format!(in locale, TimeDaysAgo, diff))
     } else {
         None
     }
 }
 
-fn format_minutes_ago(mins: i64, zh: bool) -> String {
-    if zh {
-        format!("{mins} 分钟前")
-    } else if mins == 1 {
-        "1 minute ago".to_owned()
-    } else {
-        format!("{mins} minutes ago")
-    }
+fn format_minutes_ago(mins: i64, locale: crate::i18n::Locale) -> String {
+    let mins = mins as usize;
+    tr_format!(in locale, TimeMinutesAgo, mins)
 }
 
 /// 根据给定当前时间与语言，将提交时间戳格式化为分档精细时间文本：
@@ -89,7 +82,7 @@ pub fn format_commit_time_with_now<Tz: chrono::TimeZone>(
     timestamp: Option<i64>,
     fallback_date: &str,
     now: &chrono::DateTime<Tz>,
-    zh: bool,
+    locale: crate::i18n::Locale,
 ) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -104,26 +97,18 @@ where
             .signed_duration_since(dt.date_naive())
             .num_days();
         if (0..60).contains(&elapsed_secs) {
-            return if zh { "刚刚" } else { "Just now" }.to_owned();
+            return tr!(TIME_JUST_NOW, locale).to_owned();
         } else if (60..3600).contains(&elapsed_secs) {
-            return format_minutes_ago(elapsed_secs / 60, zh);
+            return format_minutes_ago(elapsed_secs / 60, locale);
         } else if elapsed_secs >= 3600 && day_diff == 0 {
-            return if zh {
-                format!("今天 {}", dt.format("%H:%M"))
-            } else {
-                format!("Today {}", dt.format("%H:%M"))
-            };
+            return tr_format!(in locale, RevisionToday, time = dt.format("%H:%M"));
         } else if elapsed_secs >= 3600 && day_diff == 1 {
-            return if zh {
-                format!("昨天 {}", dt.format("%H:%M"))
-            } else {
-                format!("Yesterday {}", dt.format("%H:%M"))
-            };
+            return tr_format!(in locale, RevisionYesterday, time = dt.format("%H:%M"));
         } else {
             return dt.format("%Y-%m-%d %H:%M").to_string();
         }
     }
-    format_fallback_relative_label(fallback_date, now.date_naive(), zh)
+    format_fallback_relative_label(fallback_date, now.date_naive(), locale)
         .unwrap_or_else(|| fallback_date.to_owned())
 }
 
@@ -134,9 +119,12 @@ pub fn format_commit_time(
     format: CommitTimeFormat,
 ) -> String {
     match format {
-        CommitTimeFormat::Relative => {
-            format_commit_time_with_now(commit.timestamp, &commit.date, now, crate::i18n::is_zh())
-        }
+        CommitTimeFormat::Relative => format_commit_time_with_now(
+            commit.timestamp,
+            &commit.date,
+            now,
+            crate::i18n::current_locale(),
+        ),
         CommitTimeFormat::Absolute => format_commit_short_datetime(commit),
     }
 }
@@ -184,7 +172,7 @@ pub fn format_commit_detail_time_with_now<Tz: chrono::TimeZone>(
     timestamp: Option<i64>,
     fallback_date: &str,
     now: &chrono::DateTime<Tz>,
-    zh: bool,
+    locale: crate::i18n::Locale,
 ) -> String
 where
     Tz::Offset: std::fmt::Display,
@@ -200,18 +188,21 @@ where
             .signed_duration_since(dt.date_naive())
             .num_days();
         return if (0..60).contains(&elapsed_secs) {
-            format!("{exact} · {}", if zh { "刚刚" } else { "Just now" })
+            format!("{exact} · {}", tr!(TIME_JUST_NOW, locale))
         } else if (60..3600).contains(&elapsed_secs) {
-            format!("{exact} · {}", format_minutes_ago(elapsed_secs / 60, zh))
+            format!(
+                "{exact} · {}",
+                format_minutes_ago(elapsed_secs / 60, locale)
+            )
         } else if elapsed_secs >= 3600 && day_diff == 0 {
-            format!("{exact} · {}", if zh { "今天" } else { "Today" })
+            format!("{exact} · {}", tr!(TIME_TODAY, locale))
         } else if elapsed_secs >= 3600 && day_diff == 1 {
-            format!("{exact} · {}", if zh { "昨天" } else { "Yesterday" })
+            format!("{exact} · {}", tr!(TIME_YESTERDAY, locale))
         } else {
             exact.to_string()
         };
     }
-    if let Some(rel) = format_fallback_relative_label(fallback_date, now.date_naive(), zh) {
+    if let Some(rel) = format_fallback_relative_label(fallback_date, now.date_naive(), locale) {
         format!("{fallback_date} · {rel}")
     } else {
         fallback_date.to_owned()
@@ -229,7 +220,7 @@ pub fn format_commit_detail_time(
             commit.timestamp,
             &commit.date,
             now,
-            crate::i18n::is_zh(),
+            crate::i18n::current_locale(),
         ),
         CommitTimeFormat::Absolute => format_commit_exact_datetime(commit),
     }
@@ -367,10 +358,10 @@ pub fn recent_for_branch(
             return Ok(Vec::new());
         }
         let oid = std::str::from_utf8(&verified.stdout)
-            .map_err(|_| "分支提交 ID 无效")?
+            .map_err(|_| tr!(REVISION_INVALID_BRANCH_COMMIT_ID))?
             .trim();
         if !is_oid(oid.as_bytes()) {
-            return Err("分支提交 ID 无效".into());
+            return Err(tr!(REVISION_INVALID_BRANCH_COMMIT_ID).into());
         }
         cmd.arg(oid);
     } else {
@@ -383,10 +374,10 @@ pub fn recent_for_branch(
                 .map_err(|e| e.to_string())?;
             if result.status.success() {
                 let oid = std::str::from_utf8(&result.stdout)
-                    .map_err(|_| "提交 ID 无效")?
+                    .map_err(|_| tr!(REVISION_INVALID_COMMIT_ID))?
                     .trim();
                 if !is_oid(oid.as_bytes()) {
-                    return Err("提交 ID 无效".into());
+                    return Err(tr!(REVISION_INVALID_COMMIT_ID).into());
                 }
                 cmd.arg(oid);
             }
@@ -403,7 +394,7 @@ pub fn recent_for_branch(
         let mut next = || {
             iter.next()
                 .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| "Git 返回了不完整的提交记录".to_owned())
+                .ok_or_else(|| tr!(REVISION_GIT_RETURNED_INCOMPLETE_COMMIT_RECORD).to_owned())
         };
         let oid = String::from_utf8_lossy(oid).into_owned();
         let refs = refs_by_oid.remove(&oid).unwrap_or_default();
@@ -527,7 +518,7 @@ fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
 /// sorted by priority: current HEAD branch -> local branches -> remote branches -> tags.
 pub fn containing_refs(root: &Path, oid: &str) -> Result<Vec<CommitRef>, String> {
     if !is_oid(oid.as_bytes()) {
-        return Err("无效的提交 ID".into());
+        return Err(tr!(INVALID_COMMIT_ID).into());
     }
     let head_sym = read_command(root)
         .args(["symbolic-ref", "--quiet", "HEAD"])
@@ -624,7 +615,7 @@ pub(crate) fn diff_tree(root: &Path) -> Command {
 // Read the stored first parent. A shallow boundary must not be presented as a root commit.
 fn comparison(root: &Path, oid: &str) -> Result<Command, String> {
     if !is_oid(oid.as_bytes()) {
-        return Err("无效的提交 ID".into());
+        return Err(tr!(INVALID_COMMIT_ID).into());
     }
     let object = run(read_command(root).args(["cat-file", "commit", oid]))?;
     let parent = object
@@ -633,16 +624,17 @@ fn comparison(root: &Path, oid: &str) -> Result<Command, String> {
         .find_map(|line| line.strip_prefix(b"parent "));
     let mut cmd = diff_tree(root);
     if let Some(raw) = parent {
-        let parent = std::str::from_utf8(raw).map_err(|_| "父提交 ID 无效")?;
+        let parent =
+            std::str::from_utf8(raw).map_err(|_| tr!(REVISION_INVALID_PARENT_COMMIT_ID))?;
         if !is_oid(parent.as_bytes()) {
-            return Err("父提交 ID 无效".into());
+            return Err(tr!(REVISION_INVALID_PARENT_COMMIT_ID).into());
         }
         let exists = read_command(root)
             .args(["cat-file", "-e", parent])
             .git_output()
             .map_err(|e| e.to_string())?;
         if !exists.status.success() {
-            return Err("本地缺少父提交，无法比较这次变更（浅克隆或对象缺失）".into());
+            return Err(tr!(REVISION_CANNOT_COMPARE_CHANGES_BECAUSE_PARENT_COMMIT_MISSING).into());
         }
         cmd.arg(parent);
     }
@@ -671,7 +663,7 @@ fn read_commit_meta_batch(
     let mut bodies = BTreeMap::new();
     for oid in oids {
         if !is_oid(oid.as_bytes()) {
-            return Err("无效的提交 ID".into());
+            return Err(tr!(INVALID_COMMIT_ID).into());
         }
     }
     if oids.is_empty() {
@@ -787,7 +779,7 @@ fn empty_tree_oid(root: &Path) -> Result<String, String> {
     }
     let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if !is_oid(oid.as_bytes()) {
-        return Err("无法计算空树对象 ID".into());
+        return Err(tr!(REVISION_FAILED_COMPUTE_EMPTY_TREE_ID).into());
     }
     Ok(oid)
 }
@@ -922,7 +914,7 @@ pub fn changed_files_for_commits(
     cmd.args(["--name-status", "-z", "--stdin"]);
     let raw = run_with_stdin(&mut cmd, &stdin_data).map_err(|err| {
         if err.contains("bad object") || err.contains("Invalid revision") {
-            "本地缺少父提交，无法比较这次变更（浅克隆或对象缺失）".to_owned()
+            tr!(REVISION_CANNOT_COMPARE_CHANGES_BECAUSE_PARENT_COMMIT_MISSING).to_owned()
         } else {
             err
         }
@@ -1043,9 +1035,11 @@ fn parse_name_status_z(data: &[u8]) -> Result<Vec<ChangedFile>, String> {
     let mut result = Vec::new();
     while let Some(code) = iter.next() {
         let status = std::str::from_utf8(code)
-            .map_err(|_| "Git 文件状态无效")?
+            .map_err(|_| tr!(REVISION_INVALID_GIT_FILE_STATUS))?
             .to_owned();
-        let mut next_path = || os_string(iter.next().ok_or("Git 文件路径缺失")?).map(PathBuf::from);
+        let mut next_path = || {
+            os_string(iter.next().ok_or(tr!(REVISION_MISSING_GIT_FILE_PATH))?).map(PathBuf::from)
+        };
         let first = next_path()?;
         let (path, previous_path) = if status.starts_with(['R', 'C']) {
             (next_path()?, Some(first))
@@ -1097,11 +1091,11 @@ fn file_pathspec(path: &Path) -> Result<OsString, String> {
     let mut spec = b":(top,glob)".to_vec();
     let mut parts = path.components().peekable();
     if parts.peek().is_none() {
-        return Err("文件路径为空".into());
+        return Err(tr!(COMMON_FILE_PATH_EMPTY).into());
     }
     while let Some(component) = parts.next() {
         let Component::Normal(name) = component else {
-            return Err("文件路径必须位于工作树内".into());
+            return Err(tr!(COMMON_FILE_PATH_MUST_BE_INSIDE_WORKTREE).into());
         };
         let last = parts.peek().is_none();
         for (index, &byte) in name.as_encoded_bytes().iter().enumerate() {
@@ -1186,12 +1180,9 @@ fn file_diff_from_with_stdin(
     let (status, truncated, mut data) = result.map_err(|e| e.to_string())?;
     if truncated {
         data.truncate(limit as usize);
-        let notice = if options.full_context {
-            "\n… 差异较大，仅预览前 4 MiB …"
-        } else {
-            "\n… 差异较大，仅预览前 512 KiB …"
-        };
-        data.extend_from_slice(notice.as_bytes());
+        for part in crate::diff_apply::truncation_notice(options.full_context) {
+            data.extend_from_slice(part.as_bytes());
+        }
     } else if !status.success() {
         return Err(String::from_utf8_lossy(&error).trim().to_owned());
     }
@@ -1200,11 +1191,11 @@ fn file_diff_from_with_stdin(
 
 fn verify_worktree_path(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
-        return Err("文件路径为空".into());
+        return Err(tr!(COMMON_FILE_PATH_EMPTY).into());
     }
     for component in path.components() {
         if !matches!(component, Component::Normal(_)) {
-            return Err("文件路径必须位于工作树内".into());
+            return Err(tr!(COMMON_FILE_PATH_MUST_BE_INSIDE_WORKTREE).into());
         }
     }
     Ok(())
@@ -1218,7 +1209,7 @@ pub fn file_history(root: &Path, path: &Path) -> Result<Vec<Commit>, String> {
 /// List commits touching `path` (following renames) reachable from `revision` (`"HEAD"` or commit OID).
 pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<Commit>, String> {
     if revision != "HEAD" && !is_oid(revision.as_bytes()) {
-        return Err("无效的提交修订".into());
+        return Err(tr!(REVISION_INVALID_COMMIT_REVISION).into());
     }
     verify_worktree_path(path)?;
     let mut cmd = read_command(root);
@@ -1244,7 +1235,7 @@ pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<C
         let mut next = || {
             iter.next()
                 .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| "Git 返回了不完整的文件历史记录".to_owned())
+                .ok_or_else(|| tr!(REVISION_GIT_RETURNED_INCOMPLETE_FILE_HISTORY_RECORD).to_owned())
         };
         commits.push(Commit {
             oid: String::from_utf8_lossy(oid).into_owned(),
@@ -1266,7 +1257,7 @@ pub fn file_blame(root: &Path, revision: &str, path: &Path) -> Result<Vec<BlameL
     const MAX_BLAME_LINES: usize = 15_000;
     const MAX_BLAME_BYTES: usize = 16 * 1024 * 1024;
     if revision != "HEAD" && !is_oid(revision.as_bytes()) {
-        return Err("无效的提交修订".into());
+        return Err(tr!(REVISION_INVALID_COMMIT_REVISION).into());
     }
     verify_worktree_path(path)?;
     let mut cmd = read_command(root);
@@ -1386,7 +1377,7 @@ pub fn compare_revisions(
     to_oid: &str,
 ) -> Result<Vec<ChangedFile>, String> {
     if !is_oid(from_oid.as_bytes()) || !is_oid(to_oid.as_bytes()) {
-        return Err("无效的比较提交 ID".into());
+        return Err(tr!(REVISION_INVALID_COMMIT_ID_COMPARISON).into());
     }
     let mut cmd = diff_tree(root);
     cmd.args([from_oid, to_oid]);
@@ -1430,7 +1421,7 @@ pub fn compare_file_diff_with_options(
     options: DiffQueryOptions,
 ) -> Result<String, String> {
     if !is_oid(from_oid.as_bytes()) || !is_oid(to_oid.as_bytes()) {
-        return Err("无效的比较提交 ID".into());
+        return Err(tr!(REVISION_INVALID_COMMIT_ID_COMPARISON).into());
     }
     let mut cmd = diff_tree(root);
     cmd.args([from_oid, to_oid]);
@@ -1439,7 +1430,7 @@ pub fn compare_file_diff_with_options(
 
 fn diff_working_tree_cmd(root: &Path, from_oid: &str) -> Result<Command, String> {
     if !is_oid(from_oid.as_bytes()) {
-        return Err("无效的比较提交 ID".into());
+        return Err(tr!(REVISION_INVALID_COMMIT_ID_COMPARISON).into());
     }
     let mut cmd = read_command(root);
     cmd.args([
@@ -1486,7 +1477,7 @@ pub fn compare_working_tree_file_diff_with_options(
 /// Return all parents of `oid` in stored commit header order.
 pub(crate) fn commit_parents(root: &Path, oid: &str) -> Result<Vec<String>, String> {
     if !is_oid(oid.as_bytes()) {
-        return Err("无效的提交 ID".into());
+        return Err(tr!(INVALID_COMMIT_ID).into());
     }
     let object = run(read_command(root).args(["cat-file", "commit", oid]))?;
     let mut parents = Vec::new();
@@ -1495,9 +1486,10 @@ pub(crate) fn commit_parents(root: &Path, oid: &str) -> Result<Vec<String>, Stri
         .take_while(|line| !line.is_empty())
     {
         if let Some(raw) = line.strip_prefix(b"parent ") {
-            let parent = std::str::from_utf8(raw).map_err(|_| "父提交 ID 无效")?;
+            let parent =
+                std::str::from_utf8(raw).map_err(|_| tr!(REVISION_INVALID_PARENT_COMMIT_ID))?;
             if !is_oid(parent.as_bytes()) {
-                return Err("父提交 ID 无效".into());
+                return Err(tr!(REVISION_INVALID_PARENT_COMMIT_ID).into());
             }
             parents.push(parent.to_owned());
         }
@@ -1562,7 +1554,7 @@ pub fn file_diff_to_parent_with_options(
     options: DiffQueryOptions,
 ) -> Result<String, String> {
     if !is_oid(parent_oid.as_bytes()) || !is_oid(oid.as_bytes()) {
-        return Err("无效的提交 ID".into());
+        return Err(tr!(INVALID_COMMIT_ID).into());
     }
     let mut cmd = diff_tree(root);
     cmd.args([parent_oid, oid]);
@@ -1616,7 +1608,7 @@ pub fn file_content_at_revision(
     path: &Path,
 ) -> Result<ProjectFileContent, String> {
     if !is_oid(oid.as_bytes()) {
-        return Err("无效的提交 ID".into());
+        return Err(tr!(INVALID_COMMIT_ID).into());
     }
     let spec = git_path_spec_arg(oid, path)?;
     // Check object size first to avoid buffering gigantic blobs.
@@ -1626,10 +1618,10 @@ pub fn file_content_at_revision(
         .git_output()
         .map_err(|e| e.to_string())?;
     if !size_out.status.success() {
-        return Err(format!(
-            "修订 {} 中不存在文件 {}",
-            oid.get(..8).unwrap_or(oid),
-            path.display()
+        return Err(tr_format!(
+            RevisionDoesNotContainFile,
+            value = oid.get(..8).unwrap_or(oid),
+            path = path.display()
         ));
     }
     let total_bytes: u64 = String::from_utf8_lossy(&size_out.stdout)
@@ -1778,12 +1770,9 @@ fn run_no_index_diff(
     // `git diff --no-index` exits 0 when identical and 1 when differences exist.
     if truncated {
         data.truncate(limit as usize);
-        let notice = if options.full_context {
-            "\n… 差异较大，仅预览前 4 MiB …"
-        } else {
-            "\n… 差异较大，仅预览前 512 KiB …"
-        };
-        data.extend_from_slice(notice.as_bytes());
+        for part in crate::diff_apply::truncation_notice(options.full_context) {
+            data.extend_from_slice(part.as_bytes());
+        }
     } else if !matches!(status.code(), Some(0 | 1)) {
         return Err(String::from_utf8_lossy(&err).trim().to_owned());
     }
@@ -1865,11 +1854,11 @@ pub fn diff_commit_file_with_local_with_options(
     options: DiffQueryOptions,
 ) -> Result<LocalCompareDiff, String> {
     if oids.is_empty() {
-        return Err("未选择提交".into());
+        return Err(tr!(REVISION_NO_COMMIT_SELECTED).into());
     }
     for oid in oids {
         if !is_oid(oid.as_bytes()) {
-            return Err("无效的提交 ID".into());
+            return Err(tr!(INVALID_COMMIT_ID).into());
         }
     }
     verify_worktree_path(&file.path)?;
@@ -1880,7 +1869,7 @@ pub fn diff_commit_file_with_local_with_options(
     let (left_oid, left_path, fallback_path) = if use_before {
         let before_oid = if let Some(parent) = explicit_parent {
             if !is_oid(parent.as_bytes()) {
-                return Err("无效的父提交 ID".into());
+                return Err(tr!(REVISION_INVALID_PARENT_COMMIT_ID_REVISION).into());
             }
             Some(parent.to_owned())
         } else if oids.len() == 1 {
@@ -1967,12 +1956,12 @@ pub fn diff_commit_file_with_local_with_options(
         let oid = left_oid.as_deref().expect("left exists");
         let spec = git_path_spec_arg(oid, &left_path)?;
         let blob = read_blob_bounded(root, &spec, MAX_PREVIEW_BYTES)?;
-        let mut tmp_file =
-            tempfile::NamedTempFile::new().map_err(|e| format!("无法创建临时比较文件（{e}）"))?;
+        let mut tmp_file = tempfile::NamedTempFile::new()
+            .map_err(|e| tr_format!(RevisionFailedCreateTemporaryComparisonFile, e))?;
         tmp_file
             .write_all(&blob)
             .and_then(|_| tmp_file.flush())
-            .map_err(|e| format!("无法写入临时比较文件（{e}）"))?;
+            .map_err(|e| tr_format!(RevisionFailedWriteTemporaryComparisonFile, e))?;
         let right_arg = if right_exists {
             abs_local.as_path()
         } else {
@@ -2022,7 +2011,7 @@ pub(crate) fn build_files_patch_ordered(
     reverse_non_contiguous: bool,
 ) -> Result<String, String> {
     if oids.is_empty() || files.is_empty() {
-        return Err("未选择提交或文件".into());
+        return Err(tr!(COMMON_NO_COMMIT_OR_FILE_SELECTED).into());
     }
     let mut specs = Vec::new();
     let mut seen = HashSet::new();
@@ -2053,7 +2042,7 @@ pub(crate) fn build_files_patch_ordered(
     if oids.len() == 1 {
         let mut cmd = if let Some(parent) = explicit_parent {
             if !is_oid(parent.as_bytes()) {
-                return Err("无效的父提交 ID".into());
+                return Err(tr!(REVISION_INVALID_PARENT_COMMIT_ID_REVISION).into());
             }
             let mut c = diff_tree(root);
             c.args([parent, &oids[0]]);
@@ -2197,42 +2186,42 @@ mod tests {
         // 20 秒前 -> 刚刚 / Just now
         let secs_20 = ts_of("2026-12-09T13:48:10+08:00");
         assert_eq!(
-            format_commit_time_with_now(secs_20, "2026-12-09", &now, true),
+            format_commit_time_with_now(secs_20, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
             "刚刚"
         );
         assert_eq!(
-            format_commit_time_with_now(secs_20, "2026-12-09", &now, false),
+            format_commit_time_with_now(secs_20, "2026-12-09", &now, crate::i18n::Locale::EnUs),
             "Just now"
         );
 
         // 1 分钟前（英文单数）
         let min_1 = ts_of("2026-12-09T13:47:10+08:00");
         assert_eq!(
-            format_commit_time_with_now(min_1, "2026-12-09", &now, true),
+            format_commit_time_with_now(min_1, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
             "1 分钟前"
         );
         assert_eq!(
-            format_commit_time_with_now(min_1, "2026-12-09", &now, false),
+            format_commit_time_with_now(min_1, "2026-12-09", &now, crate::i18n::Locale::EnUs),
             "1 minute ago"
         );
 
         // 49 分钟前 & 59 分钟前边界
         let mins_49 = ts_of("2026-12-09T12:59:30+08:00");
         assert_eq!(
-            format_commit_time_with_now(mins_49, "2026-12-09", &now, true),
+            format_commit_time_with_now(mins_49, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
             "49 分钟前"
         );
         assert_eq!(
-            format_commit_time_with_now(mins_49, "2026-12-09", &now, false),
+            format_commit_time_with_now(mins_49, "2026-12-09", &now, crate::i18n::Locale::EnUs),
             "49 minutes ago"
         );
         let mins_59 = ts_of("2026-12-09T12:48:31+08:00");
         assert_eq!(
-            format_commit_time_with_now(mins_59, "2026-12-09", &now, true),
+            format_commit_time_with_now(mins_59, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
             "59 分钟前"
         );
         assert_eq!(
-            format_commit_time_with_now(mins_59, "2026-12-09", &now, false),
+            format_commit_time_with_now(mins_59, "2026-12-09", &now, crate::i18n::Locale::EnUs),
             "59 minutes ago"
         );
 
@@ -2242,74 +2231,104 @@ mod tests {
             .with_timezone(&offset);
         let prev_night = ts_of("2026-12-08T23:55:00+08:00");
         assert_eq!(
-            format_commit_time_with_now(prev_night, "2026-12-08", &midnight_now, true),
+            format_commit_time_with_now(
+                prev_night,
+                "2026-12-08",
+                &midnight_now,
+                crate::i18n::Locale::ZhCn
+            ),
             "20 分钟前"
         );
         assert_eq!(
-            format_commit_time_with_now(prev_night, "2026-12-08", &midnight_now, false),
+            format_commit_time_with_now(
+                prev_night,
+                "2026-12-08",
+                &midnight_now,
+                crate::i18n::Locale::EnUs
+            ),
             "20 minutes ago"
         );
 
         // 今天早些时候（>= 1 小时）
         let today_earlier = ts_of("2026-12-09T12:14:05+08:00");
         assert_eq!(
-            format_commit_time_with_now(today_earlier, "2026-12-09", &now, true),
+            format_commit_time_with_now(
+                today_earlier,
+                "2026-12-09",
+                &now,
+                crate::i18n::Locale::ZhCn
+            ),
             "今天 12:14"
         );
         assert_eq!(
-            format_commit_time_with_now(today_earlier, "2026-12-09", &now, false),
+            format_commit_time_with_now(
+                today_earlier,
+                "2026-12-09",
+                &now,
+                crate::i18n::Locale::EnUs
+            ),
             "Today 12:14"
         );
 
         // 昨天
         let yesterday = ts_of("2026-12-08T18:05:51+08:00");
         assert_eq!(
-            format_commit_time_with_now(yesterday, "2026-12-08", &now, true),
+            format_commit_time_with_now(yesterday, "2026-12-08", &now, crate::i18n::Locale::ZhCn),
             "昨天 18:05"
         );
         assert_eq!(
-            format_commit_time_with_now(yesterday, "2026-12-08", &now, false),
+            format_commit_time_with_now(yesterday, "2026-12-08", &now, crate::i18n::Locale::EnUs),
             "Yesterday 18:05"
         );
 
         // 2 天前与去年
         let two_days_ago = ts_of("2026-12-07T18:01:00+08:00");
         assert_eq!(
-            format_commit_time_with_now(two_days_ago, "2026-12-07", &now, true),
+            format_commit_time_with_now(
+                two_days_ago,
+                "2026-12-07",
+                &now,
+                crate::i18n::Locale::ZhCn
+            ),
             "2026-12-07 18:01"
         );
         assert_eq!(
-            format_commit_time_with_now(two_days_ago, "2026-12-07", &now, false),
+            format_commit_time_with_now(
+                two_days_ago,
+                "2026-12-07",
+                &now,
+                crate::i18n::Locale::EnUs
+            ),
             "2026-12-07 18:01"
         );
         let last_year = ts_of("2025-11-03T09:05:12+08:00");
         assert_eq!(
-            format_commit_time_with_now(last_year, "2025-11-03", &now, true),
+            format_commit_time_with_now(last_year, "2025-11-03", &now, crate::i18n::Locale::ZhCn),
             "2025-11-03 09:05"
         );
 
         // 未来时间戳直接展示完整年月时分
         let future = ts_of("2026-12-09T14:20:00+08:00");
         assert_eq!(
-            format_commit_time_with_now(future, "2026-12-09", &now, true),
+            format_commit_time_with_now(future, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
             "2026-12-09 14:20"
         );
 
         // 缺省 timestamp 时降级
         assert_eq!(
-            format_commit_time_with_now(None, "2026-12-09", &now, true),
+            format_commit_time_with_now(None, "2026-12-09", &now, crate::i18n::Locale::ZhCn),
             "今天"
         );
         assert_eq!(
-            format_commit_time_with_now(None, "2026-12-08", &now, false),
+            format_commit_time_with_now(None, "2026-12-08", &now, crate::i18n::Locale::EnUs),
             "Yesterday"
         );
         assert_eq!(
-            format_commit_time_with_now(None, "2026-12-07", &now, true),
+            format_commit_time_with_now(None, "2026-12-07", &now, crate::i18n::Locale::ZhCn),
             "2 天前"
         );
         assert_eq!(
-            format_commit_time_with_now(None, "2026-11-01", &now, false),
+            format_commit_time_with_now(None, "2026-11-01", &now, crate::i18n::Locale::EnUs),
             "2026-11-01"
         );
     }
@@ -2373,7 +2392,7 @@ mod tests {
                 ts_of("2026-12-09T13:48:10+08:00"),
                 "2026-12-09",
                 &now,
-                true
+                crate::i18n::Locale::ZhCn
             ),
             "2026-12-09 13:48:10 · 刚刚"
         );
@@ -2382,7 +2401,7 @@ mod tests {
                 ts_of("2026-12-09T12:59:30+08:00"),
                 "2026-12-09",
                 &now,
-                false
+                crate::i18n::Locale::EnUs
             ),
             "2026-12-09 12:59:30 · 49 minutes ago"
         );
@@ -2391,7 +2410,7 @@ mod tests {
                 ts_of("2026-12-09T12:14:05+08:00"),
                 "2026-12-09",
                 &now,
-                true
+                crate::i18n::Locale::ZhCn
             ),
             "2026-12-09 12:14:05 · 今天"
         );
@@ -2400,7 +2419,7 @@ mod tests {
                 ts_of("2026-12-08T18:05:51+08:00"),
                 "2026-12-08",
                 &now,
-                false
+                crate::i18n::Locale::EnUs
             ),
             "2026-12-08 18:05:51 · Yesterday"
         );
@@ -2409,7 +2428,7 @@ mod tests {
                 ts_of("2026-12-07T18:01:00+08:00"),
                 "2026-12-07",
                 &now,
-                true
+                crate::i18n::Locale::ZhCn
             ),
             "2026-12-07 18:01:00"
         );

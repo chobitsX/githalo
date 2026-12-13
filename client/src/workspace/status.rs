@@ -1,6 +1,8 @@
 use super::*;
 use crate::i18n::{AutoFetchInterval, AutoFetchScope};
 use crate::registry::HistoricalCounts;
+use crate::tr;
+use crate::tr_format;
 use crate::worktree::{SyncCounts, SyncStatus, UpstreamStatus};
 use std::ffi::OsStr;
 use std::sync::{Condvar, Mutex, atomic::AtomicBool};
@@ -218,9 +220,11 @@ fn parse_sync_status(snapshot: &SyncSnapshot) -> ParsedSyncStatus {
             (
                 display_ref(branch_ref),
                 match upstream {
-                    UpstreamStatus::NotConfigured => Some("未设置上游".to_owned()),
-                    UpstreamStatus::Unavailable { .. } => Some("上游引用不可用".into()),
-                    UpstreamStatus::Deleted { .. } => Some("上游已删除".into()),
+                    UpstreamStatus::NotConfigured => Some(tr!(COMMON_NO_UPSTREAM).to_owned()),
+                    UpstreamStatus::Unavailable { .. } => {
+                        Some(tr!(SYNC_UPSTREAM_REFERENCE_UNAVAILABLE).into())
+                    }
+                    UpstreamStatus::Deleted { .. } => Some(tr!(SYNC_UPSTREAM_DELETED).into()),
                     UpstreamStatus::ReadFailed { reason } => Some(reason.clone()),
                     UpstreamStatus::Resolved { comparison, .. } => {
                         comparison.as_ref().err().cloned()
@@ -228,15 +232,17 @@ fn parse_sync_status(snapshot: &SyncSnapshot) -> ParsedSyncStatus {
                 },
             )
         }
-        SyncStatus::DetachedHead { head_oid } => {
-            (head_oid.chars().take(8).collect(), Some("分离 HEAD".into()))
-        }
+        SyncStatus::DetachedHead { head_oid } => (
+            head_oid.chars().take(8).collect(),
+            Some(tr!(COMMON_DETACHED_HEAD).into()),
+        ),
         SyncStatus::UnbornBranch { branch_ref, .. } => {
-            (display_ref(branch_ref), Some("尚无提交".into()))
+            (display_ref(branch_ref), Some(tr!(COMMON_NO_COMMITS).into()))
         }
-        SyncStatus::WorktreeUnavailable { reason } => {
-            ("—".into(), Some(format!("工作树不可访问（{reason}）")))
-        }
+        SyncStatus::WorktreeUnavailable { reason } => (
+            "—".into(),
+            Some(tr_format!(SyncCannotAccessWorktree, reason)),
+        ),
         SyncStatus::ReadFailed { reason } => ("—".into(), Some(reason.clone())),
     };
     ParsedSyncStatus {
@@ -309,6 +315,17 @@ impl RepoRow {
         Self::new(target)
     }
 
+    #[doc(hidden)]
+    pub fn test_with_status(target: WorktreeTarget, status: SyncStatus) -> Self {
+        let mut row = Self::new(target.clone());
+        row.snapshot = Some(SyncSnapshot {
+            worktree: target,
+            status,
+        });
+        row.publish();
+        row
+    }
+
     pub(super) fn new(target: WorktreeTarget) -> Self {
         let name = target
             .root
@@ -366,7 +383,7 @@ impl RepoRow {
         self.issue = parsed.issue;
         if let Some((previous, message)) = &self.failure {
             if source(previous).is_some() && source(previous) == source(&snapshot.status) {
-                self.issue = Some(format!("Fetch 失败（{message}）"));
+                self.issue = Some(tr_format!(SyncFetchFailed, message));
                 self.counts = self.confirmed.as_ref().map(|c| c.counts);
                 self.historical_at = self.confirmed.as_ref().map(|c| c.at);
                 self.historical = self.counts.is_some();
@@ -378,6 +395,44 @@ impl RepoRow {
 }
 
 impl Workspace {
+    /// Refresh labels once per language change. Dismiss transient notices but
+    /// keep operation failures and their original Git diagnostics available.
+    pub fn on_language_changed(&mut self) {
+        self.message = None;
+        self.daily.notice = None;
+        if let Some(group) = self.groups.iter_mut().find(|group| group.id.is_none()) {
+            group.name = tr!(UNGROUPED).into();
+        }
+        let mut retry = Vec::new();
+        for repo in &mut self.repos {
+            match repo.comparison_issue() {
+                // Some read errors already contain formatted paths and OS errors.
+                // Retry only these local reads on the existing status pool.
+                Some(ComparisonIssue::Unavailable | ComparisonIssue::ReadFailed) => {
+                    retry.push(repo.target.id);
+                }
+                Some(_) => repo.publish(),
+                None => {}
+            }
+        }
+        for id in retry {
+            self.start_status(id);
+        }
+        if let Some(linked) = &mut self.active_linked
+            && let Some(snapshot) = &linked.snapshot
+        {
+            if matches!(
+                snapshot.status,
+                SyncStatus::WorktreeUnavailable { .. } | SyncStatus::ReadFailed { .. }
+            ) {
+                self.load_active_linked_status();
+            } else {
+                linked.issue = parse_sync_status(snapshot).issue;
+            }
+        }
+        self.bump_board_version();
+    }
+
     pub(super) fn start_status(&mut self, id: WorktreeId) {
         self.start_status_inner(id, false);
     }
@@ -802,13 +857,8 @@ impl Workspace {
         if let Some(tracker) = self.batch_fetch.as_ref()
             && tracker.cancelling
         {
-            self.message = Some(
-                crate::i18n::tr(
-                    "正在取消上一批刷新，请稍候完成后再启动新批次",
-                    "Previous batch fetch is still cancelling; wait for it to settle",
-                )
-                .to_owned(),
-            );
+            self.message =
+                Some(tr!(SYNC_PREVIOUS_BATCH_FETCH_STILL_CANCELLING_WAIT_SETTLE).to_owned());
             return;
         }
 
@@ -850,7 +900,7 @@ impl Workspace {
 
         if let Some(tracker) = self.batch_fetch.as_mut().filter(|t| !t.cancelling) {
             if tracker.label != label {
-                tracker.label = crate::i18n::tr("多个分组", "Multiple Groups").to_owned();
+                tracker.label = tr!(SYNC_MULTIPLE_GROUPS).to_owned();
             }
             for id in queued {
                 if tracker.pending.insert(id) {
@@ -910,17 +960,12 @@ impl Workspace {
             }
             if tracker.pending.is_empty() {
                 let notice = tracker.cancelling.then(|| {
-                    if crate::i18n::is_zh() {
-                        format!(
-                            "已取消批量刷新（已完成 {}/{}，跳过剩余 {} 个）",
-                            tracker.completed, tracker.total, tracker.cancelled_count
-                        )
-                    } else {
-                        format!(
-                            "Cancelled batch fetch ({}/{} finished, {} skipped)",
-                            tracker.completed, tracker.total, tracker.cancelled_count
-                        )
-                    }
+                    tr_format!(
+                        SyncCancelledBatchFetchFinishedSkipped,
+                        completed = tracker.completed,
+                        total = tracker.total,
+                        cancelled_count = tracker.cancelled_count
+                    )
                 });
                 Some(notice)
             } else {
@@ -951,7 +996,7 @@ impl Workspace {
                         && self.repo(*other).and_then(|r| r.common.as_ref()) == common.as_ref())
         }) {
             if self.selected == Some(id) {
-                self.message = Some("当前仓库的写操作结束后可再次获取".into());
+                self.message = Some(tr!(SYNC_FETCH_AGAIN_WHEN_WRITE_OPERATION_FINISHES).into());
             }
             return;
         }
@@ -963,7 +1008,8 @@ impl Workspace {
                 .any(|r| r.target.id != id && r.fetching && r.common.as_ref() == Some(common_dir))
         {
             if self.selected == Some(id) {
-                self.message = Some("同仓库的关联工作树正在获取远端引用，请稍候".into());
+                self.message =
+                    Some(tr!(SYNC_LINKED_WORKTREE_FETCHING_REMOTE_REFERENCES_PLEASE_WAIT).into());
             }
             return;
         }
@@ -1020,7 +1066,7 @@ impl Workspace {
                         && self.repo(*other).and_then(|r| r.common.as_ref()) == common.as_ref())
         }) {
             if self.selected == Some(id) {
-                self.message = Some("当前仓库的写操作结束后可再次刷新".into());
+                self.message = Some(tr!(SYNC_REFRESH_AGAIN_WHEN_WRITE_OPERATION_FINISHES).into());
             }
             return false;
         }
@@ -1290,11 +1336,7 @@ impl Workspace {
         let mut affected = vec![target.id];
         match result {
             Err(err) => {
-                self.message = Some(if crate::i18n::is_zh() {
-                    format!("获取远端失败：{err}")
-                } else {
-                    format!("Fetch failed: {err}")
-                });
+                self.message = Some(tr_format!(SyncFetchFailedErr, err));
                 if let Some(row) = self.repo_mut(target.id) {
                     row.failure = Some((before.status, err));
                     row.publish();
@@ -1867,64 +1909,45 @@ fn is_auto_fetch_due(
 }
 
 fn format_fetch_all_summary(outcome: &FetchAllOutcome) -> String {
-    let zh = crate::i18n::is_zh();
     if outcome.remote_count == 0 {
-        return if zh {
-            "当前仓库未配置远端仓库".into()
-        } else {
-            "No remotes configured for this repository".into()
-        };
+        return tr!(SYNC_NO_REMOTES_CONFIGURED_REPOSITORY).into();
     }
     let mut parts = Vec::new();
     if outcome.new_branches > 0 {
-        parts.push(if zh {
-            format!("新增 {} 个分支", outcome.new_branches)
-        } else {
-            format!("{} new branch(es)", outcome.new_branches)
-        });
+        parts.push(tr_format!(
+            SyncNewBranch,
+            new_branches = outcome.new_branches
+        ));
     }
     if outcome.updated_branches > 0 {
-        parts.push(if zh {
-            format!("更新 {} 个分支", outcome.updated_branches)
-        } else {
-            format!("{} updated", outcome.updated_branches)
-        });
+        parts.push(tr_format!(
+            SyncUpdated,
+            updated_branches = outcome.updated_branches
+        ));
     }
     if outcome.pruned_branches > 0 {
-        parts.push(if zh {
-            format!("清理 {} 个已删分支", outcome.pruned_branches)
-        } else {
-            format!("{} pruned", outcome.pruned_branches)
-        });
+        parts.push(tr_format!(
+            SyncPruned,
+            pruned_branches = outcome.pruned_branches
+        ));
     }
     if outcome.updated_tags > 0 {
-        parts.push(if zh {
-            format!("更新 {} 个标签", outcome.updated_tags)
-        } else {
-            format!("{} tag(s)", outcome.updated_tags)
-        });
+        parts.push(tr_format!(SyncTag, updated_tags = outcome.updated_tags));
     }
     let mut message = if parts.is_empty() {
-        if zh {
-            format!("已获取全部远端（共 {} 个），已是最新", outcome.remote_count)
-        } else {
-            format!(
-                "Fetched {} remote(s) — already up to date",
-                outcome.remote_count
-            )
-        }
-    } else if zh {
-        format!("已获取远端更新：{}", parts.join("、"))
+        tr_format!(
+            SyncFetchedRemoteAlreadyUpDate,
+            remote_count = outcome.remote_count
+        )
     } else {
-        format!("Fetched remotes: {}", parts.join(", "))
+        tr_format!(
+            SyncFetchedRemotes,
+            summary = parts.join(tr!(LIST_SEPARATOR))
+        )
     };
     if !outcome.warnings.is_empty() {
-        let warning = outcome.warnings.join("；");
-        if zh {
-            message.push_str(&format!("（部分远端失败：{warning}）"));
-        } else {
-            message.push_str(&format!(" (partial failures: {warning})"));
-        }
+        let warning = outcome.warnings.join(tr!(WARNING_SEPARATOR));
+        message.push_str(&tr_format!(SyncPartialFailures, warning))
     }
     message
 }

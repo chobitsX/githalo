@@ -16,7 +16,7 @@ Thank you for your interest in contributing to **GitHalo**! Whether you are fixi
 # Run the desktop app in debug mode
 cargo run --manifest-path client/Cargo.toml --locked
 
-# Force English or Simplified Chinese UI
+# Select the system fallback for a profile set to Follow System
 GITHALO_LANG=en cargo run --manifest-path client/Cargo.toml --locked
 GITHALO_LANG=zh cargo run --manifest-path client/Cargo.toml --locked
 
@@ -49,6 +49,29 @@ cargo test --locked --no-default-features
 
 Git tests use the built-in offline bundle (`client/src/git/fixtures/sync.bundle`) and temporary directories, so the entire test suite runs fast and offline without touching your real repositories.
 
+## Writing user-facing messages
+
+Edit [en-US.ftl](client/locales/en-US.ftl) and [zh-CN.ftl](client/locales/zh-CN.ftl) together. English is the source of truth and the fallback when a locale or message is unavailable. Keep the ID stable when changing copy. Use one ID per meaning and share it across views, including accessibility labels and background errors.
+
+* Use `tr!(COMMON_CANCEL)` for the static message `common-cancel`. It returns a static string without allocating.
+* Pass `msg::GROUP_NAME` to a text field. This is a `LocalizedText` handle. Read it with `.get()` when displaying the label so existing controls follow a language switch.
+* Use `tr_format!(OperationCreatedTag, name, commit = short_oid(oid))` for a complete, formatted sentence. Each argument is evaluated once. Translators can change the order without editing Rust.
+
+```ftl
+# en-US.ftl
+operation-created-tag = Created tag { $name } at { $commit }
+# zh-CN.ftl
+operation-created-tag = 已在 { $commit } 创建标签 { $name }
+```
+
+[The build script](client/build/locales.rs) compiles a subset of Fluent into Rust. It supports text, string literals, named variables, platform shortcuts (`{ -primary }` and `{ -primary-shift }`), and whole-message numeric selectors with exact nonnegative integer cases and a mandatory `*[other]`. See `diff-count` for an example. A selector takes a Rust `usize`. Use lowercase words separated by hyphens for IDs and variables. A Fluent variable such as `$diff-count` becomes `diff_count` in Rust. The compiler rejects unsupported expressions, duplicate IDs, unknown IDs and mismatched variable names. No resource files are needed at runtime.
+
+To add a language, copy the English catalog to `client/locales/<language>-<REGION>.ftl`, translate its values, and add a `language-<language>` label to every catalog. The build discovers these files and supplies the available languages to Preferences and the application menu. Each primary language currently has one regional catalog. The distribution includes English and Simplified Chinese.
+
+Keep user data, filenames, branch names, commit messages and external diagnostics intact. Use structured states for sorting, cancellation and write eligibility. A language switch must preserve selection, drafts and diagnostic details.
+
+Run `cargo test --locked --no-default-features --test i18n --test locale` from `client/`. CI checks the source and catalogs, including platform-specific code and shortcuts. A missing translation falls back to English during development and fails the completeness test. Review empty, loading, success and failure states in both languages, including narrow layouts. Open commit previews from History, inspect the warnings and button labels, then cancel.
+
 ## Running the Performance Benchmark
 
 ```bash
@@ -73,7 +96,7 @@ cargo test --release --locked --no-default-features --test integration first_rel
 - `client/src/stash.rs` & `client/src/shelf.rs` — Stash inspection/restore and independent patch-based Shelf storage
 - `client/src/workspace.rs` & `client/src/workspace/` — Async task runtime, snapshot verification, and state ownership
 - `client/src/ui.rs` & `client/src/ui/` — GPUI desktop views, side-by-side word diff, worktree panel, modals, and keyboard shortcuts
-- `client/src/i18n.rs` — System locale detection, Chinese/English translations, and preferences persistence
+- `client/src/i18n.rs` — Locale detection, compiled catalog access, and preference persistence
 
 ## High-Impact Areas for New Contributors
 

@@ -1,4 +1,4 @@
-//! Lightweight internationalization (Simplified Chinese & English) and UI preference persistence.
+//! Compiled UI messages, locale selection and preference persistence.
 //!
 //! By default the application follows the host OS language: Chinese locales resolve to
 //! [`Locale::ZhCn`], and all other locales resolve to [`Locale::EnUs`].
@@ -7,8 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-#[cfg(target_os = "macos")]
-use std::process::Command;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
@@ -19,98 +17,166 @@ use crate::code_style::{
 };
 use crate::theme::ThemePreference;
 
-/// Active display locale.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(u8)]
-pub enum Locale {
-    ZhCn = 0,
-    EnUs = 1,
-}
+// The build script supplies the supported tags and the matching table order.
+// English is always index zero, even if another tag sorts before it.
+macro_rules! define_languages {
+    ($($variant:ident => ($key:literal, $tag:literal, $label:ident)),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        #[repr(u8)]
+        pub enum Locale { $($variant),+ }
 
-/// User-selected language preference.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum LanguagePreference {
-    #[default]
-    System,
-    ZhCn,
-    EnUs,
-}
+        impl Locale {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),+];
 
-impl LanguagePreference {
-    pub fn as_key(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::ZhCn => "zh",
-            Self::EnUs => "en",
+            pub fn tag(self) -> &'static str {
+                match self { $(Self::$variant => $tag),+ }
+            }
+
+            fn from_language(primary: &str) -> Self {
+                match primary {
+                    $($key => Self::$variant,)+
+                    "chinese" => Self::ZhCn,
+                    _ => Self::EnUs,
+                }
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+        pub enum LanguagePreference {
+            #[default]
+            System,
+            $($variant),+
+        }
+
+        impl LanguagePreference {
+            pub const ALL: &'static [Self] = &[Self::System, $(Self::$variant),+];
+
+            pub fn label(self) -> &'static str {
+                match self {
+                    Self::System => msg::SYSTEM.get(),
+                    $(Self::$variant => msg::$label.get(),)+
+                }
+            }
+
+            pub fn as_key(self) -> &'static str {
+                match self {
+                    Self::System => "system",
+                    $(Self::$variant => $key,)+
+                }
+            }
+
+            pub fn from_key(raw: &str) -> Self {
+                let raw = raw.trim();
+                if raw.eq_ignore_ascii_case("system") {
+                    return Self::System;
+                }
+                match parse_locale_hint(raw).unwrap_or(Locale::EnUs) {
+                    $(Locale::$variant => Self::$variant,)+
+                }
+            }
+
+            pub fn resolve(self) -> Locale {
+                match self {
+                    Self::System => detect_system_locale(),
+                    $(Self::$variant => Locale::$variant,)+
+                }
+            }
         }
     }
-
-    pub fn from_key(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "zh" | "zh-cn" | "zh_cn" | "chinese" => Self::ZhCn,
-            "en" | "en-us" | "en_us" | "english" => Self::EnUs,
-            _ => Self::System,
-        }
-    }
-
-    pub fn resolve(self) -> Locale {
-        match self {
-            Self::System => detect_system_locale(),
-            Self::ZhCn => Locale::ZhCn,
-            Self::EnUs => Locale::EnUs,
-        }
-    }
 }
 
-static ACTIVE_LOCALE: AtomicU8 = AtomicU8::new(Locale::ZhCn as u8);
+include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 
-/// Return the currently active locale.
+pub use msg::{GROUP_NAME, GROUP_NAME_REQUIRED, WORKTREE_CHANGED};
+
+static ACTIVE_LOCALE: AtomicU8 = AtomicU8::new(Locale::EnUs as u8);
+
+#[inline]
 pub fn current_locale() -> Locale {
-    match ACTIVE_LOCALE.load(Ordering::Relaxed) {
-        0 => Locale::ZhCn,
-        _ => Locale::EnUs,
-    }
+    Locale::ALL
+        .get(ACTIVE_LOCALE.load(Ordering::Relaxed) as usize)
+        .copied()
+        .unwrap_or(Locale::EnUs)
 }
 
-/// Return `true` when the active locale is Simplified Chinese.
+/// Used for compact layout measurements only. Text comes from the catalog.
 #[inline]
 pub fn is_zh() -> bool {
     current_locale() == Locale::ZhCn
 }
 
-/// Set the active locale immediately.
 pub fn set_locale(locale: Locale) {
     ACTIVE_LOCALE.store(locale as u8, Ordering::Relaxed);
 }
 
-/// Resolve and activate the locale for a given user preference.
 pub fn apply_preference(preference: LanguagePreference) -> Locale {
     let locale = preference.resolve();
     set_locale(locale);
     locale
 }
 
-/// Choose between a Chinese literal and an English literal according to the active locale.
-#[inline]
-pub fn tr(zh: &'static str, en: &'static str) -> &'static str {
-    if is_zh() { zh } else { en }
-}
+/// A pointer to an immutable, complete row of the compiled catalog.
+#[derive(Clone, Copy, Debug)]
+pub struct LocalizedText(&'static [&'static str; Locale::ALL.len()]);
 
-/// Detect the operating system locale: Chinese -> [`Locale::ZhCn`], anything else -> [`Locale::EnUs`].
-///
-/// Caches the OS probe result (`defaults read -g AppleLanguages` on macOS) so calling this during
-/// UI rendering never spawns a subprocess on every frame.
-pub fn detect_system_locale() -> Locale {
-    if let Ok(explicit) = std::env::var("GITHALO_LANG")
-        && let Some(locale) = parse_locale_hint(&explicit)
-    {
-        return locale;
+impl LocalizedText {
+    #[inline]
+    pub fn get(self) -> &'static str {
+        self.in_locale(current_locale())
     }
 
+    #[inline]
+    pub fn in_locale(self, locale: Locale) -> &'static str {
+        self.0[locale as usize]
+    }
+
+    pub fn translations(self) -> &'static [&'static str] {
+        self.0
+    }
+}
+
+#[inline]
+fn formatted<const CAPACITY: usize>(args: std::fmt::Arguments<'_>) -> String {
+    use std::fmt::Write as _;
+    let mut result = String::with_capacity(CAPACITY);
+    result.write_fmt(args).expect("formatting into a string");
+    result
+}
+
+#[macro_export]
+macro_rules! tr {
+    ($id:ident) => {
+        $crate::i18n::msg::$id.get()
+    };
+    ($id:ident, $locale:expr) => {
+        $crate::i18n::msg::$id.in_locale($locale)
+    };
+}
+
+/// Rust checks parameter names and evaluates each argument once. Translation
+/// text never participates in parsing or format-string construction at runtime.
+#[macro_export]
+macro_rules! tr_format {
+    (@value $name:ident = $expr:expr) => { &$expr };
+    (@value $name:ident) => { &$name };
+    (in $locale:expr, $id:ident, $($name:ident $(= $expr:expr)?),+ $(,)?) => {
+        $crate::i18n::msg::$id {
+            $($name: $crate::tr_format!(@value $name $(= $expr)?)),+
+        }.render($locale)
+    };
+    ($id:ident, $($args:tt)*) => {
+        $crate::tr_format!(in $crate::i18n::current_locale(), $id, $($args)*)
+    };
+}
+
+/// Follow the system's primary language. Native preference APIs avoid spawning
+/// a process when switching back to the system preference.
+pub fn detect_system_locale() -> Locale {
+    if let Ok(explicit) = std::env::var("GITHALO_LANG") {
+        return parse_locale_hint(&explicit).unwrap_or(Locale::EnUs);
+    }
     static CACHED_LOCALE: std::sync::OnceLock<Locale> = std::sync::OnceLock::new();
     *CACHED_LOCALE.get_or_init(|| {
-        // On macOS, GUI apps launched from Finder/Dock often lack LANG/LC_ALL, so consult
-        // macOS system preferences first unless the user explicitly set LC_ALL/LC_MESSAGES/LANG.
         for key in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(value) = std::env::var(key)
                 && let Some(locale) = parse_locale_hint(&value)
@@ -118,48 +184,12 @@ pub fn detect_system_locale() -> Locale {
                 return locale;
             }
         }
-
-        #[cfg(target_os = "macos")]
-        if let Some(locale) = detect_macos_apple_languages() {
-            return locale;
+        #[cfg(any(target_os = "macos", windows))]
+        if let Some(language) = sys_locale::get_locale() {
+            return parse_locale_hint(&language).unwrap_or(Locale::EnUs);
         }
-
-        #[cfg(windows)]
-        if let Some(locale) = crate::platform::ui_language() {
-            return locale;
-        }
-
         Locale::EnUs
     })
-}
-
-#[cfg(target_os = "macos")]
-fn detect_macos_apple_languages() -> Option<Locale> {
-    let output = Command::new("defaults")
-        .args(["read", "-g", "AppleLanguages"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    parse_apple_languages_plist(&text)
-}
-
-/// Parse the text output of `defaults read -g AppleLanguages` and resolve the primary language.
-pub fn parse_apple_languages_plist(output: &str) -> Option<Locale> {
-    for line in output.lines() {
-        let trimmed = line
-            .trim()
-            .trim_matches(|c| matches!(c, '(' | ')' | ',' | '"' | '\'' | ';'));
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(locale) = parse_locale_hint(trimmed) {
-            return Some(locale);
-        }
-    }
-    None
 }
 
 /// Parse a POSIX or BCP-47 locale tag (`zh_CN.UTF-8`, `zh-Hans-CN`, `en_US`, `ja-JP`, etc.).
@@ -180,11 +210,7 @@ pub fn parse_locale_hint(raw: &str) -> Option<Locale> {
     if primary.is_empty() || primary == "c" || primary == "posix" {
         return None;
     }
-    if primary == "zh" || primary == "chinese" {
-        Some(Locale::ZhCn)
-    } else {
-        Some(Locale::EnUs)
-    }
+    Some(Locale::from_language(&primary))
 }
 
 /// Behavior when clicking a branch in the Log Branches sidebar.
@@ -292,11 +318,11 @@ impl AutoFetchInterval {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Off => tr("关闭", "Off"),
-            Self::Minutes5 => tr("5 分钟", "5m"),
-            Self::Minutes10 => tr("10 分钟", "10m"),
-            Self::Minutes20 => tr("20 分钟", "20m"),
-            Self::Minutes30 => tr("30 分钟", "30m"),
+            Self::Off => tr!(PREFERENCE_OFF),
+            Self::Minutes5 => tr!(PREFERENCE_5M),
+            Self::Minutes10 => tr!(PREFERENCE_10M),
+            Self::Minutes20 => tr!(PREFERENCE_20M),
+            Self::Minutes30 => tr!(PREFERENCE_30M),
         }
     }
 }
@@ -326,24 +352,19 @@ impl AutoFetchScope {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::ActiveRepo => tr("仅当前选中仓库", "Active repository only"),
-            Self::ActiveAndVisibleTopLevel => tr(
-                "当前仓库与已展开的顶层仓库",
-                "Active + expanded top-level repositories",
-            ),
+            Self::ActiveRepo => tr!(PREFERENCE_ACTIVE_REPOSITORY_ONLY),
+            Self::ActiveAndVisibleTopLevel => {
+                tr!(PREFERENCE_ACTIVE_EXPANDED_TOP_LEVEL_REPOSITORIES)
+            }
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::ActiveRepo => tr(
-                "全量同步当前仓库的所有远端分支与标签（fetch --prune），对大量折叠子仓零额外开销",
-                "Fetch all remote branches and tags for the selected repository with prune; zero overhead on collapsed sub-repositories",
-            ),
-            Self::ActiveAndVisibleTopLevel => tr(
-                "当前仓库全量同步，其余已展开分组的顶层仓库低并发静默更新上游状态（不自动扫描折叠子仓）",
-                "Full fetch for the selected repository plus low-concurrency upstream checks for expanded top-level repositories (never scans collapsed sub-repos)",
-            ),
+            Self::ActiveRepo => tr!(PREFERENCE_FETCH_ALL_REMOTE_BRANCHES_TAGS_SELECTED_REPOSITORY),
+            Self::ActiveAndVisibleTopLevel => {
+                tr!(PREFERENCE_FULL_FETCH_SELECTED_REPOSITORY_PLUS_LOW_CONCURRENCY)
+            }
         }
     }
 }
@@ -397,8 +418,8 @@ impl CommitDetailsPosition {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Right => tr("右侧", "Right"),
-            Self::Bottom => tr("底部", "Bottom"),
+            Self::Right => tr!(COMMON_RIGHT),
+            Self::Bottom => tr!(COMMON_BOTTOM),
         }
     }
 }
@@ -1015,29 +1036,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn locale_hint_maps_chinese_to_zh_and_others_to_en() {
+    fn locale_hints_recognize_supported_languages_and_fall_back_to_english() {
         assert_eq!(parse_locale_hint("zh_CN.UTF-8"), Some(Locale::ZhCn));
         assert_eq!(parse_locale_hint("zh-Hans-CN"), Some(Locale::ZhCn));
         assert_eq!(parse_locale_hint("zh-Hant-TW"), Some(Locale::ZhCn));
         assert_eq!(parse_locale_hint("zh"), Some(Locale::ZhCn));
         assert_eq!(parse_locale_hint("en_US.UTF-8"), Some(Locale::EnUs));
-        assert_eq!(parse_locale_hint("ja-JP"), Some(Locale::EnUs));
-        assert_eq!(parse_locale_hint("fr_FR"), Some(Locale::EnUs));
+        assert_eq!(parse_locale_hint("qaa-ZZ"), Some(Locale::EnUs));
+        assert_eq!(parse_locale_hint("qaa_ZZ"), Some(Locale::EnUs));
         assert_eq!(parse_locale_hint("C"), None);
         assert_eq!(parse_locale_hint("POSIX"), None);
         assert_eq!(parse_locale_hint(""), None);
     }
 
     #[test]
-    fn apple_languages_plist_uses_primary_entry() {
-        let zh_first = "(\n    \"zh-Hans-CN\",\n    \"en-US\"\n)\n";
-        assert_eq!(parse_apple_languages_plist(zh_first), Some(Locale::ZhCn));
-
-        let en_first = "(\n    \"en-US\",\n    \"zh-Hans-CN\"\n)\n";
-        assert_eq!(parse_apple_languages_plist(en_first), Some(Locale::EnUs));
-
-        let ja_first = "(\n    \"ja-JP\",\n    \"zh-Hans-CN\"\n)\n";
-        assert_eq!(parse_apple_languages_plist(ja_first), Some(Locale::EnUs));
+    fn saved_language_keys_and_locale_tags_round_trip() {
+        for &pref in LanguagePreference::ALL {
+            assert_eq!(LanguagePreference::from_key(pref.as_key()), pref);
+        }
+        for &locale in Locale::ALL {
+            assert_eq!(LanguagePreference::from_key(locale.tag()).resolve(), locale);
+        }
+        assert_eq!(
+            LanguagePreference::from_key("chinese"),
+            LanguagePreference::ZhCn
+        );
+        assert_eq!(
+            LanguagePreference::from_key("English"),
+            LanguagePreference::EnUs
+        );
+        assert_eq!(
+            LanguagePreference::from_key("qaa-ZZ:zh-CN"),
+            LanguagePreference::EnUs
+        );
     }
 
     #[test]

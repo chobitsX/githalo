@@ -2,6 +2,8 @@
 //! summary. The overview keeps its own splitter and file tree scroll position.
 
 use super::*;
+use githalo::tr;
+use githalo::tr_format;
 use gpui::{Animation, AnimationExt, UniformListScrollHandle};
 use std::time::Duration;
 
@@ -83,10 +85,7 @@ impl DesktopView {
     }
 
     pub(super) fn preview_sash(&self, width: Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
-        let hint = tr(
-            "拖动调整预览宽度 · 双击还原",
-            "Drag to resize preview · Double-click to reset",
-        );
+        let hint = tr!(DIFF_PREVIEW_DRAG_RESIZE_PREVIEW_DOUBLE_CLICK_RESET);
         div()
             .id("preview-width")
             .role(Role::Splitter)
@@ -145,24 +144,20 @@ impl DesktopView {
         let show_files = state.show_files(can_switch, height, scale);
         let expanded = state.details_open;
         let title = if expanded {
-            tr("提交详情", "Commit details").to_owned()
+            tr!(DIFF_PREVIEW_COMMIT_DETAILS).to_owned()
         } else if multi {
             let count = self.workspace.selected_commits.len();
-            if is_zh() {
-                format!("已选 {count} 条提交")
-            } else {
-                format!("{count} selected commits")
-            }
+            tr_format!(DiffPreviewSelectedCommits, count)
         } else {
             commit.map_or_else(
-                || tr("提交详情", "Commit details").to_owned(),
+                || tr!(DIFF_PREVIEW_COMMIT_DETAILS).to_owned(),
                 |c| subject(c).to_owned(),
             )
         };
         let hint = if expanded {
-            tr("收起提交详情", "Collapse commit details")
+            tr!(DIFF_PREVIEW_COLLAPSE_COMMIT_DETAILS)
         } else {
-            tr("展开提交详情", "Expand commit details")
+            tr!(DIFF_PREVIEW_EXPAND_COMMIT_DETAILS)
         };
         let header = div()
             .id("preview-commit-summary")
@@ -267,9 +262,9 @@ impl DesktopView {
         let pos = order.positions.get(path).copied();
         let count = files.len();
         let hint = if expanded {
-            tr("收起变更文件", "Collapse changed files")
+            tr!(DIFF_PREVIEW_COLLAPSE_CHANGED_FILES)
         } else {
-            tr("展开变更文件", "Expand changed files")
+            tr!(DIFF_PREVIEW_EXPAND_CHANGED_FILES)
         };
         let mut bar = div()
             .h(rems(1.875))
@@ -308,7 +303,7 @@ impl DesktopView {
                         theme().muted,
                     ))
                     .child(
-                        elide(tr("变更文件", "Changed files"))
+                        elide(tr!(COMMON_CHANGED_FILES))
                             .text_size(rems(0.74))
                             .text_color(rgb(theme().muted))
                             .font_weight(FontWeight::SEMIBOLD),
@@ -331,14 +326,14 @@ impl DesktopView {
                 (
                     "preview-previous-file",
                     Icon::ChevronUp,
-                    tr("上一个变更文件", "Previous changed file"),
+                    tr!(COMMON_PREVIOUS_CHANGED_FILE),
                     false,
                     pos > 0,
                 ),
                 (
                     "preview-next-file",
                     Icon::ChevronDown,
-                    tr("下一个变更文件", "Next changed file"),
+                    tr!(COMMON_NEXT_CHANGED_FILE),
                     true,
                     pos + 1 < count,
                 ),

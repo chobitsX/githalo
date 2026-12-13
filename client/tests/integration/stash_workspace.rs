@@ -404,7 +404,7 @@ fn workspace_saves_previews_and_applies_all_stash_layers_with_the_index() {
             .daily
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("已保存 Stash"))
+            .is_some_and(|notice| notice.contains("Saved stash"))
     );
     assert!(git(&root, &["status", "--porcelain"]).is_empty());
     assert_eq!(git(&root, &["rev-parse", "HEAD"]), head);
@@ -591,7 +591,7 @@ fn stale_stash_actions_are_rejected_and_an_accepted_pop_finishes_on_its_source()
             .daily
             .notice
             .as_deref()
-            .is_some_and(|notice| notice.contains("已恢复") && notice.contains("移除"))
+            .is_some_and(|notice| notice.contains("Restored") && notice.contains("removed"))
     );
 }
 
@@ -723,7 +723,7 @@ fn conflicting_workspace_pop_retains_the_stash_for_a_successful_retry() {
         .as_deref()
         .expect("Pop reports the conflict");
     assert!(
-        error.contains("冲突文件") && error.contains(MAIN_FILE),
+        error.contains("Conflicted files") && error.contains(MAIN_FILE),
         "{error}"
     );
     assert_eq!(case.entry().oid, captured.oid);

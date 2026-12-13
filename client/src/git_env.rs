@@ -5,6 +5,8 @@
 //! - 同时兼容用户填写 Git 安装根目录（如 `/opt/homebrew`、`C:\Program Files\Git`）、
 //!   `bin`/`cmd` 目录或直接指向 `git` / `git.exe` 可执行文件。
 
+use crate::tr;
+use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -13,7 +15,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{OnceLock, RwLock};
 
-use crate::i18n::{AppPreferences, tr};
+use crate::i18n::AppPreferences;
 
 /// 全局默认与按仓库根路径覆写的 Git 配置输入。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -307,14 +309,10 @@ pub fn resolve_git_executable(raw: &str) -> Result<Option<PathBuf>, String> {
     }
     let path = expand_tilde(trimmed);
     let meta = fs::metadata(&path).map_err(|_| {
-        if crate::i18n::is_zh() {
-            format!("路径不存在或无法访问：{}", path.display())
-        } else {
-            format!(
-                "Path does not exist or cannot be accessed: {}",
-                path.display()
-            )
-        }
+        tr_format!(
+            GitPathPathDoesNotExistOrCannotBeAccessed,
+            path = path.display()
+        )
     })?;
 
     if meta.is_file() {
@@ -332,18 +330,13 @@ pub fn resolve_git_executable(raw: &str) -> Result<Option<PathBuf>, String> {
                 return Ok(Some(fs::canonicalize(&full).unwrap_or(full)));
             }
         }
-        return Err(if crate::i18n::is_zh() {
-            format!("未在目录 {} 下找到可执行的 Git 程序", path.display())
-        } else {
-            format!("No executable Git binary found under {}", path.display())
-        });
+        return Err(tr_format!(
+            GitPathNoExecutableGitBinaryFoundUnder,
+            path = path.display()
+        ));
     }
 
-    Err(if crate::i18n::is_zh() {
-        format!("无效的 Git 路径：{}", path.display())
-    } else {
-        format!("Invalid Git path: {}", path.display())
-    })
+    Err(tr_format!(GitPathInvalidGitPath, path = path.display()))
 }
 
 /// 在后台线程中解析并执行 `<git> --version` 校验，绝不在 UI 主线程调用。
@@ -378,24 +371,16 @@ pub fn probe_git_executable_for_repo(
         .stdin(Stdio::null())
         .arg("--version");
 
-    let output = cmd.git_output().map_err(|err| {
-        if crate::i18n::is_zh() {
-            format!("无法执行 Git（{err}）")
-        } else {
-            format!("Failed to execute Git ({err})")
-        }
-    })?;
+    let output = cmd
+        .git_output()
+        .map_err(|err| tr_format!(GitPathFailedExecuteGit, err))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
         return Err(if detail.is_empty() {
-            tr(
-                "所选程序运行 --version 失败",
-                "Selected program failed when running --version",
-            )
-            .to_owned()
+            tr!(GIT_PATH_SELECTED_PROGRAM_FAILED_WHEN_RUNNING_VERSION).to_owned()
         } else {
-            format!("{} ({detail})", tr("运行 Git 失败", "Git execution failed"))
+            format!("{} ({detail})", tr!(GIT_PATH_GIT_EXECUTION_FAILED))
         });
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -406,11 +391,10 @@ pub fn probe_git_executable_for_repo(
         .unwrap_or("")
         .to_owned();
     if !version_line.to_ascii_lowercase().contains("git version") {
-        return Err(if crate::i18n::is_zh() {
-            format!("该程序未返回有效的 Git 版本信息（输出：{version_line}）")
-        } else {
-            format!("Executable did not report a valid Git version ({version_line})")
-        });
+        return Err(tr_format!(
+            GitPathExecutableDidNotReportValidGitVersion,
+            version_line
+        ));
     }
 
     let executable = if is_system_default {
@@ -440,27 +424,17 @@ fn probe_wsl_git_executable(distro: &str, raw: &str) -> Result<GitProbeResult, S
         .stdin(Stdio::null())
         .arg("--version");
 
-    let mut output = cmd.git_output().map_err(|err| {
-        if crate::i18n::is_zh() {
-            format!("无法在 WSL2（{distro}）中执行 Git（{err}）")
-        } else {
-            format!("Failed to execute Git in WSL2 ({distro}) ({err})")
-        }
-    })?;
+    let mut output = cmd
+        .git_output()
+        .map_err(|err| tr_format!(GitPathFailedExecuteGitWsl2, distro, err))?;
     crate::wsl::normalize_failure_output(&mut output);
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let detail = stderr.trim();
         return Err(if detail.is_empty() {
-            if crate::i18n::is_zh() {
-                format!("WSL2（{distro}）中运行 {program} --version 失败")
-            } else {
-                format!("Running {program} --version failed in WSL2 ({distro})")
-            }
-        } else if crate::i18n::is_zh() {
-            format!("WSL2（{distro}）运行 Git 失败（{detail}）")
+            tr_format!(GitPathRunningVersionFailedWsl2, distro, program)
         } else {
-            format!("Git execution failed in WSL2 ({distro}) ({detail})")
+            tr_format!(GitPathGitExecutionFailedWsl2, distro, detail)
         });
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -471,13 +445,11 @@ fn probe_wsl_git_executable(distro: &str, raw: &str) -> Result<GitProbeResult, S
         .unwrap_or("")
         .to_owned();
     if !version_line.to_ascii_lowercase().contains("git version") {
-        return Err(if crate::i18n::is_zh() {
-            format!("WSL2（{distro}）中该程序未返回有效的 Git 版本信息（输出：{version_line}）")
-        } else {
-            format!(
-                "Executable in WSL2 ({distro}) did not report a valid Git version ({version_line})"
-            )
-        });
+        return Err(tr_format!(
+            GitPathExecutableWsl2DidNotReportValidGitVersion,
+            distro,
+            version_line
+        ));
     }
 
     let located = if is_system_default {
@@ -637,11 +609,7 @@ fn validate_executable_file(path: &Path, meta: &fs::Metadata) -> Result<(), Stri
     {
         use std::os::unix::fs::PermissionsExt;
         if meta.permissions().mode() & 0o111 == 0 {
-            return Err(if crate::i18n::is_zh() {
-                format!("文件不具备可执行权限：{}", path.display())
-            } else {
-                format!("File is not executable: {}", path.display())
-            });
+            return Err(tr_format!(GitPathFileNotExecutable, path = path.display()));
         }
     }
     #[cfg(windows)]
@@ -653,11 +621,10 @@ fn validate_executable_file(path: &Path, meta: &fs::Metadata) -> Result<(), Stri
                 || ext.eq_ignore_ascii_case("bat")
         });
         if !is_exe {
-            return Err(if crate::i18n::is_zh() {
-                format!("Windows 下请选择 git.exe 可执行文件：{}", path.display())
-            } else {
-                format!("Please select git.exe on Windows: {}", path.display())
-            });
+            return Err(tr_format!(
+                GitPathPleaseSelectGitExeWindows,
+                path = path.display()
+            ));
         }
     }
     #[cfg(not(any(unix, windows)))]

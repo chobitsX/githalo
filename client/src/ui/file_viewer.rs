@@ -1,9 +1,12 @@
+use githalo::i18n::msg;
+use githalo::tr;
+use githalo::tr_format;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
-use githalo::i18n::{MarkdownViewMode, is_zh, tr};
+use githalo::i18n::MarkdownViewMode;
 use githalo::markdown::{self, ResolvedLink};
 use githalo::project_files::{GutterDiffHunk, GutterDiffKind};
 use githalo::syntax;
@@ -90,15 +93,15 @@ pub(super) struct FileViewerUi {
 
 impl FileViewerUi {
     pub(super) fn new(window: &mut Window, cx: &mut Context<DesktopView>) -> Self {
-        let tree_filter = cx
-            .new(|cx| TextField::new(tr("筛选文件名…", "Filter files…"), String::new(), false, cx));
+        let tree_filter =
+            cx.new(|cx| TextField::new(msg::EDITOR_FILTER_FILES_ACTION, String::new(), false, cx));
         cx.subscribe(&tree_filter, |_, _, _: &text_field::Changed, cx| {
             cx.notify();
         })
         .detach();
 
         let find_input =
-            cx.new(|cx| TextField::new(tr("页内查找…", "Find in file…"), String::new(), false, cx));
+            cx.new(|cx| TextField::new(msg::EDITOR_FIND_FILE_ACTION, String::new(), false, cx));
         cx.subscribe_in(
             &find_input,
             window,
@@ -110,20 +113,14 @@ impl FileViewerUi {
         .detach();
 
         let replace_input =
-            cx.new(|cx| TextField::new(tr("替换为…", "Replace with…"), String::new(), false, cx));
+            cx.new(|cx| TextField::new(msg::EDITOR_REPLACE_ACTION, String::new(), false, cx));
         cx.subscribe(&replace_input, |_, _, _: &text_field::Changed, cx| {
             cx.notify();
         })
         .detach();
 
-        let goto_input = cx.new(|cx| {
-            TextField::new(
-                tr("输入行号后回车…", "Line number…"),
-                String::new(),
-                false,
-                cx,
-            )
-        });
+        let goto_input =
+            cx.new(|cx| TextField::new(msg::EDITOR_LINE_NUMBER_ACTION, String::new(), false, cx));
         cx.subscribe(&goto_input, |_, _, _: &text_field::Changed, cx| {
             cx.notify();
         })
@@ -205,21 +202,6 @@ impl FileViewerUi {
         for preview in self.markdown_previews.values() {
             preview.update(cx, |p, cx| p.set_toc_visible(visible, cx));
         }
-    }
-
-    pub(super) fn refresh_placeholders(&self, cx: &mut Context<DesktopView>) {
-        self.tree_filter.update(cx, |field, cx| {
-            field.set_placeholder(tr("筛选文件名…", "Filter files…"), cx);
-        });
-        self.find_input.update(cx, |field, cx| {
-            field.set_placeholder(tr("页内查找…", "Find in file…"), cx);
-        });
-        self.replace_input.update(cx, |field, cx| {
-            field.set_placeholder(tr("替换为…", "Replace with…"), cx);
-        });
-        self.goto_input.update(cx, |field, cx| {
-            field.set_placeholder(tr("输入行号后回车…", "Line number…"), cx);
-        });
     }
 
     pub(super) fn is_dirty(&self, path: &Path, cx: &App) -> bool {
@@ -329,13 +311,7 @@ pub(super) fn reveal_in_file_manager(abs_path: &Path, _cx: &App) -> Result<(), S
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|e| {
-            if is_zh() {
-                format!("无法启动文件管理器（{e}）")
-            } else {
-                format!("Failed to launch file manager ({e})")
-            }
-        })
+        .map_err(|e| tr_format!(EditorFailedLaunchFileManager, e))
 }
 
 #[cfg(not(windows))]
@@ -358,13 +334,7 @@ pub(super) fn open_with_default_app(abs_path: &Path, _cx: &App) -> Result<(), St
         .stderr(Stdio::null())
         .spawn()
         .map(|_| ())
-        .map_err(|e| {
-            if is_zh() {
-                format!("无法启动默认应用（{e}）")
-            } else {
-                format!("Failed to open with default app ({e})")
-            }
-        })
+        .map_err(|e| tr_format!(EditorFailedOpenDefaultApp, e))
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -723,11 +693,7 @@ impl DesktopView {
                 {
                     let found = preview.update(cx, |p, cx| p.scroll_to_anchor(&anchor, cx));
                     if !found {
-                        self.notice = Some(if is_zh() {
-                            format!("未在当前文档中找到章节锚点：#{anchor}")
-                        } else {
-                            format!("Heading anchor not found: #{anchor}")
-                        });
+                        self.notice = Some(tr_format!(EditorHeadingAnchorNotFound, anchor));
                         cx.notify();
                     }
                 }
@@ -1051,25 +1017,7 @@ impl DesktopView {
         if let Some(editor) = self.file_viewer_ui.editors.get(path).cloned() {
             let applied = editor.update(cx, |ed, cx| ed.apply_rollback_hunk(hunk, window, cx));
             if applied {
-                self.notice = Some(
-                    tr(
-                        concat!(
-                            "已在编辑器中回滚该变更块（按 ",
-                            primary_key!(),
-                            "S 保存到磁盘，或 ",
-                            primary_key!(),
-                            "Z 撤销）"
-                        ),
-                        concat!(
-                            "Rolled back hunk in editor (press ",
-                            primary_key!(),
-                            "S to save or ",
-                            primary_key!(),
-                            "Z to undo)"
-                        ),
-                    )
-                    .to_owned(),
-                );
+                self.notice = Some(tr!(EDITOR_ROLLED_BACK_HUNK_EDITOR_PRESS_SAVE).to_owned());
                 editor.focus_handle(cx).focus(window, cx);
                 cx.notify();
             }
@@ -1114,9 +1062,9 @@ impl DesktopView {
         let abs_open = abs_path.clone();
 
         let save_label = if cfg!(target_os = "macos") {
-            tr("保存 (⌘S)", concat!("Save (", primary_key!(), "S)"))
+            tr!(EDITOR_SAVE)
         } else {
-            tr("保存 (Ctrl+S)", "Save (Ctrl+S)")
+            tr!(EDITOR_SAVE_CTRL)
         };
 
         let file_name = path
@@ -1150,7 +1098,7 @@ impl DesktopView {
             })
             .when(is_read_only, |bar| {
                 bar.child(pill(
-                    tr("只读预览（超大文件）", "Read-only (Large)"),
+                    tr!(EDITOR_READ_ONLY_LARGE),
                     theme().card,
                     theme().border,
                     theme().subtle,
@@ -1158,7 +1106,7 @@ impl DesktopView {
             })
             .when(is_dirty, |bar| {
                 bar.child(pill(
-                    tr("● 未保存", "● Modified"),
+                    tr!(EDITOR_MODIFIED),
                     theme().warn_bg,
                     theme().warn_border,
                     theme().warning,
@@ -1183,19 +1131,15 @@ impl DesktopView {
             .border_color(rgb(theme().border))
             .when(is_markdown && editor.is_some(), |bar| {
                 let modes = [
-                    (MarkdownViewMode::Source, tr("源码", "Source")),
-                    (MarkdownViewMode::Split, tr("分屏", "Split")),
-                    (MarkdownViewMode::Preview, tr("预览", "Preview")),
+                    (MarkdownViewMode::Source, tr!(EDITOR_SOURCE)),
+                    (MarkdownViewMode::Split, tr!(EDITOR_SPLIT)),
+                    (MarkdownViewMode::Preview, tr!(EDITOR_PREVIEW)),
                 ];
                 let toc_count = preview.as_ref().map_or(0, |p| p.read(cx).toc_count());
                 let toc_label = if toc_count > 0 {
-                    if is_zh() {
-                        format!("大纲 ({toc_count})")
-                    } else {
-                        format!("Outline ({toc_count})")
-                    }
+                    tr_format!(EditorOutline, toc_count)
                 } else {
-                    tr("大纲", "Outline").to_owned()
+                    tr!(EDITOR_OUTLINE_EDITOR).to_owned()
                 };
                 bar.child(
                     div()
@@ -1276,10 +1220,7 @@ impl DesktopView {
                     icon_button(
                         "editor-toggle-find",
                         Icon::Search,
-                        tr(
-                            concat!("查找与替换 (", primary_key!(), "F)"),
-                            concat!("Find & Replace (", primary_key!(), "F)"),
-                        ),
+                        tr!(EDITOR_FIND_REPLACE_F),
                     )
                     .size(px(24.))
                     .when(self.file_viewer_ui.find_bar_open, |b| {
@@ -1298,7 +1239,7 @@ impl DesktopView {
                 )
             })
             .child(
-                text_button("file-viewer-history", tr("文件历史", "History"), false)
+                text_button("file-viewer-history", tr!(EDITOR_HISTORY), false)
                     .h(px(23.))
                     .text_size(px(11.5))
                     .on_click(cx.listener(move |view, _, window, cx| {
@@ -1312,240 +1253,260 @@ impl DesktopView {
                     })),
             )
             .child(
-                icon_button(
-                    "editor-tools",
-                    Icon::More,
-                    tr("更多文件操作", "More file actions"),
-                )
-                .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
-                    v.open_menu(MenuKind::EditorTools, e.position(), w, cx)
-                })),
+                icon_button("editor-tools", Icon::More, tr!(COMMON_MORE_FILE_ACTIONS)).on_click(
+                    cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
+                        v.open_menu(MenuKind::EditorTools, e.position(), w, cx)
+                    }),
+                ),
             );
 
         // Collapsible Find / Replace bar
-        let find_bar: Option<Div> = (self.file_viewer_ui.find_bar_open && editor.is_some() && show_editor).then(|| {
-            let (cur, total) = editor
-                .as_ref()
-                .map_or((0, 0), |e| e.read(cx).find_match_status());
-            let query_empty = self.file_viewer_ui.find_input.read(cx).text().is_empty();
-            let count_label = if query_empty {
-                String::new()
-            } else if total == 0 {
-                tr("无匹配", "0/0").to_owned()
-            } else {
-                format!("{cur}/{total}")
-            };
-            let case_on = self.file_viewer_ui.find_case_sensitive;
-            let replace_open = self.file_viewer_ui.replace_bar_open;
-            let can_replace = !is_read_only && total > 0;
+        let find_bar: Option<Div> =
+            (self.file_viewer_ui.find_bar_open && editor.is_some() && show_editor).then(|| {
+                let (cur, total) = editor
+                    .as_ref()
+                    .map_or((0, 0), |e| e.read(cx).find_match_status());
+                let query_empty = self.file_viewer_ui.find_input.read(cx).text().is_empty();
+                let count_label = if query_empty {
+                    String::new()
+                } else if total == 0 {
+                    tr!(FIND_ZERO_MATCHES).to_owned()
+                } else {
+                    format!("{cur}/{total}")
+                };
+                let case_on = self.file_viewer_ui.find_case_sensitive;
+                let replace_open = self.file_viewer_ui.replace_bar_open;
+                let can_replace = !is_read_only && total > 0;
 
-            div()
-                .key_context("GroupNameDialog")
-                .on_action(cx.listener(|view, _: &Confirm, window, cx| {
-                    if view.file_viewer_ui.find_input.read(cx).is_composing()
-                        || view.file_viewer_ui.replace_input.read(cx).is_composing()
-                    {
-                        return;
-                    }
-                    if view.file_viewer_ui.replace_bar_open
-                        && view.file_viewer_ui.replace_input.focus_handle(cx).is_focused(window)
-                    {
-                        let rep = view.file_viewer_ui.replace_input.read(cx).text().to_owned();
-                        if let Some(ed) = view.active_editor() {
-                            ed.update(cx, |e, cx| {
-                                e.replace_current_match(&rep, window, cx);
-                            });
+                div()
+                    .key_context("GroupNameDialog")
+                    .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                        if view.file_viewer_ui.find_input.read(cx).is_composing()
+                            || view.file_viewer_ui.replace_input.read(cx).is_composing()
+                        {
+                            return;
                         }
-                    } else if let Some(ed) = view.active_editor() {
-                        ed.update(cx, |e, cx| e.step_find_match(1, window, cx));
-                    }
-                }))
-                .px(px(10.))
-                .py(px(6.))
-                .gap(px(6.))
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .bg(rgb(theme().editor_chrome_bg))
-                .border_b_1()
-                .border_color(rgb(theme().border))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            text_button(
-                                "toggle-replace-row",
-                                if replace_open { "▾" } else { "▸" },
-                                false,
-                            )
-                            .h(px(23.))
-                            .px(px(5.))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.file_viewer_ui.replace_bar_open =
-                                    !view.file_viewer_ui.replace_bar_open;
-                                if view.file_viewer_ui.replace_bar_open {
-                                    view.file_viewer_ui
-                                        .replace_input
-                                        .focus_handle(cx)
-                                        .focus(window, cx);
-                                }
-                                cx.notify();
-                            })),
-                        )
-                        .child(
-                            div()
-                                .w(px(230.))
-                                .h(px(24.))
-                                .px(px(6.))
-                                .gap(px(4.))
-                                .flex()
-                                .items_center()
-                                .rounded(px(4.))
-                                .bg(rgb(theme().panel))
-                                .border_1()
-                                .border_color(rgb(theme().border))
-                                .child(icon(Icon::Search, theme().subtle))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(self.file_viewer_ui.find_input.clone()),
-                                ),
-                        )
-                        .child(
-                            text_button("find-case-toggle", "Cc", case_on)
-                                .h(px(23.))
-                                .px(px(6.))
-                                .text_size(px(11.))
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.file_viewer_ui.find_case_sensitive =
-                                        !view.file_viewer_ui.find_case_sensitive;
-                                    view.sync_active_editor_find(window, cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .when(!count_label.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .min_w(px(42.))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(if total == 0 { theme().warning } else { theme().muted }))
-                                    .child(count_label),
-                            )
-                        })
-                        .child(
-                            command_button("find-prev", "↑", false, total > 0)
-                                .h(px(23.))
-                                .px(px(7.))
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    if let Some(ed) = view.active_editor() {
-                                        ed.update(cx, |e, cx| e.step_find_match(-1, window, cx));
-                                    }
-                                })),
-                        )
-                        .child(
-                            command_button("find-next", "↓", false, total > 0)
-                                .h(px(23.))
-                                .px(px(7.))
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    if let Some(ed) = view.active_editor() {
-                                        ed.update(cx, |e, cx| e.step_find_match(1, window, cx));
-                                    }
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            icon_button(
-                                "close-editor-find",
-                                Icon::Close,
-                                tr("关闭查找栏 (Esc)", "Close Find Bar (Esc)"),
-                            )
-                            .size(px(22.))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.dismiss_editor_bars(window, cx);
-                            })),
-                        ),
-                )
-                .when(replace_open, |col| {
-                    col.child(
+                        if view.file_viewer_ui.replace_bar_open
+                            && view
+                                .file_viewer_ui
+                                .replace_input
+                                .focus_handle(cx)
+                                .is_focused(window)
+                        {
+                            let rep = view.file_viewer_ui.replace_input.read(cx).text().to_owned();
+                            if let Some(ed) = view.active_editor() {
+                                ed.update(cx, |e, cx| {
+                                    e.replace_current_match(&rep, window, cx);
+                                });
+                            }
+                        } else if let Some(ed) = view.active_editor() {
+                            ed.update(cx, |e, cx| e.step_find_match(1, window, cx));
+                        }
+                    }))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .gap(px(6.))
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .bg(rgb(theme().editor_chrome_bg))
+                    .border_b_1()
+                    .border_color(rgb(theme().border))
+                    .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .pl(px(28.))
+                            .child(
+                                text_button(
+                                    "toggle-replace-row",
+                                    if replace_open { "▾" } else { "▸" },
+                                    false,
+                                )
+                                .h(px(23.))
+                                .px(px(5.))
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.file_viewer_ui.replace_bar_open =
+                                            !view.file_viewer_ui.replace_bar_open;
+                                        if view.file_viewer_ui.replace_bar_open {
+                                            view.file_viewer_ui
+                                                .replace_input
+                                                .focus_handle(cx)
+                                                .focus(window, cx);
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
                             .child(
                                 div()
                                     .w(px(230.))
                                     .h(px(24.))
                                     .px(px(6.))
+                                    .gap(px(4.))
                                     .flex()
                                     .items_center()
                                     .rounded(px(4.))
                                     .bg(rgb(theme().panel))
                                     .border_1()
                                     .border_color(rgb(theme().border))
+                                    .child(icon(Icon::Search, theme().subtle))
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(self.file_viewer_ui.replace_input.clone()),
+                                            .child(self.file_viewer_ui.find_input.clone()),
                                     ),
                             )
                             .child(
-                                command_button(
-                                    "editor-replace-one",
-                                    tr("替换", "Replace"),
-                                    false,
-                                    can_replace,
+                                text_button("find-case-toggle", "Cc", case_on)
+                                    .h(px(23.))
+                                    .px(px(6.))
+                                    .text_size(px(11.))
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        view.file_viewer_ui.find_case_sensitive =
+                                            !view.file_viewer_ui.find_case_sensitive;
+                                        view.sync_active_editor_find(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(!count_label.is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .min_w(px(42.))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(if total == 0 {
+                                            theme().warning
+                                        } else {
+                                            theme().muted
+                                        }))
+                                        .child(count_label),
                                 )
-                                .h(px(23.))
-                                .text_size(px(11.5))
-                                .when(can_replace, |b| {
-                                    b.on_click(cx.listener(|view, _, window, cx| {
-                                        let rep =
-                                            view.file_viewer_ui.replace_input.read(cx).text().to_owned();
+                            })
+                            .child(
+                                command_button("find-prev", "↑", false, total > 0)
+                                    .h(px(23.))
+                                    .px(px(7.))
+                                    .on_click(cx.listener(|view, _, window, cx| {
                                         if let Some(ed) = view.active_editor() {
                                             ed.update(cx, |e, cx| {
-                                                e.replace_current_match(&rep, window, cx);
+                                                e.step_find_match(-1, window, cx)
                                             });
                                         }
-                                    }))
-                                }),
+                                    })),
                             )
                             .child(
-                                command_button(
-                                    "editor-replace-all",
-                                    tr("全部替换", "Replace All"),
-                                    false,
-                                    can_replace,
-                                )
-                                .h(px(23.))
-                                .text_size(px(11.5))
-                                .when(can_replace, |b| {
-                                    b.on_click(cx.listener(|view, _, window, cx| {
-                                        let rep =
-                                            view.file_viewer_ui.replace_input.read(cx).text().to_owned();
+                                command_button("find-next", "↓", false, total > 0)
+                                    .h(px(23.))
+                                    .px(px(7.))
+                                    .on_click(cx.listener(|view, _, window, cx| {
                                         if let Some(ed) = view.active_editor() {
-                                            let count = ed.update(cx, |e, cx| {
-                                                e.replace_all_matches(&rep, window, cx)
-                                            });
-                                            if count > 0 {
-                                                view.notice = Some(if is_zh() {
-                                                    format!("已替换 {count} 处匹配（支持 {shortcut}Z 撤销）", shortcut = primary_key!())
-                                                } else {
-                                                    format!("Replaced {count} occurrences ({shortcut}Z to undo)", shortcut = primary_key!())
-                                                });
-                                                cx.notify();
-                                            }
+                                            ed.update(cx, |e, cx| e.step_find_match(1, window, cx));
                                         }
-                                    }))
-                                }),
+                                    })),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                icon_button(
+                                    "close-editor-find",
+                                    Icon::Close,
+                                    tr!(EDITOR_CLOSE_FIND_BAR_ESC),
+                                )
+                                .size(px(22.))
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.dismiss_editor_bars(window, cx);
+                                    },
+                                )),
                             ),
                     )
-                })
-        });
+                    .when(replace_open, |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .pl(px(28.))
+                                .child(
+                                    div()
+                                        .w(px(230.))
+                                        .h(px(24.))
+                                        .px(px(6.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(4.))
+                                        .bg(rgb(theme().panel))
+                                        .border_1()
+                                        .border_color(rgb(theme().border))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(self.file_viewer_ui.replace_input.clone()),
+                                        ),
+                                )
+                                .child(
+                                    command_button(
+                                        "editor-replace-one",
+                                        tr!(EDITOR_REPLACE),
+                                        false,
+                                        can_replace,
+                                    )
+                                    .h(px(23.))
+                                    .text_size(px(11.5))
+                                    .when(can_replace, |b| {
+                                        b.on_click(cx.listener(|view, _, window, cx| {
+                                            let rep = view
+                                                .file_viewer_ui
+                                                .replace_input
+                                                .read(cx)
+                                                .text()
+                                                .to_owned();
+                                            if let Some(ed) = view.active_editor() {
+                                                ed.update(cx, |e, cx| {
+                                                    e.replace_current_match(&rep, window, cx);
+                                                });
+                                            }
+                                        }))
+                                    }),
+                                )
+                                .child(
+                                    command_button(
+                                        "editor-replace-all",
+                                        tr!(EDITOR_REPLACE_ALL),
+                                        false,
+                                        can_replace,
+                                    )
+                                    .h(px(23.))
+                                    .text_size(px(11.5))
+                                    .when(can_replace, |b| {
+                                        b.on_click(cx.listener(|view, _, window, cx| {
+                                            let rep = view
+                                                .file_viewer_ui
+                                                .replace_input
+                                                .read(cx)
+                                                .text()
+                                                .to_owned();
+                                            if let Some(ed) = view.active_editor() {
+                                                let count = ed.update(cx, |e, cx| {
+                                                    e.replace_all_matches(&rep, window, cx)
+                                                });
+                                                if count > 0 {
+                                                    view.notice = Some(tr_format!(
+                                                        EditorReplacedOccurrencesZUndo,
+                                                        count,
+                                                        shortcut = primary_key!()
+                                                    ));
+                                                    cx.notify();
+                                                }
+                                            }
+                                        }))
+                                    }),
+                                ),
+                        )
+                    })
+            });
 
         // Collapsible Go to Line bar
         let goto_bar: Option<Div> =
@@ -1569,11 +1530,7 @@ impl DesktopView {
                         div()
                             .text_size(px(11.5))
                             .text_color(rgb(theme().muted))
-                            .child(if is_zh() {
-                                format!("跳转到行（1 - {max_lines}）：")
-                            } else {
-                                format!("Go to line (1 - {max_lines}):")
-                            }),
+                            .child(tr_format!(EditorGoLine1, max_lines)),
                     )
                     .child(
                         div()
@@ -1594,7 +1551,7 @@ impl DesktopView {
                             ),
                     )
                     .child(
-                        text_button("editor-goto-go", tr("跳转", "Go"), true)
+                        text_button("editor-goto-go", tr!(EDITOR_GO), true)
                             .h(px(23.))
                             .text_size(px(11.5))
                             .on_click(cx.listener(|view, _, window, cx| {
@@ -1606,7 +1563,7 @@ impl DesktopView {
                         icon_button(
                             "close-editor-goto",
                             Icon::Close,
-                            tr("关闭跳转栏 (Esc)", "Close Go to Line (Esc)"),
+                            tr!(EDITOR_CLOSE_GO_LINE_ESC),
                         )
                         .size(px(22.))
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -1616,7 +1573,7 @@ impl DesktopView {
             });
 
         let body: AnyElement = if open.loading && open.content.is_none() {
-            empty(tr("正在读取文件内容…", "Loading file contents…")).into_any_element()
+            empty(tr!(EDITOR_LOADING_FILE_CONTENTS_ACTION)).into_any_element()
         } else if let Some(err) = &open.error {
             empty(err.clone()).into_any_element()
         } else if let Some(editor) = editor.clone() {
@@ -1631,11 +1588,7 @@ impl DesktopView {
                         .child(preview_entity)
                         .into_any_element()
                 } else {
-                    empty(tr(
-                        "正在初始化 Markdown 预览…",
-                        "Initializing Markdown preview…",
-                    ))
-                    .into_any_element()
+                    empty(tr!(EDITOR_INITIALIZING_MARKDOWN_PREVIEW_ACTION)).into_any_element()
                 }
             } else if is_markdown && md_mode == MarkdownViewMode::Split {
                 let left_pane = div()
@@ -1703,10 +1656,7 @@ impl DesktopView {
                         .min_w(px(220.))
                         .flex()
                         .flex_col()
-                        .child(empty(tr(
-                            "正在初始化 Markdown 预览…",
-                            "Initializing Markdown preview…",
-                        )))
+                        .child(empty(tr!(EDITOR_INITIALIZING_MARKDOWN_PREVIEW_ACTION)))
                         .into_any_element()
                 };
 
@@ -1733,7 +1683,7 @@ impl DesktopView {
             match &open.content {
                 Some(ProjectFileContent::Directory) => workspace_empty(
                     Icon::Folder,
-                    tr("当前选择的是目录", "Directory selected"),
+                    tr!(EDITOR_DIRECTORY_SELECTED),
                     path.display().to_string(),
                 )
                 .when_some(abs_path.clone(), |d, full| {
@@ -1741,9 +1691,9 @@ impl DesktopView {
                         text_button(
                             "reveal-project-directory",
                             if cfg!(target_os = "macos") {
-                                tr("在 Finder 中显示", "Reveal in Finder")
+                                tr!(COMMON_REVEAL_FINDER)
                             } else {
-                                tr("在文件管理器中显示", "Reveal in file manager")
+                                tr!(EDITOR_REVEAL_FILE_MANAGER)
                             },
                             false,
                         )
@@ -1776,7 +1726,7 @@ impl DesktopView {
                                 .child(
                                     path.file_name()
                                         .and_then(|n| n.to_str())
-                                        .unwrap_or("Binary file")
+                                        .unwrap_or(tr!(EDITOR_BINARY_FILE))
                                         .to_owned(),
                                 ),
                         )
@@ -1784,17 +1734,10 @@ impl DesktopView {
                             div()
                                 .text_size(px(12.))
                                 .text_color(rgb(theme().subtle))
-                                .child(if is_zh() {
-                                    format!(
-                                        "二进制文件（{}），不支持直接作为文本编辑",
-                                        format_bytes(*total_bytes)
-                                    )
-                                } else {
-                                    format!(
-                                        "Binary file ({}) — text editing unavailable",
-                                        format_bytes(*total_bytes)
-                                    )
-                                }),
+                                .child(tr_format!(
+                                    EditorBinaryFileTextEditingUnavailable,
+                                    value = format_bytes(*total_bytes)
+                                )),
                         )
                         .child(
                             div()
@@ -1804,7 +1747,7 @@ impl DesktopView {
                                     row.child(
                                         text_button(
                                             "open-binary-default",
-                                            tr("用默认应用打开", "Open with Default App"),
+                                            tr!(EDITOR_OPEN_DEFAULT_APP),
                                             true,
                                         )
                                         .on_click(
@@ -1821,7 +1764,7 @@ impl DesktopView {
                                     row.child(
                                         text_button(
                                             "reveal-binary-finder",
-                                            tr("在文件管理器中显示", "Reveal in File Manager"),
+                                            tr!(COMMON_REVEAL_FILE_MANAGER),
                                             false,
                                         )
                                         .on_click(
@@ -1838,7 +1781,7 @@ impl DesktopView {
                         )
                         .into_any_element()
                 }
-                _ => empty(tr("正在初始化编辑器…", "Initializing editor…")).into_any_element(),
+                _ => empty(tr!(EDITOR_INITIALIZING_EDITOR_ACTION)).into_any_element(),
             }
         };
 
@@ -1887,13 +1830,12 @@ impl DesktopView {
                     )
                 })
                 .when(sel_len > 0, |bar| {
-                    bar.child(div().flex_shrink_0().text_color(rgb(theme().muted)).child(
-                        if is_zh() {
-                            format!("已选 {sel_len} 字符")
-                        } else {
-                            format!("{sel_len} selected")
-                        },
-                    ))
+                    bar.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(theme().muted))
+                            .child(tr_format!(EditorSelected, sel_len)),
+                    )
                 })
                 .child(
                     div()
@@ -1924,9 +1866,9 @@ impl DesktopView {
                         }))
                         .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
                         .child(if wrap_on {
-                            tr("软换行: 开", "Wrap: On")
+                            tr!(EDITOR_WRAP)
                         } else {
-                            tr("软换行: 关", "Wrap: Off")
+                            tr!(EDITOR_WRAP_OFF)
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
                             if let Some(ed) = view.active_editor() {
@@ -1976,9 +1918,9 @@ impl DesktopView {
         if let Some(ed) = self.active_editor() {
             let p = path.clone();
             let label = if ed.read(cx).show_inline_blame() {
-                tr("隐藏逐行作者", "Hide inline blame")
+                tr!(EDITOR_HIDE_INLINE_BLAME)
             } else {
-                tr("查看逐行作者（Blame）", "Show inline blame")
+                tr!(EDITOR_SHOW_INLINE_BLAME)
             };
             items.push(menu_item(
                 "editor-blame",
@@ -1995,9 +1937,9 @@ impl DesktopView {
         items.push(menu_item(
             "editor-reveal",
             if cfg!(target_os = "macos") {
-                tr("在 Finder 中显示", "Reveal in Finder")
+                tr!(COMMON_REVEAL_FINDER)
             } else {
-                tr("在文件管理器中显示", "Reveal in file manager")
+                tr!(EDITOR_REVEAL_FILE_MANAGER)
             },
             None,
             cx,
@@ -2011,7 +1953,7 @@ impl DesktopView {
         ));
         items.push(menu_item(
             "editor-reload",
-            tr("从磁盘重新载入…", "Reload from disk…"),
+            tr!(EDITOR_RELOAD_DISK_ACTION),
             None,
             cx,
             move |v, _, w, cx| {
@@ -2054,9 +1996,9 @@ impl DesktopView {
             menu_item(
                 "gutter-blame",
                 if blame_on {
-                    tr("✓ 行内 Git Blame 归属", "✓ Annotate with Git Blame")
+                    tr!(EDITOR_ANNOTATE_GIT_BLAME)
                 } else {
-                    tr("行内 Git Blame 归属", "Annotate with Git Blame")
+                    tr!(EDITOR_ANNOTATE_GIT_BLAME_EDITOR)
                 },
                 None,
                 cx,
@@ -2068,9 +2010,9 @@ impl DesktopView {
             menu_item(
                 "gutter-bookmark",
                 if has_bookmark {
-                    tr("移除此行书签 (F3)", "Remove Bookmark (F3)")
+                    tr!(EDITOR_REMOVE_BOOKMARK_F3)
                 } else {
-                    tr("添加行书签 (F3)", "Add Bookmark (F3)")
+                    tr!(EDITOR_ADD_BOOKMARK_F3)
                 },
                 None,
                 cx,
@@ -2089,7 +2031,7 @@ impl DesktopView {
         if bookmark_count > 0 {
             items.push(menu_item(
                 "gutter-next-bookmark",
-                tr("跳转到下一个书签", "Next Bookmark"),
+                tr!(EDITOR_NEXT_BOOKMARK),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -2103,16 +2045,12 @@ impl DesktopView {
 
         items.push(menu_item(
             "gutter-copy-ref",
-            tr("复制行引用", "Copy Line Reference"),
+            tr!(EDITOR_COPY_LINE_REFERENCE),
             Some(line_ref.clone()),
             cx,
             move |view, _, window, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(line_ref.clone()));
-                view.notice = Some(if is_zh() {
-                    format!("已复制行引用 {line_ref}")
-                } else {
-                    format!("Copied {line_ref}")
-                });
+                view.notice = Some(tr_format!(EditorCopied, line_ref));
                 view.close_overlay(window, cx);
             },
         ));
@@ -2121,9 +2059,9 @@ impl DesktopView {
         items.push(menu_item(
             "gutter-soft-wrap",
             if soft_wrap {
-                tr("✓ 自动换行（Soft-Wrap）", "✓ Soft-Wrap")
+                tr!(EDITOR_SOFT_WRAP)
             } else {
-                tr("自动换行（Soft-Wrap）", "Soft-Wrap")
+                tr!(EDITOR_SOFT_WRAP_EDITOR)
             },
             None,
             cx,
@@ -2140,9 +2078,9 @@ impl DesktopView {
         items.push(menu_item(
             "gutter-show-lines",
             if show_lines {
-                tr("✓ 显示行号", "✓ Show Line Numbers")
+                tr!(EDITOR_SHOW_LINE_NUMBERS)
             } else {
-                tr("显示行号", "Show Line Numbers")
+                tr!(EDITOR_SHOW_LINE_NUMBERS_EDITOR)
             },
             None,
             cx,
@@ -2159,9 +2097,9 @@ impl DesktopView {
         items.push(menu_item(
             "gutter-show-markers",
             if show_markers {
-                tr("✓ 显示 Git 变更色条", "✓ Show Git Gutter Markers")
+                tr!(EDITOR_SHOW_GIT_GUTTER_MARKERS)
             } else {
-                tr("显示 Git 变更色条", "Show Git Gutter Markers")
+                tr!(EDITOR_SHOW_GIT_GUTTER_MARKERS_EDITOR)
             },
             None,
             cx,
@@ -2183,7 +2121,7 @@ impl DesktopView {
             items.push(menu_rule());
             items.push(menu_item(
                 "gutter-show-diff",
-                tr("查看此块变更对比", "Show Line Diff"),
+                tr!(EDITOR_SHOW_LINE_DIFF),
                 None,
                 cx,
                 move |view, _, window, cx| {
@@ -2200,7 +2138,7 @@ impl DesktopView {
             if !is_read_only {
                 items.push(menu_item(
                     "gutter-rollback-hunk",
-                    tr("回滚此块修改", "Rollback This Change"),
+                    tr!(EDITOR_ROLLBACK_CHANGE),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2230,7 +2168,7 @@ impl DesktopView {
         vec![
             menu_item(
                 "blame-locate-log",
-                tr("在 Log 中定位此提交", "Locate Commit in Log"),
+                tr!(EDITOR_LOCATE_COMMIT_LOG),
                 Some(short_hash),
                 cx,
                 move |view, _, window, cx| {
@@ -2241,14 +2179,14 @@ impl DesktopView {
             ),
             menu_item(
                 "blame-copy-oid",
-                tr("复制提交哈希", "Copy Commit Hash"),
+                tr!(EDITOR_COPY_COMMIT_HASH),
                 None,
                 cx,
                 move |view, _, window, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(oid_copy.clone()));
                     view.notice = Some(format!(
                         "{} {}",
-                        tr("已复制提交哈希", "Copied commit hash"),
+                        tr!(EDITOR_COPIED_COMMIT_HASH),
                         &oid_copy[..oid_copy.len().min(8)]
                     ));
                     view.close_overlay(window, cx);
@@ -2256,7 +2194,7 @@ impl DesktopView {
             ),
             menu_item(
                 "blame-file-history",
-                tr("查看此文件完整历史", "Show File History"),
+                tr!(EDITOR_SHOW_FILE_HISTORY),
                 Some(line_ref),
                 cx,
                 move |view, _, window, cx| {
@@ -2278,9 +2216,9 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let kind_label = match dialog.hunk.kind {
-            GutterDiffKind::Added => tr("新增代码行", "Added Lines"),
-            GutterDiffKind::Modified => tr("修改代码行", "Modified Lines"),
-            GutterDiffKind::DeletedAbove => tr("此处上方有删除行", "Deleted Lines Above"),
+            GutterDiffKind::Added => tr!(EDITOR_ADDED_LINES),
+            GutterDiffKind::Modified => tr!(EDITOR_MODIFIED_LINES),
+            GutterDiffKind::DeletedAbove => tr!(EDITOR_DELETED_LINES_ABOVE),
         };
         let range_label = if dialog.hunk.new_count <= 1 {
             format!("Line {}", dialog.hunk.new_start + 1)
@@ -2316,9 +2254,9 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(dialog_heading(tr("行级变更对比", "Line Change Diff")))
+            .child(dialog_heading(tr!(COMMON_LINE_CHANGE_DIFF)))
             .child(review_detail(
-                tr("位置", "Location"),
+                tr!(EDITOR_LOCATION),
                 format!("{} · {range_label} · {kind_label}", dialog.path.display()),
             ))
             .child(
@@ -2358,11 +2296,7 @@ impl DesktopView {
                                 .py(px(2.))
                                 .text_size(px(11.))
                                 .text_color(rgb(theme().subtle))
-                                .child(if is_zh() {
-                                    format!("… 已省略其余 {old_omitted} 行旧代码")
-                                } else {
-                                    format!("… {old_omitted} more removed lines omitted")
-                                }),
+                                .child(tr_format!(EditorMoreRemovedLinesOmitted, old_omitted)),
                         )
                     })
                     .children(
@@ -2390,11 +2324,7 @@ impl DesktopView {
                                 .py(px(2.))
                                 .text_size(px(11.))
                                 .text_color(rgb(theme().subtle))
-                                .child(if is_zh() {
-                                    format!("… 已省略其余 {new_omitted} 行新代码")
-                                } else {
-                                    format!("… {new_omitted} more added lines omitted")
-                                }),
+                                .child(tr_format!(EditorMoreAddedLinesOmitted, new_omitted)),
                         )
                     }),
             )
@@ -2406,39 +2336,28 @@ impl DesktopView {
                     .gap(px(8.))
                     .when(has_old, |row| {
                         row.child(
-                            text_button("copy-hunk-old", tr("复制旧代码", "Copy Old Code"), false)
+                            text_button("copy-hunk-old", tr!(EDITOR_COPY_OLD_CODE), false)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         old_code.clone(),
                                     ));
-                                    view.notice = Some(
-                                        tr("已复制旧版代码到剪贴板", "Copied old lines").to_owned(),
-                                    );
+                                    view.notice = Some(tr!(EDITOR_COPIED_OLD_LINES).to_owned());
                                     view.close_overlay(window, cx);
                                 })),
                         )
                     })
                     .child(
-                        text_button("close-hunk-preview", tr("关闭", "Close"), false).on_click(
+                        text_button("close-hunk-preview", tr!(COMMON_CLOSE), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
                     .when(!is_read_only, |row| {
                         row.child(
-                            danger_button(
-                                "confirm-hunk-rollback",
-                                tr(
-                                    concat!("回滚此块（可 ", primary_key!(), "Z 撤销）"),
-                                    "Rollback Hunk",
-                                ),
-                                true,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
+                            danger_button("confirm-hunk-rollback", tr!(EDITOR_ROLLBACK_HUNK), true)
+                                .on_click(cx.listener(move |view, _, window, cx| {
                                     view.close_overlay(window, cx);
                                     view.rollback_gutter_hunk(&path_rb, &hunk_rb, window, cx);
-                                },
-                            )),
+                                })),
                         )
                     }),
             )
@@ -2471,7 +2390,7 @@ impl DesktopView {
 
                 items.push(menu_item(
                     "pf-open",
-                    tr("打开编辑", "Open in Editor"),
+                    tr!(EDITOR_OPEN_EDITOR),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2482,7 +2401,7 @@ impl DesktopView {
                 items.push(menu_rule());
                 items.push(menu_item(
                     "pf-history",
-                    tr("查看文件历史（File History）", "Show File History"),
+                    tr!(EDITOR_SHOW_FILE_HISTORY_EDITOR),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2497,7 +2416,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pf-blame",
-                    tr("逐行归属（Git Blame）", "Annotate with Git Blame"),
+                    tr!(EDITOR_ANNOTATE_GIT_BLAME_DETAIL),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2514,7 +2433,7 @@ impl DesktopView {
                     let diff_path = path.clone();
                     items.push(menu_item(
                         "pf-diff-head",
-                        tr("查看与 HEAD 的差异", "Show Diff with HEAD"),
+                        tr!(EDITOR_SHOW_DIFF_HEAD),
                         None,
                         cx,
                         move |view, _, window, cx| {
@@ -2537,7 +2456,7 @@ impl DesktopView {
                 items.push(menu_rule());
                 items.push(menu_item(
                     "pf-new-file-sibling",
-                    tr("新建文件…", "New File…"),
+                    tr!(COMMON_NEW_FILE_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2552,7 +2471,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pf-new-dir-sibling",
-                    tr("新建文件夹…", "New Folder…"),
+                    tr!(COMMON_NEW_FOLDER_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2567,7 +2486,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pf-rename",
-                    tr("重命名…", "Rename…"),
+                    tr!(COMMON_RENAME_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2582,7 +2501,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pf-delete",
-                    tr("删除文件…", "Delete File…"),
+                    tr!(EDITOR_DELETE_FILE_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2592,7 +2511,7 @@ impl DesktopView {
                 items.push(menu_rule());
                 items.push(menu_item(
                     "pf-copy-rel",
-                    tr("复制相对路径", "Copy Relative Path"),
+                    tr!(COMMON_COPY_RELATIVE_PATH),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2602,7 +2521,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pf-copy-abs",
-                    tr("复制绝对路径", "Copy Absolute Path"),
+                    tr!(COMMON_COPY_ABSOLUTE_PATH),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2613,9 +2532,9 @@ impl DesktopView {
                 items.push(menu_item(
                     "pf-reveal",
                     if cfg!(target_os = "macos") {
-                        tr("在 Finder 中显示", "Reveal in Finder")
+                        tr!(COMMON_REVEAL_FINDER)
                     } else {
-                        tr("在文件管理器中显示", "Reveal in File Manager")
+                        tr!(COMMON_REVEAL_FILE_MANAGER)
                     },
                     None,
                     cx,
@@ -2629,7 +2548,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pf-open-default",
-                    tr("用系统默认应用打开", "Open with Default App"),
+                    tr!(EDITOR_OPEN_DEFAULT_APP_EDITOR),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2653,7 +2572,7 @@ impl DesktopView {
 
                 items.push(menu_item(
                     "pd-new-file",
-                    tr("在此新建文件…", "New File Here…"),
+                    tr!(EDITOR_NEW_FILE_HERE_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2668,7 +2587,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pd-new-dir",
-                    tr("在此新建文件夹…", "New Folder Here…"),
+                    tr!(EDITOR_NEW_FOLDER_HERE_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2684,7 +2603,7 @@ impl DesktopView {
                 items.push(menu_rule());
                 items.push(menu_item(
                     "pd-rename",
-                    tr("重命名文件夹…", "Rename Folder…"),
+                    tr!(EDITOR_RENAME_FOLDER_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2699,7 +2618,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pd-delete",
-                    tr("删除文件夹…", "Delete Folder…"),
+                    tr!(EDITOR_DELETE_FOLDER_ACTION),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2709,7 +2628,7 @@ impl DesktopView {
                 items.push(menu_rule());
                 items.push(menu_item(
                     "pd-copy-rel",
-                    tr("复制相对路径", "Copy Relative Path"),
+                    tr!(COMMON_COPY_RELATIVE_PATH),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2719,7 +2638,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pd-copy-abs",
-                    tr("复制绝对路径", "Copy Absolute Path"),
+                    tr!(COMMON_COPY_ABSOLUTE_PATH),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2730,9 +2649,9 @@ impl DesktopView {
                 items.push(menu_item(
                     "pd-reveal",
                     if cfg!(target_os = "macos") {
-                        tr("在 Finder 中显示", "Reveal in Finder")
+                        tr!(COMMON_REVEAL_FINDER)
                     } else {
-                        tr("在文件管理器中显示", "Reveal in File Manager")
+                        tr!(COMMON_REVEAL_FILE_MANAGER)
                     },
                     None,
                     cx,
@@ -2750,7 +2669,7 @@ impl DesktopView {
                 let abs_str = abs_root.to_string_lossy().into_owned();
                 items.push(menu_item(
                     "pr-new-file",
-                    tr("新建文件…", "New File…"),
+                    tr!(COMMON_NEW_FILE_ACTION),
                     None,
                     cx,
                     |view, _, window, cx| {
@@ -2765,7 +2684,7 @@ impl DesktopView {
                 ));
                 items.push(menu_item(
                     "pr-new-dir",
-                    tr("新建文件夹…", "New Folder…"),
+                    tr!(COMMON_NEW_FOLDER_ACTION),
                     None,
                     cx,
                     |view, _, window, cx| {
@@ -2781,7 +2700,7 @@ impl DesktopView {
                 items.push(menu_rule());
                 items.push(menu_item(
                     "pr-copy-root",
-                    tr("复制仓库路径", "Copy Repository Path"),
+                    tr!(COMMON_COPY_REPOSITORY_PATH),
                     None,
                     cx,
                     move |view, _, window, cx| {
@@ -2792,9 +2711,9 @@ impl DesktopView {
                 items.push(menu_item(
                     "pr-reveal-root",
                     if cfg!(target_os = "macos") {
-                        tr("在 Finder 中打开根目录", "Reveal Repository in Finder")
+                        tr!(EDITOR_REVEAL_REPOSITORY_FINDER)
                     } else {
-                        tr("在文件管理器中打开", "Reveal in File Manager")
+                        tr!(EDITOR_REVEAL_FILE_MANAGER_EDITOR)
                     },
                     None,
                     cx,
@@ -2825,12 +2744,9 @@ impl DesktopView {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
         let placeholder = match kind {
-            ProjectEntryFormKind::NewFile => tr(
-                "新文件名（支持含路径如 src/foo.rs）",
-                "New file name (e.g. src/foo.rs)",
-            ),
-            ProjectEntryFormKind::NewDir => tr("新文件夹名称", "New folder name"),
-            ProjectEntryFormKind::Rename => tr("新名称", "New name"),
+            ProjectEntryFormKind::NewFile => msg::EDITOR_NEW_FILE_NAME_E_G_SRC_FOO_RS,
+            ProjectEntryFormKind::NewDir => msg::EDITOR_NEW_FOLDER_NAME,
+            ProjectEntryFormKind::Rename => msg::EDITOR_NEW_NAME,
         };
         let input = cx.new(|cx| TextField::new(placeholder, initial, true, cx));
         self.open_confirmation(
@@ -2853,17 +2769,17 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let title = match form.kind {
-            ProjectEntryFormKind::NewFile => tr("新建文件", "New File"),
-            ProjectEntryFormKind::NewDir => tr("新建文件夹", "New Folder"),
-            ProjectEntryFormKind::Rename => tr("重命名", "Rename"),
+            ProjectEntryFormKind::NewFile => tr!(EDITOR_NEW_FILE),
+            ProjectEntryFormKind::NewDir => tr!(EDITOR_NEW_FOLDER),
+            ProjectEntryFormKind::Rename => tr!(EDITOR_RENAME),
         };
         let confirm_label = match form.kind {
-            ProjectEntryFormKind::NewFile => tr("创建并打开", "Create & Open"),
-            ProjectEntryFormKind::NewDir => tr("创建文件夹", "Create Folder"),
-            ProjectEntryFormKind::Rename => tr("确认重命名", "Rename"),
+            ProjectEntryFormKind::NewFile => tr!(EDITOR_CREATE_OPEN),
+            ProjectEntryFormKind::NewDir => tr!(EDITOR_CREATE_FOLDER),
+            ProjectEntryFormKind::Rename => tr!(EDITOR_RENAME_EDITOR),
         };
         let location = if form.base_dir.as_os_str().is_empty() {
-            tr("仓库根目录", "Repository root").to_owned()
+            tr!(EDITOR_REPOSITORY_ROOT).to_owned()
         } else {
             form.base_dir.display().to_string()
         };
@@ -2876,7 +2792,7 @@ impl DesktopView {
                 view.submit_project_entry_form(window, cx);
             }))
             .child(dialog_heading(title))
-            .child(review_detail(tr("所在目录", "Directory"), location))
+            .child(review_detail(tr!(EDITOR_DIRECTORY), location))
             .child(form.input.clone())
             .children(
                 form.error
@@ -2904,7 +2820,7 @@ impl DesktopView {
         }
         let name = form.input.read(cx).text().trim().to_owned();
         if name.is_empty() {
-            form.error = Some(tr("名称不能为空", "Name cannot be empty").into());
+            form.error = Some(tr!(EDITOR_NAME_CANNOT_BE_EMPTY).into());
             cx.notify();
             return;
         }
@@ -2955,12 +2871,12 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .child(dialog_heading(if dialog.is_dir {
-                tr("确认删除文件夹", "Delete Folder")
+                tr!(EDITOR_DELETE_FOLDER)
             } else {
-                tr("确认删除文件", "Delete File")
+                tr!(EDITOR_DELETE_FILE)
             }))
             .child(review_detail(
-                tr("目标路径", "Path"),
+                tr!(EDITOR_PATH),
                 dialog.path.display().to_string(),
             ))
             .child(
@@ -2968,15 +2884,9 @@ impl DesktopView {
                     .text_size(px(11.5))
                     .text_color(rgb(theme().warning))
                     .child(if dialog.is_dir {
-                        tr(
-                            "将从磁盘永久删除该文件夹及其内部所有文件，请谨慎确认。",
-                            "This permanently deletes the folder and all its contents from disk.",
-                        )
+                        tr!(EDITOR_PERMANENTLY_DELETES_FOLDER_ALL_ITS_CONTENTS_DISK)
                     } else {
-                        tr(
-                            "将从磁盘永久删除该文件（已提交到 Git 的版本仍可通过历史恢复）。",
-                            "This permanently deletes the file from disk (committed history can still be recovered via Git).",
-                        )
+                        tr!(EDITOR_PERMANENTLY_DELETES_FILE_DISK_COMMITTED_HISTORY_CAN)
                     }),
             )
             .child(
@@ -2985,20 +2895,17 @@ impl DesktopView {
                     .justify_end()
                     .gap(px(8.))
                     .child(
-                        text_button("cancel-delete-entry", tr("取消", "Cancel"), false).on_click(
+                        text_button("cancel-delete-entry", tr!(COMMON_CANCEL), false).on_click(
                             cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
                         ),
                     )
                     .child(
-                        danger_button(
-                            "confirm-delete-entry",
-                            tr("永久删除", "Delete"),
-                            true,
-                        )
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.dispatch(Action::DeleteProjectEntry(path.clone()), cx);
-                        })),
+                        danger_button("confirm-delete-entry", tr!(EDITOR_DELETE), true).on_click(
+                            cx.listener(move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.dispatch(Action::DeleteProjectEntry(path.clone()), cx);
+                            }),
+                        ),
                     ),
             )
     }

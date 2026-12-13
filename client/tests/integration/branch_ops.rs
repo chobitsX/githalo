@@ -171,12 +171,12 @@ fn branches_list_real_refs_and_keep_linked_worktrees_separate() {
         "refs/heads/base\n"
     );
     let error = switch_branch(&linked_branches, OsStr::new("refs/heads/other")).unwrap_err();
-    assert!(error.contains("已变更"), "{error}");
+    assert!(error.contains("changed. Refresh"), "{error}");
 
     fixture.command(&["update-ref", "refs/heads/-", LOCAL]);
     let branches = read_branches(&registered).unwrap();
     let error = switch_branch(&branches, OsStr::new("refs/heads/-")).unwrap_err();
-    assert!(error.contains("切换简写"), "{error}");
+    assert!(error.contains("checkout shorthand"), "{error}");
     assert_eq!(
         fixture.command(&["symbolic-ref", "HEAD"]),
         "refs/heads/base\n"
@@ -331,7 +331,10 @@ fn pull_handles_local_upstreams_and_reports_divergence() {
     ]);
     let preview = preview_pull(&fixture.target()).unwrap();
     let error = run_remote(&preview).unwrap_err();
-    assert!(error.to_string().contains("无法仅快进拉取"), "{error}");
+    assert!(
+        error.to_string().contains("Fast-forward pull failed"),
+        "{error}"
+    );
     assert_eq!(
         error.fetched,
         Some(FetchOutcome::Fetched {
@@ -395,7 +398,7 @@ fn push_uses_the_fork_push_url_and_does_not_create_tracking_configuration() {
         run_remote(&push)
             .unwrap_err()
             .to_string()
-            .contains("已变更")
+            .contains("changed. Refresh")
     );
     let push = preview_push(&target).unwrap();
     assert_eq!(push.remote_ref(), "refs/heads/published/base");
@@ -452,7 +455,7 @@ fn push_rejects_non_fast_forward_and_unconfirmed_or_stale_destinations() {
         run_remote(&push)
             .unwrap_err()
             .to_string()
-            .contains("已变更")
+            .contains("changed. Refresh")
     );
     assert!(git(command(&second).args(["for-each-ref", "refs/heads/writable"])).is_empty());
     git(command(&fixture.repo)
@@ -477,7 +480,7 @@ fn push_rejects_non_fast_forward_and_unconfirmed_or_stale_destinations() {
         "refs/heads/*:refs/heads/*",
     ]);
     fixture.command(&["config", "--add", "remote.origin.push", "^refs/heads/base"]);
-    assert!(preview_push(&target).unwrap_err().contains("排除"));
+    assert!(preview_push(&target).unwrap_err().contains("exclude"));
     fixture.command(&["config", "--unset-all", "remote.origin.push"]);
     fixture.command(&["config", "push.default", "matching"]);
     assert!(preview_push(&target).is_err());
@@ -511,7 +514,7 @@ fn push_preview_redacts_url_credentials_and_query_and_checks_the_bound_head() {
         run_remote(&preview)
             .unwrap_err()
             .to_string()
-            .contains("已变更")
+            .contains("changed. Refresh")
     );
 }
 
@@ -571,7 +574,7 @@ fn checkout_hook_errors_report_the_existing_or_newly_created_branch() {
     let snapshot = read_branches(&target).unwrap();
     let error = switch_branch(&snapshot, OsStr::new("refs/heads/incoming")).unwrap_err();
     assert!(
-        error.contains("当前已在分支 incoming") && error.contains("fixture-checkout-hook-denied"),
+        error.contains("Now on branch incoming") && error.contains("fixture-checkout-hook-denied"),
         "{error}"
     );
     assert_eq!(
@@ -583,7 +586,7 @@ fn checkout_hook_errors_report_the_existing_or_newly_created_branch() {
     let snapshot = read_branches(&target).unwrap();
     let error = create_branch(&snapshot, "with-hook", Some(BASE), true).unwrap_err();
     assert!(
-        error.contains("已创建并切换到分支 with-hook")
+        error.contains("Created and switched to branch with-hook")
             && error.contains("fixture-checkout-hook-denied"),
         "{error}"
     );
@@ -647,7 +650,9 @@ fn rejected_fast_forward_restores_the_checkout_and_keeps_local_changes() {
         let error = run_remote(&preview).unwrap_err();
         assert!(error.message.contains("fixture-ref-hook-denied"), "{error}");
         assert!(
-            error.message.contains("已恢复快进前的暂存区和工作区"),
+            error
+                .message
+                .contains("Restored the index and working tree to their pre-pull state"),
             "{error}"
         );
         assert!(
@@ -681,14 +686,17 @@ fn rejected_fast_forward_preserves_edits_written_during_the_reference_hook() {
     let error = run_remote(&preview).unwrap_err();
     assert!(error.message.contains("fixture-ref-hook-denied"), "{error}");
     assert!(
-        error.message.contains(&format!("实际 HEAD {BASE}")),
+        error.message.contains(&format!("Actual HEAD: {BASE}")),
         "{error}"
     );
     assert!(
-        error.message.contains("暂存区已变化") && error.message.contains("已跟踪文件已变化"),
+        error.message.contains("Index changed") && error.message.contains("Tracked files changed"),
         "{error}"
     );
-    assert!(error.message.contains("已保留现状"), "{error}");
+    assert!(
+        error.message.contains("Left the current state intact"),
+        "{error}"
+    );
     assert!(matches!(error.fetched, Some(FetchOutcome::Fetched { oid, .. }) if oid == UPSTREAM));
     assert_eq!(ref_value(&fixture.repo, "refs/heads/base"), BASE);
     assert_eq!(
@@ -813,7 +821,7 @@ fn pull_rechecks_the_worktree_after_a_slow_fetch() {
     assert!(started.exists(), "fetch did not start: {result:?}");
     assert!(checkout.status.success());
     let error = result.unwrap_err();
-    assert!(error.to_string().contains("已变更"));
+    assert!(error.to_string().contains("changed. Refresh"));
     assert_eq!(error.fetched, None);
     assert_eq!(ref_value(&fixture.repo, "refs/heads/base"), BASE);
     assert_eq!(ref_value(&fixture.repo, "refs/heads/other"), BASE);

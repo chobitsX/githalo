@@ -1,3 +1,5 @@
+use crate::tr;
+use crate::tr_format;
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::Ordering},
@@ -159,10 +161,10 @@ impl Workspace {
             } => {
                 self.write(target.clone(), move || {
                     let entry = shelf::shelve_files(&target, &name, &paths, keep_local)?;
-                    Ok(Effect::Changed(format!(
-                        "已搁置 {} 个文件到 Shelf（{}）",
-                        entry.files.len(),
-                        entry.name
+                    Ok(Effect::Changed(tr_format!(
+                        WorkspaceShelvesFilesShelved,
+                        count = entry.files.len(),
+                        name = entry.name
                     )))
                 });
             }
@@ -179,13 +181,18 @@ impl Workspace {
             } => self.restore_shelf(snapshot, entry, Some(paths), keep_entry),
             ShelfAction::Delete { snapshot, entry } => {
                 if self.shelves.loading || !self.current_shelf_snapshot(&snapshot) {
-                    self.daily_error("工作树或 Shelf 列表已变化，请刷新后再试");
+                    self.daily_error(tr!(
+                        WORKSPACE_SHELVES_WORKTREE_OR_SHELF_LIST_CHANGED_REFRESH_TRY_AGAIN
+                    ));
                     return;
                 }
                 let name = entry.name.clone();
                 self.write(snapshot.worktree().clone(), move || {
                     shelf::delete_shelf(&snapshot, &entry)?;
-                    Ok(Effect::Changed(format!("已删除 Shelf「{name}」")))
+                    Ok(Effect::Changed(tr_format!(
+                        WorkspaceShelvesDeletedShelfEntry,
+                        name
+                    )))
                 });
             }
         }
@@ -199,7 +206,9 @@ impl Workspace {
         keep_entry: bool,
     ) {
         if self.shelves.loading || !self.current_shelf_snapshot(&snapshot) {
-            self.daily_error("工作树或 Shelf 列表已变化，请刷新后再试");
+            self.daily_error(tr!(
+                WORKSPACE_SHELVES_WORKTREE_OR_SHELF_LIST_CHANGED_REFRESH_TRY_AGAIN
+            ));
             return;
         }
         let name = entry.name.clone();
@@ -209,11 +218,15 @@ impl Workspace {
                 None => shelf::unshelve(&snapshot, &entry, keep_entry)?,
             };
             let tail = if kept {
-                "（原条目已保留）"
+                tr!(WORKSPACE_SHELVES_ORIGINAL_ENTRY_KEPT)
             } else {
-                "（已移出 Shelf）"
+                tr!(WORKSPACE_SHELVES_REMOVED_SHELF)
             };
-            Ok(Effect::Changed(format!("已恢复 Shelf「{name}」{tail}")))
+            Ok(Effect::Changed(tr_format!(
+                WorkspaceShelvesRestoredShelfEntry,
+                name,
+                tail
+            )))
         });
     }
 
