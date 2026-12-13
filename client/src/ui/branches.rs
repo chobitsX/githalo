@@ -43,7 +43,17 @@ struct BranchesTreeCache {
     rows: Rc<Vec<BranchTreeRow>>,
 }
 
+// Render-only rows for switching back to a recent worktree. Never reuse
+// BranchSnapshot (the capability used by branch operations) until revalidated.
+struct SavedBranchRows {
+    target: WorktreeTarget,
+    cache: BranchesTreeCache,
+    collapsed: HashSet<String>,
+    scroll: UniformListScrollHandle,
+}
+
 pub(super) struct BranchesPanelUi {
+    recent: std::collections::VecDeque<SavedBranchRows>,
     pub(super) focus: FocusHandle,
     pub(super) search: Entity<TextField>,
     pub(super) scroll: UniformListScrollHandle,
@@ -81,6 +91,7 @@ impl BranchesPanelUi {
             collapsed: HashSet::new(),
             collapsed_version: 0,
             tree_cache: RefCell::new(BranchesTreeCache::default()),
+            recent: Default::default(),
             selected_key: None,
             width: None,
             drag: None,
@@ -776,11 +787,41 @@ impl DesktopView {
     ) {
         let worktree = self.active_worktree().cloned();
         if self.branches_ui.worktree != worktree {
-            self.branches_ui.worktree = worktree;
-            self.branches_ui.selected_key = Some("head".to_owned());
-            self.branches_ui.collapsed.clear();
-            self.branches_ui.collapsed_version = self.branches_ui.collapsed_version.wrapping_add(1);
-            self.branches_ui.scroll = UniformListScrollHandle::new();
+            let ui = &mut self.branches_ui;
+            let mut cache = ui.tree_cache.take();
+            cache.snapshot = None;
+            if let Some(target) = ui.worktree.take()
+                && cache.query.is_empty()
+                && !cache.rows.is_empty()
+                && cache.rows.len() <= 512
+                && ui.collapsed.len() <= 512
+                && cache.favorites.len() <= 512
+            {
+                ui.recent.push_front(SavedBranchRows {
+                    target,
+                    cache,
+                    collapsed: std::mem::take(&mut ui.collapsed),
+                    scroll: std::mem::take(&mut ui.scroll),
+                });
+                ui.recent.truncate(8);
+            }
+            ui.worktree = worktree;
+            ui.selected_key = Some("head".to_owned());
+            if let Some(i) = ui
+                .recent
+                .iter()
+                .position(|item| Some(&item.target) == ui.worktree.as_ref())
+                && let Some(previous) = ui.recent.remove(i)
+            {
+                ui.collapsed = previous.collapsed;
+                ui.scroll = previous.scroll;
+                ui.collapsed_version = previous.cache.collapsed_version;
+                ui.tree_cache.replace(previous.cache);
+            } else {
+                ui.collapsed.clear();
+                ui.collapsed_version = ui.collapsed_version.wrapping_add(1);
+                ui.scroll = UniformListScrollHandle::new();
+            }
             if let Some(window) = window {
                 self.branches_ui
                     .search
@@ -794,23 +835,27 @@ impl DesktopView {
         snapshot: Option<&Arc<BranchSnapshot>>,
         query: &str,
     ) -> Rc<Vec<BranchTreeRow>> {
-        let Some(snap) = snapshot else {
-            return Rc::new(Vec::new());
-        };
         let locale = Some(githalo::i18n::current_locale());
         let mut cache = self.branches_ui.tree_cache.borrow_mut();
-        let hit = cache
-            .snapshot
-            .as_ref()
-            .is_some_and(|cached| Arc::ptr_eq(cached, snap))
-            && cache.query == query
+        let same_view = cache.query == query
             && cache.group_by_dir == self.branches_group_by_dir
             && cache.show_tags == self.branches_show_tags
             && cache.only_favorites == self.branches_only_favorites
             && cache.collapsed_version == self.branches_ui.collapsed_version
             && cache.locale == locale
             && cache.favorites == self.favorite_branches;
-        if hit {
+        let Some(snap) = snapshot else {
+            if same_view && self.workspace.daily.branches_loading {
+                return cache.rows.clone();
+            }
+            return Rc::default();
+        };
+        if same_view
+            && cache
+                .snapshot
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, snap))
+        {
             return Rc::clone(&cache.rows);
         }
         let rows = Rc::new(build_branch_tree_rows(
@@ -1401,7 +1446,7 @@ impl DesktopView {
 
         let list_content: AnyElement = if self.workspace.selected.is_none() {
             empty(tr!(BRANCH_MENU_SELECT_REPOSITORY)).into_any_element()
-        } else if snapshot.is_none() && self.workspace.daily.branches_loading {
+        } else if rows.is_empty() && snapshot.is_none() && self.workspace.daily.branches_loading {
             empty(tr!(BRANCH_MENU_LOADING_BRANCHES_ACTION)).into_any_element()
         } else if rows.is_empty() {
             empty(if has_query {
@@ -1418,7 +1463,7 @@ impl DesktopView {
             let snap_arc = snapshot.cloned();
             let active_filter = self.workspace.branch_filter.clone();
             let selected_key = self.branches_ui.selected_key.clone();
-            let writable = self.daily_can_write();
+            let writable = snapshot.is_some() && self.daily_can_write();
             uniform_list(list_id, count, move |range, window, _cx| {
                 let Some(entity) = view.upgrade() else {
                     return Vec::new();
@@ -1458,6 +1503,7 @@ impl DesktopView {
             .children(fav_banner)
             .child(
                 div()
+                    .relative()
                     .key_context("BranchesTree")
                     .track_focus(&self.branches_ui.focus)
                     .flex_1()
@@ -1471,7 +1517,10 @@ impl DesktopView {
                     .on_action(cx.listener(|view, _: &DeleteSelectedBranch, window, cx| {
                         view.trigger_delete_selected_branch(window, cx);
                     }))
-                    .child(list_content),
+                    .child(list_content)
+                    .when(snapshot.is_none(), |panel| {
+                        panel.child(div().absolute().inset_0().occlude())
+                    }),
             )
     }
 

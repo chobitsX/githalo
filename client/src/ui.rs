@@ -515,18 +515,21 @@ impl DesktopView {
             while let Ok(first) = updates.recv().await {
                 if view
                     .update(cx, |view, cx| {
-                        view.workspace.apply(first);
+                        let mut visible = view.workspace.apply_to_view(first);
                         // Drain already-queued updates in one batch so bursty background status
                         // completions coalesce into a single UI sync + repaint frame.
                         let mut drained = 1usize;
                         while drained < 128 {
                             match updates.try_recv() {
                                 Ok(next) => {
-                                    view.workspace.apply(next);
+                                    visible |= view.workspace.apply_to_view(next);
                                     drained += 1;
                                 }
                                 Err(_) => break,
                             }
+                        }
+                        if !visible {
+                            return;
                         }
                         view.sync_history_view(cx);
                         view.sync_branches_panel(None, cx);
@@ -2226,12 +2229,13 @@ impl DesktopView {
     }
 
     fn sync_history_view(&mut self, cx: &mut Context<Self>) {
-        let (selection, job) = self.history_details.update_async(&self.workspace);
+        self.history_details
+            .sync_log(&self.workspace, &mut self.log_scroll);
+        let (selection, job) = self.history_details.update_async(&self.workspace, cx);
         if let Some(patch) = self.history_details.patch_ref() {
             self.schedule_patch_highlight(patch, job, cx);
         }
         if selection.worktree {
-            self.log_scroll = UniformListScrollHandle::new();
             self.project_scroll = UniformListScrollHandle::new();
         }
         if selection.commit {
@@ -2301,11 +2305,15 @@ impl DesktopView {
             self.pending_open_new_branch = false;
             self.pending_open_stash_save = false;
             self.custom_tabs.clear();
-            self.search
-                .update(cx, |search, cx| search.clear(window, cx));
-            self.branches_ui
-                .search
-                .update(cx, |search, cx| search.clear(window, cx));
+            if !self.search.read(cx).text().is_empty() {
+                self.search
+                    .update(cx, |search, cx| search.clear(window, cx));
+            }
+            if !self.branches_ui.search.read(cx).text().is_empty() {
+                self.branches_ui
+                    .search
+                    .update(cx, |search, cx| search.clear(window, cx));
+            }
             self.file_viewer_ui
                 .tree_filter
                 .update(cx, |search, cx| search.clear(window, cx));

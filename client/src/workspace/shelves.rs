@@ -129,7 +129,10 @@ impl Workspace {
         {
             return;
         }
-        self.close_shelf_diff();
+        if self.shelves.selected_file.as_ref() != Some(&file) {
+            self.shelves.diff = None;
+        }
+        self.shelves.diff_request = self.next_id();
         self.shelves.selected_file = Some(file.clone());
         self.shelves.diff_loading = true;
         self.shelves.error = None;
@@ -147,7 +150,10 @@ impl Workspace {
             ShelfAction::Reload => self.load_shelves(),
             ShelfAction::CloseDiff => self.close_shelf_diff(),
             ShelfAction::SelectEntry { snapshot, entry } => {
-                if self.current_shelf_snapshot(&snapshot) && snapshot.entries().contains(&entry) {
+                if self.current_shelf_snapshot(&snapshot)
+                    && snapshot.entries().contains(&entry)
+                    && self.shelves.selected.as_ref() != Some(&entry)
+                {
                     self.close_shelf_diff();
                     self.shelves.selected = Some(entry);
                 }
@@ -261,7 +267,11 @@ impl Workspace {
             ShelfEvent::Diff(serial, result) if serial == self.shelves.diff_request => {
                 self.shelves.diff_loading = false;
                 match result {
-                    Ok(diff) => self.shelves.diff = Some(diff.into()),
+                    Ok(diff) => {
+                        if self.shelves.diff.as_deref() != Some(diff.as_str()) {
+                            self.shelves.diff = Some(diff.into());
+                        }
+                    }
                     Err(err) => {
                         self.shelves.diff = None;
                         self.shelves.error = Some(err);

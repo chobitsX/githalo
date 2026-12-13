@@ -138,10 +138,15 @@ impl Workspace {
     fn read_stash_files(&mut self, entry: Option<StashEntry>, keep_file: bool) {
         self.stashes.files_request = self.next_id();
         let request = self.stashes.files_request;
-        let selected_file = self.stashes.selected_file.take().filter(|_| keep_file);
-        self.close_stash_diff();
-        self.stashes.selected_file = selected_file;
-        self.stashes.files.clear();
+        if keep_file && entry.is_some() {
+            // Same immutable stash (its reflog index may have moved). Keep the
+            // preview until revalidation, but reject a late read for the old index.
+            self.stashes.diff_request = self.next_id();
+            self.stashes.diff_loading = false;
+        } else {
+            self.close_stash_diff();
+            self.stashes.files.clear();
+        }
         self.stashes.files_loading = false;
         self.stashes.selected = entry.clone();
         let (Some(entry), Some(target)) = (entry, self.current_target()) else {
@@ -205,7 +210,10 @@ impl Workspace {
             }
             StashAction::SelectEntry { snapshot, entry } => {
                 if self.current_stash_snapshot(&snapshot) && snapshot.entries().contains(&entry) {
-                    self.read_stash_files(Some(entry), false);
+                    let same = self.stashes.selected.as_ref() == Some(&entry);
+                    if !same || (!self.stashes.files_loading && self.stashes.files.is_empty()) {
+                        self.read_stash_files(Some(entry), same);
+                    }
                 }
             }
             StashAction::SelectFile { entry, file } => self.open_stash_file(entry, file),
@@ -341,7 +349,11 @@ impl Workspace {
             StashEvent::Diff(serial, result) if serial == self.stashes.diff_request => {
                 self.stashes.diff_loading = false;
                 match result {
-                    Ok(diff) => self.stashes.diff = Some(diff.into()),
+                    Ok(diff) => {
+                        if self.stashes.diff.as_deref() != Some(diff.as_str()) {
+                            self.stashes.diff = Some(diff.into());
+                        }
+                    }
                     Err(err) => {
                         self.stashes.diff = None;
                         self.stashes.error = Some(err);

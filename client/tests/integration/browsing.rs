@@ -333,6 +333,21 @@ fn multi_commit_batch_handles_cross_branch_merge_empty_and_rename_commits() {
     run_git(&root, &["merge", "--no-ff", "feat", "-m", "merge feat"]);
     let c5 = run_git(&root, &["rev-parse", "HEAD"]);
 
+    // The single-process log must exactly match the original two-tree comparison.
+    for oid in [&c1, &c2, &c3, &c4, &c5] {
+        let single = history::changed_files_for_commits(&root, std::slice::from_ref(oid)).unwrap();
+        assert_eq!(single.files, history::changed_files(&root, oid).unwrap());
+        assert!(single.contiguous);
+        assert_eq!(
+            single.bodies.get(oid).map(String::as_str),
+            (oid == &c1).then_some("Root body")
+        );
+    }
+    let parents =
+        history::changed_files_for_commits_with_parents(&root, std::slice::from_ref(&c5), true)
+            .unwrap();
+    assert_eq!(parents.parent_groups.len(), 2);
+    assert_eq!(parents.parent_groups[0].files, parents.files);
     // Non-contiguous cross-branch selection including merge, feat, rename, empty, and root.
     let selected = vec![c5.clone(), c4.clone(), c3.clone(), c2.clone(), c1.clone()];
     let bundle = history::changed_files_for_commits(&root, &selected).unwrap();
@@ -358,6 +373,37 @@ fn multi_commit_batch_handles_cross_branch_merge_empty_and_rename_commits() {
     // comparing each commit strictly against its first parent.
     let diff = history::file_diff_for_commits(&root, &[c5, c4], feat_file).unwrap();
     assert!(diff.contains("+feat"));
+}
+
+#[test]
+fn single_commit_read_preserves_paths_and_rejects_missing_shallow_parents() {
+    let directory = tempdir().unwrap();
+    let root = clone_fixture(&directory, "local");
+    let name = if cfg!(windows) {
+        "space ü.txt"
+    } else {
+        "\nname\tü.txt"
+    };
+    fs::write(root.join(name), "a").unwrap();
+    run_git(&root, &["add", "--", name]);
+    run_git(&root, &["commit", "-m", "Title\n\nFirst line\n\nLast line"]);
+    let oid = run_git(&root, &["rev-parse", "HEAD"]);
+    let one = history::changed_files_for_commits(&root, std::slice::from_ref(&oid)).unwrap();
+    assert_eq!(one.bodies[&oid], "First line\n\nLast line");
+    assert_eq!(one.files[0].path, Path::new(name));
+    let shallow = directory.path().join("shallow");
+    let out = Command::new("git")
+        .args(["clone", "--no-local", "--depth=1", "--no-tags"])
+        .arg(&root)
+        .arg(&shallow)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(history::changed_files_for_commits(&shallow, &[oid]).is_err());
 }
 
 #[test]

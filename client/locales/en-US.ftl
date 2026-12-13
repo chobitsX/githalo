@@ -2150,6 +2150,7 @@ review-worktree-free-fast-forward-ff-only-updates = Worktree-free fast-forward (
 
 ## Revision
 revision-cannot-compare-changes-because-parent-commit-missing = Cannot compare changes because the parent commit is missing locally (shallow clone or missing object)
+revision-change-list-too-large = The change list is too large to display safely. Inspect a smaller range of commits.
 revision-does-not-contain-file = Revision { $value } does not contain file { $path }
 revision-failed-compute-empty-tree-id = Could not compute the empty tree ID
 revision-failed-create-temporary-comparison-file = Could not create a temporary comparison file ({ $e })

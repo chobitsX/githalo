@@ -2058,6 +2058,7 @@ review-worktree-free-fast-forward-ff-only-updates = 无工作区快进（--ff-on
 
 ## Revision
 revision-cannot-compare-changes-because-parent-commit-missing = 本地缺少父提交，无法比较这次变更（浅克隆或对象缺失）
+revision-change-list-too-large = 变更文件过多或数据量过大，无法完整显示。请尝试缩小所选提交范围。
 revision-does-not-contain-file = 修订 { $value } 中不存在文件 { $path }
 revision-failed-compute-empty-tree-id = 无法计算空树对象 ID
 revision-failed-create-temporary-comparison-file = 无法创建临时比较文件（{ $e }）

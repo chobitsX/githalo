@@ -1,3 +1,4 @@
+use super::browse_cache::{DetailKey, Details, Page};
 use super::*;
 use crate::tr;
 use crate::tr_format;
@@ -124,15 +125,18 @@ impl Workspace {
         self.selected_commit = None;
         self.selected_commits.clear();
         self.selection_anchor = None;
-        self.selected_commit_bodies.clear();
+        self.selected_commit_bodies = Arc::default();
         self.selected_commit_refs = Arc::default();
         self.commit_refs_loading = false;
-        self.commits.clear();
+        self.commits = Arc::default();
+        self.commit_index = Arc::default();
+        self.details_ready = false;
+        self.browse.restored_tip = None;
         self.branch_filter = Some("HEAD".to_owned());
         self.history_limit = history::RECENT_LIMIT;
-        self.changes.clear();
+        self.changes = Arc::default();
         self.changes_contiguous = true;
-        self.parent_changes.clear();
+        self.parent_changes = Arc::default();
         self.selected_file_parent = None;
         self.history_loading = false;
         self.changes_loading = false;
@@ -160,6 +164,7 @@ impl Workspace {
         }
         self.shelves = ShelfState::default();
         if self.selected.is_some() {
+            self.restore_history();
             self.load_history();
             self.load_branches();
             self.load_cherry_pick_state();
@@ -177,6 +182,47 @@ impl Workspace {
         }
     }
 
+    // A linked checkout gets a new request revision on every activation. For
+    // cached reads use its actual root and the owner's persistent path revision.
+    fn browse_target(&self) -> Option<WorktreeTarget> {
+        let mut target = self.current_target()?;
+        target.path_revision = self.repo(target.id)?.target.path_revision;
+        Some(target)
+    }
+
+    /// Generation of the active history selection, for canceling transient UI feedback.
+    pub fn browse_request(&self) -> u64 {
+        self.changes_request
+    }
+
+    /// Independent of foreground loading: a warm selection is immediately usable.
+    pub fn history_prefetch_pending(&self) -> bool {
+        self.browse.prefetching
+    }
+
+    pub fn commit_position(&self, oid: &str) -> Option<usize> {
+        self.commit_index.get(oid).copied()
+    }
+
+    fn restore_history(&mut self) {
+        let Some(page) = self
+            .browse_target()
+            .and_then(|target| self.browse.page(&target))
+        else {
+            return;
+        };
+        self.commits = page.commits;
+        self.commit_index = page.index;
+        self.history_limit =
+            self.commits.len().div_ceil(history::RECENT_LIMIT) * history::RECENT_LIMIT;
+        let tip = self.commits[0].oid.clone();
+        let selected = page.selected.unwrap_or_else(|| tip.clone());
+        self.select_commit(&selected);
+        if selected == tip {
+            self.browse.restored_tip = Some(tip);
+        }
+    }
+
     pub(super) fn load_history(&mut self) {
         let Some(target) = self.current_target() else {
             return;
@@ -188,58 +234,77 @@ impl Workspace {
         self.latest_history_request.store(tag, Ordering::Relaxed);
         self.history_loading = true;
         let latest = self.latest_history_request.clone();
+        let previous = self.commits.clone();
         self.runtime.detail.run(move || {
             if latest.load(Ordering::Relaxed) != tag {
-                return Event::History(tag, Ok(Vec::new()));
+                return Event::Noop;
             }
             Event::History(
                 tag,
-                history::recent_for_branch(&target.root, limit, filter.as_deref()),
+                history::recent_for_branch(&target.root, limit, filter.as_deref()).map(|commits| {
+                    let mut page = Page::new(commits);
+                    if page.commits == previous {
+                        page.commits = previous;
+                    }
+                    page
+                }),
             )
         });
     }
 
-    pub(super) fn apply_history(&mut self, result: Result<Vec<Commit>, String>) {
+    pub(super) fn apply_history(&mut self, result: Result<Page, String>) {
         self.history_loading = false;
-        let commits = result.unwrap_or_else(|e| {
+        let page = result.unwrap_or_else(|e| {
             self.message = Some(tr_format!(WorkspaceDetailsFailedReadCommitHistory, e));
-            vec![]
+            Page::new(Vec::new())
         });
-        let existing_set: std::collections::HashSet<&str> =
-            commits.iter().map(|c| c.oid.as_str()).collect();
+        let Some(target) = self.browse_target() else {
+            return;
+        };
+        let follow_tip = self.browse.restored_tip.take().is_some_and(|tip| {
+            self.branch_filter.as_deref() == Some("HEAD")
+                && page.commits.first().is_some_and(|commit| commit.oid != tip)
+        });
+        self.browse.invalidate_refs(&target);
+        if self.branch_filter.as_deref() == Some("HEAD") {
+            self.browse.store_page(target.clone(), &page);
+        }
+        self.commits = page.commits;
+        self.commit_index = page.index;
         let kept: Vec<String> = self
             .selected_commits
             .iter()
-            .filter(|oid| existing_set.contains(oid.as_str()))
+            .filter(|oid| !follow_tip && self.commit_index.contains_key(*oid))
             .cloned()
             .collect();
-        let prev_primary = self
-            .selected_commit
-            .as_ref()
-            .filter(|oid| existing_set.contains(oid.as_str()))
-            .cloned();
-        let prev_anchor = self
-            .selection_anchor
-            .as_ref()
-            .filter(|oid| existing_set.contains(oid.as_str()))
-            .cloned();
-        self.commits = commits;
         if !kept.is_empty() {
-            let primary = prev_primary.or_else(|| kept.first().cloned());
-            let anchor = prev_anchor.or_else(|| primary.clone());
-            let same_selection = self.selected_commits == kept && self.selected_commit == primary;
-            if !same_selection || (self.changes.is_empty() && !self.changes_loading) {
+            let primary = self
+                .selected_commit
+                .clone()
+                .filter(|oid| self.commit_index.contains_key(oid))
+                .or_else(|| kept.first().cloned());
+            let anchor = self
+                .selection_anchor
+                .clone()
+                .filter(|oid| self.commit_index.contains_key(oid))
+                .or_else(|| primary.clone());
+            if self.selected_commits != kept
+                || self.selected_commit != primary
+                || (!self.details_ready && !self.changes_loading)
+            {
                 self.select_commits(&kept, primary.as_deref(), anchor.as_deref());
+            } else if let [oid] = kept.as_slice() {
+                self.browse
+                    .remember_selection(&target, &self.commits, Some(oid));
+                self.request_commit_refs(&target, oid, true);
             }
-        } else if let Some(oid) =
-            prev_primary.or_else(|| self.commits.first().map(|c| c.oid.clone()))
-        {
+        } else if let Some(oid) = self.commits.first().map(|c| c.oid.clone()) {
             self.select_commit(&oid);
         } else {
             self.selected_commit = None;
             self.selected_commits.clear();
             self.selection_anchor = None;
-            self.selected_commit_bodies.clear();
+            self.selected_commit_bodies = Arc::default();
             self.selected_commit_refs = Arc::default();
             self.commit_refs_request = self.next_id();
             self.latest_commit_refs_request
@@ -249,10 +314,10 @@ impl Workspace {
             self.latest_changes_request
                 .store(self.changes_request, Ordering::Relaxed);
             self.changes_loading = false;
-            self.changes.clear();
+            self.details_ready = false;
+            self.changes = Arc::default();
             self.changes_contiguous = true;
-            self.parent_changes.clear();
-            self.selected_file_parent = None;
+            self.parent_changes = Arc::default();
             self.close_diff();
         }
     }
@@ -267,17 +332,23 @@ impl Workspace {
         primary: Option<&str>,
         anchor: Option<&str>,
     ) {
-        let Some(root) = self.current_target().map(|t| t.root) else {
+        let Some(target) = self.browse_target() else {
             return;
         };
-        let requested: std::collections::HashSet<&str> = oids.iter().map(String::as_str).collect();
-        // Normalize selection into log order (newest -> oldest) and drop unknown OIDs.
-        let ordered: Vec<String> = self
-            .commits
-            .iter()
-            .filter(|c| requested.contains(c.oid.as_str()))
-            .map(|c| c.oid.clone())
-            .collect();
+        let ordered = if let [oid] = oids {
+            if !self.commit_index.contains_key(oid) {
+                return;
+            }
+            vec![oid.clone()]
+        } else {
+            let requested: std::collections::HashSet<&str> =
+                oids.iter().map(String::as_str).collect();
+            self.commits
+                .iter()
+                .filter(|c| requested.contains(c.oid.as_str()))
+                .map(|c| c.oid.clone())
+                .collect()
+        };
         if ordered.is_empty() {
             return;
         }
@@ -286,83 +357,136 @@ impl Workspace {
             .map(str::to_owned)
             .or_else(|| ordered.first().cloned());
         let next_anchor = anchor
-            .filter(|a| self.commits.iter().any(|c| c.oid == *a))
+            .filter(|a| self.commit_index.contains_key(*a))
             .map(str::to_owned)
             .or_else(|| next_primary.clone());
         let same_selection = self.selected_commits == ordered;
+        self.browse.restored_tip = None;
+        self.selected_commit = next_primary;
+        self.selection_anchor = next_anchor;
+        if same_selection && (self.details_ready || self.changes_loading) {
+            return;
+        }
         if !same_selection {
             self.close_diff();
-            self.changes.clear();
-            self.parent_changes.clear();
-            self.selected_commit_bodies.clear();
+            self.changes = Arc::default();
+            self.parent_changes = Arc::default();
+            self.selected_commit_bodies = Arc::default();
             self.selected_commit_refs = Arc::default();
             self.changes_contiguous = true;
         }
-        self.selected_commit = next_primary;
         self.selected_commits = ordered.clone();
-        self.selection_anchor = next_anchor;
         self.message = None;
+        self.details_ready = false;
         let tag = self.next_id();
         self.changes_request = tag;
         self.latest_changes_request.store(tag, Ordering::Relaxed);
-        self.changes_loading = !same_selection || self.changes.is_empty();
-        let changes_root = root.clone();
-        let changes_oids = ordered.clone();
-        let include_parents = self.show_changes_to_parents;
-        let latest_changes = self.latest_changes_request.clone();
+        let key = self.detail_key(&target);
+        if let Some(key) = &key {
+            self.browse
+                .remember_selection(&target, &self.commits, Some(&key.oid));
+            self.request_commit_refs(&target, &key.oid, same_selection);
+            if let Some(snapshot) = self.browse.details(key) {
+                self.display_changes(snapshot);
+                return;
+            }
+        } else {
+            self.commit_refs_request = self.next_id();
+            self.latest_commit_refs_request
+                .store(self.commit_refs_request, Ordering::Relaxed);
+            self.commit_refs_loading = false;
+            self.selected_commit_refs = Arc::default();
+        }
+        self.changes_loading = true;
+        let include_parents = key.is_some_and(|k| k.parents);
+        let latest = self.latest_changes_request.clone();
         self.runtime.detail.run(move || {
-            if latest_changes.load(Ordering::Relaxed) != tag {
-                return Event::Changes(tag, Ok(CommitChangesBundle::default()));
+            if latest.load(Ordering::Relaxed) != tag {
+                return Event::Noop;
             }
             Event::Changes(
                 tag,
                 history::changed_files_for_commits_with_parents(
-                    &changes_root,
-                    &changes_oids,
+                    &target.root,
+                    &ordered,
                     include_parents,
-                ),
+                )
+                .map(Details::from),
             )
         });
+    }
 
-        let refs_tag = self.next_id();
-        self.commit_refs_request = refs_tag;
+    fn detail_key(&self, target: &WorktreeTarget) -> Option<DetailKey> {
+        let [oid] = self.selected_commits.as_slice() else {
+            return None;
+        };
+        let commit = self.commits.get(self.commit_position(oid)?)?;
+        Some(DetailKey {
+            target: target.clone(),
+            oid: oid.clone(),
+            parents: self.show_changes_to_parents && commit.parents.len() > 1,
+        })
+    }
+
+    fn request_commit_refs(&mut self, target: &WorktreeTarget, oid: &str, keep: bool) {
+        let tag = self.next_id();
+        self.commit_refs_request = tag;
         self.latest_commit_refs_request
-            .store(refs_tag, Ordering::Relaxed);
-        if ordered.len() == 1 {
-            self.commit_refs_loading = !same_selection || self.selected_commit_refs.is_empty();
-            let single_oid = ordered[0].clone();
-            let latest_refs = self.latest_commit_refs_request.clone();
-            self.runtime.prefetch.run(move || {
-                if latest_refs.load(Ordering::Relaxed) != refs_tag {
-                    return Event::CommitRefs(refs_tag, Ok(Vec::new()));
-                }
-                Event::CommitRefs(refs_tag, history::containing_refs(&root, &single_oid))
-            });
-        } else {
+            .store(tag, Ordering::Relaxed);
+        if let Some(refs) = self.browse.refs(target, oid) {
+            self.selected_commit_refs = refs;
             self.commit_refs_loading = false;
-            self.selected_commit_refs = Arc::default();
+            return;
         }
+        self.commit_refs_loading = !keep || self.selected_commit_refs.is_empty();
+        let root = target.root.clone();
+        let oid = oid.to_owned();
+        let latest = self.latest_commit_refs_request.clone();
+        self.runtime.prefetch.run(move || {
+            if latest.load(Ordering::Relaxed) != tag {
+                return Event::Noop;
+            }
+            Event::CommitRefs(tag, history::containing_refs(&root, &oid))
+        });
     }
 
     pub(super) fn apply_commit_refs(&mut self, result: Result<Vec<CommitRef>, String>) {
         self.commit_refs_loading = false;
-        self.selected_commit_refs = result.map(Arc::new).unwrap_or_default();
+        if let Ok(refs) = result {
+            self.selected_commit_refs = Arc::new(refs);
+            if let (Some(target), Some(oid)) = (self.browse_target(), self.selected_commit.clone())
+            {
+                self.browse
+                    .store_refs(target, oid, &self.selected_commit_refs);
+            }
+        }
     }
 
-    pub(super) fn apply_changes(&mut self, result: Result<CommitChangesBundle, String>) {
+    fn display_changes(&mut self, data: Details) {
         self.changes_loading = false;
+        self.details_ready = true;
+        self.changes = data.files;
+        self.selected_commit_bodies = data.bodies;
+        self.changes_contiguous = data.contiguous;
+        self.parent_changes = data.parents;
+        self.prefetch_neighbors();
+    }
+
+    pub(super) fn apply_changes(&mut self, result: Result<Details, String>) {
         match result {
-            Ok(bundle) => {
-                self.changes = bundle.files;
-                self.selected_commit_bodies = bundle.bodies;
-                self.changes_contiguous = bundle.contiguous;
-                self.parent_changes = bundle.parent_groups;
+            Ok(data) => {
+                if let Some(key) = self.browse_target().and_then(|t| self.detail_key(&t)) {
+                    self.browse.store_details(key, &data);
+                }
+                self.display_changes(data);
             }
             Err(e) => {
-                self.changes.clear();
-                self.selected_commit_bodies.clear();
+                self.changes_loading = false;
+                self.details_ready = false;
+                self.changes = Arc::default();
+                self.selected_commit_bodies = Arc::default();
                 self.changes_contiguous = true;
-                self.parent_changes.clear();
+                self.parent_changes = Arc::default();
                 self.message = Some(tr_format!(
                     WorkspaceDetailsFailedReadChangesSelectedCommit,
                     e
@@ -371,23 +495,90 @@ impl Workspace {
         }
     }
 
+    // At most one speculative job outstanding, with one child at a time. When a
+    // selection overtakes it, the completion schedules just the newest pair.
+    fn prefetch_neighbors(&mut self) {
+        if self.browse.prefetching || !self.details_ready || self.selected_commits.len() != 1 {
+            return;
+        }
+        let Some(target) = self.browse_target() else {
+            return;
+        };
+        let Some(pos) = self.commit_position(&self.selected_commits[0]) else {
+            return;
+        };
+        let mut keys = Vec::new();
+        for index in [pos + 1, pos.wrapping_sub(1)] {
+            let Some(c) = self.commits.get(index) else {
+                continue;
+            };
+            if c.parents.is_empty() || (self.show_changes_to_parents && c.parents.len() > 1) {
+                continue;
+            }
+            let key = DetailKey {
+                target: target.clone(),
+                oid: c.oid.clone(),
+                parents: false,
+            };
+            if self.browse.details(&key).is_none() {
+                keys.push(key);
+            }
+        }
+        if keys.is_empty() {
+            return;
+        }
+        self.browse.prefetching = true;
+        let tag = self.changes_request;
+        let latest = self.latest_changes_request.clone();
+        self.runtime.prefetch.run(move || {
+            let current = || latest.load(Ordering::Relaxed) == tag;
+            let mut snapshots = Vec::new();
+            if current() {
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            for key in keys {
+                if !current() {
+                    break;
+                }
+                if let Ok(data) =
+                    history::single_commit_changes(&key.target.root, &key.oid, Some(&current))
+                {
+                    snapshots.push((key, Details::from(data)));
+                }
+            }
+            Event::Neighbors(tag, snapshots)
+        });
+    }
+
+    pub(super) fn apply_neighbors(&mut self, tag: u64, data: Vec<(DetailKey, Details)>) {
+        self.browse.prefetching = false;
+        if tag != self.changes_request {
+            self.prefetch_neighbors();
+            return;
+        }
+        for (key, snapshot) in data {
+            self.browse.store_details(key, &snapshot);
+        }
+    }
+
     pub(super) fn set_show_changes_to_parents(&mut self, show: bool) {
         if self.show_changes_to_parents == show {
             return;
         }
         self.show_changes_to_parents = show;
-        if !show {
-            self.parent_changes.clear();
-            if self.selected_file_parent.is_some() {
-                self.close_diff();
-            }
-            return;
+        if !show && self.selected_file_parent.is_some() {
+            self.close_diff();
         }
-        if self.selected_commits.len() == 1 {
-            let oid = self.selected_commits[0].clone();
-            let primary = self.selected_commit.clone();
-            let anchor = self.selection_anchor.clone();
-            self.select_commits(&[oid], primary.as_deref(), anchor.as_deref());
+        if let [oid] = self.selected_commits.as_slice()
+            && self
+                .commit_position(oid)
+                .is_some_and(|i| self.commits[i].parents.len() > 1)
+        {
+            let oid = oid.clone();
+            self.details_ready = false;
+            self.changes_loading = false;
+            self.parent_changes = Arc::default();
+            self.select_commit(&oid);
         }
     }
 
@@ -421,14 +612,32 @@ impl Workspace {
         self.patch_request = tag;
         self.latest_patch_request.store(tag, Ordering::Relaxed);
         let latest_patch = self.latest_patch_request.clone();
+        // The log already supplies the first parent for a non-boundary commit.
+        // Preserve the stored-header verification for roots and shallow history.
+        let known_parent = match oids.as_slice() {
+            [oid] => self
+                .commit_position(oid)
+                .and_then(|i| self.commits[i].parents.first())
+                .cloned(),
+            _ => None,
+        };
         self.runtime.detail.run(move || {
             if latest_patch.load(Ordering::Relaxed) != tag {
                 return Event::Patch(tag, Ok(String::new()));
             }
-            Event::Patch(
-                tag,
-                history::file_diff_for_commits_with_options(&target.root, &oids, &file, options),
-            )
+            let diff = match known_parent {
+                Some(parent) => history::file_diff_to_parent_with_options(
+                    &target.root,
+                    &parent,
+                    &oids[0],
+                    &file,
+                    options,
+                ),
+                None => {
+                    history::file_diff_for_commits_with_options(&target.root, &oids, &file, options)
+                }
+            };
+            Event::Patch(tag, diff)
         });
     }
 

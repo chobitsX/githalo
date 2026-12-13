@@ -554,7 +554,7 @@ impl DesktopView {
             let path = stash_path(&file.change);
             (part, path)
         });
-        let files = if state.files_loading {
+        let files = if state.files_loading && state.files.is_empty() {
             empty(tr!(COMMON_LOADING_CHANGED_FILES_ACTION)).into_any_element()
         } else if state.files.is_empty() {
             empty(tr!(STASH_PANEL_NO_CHANGED_FILES)).into_any_element()

@@ -1,4 +1,5 @@
 //! Desktop-independent application state. Slow operations send tagged results back to the UI.
+mod browse_cache;
 mod cherry_pick;
 mod daily;
 mod details;
@@ -331,8 +332,9 @@ enum Event {
         at: Option<SystemTime>,
         comparison: Option<(OsString, crate::registry::HistoricalCounts)>,
     },
-    History(u64, Result<Vec<Commit>, String>),
-    Changes(u64, Result<CommitChangesBundle, String>),
+    History(u64, Result<browse_cache::Page, String>),
+    Changes(u64, Result<browse_cache::Details, String>),
+    Neighbors(u64, Vec<(browse_cache::DetailKey, browse_cache::Details)>),
     CommitRefs(u64, Result<Vec<CommitRef>, String>),
     Patch(u64, Result<String, String>),
     Directory(u64, PathBuf, Result<Vec<ProjectEntry>, String>),
@@ -409,19 +411,22 @@ pub struct Workspace {
     pub selected: Option<WorktreeId>,
     pub active_linked: Option<ActiveLinkedWorktree>,
     pub panel: Panel,
-    pub commits: Vec<Commit>,
+    pub commits: Arc<Vec<Commit>>,
+    commit_index: Arc<browse_cache::CommitIndex>,
+    browse: browse_cache::BrowseCache,
+    details_ready: bool,
     pub branch_filter: Option<String>,
     pub history_limit: usize,
     pub selected_commit: Option<String>,
     pub selected_commits: Vec<String>,
     pub selection_anchor: Option<String>,
-    pub selected_commit_bodies: BTreeMap<String, String>,
+    pub selected_commit_bodies: Arc<BTreeMap<String, String>>,
     pub selected_commit_refs: Arc<Vec<CommitRef>>,
     pub commit_refs_loading: bool,
-    pub changes: Vec<ChangedFile>,
+    pub changes: Arc<Vec<ChangedFile>>,
     pub changes_contiguous: bool,
     pub show_changes_to_parents: bool,
-    pub parent_changes: Vec<ParentChangesGroup>,
+    pub parent_changes: Arc<Vec<ParentChangesGroup>>,
     pub selected_file: Option<PathBuf>,
     pub selected_file_parent: Option<String>,
     pub diff: Option<String>,
@@ -519,19 +524,22 @@ impl Workspace {
                 selected: None,
                 active_linked: None,
                 panel: Panel::Repositories,
-                commits: vec![],
+                commits: Arc::default(),
+                commit_index: Arc::default(),
+                browse: Default::default(),
+                details_ready: false,
                 branch_filter: Some("HEAD".to_owned()),
                 history_limit: crate::history::RECENT_LIMIT,
                 selected_commit: None,
                 selected_commits: vec![],
                 selection_anchor: None,
-                selected_commit_bodies: BTreeMap::new(),
+                selected_commit_bodies: Arc::default(),
                 selected_commit_refs: Arc::default(),
                 commit_refs_loading: false,
-                changes: vec![],
+                changes: Arc::default(),
                 changes_contiguous: true,
                 show_changes_to_parents: false,
-                parent_changes: vec![],
+                parent_changes: Arc::default(),
                 selected_file: None,
                 selected_file_parent: None,
                 diff: None,
@@ -1488,6 +1496,20 @@ impl Workspace {
         }
     }
 
+    /// Cache-only results must not trigger a full desktop view sync or repaint.
+    pub fn apply_to_view(&mut self, update: Update) -> bool {
+        let visible = match &update.0 {
+            Event::Neighbors(..) | Event::Noop => false,
+            Event::Changes(t, _) => *t == self.changes_request,
+            Event::CommitRefs(t, _) => *t == self.commit_refs_request,
+            Event::History(t, _) => *t == self.history_request,
+            Event::Patch(t, _) => *t == self.patch_request,
+            _ => true,
+        };
+        self.apply(update);
+        visible
+    }
+
     pub fn apply(&mut self, update: Update) {
         match update.0 {
             Event::Daily(event) => self.apply_daily(*event),
@@ -1547,6 +1569,7 @@ impl Workspace {
             } => self.apply_time(target, config, tracking, at, comparison),
             Event::History(tag, data) if tag == self.history_request => self.apply_history(data),
             Event::Changes(tag, data) if tag == self.changes_request => self.apply_changes(data),
+            Event::Neighbors(tag, data) => self.apply_neighbors(tag, data),
             Event::CommitRefs(tag, data) if tag == self.commit_refs_request => {
                 self.apply_commit_refs(data)
             }
@@ -1740,6 +1763,7 @@ impl Workspace {
         if target_changed {
             self.active_linked = None;
         }
+        self.browse.retain_targets(&self.repos);
         self.select(id, target_changed);
         if reload && !target_changed {
             self.load_history();

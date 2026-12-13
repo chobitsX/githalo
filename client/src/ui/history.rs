@@ -623,14 +623,9 @@ impl DesktopView {
     fn visible_commit_indices(&self, cx: &App) -> Rc<Vec<usize>> {
         let query = self.search.read(cx).text().trim().to_lowercase();
         let commits = &self.workspace.commits;
-        let first_oid = commits.first().map(|c| c.oid.as_str()).unwrap_or("");
-        let last_oid = commits.last().map(|c| c.oid.as_str()).unwrap_or("");
         {
             let cache = self.history_details.log_cache.borrow();
-            if cache.commits_len == commits.len()
-                && cache.first_oid == first_oid
-                && cache.last_oid == last_oid
-                && cache.query == query
+            if cache.query == query
                 && let Some(indices) = &cache.visible_indices
             {
                 return indices.clone();
@@ -671,15 +666,6 @@ impl DesktopView {
             .collect();
         let indices = Rc::new(indices);
         let mut cache = self.history_details.log_cache.borrow_mut();
-        if cache.commits_len != commits.len()
-            || cache.first_oid != first_oid
-            || cache.last_oid != last_oid
-        {
-            cache.commits_len = commits.len();
-            cache.first_oid = first_oid.to_owned();
-            cache.last_oid = last_oid.to_owned();
-            cache.graph = None;
-        }
         cache.query = query;
         cache.visible_indices = Some(indices.clone());
         indices
@@ -690,31 +676,13 @@ impl DesktopView {
         if commits.is_empty() {
             return None;
         }
-        let first_oid = commits.first().map(|c| c.oid.as_str()).unwrap_or("");
-        let last_oid = commits.last().map(|c| c.oid.as_str()).unwrap_or("");
-        {
-            let cache = self.history_details.log_cache.borrow();
-            if cache.commits_len == commits.len()
-                && cache.first_oid == first_oid
-                && cache.last_oid == last_oid
-                && let Some(g) = &cache.graph
-            {
-                return Some(g.clone());
-            }
-        }
-        let built = Rc::new(graph::Graph::from_commits(commits));
         let mut cache = self.history_details.log_cache.borrow_mut();
-        if cache.commits_len != commits.len()
-            || cache.first_oid != first_oid
-            || cache.last_oid != last_oid
-        {
-            cache.commits_len = commits.len();
-            cache.first_oid = first_oid.to_owned();
-            cache.last_oid = last_oid.to_owned();
-            cache.visible_indices = None;
-        }
-        cache.graph = Some(built.clone());
-        Some(built)
+        Some(
+            cache
+                .graph
+                .get_or_insert_with(|| Rc::new(graph::Graph::from_commits(commits)))
+                .clone(),
+        )
     }
 
     fn handle_commit_click(
@@ -736,12 +704,9 @@ impl DesktopView {
                 .unwrap_or(oid)
                 .to_owned();
             let pos_of = |target: &str| {
-                visible.iter().position(|&idx| {
-                    self.workspace
-                        .commits
-                        .get(idx)
-                        .is_some_and(|c| c.oid == target)
-                })
+                visible
+                    .binary_search(&self.workspace.commit_position(target)?)
+                    .ok()
             };
             if let (Some(a), Some(b)) = (pos_of(&anchor), pos_of(oid)) {
                 let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
@@ -814,14 +779,8 @@ impl DesktopView {
             .workspace
             .selected_commit
             .as_deref()
-            .and_then(|oid| {
-                visible.iter().position(|&idx| {
-                    self.workspace
-                        .commits
-                        .get(idx)
-                        .is_some_and(|c| c.oid == oid)
-                })
-            })
+            .and_then(|oid| self.workspace.commit_position(oid))
+            .and_then(|index| visible.binary_search(&index).ok())
             .unwrap_or(0);
         let next_pos = if delta < 0 {
             cur_pos.saturating_sub(delta.unsigned_abs())
@@ -843,14 +802,10 @@ impl DesktopView {
                 .clone()
                 .or_else(|| self.workspace.selected_commit.clone())
                 .unwrap_or_else(|| next_oid.clone());
-            let anchor_pos = visible
-                .iter()
-                .position(|&idx| {
-                    self.workspace
-                        .commits
-                        .get(idx)
-                        .is_some_and(|c| c.oid == anchor_oid)
-                })
+            let anchor_pos = self
+                .workspace
+                .commit_position(&anchor_oid)
+                .and_then(|index| visible.binary_search(&index).ok())
                 .unwrap_or(cur_pos);
             let (lo, hi) = if anchor_pos <= next_pos {
                 (anchor_pos, next_pos)
@@ -911,11 +866,11 @@ impl DesktopView {
         let visible = self.visible_commit_indices(cx);
         let count = visible.len();
         let selected_count = self.workspace.selected_commits.len();
-        let can_load_more =
-            !self.workspace.history_loading && commits.len() >= self.workspace.history_limit;
+        let can_load_more = commits.len() >= self.workspace.history_limit;
 
         let total = commits.len();
         let meta = match (filtered, selected_count > 1) {
+            _ if total == 0 && self.workspace.history_loading => tr!(LOG_HISTORY).to_owned(),
             (_, true) => tr_format!(LogSelectedLoaded, selected_count, total),
             (true, _) => tr_format!(LogMatchesLoaded, count, total),
             (_, _) => tr_format!(LogCommitsLoaded, total),
@@ -953,7 +908,11 @@ impl DesktopView {
             .when(can_load_more, |row| {
                 row.child(
                     text_button("load-more-history", tr!(LOG_LOAD_EARLIER), false).on_click(
-                        cx.listener(|view, _, _, cx| view.dispatch(Action::LoadMoreHistory, cx)),
+                        cx.listener(|view, _, _, cx| {
+                            if !view.workspace.history_loading {
+                                view.dispatch(Action::LoadMoreHistory, cx);
+                            }
+                        }),
                     ),
                 )
             })
@@ -1067,7 +1026,12 @@ impl DesktopView {
                 })
         });
 
-        let content = if count == 0 {
+        let content = if count == 0
+            && self.workspace.history_loading
+            && !self.history_details.delay.elapsed
+        {
+            pending_rows(16).into_any_element()
+        } else if count == 0 {
             let message = if self.workspace.history_loading {
                 tr!(LOG_LOADING_RECENT_COMMITS_ACTION)
             } else if !self.workspace.ready {
@@ -1234,32 +1198,18 @@ impl DesktopView {
     }
 
     fn resolve_selected_commits(&self) -> Vec<&Commit> {
-        if self.workspace.selected_commits.len() > 4 {
-            let by_oid: HashMap<&str, &Commit> = self
-                .workspace
-                .commits
-                .iter()
-                .map(|c| (c.oid.as_str(), c))
-                .collect();
-            self.workspace
-                .selected_commits
-                .iter()
-                .filter_map(|oid| by_oid.get(oid.as_str()).copied())
-                .collect()
-        } else if !self.workspace.selected_commits.is_empty() {
-            self.workspace
-                .selected_commits
-                .iter()
-                .filter_map(|oid| self.workspace.commits.iter().find(|c| &c.oid == oid))
-                .collect()
-        } else {
-            self.workspace
-                .selected_commit
-                .as_deref()
-                .and_then(|oid| self.workspace.commits.iter().find(|c| c.oid == oid))
-                .into_iter()
-                .collect()
+        let frame = &self.history_details.frame;
+        if self.history_details.holding
+            && let Some(commit) = frame.primary()
+        {
+            return vec![commit];
         }
+        self.workspace
+            .selected_commits
+            .iter()
+            .filter_map(|oid| self.workspace.commit_position(oid))
+            .filter_map(|i| self.workspace.commits.get(i))
+            .collect()
     }
 
     fn build_changes_header(
@@ -1269,7 +1219,8 @@ impl DesktopView {
         file_count: usize,
         patch_open: bool,
     ) -> Div {
-        let file_count_label = (!self.workspace.changes_loading)
+        let file_count_label = (!self.history_details.selection.changes_loading
+            || self.history_details.holding)
             .then(|| super::daily::commit_file_count_suffix(file_count));
         div()
             .h(rems(1.9375))
@@ -1329,13 +1280,16 @@ impl DesktopView {
             return panel.child(self.right_diff_preview(path, width - px(1.), height, cx));
         }
         let selected_commits = self.resolve_selected_commits();
+        if selected_commits.is_empty() && self.workspace.history_loading {
+            return panel.child(pending_rows(7));
+        }
         if selected_commits.is_empty() {
             return panel
                 .child(pane_heading(tr!(LOG_COMMIT_DETAILS), None))
                 .child(empty(tr!(LOG_SELECT_COMMIT_VIEW_DETAILS_CHANGED_FILES)));
         }
 
-        let file_count = self.workspace.changes.len();
+        let file_count = self.history_details.frame.files.len();
         let changes_header =
             self.build_changes_header(width, selected_commits.len() > 1, file_count, false);
 
@@ -1451,6 +1405,13 @@ impl DesktopView {
     /// 底部停靠模式下的提交详情：宽屏左侧展示完整虚拟化变更文件树、右侧平铺元信息/多选列表或全幅内联 Diff，窄屏自动退回单栏。
     fn details_bottom(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
         let selected_commits = self.resolve_selected_commits();
+        if selected_commits.is_empty() && self.workspace.history_loading {
+            return div()
+                .w(width)
+                .h(height)
+                .flex_shrink_0()
+                .child(pending_rows(5));
+        }
         if selected_commits.is_empty() {
             return div()
                 .w(width)
@@ -1475,7 +1436,7 @@ impl DesktopView {
                     .bg(rgb(theme().panel))
                     .child(self.patch(path, false, width, cx));
             }
-            let file_count = self.workspace.changes.len();
+            let file_count = self.history_details.frame.files.len();
             let changes_header =
                 self.build_changes_header(width, selected_commits.len() > 1, file_count, false);
             return div()
@@ -1506,7 +1467,7 @@ impl DesktopView {
 
         let left_w = (width * 0.34).clamp(px(250.), px(420.));
         let patch_open = self.workspace.selected_file.is_some();
-        let file_count = self.workspace.changes.len();
+        let file_count = self.history_details.frame.files.len();
         let changes_header =
             self.build_changes_header(left_w, selected_commits.len() > 1, file_count, patch_open);
 
@@ -1979,17 +1940,26 @@ impl DesktopView {
         scroll: &gpui::UniformListScrollHandle,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.workspace.changes.is_empty() && self.workspace.parent_changes.is_empty() {
+        let frame = &self.history_details.frame;
+        if frame.files.is_empty() && frame.parents.is_empty() {
             let is_multi = self.workspace.selected_commits.len() > 1;
-            return empty(if self.workspace.changes_loading {
-                tr!(COMMON_LOADING_CHANGED_FILES_ACTION)
-            } else if self.workspace.message.is_some() {
-                tr!(LOG_FAILED_LOAD_CHANGED_FILES)
-            } else if is_multi {
-                tr!(LOG_NO_NET_FILE_CHANGES_ACROSS_SELECTED_COMMITS)
-            } else {
-                tr!(LOG_NO_FILE_CHANGES_COMMIT)
-            })
+            if self.history_details.selection.changes_loading
+                && !self.history_details.holding
+                && !self.history_details.delay.elapsed
+            {
+                return pending_rows(5).into_any_element();
+            }
+            return empty(
+                if self.history_details.selection.changes_loading && !self.history_details.holding {
+                    tr!(COMMON_LOADING_CHANGED_FILES_ACTION)
+                } else if self.workspace.message.is_some() {
+                    tr!(LOG_FAILED_LOAD_CHANGED_FILES)
+                } else if is_multi {
+                    tr!(LOG_NO_NET_FILE_CHANGES_ACROSS_SELECTED_COMMITS)
+                } else {
+                    tr!(LOG_NO_FILE_CHANGES_COMMIT)
+                },
+            )
             .into_any_element();
         }
         let count = self.history_details.changes.rows.len();
@@ -2029,7 +1999,7 @@ impl DesktopView {
                         source_index,
                         depth,
                     } => {
-                        let file = self.workspace.changes.get(*source_index)?;
+                        let file = self.history_details.frame.files.get(*source_index)?;
                         Some(self.change_file(file, *source_index, visible_index, *depth, None, cx))
                     }
                     ChangeRow::ParentHeader {
@@ -2051,7 +2021,7 @@ impl DesktopView {
                         file_index,
                         depth,
                     } => {
-                        let group = self.workspace.parent_changes.get(*group_index)?;
+                        let group = self.history_details.frame.parents.get(*group_index)?;
                         let file = group.files.get(*file_index)?;
                         Some(self.change_file(
                             file,
@@ -2093,6 +2063,7 @@ impl DesktopView {
             .aria_label(label.clone())
             .aria_expanded(expanded)
             .tab_index(0)
+            .tab_stop(!self.history_details.holding)
             .mt(px(4.))
             .bg(rgb(theme().card))
             .hover(|style| style.bg(rgb(theme().hover)))
@@ -2112,10 +2083,12 @@ impl DesktopView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().muted)),
             )
-            .on_click(cx.listener(move |view, _, _, cx| {
-                view.history_details.changes.toggle_parent(&key);
-                cx.notify();
-            }))
+            .when(!self.history_details.holding, |row| {
+                row.on_click(cx.listener(move |view, _, _, cx| {
+                    view.history_details.changes.toggle_parent(&key);
+                    cx.notify();
+                }))
+            })
             .into_any_element()
     }
 
@@ -2136,6 +2109,7 @@ impl DesktopView {
             .aria_level(depth + 1)
             .aria_expanded(expanded)
             .tab_index(0)
+            .tab_stop(!self.history_details.holding)
             .hover(|style| style.bg(rgb(theme().hover)))
             .focus_visible(|s| s.bg(rgb(theme().hover)))
             .child(icon(
@@ -2148,38 +2122,40 @@ impl DesktopView {
             ))
             .child(folder_type_icon(&name, expanded))
             .child(elide(name))
-            .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-                if event.click_count() == 1 {
-                    view.history_details.changes.toggle(&path);
-                    cx.notify();
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let files: Vec<ChangedFile> = view
-                        .workspace
-                        .changes
-                        .iter()
-                        .filter(|f| f.path.starts_with(&ctx_path))
-                        .cloned()
-                        .collect();
-                    let target = CommitChangeDirTarget {
-                        oids: view.active_selected_commit_oids(),
-                        dir_path: ctx_path.clone(),
-                        files,
-                        parent_oid: None,
-                        total_commit_files: view.workspace.changes.len(),
-                    };
-                    view.open_menu(
-                        MenuKind::CommitChangedDir(target),
-                        event.position,
-                        window,
-                        cx,
-                    );
-                }),
-            )
+            .when(!self.history_details.holding, |row| {
+                row.on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
+                    if event.click_count() == 1 {
+                        view.history_details.changes.toggle(&path);
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let files: Vec<ChangedFile> = view
+                            .workspace
+                            .changes
+                            .iter()
+                            .filter(|f| f.path.starts_with(&ctx_path))
+                            .cloned()
+                            .collect();
+                        let target = CommitChangeDirTarget {
+                            oids: view.active_selected_commit_oids(),
+                            dir_path: ctx_path.clone(),
+                            files,
+                            parent_oid: None,
+                            total_commit_files: view.workspace.changes.len(),
+                        };
+                        view.open_menu(
+                            MenuKind::CommitChangedDir(target),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+            })
             .into_any_element()
     }
 
@@ -2222,6 +2198,7 @@ impl DesktopView {
             .aria_description(location)
             .aria_selected(selected)
             .tab_index(0)
+            .tab_stop(!self.history_details.holding)
             .relative()
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 view.set_hovered_hint(hovered.then(|| hover_loc.clone()), cx);
@@ -2256,56 +2233,59 @@ impl DesktopView {
                     .text_color(rgb(status_fg))
                     .child(file.status.clone()),
             )
-            .on_click(
-                cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                    let file_changed = view.workspace.selected_file.as_ref() != Some(&click_path)
-                        || view.workspace.selected_file_parent != click_parent;
-                    if file_changed {
-                        if let Some(parent) = click_parent.clone() {
-                            view.dispatch(
-                                Action::SelectParentFile {
-                                    parent_oid: parent,
-                                    path: click_path.clone(),
-                                },
-                                cx,
-                            );
+            .when(!self.history_details.holding, |row| {
+                row.on_click(
+                    cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                        let file_changed = view.workspace.selected_file.as_ref()
+                            != Some(&click_path)
+                            || view.workspace.selected_file_parent != click_parent;
+                        if file_changed {
+                            if let Some(parent) = click_parent.clone() {
+                                view.dispatch(
+                                    Action::SelectParentFile {
+                                        parent_oid: parent,
+                                        path: click_path.clone(),
+                                    },
+                                    cx,
+                                );
+                            } else {
+                                view.dispatch(Action::SelectFile(click_path.clone()), cx);
+                            }
+                            if view.workspace.selected_file.as_ref() != Some(&click_path)
+                                || view.workspace.selected_file_parent != click_parent
+                            {
+                                return;
+                            }
+                            view.change_scroll
+                                .scroll_to_item(visible_index, ScrollStrategy::Nearest);
+                        }
+                        if event.click_count() >= 2 && !file_changed {
+                            view.expand_commit_diff(window, cx);
                         } else {
-                            view.dispatch(Action::SelectFile(click_path.clone()), cx);
+                            view.focus.focus(window, cx);
+                            view.history_details.file_click = event.mouse_position();
                         }
-                        if view.workspace.selected_file.as_ref() != Some(&click_path)
-                            || view.workspace.selected_file_parent != click_parent
-                        {
-                            return;
-                        }
-                        view.change_scroll
-                            .scroll_to_item(visible_index, ScrollStrategy::Nearest);
-                    }
-                    if event.click_count() >= 2 && !file_changed {
-                        view.expand_commit_diff(window, cx);
-                    } else {
-                        view.focus.focus(window, cx);
-                        view.history_details.file_click = event.mouse_position();
-                    }
-                }),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    let target = CommitChangeFileTarget {
-                        oids: view.active_selected_commit_oids(),
-                        file: ctx_file.clone(),
-                        parent_oid: ctx_parent.clone(),
-                        total_commit_files: view.workspace.changes.len(),
-                    };
-                    view.open_menu(
-                        MenuKind::CommitChangedFile(target),
-                        event.position,
-                        window,
-                        cx,
-                    );
-                }),
-            )
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        let target = CommitChangeFileTarget {
+                            oids: view.active_selected_commit_oids(),
+                            file: ctx_file.clone(),
+                            parent_oid: ctx_parent.clone(),
+                            total_commit_files: view.workspace.changes.len(),
+                        };
+                        view.open_menu(
+                            MenuKind::CommitChangedFile(target),
+                            event.position,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+            })
             .into_any_element()
     }
 
@@ -2361,7 +2341,11 @@ impl DesktopView {
                         f32::from(split) / f32::from(COMMIT_DETAILS_SPLIT_SCALE),
                     ))
                 })
-                .when(split.is_none(), |pane| pane.max_h(px(286.))),
+                .when(split.is_none(), |pane| {
+                    // Keep the file tree anchored when a commit wraps to more lines
+                    // or the asynchronous containing-branch badges arrive.
+                    pane.h(rems(17.)).max_h(relative(0.50))
+                }),
             SummaryMode::Preview => pane.flex_shrink_0().max_h(relative(0.38)),
             SummaryMode::Fill => pane.flex_1().min_h_0(),
         };
@@ -2380,8 +2364,9 @@ impl DesktopView {
                     .child(subject(commit).to_owned()),
             )
             .when_some(
-                self.workspace
-                    .selected_commit_bodies
+                self.history_details
+                    .frame
+                    .bodies
                     .get(&commit.oid)
                     .filter(|body| !compact && !body.is_empty()),
                 |pane, body| {
@@ -2430,13 +2415,16 @@ impl DesktopView {
                                     )
                                     .aria_expanded(expanded)
                                     .size(px(19.))
-                                    .on_click(cx.listener(
-                                        |view, _, _, cx| {
-                                            view.history_details.body_expanded =
-                                                !view.history_details.body_expanded;
-                                            cx.notify();
+                                    .when(
+                                        !self.history_details.holding,
+                                        |b| {
+                                            b.on_click(cx.listener(|view, _, _, cx| {
+                                                view.history_details.body_expanded =
+                                                    !view.history_details.body_expanded;
+                                                cx.notify();
+                                            }))
                                         },
-                                    )),
+                                    ),
                                 )
                             }),
                     )
@@ -2484,11 +2472,13 @@ impl DesktopView {
                     .hover(|s| s.bg(rgb(theme().accent_bg)))
                     .child(div().font_family(mono_font()).child(short_oid))
                     .child(icon_sized(Icon::Copy, theme().subtle, 12.))
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
-                        v.notice = Some(tr!(LOG_COPIED_COMMIT_HASH).to_owned());
-                        cx.notify();
-                    }))
+                    .when(!self.history_details.holding, |b| {
+                        b.on_click(cx.listener(move |v, _, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(oid.clone()));
+                            v.notice = Some(tr!(LOG_COPIED_COMMIT_HASH).to_owned());
+                            cx.notify();
+                        }))
+                    })
                     .into_any_element(),
             ))
             .when(!compact && !parents.is_empty(), |d| {
@@ -2515,11 +2505,14 @@ impl DesktopView {
                             .h(px(25.))
                             .px(if width < px(280.) { px(3.) } else { px(7.) })
                             .text_size(px(11.5))
-                            .when(can_pick, |btn| {
-                                btn.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.open_cherry_pick_dialog(pick_oid.clone(), window, cx);
-                                }))
-                            }),
+                            .when(
+                                can_pick && !self.history_details.holding,
+                                |btn| {
+                                    btn.on_click(cx.listener(move |view, _, window, cx| {
+                                        view.open_cherry_pick_dialog(pick_oid.clone(), window, cx);
+                                    }))
+                                },
+                            ),
                         )
                         .child(
                             icon_text_button(
@@ -2532,16 +2525,19 @@ impl DesktopView {
                             .h(px(25.))
                             .px(if width < px(280.) { px(3.) } else { px(7.) })
                             .text_size(px(11.5))
-                            .when(writable, |btn| {
-                                btn.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.open_create_branch_at_dialog(
-                                        branch_oid.clone(),
-                                        branch_subject.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                            }),
+                            .when(
+                                writable && !self.history_details.holding,
+                                |btn| {
+                                    btn.on_click(cx.listener(move |view, _, window, cx| {
+                                        view.open_create_branch_at_dialog(
+                                            branch_oid.clone(),
+                                            branch_subject.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                },
+                            ),
                         )
                         .child(
                             icon_button(
@@ -2553,16 +2549,18 @@ impl DesktopView {
                             .border_1()
                             .border_color(rgb(theme().border_strong))
                             .bg(rgb(theme().card))
-                            .on_click(cx.listener(
-                                move |view, event: &gpui::ClickEvent, window, cx| {
-                                    view.open_menu(
-                                        MenuKind::Commit(menu_oid.clone()),
-                                        event.position(),
-                                        window,
-                                        cx,
-                                    );
-                                },
-                            )),
+                            .when(!self.history_details.holding, |b| {
+                                b.on_click(cx.listener(
+                                    move |view, event: &gpui::ClickEvent, window, cx| {
+                                        view.open_menu(
+                                            MenuKind::Commit(menu_oid.clone()),
+                                            event.position(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                            }),
                         ),
                 )
             })
@@ -2586,8 +2584,11 @@ impl DesktopView {
     }
 
     fn containing_refs_row(&self, width: Pixels, cx: &mut Context<Self>) -> Option<Div> {
-        let refs = &self.workspace.selected_commit_refs;
-        let loading = self.workspace.commit_refs_loading;
+        let refs = &self.history_details.frame.refs;
+        let loading = self.history_details.frame.refs_loading;
+        if loading && refs.is_empty() && !self.history_details.delay.elapsed {
+            return Some(div().h(rems(COMMIT_REF_ROW_REMS)));
+        }
         if loading && refs.is_empty() {
             return Some(
                 div()
@@ -2649,6 +2650,9 @@ impl DesktopView {
                         ))
                         .child(summary_label)
                         .on_click(cx.listener(|view, _, _, cx| {
+                            if view.history_details.holding {
+                                return;
+                            }
                             view.commit_refs_expanded = !view.commit_refs_expanded;
                             view.save_preferences();
                             cx.notify();
@@ -2661,7 +2665,7 @@ impl DesktopView {
     }
 
     fn containing_ref_badges(&self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
-        let refs = &self.workspace.selected_commit_refs;
+        let refs = &self.history_details.frame.refs;
         let many = refs.len() > MAX_WRAPPED_COMMIT_REFS;
         if many && let Some(rows) = self.containing_ref_rows(width, cx) {
             let refs = refs.clone();
@@ -2722,7 +2726,7 @@ impl DesktopView {
         let width = width.floor().max(px(1.));
         let rem_size = px(16. * f32::from(self.ui_scale) / 100.);
         let font_size = rem_size * PILL_TEXT_REMS;
-        let refs = &self.workspace.selected_commit_refs;
+        let refs = &self.history_details.frame.refs;
         let mut layout = self.history_details.containing_refs.borrow_mut();
         if layout.font_size != font_size || !Arc::ptr_eq(&layout.refs, refs) {
             *layout = ContainingRefLayout {
@@ -2810,6 +2814,9 @@ impl DesktopView {
             }))
             .child(ref_pill_full(reference))
             .on_click(cx.listener(move |view, _, _, cx| {
+                if view.history_details.holding {
+                    return;
+                }
                 let next = if view.workspace.branch_filter.as_deref() == Some(full_ref.as_str()) {
                     None
                 } else {
@@ -4003,9 +4010,7 @@ fn file_row(depth: usize) -> Div {
 
 #[derive(Default)]
 struct LogViewCache {
-    commits_len: usize,
-    first_oid: String,
-    last_oid: String,
+    page: Weak<Vec<Commit>>,
     query: String,
     visible_indices: Option<Rc<Vec<usize>>>,
     graph: Option<Rc<graph::Graph>>,
@@ -4042,8 +4047,110 @@ impl ContainingRefLayout {
     }
 }
 
+// Neutral, fixed geometry for a first visit. Never display another worktree's
+// history, even while loading a repository with the very same file names.
+fn pending_rows(count: usize) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .overflow_hidden()
+        .px(px(12.))
+        .py(px(6.))
+        .children((0..count).map(|i| {
+            div()
+                .h(rems(1.625))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .child(div().size(px(10.)).rounded(px(3.)).bg(rgb(theme().border)))
+                .child(
+                    div()
+                        .h(px(6.))
+                        .w(relative([0.45, 0.68, 0.53, 0.34][i % 4]))
+                        .rounded(px(3.))
+                        .bg(rgb(theme().border)),
+                )
+        }))
+}
+
+// Keep the last complete, internally consistent presentation separate from
+// Workspace's live selection. No copy of the files or of the Git log is needed.
+#[derive(Default)]
+struct DetailFrame {
+    primary: Option<(Arc<Vec<Commit>>, usize)>,
+    files: Arc<Vec<ChangedFile>>,
+    parents: Arc<Vec<ParentChangesGroup>>,
+    bodies: Arc<BTreeMap<String, String>>,
+    refs: Arc<Vec<CommitRef>>,
+    refs_loading: bool,
+}
+
+impl DetailFrame {
+    fn primary(&self) -> Option<&Commit> {
+        let (commits, i) = self.primary.as_ref()?;
+        commits.get(*i)
+    }
+
+    fn current(w: &Workspace) -> Self {
+        Self {
+            primary: w
+                .selected_commit
+                .as_deref()
+                .and_then(|oid| w.commit_position(oid))
+                .map(|i| (w.commits.clone(), i)),
+            files: w.changes.clone(),
+            parents: w.parent_changes.clone(),
+            bodies: w.selected_commit_bodies.clone(),
+            refs: w.selected_commit_refs.clone(),
+            refs_loading: w.commit_refs_loading,
+        }
+    }
+}
+
+#[derive(Default)]
+struct LoadingDelay {
+    request: Option<u64>,
+    elapsed: bool,
+    timer: Option<gpui::Task<()>>,
+}
+
+impl LoadingDelay {
+    fn update(&mut self, w: &Workspace, preparing: bool, cx: &mut Context<DesktopView>) {
+        let request = (preparing
+            || w.changes_loading
+            || w.commit_refs_loading
+            || (w.history_loading && w.commits.is_empty()))
+        .then(|| w.browse_request());
+        if self.request == request {
+            return;
+        }
+        self.request = request;
+        self.elapsed = false;
+        self.timer = request.map(|key| {
+            cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(160))
+                    .await;
+                let _ = view.update(cx, |view, cx| {
+                    if view.history_details.delay.request == Some(key) {
+                        view.history_details.delay.elapsed = true;
+                        view.sync_history_view(cx);
+                        cx.notify();
+                    }
+                });
+            })
+        });
+    }
+}
+
 #[derive(Default)]
 pub(super) struct HistoryDetails {
+    frame: DetailFrame,
+    holding: bool,
+    delay: LoadingDelay,
     selection: DetailSelection,
     pub(super) preview: preview::PreviewState,
     pub(super) right_preview_visible: Cell<bool>,
@@ -4055,8 +4162,11 @@ pub(super) struct HistoryDetails {
     inline_scroll: gpui::UniformListScrollHandle,
     pub(super) rendered_split: Cell<bool>,
     changes: ChangeTree,
+    tree_task: Option<(u64, gpui::Task<()>)>,
+    prepared_tree: Option<ChangeTree>,
     patch: Option<Rc<ParsedPatch>>,
     log_cache: RefCell<LogViewCache>,
+    log_scrolls: std::collections::VecDeque<(Weak<Vec<Commit>>, gpui::UniformListScrollHandle)>,
     containing_refs: RefCell<ContainingRefLayout>,
     multi_commit_scroll: gpui::UniformListScrollHandle,
 }
@@ -4128,14 +4238,126 @@ impl HistoryDetails {
         self.patch.clone()
     }
 
+    // Use the page identity, not just its endpoints. Different checkouts
+    // can share every commit while decorating them with different refs.
+    pub(super) fn sync_log(&mut self, w: &Workspace, scroll: &mut gpui::UniformListScrollHandle) {
+        let page = Arc::downgrade(&w.commits);
+        let cache = self.log_cache.get_mut();
+        if cache.page.ptr_eq(&page) {
+            return;
+        }
+        if self.selection.worktree != w.active_target().map(|t| (t.id, t.path_revision)) {
+            self.log_scrolls.retain(|(p, _)| p.strong_count() > 0);
+            if cache.page.strong_count() > 0 && cache.query.is_empty() {
+                self.log_scrolls
+                    .push_front((cache.page.clone(), std::mem::take(scroll)));
+                self.log_scrolls.truncate(8);
+            }
+            *scroll = self
+                .log_scrolls
+                .iter()
+                .position(|(p, _)| p.ptr_eq(&page))
+                .and_then(|idx| self.log_scrolls.remove(idx))
+                .map(|(_, s)| s)
+                .unwrap_or_default();
+        }
+        *cache = LogViewCache {
+            page,
+            ..Default::default()
+        };
+    }
+
+    // Only the small, bounded path is built synchronously. A large result
+    // enters the presentation in one step with its row and navigation indices.
+    fn prepare_change_tree(&mut self, w: &Workspace, cx: &mut Context<DesktopView>) -> bool {
+        let tag = w.browse_request();
+        if let Some((active, _)) = &self.tree_task {
+            if *active == tag {
+                return true;
+            }
+            self.tree_task = None;
+        }
+        if self.prepared_tree.is_some()
+            || w.changes_loading
+            || (Arc::ptr_eq(&self.frame.files, &w.changes)
+                && Arc::ptr_eq(&self.frame.parents, &w.parent_changes))
+        {
+            return false;
+        }
+        const INLINE_FILES: usize = 512;
+        let size = w.changes.len()
+            + w.parent_changes
+                .iter()
+                .map(|g| g.files.len())
+                .sum::<usize>();
+        if size <= INLINE_FILES {
+            return false;
+        }
+        let files = w.changes.clone();
+        let parents = w.parent_changes.clone();
+        let build = cx.background_executor().spawn(async move {
+            let mut tree = ChangeTree::default();
+            tree.replace_files(&files, &parents);
+            tree
+        });
+        self.tree_task = Some((
+            tag,
+            cx.spawn(async move |view, cx| {
+                let tree = build.await;
+                let _ = view.update(cx, |view, cx| {
+                    if view.workspace.browse_request() != tag {
+                        return;
+                    }
+                    let details = &mut view.history_details;
+                    details.tree_task = None;
+                    details.prepared_tree = Some(tree);
+                    view.sync_history_view(cx);
+                    cx.notify();
+                });
+            }),
+        ));
+        true
+    }
+
     pub(super) fn update_async(
         &mut self,
         workspace: &Workspace,
+        cx: &mut Context<DesktopView>,
     ) -> (HistoryScrollReset, Option<DiffSyntaxJob>) {
-        let worktree = workspace
-            .selected
-            .and_then(|id| workspace.repo(id))
-            .map(|row| (row.target.id, row.target.path_revision));
+        let preparing = self.prepare_change_tree(workspace, cx);
+        self.delay.update(workspace, preparing, cx);
+        let worktree = workspace.active_target().map(|t| (t.id, t.path_revision));
+        self.holding = (workspace.changes_loading || preparing)
+            && !self.delay.elapsed
+            && self.selection.worktree == worktree
+            && self.selection.file.is_none()
+            && !self.selection.changes_loading
+            && self.selection.commits.len() == 1
+            && workspace.selected_commits.len() == 1
+            && self.frame.primary().is_some();
+        if self.holding {
+            return (
+                HistoryScrollReset {
+                    worktree: false,
+                    commit: false,
+                    file: false,
+                },
+                None,
+            );
+        }
+        let mut frame = DetailFrame::current(workspace);
+        if preparing {
+            frame.files = Arc::default();
+            frame.parents = Arc::default();
+        }
+        if self.changes.order.indices.len() > 512 && !Arc::ptr_eq(&self.frame.files, &frame.files) {
+            let old = std::mem::take(&mut self.changes);
+            let previous = std::mem::take(&mut self.frame);
+            cx.background_executor()
+                .spawn(async move { drop((old, previous)) })
+                .detach();
+        }
+        self.frame = frame;
         let commits = if !workspace.selected_commits.is_empty() {
             workspace.selected_commits.clone()
         } else {
@@ -4148,14 +4370,18 @@ impl HistoryDetails {
                 file: workspace.selected_file.clone(),
                 file_parent: workspace.selected_file_parent.clone(),
                 parent_groups_len: workspace.parent_changes.len(),
-                changes_loading: workspace.changes_loading,
+                changes_loading: workspace.changes_loading || preparing,
                 diff_loading: workspace.diff_loading,
                 diff_full_context: workspace.diff_full_context,
                 diff_ignore_whitespace: workspace.diff_ignore_whitespace,
                 tab_size: code_style::tab_size(),
             },
-            &workspace.changes,
-            &workspace.parent_changes,
+            if preparing { &[] } else { &workspace.changes },
+            if preparing {
+                &[]
+            } else {
+                &workspace.parent_changes
+            },
             workspace.diff.as_deref(),
             true,
         );
@@ -4201,9 +4427,9 @@ impl HistoryDetails {
             *self.containing_refs.get_mut() = ContainingRefLayout::default();
         }
 
-        // Workspace clears each prior result when starting a request and ends loading
-        // when the matching result arrives, including when a file is opened again.
-        if commit
+        if let Some(prepared) = self.prepared_tree.take() {
+            self.changes = prepared;
+        } else if commit
             || self.selection.changes_loading != selection.changes_loading
             || self.selection.parent_groups_len != selection.parent_groups_len
         {
@@ -4343,11 +4569,19 @@ impl ChangeTree {
         for (index, change) in files.iter().enumerate() {
             let mut folder = &mut root;
             if let Some(path) = change.path.parent() {
-                for component in path.components() {
+                // Bound recursion and repeated path construction for adversarial trees.
+                let mut components = path.components();
+                for component in components.by_ref().take(64) {
                     folder = folder
                         .directories
                         .entry(component.as_os_str().to_owned())
                         .or_default();
+                }
+                // Compress an extremely deep tail into one directory, keeping
+                // the exact path for the context menu and file navigation.
+                let tail = components.as_path().as_os_str();
+                if !tail.is_empty() {
+                    folder = folder.directories.entry(tail.to_owned()).or_default();
                 }
             }
             folder.files.push(index);

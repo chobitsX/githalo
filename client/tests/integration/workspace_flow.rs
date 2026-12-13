@@ -423,6 +423,100 @@ fn selections_and_project_files_follow_the_worktree_and_groups_reopen() {
 }
 
 #[test]
+fn warm_history_navigation_is_immediate_and_scoped_to_the_worktree() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "one", "local");
+    let b = clone_worktree(&root, Path::new(BUNDLE), "two", "upstream");
+    let db = root.join("workspace.sqlite3");
+    let mut registry = Registry::open(&db).unwrap();
+    let first = registry.register(&a, None).unwrap();
+    let second = registry.register(&b, None).unwrap();
+    drop(registry);
+    let mut h = Harness::open(&db);
+    h.wait("load first page and neighbors", |w| {
+        settled(w) && !w.history_prefetch_pending()
+    });
+    let first_page = h.workspace.commits.clone();
+    let tip_files = h.workspace.changes.clone();
+    assert_eq!(first_page[0].oid, LOCAL);
+    let next = first_page[1].oid.clone();
+    assert!(!first_page[1].parents.is_empty());
+    h.workspace.dispatch(Action::SelectCommit(next.clone()));
+    assert!(
+        !h.workspace.changes_loading,
+        "neighbor should have been prefetched"
+    );
+    assert_eq!(
+        *h.workspace.changes,
+        githalo::history::changed_files(&a, &next).unwrap()
+    );
+    let next_files = h.workspace.changes.clone();
+    h.workspace.dispatch(Action::SelectCommit(LOCAL.into()));
+    assert!(std::sync::Arc::ptr_eq(&h.workspace.changes, &tip_files));
+    let tag = h.workspace.browse_request();
+    h.workspace.dispatch(Action::SelectCommit(LOCAL.into()));
+    assert_eq!(h.workspace.browse_request(), tag);
+    h.workspace.dispatch(Action::SelectCommit(next.clone()));
+    h.workspace.dispatch(Action::Select(second));
+    assert!(h.workspace.commits.is_empty() && h.workspace.changes.is_empty());
+    h.wait("load second page", settled);
+    assert_eq!(h.workspace.commits[0].oid, UPSTREAM);
+    assert!(!std::sync::Arc::ptr_eq(&h.workspace.changes, &tip_files));
+    h.workspace.dispatch(Action::Select(first));
+    assert!(
+        h.workspace.history_loading,
+        "cached page must be revalidated"
+    );
+    assert!(std::sync::Arc::ptr_eq(&h.workspace.commits, &first_page));
+    assert!(std::sync::Arc::ptr_eq(&h.workspace.changes, &next_files));
+    assert_eq!(h.workspace.selected_commit.as_ref(), Some(&next));
+    assert!(!h.workspace.changes_loading);
+    h.wait("refresh the cached page", settled);
+    assert_eq!(h.workspace.selected_commit.as_ref(), Some(&next));
+    // A branch change while away must supersede the cached tip.
+    git(&b, &["switch", "--detach", BASE]);
+    h.workspace.dispatch(Action::Select(second));
+    assert_eq!(h.workspace.commits[0].oid, UPSTREAM);
+    h.wait("replace stale tip", settled);
+    assert_eq!(h.workspace.commits[0].oid, BASE);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+    assert_eq!(
+        *h.workspace.changes,
+        githalo::history::changed_files(&b, BASE).unwrap()
+    );
+}
+
+#[test]
+fn pending_history_reads_cannot_replace_a_later_cached_selection() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "changes", "local");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&a, None);
+    h.wait("load history", settled);
+    let files = h.workspace.changes.clone();
+    let last = h.workspace.commits.last().unwrap().oid.clone();
+    h.workspace.dispatch(Action::SelectCommit(last));
+    assert!(h.workspace.changes_loading);
+    assert!(h.workspace.changes.is_empty());
+    h.workspace.dispatch(Action::SelectFile(MAIN_FILE.into()));
+    assert!(h.workspace.selected_file.is_none());
+    h.workspace.dispatch(Action::SelectCommit(LOCAL.into()));
+    assert!(std::sync::Arc::ptr_eq(&files, &h.workspace.changes));
+    h.workspace
+        .dispatch(Action::SetBranchFilter(Some("does-not-exist".into())));
+    h.wait("empty history invalidates details", settled);
+    assert!(h.workspace.commits.is_empty());
+    assert!(h.workspace.selected_commit.is_none() && h.workspace.changes.is_empty());
+    h.workspace
+        .dispatch(Action::SetBranchFilter(Some("HEAD".into())));
+    h.wait("restore the original branch", settled);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(LOCAL));
+    assert!(std::sync::Arc::ptr_eq(&files, &h.workspace.changes));
+}
+
+#[test]
 fn group_fetch_updates_linked_worktrees_and_one_failure_can_retry() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -842,9 +936,11 @@ fn completed_fetch_from_an_old_branch_only_updates_its_original_upstream() {
     let mut harness = Harness::open(&root.join("workspace.sqlite3"));
     let id = harness.add_repo(&worktree, None);
     // The next receive must capture the fetch reply, not a late worktree list
-    // from the independent prefetch pool.
+    // or a cache-only neighbor reply from the independent prefetch pool.
     harness.wait("settle the initial status and detail reads", |workspace| {
-        settled(workspace) && !workspace.repo_ops.worktrees_loading
+        settled(workspace)
+            && !workspace.repo_ops.worktrees_loading
+            && !workspace.history_prefetch_pending()
     });
     harness.create_group("Branch-switch test"); // This registry reply follows the pending timestamp lookup.
     assert!(matches!(

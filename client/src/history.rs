@@ -383,8 +383,13 @@ pub fn recent_for_branch(
             }
         }
     }
-    let mut refs_by_oid = read_commit_refs(root);
-    let data = run(cmd.arg("--"))?;
+    // Decoration is independent of the verified log endpoint. Neither read runs
+    // on the UI thread, and an unavailable decoration must not hide the history.
+    let (data, mut refs_by_oid) = std::thread::scope(|scope| {
+        let refs = scope.spawn(|| read_commit_refs(root));
+        (run(cmd.arg("--")), refs.join().unwrap_or_default())
+    });
+    let data = data?;
     if data.is_empty() {
         return Ok(Vec::new());
     }
@@ -413,34 +418,10 @@ pub fn recent_for_branch(
 
 fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
     let mut map: HashMap<String, Vec<CommitRef>> = HashMap::new();
-    let head_sym = read_command(root)
-        .args(["symbolic-ref", "--quiet", "HEAD"])
-        .git_output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| {
-            String::from_utf8_lossy(out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout))
-                .into_owned()
-        });
-    if head_sym.is_none()
-        && let Ok(out) = read_command(root)
-            .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
-            .git_output()
-        && out.status.success()
-    {
-        let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if is_oid(oid.as_bytes()) {
-            map.entry(oid).or_default().push(CommitRef {
-                name: "HEAD".into(),
-                kind: CommitRefKind::Head,
-            });
-        }
-    }
-
     let Ok(output) = read_command(root)
         .args([
             "for-each-ref",
-            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00",
+            "--format=%(refname)%00%(objectname)%00%(*objectname)%00%(symref)%00%(HEAD)%00",
             "--",
             "refs/heads",
             "refs/remotes",
@@ -468,6 +449,9 @@ fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
         let Some((symref, tail)) = split_nul(tail) else {
             break;
         };
+        let Some((head, tail)) = split_nul(tail) else {
+            break;
+        };
         remaining = tail
             .strip_prefix(b"\n")
             .or_else(|| tail.strip_prefix(b"\r\n"))
@@ -482,7 +466,7 @@ fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
         }
         let refname_str = String::from_utf8_lossy(refname);
         let entry = if let Some(name) = refname_str.strip_prefix("refs/heads/") {
-            let kind = if head_sym.as_deref() == Some(refname_str.as_ref()) {
+            let kind = if head == b"*" {
                 CommitRefKind::Head
             } else {
                 CommitRefKind::LocalBranch
@@ -508,6 +492,24 @@ fn read_commit_refs(root: &Path) -> HashMap<String, Vec<CommitRef>> {
         map.entry(oid_str).or_default().push(entry);
     }
 
+    if !map
+        .values()
+        .flatten()
+        .any(|r| r.kind == CommitRefKind::Head)
+        && let Ok(out) = read_command(root)
+            .args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+            .git_output()
+        && out.status.success()
+    {
+        let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if is_oid(oid.as_bytes()) {
+            map.entry(oid).or_default().push(CommitRef {
+                name: "HEAD".into(),
+                kind: CommitRefKind::Head,
+            });
+        }
+    }
+
     for refs in map.values_mut() {
         refs.sort_by(|a, b| a.kind.cmp(&b.kind).then_with(|| a.name.cmp(&b.name)));
     }
@@ -520,21 +522,11 @@ pub fn containing_refs(root: &Path, oid: &str) -> Result<Vec<CommitRef>, String>
     if !is_oid(oid.as_bytes()) {
         return Err(tr!(INVALID_COMMIT_ID).into());
     }
-    let head_sym = read_command(root)
-        .args(["symbolic-ref", "--quiet", "HEAD"])
-        .git_output()
-        .ok()
-        .filter(|out| out.status.success())
-        .map(|out| {
-            String::from_utf8_lossy(out.stdout.strip_suffix(b"\n").unwrap_or(&out.stdout))
-                .into_owned()
-        });
-
     let mut cmd = read_command(root);
     cmd.args([
         "for-each-ref",
         &format!("--contains={oid}"),
-        "--format=%(refname)%00%(symref)%00",
+        "--format=%(refname)%00%(symref)%00%(HEAD)%00",
         "--",
         "refs/heads",
         "refs/remotes",
@@ -550,6 +542,9 @@ pub fn containing_refs(root: &Path, oid: &str) -> Result<Vec<CommitRef>, String>
         let Some((symref, tail)) = split_nul(tail) else {
             break;
         };
+        let Some((head, tail)) = split_nul(tail) else {
+            break;
+        };
         remaining = tail
             .strip_prefix(b"\n")
             .or_else(|| tail.strip_prefix(b"\r\n"))
@@ -559,7 +554,7 @@ pub fn containing_refs(root: &Path, oid: &str) -> Result<Vec<CommitRef>, String>
         }
         let refname_str = String::from_utf8_lossy(refname);
         let entry = if let Some(name) = refname_str.strip_prefix("refs/heads/") {
-            let kind = if head_sym.as_deref() == Some(refname_str.as_ref()) {
+            let kind = if head == b"*" {
                 CommitRefKind::Head
             } else {
                 CommitRefKind::LocalBranch
@@ -876,6 +871,158 @@ fn merge_changed_files_flat(files: Vec<ChangedFile>) -> Vec<ChangedFile> {
     by_path.into_values().collect()
 }
 
+/// A single walk produces the message and the exact first-parent file list,
+/// including renames, empty commits and merges. The NUL after the body belongs
+/// to `-z`; only the separator *before the status* may be stripped.
+pub(crate) fn single_commit_changes(
+    root: &Path,
+    oid: &str,
+    speculative: Option<&dyn Fn() -> bool>,
+) -> Result<CommitChangesBundle, String> {
+    if !is_oid(oid.as_bytes()) {
+        return Err(tr!(INVALID_COMMIT_ID).into());
+    }
+    let mut cmd = read_command(root);
+    cmd.args([
+        "-c",
+        "log.showRoot=false",
+        "log",
+        "--no-walk=unsorted",
+        "--no-show-signature",
+        "--no-notes",
+        "--no-color",
+        "--no-decorate",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=none",
+        "--find-renames",
+        "--diff-merges=first-parent",
+        "--name-status",
+        "-z",
+        "--format=%H%x00%P%x00%b",
+        oid,
+        "--",
+    ]);
+    let data = match speculative {
+        Some(current) => speculative_log(&mut cmd, current).ok_or_else(String::new)?,
+        None => bounded_changes_output(&mut cmd)?,
+    };
+    let invalid = || tr!(REVISION_GIT_RETURNED_INCOMPLETE_COMMIT_RECORD).to_owned();
+    let (hash, rest) = split_nul(&data).ok_or_else(invalid)?;
+    let (parents, rest) = split_nul(rest).ok_or_else(invalid)?;
+    let (body, rest) = split_nul(rest).ok_or_else(invalid)?;
+    if !hash.eq_ignore_ascii_case(oid.as_bytes()) {
+        return Err(invalid());
+    }
+    // log treats a shallow boundary as a root. Only the stored header can
+    // prove it is really a root, or supply the actual first parent.
+    let files = if parents.is_empty() {
+        if speculative.is_some() {
+            return Err(String::new());
+        }
+        changed_files(root, oid)?
+    } else {
+        let rows = rest
+            .strip_prefix(b"\r\n")
+            .or_else(|| rest.strip_prefix(b"\n"))
+            .unwrap_or(rest);
+        if speculative.is_some() && rows.iter().filter(|&&b| b == 0).take(4097).count() > 4096 {
+            return Err(String::new());
+        }
+        parse_name_status_z(rows)?
+    };
+    let mut bodies = BTreeMap::new();
+    let body = String::from_utf8_lossy(body);
+    if !body.trim().is_empty() {
+        bodies.insert(oid.to_owned(), body.trim().to_owned());
+    }
+    Ok(CommitChangesBundle {
+        files,
+        bodies,
+        contiguous: true,
+        parent_groups: Vec::new(),
+    })
+}
+
+// Never install a partial file list. Context actions operate on the complete
+// set of paths, so truncating at an arbitrary record could change their scope.
+fn bounded_changes_output(cmd: &mut Command) -> Result<Vec<u8>, String> {
+    const MAX_BYTES: u64 = 32 * 1024 * 1024;
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .git_spawn()
+        .map_err(|e| e.to_string())?;
+    let stdout = child.stdout.take().expect("piped Git stdout");
+    let stderr = child.stderr.take().expect("piped Git stderr");
+    let mut bytes = Vec::new();
+    let mut error = Vec::new();
+    let (read, status) = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let _ = stderr.take(64 * 1024).read_to_end(&mut error);
+        });
+        let read = stdout.take(MAX_BYTES + 1).read_to_end(&mut bytes);
+        if read.is_err() || bytes.len() as u64 > MAX_BYTES {
+            let _ = child.kill();
+        }
+        (read, child.wait())
+    });
+    read.map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(tr!(REVISION_CHANGE_LIST_TOO_LARGE).into());
+    }
+    let mut output = std::process::Output {
+        status: status.map_err(|e| e.to_string())?,
+        stdout: bytes,
+        stderr: error,
+    };
+    if crate::wsl::is_wsl_command(cmd) {
+        crate::wsl::normalize_failure_output(&mut output);
+    }
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    Ok(output.stdout)
+}
+
+/// Speculative reads must never wait indefinitely for partial clones, slow
+/// mounts or particularly expensive rename detection. Failure is a cache miss.
+fn speculative_log(cmd: &mut Command, current: &dyn Fn() -> bool) -> Option<Vec<u8>> {
+    use std::time::{Duration, Instant};
+    const LIMIT: u64 = 256 * 1024;
+    let mut child = cmd
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .git_spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let started = Instant::now();
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(move || {
+            let mut bytes = Vec::new();
+            stdout.take(LIMIT + 1).read_to_end(&mut bytes).ok()?;
+            (bytes.len() as u64 <= LIMIT).then_some(bytes)
+        });
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return reader.join().ok().flatten(),
+                Ok(Some(_)) => return None,
+                Ok(None) if current() && started.elapsed() < Duration::from_millis(300) => {
+                    std::thread::sleep(Duration::from_millis(3));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    })
+}
+
 /// Load aggregated changed files and commit message bodies for one or more selected commits
 /// (`oids` ordered newest -> oldest).
 pub fn changed_files_for_commits(
@@ -885,16 +1032,10 @@ pub fn changed_files_for_commits(
     if oids.is_empty() {
         return Ok(CommitChangesBundle::default());
     }
-    let meta = read_commit_meta_batch(root, oids, true)?;
-    if oids.len() == 1 {
-        let files = changed_files(root, &oids[0])?;
-        return Ok(CommitChangesBundle {
-            files,
-            bodies: meta.bodies,
-            contiguous: true,
-            parent_groups: Vec::new(),
-        });
+    if let [oid] = oids {
+        return single_commit_changes(root, oid, None);
     }
+    let meta = read_commit_meta_batch(root, oids, true)?;
     let oldest = oids.last().expect("at least two oids");
     let oldest_parent = meta.first_parents.get(oldest).and_then(|p| p.as_deref());
     if let Some(base) = contiguous_range_base(root, oids, oldest_parent)? {
@@ -1023,7 +1164,7 @@ pub fn file_diff_for_commits_with_options(
 }
 
 pub(crate) fn changed_files_from(cmd: &mut Command) -> Result<Vec<ChangedFile>, String> {
-    let data = run(cmd.args(["--name-status", "-z", "--"]))?;
+    let data = bounded_changes_output(cmd.args(["--name-status", "-z", "--"]))?;
     parse_name_status_z(&data)
 }
 
@@ -1034,6 +1175,9 @@ fn parse_name_status_z(data: &[u8]) -> Result<Vec<ChangedFile>, String> {
     let mut iter = fields(data);
     let mut result = Vec::new();
     while let Some(code) = iter.next() {
+        if result.len() >= 200_000 {
+            return Err(tr!(REVISION_CHANGE_LIST_TOO_LARGE).into());
+        }
         let status = std::str::from_utf8(code)
             .map_err(|_| tr!(REVISION_INVALID_GIT_FILE_STATUS))?
             .to_owned();

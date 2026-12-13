@@ -1893,7 +1893,7 @@ impl DesktopView {
 
         let commit_btn_label = commit_button_label(amend, self.commit_staging_view, target_count);
         let scope_hint = self.selected_hunk_hint();
-        let status = if state.changes_loading {
+        let status = if state.changes_loading && state.changes.is_none() {
             tr!(COMMIT_READING_CHANGES_ACTION).to_owned()
         } else if !self.daily_can_write() || self.has_ongoing_operation() {
             tr!(COMMIT_WAITING_CURRENT_REPOSITORY_OPERATION).to_owned()
@@ -3960,7 +3960,7 @@ impl DesktopView {
                             .min_w_0()
                             .font_weight(FontWeight::MEDIUM),
                     )
-                    .when(state.diff_loading, |bar| {
+                    .when(state.diff_loading && state.diff.is_none(), |bar| {
                         bar.child(
                             div()
                                 .flex_shrink_0()
