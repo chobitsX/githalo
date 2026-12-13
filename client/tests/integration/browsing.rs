@@ -394,14 +394,18 @@ fn single_commit_read_preserves_paths_and_rejects_missing_shallow_parents() {
     let shallow = directory.path().join("shallow");
     let out = Command::new("git")
         .args(["clone", "--no-local", "--depth=1", "--no-tags"])
-        .arg(&root)
-        .arg(&shallow)
+        .arg(githalo::platform::git_path(&root))
+        .arg(githalo::platform::git_path(&shallow))
         .output()
         .unwrap();
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        run_git(&shallow, &["rev-parse", "--is-shallow-repository"]),
+        "true"
     );
     assert!(history::changed_files_for_commits(&shallow, &[oid]).is_err());
 }
