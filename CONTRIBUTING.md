@@ -72,7 +72,29 @@ Keep user data, filenames, branch names, commit messages and external diagnostic
 
 Run `cargo test --locked --no-default-features --test i18n --test locale` from `client/`. CI checks the source and catalogs, including platform-specific code and shortcuts. A missing translation falls back to English during development and fails the completeness test. Review empty, loading, success and failure states in both languages, including narrow layouts. Open commit previews from History, inspect the warnings and button labels, then cancel.
 
+## Interaction performance
+
+[Issue #19](https://github.com/chobitsX/githalo/issues/19) exposed a gap in our checks. Git ran in the background, but the UI still painted an empty list between two valid selections. For navigation, loading, refresh, or cache changes, follow the [interaction review guide](docs/interaction-performance.md) ([简体中文](docs/interaction-performance_ZH.md)). Check the frame while the read is pending and include the result in the PR.
+
+Run these focused checks from `client/` for selection, request ordering, preview isolation, and large inputs. The full suites above already include them.
+
+```bash
+cargo test --locked --no-default-features --test integration -- \
+  workspace_flow::warm_history_navigation_is_immediate_and_scoped_to_the_worktree \
+  workspace_flow::pending_history_reads_cannot_replace_a_later_cached_selection \
+  workspace_flow::cached_history_patch_is_scoped_by_options_and_worktree \
+  workspace_flow::project_tree_keeps_rows_until_one_batch_and_respects_intervening_collapse \
+  daily_workspace::cached_working_diff_is_display_only_until_revalidated \
+  daily_workspace::warm_branch_menu_refreshes_after_an_external_ref_change
+cargo test --locked --bin githalo -- \
+  detail_cache_tracks_results_for_the_selected_worktree_commit_and_file \
+  large_change_tree_indexes_viewport_rows_without_rebuilding \
+  dense_patches_use_background_processing_and_bounded_fallback
+```
+
 ## Running the Performance Benchmark
+
+The benchmark measures workspace events. Use a recording or captured GPUI frames to check what users see between those events.
 
 ```bash
 cd client
