@@ -4,6 +4,35 @@ use crate::tr;
 use crate::tr_format;
 use crate::{history, project_files};
 
+pub(super) struct TreeBatch {
+    version: u64,
+    dirs: BTreeMap<PathBuf, Vec<ProjectEntry>>,
+    failed: Vec<(PathBuf, String)>,
+    rows: Vec<ProjectEntry>,
+}
+
+fn flatten_tree(
+    dirs: &BTreeMap<PathBuf, Vec<ProjectEntry>>,
+    expanded: &BTreeSet<PathBuf>,
+) -> Vec<ProjectEntry> {
+    let Some(roots) = dirs.get(Path::new("")) else {
+        return Vec::new();
+    };
+    let mut stack: Vec<_> = roots.iter().rev().collect();
+    let mut rows = Vec::new();
+    while let Some(entry) = stack.pop() {
+        let mut row = entry.clone();
+        row.expanded = row.is_dir && expanded.contains(&row.path);
+        if row.expanded
+            && let Some(children) = dirs.get(&row.path)
+        {
+            stack.extend(children.iter().rev());
+        }
+        rows.push(row);
+    }
+    rows
+}
+
 impl Workspace {
     pub(super) fn select(&mut self, id: Option<WorktreeId>, force: bool) {
         if id.is_some_and(|key| self.repo(key).is_none()) || (!force && self.selected == id) {
@@ -27,7 +56,8 @@ impl Workspace {
                 }
             }
             Some(raw_path) => {
-                let canonical = raw_path.canonicalize().unwrap_or(raw_path);
+                // Paths from list_worktrees / add_worktree are canonicalized by the worker.
+                let canonical = raw_path;
                 if canonical == owner.target.root {
                     if self.active_linked.take().is_some() {
                         self.reload_active_context(false);
@@ -141,6 +171,7 @@ impl Workspace {
         self.history_loading = false;
         self.changes_loading = false;
         self.expanded_dirs.clear();
+        self.tree_read.cancel();
         self.dir_requests.clear();
         self.project_status_request = self.next_id();
         self.project_file_requests.clear();
@@ -154,6 +185,7 @@ impl Workspace {
         self.active_project_file = None;
         self.tree_loading = false;
         self.message = None;
+        self.refresh = Default::default();
         self.reset_daily();
         self.stashes = StashState::default();
         self.cherry_pick = CherryPickState::default();
@@ -164,6 +196,7 @@ impl Workspace {
         }
         self.shelves = ShelfState::default();
         if self.selected.is_some() {
+            self.probe_refresh(true);
             self.restore_history();
             self.load_history();
             self.load_branches();
@@ -582,6 +615,40 @@ impl Workspace {
         }
     }
 
+    pub fn patch_request(&self) -> u64 {
+        self.patch_request
+    }
+
+    fn restore_patch(
+        &mut self,
+        revisions: &[String],
+        parent: Option<String>,
+        file: &ChangedFile,
+        options: history::DiffQueryOptions,
+    ) -> bool {
+        self.browse.pending_patch = None;
+        if revisions.len() > 32 {
+            return false;
+        }
+        let Some(target) = self.browse_target() else {
+            return false;
+        };
+        let key = super::browse_cache::PatchKey {
+            target,
+            revisions: revisions.to_vec(),
+            parent,
+            file: file.clone(),
+            options,
+        };
+        if let Some(text) = self.browse.patches.get(&key) {
+            self.diff = Some(text);
+            self.diff_loading = false;
+            return true;
+        }
+        self.browse.pending_patch = Some(key);
+        false
+    }
+
     pub(super) fn select_file(&mut self, path: &Path) {
         let (Some(target), Some(file)) = (
             self.current_target(),
@@ -621,6 +688,9 @@ impl Workspace {
                 .cloned(),
             _ => None,
         };
+        if self.restore_patch(&oids, known_parent.clone(), &file, options) {
+            return;
+        }
         self.runtime.detail.run(move || {
             if latest_patch.load(Ordering::Relaxed) != tag {
                 return Event::Patch(tag, Ok(String::new()));
@@ -674,6 +744,14 @@ impl Workspace {
         self.latest_patch_request.store(tag, Ordering::Relaxed);
         let latest_patch = self.latest_patch_request.clone();
         let parent = parent_oid.to_owned();
+        if self.restore_patch(
+            std::slice::from_ref(&oid),
+            Some(parent.clone()),
+            &file,
+            options,
+        ) {
+            return;
+        }
         self.runtime.detail.run(move || {
             if latest_patch.load(Ordering::Relaxed) != tag {
                 return Event::Patch(tag, Ok(String::new()));
@@ -692,6 +770,7 @@ impl Workspace {
     }
 
     pub(super) fn close_diff(&mut self) {
+        self.browse.pending_patch = None;
         self.patch_request = self.next_id();
         self.latest_patch_request
             .store(self.patch_request, Ordering::Relaxed);
@@ -718,29 +797,113 @@ impl Workspace {
     }
 
     pub(super) fn reload_tree(&mut self) {
-        self.dir_requests.clear();
-        self.dirs.clear();
-        self.tree.clear();
-        self.tree_version = self.tree_version.wrapping_add(1);
-        self.tree_loading = false;
-        self.load_dir(PathBuf::new());
-        self.load_project_git_status();
+        self.refresh_tree_silently();
     }
 
-    /// Re-read the root and currently expanded directories in place without clearing the visible tree.
+    /// Reopening the project pane keeps the last complete tree. Rebuild once
+    /// off-thread, merging only still-requested paths if the user intervened.
     pub(super) fn refresh_tree_silently(&mut self) {
-        if self.dirs.is_empty() {
+        let Some(target) = self.current_target() else {
+            return;
+        };
+        self.load_project_git_status();
+        if self.dirs.is_empty() && self.expanded_dirs.is_empty() {
             self.load_dir(PathBuf::new());
-            self.load_project_git_status();
             return;
         }
-        let mut to_reload: Vec<PathBuf> = vec![PathBuf::new()];
-        to_reload.extend(self.expanded_dirs.iter().cloned());
-        for rel in to_reload {
-            self.dir_requests.remove(&rel);
-            self.load_dir(rel);
+        let expanded = self.expanded_dirs.clone();
+        let version = self.tree_version;
+        let request = self.next_id();
+        let current = self.tree_read.start();
+        self.dir_requests.clear();
+        for path in std::iter::once(PathBuf::new()).chain(expanded.iter().cloned()) {
+            self.dir_requests.insert(path, request);
         }
-        self.load_project_git_status();
+        self.tree_loading = true;
+        self.runtime.detail.run(move || {
+            let paths: Vec<_> = std::iter::once(PathBuf::new())
+                .chain(expanded.iter().cloned())
+                .collect();
+            let read = |paths: &[PathBuf]| {
+                let mut dirs = BTreeMap::new();
+                let mut failed = Vec::new();
+                for path in paths {
+                    if !current() {
+                        break;
+                    }
+                    match project_files::children(&target.root, path) {
+                        Ok(entries) => {
+                            dirs.insert(path.clone(), entries);
+                        }
+                        Err(e) => failed.push((path.clone(), e)),
+                    }
+                }
+                (dirs, failed)
+            };
+            // At most three readers including this worker. Do not start a
+            // thread per directory or contend with interactive Git requests.
+            let (dirs, failed) = if paths.len() < 16 {
+                read(&paths)
+            } else {
+                std::thread::scope(|scope| {
+                    let mut chunks = paths.chunks(paths.len().div_ceil(3));
+                    let first = chunks.next().expect("nonempty directory batch");
+                    let tasks: Vec<_> = chunks
+                        .map(|chunk| scope.spawn(move || read(chunk)))
+                        .collect();
+                    let (mut dirs, mut failed) = read(first);
+                    for task in tasks {
+                        let (more, issues) = task.join().expect("directory reader");
+                        dirs.extend(more);
+                        failed.extend(issues);
+                    }
+                    (dirs, failed)
+                })
+            };
+            if !current() {
+                return Event::Noop;
+            }
+            let rows = flatten_tree(&dirs, &expanded);
+            Event::TreeBatch(
+                request,
+                Box::new(TreeBatch {
+                    version,
+                    dirs,
+                    failed,
+                    rows,
+                }),
+            )
+        });
+    }
+
+    pub(super) fn apply_tree_batch(&mut self, tag: u64, batch: TreeBatch) {
+        if self.dir_requests.get(Path::new("")) != Some(&tag) {
+            return;
+        }
+        let changed = self.tree_version != batch.version;
+        if changed {
+            for (path, entries) in batch.dirs {
+                if self.dir_requests.get(&path) == Some(&tag) {
+                    self.dirs.insert(path, entries);
+                }
+            }
+        } else {
+            self.dirs = batch.dirs;
+            self.tree = batch.rows;
+            self.tree_version = self.tree_version.wrapping_add(1);
+        }
+        for (path, error) in batch.failed {
+            if self.dir_requests.get(&path) == Some(&tag) {
+                self.dirs.remove(&path);
+                self.expanded_dirs.remove(&path);
+                self.message = Some(error);
+            }
+        }
+        self.dir_requests.retain(|_, id| *id != tag);
+        self.tree_loading = !self.dir_requests.is_empty();
+        if changed {
+            self.rebuild_tree();
+        }
     }
 
     pub(super) fn load_project_git_status(&mut self) {
@@ -767,6 +930,9 @@ impl Workspace {
             return;
         };
         self.active_project_file = Some(path.clone());
+        if !force_reload && self.project_file_requests.contains_key(&path) {
+            return;
+        }
         let already_loaded = self
             .open_project_files
             .iter()
@@ -785,76 +951,44 @@ impl Workspace {
                 content: None,
                 error: None,
                 revision: 0,
-                gutter_diff: GutterDiffMap::default(),
+                gutter_diff: Arc::default(),
                 inline_blame: None,
                 inline_blame_loading: false,
             });
         }
+        self.queue_project_text(target.root, path, true);
+    }
+
+    fn queue_project_text(&mut self, root: PathBuf, path: PathBuf, foreground: bool) {
         let request = self.next_id();
+        self.project_gutter_requests.remove(&path);
         self.project_file_requests.insert(path.clone(), request);
-        self.runtime.detail.run(move || {
-            let result = project_files::read_file(&target.root, &path);
-            let skip_gutter = matches!(
-                result,
-                Ok(ProjectFileContent::Directory | ProjectFileContent::Binary { .. })
-                    | Ok(ProjectFileContent::Text {
-                        truncated: true,
-                        ..
-                    })
-                    | Err(_)
-            );
-            let gutter = if skip_gutter {
-                GutterDiffMap::default()
-            } else {
-                project_files::line_diff_markers(&target.root, &path).unwrap_or_default()
-            };
+        let pool = if foreground {
+            &self.runtime.detail
+        } else {
+            &self.runtime.prefetch
+        };
+        pool.run(move || {
+            let result = project_files::read_file(&root, &path);
             Event::ProjectFileLoaded {
                 request,
                 path,
                 result,
-                gutter,
             }
         });
     }
 
-    /// Re-reads all currently open project files silently after a Git operation mutates the
-    /// working tree (branch switch, pull, reset, rollback, stash pop, etc.).
     pub(super) fn reload_open_project_files_silently(&mut self) {
         let Some(target) = self.current_target() else {
             return;
         };
-        let paths: Vec<PathBuf> = self
+        let paths: Vec<_> = self
             .open_project_files
             .iter()
             .map(|f| f.path.clone())
             .collect();
         for path in paths {
-            let request = self.next_id();
-            self.project_file_requests.insert(path.clone(), request);
-            let root = target.root.clone();
-            self.runtime.prefetch.run(move || {
-                let result = project_files::read_file(&root, &path);
-                let skip_gutter = matches!(
-                    result,
-                    Ok(ProjectFileContent::Directory | ProjectFileContent::Binary { .. })
-                        | Ok(ProjectFileContent::Text {
-                            truncated: true,
-                            ..
-                        })
-                        | Err(_)
-                );
-                let gutter = if skip_gutter {
-                    GutterDiffMap::default()
-                } else {
-                    project_files::line_diff_markers(&root, &path).unwrap_or_default()
-                };
-                Event::ProjectFileLoaded {
-                    request,
-                    path,
-                    result,
-                    gutter,
-                }
-            });
+            self.queue_project_text(target.root.clone(), path, false);
         }
     }
 
@@ -882,8 +1016,14 @@ impl Workspace {
             return;
         };
         let request = self.next_id();
-        self.project_gutter_requests.insert(path.clone(), request);
+        let mut slot = super::runtime::LatestRead::default();
+        let current = slot.start();
+        self.project_gutter_requests
+            .insert(path.clone(), (request, slot));
         self.runtime.prefetch.run(move || {
+            if !current() {
+                return Event::Noop;
+            }
             let gutter = project_files::line_diff_markers(&target.root, &path).unwrap_or_default();
             Event::ProjectFileGutterLoaded {
                 request,
@@ -1022,14 +1162,20 @@ impl Workspace {
         &mut self,
         path: PathBuf,
         result: Result<ProjectFileContent, String>,
-        gutter: GutterDiffMap,
     ) {
         self.project_file_requests.remove(&path);
         let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) else {
             return;
         };
         entry.loading = false;
-        entry.gutter_diff = gutter;
+        entry.gutter_diff = Arc::default();
+        let needs_markers = matches!(
+            &result,
+            Ok(ProjectFileContent::Text {
+                truncated: false,
+                ..
+            })
+        );
         match result {
             Ok(content) => {
                 entry.content = Some(content);
@@ -1039,6 +1185,9 @@ impl Workspace {
             Err(err) => {
                 entry.error = Some(err);
             }
+        }
+        if needs_markers {
+            self.refresh_project_file_gutter(path);
         }
     }
 
@@ -1054,7 +1203,7 @@ impl Workspace {
         entry.inline_blame_loading = false;
         match result {
             Ok(lines) => {
-                entry.inline_blame = Some(lines);
+                entry.inline_blame = Some(Arc::new(lines));
             }
             Err(err) => {
                 self.message = Some(tr_format!(WorkspaceDetailsFailedLoadGitBlame, err));
@@ -1077,6 +1226,7 @@ impl Workspace {
         }
         match result {
             Ok(ProjectFileMutation::Saved { path, content }) => {
+                self.project_file_requests.remove(&path);
                 let bytes = content.len() as u64;
                 if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
                     entry.content = Some(ProjectFileContent::Text {
@@ -1234,22 +1384,8 @@ impl Workspace {
     }
 
     fn rebuild_tree(&mut self) {
-        self.tree.clear();
+        self.tree = flatten_tree(&self.dirs, &self.expanded_dirs);
         self.tree_version = self.tree_version.wrapping_add(1);
-        let Some(roots) = self.dirs.get(Path::new("")) else {
-            return;
-        };
-        let mut stack: Vec<_> = roots.iter().rev().collect();
-        while let Some(entry) = stack.pop() {
-            let mut row = entry.clone();
-            row.expanded = row.is_dir && self.expanded_dirs.contains(&row.path);
-            if row.expanded
-                && let Some(children) = self.dirs.get(&row.path)
-            {
-                stack.extend(children.iter().rev());
-            }
-            self.tree.push(row);
-        }
     }
 }
 

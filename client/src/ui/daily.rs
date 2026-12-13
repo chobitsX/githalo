@@ -297,41 +297,31 @@ enum CommitTreeRow {
 
 #[derive(Default)]
 struct DirNode {
+    stats: (usize, usize, usize),
     dirs: BTreeMap<String, DirNode>,
     files: Vec<MergedChange>,
 }
 
 impl DirNode {
     fn insert(&mut self, components: &[String], entry: MergedChange) {
-        if let Some((first, rest)) = components.split_first() {
-            self.dirs
-                .entry(first.clone())
-                .or_default()
-                .insert(rest, entry);
-        } else {
-            self.files.push(entry);
-        }
-    }
-
-    fn collect_stats(&self) -> (usize, usize, usize) {
-        let mut total = 0usize;
-        let mut checked = 0usize;
-        let mut partial = 0usize;
-        for dir in self.dirs.values() {
-            let (t, c, p) = dir.collect_stats();
-            total += t;
-            checked += c;
-            partial += p;
-        }
-        for file in &self.files {
-            total += 1;
-            match file.state {
-                CheckState::Checked => checked += 1,
-                CheckState::Partial => partial += 1,
-                CheckState::Unchecked => {}
+        // Accumulate subtree counts on insertion. Expanding a group never
+        // rescans all descendants just to draw each ancestor's checkbox.
+        let mut node = self;
+        for (level, name) in components.iter().enumerate() {
+            let (total, checked, partial) = &mut node.stats;
+            *total += 1;
+            *checked += usize::from(entry.state == CheckState::Checked);
+            *partial += usize::from(entry.state == CheckState::Partial);
+            if level == 64 {
+                node = node.dirs.entry(components[level..].join("/")).or_default();
+                break;
             }
+            node = node.dirs.entry(name.clone()).or_default();
         }
-        (total, checked, partial)
+        node.stats.0 += 1;
+        node.stats.1 += usize::from(entry.state == CheckState::Checked);
+        node.stats.2 += usize::from(entry.state == CheckState::Partial);
+        node.files.push(entry);
     }
 
     fn flatten(
@@ -359,7 +349,7 @@ impl DirNode {
             };
             let collapse_key = format!("d:{}:{full_path}", group.key());
             let expanded = !collapsed.contains(&collapse_key);
-            let (total, checked, partial) = current.collect_stats();
+            let (total, checked, partial) = current.stats;
             let state = combine_check_state(total, checked, partial);
             rows.push(CommitTreeRow::Directory {
                 group,
@@ -625,6 +615,7 @@ pub(super) enum WorkingChangeMenuTarget {
 
 #[derive(Default)]
 struct CommitTreeCache {
+    build: Option<gpui::Task<()>>,
     snapshot: Option<Weak<ChangesSnapshot>>,
     staging_view: bool,
     group_by_dir: bool,
@@ -652,6 +643,9 @@ pub(super) struct DailyUi {
     files_scroll: UniformListScrollHandle,
     patch_scroll: UniformListScrollHandle,
     patch: Option<WorkingPatch>,
+    patch_loader: super::history::PatchLoader,
+    pub(super) review_loader: super::history::PatchLoader,
+    hold: Option<(u64, gpui::Task<()>)>,
     diff_block_idx: usize,
     applying_block: bool,
     local_undo_target: Option<(WorktreeTarget, PathBuf)>,
@@ -707,6 +701,9 @@ impl Default for DailyUi {
             files_scroll: UniformListScrollHandle::new(),
             patch_scroll: UniformListScrollHandle::new(),
             patch: None,
+            patch_loader: Default::default(),
+            review_loader: Default::default(),
+            hold: None,
             diff_block_idx: 0,
             applying_block: false,
             local_undo_target: None,
@@ -728,8 +725,11 @@ struct WorkingPatch {
 }
 
 impl WorkingPatch {
-    fn new_async(diff: Arc<ChangeDiff>) -> (Self, Option<super::history::DiffSyntaxJob>) {
-        let (patch, job) = ParsedPatch::for_path_async(&diff.text, Some(diff.file.path.as_path()));
+    fn from_prepared(
+        diff: Arc<ChangeDiff>,
+        data: super::history::PatchData,
+    ) -> (Self, Option<super::history::DiffSyntaxJob>) {
+        let (patch, job) = data.finish();
         let applicable = diff_apply::is_diff_applicable(&diff.text);
         let mut hunks = diff.hunks.iter();
         let mut headers = BTreeMap::new();
@@ -765,23 +765,6 @@ impl WorkingPatch {
 }
 
 impl DesktopView {
-    pub(super) fn rebuild_daily_patches_for_tab_size(&mut self, cx: &mut Context<Self>) {
-        if let Some(existing) = self.daily_ui.patch.as_ref() {
-            let diff = existing.diff.clone();
-            let (working, job) = WorkingPatch::new_async(diff);
-            self.schedule_patch_highlight(&working.patch, job, cx);
-            self.daily_ui.patch = Some(working);
-        }
-        if let Some(review) = self.workspace.daily.review.as_ref()
-            && let ReviewKind::Commit { preview, .. } = &review.kind
-        {
-            let (patch, job) = ParsedPatch::new_async(&preview.text);
-            let patch = Rc::new(patch);
-            self.schedule_patch_highlight(&patch, job, cx);
-            self.daily_ui.review_patch = Some((review.id, patch));
-        }
-    }
-
     fn working_ignore_whitespace_banner(
         &self,
         id: &'static str,
@@ -867,6 +850,9 @@ impl DesktopView {
     }
 
     pub(super) fn sync_daily_view(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.daily.changes.is_none() {
+            *self.daily_ui.tree_cache.get_mut() = CommitTreeCache::default();
+        }
         let worktree = self.active_worktree().cloned();
         if self.daily_ui.worktree != worktree {
             self.daily_ui.worktree = worktree;
@@ -998,7 +984,46 @@ impl DesktopView {
                 draft.update(cx, |field, cx| field.set_text(head_msg, cx));
             }
         }
-        let diff = self.workspace.daily.diff.as_ref();
+        let request = self.workspace.daily.preview_request();
+        let diff = self.workspace.daily.display_diff();
+        let holding = self.workspace.daily.diff_loading
+            && diff.is_none()
+            && self
+                .daily_ui
+                .patch
+                .as_ref()
+                .is_some_and(|p| Some(&p.diff.worktree) == self.active_worktree());
+        if !holding {
+            self.daily_ui.hold = None;
+        } else if self
+            .daily_ui
+            .hold
+            .as_ref()
+            .is_none_or(|(id, _)| *id != request)
+        {
+            // The previous patch and its own header stay paired for a short
+            // transition. The model has already invalidated its write token.
+            self.daily_ui.hold = Some((
+                request,
+                cx.spawn(async move |view, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(160))
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        if view.workspace.daily.preview_request() == request
+                            && view.workspace.daily.diff_loading
+                        {
+                            view.daily_ui.patch = None;
+                            view.sync_daily_view(cx);
+                            cx.notify();
+                        }
+                    });
+                }),
+            ));
+        }
+        if diff.is_none() {
+            self.daily_ui.patch_loader.cancel();
+        }
         let previous = self.daily_ui.patch.as_ref().map(|patch| &patch.diff);
         let current_tab = githalo::code_style::tab_size();
         let tab_stale = self
@@ -1006,7 +1031,7 @@ impl DesktopView {
             .patch
             .as_ref()
             .is_some_and(|patch| patch.patch.tab_size != current_tab);
-        if !same_arc(previous, diff) || tab_stale {
+        if !holding && (!same_arc(previous, diff) || tab_stale) {
             let same_file_and_side = match (previous, diff) {
                 (Some(prev), Some(next)) => {
                     prev.worktree == next.worktree
@@ -1016,9 +1041,19 @@ impl DesktopView {
                 _ => false,
             };
             if let Some(diff) = diff.cloned() {
-                let (working, job) = WorkingPatch::new_async(diff);
-                self.schedule_patch_highlight(&working.patch, job, cx);
-                self.daily_ui.patch = Some(working);
+                let data = self.daily_ui.patch_loader.prepare(
+                    request,
+                    &diff,
+                    |d| &d.text,
+                    Some(&diff.file.path),
+                    DesktopView::sync_daily_view,
+                    cx,
+                );
+                self.daily_ui.patch = data.map(|data| {
+                    let (working, job) = WorkingPatch::from_prepared(diff, data);
+                    self.schedule_patch_highlight(&working.patch, job, cx);
+                    working
+                });
             } else {
                 self.daily_ui.patch = None;
             }
@@ -1043,6 +1078,9 @@ impl DesktopView {
             }
         }
         let review = self.workspace.daily.review.as_ref();
+        if !matches!(review.map(|r| &r.kind), Some(ReviewKind::Commit { .. })) {
+            self.daily_ui.review_loader.cancel();
+        }
         let review_stale = match (self.daily_ui.review_patch.as_ref(), review) {
             (Some((id, patch)), Some(rev)) => *id != rev.id || patch.tab_size != current_tab,
             (None, Some(rev)) => matches!(rev.kind, ReviewKind::Commit { .. }),
@@ -1050,9 +1088,17 @@ impl DesktopView {
             (None, None) => false,
         };
         if review_stale {
-            self.daily_ui.review_patch = review.and_then(|review| match &review.kind {
+            self.daily_ui.review_patch = review.cloned().and_then(|review| match &review.kind {
                 ReviewKind::Commit { preview, .. } => {
-                    let (patch, job) = ParsedPatch::new_async(&preview.text);
+                    let data = self.daily_ui.review_loader.prepare(
+                        review.id,
+                        preview,
+                        |p| &p.text,
+                        None,
+                        DesktopView::sync_daily_view,
+                        cx,
+                    )?;
+                    let (patch, job) = data.finish();
                     let patch = Rc::new(patch);
                     self.schedule_patch_highlight(&patch, job, cx);
                     Some((review.id, patch))
@@ -1322,6 +1368,7 @@ impl DesktopView {
     ) {
         if !self.daily_can_write()
             || self.workspace.daily.changes_loading
+            || self.daily_ui.tree_cache.borrow().build.is_some()
             || self.has_ongoing_operation()
             || !self.draft_ready(cx)
         {
@@ -1503,7 +1550,7 @@ impl DesktopView {
         let stats = state
             .changes
             .as_ref()
-            .map(|snap| self.cached_commit_tree(snap).1)
+            .map(|snap| self.cached_commit_tree(snap, cx).1)
             .unwrap_or_default();
         // Priority for Commit toolbar Rollback button (uses cached stats during render; collects targets on click):
         let (has_rollback_targets, rollback_tooltip): (bool, String) = state
@@ -1791,7 +1838,7 @@ impl DesktopView {
             .daily
             .changes
             .as_ref()
-            .map_or(0, |s| self.cached_commit_tree(s).1.checked_count);
+            .map_or(0, |s| self.cached_commit_tree(s, cx).1.checked_count);
         let scope = if self.commit_staging_view {
             tr_format!(CommitStagedCount, count)
         } else {
@@ -1873,12 +1920,13 @@ impl DesktopView {
         let stats = state
             .changes
             .as_ref()
-            .map(|s| self.cached_commit_tree(s).1)
+            .map(|s| self.cached_commit_tree(s, cx).1)
             .unwrap_or_default();
         let target_count = stats.checked_count;
         let partial_count = stats.partial_count;
         let no_conflicts = state.changes.is_some() && !state.changes_summary.has_conflicts;
         let commit_enabled = self.daily_can_write()
+            && self.daily_ui.tree_cache.borrow().build.is_none()
             && !state.changes_loading
             && !self.has_ongoing_operation()
             && self.draft_ready(cx)
@@ -2282,48 +2330,88 @@ impl DesktopView {
     fn cached_commit_tree(
         &self,
         snapshot: &Arc<ChangesSnapshot>,
+        cx: &mut Context<Self>,
     ) -> (Rc<Vec<CommitTreeRow>>, CommitTreeStats) {
         let weak = Arc::downgrade(snapshot);
+        let mut cache = self.daily_ui.tree_cache.borrow_mut();
+        let staging_view = self.commit_staging_view;
+        let group_by_dir = self.commit_group_by_dir;
+        let collapsed_version = self.daily_ui.collapsed_version;
+        let inclusion_version = self.daily_ui.inclusion_version;
+        let same = cache.snapshot.as_ref().is_some_and(|p| p.ptr_eq(&weak));
+        if same
+            && cache.staging_view == staging_view
+            && cache.group_by_dir == group_by_dir
+            && cache.collapsed_version == collapsed_version
+            && cache.inclusion_version == inclusion_version
         {
-            let cache = self.daily_ui.tree_cache.borrow();
-            if cache
-                .snapshot
-                .as_ref()
-                .is_some_and(|prev| prev.ptr_eq(&weak))
-                && cache.staging_view == self.commit_staging_view
-                && cache.group_by_dir == self.commit_group_by_dir
-                && cache.collapsed_version == self.daily_ui.collapsed_version
-                && cache.inclusion_version == self.daily_ui.inclusion_version
-                && let Some(rows) = &cache.rows
-            {
-                return (rows.clone(), cache.stats);
-            }
+            return (cache.rows.clone().unwrap_or_default(), cache.stats);
         }
         let overrides = self
             .daily_ui
             .inclusion_overrides
             .get(&draft_key(&snapshot.worktree));
-        let (rows, stats) = build_commit_tree_rows(
-            snapshot,
-            self.commit_staging_view,
-            self.commit_group_by_dir,
-            &self.daily_ui.collapsed,
-            overrides,
-        );
-        let rows = Rc::new(rows);
-        let mut cache = self.daily_ui.tree_cache.borrow_mut();
+        cache.build = None;
         cache.snapshot = Some(weak);
-        cache.staging_view = self.commit_staging_view;
-        cache.group_by_dir = self.commit_group_by_dir;
-        cache.collapsed_version = self.daily_ui.collapsed_version;
-        cache.inclusion_version = self.daily_ui.inclusion_version;
-        cache.rows = Some(rows.clone());
-        cache.stats = stats;
-        (rows, stats)
+        cache.staging_view = staging_view;
+        cache.group_by_dir = group_by_dir;
+        cache.collapsed_version = collapsed_version;
+        cache.inclusion_version = inclusion_version;
+        if snapshot.staged.len() + snapshot.unstaged.len() > 512 {
+            if !same {
+                cache.rows = None;
+                cache.stats = CommitTreeStats::default();
+            }
+            let input = snapshot.clone();
+            let collapsed = self.daily_ui.collapsed.clone();
+            let overrides = overrides.cloned();
+            let job = cx.background_executor().spawn(async move {
+                let rows = build_commit_tree_rows(
+                    &input,
+                    staging_view,
+                    group_by_dir,
+                    &collapsed,
+                    overrides.as_ref(),
+                );
+                (input, rows)
+            });
+            cache.build = Some(cx.spawn(async move |view, cx| {
+                let (input, (rows, stats)) = job.await;
+                let _ = view.update(cx, |view, cx| {
+                    if !same_arc(view.workspace.daily.changes.as_ref(), Some(&input))
+                        || view.daily_ui.collapsed_version != collapsed_version
+                        || view.daily_ui.inclusion_version != inclusion_version
+                        || view.commit_staging_view != staging_view
+                        || view.commit_group_by_dir != group_by_dir
+                    {
+                        return;
+                    }
+                    let cache = view.daily_ui.tree_cache.get_mut();
+                    cache.rows = Some(Rc::new(rows));
+                    cache.stats = stats;
+                    cache.build = None;
+                    cx.notify();
+                });
+            }));
+        } else {
+            let (rows, stats) = build_commit_tree_rows(
+                snapshot,
+                staging_view,
+                group_by_dir,
+                &self.daily_ui.collapsed,
+                overrides,
+            );
+            cache.rows = Some(Rc::new(rows));
+            cache.stats = stats;
+        }
+        (cache.rows.clone().unwrap_or_default(), cache.stats)
     }
 
     fn working_files(&self, snapshot: &Arc<ChangesSnapshot>, cx: &mut Context<Self>) -> AnyElement {
-        let (rows, _) = self.cached_commit_tree(snapshot);
+        let (rows, _) = self.cached_commit_tree(snapshot, cx);
+        if rows.is_empty() && self.daily_ui.tree_cache.borrow().build.is_some() {
+            return empty(tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION)).into_any_element();
+        }
         if rows.is_empty() {
             return empty(tr!(COMMIT_WORKING_TREE_CLEAN)).into_any_element();
         }
@@ -3620,6 +3708,7 @@ impl DesktopView {
         let path = path.to_string_lossy().into_owned();
         let state = &self.workspace.daily;
         let patch = self.daily_ui.patch.as_ref();
+        let side = patch.map_or(*side, |p| p.diff.side);
         let path_display = patch.map_or_else(|| path.clone(), |patch| path_label(&patch.diff.file));
         let diff_count = patch.map_or(0, |p| {
             if self.diff_side_by_side {
@@ -3718,7 +3807,9 @@ impl DesktopView {
         let show_ws_banner =
             patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
-            _ if state.diff_loading && patch.is_none() => {
+            _ if (state.diff_loading || self.daily_ui.patch_loader.pending())
+                && patch.is_none() =>
+            {
                 empty(tr!(COMMIT_LOADING_WORKING_DIFF_ACTION)).into_any_element()
             }
             Some(patch) if !patch.patch.lines.is_empty() => self.working_patch_list(patch, cx),
@@ -3740,7 +3831,7 @@ impl DesktopView {
             .child(
                 workspace_header(
                     tr!(COMMIT_WORKING_TREE_DIFF),
-                    format!("{}  ·  {path_display}", side_label(*side)),
+                    format!("{}  ·  {path_display}", side_label(side)),
                 )
                 .child(
                     self.working_view_controls(width < px(640. * self.ui_scale as f32 / 100.), cx),
@@ -3960,7 +4051,7 @@ impl DesktopView {
                             .min_w_0()
                             .font_weight(FontWeight::MEDIUM),
                     )
-                    .when(state.diff_loading && state.diff.is_none(), |bar| {
+                    .when(state.diff_loading && patch.is_none(), |bar| {
                         bar.child(
                             div()
                                 .flex_shrink_0()
@@ -4001,7 +4092,9 @@ impl DesktopView {
         let show_ws_banner =
             patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
-            _ if state.diff_loading && patch.is_none() => {
+            _ if (state.diff_loading || self.daily_ui.patch_loader.pending())
+                && patch.is_none() =>
+            {
                 empty(tr!(COMMIT_LOADING_WORKING_DIFF_ACTION)).into_any_element()
             }
             Some(patch) if !patch.patch.lines.is_empty() => self.working_patch_list(patch, cx),
@@ -4123,6 +4216,9 @@ impl DesktopView {
     }
 
     pub(super) fn working_diff_menu_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if self.workspace.daily.diff_loading || self.workspace.daily.changes_loading {
+            return Vec::new();
+        }
         let Some(patch) = &self.daily_ui.patch else {
             return Vec::new();
         };
@@ -4516,9 +4612,29 @@ impl DesktopView {
     }
 
     fn working_patch_list(&self, patch: &WorkingPatch, cx: &mut Context<Self>) -> AnyElement {
+        let verified = same_arc(self.workspace.daily.diff.as_ref(), Some(&patch.diff));
+        let content = self.working_patch_rows(patch, cx);
+        if verified {
+            return content;
+        }
+        // Use identical hunk geometry. A display-only preview cannot receive
+        // pointer events, keyboard hunk actions, or mutation callbacks.
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(content)
+            .child(div().absolute().inset_0().occlude())
+            .into_any_element()
+    }
+
+    fn working_patch_rows(&self, patch: &WorkingPatch, cx: &mut Context<Self>) -> AnyElement {
         let block_actions = self.working_diff_block_actions(patch, cx);
         if self.diff_side_by_side {
-            let full_context = self.workspace.daily.diff_full_context;
+            let full_context = patch.diff.full_context;
             let (left_label, right_label) = match patch.diff.side {
                 DiffSide::Staged => (tr!(COMMIT_HEAD), tr!(COMMIT_STAGED_INDEX)),
                 DiffSide::Unstaged => (tr!(COMMIT_INDEX), tr!(COMMIT_WORKING_TREE)),
@@ -4526,7 +4642,8 @@ impl DesktopView {
             let ruler_scroll = self.daily_ui.patch_scroll.clone();
             let sel_patch = patch.patch.clone();
             let sel_scroll = self.daily_ui.patch_scroll.clone();
-            let selection_host = Some(self.diff_selection_host(cx));
+            let selection_host =
+                (!self.workspace.daily.diff_loading).then(|| self.diff_selection_host(cx));
             let h_scroll = patch.patch.h_scroll.clone();
             let center_w = block_actions
                 .as_ref()
@@ -4627,11 +4744,12 @@ impl DesktopView {
                 .children(split_horizontal_scrollbar_with_center(&h_scroll, center_w));
             return attach_split_hscroll_handlers(container, h_scroll).into_any_element();
         }
-        let full_context = self.workspace.daily.diff_full_context;
+        let full_context = patch.diff.full_context;
         let ruler_scroll = self.daily_ui.patch_scroll.clone();
         let sel_patch = patch.patch.clone();
         let sel_scroll = self.daily_ui.patch_scroll.clone();
-        let selection_host = Some(self.diff_selection_host(cx));
+        let selection_host =
+            (!self.workspace.daily.diff_loading).then(|| self.diff_selection_host(cx));
         let list_wrap = div().flex_1().min_h_0().min_w_0().flex().flex_col().child(
             uniform_list(
                 "working-patch-lines",
@@ -4778,6 +4896,9 @@ impl DesktopView {
                         .child(tr!(COMMON_FULL_FILE))
                         .on_click(cx.listener(move |view, _, window, cx| {
                             cx.stop_propagation();
+                            if view.workspace.daily.diff_loading {
+                                return;
+                            }
                             view.enter_fullscreen_diff(
                                 FullscreenDiffSource::Working,
                                 true,

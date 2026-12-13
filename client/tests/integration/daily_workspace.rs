@@ -539,3 +539,101 @@ fn checked_commit_prepare_and_quick_commit_respect_merged_inclusion_and_preserve
         "excluded.txt"
     );
 }
+
+#[test]
+fn cached_working_diff_is_display_only_until_revalidated() {
+    let mut case = Case::new();
+    let (id, path) = case.add("preview");
+    let a = "src/main.rs";
+    let b = "README.md";
+    fs::write(path.join(a), "old working data\n").unwrap();
+    fs::write(path.join(b), "other file\n").unwrap();
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    case.wait(|w| w.daily.changes.is_some() && !w.daily.changes_loading);
+    case.open_file(DiffSide::Unstaged, a);
+    let old = case.ws.daily.diff.clone().unwrap();
+    case.open_file(DiffSide::Unstaged, b);
+    fs::write(path.join(a), "externally changed\n").unwrap();
+    let snapshot = case.ws.daily.changes.clone().unwrap();
+    case.action(DailyAction::OpenChange {
+        snapshot: snapshot.clone(),
+        side: DiffSide::Unstaged,
+        path: a.into(),
+    });
+    assert!(case.ws.daily.diff_loading && case.ws.daily.diff.is_none());
+    assert!(Arc::ptr_eq(case.ws.daily.display_diff().unwrap(), &old));
+    case.action(DailyAction::UpdateIndex {
+        diff: old,
+        hunks: vec![],
+    });
+    assert!(!case.ws.writing(id));
+    case.wait(|w| !w.daily.diff_loading);
+    assert!(
+        case.ws
+            .daily
+            .diff
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("+externally changed")
+    );
+    assert!(git(&path, &["diff", "--cached", "--name-only"]).is_empty());
+    for i in 0..13 {
+        case.action(DailyAction::OpenChange {
+            snapshot: snapshot.clone(),
+            side: DiffSide::Unstaged,
+            path: if i % 2 == 0 { b.into() } else { a.into() },
+        });
+    }
+    case.wait(|w| !w.daily.diff_loading);
+    assert_eq!(case.ws.daily.diff.as_ref().unwrap().file.path, Path::new(b));
+    assert!(
+        case.ws
+            .daily
+            .diff
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("+other file")
+    );
+}
+
+#[test]
+fn warm_branch_menu_refreshes_after_an_external_ref_change() {
+    let mut case = Case::new();
+    let (_, path) = case.add("branches");
+    case.wait(|w| w.daily.branches.is_some() && !w.daily.branches_loading);
+    let snapshot = case.ws.daily.branches.clone().unwrap();
+    case.action(DailyAction::LoadBranches);
+    assert!(Arc::ptr_eq(
+        case.ws.daily.branches.as_ref().unwrap(),
+        &snapshot
+    ));
+    case.wait(|w| !w.daily.branches_loading);
+    git(&path, &["branch", "external/new"]);
+    case.action(DailyAction::LoadBranches);
+    case.wait(|w| !w.daily.branches_loading);
+    assert!(
+        case.ws
+            .daily
+            .branches
+            .as_ref()
+            .unwrap()
+            .branches()
+            .iter()
+            .any(|b| b.name == "external/new")
+    );
+    fs::write(path.join("tracked-by-focus.txt"), "new").unwrap();
+    case.ws.dispatch(Action::RefreshActive);
+    case.wait(|w| !w.daily.changes_loading);
+    assert!(
+        case.ws
+            .daily
+            .changes
+            .as_ref()
+            .unwrap()
+            .unstaged
+            .iter()
+            .any(|f| f.path == Path::new("tracked-by-focus.txt"))
+    );
+}

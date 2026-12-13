@@ -515,6 +515,7 @@ impl DesktopView {
             while let Ok(first) = updates.recv().await {
                 if view
                     .update(cx, |view, cx| {
+                        let branches_pending = view.workspace.daily.branches_loading;
                         let mut visible = view.workspace.apply_to_view(first);
                         // Drain already-queued updates in one batch so bursty background status
                         // completions coalesce into a single UI sync + repaint frame.
@@ -531,16 +532,23 @@ impl DesktopView {
                         if !visible {
                             return;
                         }
+                        if branches_pending
+                            && !view.workspace.daily.branches_loading
+                            && view.popup_menu_visible
+                            && let Some(handle) = view.popup_menu
+                        {
+                            let _ = handle.update(cx, |_, _, cx| cx.notify());
+                        }
                         view.sync_history_view(cx);
                         view.sync_branches_panel(None, cx);
                         view.ensure_branches_loaded_if_visible(cx);
                         view.sync_file_viewer(None, cx);
+                        view.preview_first_task_file();
                         view.sync_daily_view(cx);
                         view.sync_stash_view(cx);
                         view.sync_shelf_view(cx);
                         view.sync_worktrees_view(cx);
                         view.sync_conflict_attention(cx);
-                        view.preview_first_task_file();
                         view.sync_rebase_dialog(cx);
                         view.sync_worktree_sync_dialog(cx);
                         view.sync_cloned_proxy_override(cx);
@@ -1135,9 +1143,9 @@ impl DesktopView {
 
     fn rebuild_active_patches_for_tab_size(&mut self, cx: &mut Context<Self>) {
         self.sync_history_view(cx);
-        self.rebuild_daily_patches_for_tab_size(cx);
-        self.rebuild_stash_patch_for_tab_size(cx);
-        self.rebuild_shelf_patch_for_tab_size(cx);
+        self.sync_daily_view(cx);
+        self.sync_stash_view(cx);
+        self.sync_shelf_view(cx);
         self.rebuild_custom_diff_patches_for_tab_size(cx);
     }
 
@@ -2114,12 +2122,12 @@ impl DesktopView {
         self.sync_branches_panel(None, cx);
         self.ensure_branches_loaded_if_visible(cx);
         self.sync_file_viewer(None, cx);
+        self.preview_first_task_file();
         self.sync_daily_view(cx);
         self.sync_stash_view(cx);
         self.sync_shelf_view(cx);
         self.sync_worktrees_view(cx);
         self.sync_conflict_attention(cx);
-        self.preview_first_task_file();
         self.sync_rebase_dialog(cx);
         self.sync_worktree_sync_dialog(cx);
         cx.notify();
@@ -2336,10 +2344,7 @@ impl DesktopView {
     ) {
         let same_target = match &path {
             None => self.workspace.active_linked.is_none(),
-            Some(p) => {
-                let canonical = p.canonicalize().unwrap_or_else(|_| p.clone());
-                self.active_worktree().is_some_and(|t| t.root == canonical)
-            }
+            Some(p) => self.active_worktree().is_some_and(|t| &t.root == p),
         };
         if same_target {
             if open_commit {

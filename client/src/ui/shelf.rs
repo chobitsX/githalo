@@ -29,6 +29,7 @@ pub(super) struct ShelfUi {
     files_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     patch: Option<(Arc<str>, Rc<ParsedPatch>)>,
+    patch_loader: super::history::PatchLoader,
     diff_block_idx: usize,
 }
 
@@ -64,15 +65,6 @@ pub(super) struct DeleteShelfDialog {
 }
 
 impl DesktopView {
-    pub(super) fn rebuild_shelf_patch_for_tab_size(&mut self, cx: &mut Context<Self>) {
-        if let Some((diff, _)) = self.shelf_ui.patch.take() {
-            let (patch, job) = ParsedPatch::new_async(&diff);
-            let patch = Rc::new(patch);
-            self.schedule_patch_highlight(&patch, job, cx);
-            self.shelf_ui.patch = Some((diff, patch));
-        }
-    }
-
     pub(super) fn sync_shelf_view(&mut self, cx: &mut Context<Self>) {
         let worktree = self.active_worktree();
         if self.shelf_ui.worktree.as_ref() != worktree {
@@ -101,27 +93,32 @@ impl DesktopView {
         }
         let diff = self.workspace.shelves.diff.as_ref();
         let current_tab = githalo::code_style::tab_size();
+        if diff.is_none() {
+            self.shelf_ui.patch_loader.cancel();
+        }
         match (diff, self.shelf_ui.patch.as_ref()) {
-            (Some(diff), Some((prev, patch)))
-                if Arc::ptr_eq(diff, prev) && patch.tab_size == current_tab => {}
-            (Some(diff), Some((prev, _))) if Arc::ptr_eq(diff, prev) => {
-                let (patch, job) = ParsedPatch::new_async(diff);
-                let patch = Rc::new(patch);
-                self.schedule_patch_highlight(&patch, job, cx);
-                self.shelf_ui.patch = Some((diff.clone(), patch));
-            }
+            (Some(text), Some((previous, patch)))
+                if Arc::ptr_eq(text, previous) && patch.tab_size == current_tab => {}
             (None, None) => {}
-            (diff, _) => {
-                self.shelf_ui.diff_scroll = UniformListScrollHandle::new();
-                self.shelf_ui.diff_block_idx = 0;
-                if let Some(d) = diff {
-                    let (patch, job) = ParsedPatch::new_async(d);
+            (text, old) => {
+                if !matches!((text,old),(Some(new),Some((prev,_))) if Arc::ptr_eq(new,prev)) {
+                    self.shelf_ui.diff_scroll = UniformListScrollHandle::new();
+                    self.shelf_ui.diff_block_idx = 0;
+                }
+                self.shelf_ui.patch = text.cloned().and_then(|text| {
+                    let data = self.shelf_ui.patch_loader.prepare(
+                        self.workspace.shelves.preview_request(),
+                        &text,
+                        |x| x,
+                        None,
+                        DesktopView::sync_shelf_view,
+                        cx,
+                    )?;
+                    let (patch, job) = data.finish();
                     let patch = Rc::new(patch);
                     self.schedule_patch_highlight(&patch, job, cx);
-                    self.shelf_ui.patch = Some((d.clone(), patch));
-                } else {
-                    self.shelf_ui.patch = None;
-                }
+                    Some((text.clone(), patch))
+                });
             }
         }
         self.apply_pending_fullscreen_scroll(FullscreenDiffSource::Shelf);
@@ -582,7 +579,9 @@ impl DesktopView {
             entry.branch,
             saved_at_label(entry.created_at_secs as i64)
         );
-        let content = if state.diff_loading {
+        let content = if (state.diff_loading || self.shelf_ui.patch_loader.pending())
+            && self.shelf_ui.patch.is_none()
+        {
             empty(tr!(SHELF_PANEL_LOADING_SHELF_PATCH_ACTION)).into_any_element()
         } else if let Some((_, patch)) = self.shelf_ui.patch.clone() {
             let weak = cx.entity().downgrade();
@@ -916,7 +915,7 @@ impl DesktopView {
                     ),
                 )
                 .into_any_element()
-        } else if state.diff_loading {
+        } else if state.diff_loading || self.shelf_ui.patch_loader.pending() {
             empty(tr!(SHELF_PANEL_LOADING_SHELF_PATCH_ACTION)).into_any_element()
         } else if let Some((_, patch)) = self.shelf_ui.patch.clone() {
             render_patch_view_with_options(

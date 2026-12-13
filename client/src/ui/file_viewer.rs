@@ -439,8 +439,8 @@ impl DesktopView {
             content: String,
             revision: u64,
             read_only: bool,
-            gutter: githalo::project_files::GutterDiffMap,
-            blame: Option<Vec<githalo::workspace::BlameLine>>,
+            gutter: std::sync::Arc<githalo::project_files::GutterDiffMap>,
+            blame: Option<std::sync::Arc<Vec<githalo::workspace::BlameLine>>>,
             blame_loading: bool,
         }
         let pending: Vec<PendingEditor> = self
@@ -1269,6 +1269,10 @@ impl DesktopView {
                 let query_empty = self.file_viewer_ui.find_input.read(cx).text().is_empty();
                 let count_label = if query_empty {
                     String::new()
+                } else if editor.as_ref().is_some_and(|e| e.read(cx).find_pending()) {
+                    tr!(COMMON_LOADING_ACTION).to_owned()
+                } else if editor.as_ref().is_some_and(|e| e.read(cx).find_overflow()) {
+                    tr!(FIND_TOO_MANY_MATCHES).to_owned()
                 } else if total == 0 {
                     tr!(FIND_ZERO_MATCHES).to_owned()
                 } else {

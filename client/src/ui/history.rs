@@ -110,7 +110,7 @@ impl DesktopView {
             && !working_diff
             && !stash_diff
             && !shelf_diff;
-        let active_project_file = self.active_open_project_file().cloned();
+        let active_project_file = self.active_open_project_file();
         let project_file_active = active_project_file.is_some()
             && !custom_tab_active
             && !working_diff
@@ -547,7 +547,7 @@ impl DesktopView {
                 self.render_active_custom_tab(tab, cx)
             } else if commit_diff && let Some(path) = self.workspace.selected_file.as_deref() {
                 self.expanded_commit_patch(path, available, cx)
-            } else if let Some(open) = active_project_file.as_ref() {
+            } else if let Some(open) = active_project_file {
                 self.project_file_viewer(open, available, cx)
             } else {
                 let mut row = div().flex().flex_1().min_h_0().min_w_0();
@@ -2141,6 +2141,7 @@ impl DesktopView {
                             .cloned()
                             .collect();
                         let target = CommitChangeDirTarget {
+                            exists: Default::default(),
                             oids: view.active_selected_commit_oids(),
                             dir_path: ctx_path.clone(),
                             files,
@@ -2272,6 +2273,7 @@ impl DesktopView {
                     cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         let target = CommitChangeFileTarget {
+                            local: Default::default(),
                             oids: view.active_selected_commit_oids(),
                             file: ctx_file.clone(),
                             parent_oid: ctx_parent.clone(),
@@ -2921,7 +2923,9 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.history_details.rendered_split.set(side_by_side);
-        if self.workspace.diff_loading && self.history_details.patch_ref().is_none() {
+        if (self.workspace.diff_loading || self.history_details.patch_loader.pending())
+            && self.history_details.patch_ref().is_none()
+        {
             empty(tr!(LOG_LOADING_DIFF_ACTION)).into_any_element()
         } else if let Some(patch) = self
             .history_details
@@ -4165,6 +4169,8 @@ pub(super) struct HistoryDetails {
     tree_task: Option<(u64, gpui::Task<()>)>,
     prepared_tree: Option<ChangeTree>,
     patch: Option<Rc<ParsedPatch>>,
+    patch_loader: PatchLoader,
+    prepared_patch: Option<PatchData>,
     log_cache: RefCell<LogViewCache>,
     log_scrolls: std::collections::VecDeque<(Weak<Vec<Commit>>, gpui::UniformListScrollHandle)>,
     containing_refs: RefCell<ContainingRefLayout>,
@@ -4363,6 +4369,42 @@ impl HistoryDetails {
         } else {
             workspace.selected_commit.iter().cloned().collect()
         };
+        let mut diff_loading = workspace.diff_loading;
+        let mut diff = workspace.diff.as_deref();
+        if let Some(text) = &workspace.diff
+            && !diff_loading
+            && large_patch(text)
+        {
+            if self.patch_loader.pending()
+                || self.selection.worktree != worktree
+                || self.selection.commits != commits
+                || self.selection.file != workspace.selected_file
+                || self.selection.file_parent != workspace.selected_file_parent
+                || self.selection.diff_full_context != workspace.diff_full_context
+                || self.selection.diff_ignore_whitespace != workspace.diff_ignore_whitespace
+                || self.selection.tab_size != code_style::tab_size()
+                || self.selection.diff_loading
+                || self.patch.is_none()
+            {
+                self.prepared_patch = self.patch_loader.prepare(
+                    workspace.patch_request(),
+                    text,
+                    |s| s,
+                    workspace.selected_file.as_deref(),
+                    DesktopView::sync_history_view,
+                    cx,
+                );
+                diff_loading = self.prepared_patch.is_none();
+                if diff_loading {
+                    diff = None;
+                }
+            }
+        } else {
+            self.patch_loader.cancel();
+            if diff_loading {
+                diff = None;
+            }
+        }
         let result = self.update_details_inner(
             DetailSelection {
                 worktree,
@@ -4371,7 +4413,7 @@ impl HistoryDetails {
                 file_parent: workspace.selected_file_parent.clone(),
                 parent_groups_len: workspace.parent_changes.len(),
                 changes_loading: workspace.changes_loading || preparing,
-                diff_loading: workspace.diff_loading,
+                diff_loading,
                 diff_full_context: workspace.diff_full_context,
                 diff_ignore_whitespace: workspace.diff_ignore_whitespace,
                 tab_size: code_style::tab_size(),
@@ -4382,7 +4424,7 @@ impl HistoryDetails {
             } else {
                 &workspace.parent_changes
             },
-            workspace.diff.as_deref(),
+            diff,
             true,
         );
         if result.0.file && self.selection.file.is_some() {
@@ -4451,11 +4493,15 @@ impl HistoryDetails {
                 self.inline_scroll = gpui::UniformListScrollHandle::new();
             }
             self.patch = diff.filter(|diff| !diff.is_empty()).map(|diff| {
-                let (patch, job) = ParsedPatch::for_path_async_with_tab_size(
-                    diff,
-                    selection.file.as_deref(),
-                    tab_sz,
-                );
+                let (patch, job) = if let Some(data) = self.prepared_patch.take() {
+                    data.finish()
+                } else {
+                    ParsedPatch::for_path_async_with_tab_size(
+                        diff,
+                        selection.file.as_deref(),
+                        tab_sz,
+                    )
+                };
                 if self.patch.is_none()
                     && let Some(first) = patch.unified_block_rows.first()
                 {
@@ -5737,6 +5783,150 @@ impl DiffSyntaxJob {
             split_left,
             split_right,
         }
+    }
+}
+
+pub(super) struct PatchData {
+    pub(super) lines: Vec<DiffLine>,
+    pub(super) longest: Option<usize>,
+    /// For Unified view: maps unified line index -> `Some((block_index, kind))` on the first line
+    /// of each contiguous diff block (`O(1)` lookup during virtualized rendering).
+    pub(super) unified_block_starts: Vec<Option<(usize, DiffBlockKind)>>,
+    /// Precomputed unified line indices of every contiguous diff block for O(1) ↑/↓ navigation.
+    pub(super) unified_block_rows: Vec<usize>,
+    /// 统一视图下每个差异块的行范围，供右侧缩略标尺与点击跳转使用。
+    pub(super) unified_diff_blocks: Vec<DiffBlockMark>,
+    pub(super) split_rows: Vec<SplitDiffRow>,
+    pub(super) split_meta: Vec<SplitRowMeta>,
+    /// Indices into `split_rows` for read-only split view (omits redundant `@@ -1,... @@` top banner).
+    pub(super) visible_split_rows: Vec<usize>,
+    pub(super) diff_blocks: Vec<DiffBlockMark>,
+    /// Precomputed block ranges mapped into `visible_split_rows` indices.
+    pub(super) visible_diff_blocks: Vec<DiffBlockMark>,
+    max_cols: usize,
+    tab_size: u8,
+    syntax_template: Option<Arc<DiffSyntaxTemplate>>,
+}
+
+// Parsing and indexing are Send. Only scroll handles, selection and the
+// asynchronously updated syntax layer belong to the window thread.
+impl PatchData {
+    pub(super) fn finish(self) -> (ParsedPatch, Option<DiffSyntaxJob>) {
+        let Self {
+            lines,
+            longest,
+            unified_block_starts,
+            unified_block_rows,
+            unified_diff_blocks,
+            split_rows,
+            split_meta,
+            visible_split_rows,
+            diff_blocks,
+            visible_diff_blocks,
+            max_cols,
+            tab_size,
+            syntax_template,
+        } = self;
+        let job = syntax_template.as_ref().map(|template| DiffSyntaxJob {
+            light: githalo::theme::is_light(),
+            generation: 0,
+            template: template.clone(),
+        });
+        (
+            ParsedPatch {
+                lines,
+                longest,
+                unified_block_starts,
+                unified_block_rows,
+                unified_diff_blocks,
+                split_rows,
+                split_meta,
+                visible_split_rows,
+                diff_blocks,
+                visible_diff_blocks,
+                tab_size,
+                syntax_template,
+                h_scroll: SplitHScroll::new(max_cols),
+                v_scroll: DiffVScroll::default(),
+                selection: DiffSelection::default(),
+                syntax: Rc::new(RefCell::new(None)),
+                syntax_gen: Rc::new(Cell::new(0)),
+            },
+            job,
+        )
+    }
+}
+
+// Even a small byte buffer can expand into tens of thousands of split cells.
+fn large_patch(text: &str) -> bool {
+    text.len() > 96 * 1024 || (text.len() > 2048 && text.match_indices('\n').nth(2048).is_some())
+}
+
+#[derive(Default)]
+pub(super) struct PatchLoader {
+    task: Option<gpui::Task<()>>,
+    key: Option<(u64, usize, u8, githalo::i18n::Locale)>,
+    ready: Rc<RefCell<Option<PatchData>>>,
+}
+
+impl PatchLoader {
+    pub(super) fn cancel(&mut self) {
+        self.task = None;
+        self.key = None;
+        self.ready.borrow_mut().take();
+    }
+
+    pub(super) fn pending(&self) -> bool {
+        self.task.is_some()
+    }
+
+    pub(super) fn prepare<T: Send + Sync + ?Sized + 'static>(
+        &mut self,
+        id: u64,
+        owner: &Arc<T>,
+        text: fn(&T) -> &str,
+        path: Option<&Path>,
+        sync: fn(&mut DesktopView, &mut Context<DesktopView>),
+        cx: &mut Context<DesktopView>,
+    ) -> Option<PatchData> {
+        let tab = code_style::tab_size();
+        let source = text(owner);
+        if !large_patch(source) {
+            self.cancel();
+            return Some(PatchData::parse(source, path, tab));
+        }
+        let key = (
+            id,
+            Arc::as_ptr(owner) as *const () as usize,
+            tab,
+            githalo::i18n::current_locale(),
+        );
+        if self.key == Some(key) {
+            let result = self.ready.borrow_mut().take();
+            if result.is_some() {
+                self.task = None;
+                self.key = None;
+            }
+            return result;
+        }
+        self.cancel();
+        self.key = Some(key);
+        let source = owner.clone();
+        let path = path.map(Path::to_owned);
+        let ready = Rc::new(RefCell::new(None));
+        self.ready = ready.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { PatchData::parse(text(&source), path.as_deref(), tab) });
+        self.task = Some(cx.spawn(async move |view, cx| {
+            let data = job.await;
+            *ready.borrow_mut() = Some(data);
+            let _ = view.update(cx, |view, cx| {
+                sync(view, cx);
+                cx.notify();
+            });
+        }));
+        None
     }
 }
 
@@ -8083,10 +8273,6 @@ impl ParsedPatch {
         Self::for_path(diff, None)
     }
 
-    pub(super) fn new_async(diff: &str) -> (Self, Option<DiffSyntaxJob>) {
-        Self::for_path_async(diff, None)
-    }
-
     #[cfg(test)]
     pub(super) fn for_path(diff: &str, initial_path: Option<&Path>) -> Self {
         Self::for_path_with_tab_size(diff, initial_path, code_style::DEFAULT_TAB_SIZE)
@@ -8105,8 +8291,7 @@ impl ParsedPatch {
         patch
     }
 
-    /// Parse diff structure synchronously (~1-3 ms even on 512 KiB patches) and return a
-    /// `Send + 'static` [`DiffSyntaxJob`] so `syntect` runs completely off the UI thread.
+    #[cfg(test)]
     pub(super) fn for_path_async(
         diff: &str,
         initial_path: Option<&Path>,
@@ -8119,6 +8304,19 @@ impl ParsedPatch {
         initial_path: Option<&Path>,
         tab_size: u8,
     ) -> (Self, Option<DiffSyntaxJob>) {
+        PatchData::parse(diff, initial_path, tab_size).finish()
+    }
+}
+
+impl PatchData {
+    pub(super) fn parse(diff: &str, initial_path: Option<&Path>, tab_size: u8) -> Self {
+        // Keep the number of allocated unified/split cells bounded for dense
+        // full-context diffs. Never invent a partial hunk or block index.
+        let diff = if diff.len() > 120_000 && diff.match_indices('\n').nth(120_000).is_some() {
+            tr!(DIFF_TOO_MANY_LINES)
+        } else {
+            diff
+        };
         let normalized_tab = code_style::normalize_tab_size(tab_size);
         let tab_width = usize::from(normalized_tab);
         let mut longest = None;
@@ -8410,12 +8608,7 @@ impl ParsedPatch {
         let max_cols = max_split_visual_cols(&split_rows);
 
         let syntax_template = (!template.batches.is_empty()).then(|| Arc::new(template));
-        let pending_job = syntax_template.as_ref().map(|tpl| DiffSyntaxJob {
-            light: githalo::theme::is_light(),
-            generation: 0,
-            template: tpl.clone(),
-        });
-        let patch = Self {
+        Self {
             lines,
             longest,
             unified_block_starts,
@@ -8426,15 +8619,10 @@ impl ParsedPatch {
             visible_split_rows,
             diff_blocks,
             visible_diff_blocks,
-            h_scroll: SplitHScroll::new(max_cols),
-            v_scroll: DiffVScroll::default(),
-            selection: DiffSelection::default(),
+            max_cols,
             tab_size: normalized_tab,
-            syntax: Rc::new(RefCell::new(None)),
-            syntax_gen: Rc::new(Cell::new(0)),
             syntax_template,
-        };
-        (patch, pending_job)
+        }
     }
 }
 
@@ -9265,6 +9453,15 @@ mod tests {
             None,
         );
         assert!(!reset.commit && !reset.file);
+    }
+
+    #[test]
+    fn dense_patches_use_background_processing_and_bounded_fallback() {
+        assert!(!large_patch("@@ -1 +1 @@\n-left\n+right\n"));
+        assert!(large_patch(&"+a\n".repeat(3000)));
+        let patch = ParsedPatch::new(&"+\n".repeat(120_001));
+        assert_eq!(patch.lines.len(), 1);
+        assert!(patch.diff_blocks.is_empty());
     }
 
     #[test]

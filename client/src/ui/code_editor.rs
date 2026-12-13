@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use githalo::code_style;
@@ -182,6 +183,8 @@ const CODE_LEFT_PADDING: f32 = 10.0;
 const CODE_RIGHT_PADDING: f32 = 28.0;
 const BLAME_COL_WIDTH: f32 = 196.0;
 const MARKER_COL_WIDTH: f32 = 9.0;
+const INLINE_SEARCH_BYTES: usize = 64 * 1024;
+const MAX_FIND_RESULTS: usize = 100_000;
 const MAX_UNDO_STEPS: usize = 200;
 const MAX_UNDO_BYTES: usize = 24 * 1024 * 1024;
 const UNDO_COALESCE_WINDOW: Duration = Duration::from_millis(450);
@@ -273,8 +276,8 @@ pub(super) struct CodeEditor {
     redo_stack: Vec<UndoSnapshot>,
     redo_bytes: usize,
     last_typing_undo: Option<(Instant, usize)>,
-    gutter_diff: GutterDiffMap,
-    inline_blame: Option<Vec<BlameLine>>,
+    gutter_diff: Arc<GutterDiffMap>,
+    inline_blame: Option<Arc<Vec<BlameLine>>>,
     inline_blame_loading: bool,
     soft_wrap: bool,
     show_line_numbers: bool,
@@ -284,6 +287,9 @@ pub(super) struct CodeEditor {
     find_query: String,
     find_case_sensitive: bool,
     find_matches: Vec<Range<usize>>,
+    find_task: Option<gpui::Task<()>>,
+    find_generation: u64,
+    search_pending: bool,
     active_match: usize,
     scroll_x: Pixels,
     scroll_y: Pixels,
@@ -335,7 +341,7 @@ impl CodeEditor {
             redo_stack: Vec::new(),
             redo_bytes: 0,
             last_typing_undo: None,
-            gutter_diff: GutterDiffMap::default(),
+            gutter_diff: Arc::default(),
             inline_blame: None,
             inline_blame_loading: false,
             soft_wrap: code_style::editor_soft_wrap(),
@@ -346,6 +352,9 @@ impl CodeEditor {
             find_query: String::new(),
             find_case_sensitive: false,
             find_matches: Vec::new(),
+            find_task: None,
+            find_generation: 0,
+            search_pending: false,
             active_match: 0,
             scroll_x: px(0.),
             scroll_y: px(0.),
@@ -467,8 +476,8 @@ impl CodeEditor {
         (!s.contains('\n') && s.len() <= 200).then(|| s.to_owned())
     }
 
-    pub(super) fn set_gutter_diff(&mut self, map: GutterDiffMap, cx: &mut Context<Self>) {
-        if self.gutter_diff != map {
+    pub(super) fn set_gutter_diff(&mut self, map: Arc<GutterDiffMap>, cx: &mut Context<Self>) {
+        if !Arc::ptr_eq(&self.gutter_diff, &map) {
             self.gutter_diff = map;
             cx.notify();
         }
@@ -480,11 +489,13 @@ impl CodeEditor {
 
     pub(super) fn set_inline_blame(
         &mut self,
-        lines: Option<Vec<BlameLine>>,
+        lines: Option<Arc<Vec<BlameLine>>>,
         loading: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.inline_blame != lines || self.inline_blame_loading != loading {
+        if self.inline_blame.as_ref().map(Arc::as_ptr) != lines.as_ref().map(Arc::as_ptr)
+            || self.inline_blame_loading != loading
+        {
             self.inline_blame = lines;
             self.inline_blame_loading = loading;
             cx.notify();
@@ -623,23 +634,22 @@ impl CodeEditor {
         let changed = self.find_query != query || self.find_case_sensitive != case_sensitive;
         self.find_query = query;
         self.find_case_sensitive = case_sensitive;
-        self.recompute_find_matches();
-        if changed && !self.find_matches.is_empty() {
-            // Jump to nearest match at or after caret
-            let next_idx = self
-                .find_matches
-                .iter()
-                .position(|r| r.start >= self.caret)
-                .unwrap_or(0);
-            self.active_match = next_idx;
-            self.focus_active_match(window, cx);
-        } else {
-            cx.notify();
+        if changed {
+            self.recompute_find_matches(Some(window), cx);
         }
+        cx.notify();
+    }
+
+    pub(super) fn find_pending(&self) -> bool {
+        self.search_pending
+    }
+
+    pub(super) fn find_overflow(&self) -> bool {
+        self.find_matches.len() > MAX_FIND_RESULTS
     }
 
     pub(super) fn find_match_status(&self) -> (usize, usize) {
-        if self.find_matches.is_empty() {
+        if self.find_matches.is_empty() || self.find_overflow() {
             (0, 0)
         } else {
             (
@@ -655,7 +665,7 @@ impl CodeEditor {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        if self.find_matches.is_empty() {
+        if self.find_matches.is_empty() || self.find_overflow() {
             return;
         }
         let len = self.find_matches.len() as isize;
@@ -691,18 +701,20 @@ impl CodeEditor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.read_only || self.find_matches.is_empty() {
+        if self.read_only || self.find_matches.is_empty() || self.find_overflow() {
             return false;
         }
         let idx = self.active_match.min(self.find_matches.len() - 1);
         let range = self.find_matches[idx].clone();
         self.push_undo();
+        let previous = self.line_starts.len();
+        update_line_starts(&mut self.line_starts, range.clone(), replacement);
         self.text.replace_range(range.clone(), replacement);
         let new_pos = range.start + replacement.len();
         self.anchor = new_pos;
         self.caret = new_pos;
         self.marked = None;
-        self.rebuild_text_caches(true, cx);
+        self.finish_edit(previous, true, cx);
         if !self.find_matches.is_empty() {
             self.active_match = self
                 .find_matches
@@ -721,7 +733,7 @@ impl CodeEditor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> usize {
-        if self.read_only || self.find_matches.is_empty() {
+        if self.read_only || self.find_matches.is_empty() || self.find_overflow() {
             return 0;
         }
         let count = self.find_matches.len();
@@ -815,10 +827,19 @@ impl CodeEditor {
     }
 
     fn rebuild_text_caches(&mut self, debounce_highlight: bool, cx: &mut Context<Self>) {
-        let prev_line_count = self.line_starts.len();
+        let previous = self.line_starts.len();
+        self.line_starts = compute_line_starts(&self.text);
+        self.finish_edit(previous, debounce_highlight, cx);
+    }
+
+    fn finish_edit(
+        &mut self,
+        prev_line_count: usize,
+        debounce_highlight: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.text_version = self.text_version.wrapping_add(1);
         self.refresh_dirty();
-        self.line_starts = compute_line_starts(&self.text);
         if !self.highlights.is_empty() {
             let caret_line = self.line_index_at(self.caret.min(self.text.len()));
             if self.line_starts.len() != prev_line_count {
@@ -830,17 +851,96 @@ impl CodeEditor {
             }
         }
         self.wrap_cache = None;
-        self.recompute_find_matches();
+        self.recompute_find_matches(None, cx);
         let max_line = self.line_starts.len().saturating_sub(1);
         self.bookmarks.retain(|&idx| idx <= max_line);
         self.schedule_highlight(debounce_highlight, cx);
     }
 
-    fn recompute_find_matches(&mut self) {
-        self.find_matches = find_all_ranges(&self.text, &self.find_query, self.find_case_sensitive);
-        if self.find_matches.is_empty() || self.active_match >= self.find_matches.len() {
+    fn install_matches(
+        &mut self,
+        matches: Vec<Range<usize>>,
+        jump: Option<&Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.search_pending = false;
+        self.find_matches = matches;
+        if self.find_overflow() || self.active_match >= self.find_matches.len() {
             self.active_match = 0;
         }
+        if let Some(window) = jump
+            && !self.find_matches.is_empty()
+            && !self.find_overflow()
+        {
+            let next = self.find_matches.partition_point(|r| r.start < self.caret);
+            self.active_match = if next == self.find_matches.len() {
+                0
+            } else {
+                next
+            };
+            self.focus_active_match(window, cx);
+        } else {
+            cx.emit(EditorEvent::CursorMoved);
+            cx.notify();
+        }
+    }
+
+    fn recompute_find_matches(&mut self, jump: Option<&Window>, cx: &mut Context<Self>) {
+        self.find_task = None;
+        self.find_generation = self.find_generation.wrapping_add(1);
+        self.search_pending = false;
+        if self.find_query.is_empty() {
+            self.find_matches.clear();
+            self.active_match = 0;
+            return;
+        }
+        if self.text.len() <= INLINE_SEARCH_BYTES {
+            let matches = find_all_ranges(&self.text, &self.find_query, self.find_case_sensitive);
+            self.install_matches(matches, jump, cx);
+            return;
+        }
+        // A stale range must not be usable for Replace while a new search runs.
+        self.find_matches.clear();
+        self.search_pending = true;
+        let token = (self.text_version, self.find_generation);
+        let caret = (self.anchor, self.caret);
+        let window = jump.map(Window::window_handle);
+        self.find_task = Some(cx.spawn(async move |editor, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(45))
+                .await;
+            let Ok(Some((text, query, case))) = editor.read_with(cx, |ed, _| {
+                ((ed.text_version, ed.find_generation) == token).then(|| {
+                    (
+                        ed.text.clone(),
+                        ed.find_query.clone(),
+                        ed.find_case_sensitive,
+                    )
+                })
+            }) else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async move { find_all_ranges(&text, &query, case) })
+                .await;
+            if let Some(handle) = window {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = editor.update(cx, |ed, cx| {
+                        if (ed.text_version, ed.find_generation) == token {
+                            let jump = ((ed.anchor, ed.caret) == caret).then_some(&*window);
+                            ed.install_matches(result, jump, cx);
+                        }
+                    });
+                });
+            } else {
+                let _ = editor.update(cx, |ed, cx| {
+                    if (ed.text_version, ed.find_generation) == token {
+                        ed.install_matches(result, None, cx);
+                    }
+                });
+            }
+        }));
     }
 
     fn push_undo(&mut self) {
@@ -2217,13 +2317,15 @@ impl EntityInputHandler for CodeEditor {
         self.push_undo_maybe_coalesce(
             is_single_char_edit.then_some(target.start + normalized.len()),
         );
+        let previous = self.line_starts.len();
+        update_line_starts(&mut self.line_starts, target.clone(), &normalized);
         self.text.replace_range(target.clone(), &normalized);
         self.anchor = target.start + normalized.len();
         self.caret = self.anchor;
         self.marked = None;
         self.preferred_x = None;
         self.follow_caret = true;
-        self.rebuild_text_caches(true, cx);
+        self.finish_edit(previous, true, cx);
         self.emit_changed(window, cx);
     }
 
@@ -2246,6 +2348,8 @@ impl EntityInputHandler for CodeEditor {
             .or_else(|| self.marked.take())
             .unwrap_or_else(|| self.selection());
         let start_utf16 = self.text[..target.start].encode_utf16().count();
+        let previous = self.line_starts.len();
+        update_line_starts(&mut self.line_starts, target.clone(), text);
         self.text.replace_range(target.clone(), text);
         let end = target.start + text.len();
         self.marked = (!text.is_empty()).then_some(target.start..end);
@@ -2261,7 +2365,7 @@ impl EntityInputHandler for CodeEditor {
         self.anchor = bytes.start;
         self.caret = bytes.end;
         self.follow_caret = true;
-        self.rebuild_text_caches(true, cx);
+        self.finish_edit(previous, true, cx);
         window.notify_text_input_changed(&self.focus);
         cx.emit(EditorEvent::CursorMoved);
         cx.notify();
@@ -2823,6 +2927,26 @@ fn normalize_newlines(s: &str) -> String {
     }
 }
 
+fn update_line_starts(starts: &mut Vec<usize>, replaced: Range<usize>, inserted: &str) {
+    // Only newlines inside the replaced byte range change membership. A line
+    // starting at the insertion point still starts there, even for an IME edit.
+    let first = starts.partition_point(|&s| s <= replaced.start);
+    let tail = starts.partition_point(|&s| s <= replaced.end);
+    if replaced.len() != inserted.len() {
+        for pos in &mut starts[tail..] {
+            *pos = *pos - replaced.len() + inserted.len();
+        }
+    }
+    if first != tail || inserted.contains('\n') {
+        starts.splice(
+            first..tail,
+            inserted
+                .match_indices('\n')
+                .map(|(i, _)| replaced.start + i + 1),
+        );
+    }
+}
+
 fn compute_line_starts(text: &str) -> Vec<usize> {
     let mut starts = vec![0usize];
     for (idx, b) in text.bytes().enumerate() {
@@ -2933,59 +3057,38 @@ fn find_all_ranges(text: &str, query: &str, case_sensitive: bool) -> Vec<Range<u
     if query.is_empty() || text.is_empty() {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    if case_sensitive {
-        let mut offset = 0usize;
-        while offset < text.len() {
-            let Some(pos) = text[offset..].find(query) else {
-                break;
-            };
-            let start = offset + pos;
-            let end = start + query.len();
-            out.push(start..end);
-            offset = end;
-        }
-        return out;
-    }
-    // Case-insensitive search safe for UTF-8 (handles ASCII fast path & Unicode safely)
-    let lower_text = text.to_lowercase();
-    let lower_query = query.to_lowercase();
-    if lower_text.len() == text.len() {
-        let mut offset = 0usize;
-        while offset < lower_text.len() {
-            let Some(pos) = lower_text[offset..].find(&lower_query) else {
-                break;
-            };
-            let start = offset + pos;
-            let end = start + lower_query.len();
-            if text.is_char_boundary(start) && text.is_char_boundary(end) {
-                out.push(start..end);
-            }
-            offset = end;
-        }
+    let (haystack, needle) = if case_sensitive {
+        (
+            std::borrow::Cow::Borrowed(text),
+            std::borrow::Cow::Borrowed(query),
+        )
     } else {
-        // Fallback when Unicode lowercasing changes byte length
-        let q_chars: Vec<char> = lower_query.chars().collect();
-        let t_chars: Vec<(usize, char)> = text.char_indices().collect();
-        if q_chars.len() <= t_chars.len() {
-            let mut i = 0;
-            while i + q_chars.len() <= t_chars.len() {
-                let matched = (0..q_chars.len()).all(|j| {
-                    let mut lc = t_chars[i + j].1.to_lowercase();
-                    lc.next() == Some(q_chars[j]) && lc.next().is_none()
-                });
-                if matched {
-                    let start = t_chars[i].0;
-                    let end = if i + q_chars.len() < t_chars.len() {
-                        t_chars[i + q_chars.len()].0
-                    } else {
-                        text.len()
-                    };
-                    out.push(start..end);
-                    i += q_chars.len();
-                } else {
-                    i += 1;
-                }
+        (
+            std::borrow::Cow::Owned(text.to_lowercase()),
+            std::borrow::Cow::Owned(query.to_lowercase()),
+        )
+    };
+    let mut out = Vec::new();
+    let direct = case_sensitive || text.is_ascii();
+    // Advance through the original string once. Lowercasing may expand or
+    // shrink individual scalars, even when total byte counts happen to agree.
+    let (mut src, mut folded) = (0, 0);
+    let mut boundary = |offset: usize| {
+        if direct {
+            return Some(offset);
+        }
+        while folded < offset {
+            let ch = text.get(src..)?.chars().next()?;
+            src += ch.len_utf8();
+            folded += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        }
+        (folded == offset).then_some(src)
+    };
+    for (pos, _) in haystack.match_indices(needle.as_ref()) {
+        if let (Some(start), Some(end)) = (boundary(pos), boundary(pos + needle.len())) {
+            out.push(start..end);
+            if out.len() > MAX_FIND_RESULTS {
+                break;
             }
         }
     }
@@ -3094,6 +3197,44 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_line_offsets_handle_unicode_and_line_joins() {
+        let source = "α\n\n日本語\nlast";
+        for (from, _) in source
+            .char_indices()
+            .chain(std::iter::once((source.len(), ' ')))
+        {
+            for (to, _) in source
+                .char_indices()
+                .chain(std::iter::once((source.len(), ' ')))
+                .filter(|(end, _)| *end >= from)
+            {
+                for replacement in ["", "简体", "\n", "one\ntwo\n"] {
+                    let mut text = source.to_owned();
+                    let mut starts = compute_line_starts(source);
+                    update_line_starts(&mut starts, from..to, replacement);
+                    text.replace_range(from..to, replacement);
+                    assert_eq!(starts, compute_line_starts(&text));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn search_retains_original_offsets_and_bounds_dense_results() {
+        let text = "İ中文 soUrCe ΣΣ\nsource";
+        let ranges = find_all_ranges(text, "source", false);
+        assert_eq!(
+            ranges.iter().map(|r| &text[r.clone()]).collect::<Vec<_>>(),
+            ["soUrCe", "source"]
+        );
+        assert!(find_all_ranges("İ", "i", false).is_empty());
+        assert_eq!(
+            find_all_ranges(&"a".repeat(MAX_FIND_RESULTS + 10), "a", true).len(),
+            MAX_FIND_RESULTS + 1
+        );
+    }
 
     #[test]
     fn line_starts_find_and_block_indent_work_on_utf8() {

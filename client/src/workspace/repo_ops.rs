@@ -7,7 +7,9 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use super::{Event, Panel, Workspace, WorktreeId, daily::Effect};
+use super::{
+    Event, Panel, Workspace, WorktreeId, browse_cache::PatchKey, daily::Effect, runtime::LatestRead,
+};
 use crate::{
     branch_ops::{self, BranchSnapshot},
     conflict_ops::{self, ConflictStrategy, ThreeWayConflict},
@@ -334,8 +336,12 @@ pub struct FileInspectData {
     pub target: WorktreeTarget,
     pub path: PathBuf,
     pub revision: String,
-    pub commits: Vec<Commit>,
-    pub blame: Vec<BlameLine>,
+    pub commits: Arc<Vec<Commit>>,
+    pub blame: Arc<Vec<BlameLine>>,
+    pub history_pending: bool,
+    pub blame_pending: bool,
+    pub history_error: Option<String>,
+    pub blame_error: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -346,7 +352,7 @@ pub struct CompareRevisionsData {
     pub to_working_tree: bool,
     pub files: Vec<ChangedFile>,
     pub selected_file: Option<ChangedFile>,
-    pub diff: Option<String>,
+    pub diff: Option<Arc<str>>,
 }
 
 #[derive(Clone, Debug)]
@@ -377,6 +383,7 @@ pub struct RepoOpsState {
     pub remote_branches_loading: bool,
     pub worktrees: Option<(WorktreeTarget, Vec<LinkedWorktreeInfo>)>,
     pub worktrees_owner: Option<WorktreeId>,
+    pub worktrees_version: u64,
     pub worktree_metrics: BTreeMap<PathBuf, WorktreeMetrics>,
     pub worktrees_loading: bool,
     pub worktree_metrics_loading: bool,
@@ -404,12 +411,30 @@ pub struct RepoOpsState {
     worktrees_include_metrics: bool,
     admin_request: u64,
     inspect_request: u64,
+    inspections: super::browse_cache::Recent<(String, PathBuf), Arc<FileInspectData>, 3>,
+    inspect_read: LatestRead,
+    compare_read: LatestRead,
+    compare_patch: Option<PatchKey>,
     compare_request: u64,
     compare_diff_request: u64,
 }
 
 impl RepoOpsState {
-    /// Resets per-worktree operation state when switching repositories while preserving any
+    fn remember_inspect(&mut self) {
+        if let Some(data) = self.file_inspect.as_ref()
+            && !self.file_inspect_loading
+            && crate::git::is_oid(data.revision.as_bytes())
+            && data.history_error.is_none()
+            && data.blame_error.is_none()
+            && data.blame.len() <= 15_000
+            && data.commits.len() <= 512
+        {
+            self.inspections
+                .put((data.revision.clone(), data.path.clone()), data.clone());
+        }
+    }
+
+    /// Reset per-checkout state while preserving any running
     /// global `Clone` / `Init` / `AddLinkedWorktree` admin operation still running in flight.
     pub(super) fn reset_for_worktree_switch(&mut self) {
         let admin_busy = self.admin_busy;
@@ -429,6 +454,7 @@ impl RepoOpsState {
         let conflict_attention_seq = self.conflict_attention_seq;
         let worktrees = self.worktrees.take();
         let worktrees_owner = self.worktrees_owner;
+        let worktrees_version = self.worktrees_version;
         let worktree_metrics = std::mem::take(&mut self.worktree_metrics);
         let worktrees_loading = self.worktrees_loading;
         let worktree_metrics_loading = self.worktree_metrics_loading;
@@ -442,6 +468,7 @@ impl RepoOpsState {
         self.conflict_attention_seq = conflict_attention_seq;
         self.worktrees = worktrees;
         self.worktrees_owner = worktrees_owner;
+        self.worktrees_version = worktrees_version;
         self.worktree_metrics = worktree_metrics;
         self.worktrees_loading = worktrees_loading;
         self.worktree_metrics_loading = worktree_metrics_loading;
@@ -476,7 +503,8 @@ pub(super) enum RepoOpEvent {
         cloned_proxy_rule: Option<crate::proxy::RepoProxyRule>,
         result: Result<(PathBuf, String), String>,
     },
-    FileInspect(u64, Result<Box<FileInspectData>, String>),
+    FileHistory(u64, Result<Vec<Commit>, String>),
+    FileBlame(u64, Result<Vec<BlameLine>, String>),
     CompareRevisions(u64, Result<Box<CompareRevisionsData>, String>),
     CompareDiff(u64, ChangedFile, Result<String, String>),
 }
@@ -1722,30 +1750,54 @@ impl Workspace {
                 }
                 let request = self.next_id();
                 self.repo_ops.inspect_request = request;
+                self.repo_ops.inspect_read.cancel();
+                if crate::git::is_oid(revision.as_bytes())
+                    && let Some(cached) = self
+                        .repo_ops
+                        .inspections
+                        .get(&(revision.clone(), path.clone()))
+                    && cached.target == target
+                {
+                    self.repo_ops.file_inspect = Some(cached.clone());
+                    self.repo_ops.file_inspect_loading = false;
+                    return;
+                }
                 self.repo_ops.file_inspect_loading = true;
-                self.repo_ops.file_inspect = None;
-                self.runtime.detail.run(move || {
-                    let (history_res, blame_res) = std::thread::scope(|scope| {
-                        let root_ref = target.root.as_path();
-                        let rev_ref = revision.as_str();
-                        let path_ref = path.as_path();
-                        let blame_handle =
-                            scope.spawn(move || history::file_blame(root_ref, rev_ref, path_ref));
-                        let history_res = history::file_history_at(root_ref, rev_ref, path_ref);
-                        let blame_res = blame_handle.join().unwrap_or_else(|_| Ok(Vec::new()));
-                        (history_res, blame_res)
+                let current = self.repo_ops.inspect_read.start();
+                self.repo_ops.file_inspect = Some(Arc::new(FileInspectData {
+                    target: target.clone(),
+                    revision: revision.clone(),
+                    path: path.clone(),
+                    commits: Arc::default(),
+                    blame: Arc::default(),
+                    history_pending: true,
+                    blame_pending: true,
+                    history_error: None,
+                    blame_error: None,
+                }));
+                let sender = self.runtime.events_sender();
+                self.runtime.detail.execute(move || {
+                    if !current() {
+                        return;
+                    }
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            if current() {
+                                let result = history::file_blame(&target.root, &revision, &path);
+                                if current() {
+                                    let _ = sender.send_blocking(super::Update(event(
+                                        RepoOpEvent::FileBlame(request, result),
+                                    )));
+                                }
+                            }
+                        });
+                        let result = history::file_history_at(&target.root, &revision, &path);
+                        if current() {
+                            let _ = sender.send_blocking(super::Update(event(
+                                RepoOpEvent::FileHistory(request, result),
+                            )));
+                        }
                     });
-                    let result = history_res.map(|commits| {
-                        let blame = blame_res.unwrap_or_default();
-                        Box::new(FileInspectData {
-                            target,
-                            path,
-                            revision,
-                            commits,
-                            blame,
-                        })
-                    });
-                    event(RepoOpEvent::FileInspect(request, result))
                 });
             }
             RepoOpAction::LoadCompareRevisions {
@@ -1759,6 +1811,8 @@ impl Workspace {
                 let request = self.next_id();
                 self.repo_ops.compare_request = request;
                 // Invalidate any in-flight diff read belonging to the previous comparison context.
+                self.repo_ops.compare_read.cancel();
+                self.repo_ops.compare_patch = None;
                 self.repo_ops.compare_diff_request = self.next_id();
                 self.repo_ops.compare_diff_loading = false;
                 self.repo_ops.compare_loading = true;
@@ -1795,7 +1849,38 @@ impl Workspace {
                     full_context: false,
                     ignore_whitespace: self.diff_ignore_whitespace,
                 };
+                let key = PatchKey {
+                    target: target.clone(),
+                    revisions: vec![from_oid.clone(), to_oid.clone()],
+                    parent: None,
+                    file: file.clone(),
+                    options,
+                };
+                let current = self.repo_ops.compare_read.start();
+                self.repo_ops.compare_patch = None;
+                let Some(compare) = self.repo_ops.compare.as_mut().filter(|c| {
+                    c.target == target
+                        && !c.to_working_tree
+                        && c.from_oid == from_oid
+                        && c.to_oid == to_oid
+                }) else {
+                    self.repo_ops.compare_diff_loading = false;
+                    return;
+                };
+                if crate::git::is_oid(from_oid.as_bytes()) && crate::git::is_oid(to_oid.as_bytes())
+                {
+                    if let Some(diff) = self.browse.patches.get(&key) {
+                        compare.selected_file = Some(file);
+                        compare.diff = Some(diff);
+                        self.repo_ops.compare_diff_loading = false;
+                        return;
+                    }
+                    self.repo_ops.compare_patch = Some(key);
+                }
                 self.runtime.detail.run(move || {
+                    if !current() {
+                        return Event::Noop;
+                    }
                     let result = history::compare_file_diff_with_options(
                         &target.root,
                         &from_oid,
@@ -1813,6 +1898,8 @@ impl Workspace {
                 let request = self.next_id();
                 self.repo_ops.compare_request = request;
                 // Invalidate any in-flight diff read belonging to the previous comparison context.
+                self.repo_ops.compare_read.cancel();
+                self.repo_ops.compare_patch = None;
                 self.repo_ops.compare_diff_request = self.next_id();
                 self.repo_ops.compare_diff_loading = false;
                 self.repo_ops.compare_loading = true;
@@ -1848,7 +1935,18 @@ impl Workspace {
                     full_context: false,
                     ignore_whitespace: self.diff_ignore_whitespace,
                 };
+                self.repo_ops.compare_patch = None;
+                let current = self.repo_ops.compare_read.start();
+                if !self.repo_ops.compare.as_ref().is_some_and(|c| {
+                    c.target == target && c.to_working_tree && c.from_oid == from_oid
+                }) {
+                    self.repo_ops.compare_diff_loading = false;
+                    return;
+                }
                 self.runtime.detail.run(move || {
+                    if !current() {
+                        return Event::Noop;
+                    }
                     let result = history::compare_working_tree_file_diff_with_options(
                         &target.root,
                         &from_oid,
@@ -2156,9 +2254,15 @@ impl Workspace {
                                 self.bump_board_version();
                             }
                             self.repo_ops.worktrees_owner = Some(target.id);
-                            self.repo_ops.worktree_metrics.retain(|path, _| {
-                                list.iter().any(|w| &w.path == path && w.prunable.is_none())
-                            });
+                            self.repo_ops.worktrees_version = serial;
+                            let retained: std::collections::HashSet<_> = list
+                                .iter()
+                                .filter(|wt| wt.prunable.is_none())
+                                .map(|wt| wt.path.as_path())
+                                .collect();
+                            self.repo_ops
+                                .worktree_metrics
+                                .retain(|path, _| retained.contains(path.as_path()));
                             let active_lost = self
                                 .active_linked
                                 .as_ref()
@@ -2238,11 +2342,30 @@ impl Workspace {
                     Err(err) => self.daily_error(err),
                 }
             }
-            RepoOpEvent::FileInspect(serial, result) if serial == self.repo_ops.inspect_request => {
-                self.repo_ops.file_inspect_loading = false;
-                match result {
-                    Ok(data) => self.repo_ops.file_inspect = Some(Arc::from(data)),
-                    Err(err) => self.daily_error(err),
+            RepoOpEvent::FileHistory(serial, result) if serial == self.repo_ops.inspect_request => {
+                if let Some(data) = &mut self.repo_ops.file_inspect {
+                    let mut next = (**data).clone();
+                    next.history_pending = false;
+                    match result {
+                        Ok(rows) => next.commits = Arc::new(rows),
+                        Err(e) => next.history_error = Some(e),
+                    }
+                    self.repo_ops.file_inspect_loading = next.blame_pending;
+                    *data = Arc::new(next);
+                    self.repo_ops.remember_inspect();
+                }
+            }
+            RepoOpEvent::FileBlame(serial, result) if serial == self.repo_ops.inspect_request => {
+                if let Some(data) = &mut self.repo_ops.file_inspect {
+                    let mut next = (**data).clone();
+                    next.blame_pending = false;
+                    match result {
+                        Ok(rows) => next.blame = Arc::new(rows),
+                        Err(e) => next.blame_error = Some(e),
+                    }
+                    self.repo_ops.file_inspect_loading = next.history_pending;
+                    *data = Arc::new(next);
+                    self.repo_ops.remember_inspect();
                 }
             }
             RepoOpEvent::CompareRevisions(serial, result)
@@ -2260,8 +2383,17 @@ impl Workspace {
                 self.repo_ops.compare_diff_loading = false;
                 if let Some(compare) = &mut self.repo_ops.compare {
                     compare.selected_file = Some(file);
-                    compare.diff =
-                        Some(result.unwrap_or_else(|e| tr_format!(CommonFailedReadDiff, e)));
+                    let key = self.repo_ops.compare_patch.take();
+                    compare.diff = Some(match result {
+                        Ok(text) => {
+                            let diff: Arc<str> = text.into();
+                            if let Some(key) = key {
+                                self.browse.patches.put(key, &diff);
+                            }
+                            diff
+                        }
+                        Err(e) => tr_format!(CommonFailedReadDiff, e).into(),
+                    });
                 }
             }
             _ => {}

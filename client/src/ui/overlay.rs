@@ -841,6 +841,61 @@ impl DesktopView {
         size(px(width), px(height))
     }
 
+    // Probe once per menu, never while measuring or drawing it. The cells
+    // belong to that particular menu instance, even in a native popup.
+    fn check_menu_paths(&self, kind: &MenuKind, cx: &mut Context<Self>) {
+        let Some(target) = self.active_worktree().cloned() else {
+            return;
+        };
+        let (path, prior, file, dir) = match kind {
+            MenuKind::CommitChangedFile(item) => (
+                target.root.join(&item.file.path),
+                item.file
+                    .previous_path
+                    .as_ref()
+                    .map(|p| target.root.join(p)),
+                Some(Rc::downgrade(&item.local)),
+                None,
+            ),
+            MenuKind::CommitChangedDir(item) => (
+                target.root.join(&item.dir_path),
+                None,
+                None,
+                Some(Rc::downgrade(&item.exists)),
+            ),
+            _ => return,
+        };
+        let job = cx.background_executor().spawn(async move {
+            if prior.is_none() {
+                (path.is_file(), false, path.is_dir())
+            } else {
+                (path.is_file(), prior.is_some_and(|p| p.is_file()), false)
+            }
+        });
+        cx.spawn(async move |view, cx| {
+            let (exists, old, folder) = job.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.active_worktree() != Some(&target) {
+                    return;
+                }
+                if let Some(cell) = file.and_then(|v| v.upgrade()) {
+                    cell.set((exists, old));
+                } else if let Some(cell) = dir.and_then(|v| v.upgrade()) {
+                    cell.set(folder);
+                } else {
+                    return;
+                }
+                if view.popup_menu_visible
+                    && let Some(handle) = view.popup_menu
+                {
+                    let _ = handle.update(cx, |_, _, cx| cx.notify());
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn open_menu(
         &mut self,
         kind: MenuKind,
@@ -856,6 +911,7 @@ impl DesktopView {
             cx.notify();
         }
 
+        self.check_menu_paths(&kind, cx);
         let menu_size = self.measure_menu_size(&kind, cx);
         let parent_bounds = window.bounds();
         let viewport = window.viewport_size();

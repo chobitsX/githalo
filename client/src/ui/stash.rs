@@ -26,10 +26,16 @@ use super::{Confirm, DesktopView, FullscreenDiffSource, StashSubTab, TextField, 
 pub(super) struct StashUi {
     worktree: Option<WorktreeTarget>,
     selected: Option<StashEntry>,
+    files: Arc<Vec<StashFile>>,
+    file: Option<StashFile>,
+    holding: bool,
+    hold_timer: Option<gpui::Task<()>>,
+    hold_expired: bool,
     entries_scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     patch: Option<(Arc<str>, Rc<ParsedPatch>)>,
+    patch_loader: super::history::PatchLoader,
     diff_block_idx: usize,
 }
 
@@ -80,21 +86,43 @@ impl StashReview {
 }
 
 impl DesktopView {
-    pub(super) fn rebuild_stash_patch_for_tab_size(&mut self, cx: &mut Context<Self>) {
-        if let Some((diff, _)) = self.stash_ui.patch.take() {
-            let (patch, job) = ParsedPatch::new_async(&diff);
-            let patch = Rc::new(patch);
-            self.schedule_patch_highlight(&patch, job, cx);
-            self.stash_ui.patch = Some((diff, patch));
-        }
-    }
-
     pub(super) fn sync_stash_view(&mut self, cx: &mut Context<Self>) {
-        let worktree = self.active_worktree();
-        if self.stash_ui.worktree.as_ref() != worktree {
-            self.stash_ui.worktree = worktree.cloned();
+        let worktree = self.active_worktree().cloned();
+        let switched = self.stash_ui.worktree != worktree;
+        if switched {
+            self.stash_ui.worktree = worktree;
             self.stash_ui.entries_scroll = UniformListScrollHandle::new();
         }
+        let state = &self.workspace.stashes;
+        let waiting = !switched
+            && self.workspace.panel == Panel::Stash
+            && self.fullscreen_diff.is_none()
+            && self.stash_ui.patch.is_some()
+            && self.stash_ui.selected.is_some()
+            && state.error.is_none()
+            && (state.files_loading || (state.diff_loading && state.diff.is_none()));
+        if !waiting {
+            self.stash_ui.hold_timer = None;
+            self.stash_ui.hold_expired = false;
+        }
+        self.stash_ui.holding = waiting && !self.stash_ui.hold_expired;
+        if self.stash_ui.holding {
+            if self.stash_ui.hold_timer.is_none() {
+                self.stash_ui.hold_timer = Some(cx.spawn(async move |view, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(160))
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        view.stash_ui.hold_expired = true;
+                        view.sync_stash_view(cx);
+                        cx.notify();
+                    });
+                }));
+            }
+            return;
+        }
+        self.stash_ui.files = state.files.clone();
+        self.stash_ui.file = state.selected_file.clone();
         let selected = self.workspace.stashes.selected.as_ref();
         if self.stash_ui.selected.as_ref() != selected {
             self.stash_ui.selected = selected.cloned();
@@ -103,27 +131,32 @@ impl DesktopView {
 
         let diff = self.workspace.stashes.diff.as_ref();
         let current_tab = githalo::code_style::tab_size();
+        if diff.is_none() {
+            self.stash_ui.patch_loader.cancel();
+        }
         match (diff, self.stash_ui.patch.as_ref()) {
-            (Some(diff), Some((previous, patch)))
-                if Arc::ptr_eq(diff, previous) && patch.tab_size == current_tab => {}
-            (Some(diff), Some((previous, _))) if Arc::ptr_eq(diff, previous) => {
-                let (patch, job) = ParsedPatch::new_async(diff);
-                let patch = Rc::new(patch);
-                self.schedule_patch_highlight(&patch, job, cx);
-                self.stash_ui.patch = Some((diff.clone(), patch));
-            }
+            (Some(text), Some((previous, patch)))
+                if Arc::ptr_eq(text, previous) && patch.tab_size == current_tab => {}
             (None, None) => {}
-            (diff, _) => {
-                self.stash_ui.diff_scroll = UniformListScrollHandle::new();
-                self.stash_ui.diff_block_idx = 0;
-                if let Some(diff) = diff {
-                    let (patch, job) = ParsedPatch::new_async(diff);
+            (text, old) => {
+                if !matches!((text,old),(Some(new),Some((prev,_))) if Arc::ptr_eq(new,prev)) {
+                    self.stash_ui.diff_scroll = UniformListScrollHandle::new();
+                    self.stash_ui.diff_block_idx = 0;
+                }
+                self.stash_ui.patch = text.cloned().and_then(|text| {
+                    let data = self.stash_ui.patch_loader.prepare(
+                        self.workspace.stashes.preview_request(),
+                        &text,
+                        |x| x,
+                        None,
+                        DesktopView::sync_stash_view,
+                        cx,
+                    )?;
+                    let (patch, job) = data.finish();
                     let patch = Rc::new(patch);
                     self.schedule_patch_highlight(&patch, job, cx);
-                    self.stash_ui.patch = Some((diff.clone(), patch));
-                } else {
-                    self.stash_ui.patch = None;
-                }
+                    Some((text.clone(), patch))
+                });
             }
         }
         self.apply_pending_fullscreen_scroll(FullscreenDiffSource::Stash);
@@ -505,7 +538,7 @@ impl DesktopView {
 
     pub(super) fn stash_patch(&self, available: Pixels, cx: &mut Context<Self>) -> Div {
         let state = &self.workspace.stashes;
-        let Some(entry) = state.selected.as_ref() else {
+        let Some(entry) = self.stash_ui.selected.as_ref() else {
             return if state.loading {
                 workspace_empty(Icon::Refresh, tr!(STASH_PANEL_LOADING_STASHES), "")
             } else if let Some(err) = &state.error {
@@ -548,36 +581,38 @@ impl DesktopView {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join("  ·  ");
-        let writable = self.stash_can_write();
-        let part_and_path = state.selected_file.as_ref().map(|file| {
+        let writable = self.stash_can_write() && !self.stash_ui.holding;
+        let part_and_path = self.stash_ui.file.as_ref().map(|file| {
             let part = part_label(&file.part);
             let path = stash_path(&file.change);
             (part, path)
         });
-        let files = if state.files_loading && state.files.is_empty() {
+        let files = if state.files_loading && self.stash_ui.files.is_empty() {
             empty(tr!(COMMON_LOADING_CHANGED_FILES_ACTION)).into_any_element()
-        } else if state.files.is_empty() {
+        } else if self.stash_ui.files.is_empty() {
             empty(tr!(STASH_PANEL_NO_CHANGED_FILES)).into_any_element()
         } else {
             self.stash_files(entry, cx)
         };
-        let diff = if state.diff_loading && self.stash_ui.patch.is_none() {
+        let diff = if (state.diff_loading || self.stash_ui.patch_loader.pending())
+            && self.stash_ui.patch.is_none()
+        {
             empty(tr!(STASH_PANEL_LOADING_STASH_DIFF_ACTION)).into_any_element()
         } else if let Some((_, patch)) = &self.stash_ui.patch
             && !patch.lines.is_empty()
         {
             self.stash_diff_list(patch.clone(), cx)
-        } else if state.diff_loading {
+        } else if state.diff_loading || self.stash_ui.patch_loader.pending() {
             empty(tr!(STASH_PANEL_LOADING_STASH_DIFF_ACTION)).into_any_element()
-        } else if state.selected_file.is_some() && self.diff_ignore_whitespace {
+        } else if self.stash_ui.file.is_some() && self.diff_ignore_whitespace {
             self.diff_ignored_whitespace_empty("stash-diff-ws-empty", cx)
-        } else if state.selected_file.is_some() {
+        } else if self.stash_ui.file.is_some() {
             empty(tr!(STASH_PANEL_NO_DISPLAYABLE_TEXT_DIFF)).into_any_element()
         } else {
             empty(tr!(STASH_PANEL_SELECT_FILE_VIEW_ITS_DIFF)).into_any_element()
         };
         let compact = available < px(520. * self.ui_scale as f32 / 100.);
-        let height = (state.files.len().clamp(1, 4) as f32 * 29.) + 8.;
+        let height = (self.stash_ui.files.len().clamp(1, 4) as f32 * 29.) + 8.;
         div()
             .flex()
             .flex_col()
@@ -607,6 +642,9 @@ impl DesktopView {
                         )
                         .on_click(cx.listener(
                             |v, e: &gpui::ClickEvent, w, cx| {
+                                if v.stash_ui.holding {
+                                    return;
+                                }
                                 v.open_menu(MenuKind::StashActions, e.position(), w, cx)
                             },
                         )),
@@ -615,7 +653,7 @@ impl DesktopView {
             .child(stash_pane_heading().child(format!(
                 "{}  ·  {}",
                 tr!(COMMON_CHANGED_FILES),
-                state.files.len()
+                self.stash_ui.files.len()
             )))
             .child(
                 div()
@@ -656,7 +694,7 @@ impl DesktopView {
                             tr!(COMMON_FULLSCREEN_FULL_FILE_DIFF),
                         )
                         .size(px(23.))
-                        .when(state.selected_file.is_some(), |btn| {
+                        .when(self.stash_ui.file.is_some(), |btn| {
                             btn.on_click(cx.listener(|view, _, window, cx| {
                                 view.enter_fullscreen_diff(
                                     FullscreenDiffSource::Stash,
@@ -683,6 +721,10 @@ impl DesktopView {
                 .into_any_element()
             } else {
                 diff
+            })
+            .relative()
+            .when(self.stash_ui.holding, |d| {
+                d.child(div().absolute().inset_0().occlude())
             })
     }
 
@@ -879,13 +921,15 @@ impl DesktopView {
                     .on_click(cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx))),
             )
             .into_any_element()
-        } else if state.diff_loading && self.stash_ui.patch.is_none() {
+        } else if (state.diff_loading || self.stash_ui.patch_loader.pending())
+            && self.stash_ui.patch.is_none()
+        {
             empty(tr!(STASH_PANEL_LOADING_STASH_DIFF_ACTION)).into_any_element()
         } else if let Some((_, patch)) = &self.stash_ui.patch
             && !patch.lines.is_empty()
         {
             self.stash_diff_list(patch.clone(), cx)
-        } else if state.diff_loading {
+        } else if state.diff_loading || self.stash_ui.patch_loader.pending() {
             empty(tr!(STASH_PANEL_LOADING_STASH_DIFF_ACTION)).into_any_element()
         } else if self.diff_ignore_whitespace && state.selected_file.is_some() {
             self.diff_ignored_whitespace_empty("fs-stash-diff-ws-empty", cx)
@@ -949,11 +993,11 @@ impl DesktopView {
             .child(
                 uniform_list(
                     "stash-files",
-                    self.workspace.stashes.files.len(),
+                    self.stash_ui.files.len(),
                     cx.processor(move |view, range: Range<usize>, _, cx| {
                         range
                             .filter_map(|index| {
-                                let file = view.workspace.stashes.files.get(index)?;
+                                let file = view.stash_ui.files.get(index)?;
                                 Some(view.stash_file_row(&entry, file, index, cx))
                             })
                             .collect::<Vec<_>>()
@@ -977,7 +1021,7 @@ impl DesktopView {
     ) -> AnyElement {
         let path = stash_path(&file.change);
         let part = part_label(&file.part);
-        let selected = self.workspace.stashes.selected_file.as_ref() == Some(file);
+        let selected = self.stash_ui.file.as_ref() == Some(file);
         let entry = entry.clone();
         let file = file.clone();
         div()
@@ -1018,6 +1062,9 @@ impl DesktopView {
                     .child(part),
             )
             .on_click(cx.listener(move |view, _, _, cx| {
+                if view.stash_ui.holding {
+                    return;
+                }
                 view.dispatch_stash(
                     StashAction::SelectFile {
                         entry: entry.clone(),
@@ -1056,7 +1103,7 @@ impl DesktopView {
             tr!(STASH_PANEL_STASHED),
             None,
             on_expand_omitted,
-            Some(self.diff_selection_host(cx)),
+            (!self.stash_ui.holding).then(|| self.diff_selection_host(cx)),
         )
     }
 

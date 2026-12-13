@@ -411,6 +411,7 @@ fn select_visible_nested_children<'a>(
 
 #[derive(Clone)]
 struct DraggedRepo {
+    verified_dir: bool,
     id: WorktreeId,
     from: Option<GroupId>,
     nested_parent: Option<WorktreeId>,
@@ -418,8 +419,8 @@ struct DraggedRepo {
     path: PathBuf,
 }
 
-fn outbound_repo_drag_payload(path: &Path) -> Option<ExternalDragPayload> {
-    if !path.is_dir() {
+fn outbound_repo_drag_payload(path: &Path, verified_dir: bool) -> Option<ExternalDragPayload> {
+    if !verified_dir {
         return None;
     }
     Some(ExternalDragPayload::Files(FileDragPaths::new([(
@@ -3262,11 +3263,16 @@ impl DesktopView {
                     nested_parent,
                     name: drag_name,
                     path: drag_path,
+                    verified_dir: repo.has_status()
+                        && !matches!(
+                            repo.comparison_issue(),
+                            Some(ComparisonIssue::Unavailable | ComparisonIssue::ReadFailed)
+                        ),
                 },
                 |dragged, _, _, cx| cx.new(|_| DragRepoBadge(dragged.name.clone())),
             )
             .external_drag_payload(|dragged: &DraggedRepo, _, _| {
-                outbound_repo_drag_payload(&dragged.path)
+                outbound_repo_drag_payload(&dragged.path, dragged.verified_dir)
             })
             .when(selected, |row| {
                 row.bg(rgb(theme().active)).child(selection_bar())
@@ -4540,11 +4546,12 @@ mod tests {
         std::fs::write(&file, "hello").expect("write file");
         let missing = dir.path().join("missing-repo");
 
-        let payload = outbound_repo_drag_payload(dir.path()).expect("existing dir payload");
+        let payload = outbound_repo_drag_payload(dir.path(), dir.path().is_dir())
+            .expect("existing dir payload");
         let ExternalDragPayload::Files(paths) = payload;
         assert_eq!(paths.entries(), &[(dir.path().to_path_buf(), true)]);
-        assert!(outbound_repo_drag_payload(&file).is_none());
-        assert!(outbound_repo_drag_payload(&missing).is_none());
+        assert!(outbound_repo_drag_payload(&file, file.is_dir()).is_none());
+        assert!(outbound_repo_drag_payload(&missing, missing.is_dir()).is_none());
     }
 
     #[test]

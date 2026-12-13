@@ -28,7 +28,18 @@ use super::overlay::{
 };
 use super::{Confirm, DesktopView, TextField, abbreviate_home_path, text_field};
 
+#[derive(Default)]
+struct WorktreeRows {
+    version: u64,
+    query: String,
+    locale: Option<githalo::i18n::Locale>,
+    main: String,
+    linked: usize,
+    prunable: usize,
+    visible: std::rc::Rc<Vec<usize>>,
+}
 pub(super) struct WorktreesUi {
+    rows: std::cell::RefCell<WorktreeRows>,
     owner_id: Option<WorktreeId>,
     scroll: UniformListScrollHandle,
     filter_input: Entity<TextField>,
@@ -47,6 +58,7 @@ impl WorktreesUi {
         .detach();
         Self {
             owner_id: None,
+            rows: Default::default(),
             scroll: UniformListScrollHandle::new(),
             filter_input,
         }
@@ -107,17 +119,7 @@ impl DesktopView {
             .filter(|(t, _)| t.id == owner.id)
             .map(|(_, list)| list.as_slice());
 
-        let main_branch_label = worktrees
-            .and_then(|list| list.iter().find(|w| w.is_main))
-            .map(worktree_display_branch)
-            .unwrap_or_else(|| tr!(WORKTREE_MAIN).to_owned());
-
-        let total_count = worktrees.map_or(0, |list| list.len());
-        let linked_count = worktrees.map_or(0, |list| list.iter().filter(|w| !w.is_main).count());
-        let prunable_count = worktrees.map_or(0, |list| {
-            list.iter().filter(|w| w.prunable.is_some()).count()
-        });
-
+        let total_count = worktrees.map_or(0, <[LinkedWorktreeInfo]>::len);
         let raw_query = self
             .worktrees_ui
             .filter_input
@@ -126,42 +128,67 @@ impl DesktopView {
             .trim()
             .to_owned();
         let show_filter = total_count >= 5 || !raw_query.is_empty();
-        let tokens: Vec<String> = raw_query
-            .split_whitespace()
-            .map(str::to_lowercase)
-            .collect();
-
-        let filtered: Vec<LinkedWorktreeInfo> = worktrees
-            .unwrap_or(&[])
-            .iter()
-            .filter(|wt| {
-                if tokens.is_empty() {
-                    return true;
+        let version = state.worktrees_version;
+        let locale = Some(githalo::i18n::current_locale());
+        let mut rows = self.worktrees_ui.rows.borrow_mut();
+        if rows.version != version || rows.query != raw_query || rows.locale != locale {
+            let tokens: Vec<_> = raw_query
+                .split_whitespace()
+                .map(str::to_lowercase)
+                .collect();
+            let list = worktrees.unwrap_or_default();
+            let mut visible = Vec::with_capacity(list.len());
+            for (i, wt) in list.iter().enumerate() {
+                if !tokens.is_empty() {
+                    let branch = worktree_display_branch(wt).to_lowercase();
+                    let path = wt.path.to_string_lossy().to_lowercase();
+                    if !tokens
+                        .iter()
+                        .all(|t| branch.contains(t) || path.contains(t))
+                    {
+                        continue;
+                    }
                 }
-                let branch = worktree_display_branch(wt).to_lowercase();
-                let path_text = wt.path.to_string_lossy().to_lowercase();
-                tokens
+                visible.push(i);
+            }
+            *rows = WorktreeRows {
+                version,
+                query: raw_query.clone(),
+                locale,
+                main: list
                     .iter()
-                    .all(|tok| branch.contains(tok) || path_text.contains(tok))
-            })
-            .cloned()
-            .collect();
+                    .find(|w| w.is_main)
+                    .map(worktree_display_branch)
+                    .unwrap_or_else(|| tr!(WORKTREE_MAIN).to_owned()),
+                linked: list.iter().filter(|w| !w.is_main).count(),
+                prunable: list.iter().filter(|w| w.prunable.is_some()).count(),
+                visible: std::rc::Rc::new(visible),
+            };
+        }
+        let (linked_count, prunable_count) = (rows.linked, rows.prunable);
+        let main_branch_label = rows.main.clone();
+        let filtered = rows.visible.clone();
+        drop(rows);
 
         let list_view: AnyElement = match worktrees {
             Some(_) if !filtered.is_empty() => {
                 let items = filtered;
                 let count = items.len();
-                let metrics = state.worktree_metrics.clone();
+
                 let active_path = active_root.clone();
                 let main_branch = main_branch_label.clone();
                 let list_h = gpui::uniform_list(
                     "worktrees-panel-list",
                     count,
-                    cx.processor(move |_view, range: std::ops::Range<usize>, _, cx| {
+                    cx.processor(move |view, range: std::ops::Range<usize>, _, cx| {
+                        let state = &view.workspace.repo_ops;
+                        if state.worktrees_version != version {
+                            return Vec::new();
+                        }
                         range
                             .filter_map(|idx| {
-                                let wt = items.get(idx)?;
-                                let wt_metrics = metrics.get(&wt.path);
+                                let wt = state.worktrees.as_ref()?.1.get(*items.get(idx)?)?;
+                                let wt_metrics = state.worktree_metrics.get(&wt.path);
                                 Some(render_worktree_row(
                                     idx,
                                     wt,
@@ -187,7 +214,7 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .child(list_h)
-                    .when(linked_count == 0 && tokens.is_empty(), |col| {
+                    .when(linked_count == 0 && raw_query.is_empty(), |col| {
                         col.child(
                             div()
                                 .mx(px(8.))
@@ -207,7 +234,7 @@ impl DesktopView {
                     })
                     .into_any_element()
             }
-            Some(_) if !tokens.is_empty() => {
+            Some(_) if !raw_query.is_empty() => {
                 empty(tr!(WORKTREE_NO_MATCHING_WORKTREES)).into_any_element()
             }
             Some(_) => empty(tr!(WORKTREE_NO_WORKTREES_FOUND)).into_any_element(),
@@ -893,6 +920,23 @@ impl DesktopView {
         });
         cx.spawn(async move |view, cx| {
             let result = prompt.await;
+            let picked_path = result
+                .as_ref()
+                .ok()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|p| p.as_ref())
+                .and_then(|paths| paths.first())
+                .cloned();
+            let nonempty = cx
+                .background_executor()
+                .spawn(async move {
+                    picked_path.is_some_and(|p| {
+                        std::fs::read_dir(p)
+                            .ok()
+                            .is_some_and(|mut it| it.next().is_some())
+                    })
+                })
+                .await;
             let _ = view.update(cx, |view, cx| {
                 view.path_prompt_open = false;
                 view.suppress_activation_reload(Duration::from_millis(1500));
@@ -902,11 +946,7 @@ impl DesktopView {
                 {
                     let branch = form.new_branch_input.read(cx).text().trim().to_owned();
                     let start = form.start_ref_input.read(cx).text().trim().to_owned();
-                    let final_path = if picked.is_dir()
-                        && std::fs::read_dir(&picked)
-                            .ok()
-                            .is_some_and(|mut it| it.next().is_some())
-                    {
+                    let final_path = if nonempty {
                         let suffix_src = if !branch.is_empty() {
                             branch
                         } else if !start.is_empty() && start != "HEAD" {
@@ -1218,7 +1258,7 @@ impl DesktopView {
         if !self.daily_can_write() || self.workspace.repo_ops.admin_busy {
             return;
         }
-        let canonical = wt_path.canonicalize().unwrap_or_else(|_| wt_path.clone());
+        let canonical = wt_path;
         let switching = self.active_worktree().is_none_or(|t| t.root != canonical);
         if switching && self.file_viewer_ui.has_dirty_editors(cx) {
             self.open_confirmation(
@@ -1243,7 +1283,7 @@ impl DesktopView {
         let Some(owner) = self.workspace.owner_target() else {
             return;
         };
-        let canonical = wt_path.canonicalize().unwrap_or(wt_path);
+        let canonical = wt_path;
         if self.active_worktree().is_none_or(|t| t.root != canonical) {
             self.force_select_linked_worktree(Some(canonical.clone()), false, window, cx);
         }

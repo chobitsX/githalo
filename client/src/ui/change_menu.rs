@@ -52,6 +52,7 @@ fn empty_diff_tooltip(_kind: DiffBlockKind) -> String {
 /// Target metadata when right-clicking a changed file row inside Commit Details.
 #[derive(Clone, Debug)]
 pub(super) struct CommitChangeFileTarget {
+    pub(super) local: Rc<std::cell::Cell<(bool, bool)>>,
     pub(super) oids: Vec<String>,
     pub(super) file: ChangedFile,
     pub(super) parent_oid: Option<String>,
@@ -61,6 +62,7 @@ pub(super) struct CommitChangeFileTarget {
 /// Target metadata when right-clicking a directory row inside Commit Details.
 #[derive(Clone, Debug)]
 pub(super) struct CommitChangeDirTarget {
+    pub(super) exists: Rc<std::cell::Cell<bool>>,
     pub(super) oids: Vec<String>,
     pub(super) dir_path: PathBuf,
     pub(super) files: Vec<ChangedFile>,
@@ -101,7 +103,7 @@ pub(super) enum CustomMainTabKind {
         error: Option<String>,
         empty_notice: Option<String>,
         ignored_ws_empty: bool,
-        raw_diff: Option<String>,
+        raw_diff: Option<std::sync::Arc<str>>,
         diff_applicable: bool,
         local_file_exists: bool,
         full_context: bool,
@@ -443,11 +445,7 @@ impl DesktopView {
             .flatten();
         let is_merge = commit_obj.is_some_and(|c| c.parents.len() > 1);
         let is_deleted_in_commit = file.status.starts_with('D');
-        let local_path_exists = target.root.join(&file.path).is_file();
-        let fallback_local_exists = file
-            .previous_path
-            .as_ref()
-            .is_some_and(|p| target.root.join(p).is_file());
+        let (local_path_exists, fallback_local_exists) = item.local.get();
         let has_local_file = local_path_exists || fallback_local_exists;
         let edit_local_path = if local_path_exists {
             Some(file.path.clone())
@@ -1139,7 +1137,7 @@ impl DesktopView {
 
         {
             let abs = target.root.join(&dir_target.dir_path);
-            let exists = abs.exists();
+            let exists = dir_target.exists.get();
             items.push(ctx_item(
                 "chg-dir-reveal",
                 if cfg!(target_os = "macos") {
@@ -1445,13 +1443,21 @@ impl DesktopView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    if let Some(p_oid) = parent_oid.as_deref()
+                    let text = if let Some(p_oid) = parent_oid.as_deref()
                         && let Some(oid) = oids.first()
                     {
                         history::file_diff_to_parent_with_options(&root, p_oid, oid, &file, options)
                     } else {
                         history::file_diff_for_commits_with_options(&root, &oids, &file, options)
-                    }
+                    }?;
+                    let patch = (!text.trim().is_empty()).then(|| {
+                        super::history::PatchData::parse(
+                            &text,
+                            Some(&file.path),
+                            githalo::code_style::tab_size(),
+                        )
+                    });
+                    Ok::<_, String>((text, patch))
                 })
                 .await;
 
@@ -1460,7 +1466,6 @@ impl DesktopView {
                 let mut matched_request = false;
                 if let Some(tab) = view.custom_tabs.find_mut(tab_id)
                     && let CustomMainTabKind::Diff {
-                        path,
                         loading,
                         error,
                         empty_notice,
@@ -1477,21 +1482,20 @@ impl DesktopView {
                     *loading = false;
                     *diff_block_idx = 0;
                     match result {
-                        Ok(diff_text) if diff_text.trim().is_empty() => {
+                        Ok((_, None)) => {
                             *error = None;
                             *raw_diff = None;
                             *patch = None;
                             *ignored_ws_empty = ignore_whitespace;
                             *empty_notice = Some(tr!(COMMON_NO_TEXT_DIFF_FILE).to_owned());
                         }
-                        Ok(diff_text) => {
-                            let (parsed, job) =
-                                ParsedPatch::for_path_async(&diff_text, Some(path.as_path()));
+                        Ok((diff_text, Some(data))) => {
+                            let (parsed, job) = data.finish();
                             let rc = Rc::new(parsed);
                             *error = None;
                             *empty_notice = None;
                             *ignored_ws_empty = false;
-                            *raw_diff = Some(diff_text);
+                            *raw_diff = Some(diff_text.into());
                             *patch = Some(rc.clone());
                             highlight_job = Some((rc, job));
                         }
@@ -1638,14 +1642,24 @@ impl DesktopView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    history::diff_commit_file_with_local_with_options(
+                    let cmp = history::diff_commit_file_with_local_with_options(
                         &root,
                         &oids,
                         &file,
                         use_before,
                         parent_oid.as_deref(),
                         options,
-                    )
+                    )?;
+                    let data = (!cmp.diff.trim().is_empty()).then(|| {
+                        super::history::PatchData::parse(
+                            &cmp.diff,
+                            Some(&file.path),
+                            githalo::code_style::tab_size(),
+                        )
+                    });
+                    let applicable =
+                        !ignore_whitespace && diff_apply::is_diff_applicable(&cmp.diff);
+                    Ok::<_, String>((cmp, data, applicable))
                 })
                 .await;
 
@@ -1654,7 +1668,6 @@ impl DesktopView {
                 let mut matched_request = false;
                 if let Some(tab) = view.custom_tabs.find_mut(tab_id)
                     && let CustomMainTabKind::Diff {
-                        path,
                         left_label,
                         right_label,
                         loading,
@@ -1678,7 +1691,7 @@ impl DesktopView {
                     *applying_block = false;
                     *diff_block_idx = 0;
                     match result {
-                        Ok(cmp) => {
+                        Ok((cmp, data, applicable)) => {
                             *left_label = cmp.left_label;
                             *right_label = cmp.right_label;
                             *local_file_exists = cmp.right_exists;
@@ -1701,7 +1714,7 @@ impl DesktopView {
                                     tr!(CHANGE_FILE_DOES_NOT_EXIST_EITHER_SELECTED_REVISION)
                                         .to_owned(),
                                 );
-                            } else if cmp.diff.trim().is_empty() {
+                            } else if data.is_none() {
                                 *error = None;
                                 *raw_diff = None;
                                 *diff_applicable = false;
@@ -1711,17 +1724,14 @@ impl DesktopView {
                                     tr!(CHANGE_CONTENTS_ARE_IDENTICAL_LOCAL_WORKING_TREE_FILE)
                                         .to_owned(),
                                 );
-                            } else {
-                                let applicable =
-                                    !ignore_whitespace && diff_apply::is_diff_applicable(&cmp.diff);
-                                let (parsed, job) =
-                                    ParsedPatch::for_path_async(&cmp.diff, Some(path.as_path()));
+                            } else if let Some(data) = data {
+                                let (parsed, job) = data.finish();
                                 let rc = Rc::new(parsed);
                                 *error = None;
                                 *empty_notice = None;
                                 *ignored_ws_empty = false;
                                 *diff_applicable = applicable;
-                                *raw_diff = Some(cmp.diff);
+                                *raw_diff = Some(cmp.diff.into());
                                 *patch = Some(rc.clone());
                                 highlight_job = Some((rc, job));
                             }
@@ -1802,23 +1812,49 @@ impl DesktopView {
     }
 
     pub(super) fn rebuild_custom_diff_patches_for_tab_size(&mut self, cx: &mut Context<Self>) {
-        let mut jobs = Vec::new();
-        for tab in &mut self.custom_tabs.tabs {
-            if let CustomMainTabKind::Diff {
+        let tab_size = githalo::code_style::tab_size();
+        for tab in &self.custom_tabs.tabs {
+            let CustomMainTabKind::Diff {
                 path,
-                raw_diff: Some(raw),
-                patch,
+                raw_diff: Some(text),
+                request_seq,
                 ..
-            } = &mut tab.kind
-            {
-                let (parsed, job) = ParsedPatch::for_path_async(raw, Some(path.as_path()));
-                let rc = Rc::new(parsed);
-                *patch = Some(rc.clone());
-                jobs.push((rc, job));
-            }
-        }
-        for (rc, job) in jobs {
-            self.schedule_patch_highlight(&rc, job, cx);
+            } = &tab.kind
+            else {
+                continue;
+            };
+            let (id, seq, path, text) = (tab.id, *request_seq, path.clone(), text.clone());
+            let original = std::sync::Arc::downgrade(&text);
+            let job = cx.background_executor().spawn(async move {
+                super::history::PatchData::parse(&text, Some(&path), tab_size)
+            });
+            cx.spawn(async move |view, cx| {
+                let data = job.await;
+                let _ = view.update(cx, |view, cx| {
+                    if githalo::code_style::tab_size() != tab_size {
+                        return;
+                    }
+                    let Some(tab) = view.custom_tabs.find_mut(id) else {
+                        return;
+                    };
+                    if let CustomMainTabKind::Diff {
+                        raw_diff: Some(text),
+                        request_seq,
+                        patch,
+                        ..
+                    } = &mut tab.kind
+                        && *request_seq == seq
+                        && original.ptr_eq(&std::sync::Arc::downgrade(text))
+                    {
+                        let (parsed, highlight) = data.finish();
+                        let rc = Rc::new(parsed);
+                        *patch = Some(rc.clone());
+                        view.schedule_patch_highlight(&rc, highlight, cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -3726,13 +3762,32 @@ impl DesktopView {
         let Some(path) = self.workspace.selected_file.clone() else {
             return;
         };
-        if target.root.join(&path).is_file() {
-            self.custom_tabs.active_id = None;
-            self.open_project_file_tab(path, true, window, cx);
-        } else {
-            self.notice = Some(tr!(CHANGE_FILE_DOES_NOT_EXIST_LOCAL_WORKING_TREE).to_owned());
-            cx.notify();
-        }
+        let request = self.workspace.patch_request();
+        cx.spawn_in(window, async move |weak, cx| {
+            let absolute = target.root.join(&path);
+            let exists = cx
+                .background_executor()
+                .spawn(async move { absolute.is_file() })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.active_worktree() != Some(&target)
+                        || view.workspace.patch_request() != request
+                    {
+                        return;
+                    }
+                    if exists {
+                        view.custom_tabs.active_id = None;
+                        view.open_project_file_tab(path, true, window, cx);
+                    } else {
+                        view.notice =
+                            Some(tr!(CHANGE_FILE_DOES_NOT_EXIST_LOCAL_WORKING_TREE).to_owned());
+                        cx.notify();
+                    }
+                });
+            });
+        })
+        .detach();
     }
 }
 

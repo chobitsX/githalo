@@ -347,6 +347,8 @@ fn selections_and_project_files_follow_the_worktree_and_groups_reopen() {
     assert!(!harness.group(Some(store)).expanded);
     assert!(!harness.group(None).expanded);
 
+    // Request an uncached option to ensure the test observes a real pending read.
+    harness.workspace.dispatch(Action::SetDiffFullContext(true));
     // Switch before applying the pending patch. Repository status and nested-scan
     // updates can arrive independently of the patch completion.
     harness
@@ -2000,4 +2002,62 @@ fn per_repo_git_path_override_isolates_and_inherits_across_subrepos() {
         snap_b.status
     );
     assert!(!marker_a.exists());
+}
+
+#[test]
+fn cached_history_patch_is_scoped_by_options_and_worktree() {
+    let d = tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let first = clone_worktree(&root, Path::new(BUNDLE), "first", "local");
+    let second = clone_worktree(&root, Path::new(BUNDLE), "second", "upstream");
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    let id = h.add_repo(&first, None);
+    let other = h.add_repo(&second, None);
+    h.wait("first history", settled);
+    h.open_main_diff(id, LOCAL);
+    let saved = h.workspace.diff.clone().unwrap();
+    h.workspace.dispatch(Action::CloseDiff);
+    h.workspace.dispatch(Action::SelectFile(MAIN_FILE.into()));
+    assert!(!h.workspace.diff_loading);
+    assert!(std::sync::Arc::ptr_eq(
+        &saved,
+        h.workspace.diff.as_ref().unwrap()
+    ));
+    h.workspace.dispatch(Action::SetDiffIgnoreWhitespace(true));
+    assert!(h.workspace.diff_loading);
+    h.workspace.dispatch(Action::Select(other));
+    h.wait("second history", settled);
+    h.open_main_diff(other, UPSTREAM);
+    assert!(!std::sync::Arc::ptr_eq(
+        &saved,
+        h.workspace.diff.as_ref().unwrap()
+    ));
+    assert!(h.workspace.diff.as_ref().unwrap().contains("ffmpeg_next"));
+}
+
+#[test]
+fn project_tree_keeps_rows_until_one_batch_and_respects_intervening_collapse() {
+    let d = tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "folders", "local");
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    h.add_repo(&repo, None);
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.wait("list root", |w| !w.tree_loading);
+    h.workspace.dispatch(Action::ToggleDir("src".into()));
+    h.wait("list src", |w| {
+        !w.tree_loading && has_tree_entry(w, MAIN_FILE)
+    });
+    let version = h.workspace.tree_version;
+    fs::write(repo.join("src/new-file.rs"), "test").unwrap();
+    h.workspace.dispatch(Action::ShowPanel(Panel::Repositories));
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    assert!(has_tree_entry(&h.workspace, MAIN_FILE));
+    h.wait("refresh folder", |w| !w.tree_loading);
+    assert_eq!(h.workspace.tree_version, version + 1);
+    assert!(has_tree_entry(&h.workspace, "src/new-file.rs"));
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    h.workspace.dispatch(Action::ToggleDir("src".into()));
+    h.wait("keep collapsed", |w| !w.tree_loading);
+    assert!(!has_tree_entry(&h.workspace, MAIN_FILE));
 }

@@ -7,7 +7,7 @@ use std::{
     time::SystemTime,
 };
 
-use super::{Event, Panel, Workspace};
+use super::{Event, Panel, Workspace, browse_cache::Recent, runtime::LatestRead};
 use crate::git::{FetchOutcome, LocalChangesCount};
 use crate::{
     branch_ops::{
@@ -117,12 +117,20 @@ pub struct CommitReceipt {
     pub oid: String,
 }
 
+type WorkingKey = (DiffSide, PathBuf, crate::history::DiffQueryOptions);
+
 #[derive(Default)]
 pub struct DailyState {
     pub changes: Option<Arc<ChangesSnapshot>>,
     pub changes_summary: LocalChangesCount,
     pub selection: Option<(DiffSide, PathBuf)>,
     pub diff: Option<Arc<ChangeDiff>>,
+    // A cached preview is never an execution capability. Only diff may be
+    // passed to a staging / partial commit action after fresh validation.
+    preview: Option<Arc<ChangeDiff>>,
+    previews: Recent<WorkingKey, Arc<ChangeDiff>, 12>,
+    preview_read: LatestRead,
+    pending_key: Option<WorkingKey>,
     pub diff_full_context: bool,
     pub diff_ignore_whitespace: bool,
     pub branches: Option<Arc<BranchSnapshot>>,
@@ -136,7 +144,26 @@ pub struct DailyState {
     changes_request: u64,
     diff_request: u64,
     branch_request: u64,
+    branch_stamp: Option<super::refresh::RefStamp>,
+    branch_checked: Option<std::time::Instant>,
     review_request: u64,
+}
+
+impl DailyState {
+    pub fn display_diff(&self) -> Option<&Arc<ChangeDiff>> {
+        self.diff.as_ref().or(self.preview.as_ref())
+    }
+    pub fn preview_request(&self) -> u64 {
+        self.diff_request
+    }
+
+    pub(super) fn cancel_diff(&mut self) {
+        self.preview_read.cancel();
+        self.pending_key = None;
+        self.preview = None;
+        self.diff_loading = false;
+        self.diff_request = 0;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,9 +215,16 @@ pub(super) enum Effect {
 }
 
 pub(super) enum DailyEvent {
-    Changes(u64, Result<(ChangesSnapshot, LocalChangesCount), String>),
-    Diff(u64, Result<ChangeDiff, String>),
-    Branches(u64, Result<BranchSnapshot, String>),
+    Changes(
+        u64,
+        Result<(Arc<ChangesSnapshot>, LocalChangesCount), String>,
+    ),
+    Diff(u64, Result<Arc<ChangeDiff>, String>),
+    Branches(
+        u64,
+        Option<super::refresh::RefStamp>,
+        Result<Arc<BranchSnapshot>, String>,
+    ),
     Prepared(u64, Result<ReviewKind, String>),
     Progress {
         serial: u64,
@@ -268,12 +302,14 @@ impl Workspace {
         let Some(target) = self.current_target().filter(|t| !self.writing(t.id)) else {
             return;
         };
+        self.daily.previews = Default::default();
         let serial = self.next_id();
         self.daily.changes_request = serial;
         self.latest_working_changes_request
             .store(serial, Ordering::Relaxed);
         self.daily.changes_loading = true;
         let latest = self.latest_working_changes_request.clone();
+        let previous = self.daily.changes.clone();
         let pool = if self.panel == Panel::Commit {
             &self.runtime.detail
         } else {
@@ -285,15 +321,17 @@ impl Workspace {
             }
             let result = staging::changes(&target).map(|snapshot| {
                 let summary = summarize_changes_snapshot(&snapshot);
-                (snapshot, summary)
+                let shared = previous
+                    .filter(|old| **old == snapshot)
+                    .unwrap_or_else(|| Arc::new(snapshot));
+                (shared, summary)
             });
             event(DailyEvent::Changes(serial, result))
         });
     }
 
     fn close_change(&mut self) {
-        self.daily.diff_request = self.next_id();
-        self.daily.diff_loading = false;
+        self.daily.cancel_diff();
         self.daily.selection = None;
         self.daily.diff = None;
     }
@@ -315,27 +353,67 @@ impl Workspace {
             self.close_change();
             return;
         };
-        let selection = (side, path);
-        if self.daily.selection.as_ref() != Some(&selection) {
-            self.daily.diff = None;
-        }
-        self.daily.selection = Some(selection);
-        self.daily.diff_loading = true;
         let options = crate::history::DiffQueryOptions {
             full_context: self.daily.diff_full_context,
             ignore_whitespace: self.daily.diff_ignore_whitespace,
         };
+        let key = (side, path.clone(), options);
+        if self.daily.diff_loading && self.daily.pending_key.as_ref() == Some(&key) {
+            return;
+        }
+        let prior = self
+            .daily
+            .diff
+            .take()
+            .filter(|d| d.side == side && d.file.path == path);
+        let cached = self.daily.previews.get(&key).cloned().or_else(|| {
+            prior.filter(|d| {
+                d.full_context == options.full_context
+                    && d.ignore_whitespace == options.ignore_whitespace
+            })
+        });
+        let coalesce = self.daily.diff_loading && cached.is_some();
+        self.daily.preview = cached.clone();
+        self.daily.pending_key = Some(key);
+        self.daily.selection = Some((side, path));
+        self.daily.diff_loading = true;
         let serial = self.next_id();
         self.daily.diff_request = serial;
+        let current = self.daily.preview_read.start();
         self.runtime.detail.run(move || {
-            event(DailyEvent::Diff(
-                serial,
-                staging::diff_with_options(&snapshot, side, &file, options),
-            ))
+            if !current() {
+                return Event::Noop;
+            }
+            // Coalesce successive input before spawning the first process.
+            // Slow down validation only when a cached result is already on
+            // screen and input is outrunning the last validation.
+            for _ in 0..if coalesce { 3 } else { 1 } {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                if !current() {
+                    return Event::Noop;
+                }
+            }
+            let result = staging::preview_if_current(&snapshot, side, &file, options, &current)
+                .map(|diff| {
+                    cached
+                        .filter(|old| **old == diff)
+                        .unwrap_or_else(|| Arc::new(diff))
+                });
+            if !current() {
+                return Event::Noop;
+            }
+            event(DailyEvent::Diff(serial, result))
         });
     }
 
     pub(super) fn load_branches(&mut self) {
+        self.read_branches(false);
+    }
+
+    fn read_branches(&mut self, check_stamp: bool) {
+        if check_stamp && self.daily.branches_loading {
+            return;
+        }
         let Some(target) = self.current_target().filter(|t| !self.writing(t.id)) else {
             return;
         };
@@ -345,13 +423,34 @@ impl Workspace {
             .store(serial, Ordering::Relaxed);
         self.daily.branches_loading = true;
         let latest = self.latest_branches_request.clone();
+        let previous = if check_stamp
+            && self
+                .daily
+                .branch_checked
+                .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(15))
+        {
+            self.daily
+                .branch_stamp
+                .clone()
+                .zip(self.daily.branches.clone())
+        } else {
+            None
+        };
         self.runtime.prefetch.run(move || {
             if latest.load(Ordering::Relaxed) != serial {
-                return event(DailyEvent::Branches(serial, Err(String::new())));
+                return Event::Noop;
+            }
+            let stamp = super::refresh::RefStamp::read(&target.root);
+            if let Some((prior, snapshot)) = previous
+                && stamp.as_ref() == Some(&prior)
+                && snapshot.worktree() == &target
+            {
+                return event(DailyEvent::Branches(serial, stamp, Ok(snapshot)));
             }
             event(DailyEvent::Branches(
                 serial,
-                branch_ops::read_branches(&target),
+                stamp,
+                branch_ops::read_branches(&target).map(Arc::new),
             ))
         });
     }
@@ -522,7 +621,7 @@ impl Workspace {
                     }
                 }
             }
-            DailyAction::LoadBranches => self.load_branches(),
+            DailyAction::LoadBranches => self.read_branches(true),
             DailyAction::CancelReview => self.cancel_review(),
             DailyAction::UpdateIndex { diff, hunks } => {
                 if self.panel != Panel::Commit
@@ -977,10 +1076,11 @@ impl Workspace {
         match e {
             DailyEvent::Changes(tag, result) if tag == self.daily.changes_request => {
                 self.daily.changes_loading = false;
+                self.daily.previews = Default::default();
+                self.daily.cancel_diff();
                 match result {
                     Ok((s, summary)) => {
                         let target = s.worktree.clone();
-                        let s = Arc::new(s);
                         self.daily.changes = Some(s.clone());
                         self.daily.changes_summary = summary;
                         self.sync_row_local_changes(&target, summary);
@@ -999,24 +1099,37 @@ impl Workspace {
                 }
             }
             DailyEvent::Diff(tag, result) if tag == self.daily.diff_request => {
-                self.daily.diff_loading = false;
+                let key = self.daily.pending_key.take();
+                self.daily.cancel_diff();
                 match result {
                     Ok(diff) => {
-                        // An unchanged re-read after focusing the window keeps the user's hunk selection.
-                        if self.daily.diff.as_deref() != Some(&diff) {
-                            self.daily.diff = Some(Arc::new(diff));
+                        if diff.text.len() <= 128 * 1024
+                            && diff.hunks.len() <= 512
+                            && let Some(key) = key
+                        {
+                            self.daily.previews.put(key, diff.clone());
                         }
+                        self.daily.diff = Some(diff);
                     }
                     Err(error) => {
+                        if let Some(key) = key {
+                            self.daily.previews.take(&key);
+                        }
                         self.daily.diff = None;
                         self.daily_error(error);
                     }
                 }
             }
-            DailyEvent::Branches(tag, result) if tag == self.daily.branch_request => {
+            DailyEvent::Branches(tag, stamp, result) if tag == self.daily.branch_request => {
+                self.daily.branch_stamp = stamp;
                 self.daily.branches_loading = false;
                 match result {
-                    Ok(b) => self.daily.branches = Some(Arc::new(b)),
+                    Ok(b) => {
+                        if !same(&self.daily.branches, &b) {
+                            self.daily.branch_checked = Some(std::time::Instant::now());
+                        }
+                        self.daily.branches = Some(b);
+                    }
                     Err(error) => {
                         self.daily.branches = None;
                         self.daily_error(error);

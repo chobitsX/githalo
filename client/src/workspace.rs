@@ -3,6 +3,7 @@ mod browse_cache;
 mod cherry_pick;
 mod daily;
 mod details;
+mod refresh;
 mod repo_ops;
 mod runtime;
 mod shelves;
@@ -140,8 +141,8 @@ pub struct OpenProjectFile {
     pub content: Option<ProjectFileContent>,
     pub error: Option<String>,
     pub revision: u64,
-    pub gutter_diff: GutterDiffMap,
-    pub inline_blame: Option<Vec<BlameLine>>,
+    pub gutter_diff: Arc<GutterDiffMap>,
+    pub inline_blame: Option<Arc<Vec<BlameLine>>>,
     pub inline_blame_loading: bool,
 }
 
@@ -278,6 +279,7 @@ pub enum Action {
 pub struct Update(Event);
 
 enum Event {
+    RefProbe(u64, bool, Option<refresh::RefStamp>),
     Daily(Box<daily::DailyEvent>),
     Stash(Box<stashes::StashEvent>),
     CherryPick(Box<cherry_pick::CherryPickEvent>),
@@ -338,12 +340,12 @@ enum Event {
     CommitRefs(u64, Result<Vec<CommitRef>, String>),
     Patch(u64, Result<String, String>),
     Directory(u64, PathBuf, Result<Vec<ProjectEntry>, String>),
+    TreeBatch(u64, Box<details::TreeBatch>),
     ProjectGitStatus(u64, BTreeMap<PathBuf, FileGitStatus>),
     ProjectFileLoaded {
         request: u64,
         path: PathBuf,
         result: Result<ProjectFileContent, String>,
-        gutter: GutterDiffMap,
     },
     ProjectFileBlameLoaded {
         request: u64,
@@ -414,6 +416,7 @@ pub struct Workspace {
     pub commits: Arc<Vec<Commit>>,
     commit_index: Arc<browse_cache::CommitIndex>,
     browse: browse_cache::BrowseCache,
+    refresh: refresh::RefreshState,
     details_ready: bool,
     pub branch_filter: Option<String>,
     pub history_limit: usize,
@@ -429,7 +432,7 @@ pub struct Workspace {
     pub parent_changes: Arc<Vec<ParentChangesGroup>>,
     pub selected_file: Option<PathBuf>,
     pub selected_file_parent: Option<String>,
-    pub diff: Option<String>,
+    pub diff: Option<Arc<str>>,
     pub diff_full_context: bool,
     pub diff_ignore_whitespace: bool,
     pub tree: Vec<ProjectEntry>,
@@ -461,10 +464,11 @@ pub struct Workspace {
     latest_worktrees_metrics_request: Arc<AtomicU64>,
     latest_active_linked_status_request: Arc<AtomicU64>,
     dir_requests: BTreeMap<PathBuf, u64>,
+    tree_read: runtime::LatestRead,
     project_status_request: u64,
     project_file_requests: BTreeMap<PathBuf, u64>,
     project_blame_requests: BTreeMap<PathBuf, u64>,
-    project_gutter_requests: BTreeMap<PathBuf, u64>,
+    project_gutter_requests: BTreeMap<PathBuf, (u64, runtime::LatestRead)>,
     dirs: BTreeMap<PathBuf, Vec<ProjectEntry>>,
     expanded_dirs: BTreeSet<PathBuf>,
     runtime: Runtime,
@@ -527,6 +531,7 @@ impl Workspace {
                 commits: Arc::default(),
                 commit_index: Arc::default(),
                 browse: Default::default(),
+                refresh: Default::default(),
                 details_ready: false,
                 branch_filter: Some("HEAD".to_owned()),
                 history_limit: crate::history::RECENT_LIMIT,
@@ -574,6 +579,7 @@ impl Workspace {
                 latest_worktrees_metrics_request: Arc::new(AtomicU64::new(0)),
                 latest_active_linked_status_request: Arc::new(AtomicU64::new(0)),
                 dir_requests: BTreeMap::new(),
+                tree_read: Default::default(),
                 project_status_request: 0,
                 project_file_requests: BTreeMap::new(),
                 project_blame_requests: BTreeMap::new(),
@@ -851,20 +857,12 @@ impl Workspace {
 
     fn refresh_active_view(&mut self) {
         if self.selected.is_some() {
-            self.load_history();
-            self.load_branches();
-            self.load_cherry_pick_state();
-            self.load_repo_op_states();
+            self.probe_refresh(false);
             if self.panel == Panel::ProjectFiles {
                 self.refresh_tree_silently();
             }
+            // HEAD alone says nothing about edits or staged files.
             self.load_working_changes();
-            self.load_stashes();
-            self.load_shelves();
-            self.load_worktrees(self.panel == Panel::Worktrees);
-            if self.active_linked.is_some() {
-                self.load_active_linked_status();
-            }
         }
         let visible = self.visible_worktree_ids();
         let selected = self.selected;
@@ -957,6 +955,9 @@ impl Workspace {
                     self.cancel_review();
                     self.cancel_cherry_pick_preview();
                     self.cancel_repo_op_preview();
+                    if self.panel == Panel::Commit {
+                        self.daily.cancel_diff();
+                    }
                     if self.panel == Panel::Stash {
                         self.stashes.suspend_reads();
                         self.shelves.suspend_reads();
@@ -964,7 +965,7 @@ impl Workspace {
                 }
                 self.panel = p;
                 match p {
-                    Panel::ProjectFiles => self.reload_tree(),
+                    Panel::ProjectFiles => self.refresh_tree_silently(),
                     Panel::Commit => self.load_working_changes(),
                     Panel::Worktrees => self.load_worktrees(true),
                     Panel::Stash => {
@@ -1327,7 +1328,7 @@ impl Workspace {
             }
             Action::ToggleDir(path) => self.toggle_dir(&path),
             Action::ExpandProjectDir(path) => self.expand_project_dir(&path),
-            Action::ReloadProjectTree => self.reload_tree(),
+            Action::ReloadProjectTree => self.refresh_tree_silently(),
             Action::CollapseAllProjectDirs => self.collapse_all_dirs(),
             Action::OpenProjectFile(path) => self.open_project_file(path, false),
             Action::ReloadProjectFile(path) => self.open_project_file(path, true),
@@ -1512,6 +1513,7 @@ impl Workspace {
 
     pub fn apply(&mut self, update: Update) {
         match update.0 {
+            Event::RefProbe(id, initial, stamp) => self.finish_refresh_probe(id, initial, stamp),
             Event::Daily(event) => self.apply_daily(*event),
             Event::Stash(event) => self.apply_stash(*event),
             Event::CherryPick(event) => self.apply_cherry_pick(*event),
@@ -1575,11 +1577,22 @@ impl Workspace {
             }
             Event::Patch(tag, data) if tag == self.patch_request => {
                 self.diff_loading = false;
-                self.diff = Some(data.unwrap_or_else(|e| tr_format!(CommonFailedReadDiff, e)));
+                let key = self.browse.pending_patch.take();
+                self.diff = Some(match data {
+                    Ok(text) => {
+                        let patch: Arc<str> = text.into();
+                        if let Some(key) = key {
+                            self.browse.patches.put(key, &patch);
+                        }
+                        patch
+                    }
+                    Err(e) => tr_format!(CommonFailedReadDiff, e).into(),
+                });
             }
             Event::Directory(tag, path, data) if self.dir_requests.get(&path) == Some(&tag) => {
                 self.apply_directory(path, data)
             }
+            Event::TreeBatch(tag, batch) => self.apply_tree_batch(tag, *batch),
             Event::ProjectGitStatus(tag, map) if tag == self.project_status_request => {
                 self.project_git_status = map;
             }
@@ -1587,9 +1600,8 @@ impl Workspace {
                 request,
                 path,
                 result,
-                gutter,
             } if self.project_file_requests.get(&path) == Some(&request) => {
-                self.apply_project_file_loaded(path, result, gutter);
+                self.apply_project_file_loaded(path, result);
             }
             Event::ProjectFileBlameLoaded {
                 request,
@@ -1602,10 +1614,14 @@ impl Workspace {
                 request,
                 path,
                 gutter,
-            } if self.project_gutter_requests.get(&path) == Some(&request) => {
+            } if self
+                .project_gutter_requests
+                .get(&path)
+                .is_some_and(|(id, _)| *id == request) =>
+            {
                 self.project_gutter_requests.remove(&path);
                 if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
-                    entry.gutter_diff = gutter;
+                    entry.gutter_diff = Arc::new(gutter);
                 }
             }
             Event::ProjectFileMutated { target, result } => {

@@ -978,6 +978,7 @@ diff-preview-drag-resize-preview-double-click-reset = Drag to resize preview · 
 diff-preview-expand-changed-files = Expand changed files
 diff-preview-expand-commit-details = Expand commit details
 diff-preview-selected-commits = { $count } selected commits
+diff-too-many-lines = Too many lines to preview.
 diff-preview-truncated = Large diff. Showing only the first 512 KiB
 
 ## Editor
@@ -1118,6 +1119,7 @@ file-symbolic-link-points-outside-repository-worktree = A symbolic link points o
 file-target-path-outside-repository-worktree = The target path is outside the repository's worktree
 
 ## Find
+find-too-many-matches = Too many matches
 find-zero-matches = 0/0
 
 ## Git

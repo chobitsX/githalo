@@ -175,7 +175,8 @@ struct FileInspectFilterCache {
 }
 
 pub(super) struct FileInspectViewCache {
-    data_ptr: usize,
+    data: std::sync::Weak<FileInspectData>,
+    preparing: bool,
     light: bool,
     rows: Vec<PrecomputedBlameRow>,
     commits: HashMap<String, BlameCommitSummary>,
@@ -246,7 +247,13 @@ type InspectFilterResult = (
 );
 
 impl FileInspectViewCache {
-    fn build(data: &Arc<FileInspectData>, light: bool) -> (Self, Vec<String>) {
+    fn prepare(
+        data: &FileInspectData,
+    ) -> (
+        Vec<PrecomputedBlameRow>,
+        HashMap<String, BlameCommitSummary>,
+        Vec<String>,
+    ) {
         // Compute age buckets (0 = newest -> 5 = oldest) from sorted distinct dates.
         let distinct_dates: BTreeSet<&str> = data
             .blame
@@ -280,7 +287,7 @@ impl FileInspectViewCache {
         let mut commits: HashMap<String, BlameCommitSummary> = HashMap::new();
         let mut prev_oid: Option<&str> = None;
 
-        for line in &data.blame {
+        for line in data.blame.iter() {
             let short = line.oid.get(..8).unwrap_or(&line.oid);
             let same_as_prev = prev_oid == Some(line.oid.as_str());
             prev_oid = Some(line.oid.as_str());
@@ -322,17 +329,7 @@ impl FileInspectViewCache {
             });
         }
 
-        (
-            Self {
-                data_ptr: Arc::as_ptr(data) as usize,
-                light,
-                rows,
-                commits,
-                syntax: Rc::new(OnceCell::new()),
-                filter_cache: RefCell::new(FileInspectFilterCache::default()),
-            },
-            highlight_lines,
-        )
+        (rows, commits, highlight_lines)
     }
 
     fn ensure_filter(
@@ -432,10 +429,38 @@ struct CompareDiffLine {
     text: SharedString,
 }
 
+fn compare_lines(diff: &str) -> Vec<CompareDiffLine> {
+    diff.lines()
+        .map(|line| {
+            let kind = if line.starts_with("@@") {
+                CompareDiffLineKind::Hunk
+            } else if line.starts_with('+') && !line.starts_with("+++") {
+                CompareDiffLineKind::Add
+            } else if line.starts_with('-') && !line.starts_with("---") {
+                CompareDiffLineKind::Del
+            } else if line.starts_with("diff ")
+                || line.starts_with("index ")
+                || line.starts_with("---")
+                || line.starts_with("+++")
+            {
+                CompareDiffLineKind::Meta
+            } else {
+                CompareDiffLineKind::Context
+            };
+            let text = if line.is_empty() {
+                SharedString::from(" ")
+            } else {
+                SharedString::from(format_blame_display_line(line))
+            };
+            CompareDiffLine { kind, text }
+        })
+        .collect()
+}
+
 #[derive(Default)]
 struct CompareDiffLinesCache {
-    diff_ptr: usize,
-    diff_len: usize,
+    source: Option<std::sync::Weak<str>>,
+    pending: Option<gpui::Task<()>>,
     lines: Rc<Vec<CompareDiffLine>>,
 }
 
@@ -448,7 +473,7 @@ pub(super) struct CompareRevisionsDialog {
     pub(super) to_working_tree: bool,
     pub(super) files_scroll: UniformListScrollHandle,
     pub(super) diff_scroll: UniformListScrollHandle,
-    diff_cache: RefCell<CompareDiffLinesCache>,
+    diff_cache: Rc<RefCell<CompareDiffLinesCache>>,
 }
 
 pub(super) struct TagsDialog {
@@ -1415,7 +1440,7 @@ impl DesktopView {
                 to_working_tree: false,
                 files_scroll: UniformListScrollHandle::new(),
                 diff_scroll: UniformListScrollHandle::new(),
-                diff_cache: RefCell::new(CompareDiffLinesCache::default()),
+                diff_cache: Default::default(),
             }),
             window,
             cx,
@@ -1450,7 +1475,7 @@ impl DesktopView {
                 to_working_tree: true,
                 files_scroll: UniformListScrollHandle::new(),
                 diff_scroll: UniformListScrollHandle::new(),
-                diff_cache: RefCell::new(CompareDiffLinesCache::default()),
+                diff_cache: Default::default(),
             }),
             window,
             cx,
@@ -1509,50 +1534,89 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let state = &self.workspace.repo_ops;
-        let data = state
-            .file_inspect
-            .as_ref()
-            .filter(|d| d.target == dialog.target && d.path == dialog.path);
+        let data = state.file_inspect.as_ref().filter(|d| {
+            d.target == dialog.target && d.path == dialog.path && d.revision == dialog.revision
+        });
         let body_h = (viewport_height * 0.66).clamp(px(300.), px(640.));
         let light = app_theme::is_light();
 
-        // Lazily build O(N) precomputed cache once per `(FileInspectData, theme)` and kick off
-        // background `syntect` syntax highlighting so rendering is strictly O(viewport) / 120 FPS.
-        let cached: Option<Rc<FileInspectViewCache>> = data.map(|inspect| {
-            let ptr = Arc::as_ptr(inspect) as usize;
+        // History can be browsed while blame is still being read or indexed.
+        // Use identity, not an address that could be recycled after a new lookup.
+        let cached = data.map(|inspect| {
             let mut slot = dialog.cache.borrow_mut();
-            let needs_rebuild = slot
+            let data = Arc::downgrade(inspect);
+            if let Some(hit) = slot
                 .as_ref()
-                .is_none_or(|c| c.data_ptr != ptr || c.light != light);
-            if needs_rebuild {
-                let (view_cache, highlight_lines) = FileInspectViewCache::build(inspect, light);
-                let rc = Rc::new(view_cache);
-                if !highlight_lines.is_empty() {
-                    let weak_syntax = Rc::downgrade(&rc.syntax);
-                    let path_for_bg = dialog.path.clone();
-                    cx.spawn(async move |this, cx| {
-                        let spans = cx
-                            .background_executor()
-                            .spawn(async move {
-                                let refs: Vec<&str> =
-                                    highlight_lines.iter().map(String::as_str).collect();
-                                syntax::highlight_code_lines_for_theme(&path_for_bg, &refs, light)
-                            })
-                            .await;
-                        let _ = this.update(cx, |_, cx| {
-                            if let Some(cell) = weak_syntax.upgrade() {
-                                let _ = cell.set(spans);
-                                cx.notify();
-                            }
-                        });
-                    })
-                    .detach();
-                }
-                *slot = Some(rc.clone());
-                rc
-            } else {
-                slot.as_ref().unwrap().clone()
+                .filter(|c| c.data.ptr_eq(&data) && c.light == light)
+            {
+                return hit.clone();
             }
+            let pending = Rc::new(FileInspectViewCache {
+                data,
+                light,
+                preparing: !inspect.blame.is_empty(),
+                rows: Vec::new(),
+                commits: HashMap::new(),
+                syntax: Default::default(),
+                filter_cache: Default::default(),
+            });
+            if pending.preparing {
+                let token = Rc::downgrade(&pending);
+                let dest = Rc::downgrade(&dialog.cache);
+                let source = inspect.clone();
+                let path = source.path.clone();
+                let job = cx
+                    .background_executor()
+                    .spawn(async move { FileInspectViewCache::prepare(&source) });
+                cx.spawn(async move |view, cx| {
+                    let (rows, commits, highlight_lines) = job.await;
+                    let syntax = Rc::new(OnceCell::new());
+                    {
+                        let Some(dest) = dest.upgrade() else {
+                            return;
+                        };
+                        let mut slot = dest.borrow_mut();
+                        let Some(current) = slot
+                            .as_ref()
+                            .filter(|item| token.ptr_eq(&Rc::downgrade(item)))
+                        else {
+                            return;
+                        };
+                        *slot = Some(Rc::new(FileInspectViewCache {
+                            data: current.data.clone(),
+                            light,
+                            rows,
+                            commits,
+                            syntax: syntax.clone(),
+                            preparing: false,
+                            filter_cache: Default::default(),
+                        }));
+                    }
+                    let _ = view.update(cx, |_, cx| cx.notify());
+                    let tag = Rc::downgrade(&syntax);
+                    drop(syntax);
+                    if tag.strong_count() == 0 {
+                        return;
+                    }
+                    let spans = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let refs: Vec<&str> =
+                                highlight_lines.iter().map(String::as_str).collect();
+                            syntax::highlight_code_lines_for_theme(&path, &refs, light)
+                        })
+                        .await;
+                    let _ = view.update(cx, |_, cx| {
+                        if let Some(cell) = tag.upgrade() {
+                            let _ = cell.set(spans);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            *slot = Some(pending.clone());
+            pending
         });
 
         let query = dialog.filter_input.read(cx).text().to_owned();
@@ -1574,6 +1638,30 @@ impl DesktopView {
             .and_then(|oid| cached.as_ref().and_then(|c| c.commits.get(oid)));
 
         let body: AnyElement = match (data, cached.clone()) {
+            (Some(inspect), _)
+                if (dialog.show_blame
+                    && (inspect.blame_pending || cached.as_ref().is_some_and(|c| c.preparing)))
+                    || (!dialog.show_blame && inspect.history_pending) =>
+            {
+                div()
+                    .h(body_h)
+                    .child(empty(tr!(COMMON_LOADING_ACTION)))
+                    .into_any_element()
+            }
+            (Some(inspect), _)
+                if (dialog.show_blame && inspect.blame_error.is_some())
+                    || (!dialog.show_blame && inspect.history_error.is_some()) =>
+            {
+                let error = if dialog.show_blame {
+                    &inspect.blame_error
+                } else {
+                    &inspect.history_error
+                };
+                div()
+                    .h(body_h)
+                    .child(empty(error.clone().unwrap_or_default()))
+                    .into_any_element()
+            }
             (Some(_), Some(view_cache)) if dialog.show_blame => {
                 if blame_visible == 0 {
                     div()
@@ -2623,83 +2711,79 @@ impl DesktopView {
                     .p(px(5.))
                     .child(left_content);
 
-                let right_content: AnyElement = if state.compare_diff_loading {
+                let right_content: AnyElement = if state.compare_diff_loading && data.diff.is_none()
+                {
                     div()
                         .p(px(4.))
                         .text_color(rgb(theme().subtle))
                         .child(tr!(SETTINGS_LOADING_DIFF_ACTION))
                         .into_any_element()
                 } else if let Some(diff) = &data.diff {
-                    let cached_lines: Rc<Vec<CompareDiffLine>> = {
-                        let ptr = diff.as_ptr() as usize;
-                        let len = diff.len();
-                        let mut cache = dialog.diff_cache.borrow_mut();
-                        if cache.diff_ptr == ptr && cache.diff_len == len {
-                            Rc::clone(&cache.lines)
+                    let source = Arc::downgrade(diff);
+                    let mut cache = dialog.diff_cache.borrow_mut();
+                    if !cache.source.as_ref().is_some_and(|s| s.ptr_eq(&source)) {
+                        cache.source = Some(source.clone());
+                        cache.pending = None;
+                        if diff.len() <= 96 * 1024 {
+                            cache.lines = Rc::new(compare_lines(diff));
                         } else {
-                            let parsed: Vec<CompareDiffLine> = diff
-                                .lines()
-                                .map(|line| {
-                                    let kind = if line.starts_with("@@") {
-                                        CompareDiffLineKind::Hunk
-                                    } else if line.starts_with('+') && !line.starts_with("+++") {
-                                        CompareDiffLineKind::Add
-                                    } else if line.starts_with('-') && !line.starts_with("---") {
-                                        CompareDiffLineKind::Del
-                                    } else if line.starts_with("diff ")
-                                        || line.starts_with("index ")
-                                        || line.starts_with("---")
-                                        || line.starts_with("+++")
-                                    {
-                                        CompareDiffLineKind::Meta
-                                    } else {
-                                        CompareDiffLineKind::Context
-                                    };
-                                    let text = if line.is_empty() {
-                                        SharedString::from(" ")
-                                    } else {
-                                        SharedString::from(format_blame_display_line(line))
-                                    };
-                                    CompareDiffLine { kind, text }
-                                })
-                                .collect();
-                            let rc = Rc::new(parsed);
-                            cache.diff_ptr = ptr;
-                            cache.diff_len = len;
-                            cache.lines = Rc::clone(&rc);
-                            rc
-                        }
-                    };
-                    let line_count = cached_lines.len();
-                    uniform_list("compare-diff-lines", line_count, move |range, _, _| {
-                        let t = theme();
-                        range
-                            .filter_map(|idx| {
-                                let line = cached_lines.get(idx)?;
-                                let (bg, fg) = match line.kind {
-                                    CompareDiffLineKind::Hunk => (Some(t.accent_bg), t.link),
-                                    CompareDiffLineKind::Add => (Some(t.success_bg), t.success),
-                                    CompareDiffLineKind::Del => (Some(t.danger_bg), t.error),
-                                    CompareDiffLineKind::Meta => (None, t.subtle),
-                                    CompareDiffLineKind::Context => (None, t.text),
+                            cache.lines = Rc::default();
+                            let slot = Rc::downgrade(&dialog.diff_cache);
+                            let text = diff.clone();
+                            let task = cx
+                                .background_executor()
+                                .spawn(async move { compare_lines(&text) });
+                            cache.pending = Some(cx.spawn(async move |view, cx| {
+                                let lines = task.await;
+                                let Some(slot) = slot.upgrade() else {
+                                    return;
                                 };
-                                Some(
-                                    div()
-                                        .h(px(githalo::code_style::row_height_px()))
-                                        .px(px(6.))
-                                        .whitespace_nowrap()
-                                        .overflow_hidden()
-                                        .when_some(bg, |row, color| row.bg(rgb(color)))
-                                        .text_color(rgb(fg))
-                                        .child(line.text.clone())
-                                        .into_any_element(),
-                                )
-                            })
-                            .collect()
-                    })
-                    .track_scroll(&dialog.diff_scroll)
-                    .size_full()
-                    .into_any_element()
+                                let _ = view.update(cx, |_, cx| {
+                                    let mut current = slot.borrow_mut();
+                                    if current.source.as_ref().is_some_and(|s| s.ptr_eq(&source)) {
+                                        current.lines = Rc::new(lines);
+                                        current.pending = None;
+                                        cx.notify();
+                                    }
+                                });
+                            }));
+                        }
+                    }
+                    let cached_lines = cache.lines.clone();
+                    if cache.pending.is_some() {
+                        empty(tr!(SETTINGS_LOADING_DIFF_ACTION)).into_any_element()
+                    } else {
+                        let line_count = cached_lines.len();
+                        uniform_list("compare-diff-lines", line_count, move |range, _, _| {
+                            let t = theme();
+                            range
+                                .filter_map(|idx| {
+                                    let line = cached_lines.get(idx)?;
+                                    let (bg, fg) = match line.kind {
+                                        CompareDiffLineKind::Hunk => (Some(t.accent_bg), t.link),
+                                        CompareDiffLineKind::Add => (Some(t.success_bg), t.success),
+                                        CompareDiffLineKind::Del => (Some(t.danger_bg), t.error),
+                                        CompareDiffLineKind::Meta => (None, t.subtle),
+                                        CompareDiffLineKind::Context => (None, t.text),
+                                    };
+                                    Some(
+                                        div()
+                                            .h(px(githalo::code_style::row_height_px()))
+                                            .px(px(6.))
+                                            .whitespace_nowrap()
+                                            .overflow_hidden()
+                                            .when_some(bg, |row, color| row.bg(rgb(color)))
+                                            .text_color(rgb(fg))
+                                            .child(line.text.clone())
+                                            .into_any_element(),
+                                    )
+                                })
+                                .collect()
+                        })
+                        .track_scroll(&dialog.diff_scroll)
+                        .size_full()
+                        .into_any_element()
+                    }
                 } else {
                     div()
                         .p(px(4.))

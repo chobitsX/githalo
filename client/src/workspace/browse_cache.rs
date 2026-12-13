@@ -90,7 +90,7 @@ impl From<CommitChangesBundle> for Details {
 }
 
 // The lists have fixed small caps. Promotion moves Arc handles only.
-struct Recent<K, V, const N: usize>(VecDeque<(K, V)>);
+pub(super) struct Recent<K, V, const N: usize>(VecDeque<(K, V)>);
 
 impl<K, V, const N: usize> Default for Recent<K, V, N> {
     fn default() -> Self {
@@ -99,18 +99,18 @@ impl<K, V, const N: usize> Default for Recent<K, V, N> {
 }
 
 impl<K: PartialEq, V, const N: usize> Recent<K, V, N> {
-    fn take(&mut self, key: &K) -> Option<(K, V)> {
+    pub(super) fn take(&mut self, key: &K) -> Option<(K, V)> {
         let pos = self.0.iter().position(|(k, _)| k == key)?;
         self.0.remove(pos)
     }
 
-    fn get(&mut self, key: &K) -> Option<&mut V> {
+    pub(super) fn get(&mut self, key: &K) -> Option<&mut V> {
         let entry = self.take(key)?;
         self.0.push_front(entry);
         Some(&mut self.0.front_mut()?.1)
     }
 
-    fn put(&mut self, key: K, value: V) {
+    pub(super) fn put(&mut self, key: K, value: V) {
         self.take(&key);
         if self.0.len() == N {
             self.0.pop_back();
@@ -126,11 +126,37 @@ pub(super) struct DetailKey {
     pub parents: bool,
 }
 
+/// File previews are immutable only for a fully specified revision pair.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct PatchKey {
+    pub target: WorktreeTarget,
+    pub revisions: Vec<String>,
+    pub parent: Option<String>,
+    pub file: ChangedFile,
+    pub options: crate::history::DiffQueryOptions,
+}
+
+#[derive(Default)]
+pub(super) struct PatchCache(Recent<PatchKey, Arc<str>, 24>);
+
+impl PatchCache {
+    pub fn get(&mut self, key: &PatchKey) -> Option<Arc<str>> {
+        self.0.get(key).cloned()
+    }
+    pub fn put(&mut self, key: PatchKey, diff: &Arc<str>) {
+        if diff.len() <= 256 * 1024 && key.revisions.len() <= 32 {
+            self.0.put(key, diff.clone());
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BrowseCache {
     pages: Recent<WorktreeTarget, Page, 8>,
     details: Recent<DetailKey, Details, 64>,
     refs: Recent<(WorktreeTarget, String), Arc<Vec<CommitRef>>, 64>,
+    pub patches: PatchCache,
+    pub pending_patch: Option<PatchKey>,
     pub prefetching: bool,
     pub restored_tip: Option<String>,
 }
@@ -190,6 +216,7 @@ impl BrowseCache {
                 .binary_search_by_key(&t.id, |r| r.target.id)
                 .is_ok_and(|i| repos[i].target.path_revision == t.path_revision)
         };
+        self.patches.0.0.retain(|(k, _)| valid(&k.target));
         self.pages.0.retain(|(t, _)| valid(t));
         self.details.0.retain(|(k, _)| valid(&k.target));
         self.refs.0.retain(|((t, _), _)| valid(t));

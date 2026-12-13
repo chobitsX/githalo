@@ -926,6 +926,7 @@ diff-preview-drag-resize-preview-double-click-reset = 拖动调整预览宽度 �
 diff-preview-expand-changed-files = 展开变更文件
 diff-preview-expand-commit-details = 展开提交详情
 diff-preview-selected-commits = 已选 { $count } 条提交
+diff-too-many-lines = 差异行数过多，无法预览。
 diff-preview-truncated = 差异较大，仅预览前 512 KiB
 
 ## Editor
@@ -1062,6 +1063,7 @@ file-symbolic-link-points-outside-repository-worktree = 目标路径通过符号
 file-target-path-outside-repository-worktree = 目标路径超出了仓库工作树范围
 
 ## Find
+find-too-many-matches = 匹配过多
 find-zero-matches = 无匹配
 
 ## Git

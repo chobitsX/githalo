@@ -166,15 +166,71 @@ pub fn diff_with_options(
     file: &FileChange,
     options: DiffQueryOptions,
 ) -> Result<ChangeDiff, String> {
+    preview_if_current(snapshot, side, file, options, || true)
+}
+
+/// Interactive reads can be superseded between Git processes. A canceled
+/// result is discarded by the caller; the final HEAD check is never bypassed.
+pub(crate) fn preview_if_current(
+    snapshot: &ChangesSnapshot,
+    side: DiffSide,
+    file: &FileChange,
+    options: DiffQueryOptions,
+    current: impl Fn() -> bool + Sync,
+) -> Result<ChangeDiff, String> {
+    let check = || {
+        if current() {
+            Ok(())
+        } else {
+            Err(STALE_DIFF.get().to_owned())
+        }
+    };
     if !snapshot.files(side).contains(file) {
         return Err(STALE_DIFF.get().into());
     }
     let repo = Repo::open(&snapshot.worktree)?;
     repo.verify_identity(&snapshot.identity)?;
-    let current = repo.changes_for_file(None, file)?;
-    check_head(&snapshot.head, &current.head)?;
-    let result = repo.diff_with_options(None, &current, side, file, options)?;
-    repo.check_head(&snapshot.head)?;
+    check()?;
+    // For ordinary tracked edits the pathspec and base are already known.
+    // Overlap the two independent reads, but publish neither until the exact
+    // file, checkout and HEAD have all been validated. Writes still confirm
+    // the full patch against the live index.
+    let result = if file.kind == ChangeKind::Modified
+        && file.previous_path.is_none()
+        && is_worktree_path(&file.path)
+    {
+        std::thread::scope(|scope| {
+            let patch = scope.spawn(|| {
+                check()?;
+                repo.diff_with_options(None, snapshot, side, file, options)
+            });
+            let state = repo.changes_for_file(None, file)?;
+            check_head(&snapshot.head, &state.head)?;
+            if !state.files(side).contains(file) {
+                return Err(STALE_DIFF.get().into());
+            }
+            patch
+                .join()
+                .unwrap_or_else(|_| Err(STALE_DIFF.get().into()))
+        })?
+    } else {
+        let state = repo.changes_for_file(None, file)?;
+        check_head(&snapshot.head, &state.head)?;
+        check()?;
+        repo.diff_with_options(None, &state, side, file, options)?
+    };
+    check()?;
+    if let Some((branch_ref, oid)) = git::preview_tip(&repo.worktree.root, &repo.identity.git_dir) {
+        check_head(
+            &snapshot.head,
+            &ChangesHead {
+                branch_ref,
+                oid: Some(oid),
+            },
+        )?;
+    } else {
+        repo.check_head(&snapshot.head)?;
+    }
     Ok(result)
 }
 

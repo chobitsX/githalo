@@ -5,6 +5,24 @@ use crate::tr_format;
 use async_channel::{Receiver, Sender, unbounded};
 use std::{fs, path::PathBuf, thread};
 
+/// Replacing or dropping a slot invalidates queued reads, including those
+/// belonging to a checkout that is no longer active. Never used for writes.
+#[derive(Default)]
+pub(super) struct LatestRead(Option<std::sync::Arc<()>>);
+
+impl LatestRead {
+    pub fn start(&mut self) -> impl Fn() -> bool + Send + Sync + use<> {
+        let token = std::sync::Arc::new(());
+        let weak = std::sync::Arc::downgrade(&token);
+        self.0 = Some(token);
+        move || weak.strong_count() != 0
+    }
+
+    pub fn cancel(&mut self) {
+        self.0 = None;
+    }
+}
+
 type Job = Box<dyn FnOnce() + Send>;
 type StoreJob = Box<dyn FnOnce(&mut Registry) -> Result<Event, String> + Send>;
 

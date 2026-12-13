@@ -124,7 +124,9 @@ impl DesktopView {
     ) {
         if self.daily_can_write() {
             self.open_menu(MenuKind::Branches, anchor, window, cx);
-            self.dispatch_daily(DailyAction::LoadBranches, cx);
+            if !self.workspace.daily.branches_loading {
+                self.dispatch_daily(DailyAction::LoadBranches, cx);
+            }
         }
     }
 
@@ -134,7 +136,7 @@ impl DesktopView {
             .branches
             .as_ref()
             .filter(|snapshot| Some(snapshot.worktree()) == self.active_worktree());
-        if daily.branches_loading {
+        if daily.branches_loading && snapshot.is_none() {
             return vec![menu_label(tr!(REVIEW_LOADING_LOCAL_BRANCHES_ACTION), None)];
         }
         let Some(snapshot) = snapshot else {
@@ -146,7 +148,7 @@ impl DesktopView {
                 None,
             )];
         };
-        let enabled = self.daily_can_write();
+        let enabled = self.daily_can_write() && !daily.branches_loading;
         let create_snapshot = snapshot.clone();
         let create = if enabled && snapshot.head_oid().is_some() {
             menu_item(
@@ -1004,6 +1006,9 @@ impl DesktopView {
         else {
             return;
         };
+        if self.daily_ui.review_loader.pending() {
+            return;
+        }
         let review_id = review_ref.id;
         let preview_is_current = match &review_ref.kind {
             ReviewKind::Remote(preview) => preview.is_current_branch(),
@@ -1075,7 +1080,8 @@ impl DesktopView {
             .review
             .as_ref()
             .filter(|review| current && kind.matches(target, review));
-        let ready = review.is_some() && self.daily_can_write();
+        let ready =
+            review.is_some() && self.daily_can_write() && !self.daily_ui.review_loader.pending();
         let path = githalo::platform::display_path(&target.root)
             .display()
             .to_string();
@@ -1141,6 +1147,13 @@ impl DesktopView {
                                     }
                                 })),
                         )
+                        .when(self.daily_ui.review_loader.pending(), |body| {
+                            body.child(
+                                div()
+                                    .h((viewport_height * 0.35).clamp(px(100.), px(270.)))
+                                    .child(empty(tr!(LOG_LOADING_DIFF_ACTION))),
+                            )
+                        })
                         .children(
                             self.daily_ui
                                 .review_patch

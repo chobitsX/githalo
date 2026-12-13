@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, atomic::Ordering},
 };
 
-use super::{Event, Panel, Workspace, daily::Effect};
+use super::{Event, Panel, Workspace, browse_cache::Recent, daily::Effect, runtime::LatestRead};
 use crate::{
     shelf::{self, ShelfEntry, ShelfFile, ShelfSnapshot, UnshelveOutcome},
     worktree::WorktreeTarget,
@@ -48,6 +48,8 @@ pub enum ShelfAction {
 
 #[derive(Default)]
 pub struct ShelfState {
+    previews: Recent<(String, ShelfFile), Arc<str>, 12>,
+    read: LatestRead,
     pub snapshot: Option<Arc<ShelfSnapshot>>,
     pub selected: Option<ShelfEntry>,
     pub selected_file: Option<ShelfFile>,
@@ -60,7 +62,11 @@ pub struct ShelfState {
 }
 
 impl ShelfState {
+    pub fn preview_request(&self) -> u64 {
+        self.diff_request
+    }
     pub(super) fn suspend_reads(&mut self) {
+        self.read.cancel();
         self.diff_request = 0;
         self.diff_loading = false;
     }
@@ -113,6 +119,7 @@ impl Workspace {
     }
 
     fn close_shelf_diff(&mut self) {
+        self.shelves.read.cancel();
         self.shelves.diff_request = self.next_id();
         self.shelves.diff_loading = false;
         self.shelves.selected_file = None;
@@ -130,14 +137,22 @@ impl Workspace {
             return;
         }
         if self.shelves.selected_file.as_ref() != Some(&file) {
-            self.shelves.diff = None;
+            self.shelves.diff = self
+                .shelves
+                .previews
+                .get(&(entry.id.clone(), file.clone()))
+                .cloned();
         }
         self.shelves.diff_request = self.next_id();
         self.shelves.selected_file = Some(file.clone());
         self.shelves.diff_loading = true;
         self.shelves.error = None;
         let request = self.shelves.diff_request;
+        let current = self.shelves.read.start();
         self.runtime.detail.run(move || {
+            if !current() {
+                return Event::Noop;
+            }
             event(ShelfEvent::Diff(
                 request,
                 shelf::file_diff(&target, &entry, &file),
@@ -240,6 +255,7 @@ impl Workspace {
         match event {
             ShelfEvent::List(serial, result) if serial == self.shelves.list_request => {
                 self.shelves.loading = false;
+                self.shelves.previews = Default::default();
                 let snapshot = match result {
                     Ok(s) => s,
                     Err(err) => {
@@ -271,8 +287,19 @@ impl Workspace {
                         if self.shelves.diff.as_deref() != Some(diff.as_str()) {
                             self.shelves.diff = Some(diff.into());
                         }
+                        if let (Some(entry), Some(file), Some(text)) = (
+                            &self.shelves.selected,
+                            &self.shelves.selected_file,
+                            &self.shelves.diff,
+                        ) && text.len() <= 256 * 1024
+                        {
+                            self.shelves
+                                .previews
+                                .put((entry.id.clone(), file.clone()), text.clone());
+                        }
                     }
                     Err(err) => {
+                        self.shelves.previews = Default::default();
                         self.shelves.diff = None;
                         self.shelves.error = Some(err);
                     }

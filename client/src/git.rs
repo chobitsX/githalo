@@ -1099,6 +1099,26 @@ fn try_read_loose_ref_oid(
     None
 }
 
+/// A read-only preview may check HEAD directly after verifying the checkout.
+/// Never infer unborn, packed, indirect, linked or reftable state from a miss.
+pub(crate) fn preview_tip(root: &Path, dir: &Path) -> Option<(Option<OsString>, String)> {
+    if (cfg!(windows) && crate::wsl::is_wsl_path(root))
+        || dir != root.join(".git")
+        || !fs::symlink_metadata(dir).ok()?.is_dir()
+        || dir.join("commondir").try_exists().ok()?
+        || dir.join("reftable").try_exists().ok()?
+    {
+        return None;
+    }
+    match try_read_head_file(dir, false)? {
+        FastHead::Detached(oid) => Some((None, oid)),
+        FastHead::Branch(name) => {
+            let oid = try_read_loose_ref_oid(dir, &name, false)?;
+            Some((Some(name), oid))
+        }
+    }
+}
+
 fn read_status_fast(root: &Path, git_dir: &Path, common_dir: &Path) -> Result<SyncStatus, String> {
     let is_reftable = common_dir.join("reftable").exists();
     let branch_ref = match try_read_head_file(git_dir, is_reftable) {
