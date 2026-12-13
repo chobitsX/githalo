@@ -1,6 +1,6 @@
 //! Only draw controls when the compositor has delegated the frame to us.
 //! The compositor still owns all movement, resizing, snapping and maximizing.
-use super::{DesktopView, components::*, toolbar, tr};
+use super::{DesktopView, components::*, toolbar};
 use githalo::tr;
 use gpui::{
     App, Context, CursorStyle, Decorations, Div, MouseButton, MouseMoveEvent, Pixels, Point,
