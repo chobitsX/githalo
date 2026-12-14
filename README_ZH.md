@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>基于 Rust + GPUI 构建的原生高性能桌面 Git 客户端</strong><br />
-  将多仓标签驾驶舱、跨仓历史搜索、JetBrains 级完整 Git 工作流，以及大文件与图片 Diff 毫秒秒开融于一体，彻底告别 JVM 与 Electron 的资源开销与卡顿。
+  将多仓标签驾驶舱、跨仓历史搜索、JetBrains 级完整 Git 工作流，以及万行大文件与图片可视 Diff 毫秒秒开融于一体，彻底告别 JVM 与 Electron 的内存开销与卡顿。
 </p>
 
 <p align="center">
@@ -14,10 +14,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/chobitsX/githalo/releases/latest">下载</a> ·
-  <a href="#核心能力一览">能力对比</a> ·
+  <a href="https://github.com/chobitsX/githalo/releases/latest"><strong>立即下载最新版</strong></a> ·
+  <a href="#核心能力一览">对比其他工具</a> ·
   <a href="#核心亮点">核心亮点</a> ·
-  <a href="#界面实机预览">界面实拍</a> ·
+  <a href="#界面实机预览">深色界面实拍</a> ·
   <a href="#性能表现">性能实测</a> ·
   <a href="#高频快捷键">快捷键</a> ·
   <a href="#安装与快速开始">安装指南</a>
@@ -36,25 +36,30 @@
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/zh-dashboard-light.png" />
-    <img src="docs/screenshots/zh-dashboard.png" alt="GitHalo 多仓分组看板、顶部临时/常驻仓库标签、分支树与抗锯齿提交图谱" width="100%" />
-  </picture>
+  <img src="docs/screenshots/zh-dashboard.png" alt="GitHalo 深色主题主界面：多仓分组同步看板、嵌套子仓库树、斜体预览/常驻仓库标签与抗锯齿提交图谱" width="100%" />
 </p>
 
-<p align="center">
-  <sub>随系统主题自动切换视图：<a href="docs/screenshots/zh-dashboard-light.png">查看浅色界面</a> · <a href="docs/screenshots/zh-dashboard.png">查看深色界面</a></sub>
-</p>
+| **6.6 MiB** | **~52 ms** | **7.1 ms** | **~100×** | **100%** |
+| :---: | :---: | :---: | :---: | :---: |
+| 原生安装包体积<br /><sub>无 Electron / 无 JVM</sub> | 17,500+ 行大文件 Diff<br /><sub>点击即开 · 后台异步高亮</sub> | 百仓标签热切换<br /><sub>首帧画出可读历史</sub> | 30+ 跨分支提交聚合<br /><sub>批量管线 ~15 ms 完成</sub> | 本机 Git CLI 兼容<br /><sub>SSH / GPG / Hooks 开箱即用</sub> |
 
-## 为什么做 GitHalo？
+> 免费开源（Apache-2.0），现已提供 **macOS 签名公证 DMG（Apple Silicon & Intel）**、**Windows x64 安装程序 / 便携版（内置 WSL2 直连路由）** 与 **Ubuntu amd64 DEB**。[前往 GitHub Releases 免费下载 →](https://github.com/chobitsX/githalo/releases/latest)
 
-现代研发很少只守着单个仓库——微服务拆分、前后端联调、公共组件库，再加上多个并行开发的 `git worktree`，挑一款趁手的桌面 Git 工具常常要面临尴尬的取舍：
+---
 
-- **JVM / Electron 客户端**：功能丰富，但动辄占用数百 MiB 到数 GiB 内存，冷启动慢，多仓切换掉帧，遇到万行级大文件多变动 Diff 时更是容易卡顿甚至假死。
+## 为什么换用 GitHalo？
+
+现代研发很少只守着单个仓库——微服务拆分、前后端联调、公共组件库，再加上多个并行的 `git worktree` 或 AI Coding Agent 工作目录，挑一款趁手的桌面 Git 工具往往面临尴尬取舍：
+
+- **JVM / Electron 客户端**：功能丰富，但动辄吃掉数百 MiB 到数 GiB 内存，冷启动慢、多仓切换掉帧，遇到万行级大文件多变动 Diff 时更是容易直接卡顿甚至假死。
 - **轻量开源 GUI**：轻便易用，但在真正需要跨仓排查提交、交互式 Rebase、内置三方冲突编辑器、按变更块局部提交或独立 Shelf 搁置时力不从心。
 - **高性能原生客户端**：体验顺滑，但大多闭源且需要付费订阅。
 
-**GitHalo** 希望给出一个干净的解法：以 **Rust + GPUI**（[Zed](https://github.com/zed-industries/zed) 同源 GPU 渲染引擎）从零原生编写、完全开源免费，把**多仓标签同步驾驶舱**、**跨仓历史检索**、**完整专业级 Git 工作流**与 **100% 本机 Git CLI 兼容性**合而为一。
+**GitHalo** 用 **Rust + GPUI**（[Zed](https://github.com/zed-industries/zed) 同源 GPU 渲染引擎）从零原生编写、完全开源免费，把**多仓标签同步驾驶舱**、**跨仓历史搜索**、**完整专业级 Git 工作流**与 **100% 本机 Git CLI 兼容性**合而为一：
+
+- **微服务 / 多仓库研发**：左侧一屏掌控全部业务分组、嵌套子仓与 `↓ / ↑` 同步差，顶部常驻正在联调的仓库标签，一键跨仓追查一次改动落在哪几个服务。
+- **多分支并行 / AI Coding Agent 工作流**：一等公民 Worktree 面板无感切入每棵工作树，同步主仓前先预览待引入提交并智能推荐 Fast-Forward / Rebase / Merge，冲突自动转三方解决。
+- **追求原生速度与手感的工程师**：全异步零主线程阻塞、百仓切标签零闪烁、原生图片滑动对比、无锁代码排版引擎与原生中英双语，装上就能当主力。
 
 ### 核心能力一览
 
@@ -62,7 +67,7 @@
 | --- | :---: | :---: | :---: | :---: | :---: |
 | **开源免费** | Apache-2.0 | Apache-2.0 | 闭源付费 | 闭源付费 | MIT |
 | **底层引擎** | **Rust + GPUI (GPU 加速)** | JVM | Electron | 原生 / C++ | Electron |
-| **多仓分组同步看板 (`↓ / ↑`) + 临时/常驻标签** | **原生内置（分组 + 双态标签）** | 单项目视角 | 收藏夹 + 标签 | 仅标签页 | 单仓切换 |
+| **多仓分组同步看板 (`↓ / ↑`) + 预览/常驻标签** | **原生内置（分组 + 双态标签）** | 单项目视角 | 收藏夹 + 标签 | 仅标签页 | 单仓切换 |
 | **跨仓历史搜索、Diff 预览与无损定位** | **原生内置（并发检索 + 一键返回）** | 仅当前工程 | 不支持 | 不支持 | 不支持 |
 | **异步嵌套子仓库发现 & 可折叠子树** | **原生内置** | 仅平铺检测 | 不支持 | 不支持 | 不支持 |
 | **拖拽文件夹入组 & 容器目录批量建组** | **原生内置** | 手动添加 | 基础拖拽 | 基础拖拽 | 基础拖拽 |
@@ -84,27 +89,24 @@
 
 ### 1. 多仓标签工作区、分组同步驾驶舱与跨仓历史搜索
 
-- **左侧全局仓库栏 + 顶部双态仓库标签（临时预览 / 常驻保留）**：
-  - **把所有仓库放左侧，把正在联调的仓库留在顶部。** 单击左侧仓库名时复用同一个**临时**预览标签，方便连续巡检多个服务而不堆积废标签；双击仓库名或临时标签（或在其中写下提交说明）即可转为**常驻**标签，重启应用自动恢复。关闭标签仅移出顶部，仓库仍保留在左侧分组中。
-  - **全状态独立记忆与百仓丝滑切换**：每个标签分别记住自己的页面（文件 / 历史 / Commit / Worktree / Stash）、历史筛选条件、选中提交、滚动位置与提交草稿。标签旁的 `+` 支持按名称、路径或当前分支速搜已登记仓库；标签较多时自动收窄并支持横向滚动、两侧箭头翻动，点击右端总数可直接搜索已打开标签。活动标签底部的渐变亮线跟随切换（可在「偏好设置 → 工作区布局 → 减少动态效果」中关闭动效）。
-- **跨仓历史搜索、Diff 预览与一键定位返回**：
-  - **一次改动横跨前端、订单与支付服务？不再逐仓翻日志。** 在「历史」搜索框旁点击**跨仓搜索**（默认带入搜索词并检索已打开标签最近 7 天的提交），或直接点分组标题的搜索图标对整组仓库发起并发检索，按自定义日期范围、提交标题、正文或哈希合并呈现全部匹配提交。
+- **左侧全局仓库栏 + 顶部双态仓库标签（斜体预览 / 常驻保留）**：
+  - **把所有仓库放左侧，把正在联调的仓库留在顶部。** 单击左侧仓库名复用同一个**斜体预览标签**（与主流 IDE 一致，悬停提示双击常驻），顺手翻看多个服务绝不堆积废标签；双击仓库名或标签（或在其中写下提交草稿）即转为**常驻标签**，重启应用自动恢复。关闭标签只移出顶部，仓库仍保留在左侧分组中。
+  - **全状态独立记忆与百仓丝滑切换**：每个标签独立记住当前页面（文件 / 历史 / Commit / Worktree / Stash）、历史筛选条件、选中提交、滚动位置与提交草稿。标签旁的 `+` 支持按名称、路径或当前分支速搜已登记仓库；标签较多时自动收窄并支持横向滚动、两侧箭头翻动，点右端计数可直接搜索已打开标签。活动标签底部的渐变亮线跟随切换（可在「偏好设置 → 工作区布局 → 减少动态效果」中关闭动效）。
+- **跨仓历史搜索、即时 Diff 预览与一键无损定位**：
+  - **一次改动横跨前端、订单与支付服务？不再逐仓翻日志。** 在「历史」搜索框旁点击**跨仓搜索**（默认带入当前搜索词并检索已打开标签最近 7 天的提交），或直接点分组标题的搜索图标对整组仓库发起并发检索，按自定义日期区间、提交标题、正文或哈希统一按时间汇总排序。
   - 支持 `↑ / ↓` 快速切换结果并在右侧直接预览文件 Diff；点击**在仓库中定位**，**无需切换 Git 分支**即可直达目标仓库提交图，[顶部定位横幅](docs/screenshots/zh-located.png)同时提供**返回搜索结果**与**返回原页**（完整恢复该标签定位前的视图状态）。搜索可随时中止，个别仓库读取失败不影响浏览已有结果，并可单独重试失败仓库。
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/zh-cross-search-light.png" />
-    <img src="docs/screenshots/zh-cross-search.png" alt="跨仓搜索：按关键词与日期范围并发检索多个仓库提交，直接预览 Diff 并一键定位至目标仓库" width="100%" />
-  </picture>
+  <img src="docs/screenshots/zh-cross-search.png" alt="GitHalo 跨仓搜索：按关键词与日期范围并发检索多个仓库提交，直接预览 Diff 并一键定位至目标仓库" width="100%" />
 </p>
 
 - **按业务自定义分组、容器目录批量建组 & 异步嵌套子仓库子树**：
-  - 将本地仓库归入不同业务组（同一仓库可属于多个分组并共享实时状态）。支持直接从访达（Finder）/ 文件资源管理器拖入单个或多个仓库到指定分组或空白处，也支持应用内跨组拖拽；把包含多个 Git 项目的普通目录直接拖进窗口，会自动后台扫描并弹窗一键按目录名建组导入。
-  - 添加含大量嵌套微服务子仓的父项目时，主仓零等待立即可用，后台低优先级剪枝扫描（跳过 `node_modules` / `target` / 符号链接，命中 `.git` 即止）快速发现全部子仓库，可一键纳管为**父仓下的可折叠子树**（双击父仓行或点子仓数量展开，支持汇总同步角标与「刷新主仓及全部子仓库」），每个子仓享有 100% 完整的 Git 能力。
+  - 将本地仓库归入不同业务组（同一仓库可属于多个分组并共享实时状态）。支持直接从访达（Finder）/ 文件资源管理器拖入单个或多个仓库到指定分组或空白处，也支持应用内跨组拖拽；把包含多个 Git 项目的普通目录直接拖进窗口，自动后台扫描并弹窗一键按目录名建组导入。
+  - 添加含大量嵌套微服务子仓的父项目时，主仓零等待立即可用，后台低优先级剪枝扫描（跳过 `node_modules` / `target` / 符号链接，命中 `.git` 即止）快速发现全部子仓库，一键纳管为**父仓下的可折叠子树**（双击父仓行或点子仓数量展开，支持汇总同步角标与「刷新主仓及全部子仓库」），每个子仓享有 100% 完整的 Git 能力。
 - **零噪音实时同步看板 & 分支树三态自由布局**：
   - 仓库栏内置 **`全部 / 有改动 / 待同步`** 即时筛选，仅在存在变动或提交差时显示紧凑彩色改动数、`↓ 落后 / ↑ 领先` 胶囊与 `{n} wt` 关联工作树徽章（彻底消除 `0 / 0` 噪音）。
-  - 点击「文件」左侧的布局图标（Shift 反向轮换、右键直选，或按 `⌘B` / `Ctrl+B`），可在**仓库列表下方、标签页内历史左侧、完全隐藏**三种分支与标签树位置之间自由切换；仓库栏也可通过 `⌘\` / `Ctrl+\` 一键收起，把完整画布留给历史图谱或代码。
-- **并发可控、故障隔离的后台 Fetch & 静默定时自动 Fetch**：支持单仓、父仓及全部子仓、整组一键后台获取，内置并发控制与请求去重，并提供可配置间隔、作用域和失败退避的静默定时自动 Fetch。断网、HTTP 401、路径失效或已停止的 WSL 仓库绝不阻塞健康仓库，支持单独重试。
+  - 点击「文件」左侧布局图标（Shift 反向轮换、右键直选，或按 `⌘B` / `Ctrl+B`），可在**仓库列表下方、标签页内历史左侧、完全隐藏**三种分支与标签树位置间自由切换；仓库栏也可通过 `⌘\` / `Ctrl+\` 一键收起，把完整画布留给历史图谱或代码。
+- **并发可控、故障隔离的后台 Fetch & 静默定时自动 Fetch**：支持单仓、父仓及全部子仓、整组一键后台获取，内置并发控制与请求去重，并提供可配置间隔、作用域与失败退避的静默定时自动 Fetch。断网、HTTP 401、路径失效或已停止的 WSL 仓库绝不阻塞健康仓库，支持单独重试。
 - **一等公民 Git Worktree 工作区 & 一键同步主工作树**：
   - 独立 **`Worktree`** 视图（`⌘4` / `Ctrl+4`）专为多分支并行开发与 AI Coding Agent 工作树场景打造——无感切入任意关联 worktree（完整接管文件、历史、Commit、Diff 与分支树而**不污染主仓库树**），顶栏展示 `WT · <name>` 身份胶囊与一键回主仓按钮，失效路径可自动清理自愈。
   - 异步汇总每棵工作树的本地改动数与相对主工作树的 `↓ / ↑` 提交差，触发**「同步主工作树」**时先预览目标目录、基准分支与即将引入的提交，再智能推荐 Fast-Forward / Rebase `--autostash` / Merge（主仓领先远端时可切换同步基准），全流程隔离在目标工作树内执行，遇冲突自动跳入 Commit 三方解冲突闭环。
@@ -145,22 +147,22 @@
 
 ## 界面实机预览
 
-点击任意截图查看高清原图。分支树与全局仓库栏均可独立开关或调整停靠位置。
+以下均为深色主题原生渲染实拍，点击任意图片可查看高清原图。应用同时完整支持浅色主题与自动跟随系统外观。
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-branches.png"><img src="docs/screenshots/zh-branches.png" alt="分支与标签 · 分支树移至历史左侧，清晰浏览本地分支、远端和标签并单击筛选" width="100%" /></a>
-      <br /><strong>三态分支与标签树</strong><br />将分支树停靠至历史左侧（或底栏抽屉/隐藏），按目录分组浏览本地分支、远端与标签，单击即筛选日志。
+      <a href="docs/screenshots/zh-image-diff.png"><img src="docs/screenshots/zh-image-diff.png" alt="原生图片可视 Diff · 拖动分割线滑动对比修改前后图像，支持透明网格、缩放平移与分辨率元信息" width="100%" /></a>
+      <br /><strong>原生图片可视 Diff（滑动分割线 + 透明网格）</strong><br />支持并排对照与拖动分割线滑动对比，覆盖提交历史、暂存区、工作区与 Stash，配备透明棋盘格、缩放平移与位深/体积元信息。
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-files-editor.png"><img src="docs/screenshots/zh-files-editor.png" alt="文件与内置编辑器 · 项目文件树、彩色矢量图标、行号槽变更标记、文件历史与行内 Blame" width="100%" /></a>
-      <br /><strong>项目文件树与一体化代码编辑器</strong><br />直接编辑代码或只读预览项目图片；行号槽实时标示本地变更，一键查看单文件历史与逐行 Blame。
+      <a href="docs/screenshots/zh-branches.png"><img src="docs/screenshots/zh-branches.png" alt="三态分支与标签树 · 分支树停靠历史左侧，清晰浏览本地分支、远端和标签并单击筛选" width="100%" /></a>
+      <br /><strong>三态分支与标签树</strong><br />将分支树停靠至历史左侧（或底栏抽屉 / 隐藏），按目录分组浏览本地分支、远端与标签，单击即筛选日志。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-commit-diff.png"><img src="docs/screenshots/zh-commit-diff.png" alt="按需原子提交与三色并排 Diff · 合并视图纯 UI 勾选，不污染暂存区，支持单块精准操作" width="100%" /></a>
+      <a href="docs/screenshots/zh-commit-diff.png"><img src="docs/screenshots/zh-commit-diff.png" alt="合并视图纯 UI 勾选与按需提交 · 不污染暂存区，支持词级高亮与单块精准操作" width="100%" /></a>
       <br /><strong>合并视图纯 UI 勾选与按需提交</strong><br />纯 UI 复选框按需勾取本次提交文件（不污染暂存区、不跳行），右侧支持词级高亮与单 Hunk 精准暂存。
     </td>
     <td width="50%" valign="top">
@@ -170,11 +172,21 @@
   </tr>
   <tr>
     <td width="50%" valign="top">
+      <a href="docs/screenshots/zh-files-editor.png"><img src="docs/screenshots/zh-files-editor.png" alt="项目文件树与一体化代码编辑器 · 彩色矢量图标、行号槽变更标记、文件历史与行内 Blame" width="100%" /></a>
+      <br /><strong>项目文件树与一体化代码编辑器</strong><br />直接编辑代码或只读预览项目图片；行号槽实时标示本地变更，一键查看单文件历史与逐行 Blame。
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/zh-located.png"><img src="docs/screenshots/zh-located.png" alt="跨仓定位与一键返回 · 不切换 Git 分支直达目标提交，顶部横幅可返回搜索结果或恢复原页" width="100%" /></a>
+      <br /><strong>跨仓定位与一键返回原页</strong><br />从跨仓搜索一键跳入目标仓库提交图而不切换分支，顶部横幅随时返回搜索结果或恢复定位前的原页面。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
       <a href="docs/screenshots/zh-worktree.png"><img src="docs/screenshots/zh-worktree.png" alt="一等公民 Worktree 工作区 · 多分支独立目录并行开发，实时汇总本地改动与提交差" width="100%" /></a>
       <br /><strong>一等公民 Worktree 工作区</strong><br />同时管理多棵关联工作树的独立目录，实时展示各自本地改动与相对主仓的 <code>↓ / ↑</code> 差值，点击无感切入。
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-worktree-sync.png"><img src="docs/screenshots/zh-worktree-sync.png" alt="一键同步主工作树预览 · 核对目标目录、基准分支与引入提交，智能推荐同步策略" width="100%" /></a>
+      <a href="docs/screenshots/zh-worktree-sync.png"><img src="docs/screenshots/zh-worktree-sync.png" alt="一键同步主工作树与智能策略预览 · 核对目标目录、基准分支与引入提交，智能推荐同步策略" width="100%" /></a>
       <br /><strong>一键同步主工作树与智能策略预览</strong><br />同步前清晰核对目标目录、基准分支与待引入提交，智能推荐 Fast-Forward / Rebase <code>--autostash</code> / Merge。
     </td>
   </tr>
@@ -184,7 +196,7 @@
       <br /><strong>Stash 与独立 Shelf 一体化管理</strong><br />在恢复前分别审阅已暂存、未暂存与未跟踪三层 Diff；一键切至 Shelf，将指定文件存为独立补丁。
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-code-settings.png"><img src="docs/screenshots/zh-code-settings.png" alt="代码与差异排版设置 · 实时拟真 Diff 预览，调节等宽字体、字号、行高与 Tab 宽度" width="100%" /></a>
+      <a href="docs/screenshots/zh-code-settings.png"><img src="docs/screenshots/zh-code-settings.png" alt="无锁代码与差异排版设置 · 实时拟真 Diff 预览，调节等宽字体、字号、行高与 Tab 宽度" width="100%" /></a>
       <br /><strong>无锁「代码与差异」排版设置</strong><br />调节等宽字体、字号、行距与 Tab 宽度时提供实时拟真 Diff 预览，修改即刻同步至全部代码与对比视图。
     </td>
   </tr>

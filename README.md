@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>A fast, native desktop Git client built with Rust and GPUI.</strong><br />
-  Multi-repo workspace tabs, cross-repository history search, complete JetBrains-style Git workflows, and instant large-file &amp; image diffs — without JVM or Electron overhead.
+  Multi-repo workspace tabs, cross-repository history search, complete JetBrains-style Git workflows, and instant large-file &amp; visual image diffs — without JVM or Electron overhead.
 </p>
 
 <p align="center">
@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/chobitsX/githalo/releases/latest">Download</a> ·
+  <a href="https://github.com/chobitsX/githalo/releases/latest"><strong>Download Latest</strong></a> ·
   <a href="#at-a-glance">Compare</a> ·
   <a href="#core-highlights">Highlights</a> ·
   <a href="#visual-walkthrough">Screenshots</a> ·
@@ -36,15 +36,16 @@
 ---
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/en-dashboard-light.png" />
-    <img src="docs/screenshots/en-dashboard.png" alt="GitHalo multi-repo grouped sync board, preview and retained repository tabs, branch tree, and antialiased commit graph" width="100%" />
-  </picture>
+  <img src="docs/screenshots/en-dashboard.png" alt="GitHalo dark theme workspace: multi-repo grouped sync board, nested sub-repos, italic preview and retained tabs, and antialiased commit graph" width="100%" />
 </p>
 
-<p align="center">
-  <sub>Automatically matches your system theme: <a href="docs/screenshots/en-dashboard-light.png">Light theme</a> · <a href="docs/screenshots/en-dashboard.png">Dark theme</a></sub>
-</p>
+| **6.6 MiB** | **~52 ms** | **7.1 ms** | **~100×** | **100%** |
+| :---: | :---: | :---: | :---: | :---: |
+| Native macOS DMG<br /><sub>No Electron · No JVM</sub> | 17,500+ line diff<br /><sub>Instant open · Async highlight</sub> | 100-tab warm switch<br /><sub>First readable history frame</sub> | 30+ commit net diff<br /><sub>Batched CLI in ~15 ms</sub> | Native Git CLI<br /><sub>SSH · GPG · Hooks ready</sub> |
+
+> Open source and free (`Apache-2.0`). Signed &amp; notarized **macOS DMG (Apple Silicon &amp; Intel)**, **Windows x64 installer / portable ZIP (with native WSL2 routing)**, and **Ubuntu amd64 DEB**. [Download from GitHub Releases →](https://github.com/chobitsX/githalo/releases/latest)
+
+---
 
 ## Why GitHalo?
 
@@ -54,7 +55,11 @@ Modern developers rarely work on a single repository. Between microservices, fro
 - **Lightweight open-source GUIs** stay minimal, but drop out when you need cross-repository commit search, interactive rebase, a built-in 3-way conflict editor, hunk-level partial commits, or an independent patch shelf.
 - **Fast native clients** are largely closed-source and locked behind paid subscriptions.
 
-**GitHalo** bridges that gap: an open-source, GPU-accelerated native desktop client written from scratch in **Rust + GPUI** (the same rendering engine powering [Zed](https://github.com/zed-industries/zed)), combining a **multi-repo tab & sync cockpit**, **cross-repository history search**, **complete professional Git workflows**, and **100% native Git CLI compatibility**.
+**GitHalo** bridges that gap: an open-source, GPU-accelerated native desktop client written from scratch in **Rust + GPUI** (the same rendering engine powering [Zed](https://github.com/zed-industries/zed)), combining a **multi-repo tab & sync cockpit**, **cross-repository history search**, **complete professional Git workflows**, and **100% native Git CLI compatibility**:
+
+- **Microservices & multi-repo teams**: Track every repository group, nested sub-repo, and `↓ / ↑` divergence from one sidebar, keep active repos open as tabs, and trace a change across services in seconds.
+- **Parallel branches & AI coding agents**: Manage linked worktrees as first-class workspaces, preview incoming commits before syncing with main (Fast-Forward / Rebase / Merge), and resolve conflicts in a built-in 3-way editor.
+- **Engineers who care about native speed**: Zero main-thread blocking, flicker-free tab switching across 100 repos, native swipe image diffs, lock-free code typography, and bilingual UI out of the box.
 
 ### At a Glance
 
@@ -84,18 +89,15 @@ Modern developers rarely work on a single repository. Between microservices, fro
 
 ### 1. Multi-Repo Workspace Tabs, Grouped Sync Cockpit & Cross-Repository Search
 
-- **Global Repository Sidebar + Preview & Retained Tabs**:
-  - **Every repository lives in the sidebar; your active ones stay open in the tab strip.** Single-clicking a repository opens it in a shared **preview tab**, letting you inspect multiple services without cluttering the bar. Double-click a repository name or preview tab (or start typing a commit message) to keep it as a **retained tab** that restores automatically on restart. Closing a tab removes it from the strip while keeping the repository registered in the sidebar.
+- **Global Repository Sidebar + Italic Preview & Retained Tabs**:
+  - **Every repository lives in the sidebar; your active ones stay open in the tab strip.** Single-clicking a repository opens it in a shared **italic preview tab** (just like modern IDEs), letting you inspect multiple services without cluttering the bar. Double-click a repository name or preview tab (or start typing a commit message) to keep it as a **retained tab** that restores automatically on restart. Closing a tab removes it from the strip while keeping the repository registered in the sidebar.
   - **Per-Tab State Restoration & Smooth Scaling**: Each tab remembers its active view (Files / History / Commit / Worktree / Stash), history filter, selected commit, scroll position, and commit draft. Click `+` next to the tabs to find any registered repository by name, path, or branch; tabs shrink gracefully, scroll horizontally when full, and expose an open-tab search popover from the right-hand count badge. The gradient indicator under the active tab follows your selection and can be disabled via **Preferences → Workspace → Reduce motion**.
 - **Cross-Repository History Search, Instant Diff Preview & Round-Trip Navigation**:
   - **Need to trace a fix across frontend, order, and payment services?** Click **Search repositories** beside the History search box (carries over your query and defaults to open tabs over the last 7 days), or launch a group-scoped search straight from any group header. Search commit subjects, bodies, or hashes concurrently across local and remote-tracking branches within custom date ranges.
   - Step through unified chronological results with `↑` / `↓` and preview changed-file diffs side by side. Choose **Locate in repository** to jump straight to that commit in its graph **without checking out a branch** — the [navigation bar above the graph](docs/screenshots/en-located.png) lets you go **Back to results** or **Return to previous view** to restore that tab's prior state. Searches can be stopped at any time, and partial failures let you browse available results and retry only failed repositories.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/en-cross-search-light.png" />
-    <img src="docs/screenshots/en-cross-search.png" alt="Cross-repository search: concurrently search commits across multiple repositories by keyword and date range, inspect file diffs, and locate commits in place" width="100%" />
-  </picture>
+  <img src="docs/screenshots/en-cross-search.png" alt="GitHalo cross-repository search: concurrently search commits across multiple repositories by keyword and date range, inspect file diffs, and locate commits in place" width="100%" />
 </p>
 
 - **Business-Oriented Repo Groups, Container Folder Import & Async Nested Sub-Trees**:
@@ -145,17 +147,17 @@ Modern developers rarely work on a single repository. Between microservices, fro
 
 ## Visual Walkthrough
 
-Select any screenshot to view it at full size. The global repository sidebar and branch tree can each be positioned or hidden independently.
+All screenshots below are native dark-theme captures — select any image to view it at full resolution. GitHalo also supports Light theme and automatic system appearance switching.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/en-branches.png"><img src="docs/screenshots/en-branches.png" alt="Branches and tags · Dock the tree beside History to browse local branches, remotes, and tags and filter commits with one click" width="100%" /></a>
-      <br /><strong>Three-Position Branches &amp; Tags Tree</strong><br />Dock the tree beside History (or below repos / hidden) to browse local branches, remotes, and tags and filter commits in one click.
+      <a href="docs/screenshots/en-image-diff.png"><img src="docs/screenshots/en-image-diff.png" alt="Visual image diff · Drag the swipe divider to compare before and after images with transparency grid, zoom, pan, and metadata" width="100%" /></a>
+      <br /><strong>Visual Image Diff (Swipe &amp; Transparency Grid)</strong><br />Compare image revisions side by side or with a draggable swipe divider across History, Index, Worktree, and Stash, complete with zoom, pan, and checkerboard preview.
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/en-files-editor.png"><img src="docs/screenshots/en-files-editor.png" alt="Project files and integrated editor · Browse with color-coded icons, edit with Git gutter markers, or view read-only image previews" width="100%" /></a>
-      <br /><strong>Project Files &amp; Integrated Code Editor</strong><br />Edit code directly or inspect read-only image previews; gutter markers highlight local changes alongside File History and inline Blame.
+      <a href="docs/screenshots/en-branches.png"><img src="docs/screenshots/en-branches.png" alt="Three-position branches and tags tree · Dock beside History to browse local branches, remotes, and tags and filter commits" width="100%" /></a>
+      <br /><strong>Three-Position Branches &amp; Tags Tree</strong><br />Dock the tree beside History (or below repos / hidden) to browse local branches, remotes, and tags and filter commits in one click.
     </td>
   </tr>
   <tr>
@@ -166,6 +168,16 @@ Select any screenshot to view it at full size. The global repository sidebar and
     <td width="50%" valign="top">
       <a href="docs/screenshots/en-fullscreen-diff.png"><img src="docs/screenshots/en-fullscreen-diff.png" alt="Fullscreen full-file diff viewer · Review changes in full context with preserved hunk controls and draggable overview ruler" width="100%" /></a>
       <br /><strong>Fullscreen Full-File Diff Viewer</strong><br />Review changes in complete file context with preserved per-hunk actions, a draggable overview ruler, and split/unified switching.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-files-editor.png"><img src="docs/screenshots/en-files-editor.png" alt="Project files and integrated editor · Browse with color-coded icons, edit with Git gutter markers, or view read-only image previews" width="100%" /></a>
+      <br /><strong>Project Files &amp; Integrated Code Editor</strong><br />Edit code directly or inspect read-only image previews; gutter markers highlight local changes alongside File History and inline Blame.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-located.png"><img src="docs/screenshots/en-located.png" alt="Cross-repository locate and return · Jump directly to a commit without checking out a branch, with one-click return controls" width="100%" /></a>
+      <br /><strong>Cross-Repo Locate &amp; Round-Trip Return</strong><br />Jump straight from cross-repository search into a commit graph without switching branches, then return to results or restore the tab's previous view.
     </td>
   </tr>
   <tr>
