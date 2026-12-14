@@ -32,6 +32,7 @@ mod file_icons;
 mod file_viewer;
 mod graph;
 mod history;
+mod image_diff;
 #[cfg(target_os = "linux")]
 mod linux_window;
 mod markdown_preview;
@@ -349,6 +350,7 @@ pub struct DesktopView {
     diff_scroll: UniformListScrollHandle,
     project_scroll: UniformListScrollHandle,
     history_details: HistoryDetails,
+    images: image_diff::Images,
     custom_tabs: change_menu::CustomTabsUi,
     branches_ui: branches::BranchesPanelUi,
     file_viewer_ui: file_viewer::FileViewerUi,
@@ -680,6 +682,7 @@ impl DesktopView {
             diff_scroll: UniformListScrollHandle::new(),
             project_scroll: UniformListScrollHandle::new(),
             history_details: HistoryDetails::default(),
+            images: Default::default(),
             custom_tabs: change_menu::CustomTabsUi::default(),
             branches_ui,
             file_viewer_ui,
@@ -3551,6 +3554,7 @@ impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "linux")]
         self.linux_window.update(window, cx);
+        self.images.begin_frame(window, cx);
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);

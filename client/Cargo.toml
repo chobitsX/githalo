@@ -9,12 +9,13 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:gpui", "dep:gpui_platform"]
+desktop = ["dep:gpui", "dep:gpui_platform", "dep:image"]
 
 [dependencies]
 async-channel = "2.5"
 chrono = "0.4"
 dirs = "6"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"], optional = true }
 pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.39", features = ["bundled"] }
 sha2 = "0.10"

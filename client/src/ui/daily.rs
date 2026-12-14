@@ -3737,6 +3737,8 @@ impl DesktopView {
         let path = path.to_string_lossy().into_owned();
         let state = &self.workspace.daily;
         let patch = self.daily_ui.patch.as_ref();
+        let image = patch.and_then(|p| self.images.working(&p.diff));
+        let picture = image.is_some();
         let side = patch.map_or(*side, |p| p.diff.side);
         let path_display = patch.map_or_else(|| path.clone(), |patch| path_label(&patch.diff.file));
         let diff_count = patch.map_or(0, |p| {
@@ -3777,6 +3779,7 @@ impl DesktopView {
             .border_color(rgb(theme().border))
             .child(
                 command_button("working-diff-prev", "↑", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .aria_label(tr!(COMMON_PREVIOUS_DIFFERENCE))
@@ -3789,6 +3792,7 @@ impl DesktopView {
             )
             .child(
                 command_button("working-diff-next", "↓", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .aria_label(tr!(COMMON_NEXT_DIFFERENCE))
@@ -3833,9 +3837,10 @@ impl DesktopView {
             })
             .child(div().flex_1())
             .children(patch.map(|patch| self.working_patch_commands(patch, cx)));
-        let show_ws_banner =
-            patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
+        let show_ws_banner = !picture
+            && patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
+            _ if picture => self.image_preview(image.as_ref().unwrap(), width < px(580.), cx),
             _ if (state.diff_loading || self.daily_ui.patch_loader.pending())
                 && patch.is_none() =>
             {
@@ -3862,9 +3867,14 @@ impl DesktopView {
                     tr!(COMMIT_WORKING_TREE_DIFF),
                     format!("{}  ·  {path_display}", side_label(side)),
                 )
-                .child(
-                    self.working_view_controls(width < px(640. * self.ui_scale as f32 / 100.), cx),
-                )
+                .when(!picture, |d| {
+                    d.child(
+                        self.working_view_controls(
+                            width < px(640. * self.ui_scale as f32 / 100.),
+                            cx,
+                        ),
+                    )
+                })
                 .child(
                     icon_button(
                         "fullscreen-working-diff",
@@ -3872,10 +3882,10 @@ impl DesktopView {
                         tr!(COMMON_FULLSCREEN_FULL_FILE_DIFF),
                     )
                     .size(px(24.))
-                    .on_click(cx.listener(|view, _, window, cx| {
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         view.enter_fullscreen_diff(
                             FullscreenDiffSource::Working,
-                            true,
+                            !picture || view.workspace.daily.diff_full_context,
                             None,
                             window,
                             cx,
@@ -3914,6 +3924,8 @@ impl DesktopView {
         };
         let state = &self.workspace.daily;
         let patch = self.daily_ui.patch.as_ref();
+        let image = patch.and_then(|p| self.images.working(&p.diff));
+        let picture = image.is_some();
         let path_display = patch.map_or_else(
             || path.to_string_lossy().into_owned(),
             |p| path_label(&p.diff.file),
@@ -3969,6 +3981,7 @@ impl DesktopView {
             .fullscreen_header_shell(cx)
             .child(
                 command_button("fs-working-prev-diff", "↑", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
@@ -3980,6 +3993,7 @@ impl DesktopView {
             )
             .child(
                 command_button("fs-working-next-diff", "↓", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
@@ -4115,12 +4129,17 @@ impl DesktopView {
                         }),
                 )
             })
-            .child(self.working_view_controls(width < px(1100. * self.ui_scale as f32 / 100.), cx))
+            .when(!picture, |d| {
+                d.child(
+                    self.working_view_controls(width < px(1100. * self.ui_scale as f32 / 100.), cx),
+                )
+            })
             .children(patch.map(|p| self.working_patch_commands(p, cx)));
 
-        let show_ws_banner =
-            patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
+        let show_ws_banner = !picture
+            && patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
+            _ if picture => self.image_preview(image.as_ref().unwrap(), width < px(580.), cx),
             _ if (state.diff_loading || self.daily_ui.patch_loader.pending())
                 && patch.is_none() =>
             {

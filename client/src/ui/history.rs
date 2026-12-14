@@ -2955,9 +2955,16 @@ impl DesktopView {
         &self,
         side_by_side: bool,
         place: DiffPlace,
+        width: Pixels,
         path: &Path,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(request) = &self.workspace.image_diff {
+            return self.image_preview(request, width < px(580.), cx);
+        }
+        if !self.workspace.changes_contiguous && githalo::image_diff::supported(path) {
+            return empty(tr!(IMAGE_DIFF_NONCONTIGUOUS)).into_any_element();
+        }
         self.history_details.rendered_split.set(side_by_side);
         if (self.workspace.diff_loading || self.history_details.patch_loader.pending())
             && self.history_details.patch_ref().is_none()
@@ -3101,6 +3108,7 @@ impl DesktopView {
             .child(self.render_commit_patch_body(
                 self.diff_side_by_side,
                 DiffPlace::Fullscreen,
+                width,
                 &path,
                 cx,
             ))
@@ -3117,6 +3125,7 @@ impl DesktopView {
             .child(self.render_commit_patch_body(
                 self.diff_side_by_side,
                 DiffPlace::Expanded,
+                width,
                 path,
                 cx,
             ))
@@ -3140,6 +3149,7 @@ impl DesktopView {
                     self.diff_side_by_side
                 },
                 DiffPlace::Inline,
+                width,
                 path,
                 cx,
             ))
@@ -3199,6 +3209,8 @@ impl DesktopView {
         place: DiffPlace,
         cx: &mut Context<Self>,
     ) -> Div {
+        let picture = self.workspace.image_diff.is_some()
+            || (!self.workspace.changes_contiguous && githalo::image_diff::supported(path));
         let layout = CommitTools::for_width(place, width, self.ui_scale as f32 / 100.);
         let inline = place == DiffPlace::Inline;
         let narrow = inline && self.uses_preview_layout(width);
@@ -3208,7 +3220,11 @@ impl DesktopView {
         let pos = order.positions.get(path).copied();
         let count = files.len();
         let multi = self.workspace.selected_commits.len();
-        let can_full = multi <= 1 || self.workspace.changes_contiguous;
+        let can_full = if picture {
+            self.workspace.diff_full_context
+        } else {
+            multi <= 1 || self.workspace.changes_contiguous
+        };
         let diff_count = self.history_details.patch.as_ref().map_or(0, |p| {
             if self.diff_side_by_side {
                 p.diff_blocks.len()
@@ -3229,7 +3245,7 @@ impl DesktopView {
                 .border_b_1()
                 .border_color(rgb(theme().border))
         };
-        if !inline {
+        if !inline && !picture {
             for (id, glyph, label, delta) in [
                 ("prev-commit-diff", "↑", tr!(COMMON_PREVIOUS_DIFFERENCE), -1),
                 ("next-commit-diff", "↓", tr!(COMMON_NEXT_DIFFERENCE), 1),
@@ -3249,6 +3265,8 @@ impl DesktopView {
                 );
             }
             bar = bar.child(vertical_rule());
+        }
+        if !inline {
             for (id, glyph, label, next) in [
                 (
                     "prev-commit-file",
@@ -3369,57 +3387,59 @@ impl DesktopView {
                     ),
             );
         }
-        if layout.whitespace {
-            bar = bar.child(self.diff_whitespace_controls("commit-diff-ws", true, cx));
-        }
-        if layout.context {
-            bar = bar.child(self.diff_context_toggle(
-                "commit-diff-context",
-                self.workspace.diff_full_context,
-                can_full,
-                Some(tr!(
-                    LOG_FULL_FILE_CONTEXT_UNAVAILABLE_NON_CONTIGUOUS_COMBINED_COMMITS
-                )),
-                |view, full, cx| view.dispatch(Action::SetDiffFullContext(full), cx),
-                cx,
-            ));
-        }
-        if layout.two_modes && !narrow {
-            bar = bar.child(self.diff_mode_toggle("commit-diff-mode", cx));
-        } else {
-            let split = if narrow {
-                self.history_details.narrow_preview_split
+        if !picture {
+            if layout.whitespace {
+                bar = bar.child(self.diff_whitespace_controls("commit-diff-ws", true, cx));
+            }
+            if layout.context {
+                bar = bar.child(self.diff_context_toggle(
+                    "commit-diff-context",
+                    self.workspace.diff_full_context,
+                    can_full,
+                    Some(tr!(
+                        LOG_FULL_FILE_CONTEXT_UNAVAILABLE_NON_CONTIGUOUS_COMBINED_COMMITS
+                    )),
+                    |view, full, cx| view.dispatch(Action::SetDiffFullContext(full), cx),
+                    cx,
+                ));
+            }
+            if layout.two_modes && !narrow {
+                bar = bar.child(self.diff_mode_toggle("commit-diff-mode", cx));
             } else {
-                self.diff_side_by_side
-            };
-            let (label, tip) = if split {
-                (tr!(COMMON_SPLIT), tr!(COMMON_SWITCH_UNIFIED_DIFF))
-            } else {
-                (tr!(COMMON_UNIFIED_CHANGE), tr!(COMMON_SWITCH_SPLIT_DIFF))
-            };
-            let layout_button = if compact_tools {
-                let target = if split {
-                    Icon::ListTree
+                let split = if narrow {
+                    self.history_details.narrow_preview_split
                 } else {
-                    Icon::PanelRight
+                    self.diff_side_by_side
                 };
-                icon_button("commit-diff-layout", target, tip).size(px(22.))
-            } else {
-                command_button("commit-diff-layout", label, false, true)
-                    .aria_label(tip)
-                    .tooltip(tooltip(tip.to_owned()))
-                    .h(px(22.))
-                    .px(px(5.))
-                    .text_size(px(11.))
-            };
-            bar = bar.child(layout_button.on_click(cx.listener(move |view, _, _, cx| {
-                if narrow {
-                    view.history_details.narrow_preview_split = !split;
-                    cx.notify();
+                let (label, tip) = if split {
+                    (tr!(COMMON_SPLIT), tr!(COMMON_SWITCH_UNIFIED_DIFF))
                 } else {
-                    view.set_diff_side_by_side(!split, cx);
-                }
-            })));
+                    (tr!(COMMON_UNIFIED_CHANGE), tr!(COMMON_SWITCH_SPLIT_DIFF))
+                };
+                let layout_button = if compact_tools {
+                    let target = if split {
+                        Icon::ListTree
+                    } else {
+                        Icon::PanelRight
+                    };
+                    icon_button("commit-diff-layout", target, tip).size(px(22.))
+                } else {
+                    command_button("commit-diff-layout", label, false, true)
+                        .aria_label(tip)
+                        .tooltip(tooltip(tip.to_owned()))
+                        .h(px(22.))
+                        .px(px(5.))
+                        .text_size(px(11.))
+                };
+                bar = bar.child(layout_button.on_click(cx.listener(move |view, _, _, cx| {
+                    if narrow {
+                        view.history_details.narrow_preview_split = !split;
+                        cx.notify();
+                    } else {
+                        view.set_diff_side_by_side(!split, cx);
+                    }
+                })));
+            }
         }
         if layout.file_tools {
             bar = bar
@@ -3450,7 +3470,8 @@ impl DesktopView {
                 )
                 .size(px(23.))
                 .when(
-                    !layout.whitespace
+                    !picture
+                        && !layout.whitespace
                         && (self.diff_ignore_whitespace || self.diff_show_whitespace),
                     |b| b.bg(rgb(theme().brand_bg)),
                 )
@@ -3547,6 +3568,9 @@ impl DesktopView {
                 },
             ),
         ];
+        if self.workspace.image_diff.is_some() {
+            return items;
+        }
         if !tools.whitespace {
             items.push(menu_rule());
             items.extend(self.whitespace_options(cx));

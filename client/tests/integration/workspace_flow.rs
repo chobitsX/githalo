@@ -2062,6 +2062,135 @@ fn project_tree_keeps_rows_until_one_batch_and_respects_intervening_collapse() {
     assert!(!has_tree_entry(&h.workspace, MAIN_FILE));
 }
 
+#[cfg(feature = "desktop")]
+#[test]
+fn image_diff_uses_the_net_range_and_distinguishes_index_from_disk() {
+    use githalo::{
+        image_diff::Request,
+        staging::{self, DiffSide},
+    };
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "pictures", "local");
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    let name = "a picture.PNG";
+    let picture = |width: u32| {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(
+                &vec![42; width as usize * 4],
+                width,
+                1,
+                ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        fs::write(repo.join(name), bytes).unwrap();
+    };
+    for i in 1..=3 {
+        picture(i);
+        git(&repo, &["add", "--", name]);
+        git(&repo, &["commit", "-qm", "test picture"]);
+    }
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("initial image commit", settled);
+    let oids: Vec<_> = h
+        .workspace
+        .commits
+        .iter()
+        .take(3)
+        .map(|c| c.oid.clone())
+        .collect();
+    let load = |h: &mut Harness, count: usize| {
+        h.workspace.dispatch(Action::SelectCommits {
+            oids: oids[..count].to_vec(),
+            primary: Some(oids[0].clone()),
+            anchor: None,
+        });
+        h.wait("read range", |w| !w.changes_loading);
+        h.workspace.dispatch(Action::SelectFile(name.into()));
+        assert!(h.workspace.diff.is_none() && !h.workspace.diff_loading);
+        let request = h.workspace.image_diff.clone().unwrap();
+        h.workspace.dispatch(Action::CloseDiff);
+        assert!(h.workspace.image_diff.is_none());
+        request
+    };
+    let single = load(&mut h, 1);
+    assert_eq!(single.before.unwrap().load(&repo).unwrap().width, 2);
+    assert_eq!(single.after.unwrap().load(&repo).unwrap().width, 3);
+    let pair = load(&mut h, 2);
+    assert_eq!(pair.before.unwrap().load(&repo).unwrap().width, 1);
+    assert_eq!(pair.after.unwrap().load(&repo).unwrap().width, 3);
+    assert!(load(&mut h, 3).before.is_none());
+    picture(4);
+    git(&repo, &["add", "--", name]);
+    picture(5);
+    let snapshot = staging::changes(h.workspace.active_target().unwrap()).unwrap();
+    let staged = staging::diff(&snapshot, DiffSide::Staged, &snapshot.staged[0]).unwrap();
+    let unstaged = staging::diff(&snapshot, DiffSide::Unstaged, &snapshot.unstaged[0]).unwrap();
+    for (d, b, a) in [(&staged, 3, 4), (&unstaged, 4, 5)] {
+        let request = Request::working(d, 1).unwrap();
+        assert_eq!(request.before.unwrap().load(&repo).unwrap().width, b);
+        assert_eq!(request.after.unwrap().load(&repo).unwrap().width, a);
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn project_images_are_read_only_and_refresh_does_not_reuse_a_closed_tab() {
+    use githalo::project_files::ProjectFileContent;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "viewer", "local");
+    let path = PathBuf::from("src/snapshot.PNG");
+    let pointer = "version https://git-lfs.github.com/spec/v1\n";
+    fs::write(repo.join(&path), pointer).unwrap();
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("open project", settled);
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.workspace.dispatch(Action::OpenProjectFile(path.clone()));
+    let image_revision = |w: &Workspace| {
+        let file = &w.open_project_files[0];
+        assert_eq!(w.active_project_file.as_deref(), Some(path.as_path()));
+        assert!(!file.loading && file.error.is_none());
+        assert_eq!(file.content, Some(ProjectFileContent::Image));
+        file.revision
+    };
+    let first = image_revision(&h.workspace);
+    h.workspace.dispatch(Action::SaveProjectFile {
+        path: path.clone(),
+        content: "should not write".into(),
+    });
+    h.workspace.dispatch(Action::OpenProjectFile(path.clone()));
+    assert_eq!(image_revision(&h.workspace), first);
+    h.workspace
+        .dispatch(Action::ReloadProjectFile(path.clone()));
+    let fresh = image_revision(&h.workspace);
+    assert!(fresh > first);
+    h.workspace.dispatch(Action::CloseProjectFile(path.clone()));
+    h.workspace.dispatch(Action::OpenProjectFile(path.clone()));
+    assert!(image_revision(&h.workspace) > fresh);
+    let text = path.with_extension("txt");
+    h.workspace.dispatch(Action::RenameProjectEntry {
+        from: path.clone(),
+        to: text.clone(),
+    });
+    h.wait("image renamed to a text file",|w| w.active_project_file.as_ref()==Some(&text)
+        && matches!(&w.open_project_files[0].content,Some(ProjectFileContent::Text{ content,..}) if content==pointer));
+    h.workspace.dispatch(Action::RenameProjectEntry {
+        from: text,
+        to: path.clone(),
+    });
+    h.wait("restore image preview", |w| {
+        w.active_project_file.as_ref() == Some(&path)
+    });
+    assert!(image_revision(&h.workspace) > fresh);
+    assert_eq!(fs::read_to_string(repo.join(&path)).unwrap(), pointer);
+}
+
 #[test]
 fn cross_history_merges_requests_by_registration_and_previews_without_writes() {
     use githalo::cross_history::{Query, Results, files, patch};

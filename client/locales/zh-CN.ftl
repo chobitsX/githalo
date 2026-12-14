@@ -3256,6 +3256,32 @@ wsl-failed-set-script-permissions-wsl2-wsl = 无法在 WSL2 中设置脚本执�
 wsl-linked-worktree-must-use-same-git-environment = 关联工作树应位于与源仓库相同的 Git 执行环境
 wsl-selected-git-belongs-different-wsl-distribution-than-repository = 所选 Git 位于另一个 WSL 发行版（{ $distro }），与当前仓库所属发行版（{ $distro-other }）不一致
 wsl-wsl2-repositories-cannot-use-windows-git-binary = WSL2（{ $distro }）仓库不能使用 Windows 版 Git，请填写发行版内的 Linux 路径（如 /usr/bin/git）或留空以自动使用默认 git
+
+## Image comparison
+
+image-diff-added = 新增
+image-diff-deleted = 删除
+image-diff-after = 修改后
+image-diff-before = 修改前
+image-diff-fit = 适应
+image-diff-fit-title = 适应窗口
+image-diff-actual-size = 原始像素
+image-diff-zoom-in = 放大
+image-diff-zoom-out = 缩小
+image-diff-grid = 透明网格
+image-diff-wipe = 滑动
+image-diff-pair = 对照
+image-diff-wipe-title = 拖动分隔线对比图片
+image-diff-pan = 滚轮缩放，拖动平移
+image-diff-previous = 上次预览 · { $name }
+image-diff-loading = 正在读取图片…
+image-diff-missing = 无法读取此版本的图片。
+image-diff-invalid = 无法解码这张图片。
+image-diff-unsupported = 暂不支持预览此图片格式。
+image-diff-too-large = 图片超过预览大小限制。
+image-diff-lfs = 此版本只包含 Git LFS 指针，未包含图片数据。
+image-diff-info = { $width } × { $height }  ·  { $format }  ·  { $bits } 位  ·  { $size }
+image-diff-noncontiguous = 请选择单条提交或连续的提交范围来对比图片。
 cross-invalid-date = 请输入有效的起止日期（YYYY-MM-DD）。
 cross-bad-term = 请输入不超过 512 字节的单行搜索词。
 cross-stopped = 搜索已停止

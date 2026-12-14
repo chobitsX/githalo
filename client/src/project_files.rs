@@ -45,6 +45,9 @@ impl FileGitStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ProjectFileContent {
     Directory,
+    /// Decoded on demand by the desktop image viewer, never by the text editor.
+    #[cfg(feature = "desktop")]
+    Image,
     Text {
         content: String,
         total_bytes: u64,
@@ -90,7 +93,7 @@ fn canonical_root(root: &Path) -> Result<PathBuf, String> {
         .map_err(|e| tr_format!(FileCannotAccessRepositoryRoot, root = root.display(), e))
 }
 
-fn resolve_existing(root: &Path, relative: &Path) -> Result<PathBuf, String> {
+pub(crate) fn resolve_existing(root: &Path, relative: &Path) -> Result<PathBuf, String> {
     validate_relative(relative, false)?;
     let root_real = canonical_root(root)?;
     let full = root_real.join(relative);

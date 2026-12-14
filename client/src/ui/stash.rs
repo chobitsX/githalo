@@ -573,6 +573,10 @@ impl DesktopView {
                 )
             };
         };
+        let image = self.stash_ui.file.as_ref().and_then(|file| {
+            githalo::image_diff::Request::stash(self.active_worktree()?, entry, file)
+        });
+        let picture = image.is_some();
         let (title, origin) = stash_title(&entry.message);
         let time = entry
             .saved_at_secs()
@@ -596,7 +600,9 @@ impl DesktopView {
         } else {
             self.stash_files(entry, cx)
         };
-        let diff = if (state.diff_loading || self.stash_ui.patch_loader.pending())
+        let diff = if let Some(image) = &image {
+            self.image_preview(image, available < px(580.), cx)
+        } else if (state.diff_loading || self.stash_ui.patch_loader.pending())
             && self.stash_ui.patch.is_none()
         {
             empty(tr!(STASH_PANEL_LOADING_STASH_DIFF_ACTION)).into_any_element()
@@ -674,21 +680,25 @@ impl DesktopView {
                             r.child(div().text_color(rgb(theme().muted)).child(part))
                         })
                     })
-                    .child(self.diff_whitespace_controls("stash-diff-ws", true, cx))
-                    .child(self.diff_context_toggle(
-                        "stash-diff-context",
-                        self.workspace.stashes.diff_full_context,
-                        true,
-                        None,
-                        |view, full, cx| {
-                            view.dispatch(
-                                Action::Stash(Box::new(StashAction::SetDiffFullContext(full))),
+                    .when(!picture, |row| {
+                        row.child(self.diff_whitespace_controls("stash-diff-ws", true, cx))
+                            .child(self.diff_context_toggle(
+                                "stash-diff-context",
+                                self.workspace.stashes.diff_full_context,
+                                true,
+                                None,
+                                |view, full, cx| {
+                                    view.dispatch(
+                                        Action::Stash(Box::new(StashAction::SetDiffFullContext(
+                                            full,
+                                        ))),
+                                        cx,
+                                    );
+                                },
                                 cx,
-                            );
-                        },
-                        cx,
-                    ))
-                    .child(self.diff_mode_toggle("stash-diff-mode", cx))
+                            ))
+                            .child(self.diff_mode_toggle("stash-diff-mode", cx))
+                    })
                     .child(
                         icon_button(
                             "fullscreen-stash-diff",
@@ -697,10 +707,10 @@ impl DesktopView {
                         )
                         .size(px(23.))
                         .when(self.stash_ui.file.is_some(), |btn| {
-                            btn.on_click(cx.listener(|view, _, window, cx| {
+                            btn.on_click(cx.listener(move |view, _, window, cx| {
                                 view.enter_fullscreen_diff(
                                     FullscreenDiffSource::Stash,
-                                    true,
+                                    !picture || view.workspace.stashes.diff_full_context,
                                     None,
                                     window,
                                     cx,
@@ -750,6 +760,10 @@ impl DesktopView {
         let (title, _) = stash_title(&entry.message);
         let part = part_label(&file.part);
         let path = stash_path(&file.change);
+        let image = self
+            .active_worktree()
+            .and_then(|target| githalo::image_diff::Request::stash(target, &entry, &file));
+        let picture = image.is_some();
         let writable = self.stash_can_write();
         let current_idx = state.files.iter().position(|f| f == &file);
         let prev_file = current_idx
@@ -769,6 +783,7 @@ impl DesktopView {
             self.fullscreen_header_shell(cx)
                 .child(
                     command_button("fs-stash-prev-diff", "↑", false, diff_count > 0)
+                        .when(picture, |button| button.hidden())
                         .h(px(23.))
                         .px(px(6.))
                         .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
@@ -780,6 +795,7 @@ impl DesktopView {
                 )
                 .child(
                     command_button("fs-stash-next-diff", "↓", false, diff_count > 0)
+                        .when(picture, |button| button.hidden())
                         .h(px(23.))
                         .px(px(6.))
                         .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
@@ -871,21 +887,23 @@ impl DesktopView {
                             )
                         }),
                 )
-                .child(self.diff_whitespace_controls("fs-stash-diff-ws", true, cx))
-                .child(self.diff_context_toggle(
-                    "fs-stash-diff-context",
-                    self.workspace.stashes.diff_full_context,
-                    true,
-                    None,
-                    |view, full, cx| {
-                        view.dispatch(
-                            Action::Stash(Box::new(StashAction::SetDiffFullContext(full))),
+                .when(!picture, |row| {
+                    row.child(self.diff_whitespace_controls("fs-stash-diff-ws", true, cx))
+                        .child(self.diff_context_toggle(
+                            "fs-stash-diff-context",
+                            self.workspace.stashes.diff_full_context,
+                            true,
+                            None,
+                            |view, full, cx| {
+                                view.dispatch(
+                                    Action::Stash(Box::new(StashAction::SetDiffFullContext(full))),
+                                    cx,
+                                );
+                            },
                             cx,
-                        );
-                    },
-                    cx,
-                ))
-                .child(self.diff_mode_toggle("fs-stash-diff-mode", cx))
+                        ))
+                        .child(self.diff_mode_toggle("fs-stash-diff-mode", cx))
+                })
                 .child(
                     command_button(
                         "fs-stash-apply",
@@ -923,6 +941,8 @@ impl DesktopView {
                     .on_click(cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx))),
             )
             .into_any_element()
+        } else if let Some(image) = &image {
+            self.image_preview(image, false, cx)
         } else if (state.diff_loading || self.stash_ui.patch_loader.pending())
             && self.stash_ui.patch.is_none()
         {

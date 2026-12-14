@@ -73,6 +73,7 @@ pub(super) struct CommitChangeDirTarget {
 #[derive(Clone)]
 pub(super) enum DiffTabSource {
     CommitFile {
+        contiguous: bool,
         target: WorktreeTarget,
         oids: Vec<String>,
         file: ChangedFile,
@@ -104,6 +105,7 @@ pub(super) enum CustomMainTabKind {
         empty_notice: Option<String>,
         ignored_ws_empty: bool,
         raw_diff: Option<std::sync::Arc<str>>,
+        images: Option<Box<githalo::image_diff::Request>>,
         diff_applicable: bool,
         local_file_exists: bool,
         full_context: bool,
@@ -1251,6 +1253,7 @@ impl DesktopView {
                 empty_notice: None,
                 ignored_ws_empty: false,
                 raw_diff: None,
+                images: None,
                 diff_applicable: false,
                 local_file_exists: false,
                 full_context: false,
@@ -1260,6 +1263,7 @@ impl DesktopView {
                 scroll: UniformListScrollHandle::new(),
                 undo_stack: Vec::new(),
                 source: Box::new(DiffTabSource::CommitFile {
+                    contiguous: oids.len() <= 1 || self.workspace.changes_contiguous,
                     target: target.clone(),
                     oids: oids.clone(),
                     file: file.clone(),
@@ -1332,6 +1336,7 @@ impl DesktopView {
                 empty_notice: None,
                 ignored_ws_empty: false,
                 raw_diff: None,
+                images: None,
                 diff_applicable: false,
                 local_file_exists: false,
                 full_context: true,
@@ -1341,6 +1346,7 @@ impl DesktopView {
                 scroll: UniformListScrollHandle::new(),
                 undo_stack: Vec::new(),
                 source: Box::new(DiffTabSource::CommitFile {
+                    contiguous: true,
                     target: target.clone(),
                     oids: vec![to_oid.clone()],
                     file: file.clone(),
@@ -1419,20 +1425,52 @@ impl DesktopView {
         parent_oid: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let Some((req, full_context)) = self.custom_tabs.find_mut(tab_id).and_then(|tab| {
-            let CustomMainTabKind::Diff {
-                full_context,
-                request_seq,
-                ..
-            } = &mut tab.kind
-            else {
-                return None;
-            };
-            *request_seq = request_seq.wrapping_add(1);
-            Some((*request_seq, *full_context))
-        }) else {
+        let Some(tab) = self.custom_tabs.find_mut(tab_id) else {
             return;
         };
+        let CustomMainTabKind::Diff {
+            source,
+            loading,
+            images,
+            empty_notice,
+            full_context,
+            request_seq,
+            ..
+        } = &mut tab.kind
+        else {
+            return;
+        };
+        *request_seq = request_seq.wrapping_add(1);
+        let (req, full_context) = (*request_seq, *full_context);
+        if githalo::image_diff::supports_change(&file)
+            && let (Some(first), Some(last)) = (oids.first(), oids.last())
+        {
+            use githalo::image_diff::{Request, Version};
+            if matches!(
+                source.as_ref(),
+                DiffTabSource::CommitFile {
+                    contiguous: false,
+                    ..
+                }
+            ) {
+                *empty_notice = Some(tr!(IMAGE_DIFF_NONCONTIGUOUS).to_owned());
+            } else {
+                let base = parent_oid
+                    .map(Version::Commit)
+                    .unwrap_or_else(|| Version::Parent(last.clone(), 1));
+                *images = Request::between(
+                    &target,
+                    &file,
+                    Some(base),
+                    Version::Commit(first.clone()),
+                    0,
+                )
+                .map(Box::new);
+            }
+            *loading = false;
+            cx.notify();
+            return;
+        }
         let ignore_whitespace = self.diff_ignore_whitespace;
         cx.spawn(async move |this, cx| {
             let root = target.root.clone();
@@ -1580,6 +1618,7 @@ impl DesktopView {
                 empty_notice: None,
                 ignored_ws_empty: false,
                 raw_diff: None,
+                images: None,
                 diff_applicable: false,
                 local_file_exists: false,
                 full_context: false,
@@ -1676,6 +1715,7 @@ impl DesktopView {
                         empty_notice,
                         ignored_ws_empty,
                         raw_diff,
+                        images,
                         diff_applicable,
                         local_file_exists,
                         request_seq,
@@ -1690,8 +1730,43 @@ impl DesktopView {
                     *loading = false;
                     *applying_block = false;
                     *diff_block_idx = 0;
+                    *images = None;
                     match result {
                         Ok((cmp, data, applicable)) => {
+                            if let DiffTabSource::LocalCompare {
+                                target,
+                                file,
+                                use_before,
+                                ..
+                            } = source.as_ref()
+                            {
+                                use githalo::image_diff::{Request, Side, Version, supported};
+                                let before_path = if *use_before {
+                                    file.previous_path.as_ref().unwrap_or(&file.path)
+                                } else {
+                                    &file.path
+                                };
+                                if (cmp.left_exists || cmp.right_exists)
+                                    && (supported(before_path) || supported(&cmp.local_path))
+                                {
+                                    *images = Some(Box::new(Request {
+                                        target: target.clone(),
+                                        before: cmp
+                                            .left_oid
+                                            .as_ref()
+                                            .filter(|_| cmp.left_exists)
+                                            .map(|oid| Side {
+                                                version: Version::Commit(oid.clone()),
+                                                path: before_path.clone(),
+                                            }),
+                                        after: cmp.right_exists.then(|| Side {
+                                            version: Version::Worktree,
+                                            path: cmp.local_path.clone(),
+                                        }),
+                                        generation: req,
+                                    }));
+                                }
+                            }
                             *left_label = cmp.left_label;
                             *right_label = cmp.right_label;
                             *local_file_exists = cmp.right_exists;
@@ -1704,7 +1779,14 @@ impl DesktopView {
                                 *local_path = cmp.local_path;
                                 *left_oid = cmp.left_oid;
                             }
-                            if !cmp.left_exists && !cmp.right_exists {
+                            if images.is_some() {
+                                *error = None;
+                                *empty_notice = None;
+                                *ignored_ws_empty = false;
+                                *diff_applicable = false;
+                                *raw_diff = None;
+                                *patch = None;
+                            } else if !cmp.left_exists && !cmp.right_exists {
                                 *error = None;
                                 *raw_diff = None;
                                 *diff_applicable = false;
@@ -1785,6 +1867,7 @@ impl DesktopView {
                 oids,
                 file,
                 parent_oid,
+                ..
             } => self.load_commit_diff_tab_async(tab_id, target, oids, file, parent_oid, cx),
             DiffTabSource::LocalCompare {
                 target,
@@ -2097,6 +2180,7 @@ impl DesktopView {
         }
         let name = file_name(&path);
         let id = self.custom_tabs.alloc_id();
+        let image = githalo::image_diff::supported(&path);
         let tab = CustomMainTab {
             id,
             key,
@@ -2107,9 +2191,9 @@ impl DesktopView {
                 path: path.clone(),
                 oid: oid.clone(),
                 short_oid: short,
-                loading: true,
+                loading: !image,
                 error: None,
-                content: None,
+                content: image.then_some(ProjectFileContent::Image),
                 editor: None,
             },
         };
@@ -2117,6 +2201,9 @@ impl DesktopView {
         self.deactivate_other_main_panes(cx);
         self.custom_tabs.active_id = Some(id);
         cx.notify();
+        if image {
+            return;
+        }
 
         cx.spawn(async move |this, cx| {
             let root = target.root.clone();
@@ -2264,6 +2351,7 @@ impl DesktopView {
                 scroll,
                 undo_stack,
                 source,
+                images,
                 ..
             } => {
                 let diff_count = patch.as_ref().map_or(0, |p| {
@@ -2290,14 +2378,18 @@ impl DesktopView {
                     )),
                     DiffTabSource::CommitFile { .. } => None,
                 };
-                let can_full_context = match source.as_ref() {
-                    DiffTabSource::LocalCompare { .. } => true,
-                    DiffTabSource::CommitFile { oids, .. } => {
-                        oids.len() <= 1 || self.workspace.changes_contiguous
+                let can_full_context = if images.is_some() {
+                    *full_context
+                } else {
+                    match source.as_ref() {
+                        DiffTabSource::LocalCompare { .. } => true,
+                        DiffTabSource::CommitFile { contiguous, .. } => *contiguous,
                     }
                 };
-                let can_apply_blocks =
-                    local_actions.is_some() && *diff_applicable && !self.diff_ignore_whitespace;
+                let can_apply_blocks = images.is_none()
+                    && local_actions.is_some()
+                    && *diff_applicable
+                    && !self.diff_ignore_whitespace;
                 let writable = self.daily_can_write();
                 let refresh_enabled = !*loading && !*applying_block;
                 let undo_enabled = undo_count > 0 && writable && refresh_enabled;
@@ -2313,6 +2405,7 @@ impl DesktopView {
                     .border_color(rgb(theme().border))
                     .child(
                         command_button("custom-diff-prev", "↑", false, diff_count > 0)
+                            .when(images.is_some(), |button| button.hidden())
                             .h(px(23.))
                             .px(px(6.))
                             .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
@@ -2324,6 +2417,7 @@ impl DesktopView {
                     )
                     .child(
                         command_button("custom-diff-next", "↓", false, diff_count > 0)
+                            .when(images.is_some(), |button| button.hidden())
                             .h(px(23.))
                             .px(px(6.))
                             .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
@@ -2442,36 +2536,40 @@ impl DesktopView {
                             )
                         })
                     })
-                    .child(self.diff_whitespace_controls("custom-diff-ws", true, cx))
-                    .child(self.diff_context_toggle(
-                        "custom-diff-context",
-                        *full_context,
-                        can_full_context,
-                        None,
-                        move |view, next, cx| {
-                            view.set_custom_diff_full_context(tab_id, next, cx);
-                        },
-                        cx,
-                    ))
-                    .child(
-                        command_button(
-                            "custom-diff-toggle-mode",
-                            if self.diff_side_by_side {
-                                tr!(CHANGE_SIDE_SIDE)
-                            } else {
-                                tr!(COMMON_UNIFIED_CHANGE)
-                            },
-                            false,
-                            true,
-                        )
-                        .h(px(23.))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.diff_side_by_side = !view.diff_side_by_side;
-                            view.save_preferences();
-                            view.refresh_app_menus(cx);
-                            cx.notify();
-                        })),
-                    )
+                    .when(images.is_none(), |bar| {
+                        bar.child(self.diff_whitespace_controls("custom-diff-ws", true, cx))
+                            .child(self.diff_context_toggle(
+                                "custom-diff-context",
+                                *full_context,
+                                can_full_context,
+                                None,
+                                move |view, next, cx| {
+                                    view.set_custom_diff_full_context(tab_id, next, cx);
+                                },
+                                cx,
+                            ))
+                            .child(
+                                command_button(
+                                    "custom-diff-toggle-mode",
+                                    if self.diff_side_by_side {
+                                        tr!(CHANGE_SIDE_SIDE)
+                                    } else {
+                                        tr!(COMMON_UNIFIED_CHANGE)
+                                    },
+                                    false,
+                                    true,
+                                )
+                                .h(px(23.))
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.diff_side_by_side = !view.diff_side_by_side;
+                                        view.save_preferences();
+                                        view.refresh_app_menus(cx);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                    })
                     .child(
                         icon_button(
                             "custom-diff-fullscreen",
@@ -2500,24 +2598,28 @@ impl DesktopView {
                             })),
                     );
 
-                let body = self.render_custom_diff_body(
-                    tab_id,
-                    "custom-tab-diff-list",
-                    *loading,
-                    error,
-                    empty_notice,
-                    *ignored_ws_empty,
-                    patch,
-                    *full_context,
-                    can_full_context,
-                    can_apply_blocks,
-                    *applying_block,
-                    writable,
-                    left_label,
-                    right_label,
-                    scroll,
-                    cx,
-                );
+                let body = if let Some(request) = images {
+                    self.image_preview(request, false, cx)
+                } else {
+                    self.render_custom_diff_body(
+                        tab_id,
+                        "custom-tab-diff-list",
+                        *loading,
+                        error,
+                        empty_notice,
+                        *ignored_ws_empty,
+                        patch,
+                        *full_context,
+                        can_full_context,
+                        can_apply_blocks,
+                        *applying_block,
+                        writable,
+                        left_label,
+                        right_label,
+                        scroll,
+                        cx,
+                    )
+                };
 
                 div()
                     .flex()
@@ -2670,6 +2772,33 @@ impl DesktopView {
                         .flex()
                         .flex_col()
                         .child(ed.clone())
+                        .into_any_element()
+                } else if let Some(ProjectFileContent::Image) = content {
+                    use githalo::image_diff::{Side, Version};
+                    let (tools, body) = self.file_image_preview(
+                        target,
+                        Side {
+                            version: Version::Commit(oid.clone()),
+                            path: path.clone(),
+                        },
+                        0,
+                        cx,
+                    );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .child(
+                            tools
+                                .flex_none()
+                                .h(px(34.))
+                                .px(px(10.))
+                                .border_b_1()
+                                .border_color(rgb(theme().border)),
+                        )
+                        .child(body)
                         .into_any_element()
                 } else if let Some(ProjectFileContent::Binary { total_bytes }) = content {
                     empty(tr_format!(
@@ -2868,6 +2997,7 @@ impl DesktopView {
             scroll,
             undo_stack,
             source,
+            images,
             ..
         } = &tab.kind
         else {
@@ -2909,11 +3039,9 @@ impl DesktopView {
         };
         let can_full_context = match source.as_ref() {
             DiffTabSource::LocalCompare { .. } => true,
-            DiffTabSource::CommitFile { oids, .. } => {
-                oids.len() <= 1 || self.workspace.changes_contiguous
-            }
+            DiffTabSource::CommitFile { contiguous, .. } => *contiguous,
         };
-        let can_apply_blocks = local_actions.is_some() && *diff_applicable;
+        let can_apply_blocks = images.is_none() && local_actions.is_some() && *diff_applicable;
         let writable = self.daily_can_write();
         let refresh_enabled = !*loading && !*applying_block;
         let undo_enabled = undo_count > 0 && writable && refresh_enabled;
@@ -2922,6 +3050,7 @@ impl DesktopView {
             .fullscreen_header_shell(cx)
             .child(
                 command_button("fs-custom-diff-prev", "↑", false, diff_count > 0)
+                    .when(images.is_some(), |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
@@ -2933,6 +3062,7 @@ impl DesktopView {
             )
             .child(
                 command_button("fs-custom-diff-next", "↓", false, diff_count > 0)
+                    .when(images.is_some(), |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
@@ -3055,37 +3185,43 @@ impl DesktopView {
                     )
                 })
             })
-            .child(self.diff_whitespace_controls("fs-custom-diff-ws", true, cx))
-            .child(self.diff_context_toggle(
-                "fs-custom-diff-context",
+            .when(images.is_none(), |bar| {
+                bar.child(self.diff_whitespace_controls("fs-custom-diff-ws", true, cx))
+                    .child(self.diff_context_toggle(
+                        "fs-custom-diff-context",
+                        *full_context,
+                        can_full_context,
+                        None,
+                        move |view, next, cx| {
+                            view.set_custom_diff_full_context(tab_id, next, cx);
+                        },
+                        cx,
+                    ))
+                    .child(self.diff_mode_toggle("fs-custom-diff-mode", cx))
+            });
+
+        let body = if let Some(request) = images {
+            self.image_preview(request, false, cx)
+        } else {
+            self.render_custom_diff_body(
+                tab_id,
+                "fullscreen-custom-tab-diff-list",
+                *loading,
+                error,
+                empty_notice,
+                *ignored_ws_empty,
+                patch,
                 *full_context,
                 can_full_context,
-                None,
-                move |view, next, cx| {
-                    view.set_custom_diff_full_context(tab_id, next, cx);
-                },
+                can_apply_blocks,
+                *applying_block,
+                writable,
+                left_label,
+                right_label,
+                scroll,
                 cx,
-            ))
-            .child(self.diff_mode_toggle("fs-custom-diff-mode", cx));
-
-        let body = self.render_custom_diff_body(
-            tab_id,
-            "fullscreen-custom-tab-diff-list",
-            *loading,
-            error,
-            empty_notice,
-            *ignored_ws_empty,
-            patch,
-            *full_context,
-            can_full_context,
-            can_apply_blocks,
-            *applying_block,
-            writable,
-            left_label,
-            right_label,
-            scroll,
-            cx,
-        );
+            )
+        };
 
         div()
             .flex()

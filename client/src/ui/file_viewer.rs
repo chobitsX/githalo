@@ -1,4 +1,5 @@
 use githalo::i18n::msg;
+use githalo::image_diff::{Side, Version};
 use githalo::tr;
 use githalo::tr_format;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -337,7 +338,7 @@ pub(super) fn open_with_default_app(abs_path: &Path, _cx: &App) -> Result<(), St
         .map_err(|e| tr_format!(EditorFailedOpenDefaultApp, e))
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(super) fn format_bytes(bytes: u64) -> String {
     if bytes < 1024 {
         format!("{bytes} B")
     } else if bytes < 1024 * 1024 {
@@ -767,7 +768,10 @@ impl DesktopView {
             self.show_shelf_patch(false, cx);
         }
         self.file_viewer_ui.selected_tree_path = Some(path.clone());
-        if focus_editor {
+        if githalo::image_diff::supported(&path) {
+            self.file_viewer_ui.pending_focus_path = None;
+            self.focus.focus(window, cx);
+        } else if focus_editor {
             self.file_viewer_ui.pending_focus_path = Some(path.clone());
         }
         self.dispatch(Action::OpenProjectFile(path.clone()), cx);
@@ -935,7 +939,9 @@ impl DesktopView {
     }
 
     pub(super) fn force_reload_project_file(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.file_viewer_ui.force_reload_paths.insert(path.clone());
+        if self.file_viewer_ui.editors.contains_key(&path) {
+            self.file_viewer_ui.force_reload_paths.insert(path.clone());
+        }
         self.dispatch(Action::ReloadProjectFile(path), cx);
     }
 
@@ -1120,6 +1126,22 @@ impl DesktopView {
                         })),
                 )
             });
+        let (image_tools, image_body) = if matches!(open.content, Some(ProjectFileContent::Image))
+            && let Some(target) = &target
+        {
+            let (tools, body) = self.file_image_preview(
+                target,
+                Side {
+                    version: Version::Worktree,
+                    path: path.clone(),
+                },
+                open.revision,
+                cx,
+            );
+            (Some(tools), Some(body))
+        } else {
+            (None, None)
+        };
         let header = div()
             .flex()
             .items_center()
@@ -1214,7 +1236,25 @@ impl DesktopView {
                     )
                 })
             })
-            .child(div().flex_1())
+            .child(image_tools.unwrap_or_else(|| div().flex_1()))
+            .when(image_body.is_some(), |bar| {
+                bar.when_some(abs_open.clone(), |bar, full| {
+                    bar.child(
+                        icon_button(
+                            "image-open-default",
+                            Icon::Eye,
+                            tr!(EDITOR_OPEN_DEFAULT_APP),
+                        )
+                        .size(px(24.))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if let Err(err) = open_with_default_app(&full, cx) {
+                                view.notice = Some(err);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                })
+            })
             .when(editor.is_some() && show_editor, |bar| {
                 bar.child(
                     icon_button(
@@ -1580,6 +1620,8 @@ impl DesktopView {
             empty(tr!(EDITOR_LOADING_FILE_CONTENTS_ACTION)).into_any_element()
         } else if let Some(err) = &open.error {
             empty(err.clone()).into_any_element()
+        } else if let Some(image) = image_body {
+            image
         } else if let Some(editor) = editor.clone() {
             if is_markdown && md_mode == MarkdownViewMode::Preview {
                 if let Some(preview_entity) = preview {

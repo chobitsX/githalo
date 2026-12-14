@@ -3460,6 +3460,32 @@ wsl-failed-set-script-permissions-wsl2-wsl = Could not set script permissions in
 wsl-linked-worktree-must-use-same-git-environment = The linked worktree must use the same Git environment as its source repository
 wsl-selected-git-belongs-different-wsl-distribution-than-repository = Selected Git belongs to a different WSL distribution ({ $distro }) than this repository ({ $distro-other })
 wsl-wsl2-repositories-cannot-use-windows-git-binary = WSL2 ({ $distro }) repositories cannot use a Windows Git binary. Enter a Linux path inside the distribution (e.g. /usr/bin/git) or leave empty to use the default git
+
+## Image comparison
+
+image-diff-added = Added
+image-diff-deleted = Deleted
+image-diff-after = After
+image-diff-before = Before
+image-diff-fit = Fit
+image-diff-fit-title = Fit to view
+image-diff-actual-size = Actual pixels
+image-diff-zoom-in = Zoom in
+image-diff-zoom-out = Zoom out
+image-diff-grid = Transparency grid
+image-diff-wipe = Swipe
+image-diff-pair = Compare
+image-diff-wipe-title = Drag the divider to compare images
+image-diff-pan = Scroll to zoom. Drag to pan.
+image-diff-previous = Previous preview · { $name }
+image-diff-loading = Loading images…
+image-diff-missing = Could not read this version of the image.
+image-diff-invalid = This image could not be decoded.
+image-diff-unsupported = Preview unavailable for this image format.
+image-diff-too-large = Image exceeds the preview size limit.
+image-diff-lfs = This version contains a Git LFS pointer. The image is not stored in the blob.
+image-diff-info = { $width } × { $height }  ·  { $format }  ·  { $bits }-bit  ·  { $size }
+image-diff-noncontiguous = Select one commit or a continuous range to compare images.
 cross-invalid-date = Enter a valid start and end date (YYYY-MM-DD).
 cross-bad-term = Enter a single line of up to 512 bytes.
 cross-stopped = Search stopped

@@ -699,12 +699,43 @@ impl Workspace {
         options: history::DiffQueryOptions,
     ) -> bool {
         self.browse.pending_patch = None;
-        if revisions.len() > 32 {
-            return false;
-        }
         let Some(target) = self.browse_target() else {
             return false;
         };
+        #[cfg(feature = "desktop")]
+        {
+            use crate::image_diff::{self, Request, Version};
+            self.image_diff = None;
+            if image_diff::supports_change(file) {
+                // Only a contiguous selection has a single before/after pair.
+                // In either case skip the binary patch and its text parser.
+                if self.changes_contiguous
+                    && let (Some(newest), Some(oldest)) = (revisions.first(), revisions.last())
+                {
+                    let base = parent.clone().or_else(|| {
+                        self.commit_position(oldest)
+                            .and_then(|i| self.commits[i].parents.first().cloned())
+                    });
+                    self.image_diff =
+                        Request::between(
+                            &target,
+                            file,
+                            Some(base.map_or_else(
+                                || Version::Parent(oldest.clone(), 1),
+                                Version::Commit,
+                            )),
+                            Version::Commit(newest.clone()),
+                            0,
+                        );
+                }
+                self.diff = None;
+                self.diff_loading = false;
+                return true;
+            }
+        }
+        if revisions.len() > 32 {
+            return false;
+        }
         let key = super::browse_cache::PatchKey {
             target,
             revisions: revisions.to_vec(),
@@ -842,6 +873,10 @@ impl Workspace {
     }
 
     pub(super) fn close_diff(&mut self) {
+        #[cfg(feature = "desktop")]
+        {
+            self.image_diff = None;
+        }
         self.browse.pending_patch = None;
         self.patch_request = self.next_id();
         self.latest_patch_request
@@ -1028,12 +1063,26 @@ impl Workspace {
                 inline_blame_loading: false,
             });
         }
-        self.queue_project_text(target.root, path, true);
+        self.queue_project_file(target.root, path, true);
     }
 
-    fn queue_project_text(&mut self, root: PathBuf, path: PathBuf, foreground: bool) {
+    fn queue_project_file(&mut self, root: PathBuf, path: PathBuf, foreground: bool) {
         let request = self.next_id();
         self.project_gutter_requests.remove(&path);
+        // The visible image view owns its bounded read. Avoid reading a text
+        // prefix and scheduling line markers for each open image on refresh.
+        #[cfg(feature = "desktop")]
+        if crate::image_diff::supported(&path) {
+            self.project_file_requests.remove(&path);
+            if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
+                entry.content = Some(ProjectFileContent::Image);
+                entry.loading = false;
+                entry.error = None;
+                // A reopen must not alias an older cache entry for the same path.
+                entry.revision = request;
+            }
+            return;
+        }
         self.project_file_requests.insert(path.clone(), request);
         let pool = if foreground {
             &self.runtime.detail
@@ -1060,7 +1109,7 @@ impl Workspace {
             .map(|f| f.path.clone())
             .collect();
         for path in paths {
-            self.queue_project_text(target.root.clone(), path, false);
+            self.queue_project_file(target.root.clone(), path, false);
         }
     }
 
@@ -1136,6 +1185,10 @@ impl Workspace {
     }
 
     pub(super) fn save_project_file(&mut self, path: PathBuf, content: String) {
+        #[cfg(feature = "desktop")]
+        if crate::image_diff::supported(&path) {
+            return;
+        }
         let Some(target) = self.current_target() else {
             return;
         };
@@ -1348,6 +1401,10 @@ impl Workspace {
                 self.load_working_changes();
             }
             Ok(ProjectFileMutation::Renamed { from, to }) => {
+                #[cfg(feature = "desktop")]
+                let changes_image_type = crate::image_diff::supported(&from)
+                    != crate::image_diff::supported(&to)
+                    && self.open_project_files.iter().any(|f| f.path == from);
                 for open in &mut self.open_project_files {
                     if open.path == from {
                         open.path = to.clone();
@@ -1361,6 +1418,11 @@ impl Workspace {
                     } else if let Ok(suffix) = active.strip_prefix(&from) {
                         *active = to.join(suffix);
                     }
+                }
+                #[cfg(feature = "desktop")]
+                if changes_image_type {
+                    self.project_file_requests.remove(&from);
+                    self.queue_project_file(target.root.clone(), to.clone(), true);
                 }
                 self.message = Some(tr_format!(
                     WorkspaceDetailsRenamed,

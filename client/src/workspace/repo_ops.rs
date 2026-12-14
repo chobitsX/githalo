@@ -421,6 +421,10 @@ pub struct RepoOpsState {
 }
 
 impl RepoOpsState {
+    pub fn comparison_request(&self) -> u64 {
+        self.compare_diff_request
+    }
+
     fn remember_inspect(&mut self) {
         if let Some(data) = self.file_inspect.as_ref()
             && !self.file_inspect_loading
@@ -1855,6 +1859,13 @@ impl Workspace {
                     self.repo_ops.compare_diff_loading = false;
                     return;
                 };
+                #[cfg(feature = "desktop")]
+                if crate::image_diff::supports_change(&file) {
+                    compare.selected_file = Some(file);
+                    compare.diff = None;
+                    self.repo_ops.compare_diff_loading = false;
+                    return;
+                }
                 if crate::git::is_oid(from_oid.as_bytes()) && crate::git::is_oid(to_oid.as_bytes())
                 {
                     if let Some(diff) = self.browse.patches.get(&key) {
@@ -1928,6 +1939,15 @@ impl Workspace {
                 if !self.repo_ops.compare.as_ref().is_some_and(|c| {
                     c.target == target && c.to_working_tree && c.from_oid == from_oid
                 }) {
+                    self.repo_ops.compare_diff_loading = false;
+                    return;
+                }
+                #[cfg(feature = "desktop")]
+                if crate::image_diff::supports_change(&file)
+                    && let Some(compare) = self.repo_ops.compare.as_mut()
+                {
+                    compare.selected_file = Some(file);
+                    compare.diff = None;
                     self.repo_ops.compare_diff_loading = false;
                     return;
                 }

@@ -438,6 +438,8 @@ pub struct Workspace {
     pub selected_file: Option<PathBuf>,
     pub selected_file_parent: Option<String>,
     pub diff: Option<Arc<str>>,
+    #[cfg(feature = "desktop")]
+    pub image_diff: Option<crate::image_diff::Request>,
     pub diff_full_context: bool,
     pub diff_ignore_whitespace: bool,
     pub tree: Vec<ProjectEntry>,
@@ -555,6 +557,8 @@ impl Workspace {
                 selected_file: None,
                 selected_file_parent: None,
                 diff: None,
+                #[cfg(feature = "desktop")]
+                image_diff: None,
                 diff_full_context: false,
                 diff_ignore_whitespace: false,
                 tree: vec![],

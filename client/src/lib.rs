@@ -11,6 +11,8 @@ pub mod git_env;
 pub mod history;
 pub mod history_ops;
 pub mod i18n;
+#[cfg(feature = "desktop")]
+pub mod image_diff;
 pub mod markdown;
 pub mod merge_ops;
 pub mod nested;

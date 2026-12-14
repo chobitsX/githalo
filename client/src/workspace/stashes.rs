@@ -216,6 +216,13 @@ impl Workspace {
         let key = (entry_key(&entry), file.clone(), options);
         self.stashes.patch_read.cancel();
         self.stashes.pending = None;
+        #[cfg(feature = "desktop")]
+        if crate::image_diff::supports_change(&file.change) {
+            // The validated stash file list already identifies both Git blobs.
+            self.stashes.diff = None;
+            self.stashes.diff_loading = false;
+            return;
+        }
         if !same_target && let Some(text) = self.stashes.patches.get(&key) {
             self.stashes.diff = Some(text.clone());
             self.stashes.diff_loading = false;

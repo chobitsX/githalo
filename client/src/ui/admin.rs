@@ -2711,8 +2711,24 @@ impl DesktopView {
                     .p(px(5.))
                     .child(left_content);
 
-                let right_content: AnyElement = if state.compare_diff_loading && data.diff.is_none()
-                {
+                let images = data.selected_file.as_ref().and_then(|file| {
+                    use githalo::image_diff::{Request, Version};
+                    let (after, generation) = if data.to_working_tree {
+                        (Version::Worktree, state.comparison_request())
+                    } else {
+                        (Version::Commit(data.to_oid.clone()), 0)
+                    };
+                    Request::between(
+                        &data.target,
+                        file,
+                        Some(Version::Commit(data.from_oid.clone())),
+                        after,
+                        generation,
+                    )
+                });
+                let right_content: AnyElement = if let Some(request) = &images {
+                    self.image_preview(request, true, cx)
+                } else if state.compare_diff_loading && data.diff.is_none() {
                     div()
                         .p(px(4.))
                         .text_color(rgb(theme().subtle))
@@ -2795,6 +2811,7 @@ impl DesktopView {
                 let right = div()
                     .flex_1()
                     .min_w_0()
+                    .when(images.is_some(), |d| d.flex().flex_col())
                     .h(body_h)
                     .rounded(px(6.))
                     .bg(rgb(theme().panel))
