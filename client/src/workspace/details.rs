@@ -38,6 +38,7 @@ impl Workspace {
         if id.is_some_and(|key| self.repo(key).is_none()) || (!force && self.selected == id) {
             return;
         }
+        self.browse.explicit_empty = false;
         self.selected = id;
         self.active_linked = None;
         self.reload_active_context(true);
@@ -120,7 +121,67 @@ impl Workspace {
         }
     }
 
+    /// Enter a registered target in one transition. Do not queue an intermediate
+    /// HEAD read, or let a cached page choose an operation target.
+    pub fn activate_tab(
+        &mut self,
+        target: Option<&WorktreeTarget>,
+        panel: Panel,
+        filter: Option<String>,
+        selected: Option<String>,
+        limit: usize,
+    ) -> bool {
+        if let Some(t) = target
+            && self.repo(t.id).map(|r| &r.target) != Some(t)
+        {
+            return false;
+        }
+        let id = target.map(|t| t.id);
+        self.browse.explicit_empty = id.is_none();
+        self.selected = id;
+        self.active_linked = None;
+        self.panel = panel;
+        self.reload_tab_context(true, filter, selected, limit);
+        if id.is_some() {
+            self.maybe_auto_fetch_selected();
+        }
+        true
+    }
+
+    /// Locate a revision without checking out a branch or touching the index.
+    pub fn navigate_history(
+        &mut self,
+        filter: Option<String>,
+        selected: Option<String>,
+        limit: usize,
+    ) {
+        if self.selected.is_none() {
+            return;
+        }
+        self.dispatch(Action::ShowPanel(Panel::Repositories));
+        self.browse.wanted = selected;
+        self.browse.restored_tip = None;
+        self.branch_filter = filter;
+        self.history_limit = limit.max(history::RECENT_LIMIT);
+        self.load_history();
+    }
+
     pub(super) fn reload_active_context(&mut self, reset_worktrees: bool) {
+        self.reload_tab_context(
+            reset_worktrees,
+            Some("HEAD".into()),
+            None,
+            history::RECENT_LIMIT,
+        );
+    }
+
+    fn reload_tab_context(
+        &mut self,
+        reset_worktrees: bool,
+        filter: Option<String>,
+        selected: Option<String>,
+        limit: usize,
+    ) {
         self.history_request = self.next_id();
         self.latest_history_request
             .store(self.history_request, Ordering::Relaxed);
@@ -162,8 +223,9 @@ impl Workspace {
         self.commit_index = Arc::default();
         self.details_ready = false;
         self.browse.restored_tip = None;
-        self.branch_filter = Some("HEAD".to_owned());
-        self.history_limit = history::RECENT_LIMIT;
+        self.branch_filter = filter;
+        self.browse.wanted = selected;
+        self.history_limit = limit.max(history::RECENT_LIMIT);
         self.changes = Arc::default();
         self.changes_contiguous = true;
         self.parent_changes = Arc::default();
@@ -186,6 +248,7 @@ impl Workspace {
         self.tree_loading = false;
         self.message = None;
         self.refresh = Default::default();
+        self.browse.indicators.activate(self.browse_target());
         self.reset_daily();
         self.stashes = StashState::default();
         self.cherry_pick = CherryPickState::default();
@@ -240,16 +303,27 @@ impl Workspace {
     fn restore_history(&mut self) {
         let Some(page) = self
             .browse_target()
-            .and_then(|target| self.browse.page(&target))
+            .and_then(|target| self.browse.page(&target, &self.branch_filter))
         else {
             return;
         };
         self.commits = page.commits;
         self.commit_index = page.index;
-        self.history_limit =
-            self.commits.len().div_ceil(history::RECENT_LIMIT) * history::RECENT_LIMIT;
+        self.history_limit = self
+            .history_limit
+            .max(self.commits.len().div_ceil(history::RECENT_LIMIT) * history::RECENT_LIMIT);
         let tip = self.commits[0].oid.clone();
-        let selected = page.selected.unwrap_or_else(|| tip.clone());
+        let selected = self
+            .browse
+            .wanted
+            .as_ref()
+            .filter(|id| self.commit_index.contains_key(*id))
+            .cloned()
+            .or(page.selected)
+            .unwrap_or_else(|| tip.clone());
+        if self.browse.wanted.as_ref() == Some(&selected) {
+            self.browse.wanted = None;
+        }
         self.select_commit(&selected);
         if selected == tip {
             self.browse.restored_tip = Some(tip);
@@ -268,10 +342,7 @@ impl Workspace {
         self.history_loading = true;
         let latest = self.latest_history_request.clone();
         let previous = self.commits.clone();
-        self.runtime.detail.run(move || {
-            if latest.load(Ordering::Relaxed) != tag {
-                return Event::Noop;
-            }
+        self.runtime.detail.read_latest(latest, tag, move || {
             Event::History(
                 tag,
                 history::recent_for_branch(&target.root, limit, filter.as_deref()).map(|commits| {
@@ -299,11 +370,16 @@ impl Workspace {
                 && page.commits.first().is_some_and(|commit| commit.oid != tip)
         });
         self.browse.invalidate_refs(&target);
-        if self.branch_filter.as_deref() == Some("HEAD") {
-            self.browse.store_page(target.clone(), &page);
-        }
+        self.browse
+            .store_page(target.clone(), self.branch_filter.clone(), &page);
         self.commits = page.commits;
         self.commit_index = page.index;
+        if let Some(oid) = self.browse.wanted.take()
+            && self.commit_index.contains_key(&oid)
+        {
+            self.select_commit(&oid);
+            return;
+        }
         let kept: Vec<String> = self
             .selected_commits
             .iter()
@@ -433,10 +509,7 @@ impl Workspace {
         self.changes_loading = true;
         let include_parents = key.is_some_and(|k| k.parents);
         let latest = self.latest_changes_request.clone();
-        self.runtime.detail.run(move || {
-            if latest.load(Ordering::Relaxed) != tag {
-                return Event::Noop;
-            }
+        self.runtime.detail.read_latest(latest, tag, move || {
             Event::Changes(
                 tag,
                 history::changed_files_for_commits_with_parents(
@@ -471,14 +544,13 @@ impl Workspace {
             self.commit_refs_loading = false;
             return;
         }
-        self.commit_refs_loading = !keep || self.selected_commit_refs.is_empty();
+        // A completed lookup with no containing refs is still a result.
+        // Preserve it on same-selection refresh, including detached commits.
+        self.commit_refs_loading = !keep || self.commit_refs_loading;
         let root = target.root.clone();
         let oid = oid.to_owned();
         let latest = self.latest_commit_refs_request.clone();
-        self.runtime.prefetch.run(move || {
-            if latest.load(Ordering::Relaxed) != tag {
-                return Event::Noop;
-            }
+        self.runtime.prefetch.read_latest(latest, tag, move || {
             Event::CommitRefs(tag, history::containing_refs(&root, &oid))
         });
     }

@@ -26,6 +26,7 @@ mod change_menu;
 mod cherry_pick;
 mod code_editor;
 mod components;
+mod cross_search;
 mod daily;
 mod file_icons;
 mod file_viewer;
@@ -34,11 +35,13 @@ mod history;
 #[cfg(target_os = "linux")]
 mod linux_window;
 mod markdown_preview;
+mod navigation;
 mod nested;
 mod operations;
 mod overlay;
 mod rebase;
 mod repo_ops;
+mod repo_tabs;
 mod shelf;
 mod sidebar;
 mod stash;
@@ -227,6 +230,9 @@ pub fn bind_keys(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, Some("GitClient")),
+        KeyBinding::new("enter", Confirm, Some("CrossHistory")),
+        KeyBinding::new("up", PaletteUp, Some("CrossHistory")),
+        KeyBinding::new("down", PaletteDown, Some("CrossHistory")),
         KeyBinding::new("enter", Confirm, Some("GroupNameDialog")),
         KeyBinding::new("enter", Confirm, Some("StashForm")),
         KeyBinding::new("enter", Confirm, Some("ToolbarPicker > TextField")),
@@ -316,9 +322,12 @@ pub struct DesktopView {
     sidebar_board_cache: sidebar::SidebarBoardCache,
     sidebar_list_state: ListState,
     recent_repos: Vec<i64>,
+    repo_tabs: repo_tabs::RepoTabs,
+    cross: cross_search::CrossSearch,
     adopt_nested_scroll: UniformListScrollHandle,
     overlay: Option<Overlay>,
     main_window: Option<gpui::AnyWindowHandle>,
+    installed_menu: std::cell::Cell<Option<app_menu::AppMenuState>>,
     popup_menu: Option<gpui::WindowHandle<overlay::PopupMenuWindow>>,
     popup_menu_visible: bool,
     popup_menu_seq: u64,
@@ -383,6 +392,8 @@ pub struct DesktopView {
     pub(super) branches_only_favorites: bool,
     pub(super) branches_click_mode: BranchClickMode,
     pub(super) favorite_branches: BTreeSet<String>,
+    default_favorites: BTreeSet<String>,
+    repo_favorites: BTreeMap<(i64, u64), BTreeSet<String>>,
     pub(super) commit_group_by_dir: bool,
     pub(super) commit_staging_view: bool,
     pub(super) commit_review_before: bool,
@@ -489,6 +500,15 @@ impl DesktopView {
         window.set_rem_size(px(16. * (ui_scale as f32 / 100.)));
         code_style::apply_code_style(&prefs.code_style_snapshot());
         let (mut workspace, updates) = Workspace::new(database_path());
+        let initial = prefs
+            .recent_repos
+            .iter()
+            .filter(|id| prefs.open_tabs.contains(id))
+            .chain(prefs.open_tabs.iter())
+            .copied()
+            .filter_map(WorktreeId::new)
+            .collect();
+        workspace.prefer_initial_tabs(initial);
         workspace.show_changes_to_parents = prefs.show_changes_to_parents;
         workspace.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
         workspace.daily.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
@@ -539,6 +559,8 @@ impl DesktopView {
                         {
                             let _ = handle.update(cx, |_, _, cx| cx.notify());
                         }
+                        view.sync_catalog_tabs();
+                        view.restore_tab_file();
                         view.sync_history_view(cx);
                         view.sync_branches_panel(None, cx);
                         view.ensure_branches_loaded_if_visible(cx);
@@ -606,7 +628,9 @@ impl DesktopView {
         .detach();
 
         let hovered_hint_bar = cx.new(|_| HoveredHintBar::new());
-        let branches_ui = branches::BranchesPanelUi::new(cx);
+        let mut branches_ui = branches::BranchesPanelUi::new(cx);
+        branches_ui.width = Some(px(prefs.branch_pane_width as f32));
+        let repo_tabs = repo_tabs::RepoTabs::new(&prefs, cx);
         let file_viewer_ui = file_viewer::FileViewerUi::new(window, cx);
         let worktrees_ui = worktrees::WorktreesUi::new(cx);
         let focus = cx.focus_handle();
@@ -629,9 +653,12 @@ impl DesktopView {
             sidebar_board_cache: sidebar::SidebarBoardCache::default(),
             sidebar_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
             recent_repos: prefs.recent_repos,
+            repo_tabs,
+            cross: cross_search::CrossSearch::new(cx),
             adopt_nested_scroll: UniformListScrollHandle::new(),
             overlay: None,
             main_window: Some(window.window_handle()),
+            installed_menu: Default::default(),
             popup_menu: None,
             popup_menu_visible: false,
             popup_menu_seq: 0,
@@ -691,12 +718,14 @@ impl DesktopView {
             diff_side_by_side: prefs.diff_side_by_side,
             show_branches_panel: prefs.show_branches_panel,
             show_branches_drawer: prefs.show_branches_drawer,
-            branches_drawer_height: px(236.),
+            branches_drawer_height: px(prefs.branch_pane_height as f32),
             branches_drawer_drag: None,
             branches_group_by_dir: prefs.branches_group_by_dir,
             branches_show_tags: prefs.branches_show_tags,
             branches_only_favorites: prefs.branches_only_favorites,
             branches_click_mode: prefs.branches_click_mode,
+            default_favorites: prefs.favorite_branches.clone(),
+            repo_favorites: prefs.repo_favorites,
             favorite_branches: prefs.favorite_branches,
             commit_group_by_dir: prefs.commit_group_by_dir,
             commit_staging_view: prefs.commit_staging_view,
@@ -759,6 +788,15 @@ impl DesktopView {
         view.restart_auto_update_loop(true, cx);
         view.restart_auto_fetch_loop(cx);
         view.sync_relative_time_ticker(cx);
+        let motion = cx.background_spawn(async { githalo::platform::reduced_motion() });
+        cx.spawn(async move |weak, cx| {
+            let reduced = motion.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.repo_tabs.system_reduce_motion = reduced;
+                cx.notify()
+            });
+        })
+        .detach();
         view
     }
 
@@ -776,10 +814,8 @@ impl DesktopView {
     }
 
     pub(super) fn ensure_branches_loaded_if_visible(&mut self, cx: &mut Context<Self>) {
-        let visible = self.show_branches_panel
-            || (self.sidebar_visible
-                && self.workspace.panel == Panel::Repositories
-                && self.show_branches_drawer);
+        let visible =
+            self.branch_column_visible() || (self.board_visible() && self.show_branches_drawer);
         if visible
             && self.active_worktree().is_some()
             && self.active_branch_snapshot().is_none()
@@ -826,7 +862,8 @@ impl DesktopView {
             branches_show_tags: self.branches_show_tags,
             branches_only_favorites: self.branches_only_favorites,
             branches_click_mode: self.branches_click_mode,
-            favorite_branches: self.favorite_branches.clone(),
+            favorite_branches: self.default_favorites.clone(),
+            repo_favorites: self.repo_favorites.clone(),
             commit_group_by_dir: self.commit_group_by_dir,
             commit_staging_view: self.commit_staging_view,
             commit_review_before: self.commit_review_before,
@@ -842,6 +879,13 @@ impl DesktopView {
             last_update_check_epoch: self.last_update_check_epoch,
             skipped_update_version: self.skipped_update_version.clone(),
             recent_repos: self.recent_repos.clone(),
+            open_tabs: self.repo_tabs.pinned(),
+            branch_pane_width: self
+                .branches_ui
+                .width
+                .map_or(260, |p| f32::from(p).round() as u16),
+            branch_pane_height: f32::from(self.branches_drawer_height).round() as u16,
+            reduce_motion: self.repo_tabs.reduce_motion,
             group_repo_order: self.group_repo_order.clone(),
             nested_repo_order: self.nested_repo_order.clone(),
             git_path: self.git_path.clone(),
@@ -2104,7 +2148,6 @@ impl DesktopView {
             }
         };
         self.stash_sub_tab = next_sub;
-        self.sidebar_visible = true;
         self.dispatch(Action::ShowPanel(Panel::Stash), cx);
         self.refresh_app_menus(cx);
     }
@@ -2118,6 +2161,9 @@ impl DesktopView {
             self.daily_ui.compact_composer_open = false;
         }
         self.workspace.dispatch(action);
+        self.sync_after_dispatch(cx);
+    }
+    fn sync_after_dispatch(&mut self, cx: &mut Context<Self>) {
         self.sync_history_view(cx);
         self.sync_branches_panel(None, cx);
         self.ensure_branches_loaded_if_visible(cx);
@@ -2146,7 +2192,6 @@ impl DesktopView {
             .as_ref()
             .is_some_and(|target| Some(target) == self.active_worktree())
         {
-            self.sidebar_visible = true;
             self.workspace.daily.selection = None;
             self.workspace.daily.diff = None;
             if self.workspace.panel != Panel::Commit {
@@ -2281,58 +2326,7 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.workspace.selected != Some(id) && self.file_viewer_ui.has_dirty_editors(cx) {
-            self.open_confirmation(
-                Dialog::UnsavedChanges(PendingDirtyAction::SwitchRepo { id, group }),
-                window,
-                cx,
-            );
-            return;
-        }
-        self.force_select_repo(id, group, window, cx);
-    }
-
-    fn force_select_repo(
-        &mut self,
-        id: WorktreeId,
-        group: Option<Option<GroupId>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.workspace.repo(id).is_none() {
-            return;
-        }
-        self.preferred_group = group;
-        let previous = self.workspace.selected;
-        if previous != Some(id) {
-            self.set_hovered_hint(None, cx);
-            self.commit_diff_expanded = false;
-            self.fullscreen_diff = None;
-            self.fullscreen_restore_full_context = None;
-            self.fullscreen_pending_line = None;
-            self.pending_open_new_branch = false;
-            self.pending_open_stash_save = false;
-            self.custom_tabs.clear();
-            if !self.search.read(cx).text().is_empty() {
-                self.search
-                    .update(cx, |search, cx| search.clear(window, cx));
-            }
-            if !self.branches_ui.search.read(cx).text().is_empty() {
-                self.branches_ui
-                    .search
-                    .update(cx, |search, cx| search.clear(window, cx));
-            }
-            self.file_viewer_ui
-                .tree_filter
-                .update(cx, |search, cx| search.clear(window, cx));
-            self.file_viewer_ui
-                .find_input
-                .update(cx, |search, cx| search.clear(window, cx));
-        }
-        self.dispatch(Action::Select(id), cx);
-        if previous != Some(id) && self.workspace.selected == Some(id) {
-            self.remember_repo_switch(previous, id);
-        }
+        self.request_tab(id, group, false, None, window, cx);
     }
 
     pub(super) fn select_linked_worktree(
@@ -2348,7 +2342,6 @@ impl DesktopView {
         };
         if same_target {
             if open_commit {
-                self.sidebar_visible = true;
                 self.dispatch(Action::ShowPanel(Panel::Commit), cx);
                 self.refresh_app_menus(cx);
             }
@@ -2395,7 +2388,6 @@ impl DesktopView {
             .update(cx, |search, cx| search.clear(window, cx));
         self.dispatch(Action::SelectLinkedWorktree(path), cx);
         if open_commit {
-            self.sidebar_visible = true;
             self.dispatch(Action::ShowPanel(Panel::Commit), cx);
             self.refresh_app_menus(cx);
         }
@@ -2449,8 +2441,8 @@ impl DesktopView {
             PendingDirtyAction::ReloadFile(path) => {
                 self.force_reload_project_file(path, cx);
             }
-            PendingDirtyAction::SwitchRepo { id, group } => {
-                self.force_select_repo(id, group, window, cx);
+            PendingDirtyAction::SwitchRepo(request) => {
+                self.apply_tab_switch(request, window, cx);
             }
             PendingDirtyAction::SwitchLinkedWorktree { path, open_commit } => {
                 self.force_select_linked_worktree(path, open_commit, window, cx);
@@ -2553,7 +2545,7 @@ impl DesktopView {
             PendingDirtyAction::ReloadFile(_) => {
                 tr!(WINDOW_FILE_HAS_UNSAVED_CHANGES_RELOADING_DISK_WILL).to_owned()
             }
-            PendingDirtyAction::SwitchRepo { .. }
+            PendingDirtyAction::SwitchRepo(_)
             | PendingDirtyAction::SwitchLinkedWorktree { .. }
             | PendingDirtyAction::SyncWorktree { .. } => {
                 tr_format!(WindowUnsavedSwitch, count)
@@ -2738,23 +2730,6 @@ impl DesktopView {
             if self.overlay.is_none() && self.stash_snapshot().is_some() {
                 self.open_stash_save(window, cx);
             }
-        }
-    }
-
-    fn toggle_panel(&mut self, panel: Panel, cx: &mut Context<Self>) {
-        if self.sidebar_visible && rail_panel(self.workspace.panel) == panel {
-            self.sidebar_visible = false;
-            self.refresh_app_menus(cx);
-            cx.notify();
-        } else {
-            self.sidebar_visible = true;
-            let target = if rail_panel(self.workspace.panel) == panel {
-                self.workspace.panel
-            } else {
-                panel
-            };
-            self.dispatch(Action::ShowPanel(target), cx);
-            self.refresh_app_menus(cx);
         }
     }
 
@@ -3139,7 +3114,6 @@ impl DesktopView {
                                 .tooltip(tooltip(linked_path))
                                 .child(elide(format!("WT · {}", linked.name)))
                                 .on_click(cx.listener(|view, _, _, cx| {
-                                    view.sidebar_visible = true;
                                     view.dispatch(Action::ShowPanel(Panel::Worktrees), cx);
                                     view.refresh_app_menus(cx);
                                 })),
@@ -3265,105 +3239,11 @@ impl DesktopView {
     }
 
     fn main_content_width(&self, viewport: Pixels) -> Pixels {
-        viewport
-            - px(38. * self.ui_scale as f32 / 100.)
-            - if self.sidebar_visible {
-                self.sidebar_width_for(viewport) + px(4.)
-            } else {
-                px(0.)
-            }
-    }
-
-    fn rail(&self, counts: sidebar::SidebarBadgeCounts, cx: &mut Context<Self>) -> Div {
-        let repo_dot_color = if !self.sidebar_visible || self.workspace.panel == Panel::ProjectFiles
-        {
-            if counts.commit_conflicts {
-                Some(theme().error)
-            } else if counts.commit_files > 0 {
-                Some(theme().link)
-            } else if counts.actionable_repos > 0 {
-                Some(theme().brand)
-            } else {
-                None
-            }
+        if self.sidebar_visible && viewport >= px(1080. * self.ui_scale as f32 / 100.) {
+            viewport - self.sidebar_width_for(viewport) - px(4.)
         } else {
-            None
-        };
-        let button = |id: &'static str,
-                      panel: Panel,
-                      ico: Icon,
-                      label: &'static str,
-                      dot_color: Option<u32>| {
-            let active = self.sidebar_visible && rail_panel(self.workspace.panel) == panel;
-            div()
-                .id(id)
-                .role(Role::Button)
-                .aria_label(label)
-                .aria_expanded(active)
-                .tab_index(0)
-                .tooltip(tooltip(label.to_owned()))
-                .relative()
-                .size(rems(1.75))
-                .rounded(px(6.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .when(active, |b| b.bg(rgb(theme().brand_bg)))
-                .hover(move |s| {
-                    s.bg(rgb(if active {
-                        theme().brand_bg
-                    } else {
-                        theme().hover
-                    }))
-                })
-                .child(icon(
-                    ico,
-                    if active {
-                        theme().brand_text
-                    } else {
-                        theme().subtle
-                    },
-                ))
-                .when_some(dot_color, |btn, color| {
-                    btn.child(
-                        div()
-                            .absolute()
-                            .top(px(2.))
-                            .right(px(2.))
-                            .size(px(6.5))
-                            .rounded(px(999.))
-                            .bg(rgb(color))
-                            .border_1()
-                            .border_color(rgb(theme().rail_bg)),
-                    )
-                })
-                .on_click(cx.listener(move |view, _, _, cx| view.toggle_panel(panel, cx)))
-        };
-        div()
-            .w(rems(2.375))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .pt(px(8.))
-            .gap(px(6.))
-            .bg(rgb(theme().rail_bg))
-            .border_r_1()
-            .border_color(rgb(theme().border))
-            .child(button(
-                "repo-tool",
-                Panel::Repositories,
-                Icon::Repositories,
-                tr!(WINDOW_REPOSITORIES_GIT_1),
-                repo_dot_color,
-            ))
-            .child(button(
-                "project-tool",
-                Panel::ProjectFiles,
-                Icon::Folder,
-                tr!(WINDOW_PROJECT_FILES_EDITOR_2),
-                None,
-            ))
+            viewport
+        }
     }
 
     fn sidebar_width_for(&self, viewport: Pixels) -> Pixels {
@@ -3684,9 +3564,7 @@ impl Render for DesktopView {
             .update(cx, |bar, cx| bar.set_fallback(fallback_path, cx));
         let viewport = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
-        let sidebar_width = self.sidebar_width_for(viewport);
         let sidebar_counts = self.sidebar_badge_counts();
-        let available = self.main_content_width(viewport);
         let root = div()
             .id("main-window")
             .key_context("GitClient")
@@ -3701,6 +3579,9 @@ impl Render for DesktopView {
             .text_size(rems(0.8125))
             .line_height(rems(1.22))
             .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
+                if view.dismiss_cross_flyout(window, cx) {
+                    return;
+                }
                 if view.popup_menu_visible {
                     view.close_popup_menu(cx);
                     view.focus.focus(window, cx);
@@ -3708,6 +3589,9 @@ impl Render for DesktopView {
                     if !view.cancel_admin_removal(cx) {
                         view.close_overlay(window, cx);
                     }
+                } else if view.repo_tabs.drawer {
+                    view.repo_tabs.drawer = false;
+                    cx.notify();
                 } else if view.fullscreen_diff.is_some() {
                     view.exit_fullscreen_diff(window, cx);
                 } else if view.repo_filter.focus_handle(cx).is_focused(window) {
@@ -3801,7 +3685,6 @@ impl Render for DesktopView {
             }))
             .on_action(cx.listener(|view, _: &OpenCommit, window, cx| {
                 if view.overlay.is_none() {
-                    view.sidebar_visible = true;
                     view.dispatch(Action::ShowPanel(Panel::Commit), cx);
                     view.focus_commit_message(window, cx);
                     view.refresh_app_menus(cx);
@@ -3906,6 +3789,9 @@ impl Render for DesktopView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
+                    if view.branches_ui.drag.is_some() || view.branches_drawer_drag.is_some() {
+                        view.save_preferences();
+                    }
                     view.sidebar_drag = None;
                     view.branches_ui.drag = None;
                     view.branches_drawer_drag = None;
@@ -3922,6 +3808,9 @@ impl Render for DesktopView {
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
+                    if view.branches_ui.drag.is_some() || view.branches_drawer_drag.is_some() {
+                        view.save_preferences();
+                    }
                     view.sidebar_drag = None;
                     view.branches_ui.drag = None;
                     view.branches_drawer_drag = None;
@@ -3943,23 +3832,7 @@ impl Render for DesktopView {
                 .child(if self.workspace.ready && self.workspace.repos.is_empty() {
                     self.first_workspace(cx).into_any_element()
                 } else {
-                    div()
-                        .flex()
-                        .flex_1()
-                        .min_h_0()
-                        .border_t_1()
-                        .border_color(rgb(theme().border))
-                        .child(self.rail(sidebar_counts, cx))
-                        .when(self.sidebar_visible, |this| {
-                            this.child(self.sidebar(
-                                sidebar_width,
-                                viewport_height,
-                                sidebar_counts,
-                                cx,
-                            ))
-                            .child(self.sash(sidebar_width, cx))
-                        })
-                        .child(self.history(available, viewport_height, cx))
+                    self.navigation(viewport, viewport_height, sidebar_counts, cx)
                         .into_any_element()
                 })
                 .child(self.status_bar(cx))
@@ -3967,13 +3840,6 @@ impl Render for DesktopView {
         #[cfg(target_os = "linux")]
         let root = self.linux_window.with_resize_handles(root);
         root.children(self.render_overlay(window, cx))
-    }
-}
-
-fn rail_panel(panel: Panel) -> Panel {
-    match panel {
-        Panel::Commit | Panel::Worktrees | Panel::Stash => Panel::Repositories,
-        _ => panel,
     }
 }
 

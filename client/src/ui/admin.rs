@@ -6810,6 +6810,9 @@ impl DesktopView {
                                 false,
                                 cx.listener(|view, _, _, cx| {
                                     view.show_branches_drawer = !view.show_branches_drawer;
+                                    if view.show_branches_drawer {
+                                        view.show_branches_panel = false;
+                                    }
                                     if view.show_branches_drawer
                                         && view.active_branch_snapshot().is_none()
                                         && !view.workspace.daily.branches_loading
@@ -6834,6 +6837,19 @@ impl DesktopView {
                             true,
                             cx.listener(|view, _, _, cx| {
                                 view.toggle_branches_panel(cx);
+                            }),
+                        ))
+                        .child(settings_toggle_row(
+                            "settings-reduce-motion",
+                            tr!(NAV_NO_MOTION),
+                            tr!(NAV_MOTION_DESC),
+                            None,
+                            self.repo_tabs.reduce_motion,
+                            true,
+                            cx.listener(|v, _, _, cx| {
+                                v.repo_tabs.reduce_motion = !v.repo_tabs.reduce_motion;
+                                v.save_preferences();
+                                cx.notify();
                             }),
                         ))
                         .child(settings_choice_row(

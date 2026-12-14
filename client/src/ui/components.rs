@@ -992,48 +992,51 @@ pub(super) fn command_button(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     primary: bool,
-    enabled: bool,
+    availability: impl Into<ButtonAvailability>,
 ) -> Stateful<Div> {
-    let t = theme();
-    let text = text.into();
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(text.clone())
-        .h(rems(1.6875))
-        .px(px(10.))
-        .gap(px(5.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(if primary && enabled {
-            t.primary_border
+    action_button(id.into(), None, text.into(), primary, availability.into())
+}
+
+/// A short validation read keeps the normal tone but never receives
+/// enabled hover, focus or action handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ButtonAvailability {
+    Enabled,
+    Checking,
+    Disabled,
+}
+
+impl ButtonAvailability {
+    pub(super) fn for_refresh(enabled: bool, checking: bool) -> Self {
+        if enabled {
+            Self::Enabled
+        } else if checking {
+            Self::Checking
         } else {
-            t.border_strong
-        }))
-        .bg(rgb(if primary && enabled {
-            t.primary_bg
-        } else {
-            t.card
-        }))
-        .text_color(rgb(if !enabled {
-            t.subtle
-        } else if primary {
-            t.primary_text
-        } else {
-            t.text
-        }))
-        .when(primary && enabled, |b| b.font_weight(FontWeight::MEDIUM))
-        .when(enabled, |button| {
+            Self::Disabled
+        }
+    }
+
+    pub(super) fn enabled(self) -> bool {
+        self == Self::Enabled
+    }
+
+    pub(super) fn describe(self, button: Stateful<Div>) -> Stateful<Div> {
+        if self == Self::Checking {
+            let tip = githalo::tr!(NAV_CHECKING_STATE);
             button
-                .tab_index(0)
-                .hover(move |s| s.bg(rgb(if primary { t.primary_hover } else { t.hover })))
-                .focus_visible(move |s| s.border_color(rgb(t.brand)))
-        })
-        .child(text)
+                .aria_description(tip)
+                .tooltip(tooltip(tip.to_owned()))
+        } else {
+            button
+        }
+    }
+}
+
+impl From<bool> for ButtonAvailability {
+    fn from(value: bool) -> Self {
+        if value { Self::Enabled } else { Self::Disabled }
+    }
 }
 
 pub(super) fn icon_text_button(
@@ -1041,11 +1044,28 @@ pub(super) fn icon_text_button(
     leading_icon: Icon,
     text: impl Into<SharedString>,
     primary: bool,
-    enabled: bool,
+    availability: impl Into<ButtonAvailability>,
 ) -> Stateful<Div> {
+    action_button(
+        id.into(),
+        Some(leading_icon),
+        text.into(),
+        primary,
+        availability.into(),
+    )
+}
+
+fn action_button(
+    id: ElementId,
+    leading_icon: Option<Icon>,
+    text: SharedString,
+    primary: bool,
+    availability: ButtonAvailability,
+) -> Stateful<Div> {
+    let dimmed = availability == ButtonAvailability::Disabled;
     let t = theme();
-    let text = text.into();
-    let ico_color = if !enabled {
+    let has_icon = leading_icon.is_some();
+    let ico_color = if dimmed {
         t.subtle
     } else if primary {
         t.primary_text
@@ -1056,8 +1076,8 @@ pub(super) fn icon_text_button(
         .id(id)
         .role(Role::Button)
         .aria_label(text.clone())
-        .h(rems(1.625))
-        .px(px(9.))
+        .h(rems(if has_icon { 1.625 } else { 1.6875 }))
+        .px(px(if has_icon { 9. } else { 10. }))
         .gap(px(5.))
         .flex()
         .items_center()
@@ -1065,31 +1085,34 @@ pub(super) fn icon_text_button(
         .flex_shrink_0()
         .rounded(px(6.))
         .border_1()
-        .border_color(rgb(if primary && enabled {
+        .border_color(rgb(if primary && !dimmed {
             t.primary_border
         } else {
             t.border_strong
         }))
-        .bg(rgb(if primary && enabled {
+        .bg(rgb(if primary && !dimmed {
             t.primary_bg
         } else {
             t.card
         }))
-        .text_color(rgb(if !enabled {
+        .text_color(rgb(if dimmed {
             t.subtle
         } else if primary {
             t.primary_text
         } else {
             t.text
         }))
-        .when(primary && enabled, |b| b.font_weight(FontWeight::MEDIUM))
-        .when(enabled, |button| {
+        .when(primary && !dimmed, |b| b.font_weight(FontWeight::MEDIUM))
+        .when(availability.enabled(), |button| {
             button
                 .tab_index(0)
                 .hover(move |s| s.bg(rgb(if primary { t.primary_hover } else { t.hover })))
                 .focus_visible(move |s| s.border_color(rgb(t.brand)))
         })
-        .child(icon(leading_icon, ico_color))
+        .map(|button| availability.describe(button))
+        .when_some(leading_icon, |button, kind| {
+            button.child(icon(kind, ico_color))
+        })
         .child(text)
 }
 
@@ -1341,5 +1364,20 @@ pub(super) fn optional_icon(kind: Option<Icon>, color: u32) -> AnyElement {
     match kind {
         Some(kind) => icon(kind, color).into_any_element(),
         None => div().size(rems(1.0)).flex_shrink_0().into_any_element(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ButtonAvailability;
+
+    #[test]
+    fn checking_preserves_the_tone_but_cannot_enable_an_action() {
+        use ButtonAvailability::*;
+        let pending = ButtonAvailability::for_refresh(false, true);
+        assert_eq!(pending, Checking);
+        assert!(!pending.enabled());
+        assert_eq!(ButtonAvailability::for_refresh(false, false), Disabled);
+        assert_eq!(ButtonAvailability::for_refresh(true, false), Enabled);
     }
 }

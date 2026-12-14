@@ -62,6 +62,15 @@ impl DesktopView {
         self.can_start_repo_op()
     }
 
+    pub(super) fn cherry_pick_button_state(&self) -> ButtonAvailability {
+        ButtonAvailability::for_refresh(
+            self.can_start_cherry_pick(),
+            (self.workspace.repo_ops.loading || self.workspace.cherry_pick.loading)
+                && !self.workspace.operation_was_blocked()
+                && self.repo_operation_idle(),
+        )
+    }
+
     pub(super) fn open_cherry_pick_dialog(
         &mut self,
         oid: String,

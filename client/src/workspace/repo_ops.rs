@@ -394,6 +394,7 @@ pub struct RepoOpsState {
     pub compare_diff_loading: bool,
     pub admin_busy: bool,
     pub loading: bool,
+    pub state_failed: bool,
     pub preparing: bool,
     pub preview: Option<RepoOpPreview>,
     pub preview_id: u64,
@@ -527,17 +528,7 @@ impl Workspace {
             .store(request, Ordering::Relaxed);
         self.repo_ops.loading = true;
         let latest = self.latest_repo_op_states_request.clone();
-        self.runtime.prefetch.run(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return event(RepoOpEvent::States(
-                    request,
-                    Box::new(RepoOpStates {
-                        merge: Ok(None),
-                        revert: Ok(None),
-                        rebase: Ok(None),
-                    }),
-                ));
-            }
+        self.runtime.prefetch.read_latest(latest, request, move || {
             let merge = merge_ops::read_state(&target);
             let revert = history_ops::read_revert_state(&target);
             let rebase = rebase_ops::read_state(&target);
@@ -574,10 +565,7 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
-        pool.run(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return event(RepoOpEvent::Worktrees(request, owner, Ok(Vec::new())));
-            }
+        pool.read_latest(latest, request, move || {
             let result = repo_admin::list_worktrees(&owner);
             event(RepoOpEvent::Worktrees(request, owner, result))
         });
@@ -2128,6 +2116,9 @@ impl Workspace {
                     rebase,
                 } = *results;
                 self.repo_ops.loading = false;
+                self.repo_ops.state_failed = merge.is_err() || revert.is_err() || rebase.is_err();
+                self.browse.indicators.current.other_blocked =
+                    !matches!((&merge, &revert, &rebase), (Ok(None), Ok(None), Ok(None)));
                 match merge {
                     Ok(Some(status)) => {
                         if self.repo_ops.merge_status.as_deref() != Some(&status) {
@@ -2247,6 +2238,12 @@ impl Workspace {
                     match result {
                         Ok(list) => {
                             let linked_count = list.iter().filter(|w| !w.is_main).count();
+                            self.browse.indicators.current.worktrees =
+                                Some(super::indicators::WorktreeCounts {
+                                    total: list.len(),
+                                    linked: linked_count,
+                                    prunable: list.iter().filter(|w| w.prunable.is_some()).count(),
+                                });
                             if let Some(row) = self.repo_mut(target.id)
                                 && row.linked_worktree_count != linked_count
                             {
@@ -2287,6 +2284,9 @@ impl Workspace {
                             }
                         }
                         Err(err) => {
+                            if self.repo_ops.worktrees.is_none() {
+                                self.browse.indicators.current.worktrees = None;
+                            }
                             if self.panel == Panel::Worktrees {
                                 self.daily_error(err);
                             }

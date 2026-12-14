@@ -478,6 +478,8 @@ pub struct AppPreferences {
     pub branches_only_favorites: bool,
     pub branches_click_mode: BranchClickMode,
     pub favorite_branches: BTreeSet<String>,
+    /// Each registration inherits the legacy set until the user changes its stars.
+    pub repo_favorites: BTreeMap<(i64, u64), BTreeSet<String>>,
     pub commit_group_by_dir: bool,
     pub commit_staging_view: bool,
     pub commit_review_before: bool,
@@ -501,6 +503,11 @@ pub struct AppPreferences {
     pub skipped_update_version: String,
     /// Most recently visited worktree IDs, newest first.
     pub recent_repos: Vec<i64>,
+    /// Only retained registrations, in visual order. Never persist draft contents here.
+    pub open_tabs: Vec<i64>,
+    pub branch_pane_width: u16,
+    pub branch_pane_height: u16,
+    pub reduce_motion: bool,
     /// Custom drag-and-drop repository order per group (`0` = ungrouped, `> 0` = GroupId).
     pub group_repo_order: BTreeMap<i64, Vec<i64>>,
     /// Custom drag-and-drop nested child order per parent worktree ID (pinned ahead of alphabetical).
@@ -570,6 +577,7 @@ impl Default for AppPreferences {
             branches_only_favorites: false,
             branches_click_mode: BranchClickMode::Filter,
             favorite_branches,
+            repo_favorites: Default::default(),
             commit_group_by_dir: true,
             commit_staging_view: true,
             commit_review_before: false,
@@ -585,6 +593,10 @@ impl Default for AppPreferences {
             last_update_check_epoch: 0,
             skipped_update_version: String::new(),
             recent_repos: Vec::new(),
+            open_tabs: Vec::new(),
+            branch_pane_width: 260,
+            branch_pane_height: 302,
+            reduce_motion: false,
             group_repo_order: BTreeMap::new(),
             nested_repo_order: BTreeMap::new(),
             git_path: String::new(),
@@ -707,6 +719,22 @@ impl AppPreferences {
                 "branches_click_mode" => {
                     prefs.branches_click_mode = BranchClickMode::from_key(value);
                 }
+                "repo_favorites" => {
+                    let mut fields = value.split('|');
+                    if let (Some(id), Some(rev)) = (
+                        fields.next().and_then(|i| i.parse::<i64>().ok()),
+                        fields.next().and_then(|r| r.parse::<u64>().ok()),
+                    ) && id > 0
+                    {
+                        prefs.repo_favorites.insert(
+                            (id, rev),
+                            fields
+                                .filter(|v| !v.is_empty())
+                                .map(decode_pref_value)
+                                .collect(),
+                        );
+                    }
+                }
                 "favorite_branches" => {
                     prefs.favorite_branches = value
                         .split(',')
@@ -733,6 +761,14 @@ impl AppPreferences {
                 "auto_fetch_scope" => {
                     prefs.auto_fetch_scope = AutoFetchScope::from_key(value);
                 }
+                "open_tabs" => prefs.open_tabs = parse_id_list(value),
+                "branch_pane_width" => {
+                    prefs.branch_pane_width = value.parse::<u16>().unwrap_or(260).clamp(186, 400)
+                }
+                "branch_pane_height" => {
+                    prefs.branch_pane_height = value.parse::<u16>().unwrap_or(302).clamp(140, 460)
+                }
+                "reduce_motion" => prefs.reduce_motion = parse_bool(value),
                 "recent_repos" => {
                     prefs.recent_repos = parse_id_list(value);
                     prefs.recent_repos.truncate(RECENT_REPO_LIMIT);
@@ -895,6 +931,24 @@ impl AppPreferences {
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
+        for ((id, rev), names) in &self.repo_favorites {
+            let values = names
+                .iter()
+                .map(|name| encode_pref_value(name))
+                .collect::<Vec<_>>()
+                .join("|");
+            content.push_str(&format!("repo_favorites={id}|{rev}|{values}\n"));
+        }
+        let tabs = self
+            .open_tabs
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        content.push_str(&format!(
+            "open_tabs={tabs}\nbranch_pane_width={}\nbranch_pane_height={}\nreduce_motion={}\n",
+            self.branch_pane_width, self.branch_pane_height, self.reduce_motion
+        ));
         if !self.recent_repos.is_empty() {
             let ids = self
                 .recent_repos
@@ -1020,10 +1074,11 @@ fn decode_pref_value(raw: &str) -> String {
 
 fn parse_id_list(raw: &str) -> Vec<i64> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for part in raw.split(',') {
         if let Ok(id) = part.trim().parse::<i64>()
             && id > 0
-            && !out.contains(&id)
+            && seen.insert(id)
         {
             out.push(id);
         }
@@ -1141,6 +1196,10 @@ mod tests {
             branches_only_favorites: true,
             branches_click_mode: BranchClickMode::Navigate,
             favorite_branches: favorites,
+            repo_favorites: BTreeMap::from([
+                ((2, 1), BTreeSet::from(["refs/heads/test,abc".into()])),
+                ((3, 1), BTreeSet::new()),
+            ]),
             commit_group_by_dir: false,
             commit_staging_view: true,
             commit_review_before: true,
@@ -1156,6 +1215,10 @@ mod tests {
             last_update_check_epoch: 1_795_740_000,
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
+            open_tabs: vec![8, 12],
+            branch_pane_width: 262,
+            branch_pane_height: 300,
+            reduce_motion: true,
             group_repo_order,
             nested_repo_order,
             git_path: "/usr/local/git/bin".to_owned(),

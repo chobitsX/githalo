@@ -255,10 +255,18 @@ impl DesktopView {
             return empty(tr!(STASH_PANEL_SELECT_REPOSITORY_VIEW_STASHES_SHELVES));
         }
         let sub = self.stash_sub_tab;
-        let stash_count = self.stash_snapshot().map_or(0, |snap| snap.entries().len());
-        let shelf_count = self.shelf_snapshot().map_or(0, |snap| snap.entries().len());
-        let stash_writable = self.stash_can_write();
-        let shelf_writable = self.daily_can_write() && !self.workspace.shelves.loading;
+        let counts = self.workspace.tab_indicators();
+        let stash_count = counts.stash.unwrap_or_default();
+        let shelf_count = counts.shelf.unwrap_or_default();
+        let writable = self.daily_can_write();
+        let stash_save = ButtonAvailability::for_refresh(
+            self.stash_can_write(),
+            writable && self.workspace.stashes.loading && counts.stash.is_some(),
+        );
+        let shelve = ButtonAvailability::for_refresh(
+            writable && !self.workspace.shelves.loading,
+            writable && self.workspace.shelves.loading && counts.shelf.is_some(),
+        );
 
         let sub_tab_btn = |id: &'static str,
                            target: StashSubTab,
@@ -367,34 +375,28 @@ impl DesktopView {
                 })),
             })
             .child(match sub {
-                StashSubTab::Stash => command_button(
-                    "save-stash",
-                    tr!(STASH_PANEL_SAVE_ACTION),
-                    true,
-                    stash_writable,
-                )
-                .h(px(23.))
-                .px(px(8.))
-                .text_size(gpui::rems(0.74))
-                .when(stash_writable, |button| {
-                    button.on_click(cx.listener(|view, _, window, cx| {
-                        view.open_stash_save(window, cx);
-                    }))
-                }),
-                StashSubTab::Shelf => command_button(
-                    "shelve-all",
-                    tr!(STASH_PANEL_SHELVE_ACTION),
-                    true,
-                    shelf_writable,
-                )
-                .h(px(23.))
-                .px(px(8.))
-                .text_size(gpui::rems(0.74))
-                .when(shelf_writable, |button| {
-                    button.on_click(cx.listener(|view, _, window, cx| {
-                        view.open_shelve_dialog(Vec::new(), window, cx);
-                    }))
-                }),
+                StashSubTab::Stash => {
+                    command_button("save-stash", tr!(STASH_PANEL_SAVE_ACTION), true, stash_save)
+                        .h(px(23.))
+                        .px(px(8.))
+                        .text_size(gpui::rems(0.74))
+                        .when(stash_save.enabled(), |button| {
+                            button.on_click(cx.listener(|view, _, window, cx| {
+                                view.open_stash_save(window, cx);
+                            }))
+                        })
+                }
+                StashSubTab::Shelf => {
+                    command_button("shelve-all", tr!(STASH_PANEL_SHELVE_ACTION), true, shelve)
+                        .h(px(23.))
+                        .px(px(8.))
+                        .text_size(gpui::rems(0.74))
+                        .when(shelve.enabled(), |button| {
+                            button.on_click(cx.listener(|view, _, window, cx| {
+                                view.open_shelve_dialog(Vec::new(), window, cx);
+                            }))
+                        })
+                }
             });
 
         let body = match sub {

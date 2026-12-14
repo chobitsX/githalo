@@ -850,7 +850,7 @@ impl DesktopView {
     }
 
     pub(super) fn sync_daily_view(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.daily.changes.is_none() {
+        if self.workspace.daily.display_changes().is_none() {
             *self.daily_ui.tree_cache.get_mut() = CommitTreeCache::default();
         }
         let worktree = self.active_worktree().cloned();
@@ -972,8 +972,13 @@ impl DesktopView {
                         field.set_height(Some(draft_height), cx);
                         field
                     });
-                    cx.subscribe(&draft, |_, _, _: &text_field::Changed, cx| cx.notify())
-                        .detach();
+                    cx.subscribe(&draft, |view, field, _: &text_field::Changed, cx| {
+                        if view.draft() == Some(&field) && !field.read(cx).text().is_empty() {
+                            view.retain_active_tab();
+                        }
+                        cx.notify();
+                    })
+                    .detach();
                     draft
                 });
             if self.daily_ui.amend
@@ -1220,6 +1225,7 @@ impl DesktopView {
         if paths.is_empty() {
             return;
         }
+        self.retain_active_tab();
         let key = draft_key(&snapshot.worktree);
         let staged_set: HashSet<&Path> = snapshot
             .staged
@@ -1294,9 +1300,11 @@ impl DesktopView {
         stage: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.daily_can_write() || paths.is_empty() {
+        if self.workspace.daily.awaiting_validation() || !self.daily_can_write() || paths.is_empty()
+        {
             return;
         }
+        self.retain_active_tab();
         self.clear_inclusion_overrides(draft_key(&snapshot.worktree), &paths);
         let action = if stage {
             DailyAction::BatchStage { snapshot, paths }
@@ -1346,6 +1354,13 @@ impl DesktopView {
             }
         }
         (include_full, include_staged_only)
+    }
+
+    pub(super) fn has_repo_draft(&self, target: &WorktreeTarget, cx: &gpui::App) -> bool {
+        self.daily_ui
+            .drafts
+            .get(&draft_key(target))
+            .is_some_and(|d| !d.read(cx).text().is_empty())
     }
 
     fn draft(&self) -> Option<&Entity<TextField>> {
@@ -1736,16 +1751,19 @@ impl DesktopView {
                 }),
             )
             .child(div().flex_1())
-            .when(state.changes_loading && state.changes.is_none(), |bar| {
-                bar.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(theme().subtle))
-                        .child(tr!(COMMIT_LOADING_ACTION)),
-                )
-            });
+            .when(
+                state.changes_loading && state.display_changes().is_none(),
+                |bar| {
+                    bar.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme().subtle))
+                            .child(tr!(COMMIT_LOADING_ACTION)),
+                    )
+                },
+            );
 
-        let changes = match &state.changes {
+        let changes = match state.display_changes() {
             Some(snapshot) => self.working_files(snapshot, cx),
             None if state.changes_loading => {
                 empty(tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION)).into_any_element()
@@ -1792,7 +1810,18 @@ impl DesktopView {
             )
             .child(toolbar)
             .children(self.commit_panel_ongoing_banner(cx))
-            .child(changes)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(changes)
+                    .when(state.awaiting_validation(), |area| {
+                        area.child(div().absolute().inset_0().occlude())
+                    }),
+            )
     }
 
     pub(super) fn focus_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2378,7 +2407,7 @@ impl DesktopView {
             cache.build = Some(cx.spawn(async move |view, cx| {
                 let (input, (rows, stats)) = job.await;
                 let _ = view.update(cx, |view, cx| {
-                    if !same_arc(view.workspace.daily.changes.as_ref(), Some(&input))
+                    if !same_arc(view.workspace.daily.display_changes(), Some(&input))
                         || view.daily_ui.collapsed_version != collapsed_version
                         || view.daily_ui.inclusion_version != inclusion_version
                         || view.commit_staging_view != staging_view
@@ -4914,6 +4943,7 @@ impl DesktopView {
                     if same_arc(view.workspace.daily.diff.as_ref(), Some(&diff))
                         && !view.daily_ui.selected_hunks.remove(&id)
                     {
+                        view.retain_active_tab();
                         view.daily_ui.selected_hunks.insert(id);
                     }
                     cx.notify();

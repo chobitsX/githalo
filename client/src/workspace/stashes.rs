@@ -107,10 +107,7 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
-        pool.run(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return Event::Stash(Box::new(StashEvent::List(request, Err(String::new()))));
-            }
+        pool.read_latest(latest, request, move || {
             Event::Stash(Box::new(StashEvent::List(
                 request,
                 stash::read_stashes(&target),
@@ -319,6 +316,8 @@ impl Workspace {
         match event {
             StashEvent::List(serial, result) if serial == self.stashes.list_request => {
                 self.stashes.loading = false;
+                self.browse.indicators.current.stash =
+                    result.as_ref().ok().map(|s| s.entries().len());
                 let snapshot = match result {
                     Ok(snapshot) => snapshot,
                     Err(err) => {

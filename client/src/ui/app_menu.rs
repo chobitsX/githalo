@@ -113,7 +113,7 @@ actions!(
 #[action(no_json)]
 struct SetLanguage(LanguagePreference);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct AppMenuState {
     pub(super) sidebar_visible: bool,
     pub(super) show_branches_panel: bool,
@@ -308,15 +308,15 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
         MenuItem::submenu(
             Menu::new(tr!(MENU_SIDEBAR_PANELS)).items([
                 MenuItem::action(tr!(COMMON_REPOSITORIES), ShowPanelRepos)
-                    .checked(state.sidebar_visible && state.panel == Panel::Repositories),
+                    .checked(state.panel == Panel::Repositories),
                 MenuItem::action(tr!(MENU_PROJECT_FILES), ShowPanelFiles)
-                    .checked(state.sidebar_visible && state.panel == Panel::ProjectFiles),
+                    .checked(state.panel == Panel::ProjectFiles),
                 MenuItem::action(tr!(MENU_COMMIT), ShowPanelCommit)
-                    .checked(state.sidebar_visible && state.panel == Panel::Commit),
+                    .checked(state.panel == Panel::Commit),
                 MenuItem::action(tr!(MENU_WORKTREE), ShowPanelWorktrees)
-                    .checked(state.sidebar_visible && state.panel == Panel::Worktrees),
+                    .checked(state.panel == Panel::Worktrees),
                 MenuItem::action("Stash / Shelf", ShowPanelStash)
-                    .checked(state.sidebar_visible && state.panel == Panel::Stash),
+                    .checked(state.panel == Panel::Stash),
             ]),
         ),
         MenuItem::submenu(
@@ -436,7 +436,7 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
 impl DesktopView {
     pub(super) fn menu_state(&self) -> AppMenuState {
         AppMenuState {
-            sidebar_visible: self.sidebar_visible,
+            sidebar_visible: self.board_visible(),
             show_branches_panel: self.show_branches_panel,
             show_commit_details: self.show_commit_details,
             commit_details_position: self.commit_details_position,
@@ -452,7 +452,13 @@ impl DesktopView {
     }
 
     pub(super) fn refresh_app_menus(&self, cx: &mut Context<Self>) {
-        set_menus(cx, self.menu_state());
+        // Rebuilding the native application menu on every tab click is costly.
+        // Its commands resolve the active target at invocation, not at construction.
+        let state = self.menu_state();
+        if self.installed_menu.get() != Some(state) {
+            set_menus(cx, state);
+            self.installed_menu.set(Some(state));
+        }
     }
 
     pub(super) fn attach_menu_actions(
@@ -638,7 +644,7 @@ impl DesktopView {
         // View menu actions
         .on_action(cx.listener(|view, _: &ToggleSidebar, _, cx| {
             if view.overlay.is_none() {
-                view.sidebar_visible = !view.sidebar_visible;
+                view.toggle_library(cx);
                 view.refresh_app_menus(cx);
                 cx.notify();
             }
@@ -664,28 +670,26 @@ impl DesktopView {
         .on_action(cx.listener(|view, _: &ShowPanelRepos, _, cx| {
             if view.overlay.is_none() {
                 view.sidebar_visible = true;
-                view.dispatch(Action::ShowPanel(Panel::Repositories), cx);
+                view.show_repo_view(Panel::Repositories, cx);
+                view.repo_tabs.drawer = view.repo_tabs.narrow;
                 view.refresh_app_menus(cx);
             }
         }))
         .on_action(cx.listener(|view, _: &ShowPanelFiles, _, cx| {
             if view.overlay.is_none() {
-                view.sidebar_visible = true;
-                view.dispatch(Action::ShowPanel(Panel::ProjectFiles), cx);
+                view.show_repo_view(Panel::ProjectFiles, cx);
                 view.refresh_app_menus(cx);
             }
         }))
         .on_action(cx.listener(|view, _: &ShowPanelCommit, _, cx| {
             if view.overlay.is_none() {
-                view.sidebar_visible = true;
-                view.dispatch(Action::ShowPanel(Panel::Commit), cx);
+                view.show_repo_view(Panel::Commit, cx);
                 view.refresh_app_menus(cx);
             }
         }))
         .on_action(cx.listener(|view, _: &ShowPanelWorktrees, _, cx| {
             if view.overlay.is_none() {
-                view.sidebar_visible = true;
-                view.dispatch(Action::ShowPanel(Panel::Worktrees), cx);
+                view.show_repo_view(Panel::Worktrees, cx);
                 view.refresh_app_menus(cx);
             }
         }))
@@ -826,8 +830,7 @@ impl DesktopView {
         }))
         .on_action(cx.listener(|view, _: &MenuManageWorktrees, _, cx| {
             if view.overlay.is_none() && view.active_worktree().is_some() {
-                view.sidebar_visible = true;
-                view.dispatch(Action::ShowPanel(Panel::Worktrees), cx);
+                view.show_repo_view(Panel::Worktrees, cx);
                 view.refresh_app_menus(cx);
             }
         }))

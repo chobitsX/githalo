@@ -460,8 +460,7 @@ pub(super) struct SidebarBadgeCounts {
     pub(super) dirty_repos: usize,
     pub(super) actionable_repos: usize,
     pub(super) commit_files: usize,
-    pub(super) commit_staged: usize,
-    pub(super) commit_unstaged: usize,
+    commit_split: Option<(usize, usize)>,
     pub(super) commit_conflicts: bool,
     pub(super) worktree_linked: usize,
     pub(super) worktree_prunable: usize,
@@ -1038,109 +1037,49 @@ impl DesktopView {
         let dirty_repos = self.sidebar_board_cache.dirty_repos;
         let actionable_repos = self.sidebar_board_cache.actionable_repos;
 
-        let selected = self.workspace.selected;
-        let active_target = self.active_worktree();
-        let (commit_files, commit_staged, commit_unstaged, commit_conflicts) = self
-            .workspace
-            .daily
-            .changes
-            .as_ref()
-            .filter(|snap| Some(&snap.worktree) == active_target)
-            .map(|snap| {
-                let summary = self.workspace.daily.changes_summary;
-                (
-                    summary.files,
-                    snap.staged.len(),
-                    snap.unstaged.len(),
-                    summary.has_conflicts,
-                )
-            })
-            .unwrap_or_default();
-
-        let (worktree_linked, worktree_prunable) = self
-            .workspace
-            .repo_ops
-            .worktrees
-            .as_ref()
-            .filter(|(t, _)| Some(t.id) == selected)
-            .map(|(_, list)| {
-                let linked = list.iter().filter(|w| !w.is_main).count();
-                let prunable = list.iter().filter(|w| w.prunable.is_some()).count();
-                (linked, prunable)
-            })
-            .unwrap_or_else(|| {
-                let linked = selected
-                    .and_then(|id| self.workspace.repo(id))
-                    .map_or(0, |r| r.linked_worktree_count);
-                (linked, 0)
-            });
-
-        let stash_entries = self
-            .workspace
-            .stashes
-            .snapshot
-            .as_ref()
-            .filter(|snap| Some(snap.worktree()) == active_target)
-            .map_or(0, |snap| snap.entries().len());
-
-        let shelf_entries = self
-            .workspace
-            .shelves
-            .snapshot
-            .as_ref()
-            .filter(|snap| Some(snap.worktree()) == active_target)
-            .map_or(0, |snap| snap.entries().len());
-
+        let indicators = self.workspace.tab_indicators();
+        let changes = indicators.changes.unwrap_or_default();
         SidebarBadgeCounts {
             diverged_repos,
             dirty_repos,
             actionable_repos,
-            commit_files,
-            commit_staged,
-            commit_unstaged,
-            commit_conflicts,
-            worktree_linked,
-            worktree_prunable,
-            stash_entries,
-            shelf_entries,
+            commit_files: changes.files,
+            commit_conflicts: changes.has_conflicts,
+            commit_split: indicators.staged_and_unstaged,
+            worktree_linked: indicators.linked,
+            worktree_prunable: indicators.prunable,
+            stash_entries: indicators.stash.unwrap_or_default(),
+            shelf_entries: indicators.shelf.unwrap_or_default(),
         }
     }
 
-    pub(super) fn sidebar(
+    pub(super) fn local_bar(
         &self,
         width: Pixels,
-        viewport_height: Pixels,
         counts: SidebarBadgeCounts,
         cx: &mut Context<Self>,
     ) -> Div {
         let panel = self.workspace.panel;
         let scale = self.ui_scale as f32 / 100.;
         let stash_total = counts.stash_entries.saturating_add(counts.shelf_entries);
-        let layout = sidebar_tab_layout_mode(f32::from(width), scale, is_zh());
+        let compact = width < px(840. * scale);
+        let layout =
+            sidebar_tab_layout_mode(if compact { 240. } else { 360. } * scale, scale, is_zh());
         let tight = layout.tight;
-
-        let repos_tip = (counts.actionable_repos > 0).then(|| {
-            let mut segments = Vec::new();
-            if counts.diverged_repos > 0 {
-                segments.push(tr_format!(
-                    SidebarSync,
-                    diverged_repos = counts.diverged_repos
-                ));
-            }
-            if counts.dirty_repos > 0 {
-                segments.push(tr_format!(
-                    SidebarLocalChanges,
-                    dirty_repos = counts.dirty_repos
-                ));
-            }
-            tr_format!(SidebarRepositories, value = segments.join(" · "))
-        });
         let commit_tip = (counts.commit_files > 0).then(|| {
+            let Some((staged, unstaged)) = counts.commit_split else {
+                let files = counts.commit_files;
+                return if counts.commit_conflicts {
+                    tr_format!(SidebarLocalChangeConflictsClickOpenCommit, files)
+                } else {
+                    tr_format!(SidebarLocalChangeClickOpenCommit, files)
+                };
+            };
             let mut text = tr_format!(
                 SidebarPendingChangeStagedUnstaged,
                 commit_files = counts.commit_files,
-                commit_staged = counts.commit_staged,
-                commit_unstaged = counts.commit_unstaged
+                commit_staged = staged,
+                commit_unstaged = unstaged
             );
             if counts.commit_conflicts {
                 text.push_str(tr!(SIDEBAR_UNRESOLVED_CONFLICTS));
@@ -1217,20 +1156,19 @@ impl DesktopView {
                 .aria_label(label)
                 .aria_selected(active)
                 .tab_index(0)
-                .flex_grow(1.)
                 .when(tight, |t| t.min_w_0().flex_shrink(1.))
                 .when(!tight, |t| t.flex_shrink_0())
                 .h(rems(1.5))
-                .px(px(if tight { 3. } else { 4.5 }))
+                .px(rems(if tight { 0.28 } else { 0.48 }))
                 .rounded(px(5.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(TAB_BADGE_GAP))
                 .bg(rgb(if active {
-                    theme().select_soft
+                    theme().brand_bg
                 } else {
-                    theme().chrome
+                    theme().panel
                 }))
                 .text_color(rgb(if active { theme().text } else { theme().muted }))
                 .when(active, |t| t.font_weight(FontWeight::MEDIUM))
@@ -1251,18 +1189,114 @@ impl DesktopView {
                         },
                     ))
                 })
+                .when(active, |b| {
+                    b.border_1()
+                        .border_color(rgb(theme().brand_border))
+                        .text_color(rgb(theme().brand_text))
+                })
+                .when(!tight && target == Panel::ProjectFiles, |b| {
+                    b.child(icon(Icon::Folder, theme().muted))
+                })
+                .when(!tight && target == Panel::Repositories, |b| {
+                    b.child(icon(
+                        Icon::HistoryClock,
+                        if active { theme().brand } else { theme().muted },
+                    ))
+                })
                 .child(elide(label))
-                .child(tab_badge(badge_count, active, layout, scale, badge_style))
+                .when(
+                    !matches!(target, Panel::Repositories | Panel::ProjectFiles),
+                    |b| b.child(tab_badge(badge_count, active, layout, scale, badge_style)),
+                )
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    if target == Panel::Stash {
-                        view.open_stash_panel(None, cx);
-                    } else {
-                        view.dispatch(Action::ShowPanel(target), cx);
-                        view.refresh_app_menus(cx);
-                    }
+                    view.show_repo_view(target, cx);
                 }))
         };
 
+        let buttons = div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .flex_shrink_0()
+            .child(seg_tab(
+                "project-tool",
+                tr!(NAV_FILES),
+                Panel::ProjectFiles,
+                0,
+                repos_badge_style,
+                Some(tr!(WINDOW_PROJECT_FILES_EDITOR_2).into()),
+            ))
+            .child(seg_tab(
+                "repositories-tab",
+                tr!(NAV_HISTORY),
+                Panel::Repositories,
+                0,
+                repos_badge_style,
+                Some(tr!(LOG_HISTORY).into()),
+            ))
+            .child(vertical_rule())
+            .child(seg_tab(
+                "commit-tab",
+                "Commit",
+                Panel::Commit,
+                counts.commit_files,
+                commit_badge_style,
+                commit_tip,
+            ))
+            .child(seg_tab(
+                "worktree-tab",
+                "Worktree",
+                Panel::Worktrees,
+                counts.worktree_linked,
+                worktree_badge_style,
+                worktree_tip,
+            ))
+            .child(seg_tab(
+                "stash-tab",
+                "Stash",
+                Panel::Stash,
+                stash_total,
+                stash_badge_style,
+                stash_tip,
+            ));
+        let filters = self.history_filters(width, cx);
+        let row = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .min_w_0()
+            .overflow_hidden()
+            .h(rems(2.56))
+            .px(px(7.))
+            .gap(px(6.))
+            .text_size(rems(if tight { 0.72 } else { 0.80 }))
+            .bg(rgb(theme().panel))
+            .border_b_1()
+            .border_color(rgb(theme().border))
+            .child(self.branch_placement_button(cx))
+            .child(vertical_rule())
+            .child(buttons);
+        if panel != Panel::Repositories {
+            return row.child(div().flex_1());
+        }
+        if width < px(660. * scale) {
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .child(row)
+                .child(div().px(px(8.)).py(px(4.)).child(filters))
+        } else {
+            row.child(filters)
+        }
+    }
+
+    pub(super) fn repository_board(
+        &self,
+        width: Pixels,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .flex()
             .flex_col()
@@ -1272,71 +1306,27 @@ impl DesktopView {
             .min_h_0()
             .bg(rgb(theme().sidebar_bg))
             .overflow_hidden()
-            .when(panel != Panel::ProjectFiles, |side| {
-                side.child(
-                    div()
-                        .h(rems(2.375))
-                        .px(px(8.))
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .border_b_1()
-                        .border_color(rgb(theme().border))
-                        .text_size(rems(if tight { 0.70 } else { 0.73 }))
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .p(px(2.))
-                                .gap(px(2.))
-                                .rounded(px(7.))
-                                .bg(rgb(theme().chrome))
-                                .border_1()
-                                .border_color(rgb(theme().border))
-                                .flex()
-                                .items_center()
-                                .child(seg_tab(
-                                    "repositories-tab",
-                                    tr!(SIDEBAR_REPOS),
-                                    Panel::Repositories,
-                                    counts.actionable_repos,
-                                    repos_badge_style,
-                                    repos_tip,
-                                ))
-                                .child(seg_tab(
-                                    "commit-tab",
-                                    "Commit",
-                                    Panel::Commit,
-                                    counts.commit_files,
-                                    commit_badge_style,
-                                    commit_tip,
-                                ))
-                                .child(seg_tab(
-                                    "worktree-tab",
-                                    "Worktree",
-                                    Panel::Worktrees,
-                                    counts.worktree_linked,
-                                    worktree_badge_style,
-                                    worktree_tip,
-                                ))
-                                .child(seg_tab(
-                                    "stash-tab",
-                                    "Stash",
-                                    Panel::Stash,
-                                    stash_total,
-                                    stash_badge_style,
-                                    stash_tip,
-                                )),
-                        ),
-                )
-            })
-            .child(match panel {
-                Panel::Repositories => self.repositories(width, viewport_height, cx),
+            .child(self.repositories(width, height, cx))
+    }
+
+    pub(super) fn task_sidebar(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .h_full()
+            .w(width)
+            .min_h_0()
+            .bg(rgb(theme().sidebar_bg))
+            .border_r_1()
+            .border_color(rgb(theme().border))
+            .overflow_hidden()
+            .child(match self.workspace.panel {
                 Panel::ProjectFiles => self.project_files(cx),
                 Panel::Commit => self.commit_panel(cx),
                 Panel::Worktrees => self.worktrees_panel(cx),
                 Panel::Stash => self.combined_stash_panel(cx),
+                Panel::Repositories => div(),
             })
     }
 
@@ -1407,12 +1397,22 @@ impl DesktopView {
                 .into_any_element()
         });
 
-        let drawer_shown = self.show_branches_drawer && !self.show_branches_panel;
+        let health = self.sidebar_badge_counts();
+        let status_tip = if health.actionable_repos == 0 {
+            tr!(WINDOW_REPOSITORIES_GIT_1).to_owned()
+        } else {
+            let sync = tr_format!(SidebarSync, diverged_repos = health.diverged_repos);
+            let changes = tr_format!(SidebarLocalChanges, dirty_repos = health.dirty_repos);
+            tr_format!(SidebarRepositories, value = format!("{sync} · {changes}"))
+        };
+        let drawer_shown = self.workspace.selected.is_some()
+            && self.show_branches_drawer
+            && !self.show_branches_panel;
         let inspecting = cache.inspection.is_some();
         let short_search =
             (has_query || inspecting) && viewport_height < px(400. * self.ui_scale as f32 / 100.);
         let toolbar = div()
-            .h(rems(2.125))
+            .h(rems(2.44))
             .px(px(8.))
             .flex()
             .flex_shrink_0()
@@ -1420,6 +1420,16 @@ impl DesktopView {
             .border_b_1()
             .border_color(rgb(theme().border))
             .gap(px(3.))
+            .child(
+                elide(tr!(SIDEBAR_REPOS))
+                    .id("library-title")
+                    .tooltip(tooltip(status_tip))
+                    .flex_shrink_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(rems(0.94)),
+            )
+            .children(summary_label)
+            .child(div().flex_1())
             .child(
                 icon_button(
                     "add",
@@ -1454,8 +1464,11 @@ impl DesktopView {
                     })),
                 )
             })
-            .child(div().flex_1())
-            .children(summary_label);
+            .child(
+                icon_button("collapse-library", Icon::PanelLeft, tr!(NAV_SIDE))
+                    .size(rems(1.5))
+                    .on_click(cx.listener(|view, _, _, cx| view.toggle_library(cx))),
+            );
 
         let search_bar =
             (total_repos > 0).then(|| {
@@ -2183,7 +2196,7 @@ impl DesktopView {
             .min_w_0()
             .h(rems(1.625))
             .px(px(4.))
-            .pr(rems(if !has_members { 1.7 } else { 3.2 }))
+            .pr(rems(if !has_members { 1.7 } else { 4.85 }))
             .gap(px(5.))
             .rounded(px(5.))
             .hover(|s| s.bg(rgb(theme().hover)))
@@ -2287,21 +2300,34 @@ impl DesktopView {
                     .occlude()
                     .gap(px(1.))
                     .when(has_members, |actions| {
-                        actions.child(
-                            icon_button(
-                                ("refresh-group", group_key),
-                                Icon::Refresh,
-                                tr!(SIDEBAR_FETCH_GROUP),
+                        actions
+                            .child(
+                                icon_button(
+                                    ("cross-group", group_key),
+                                    Icon::Search,
+                                    tr!(CROSS_FROM_GROUP),
+                                )
+                                .size(rems(1.4))
+                                .on_click(window.listener_for(
+                                    entity,
+                                    move |view, _, window, cx| {
+                                        cx.stop_propagation();
+                                        view.cross_from_group(id, window, cx);
+                                    },
+                                )),
                             )
-                            .size(rems(1.5))
-                            .on_click(window.listener_for(
-                                entity,
-                                move |view, _, _, cx| {
+                            .child(
+                                icon_button(
+                                    ("refresh-group", group_key),
+                                    Icon::Refresh,
+                                    tr!(SIDEBAR_FETCH_GROUP),
+                                )
+                                .size(rems(1.5))
+                                .on_click(window.listener_for(entity, move |view, _, _, cx| {
                                     cx.stop_propagation();
                                     view.dispatch(Action::RefreshGroup(id), cx);
-                                },
-                            )),
-                        )
+                                })),
+                            )
                     })
                     .child(
                         icon_button(
@@ -2992,8 +3018,7 @@ impl DesktopView {
                 )
                 .on_click(window.listener_for(entity, move |view, _, window, cx| {
                     cx.stop_propagation();
-                    view.select_repo(id, Some(group), window, cx);
-                    view.dispatch(Action::ShowPanel(Panel::Worktrees), cx);
+                    view.open_repo_panel(id, group, Panel::Worktrees, window, cx);
                     view.refresh_app_menus(cx);
                 }))
                 .child(format!("{wt_count} wt"))
@@ -3053,8 +3078,7 @@ impl DesktopView {
                 )
                 .on_click(window.listener_for(entity, move |view, _, window, cx| {
                     cx.stop_propagation();
-                    view.select_repo(id, Some(group), window, cx);
-                    view.dispatch(Action::ShowPanel(Panel::Commit), cx);
+                    view.open_repo_panel(id, group, Panel::Commit, window, cx);
                 }))
                 .child(
                     div()
@@ -3172,7 +3196,6 @@ impl DesktopView {
 
         let drag_name = repo.name.clone();
         let drag_path = repo.target.root.clone();
-        let has_nested_children = nested_summary.is_some();
         let is_container_only = filtering && !matched_self && filtered_child_matches > 0;
         let single_line = !sidebar_repo_uses_two_lines(
             nested_parent,
@@ -3288,10 +3311,7 @@ impl DesktopView {
             .on_click(window.listener_for(
                 entity,
                 move |view, event: &gpui::ClickEvent, window, cx| {
-                    view.select_repo(id, Some(group), window, cx);
-                    if has_nested_children && event.click_count() >= 2 {
-                        view.dispatch(Action::ToggleNested(id), cx);
-                    }
+                    view.request_tab(id, Some(group), event.click_count() >= 2, None, window, cx);
                 },
             ))
             .on_aux_click(window.listener_for(
@@ -3633,8 +3653,7 @@ impl DesktopView {
                             .hover(|s| s.underline())
                             .on_click(window.listener_for(entity, move |view, _, window, cx| {
                                 cx.stop_propagation();
-                                view.select_repo(id, Some(group), window, cx);
-                                view.dispatch(Action::ShowPanel(Panel::Commit), cx);
+                                view.open_repo_panel(id, group, Panel::Commit, window, cx);
                             }))
                             .child(reason)
                             .into_any_element()

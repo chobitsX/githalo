@@ -34,8 +34,6 @@ struct WorktreeRows {
     query: String,
     locale: Option<githalo::i18n::Locale>,
     main: String,
-    linked: usize,
-    prunable: usize,
     visible: std::rc::Rc<Vec<usize>>,
 }
 pub(super) struct WorktreesUi {
@@ -119,7 +117,8 @@ impl DesktopView {
             .filter(|(t, _)| t.id == owner.id)
             .map(|(_, list)| list.as_slice());
 
-        let total_count = worktrees.map_or(0, <[LinkedWorktreeInfo]>::len);
+        let counts = self.workspace.tab_indicators();
+        let total_count = counts.worktree_total.unwrap_or_default();
         let raw_query = self
             .worktrees_ui
             .filter_input
@@ -160,12 +159,15 @@ impl DesktopView {
                     .find(|w| w.is_main)
                     .map(worktree_display_branch)
                     .unwrap_or_else(|| tr!(WORKTREE_MAIN).to_owned()),
-                linked: list.iter().filter(|w| !w.is_main).count(),
-                prunable: list.iter().filter(|w| w.prunable.is_some()).count(),
                 visible: std::rc::Rc::new(visible),
             };
         }
-        let (linked_count, prunable_count) = (rows.linked, rows.prunable);
+        let linked_count = counts.linked;
+        let prunable_count = if worktrees.is_some() {
+            counts.prunable
+        } else {
+            0
+        };
         let main_branch_label = rows.main.clone();
         let filtered = rows.visible.clone();
         drop(rows);

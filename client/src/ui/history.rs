@@ -125,14 +125,15 @@ impl DesktopView {
             && !project_file_active;
         let branches_panel_width = self.branches_ui.panel_width(available);
         let scale = self.ui_scale as f32 / 100.;
-        let show_branch_column = self.show_branches_panel && available >= px(660. * scale);
+        let show_branch_column = self.branch_column_visible() && available >= px(490. * scale);
         let branches_occupied = if show_branch_column {
             branches_panel_width + px(4.)
         } else {
             px(0.)
         };
         let log_and_details_width = (available - branches_occupied).max(px(280.));
-        let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom;
+        let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom
+            || (show_branch_column && log_and_details_width < px(804. * scale));
         // Opening a preview never shifts the log. Only an explicit drag borrows
         // space from it, and the normal dock returns as soon as the file closes.
         let details_width = (log_and_details_width * 0.33).clamp(px(240.), px(368.));
@@ -146,6 +147,11 @@ impl DesktopView {
             .right_preview_visible
             .set(log_active && details_visible && !details_bottom && has_commit_file);
         let log_tab_title = tr!(LOG_HISTORY);
+        let has_documents = !log_active
+            || !self.workspace.open_project_files.is_empty()
+            || !self.custom_tabs.tabs.is_empty()
+            || has_commit_file
+            || self.workspace.panel != super::Panel::Repositories;
         div()
             .flex()
             .flex_col()
@@ -180,241 +186,246 @@ impl DesktopView {
                     .bg(rgb(theme().sidebar_bg))
                     .border_b_1()
                     .border_color(rgb(theme().border))
-                    .child(
-                        div()
-                            .id("main-tab-strip")
-                            .flex()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_x_scroll()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(
-                                workspace_tab("log-tab", log_tab_title, log_active)
-                                    .child(icon(
-                                        Icon::Branch,
-                                        if log_active {
-                                            theme().brand_text
-                                        } else {
-                                            theme().muted
-                                        },
-                                    ))
-                                    .child(elide(log_tab_title).max_w(px(240.)))
-                                    .when(!log_active, |tab| {
-                                        tab.on_click(cx.listener(|view, _, _, cx| {
-                                            view.commit_diff_expanded = false;
-                                            view.custom_tabs.active_id = None;
-                                            if view.workspace.active_project_file.is_some() {
-                                                view.dispatch(
-                                                    Action::ActivateProjectFile(None),
-                                                    cx,
-                                                );
-                                            }
-                                            if view.stash_patch_open() {
-                                                view.show_stash_patch(false, cx);
-                                            } else if view.shelf_patch_open() {
-                                                view.show_shelf_patch(false, cx);
-                                            } else if view.working_patch_open() {
-                                                view.show_working_patch(false, cx);
+                    .when(!has_documents, |row| row.child(self.log_meta(cx)))
+                    .when(has_documents, |row| {
+                        row.child(
+                            div()
+                                .id("main-tab-strip")
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_x_scroll()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    workspace_tab("log-tab", log_tab_title, log_active)
+                                        .child(icon(
+                                            Icon::Branch,
+                                            if log_active {
+                                                theme().brand_text
                                             } else {
-                                                cx.notify();
-                                            }
-                                        }))
-                                    }),
-                            )
-                            .children(self.workspace.open_project_files.iter().enumerate().map(
-                                |(idx, open)| {
-                                    let is_active = project_file_active
-                                        && self.workspace.active_project_file.as_ref()
-                                            == Some(&open.path);
-                                    let name = file_name(&open.path);
-                                    let dirty = self.file_viewer_ui.is_dirty(&open.path, cx);
-                                    let label = if dirty {
-                                        format!("● {name}")
-                                    } else {
-                                        name.clone()
-                                    };
-                                    let tip = open.path.display().to_string();
-                                    let p_open = open.path.clone();
-                                    let p_close = open.path.clone();
-                                    div()
-                                        .flex()
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .id(("project-file-tab", idx))
-                                                .role(Role::Tab)
-                                                .aria_label(tip)
-                                                .aria_selected(is_active)
-                                                .tab_index(0)
-                                                .flex()
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .gap(px(5.))
-                                                .h(rems(1.5625))
-                                                .pl(px(8.))
-                                                .pr(px(4.))
-                                                .rounded(px(5.))
-                                                .border_1()
-                                                .border_color(rgb(if is_active {
-                                                    theme().border_strong
+                                                theme().muted
+                                            },
+                                        ))
+                                        .child(elide(log_tab_title).max_w(px(240.)))
+                                        .when(!log_active, |tab| {
+                                            tab.on_click(cx.listener(|view, _, _, cx| {
+                                                view.commit_diff_expanded = false;
+                                                view.custom_tabs.active_id = None;
+                                                if view.workspace.active_project_file.is_some() {
+                                                    view.dispatch(
+                                                        Action::ActivateProjectFile(None),
+                                                        cx,
+                                                    );
+                                                }
+                                                if view.stash_patch_open() {
+                                                    view.show_stash_patch(false, cx);
+                                                } else if view.shelf_patch_open() {
+                                                    view.show_shelf_patch(false, cx);
+                                                } else if view.working_patch_open() {
+                                                    view.show_working_patch(false, cx);
                                                 } else {
-                                                    theme().sidebar_bg
-                                                }))
-                                                .bg(rgb(if is_active {
-                                                    theme().panel
-                                                } else {
-                                                    theme().sidebar_bg
-                                                }))
-                                                .hover(move |tab| {
-                                                    tab.bg(rgb(if is_active {
+                                                    cx.notify();
+                                                }
+                                            }))
+                                        }),
+                                )
+                                .children(self.workspace.open_project_files.iter().enumerate().map(
+                                    |(idx, open)| {
+                                        let is_active = project_file_active
+                                            && self.workspace.active_project_file.as_ref()
+                                                == Some(&open.path);
+                                        let name = file_name(&open.path);
+                                        let dirty = self.file_viewer_ui.is_dirty(&open.path, cx);
+                                        let label = if dirty {
+                                            format!("● {name}")
+                                        } else {
+                                            name.clone()
+                                        };
+                                        let tip = open.path.display().to_string();
+                                        let p_open = open.path.clone();
+                                        let p_close = open.path.clone();
+                                        div()
+                                            .flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .id(("project-file-tab", idx))
+                                                    .role(Role::Tab)
+                                                    .aria_label(tip)
+                                                    .aria_selected(is_active)
+                                                    .tab_index(0)
+                                                    .flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap(px(5.))
+                                                    .h(rems(1.5625))
+                                                    .pl(px(8.))
+                                                    .pr(px(4.))
+                                                    .rounded(px(5.))
+                                                    .border_1()
+                                                    .border_color(rgb(if is_active {
+                                                        theme().border_strong
+                                                    } else {
+                                                        theme().sidebar_bg
+                                                    }))
+                                                    .bg(rgb(if is_active {
                                                         theme().panel
                                                     } else {
-                                                        theme().hover
+                                                        theme().sidebar_bg
                                                     }))
-                                                })
-                                                .child(file_type_icon(&open.path))
-                                                .child(
-                                                    elide(label)
-                                                        .max_w(px(150.))
-                                                        .when(is_active, |t| {
-                                                            t.font_weight(FontWeight::MEDIUM)
-                                                        })
-                                                        .text_color(rgb(if dirty {
-                                                            theme().warning
-                                                        } else if is_active {
-                                                            theme().text
+                                                    .hover(move |tab| {
+                                                        tab.bg(rgb(if is_active {
+                                                            theme().panel
                                                         } else {
-                                                            theme().muted
-                                                        })),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(("close-project-file-tab", idx))
-                                                        .role(Role::Button)
-                                                        .aria_label(tr!(LOG_CLOSE_FILE_TAB))
-                                                        .size(px(16.))
-                                                        .rounded(px(3.))
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .text_size(px(11.))
-                                                        .text_color(rgb(theme().subtle))
-                                                        .hover(|s| {
-                                                            s.bg(rgb(theme().hover))
-                                                                .text_color(rgb(theme().text))
-                                                        })
-                                                        .child("×")
-                                                        .on_click(cx.listener(
-                                                            move |view, _, window, cx| {
-                                                                cx.stop_propagation();
-                                                                view.request_close_project_file(
+                                                            theme().hover
+                                                        }))
+                                                    })
+                                                    .child(file_type_icon(&open.path))
+                                                    .child(
+                                                        elide(label)
+                                                            .max_w(px(150.))
+                                                            .when(is_active, |t| {
+                                                                t.font_weight(FontWeight::MEDIUM)
+                                                            })
+                                                            .text_color(rgb(if dirty {
+                                                                theme().warning
+                                                            } else if is_active {
+                                                                theme().text
+                                                            } else {
+                                                                theme().muted
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("close-project-file-tab", idx))
+                                                            .role(Role::Button)
+                                                            .aria_label(tr!(LOG_CLOSE_FILE_TAB))
+                                                            .size(px(16.))
+                                                            .rounded(px(3.))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgb(theme().subtle))
+                                                            .hover(|s| {
+                                                                s.bg(rgb(theme().hover))
+                                                                    .text_color(rgb(theme().text))
+                                                            })
+                                                            .child("×")
+                                                            .on_click(cx.listener(
+                                                                move |view, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    view.request_close_project_file(
                                                                     p_close.clone(),
                                                                     window,
                                                                     cx,
                                                                 );
-                                                            },
-                                                        )),
-                                                )
-                                                .on_click(cx.listener(
-                                                    move |view, _, window, cx| {
-                                                        view.open_project_file_tab(
-                                                            p_open.clone(),
-                                                            true,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                },
-                            ))
-                            .when(has_commit_file, |tabs| {
-                                let tab_label = self
-                                    .workspace
-                                    .selected_file
-                                    .as_deref()
-                                    .map(file_name)
-                                    .unwrap_or_else(|| tr!(LOG_COMMIT_DIFF).to_owned());
-                                tabs.child(
-                                    workspace_tab(
-                                        "commit-diff-tab",
-                                        tr!(LOG_COMMIT_DIFF),
-                                        commit_diff,
-                                    )
-                                    .child(icon(
-                                        Icon::File,
-                                        if commit_diff {
-                                            theme().brand_text
-                                        } else {
-                                            theme().muted
-                                        },
-                                    ))
-                                    .child(elide(tab_label).max_w(px(180.)))
-                                    .when(
-                                        !commit_diff,
-                                        |tab| {
-                                            tab.on_click(cx.listener(|view, _, window, cx| {
-                                                if view.stash_patch_open() {
-                                                    view.show_stash_patch(false, cx);
-                                                }
-                                                if view.shelf_patch_open() {
-                                                    view.show_shelf_patch(false, cx);
-                                                }
-                                                if view.working_patch_open() {
-                                                    view.show_working_patch(false, cx);
-                                                }
-                                                view.expand_commit_diff(window, cx);
-                                            }))
-                                        },
-                                    ),
-                                )
-                                .child(
-                                    icon_button(
-                                        "close-commit-diff-tab",
-                                        Icon::Close,
-                                        tr!(LOG_CLOSE_COMMIT_DIFF),
-                                    )
-                                    .size(px(22.))
-                                    .on_click(cx.listener(|view, _, _, cx| view.close_diff(cx))),
-                                )
-                            })
-                            .when_some(
-                                match self.workspace.panel {
-                                    githalo::workspace::Panel::Commit => Some(tr!(LOG_CHANGES)),
-                                    githalo::workspace::Panel::Stash => {
-                                        Some(match self.stash_sub_tab {
-                                            super::StashSubTab::Stash => "Stash",
-                                            super::StashSubTab::Shelf => "Shelf",
-                                        })
-                                    }
-                                    _ => None,
-                                },
-                                |tabs, label| {
-                                    let selected = working_diff || stash_diff || shelf_diff;
+                                                                },
+                                                            )),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |view, _, window, cx| {
+                                                            view.open_project_file_tab(
+                                                                p_open.clone(),
+                                                                true,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                ))
+                                .when(has_commit_file, |tabs| {
+                                    let tab_label = self
+                                        .workspace
+                                        .selected_file
+                                        .as_deref()
+                                        .map(file_name)
+                                        .unwrap_or_else(|| tr!(LOG_COMMIT_DIFF).to_owned());
                                     tabs.child(
-                                        workspace_tab("task-workspace-tab", label, selected)
-                                            .child(icon(
-                                                Icon::File,
-                                                if selected {
-                                                    theme().brand_text
-                                                } else {
-                                                    theme().muted
-                                                },
-                                            ))
-                                            .child(label)
-                                            .on_click(cx.listener(|view, _, _, cx| {
-                                                view.task_workspace_active = true;
-                                                view.preview_first_task_file();
-                                                cx.notify();
-                                            })),
+                                        workspace_tab(
+                                            "commit-diff-tab",
+                                            tr!(LOG_COMMIT_DIFF),
+                                            commit_diff,
+                                        )
+                                        .child(icon(
+                                            Icon::File,
+                                            if commit_diff {
+                                                theme().brand_text
+                                            } else {
+                                                theme().muted
+                                            },
+                                        ))
+                                        .child(elide(tab_label).max_w(px(180.)))
+                                        .when(
+                                            !commit_diff,
+                                            |tab| {
+                                                tab.on_click(cx.listener(|view, _, window, cx| {
+                                                    if view.stash_patch_open() {
+                                                        view.show_stash_patch(false, cx);
+                                                    }
+                                                    if view.shelf_patch_open() {
+                                                        view.show_shelf_patch(false, cx);
+                                                    }
+                                                    if view.working_patch_open() {
+                                                        view.show_working_patch(false, cx);
+                                                    }
+                                                    view.expand_commit_diff(window, cx);
+                                                }))
+                                            },
+                                        ),
                                     )
-                                },
-                            )
-                            .children(self.render_custom_main_tab_strip(cx)),
-                    )
+                                    .child(
+                                        icon_button(
+                                            "close-commit-diff-tab",
+                                            Icon::Close,
+                                            tr!(LOG_CLOSE_COMMIT_DIFF),
+                                        )
+                                        .size(px(22.))
+                                        .on_click(
+                                            cx.listener(|view, _, _, cx| view.close_diff(cx)),
+                                        ),
+                                    )
+                                })
+                                .when_some(
+                                    match self.workspace.panel {
+                                        githalo::workspace::Panel::Commit => Some(tr!(LOG_CHANGES)),
+                                        githalo::workspace::Panel::Stash => {
+                                            Some(match self.stash_sub_tab {
+                                                super::StashSubTab::Stash => "Stash",
+                                                super::StashSubTab::Shelf => "Shelf",
+                                            })
+                                        }
+                                        _ => None,
+                                    },
+                                    |tabs, label| {
+                                        let selected = working_diff || stash_diff || shelf_diff;
+                                        tabs.child(
+                                            workspace_tab("task-workspace-tab", label, selected)
+                                                .child(icon(
+                                                    Icon::File,
+                                                    if selected {
+                                                        theme().brand_text
+                                                    } else {
+                                                        theme().muted
+                                                    },
+                                                ))
+                                                .child(label)
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.task_workspace_active = true;
+                                                    view.preview_first_task_file();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    },
+                                )
+                                .children(self.render_custom_main_tab_strip(cx)),
+                        )
+                    })
                     .when(log_active, |tabs| {
                         let details_shown = details_visible;
                         tabs.child(
@@ -557,10 +568,12 @@ impl DesktopView {
                 if compact_history && details_visible {
                     row.child(self.details(log_and_details_width, viewport_height, cx))
                 } else if details_visible && details_bottom {
-                    let max_bottom_h = (viewport_height - px(220.)).clamp(px(200.), px(640.));
+                    let max_bottom_h =
+                        (viewport_height - px(268. * scale)).clamp(px(134.), px(640.));
                     let bottom_h = self
                         .commit_details_bottom_height
-                        .clamp(px(180.), max_bottom_h);
+                        .min(max_bottom_h)
+                        .max(px(134.));
                     let resize_handle = div()
                         .id("commit-details-bottom-resize")
                         .h(px(4.))
@@ -860,11 +873,64 @@ impl DesktopView {
         );
     }
 
-    fn log(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+    pub(super) fn history_filters(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let scope = match self.workspace.branch_filter.as_deref() {
+            Some("HEAD") => tr!(COMMON_CURRENT_BRANCH).to_owned(),
+            None => tr!(COMMON_ALL_BRANCHES).to_owned(),
+            Some(reference) => middle_truncate_branch(short_branch_display(reference), 20),
+        };
+        let scale = self.ui_scale as f32 / 100.;
+        let compact = width < px(945. * scale);
+        let t = theme();
+        let scope = if self.workspace.branch_filter.as_deref() == Some("HEAD")
+            || self.workspace.branch_filter.is_none()
+        {
+            scope
+        } else {
+            middle_truncate_branch(&scope, if compact { 12 } else { 20 })
+        };
+        let go = if compact {
+            icon_button("cross-history", Icon::Search, tr!(CROSS_TITLE))
+                .on_click(cx.listener(|v, _, w, cx| v.open_cross(None, w, cx)))
+                .into_any_element()
+        } else {
+            text_button("cross-history", tr!(CROSS_TITLE), false)
+                .child(icon(Icon::Search, t.brand))
+                .on_click(cx.listener(|v, _, w, cx| v.open_cross(None, w, cx)))
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_w_0()
+            .flex_1()
+            .justify_end()
+            .child(
+                text_button("history-scope", scope, false)
+                    .aria_description(tr!(LOG_FILTER_HISTORY))
+                    .child(icon(Icon::ChevronDown, t.subtle))
+                    .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
+                        view.open_menu(MenuKind::HistoryScope, event.position(), window, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(rems(20.))
+                    .id("history-search-help")
+                    .tooltip(tooltip(
+                        tr!(LOG_FILTERS_AUTHOR_BRANCH_AFTER_BEFORE).to_owned(),
+                    ))
+                    .child(self.search.clone()),
+            )
+            .child(go)
+    }
+    fn log_meta(&self, cx: &mut Context<Self>) -> Div {
         let filtered = !self.search.read(cx).text().trim().is_empty();
         let commits = &self.workspace.commits;
-        let visible = self.visible_commit_indices(cx);
-        let count = visible.len();
+        let count = self.visible_commit_indices(cx).len();
         let selected_count = self.workspace.selected_commits.len();
         let can_load_more = commits.len() >= self.workspace.history_limit;
 
@@ -875,26 +941,14 @@ impl DesktopView {
             (true, _) => tr_format!(LogMatchesLoaded, count, total),
             (_, _) => tr_format!(LogCommitsLoaded, total),
         };
-        let scope = match self.workspace.branch_filter.as_deref() {
-            Some("HEAD") => tr!(COMMON_CURRENT_BRANCH).to_owned(),
-            None => tr!(COMMON_ALL_BRANCHES).to_owned(),
-            Some(reference) => middle_truncate_branch(short_branch_display(reference), 20),
-        };
-        let scale = self.ui_scale as f32 / 100.;
-        let wide = width
-            >= px(if can_load_more || selected_count > 1 {
-                560.
-            } else {
-                420.
-            } * scale);
-        let toolbar = div()
-            .h(rems(2.5))
+        div()
+            .h(rems(1.75))
             .px(px(10.))
             .flex()
-            .flex_shrink_0()
+            .min_w_0()
+            .flex_1()
             .items_center()
             .gap(px(7.))
-            .border_b_1()
             .border_color(rgb(theme().border))
             .child(
                 elide(meta.clone())
@@ -929,50 +983,13 @@ impl DesktopView {
                         }
                     })),
                 )
-            });
-        let filters = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .min_w_0()
-            .when(wide, |r| r.w((width * 0.62).min(px(480.))))
-            .when(!wide, |r| {
-                r.w_full()
-                    .px(rems(1.))
-                    .py(px(6.))
-                    .border_b_1()
-                    .border_color(rgb(theme().border))
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(rems(26.))
-                    .id("history-search-help")
-                    .tooltip(tooltip(
-                        tr!(LOG_FILTERS_AUTHOR_BRANCH_AFTER_BEFORE).to_owned(),
-                    ))
-                    .child(self.search.clone()),
-            )
-            .child(
-                text_button("history-scope", scope, false)
-                    .aria_description(tr!(LOG_FILTER_HISTORY))
-                    .child(icon(Icon::ChevronDown, theme().subtle))
-                    .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
-                        view.open_menu(MenuKind::HistoryScope, event.position(), window, cx)
-                    })),
-            );
-
-        let toolbar = if wide {
-            toolbar.child(filters)
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .flex_shrink_0()
-                .child(toolbar)
-                .child(filters)
-        };
+    }
+    fn log(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let total = self.workspace.commits.len();
+        let filtered = !self.search.read(cx).text().trim().is_empty();
+        let visible = self.visible_commit_indices(cx);
+        let count = visible.len();
         let graph = (!filtered && count > 0)
             .then(|| self.cached_commit_graph())
             .flatten();
@@ -1191,7 +1208,21 @@ impl DesktopView {
             .min_w_0()
             .min_h_0()
             .flex_1()
-            .child(toolbar)
+            .when(
+                !self.workspace.open_project_files.is_empty()
+                    || !self.custom_tabs.tabs.is_empty()
+                    || self.workspace.selected_file.is_some()
+                    || self.workspace.panel != super::Panel::Repositories,
+                |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .h(rems(1.9))
+                            .flex_shrink_0()
+                            .child(self.log_meta(cx)),
+                    )
+                },
+            )
             .children(self.ongoing_operation_banner(cx))
             .children(header_row)
             .child(content)
@@ -1581,7 +1612,8 @@ impl DesktopView {
         let oids: Vec<String> = commits.iter().map(|c| c.oid.clone()).collect();
         let pick_oids = oids.clone();
         let menu_oids = oids.clone();
-        let can_pick = self.can_start_cherry_pick();
+        let pick_state = self.cherry_pick_button_state();
+        let can_pick = pick_state.enabled();
         let contiguous = self.workspace.changes_contiguous;
         let mode_badge = if contiguous {
             tr!(LOG_NET_DIFF)
@@ -1645,7 +1677,7 @@ impl DesktopView {
                     Icon::CherryPick,
                     "Cherry-pick",
                     false,
-                    can_pick,
+                    pick_state,
                 )
                 .h(px(23.))
                 .text_size(px(11.))
@@ -2312,7 +2344,8 @@ impl DesktopView {
             .map(|oid| short(oid))
             .collect::<Vec<_>>()
             .join("  ");
-        let can_pick = self.can_start_cherry_pick();
+        let pick_state = self.cherry_pick_button_state();
+        let can_pick = pick_state.enabled();
         let writable = self.daily_can_write();
         let meta = |name: &'static str, value: AnyElement| {
             div()
@@ -2335,7 +2368,10 @@ impl DesktopView {
             .overflow_y_scroll()
             .when(!fill, |d| d.border_b_1().border_color(rgb(theme().border)));
         let pane = match mode {
-            SummaryMode::Compact => pane.flex_shrink_0().max_h(px(138.)),
+            // In a short window this pane shares the bottom dock with the
+            // changed-file tree. Let the summary scroll before it consumes
+            // the only remaining file row.
+            SummaryMode::Compact => pane.flex_shrink_0().max_h(relative(0.38)),
             SummaryMode::Right { split } => pane
                 .min_h(rems(COMMIT_SUMMARY_MIN_REMS))
                 .when_some(split, |pane, split| {
@@ -2502,7 +2538,7 @@ impl DesktopView {
                                 Icon::CherryPick,
                                 "Cherry-pick…",
                                 false,
-                                can_pick,
+                                pick_state,
                             )
                             .h(px(25.))
                             .px(if width < px(280.) { px(3.) } else { px(7.) })

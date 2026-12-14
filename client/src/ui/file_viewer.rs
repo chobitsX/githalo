@@ -491,6 +491,7 @@ impl DesktopView {
                 window,
                 move |view, _, event: &EditorEvent, window, cx| match event {
                     EditorEvent::Changed => {
+                        view.retain_active_tab();
                         if markdown::is_markdown_path(&event_path)
                             && view.markdown_view_mode != MarkdownViewMode::Source
                             && let Some(preview) = view
@@ -718,7 +719,6 @@ impl DesktopView {
                 self.open_project_file_tab(relative, false, window, cx);
             }
             ResolvedLink::RepoDir(relative) => {
-                self.sidebar_visible = true;
                 self.dispatch(Action::ShowPanel(Panel::ProjectFiles), cx);
                 self.file_viewer_ui.selected_tree_path = Some(relative.clone());
                 self.dispatch(Action::ExpandProjectDir(relative), cx);

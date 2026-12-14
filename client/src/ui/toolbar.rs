@@ -23,6 +23,7 @@ pub(super) const TITLEBAR_RIGHT: f32 = 10.;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PickerKind {
     Repositories,
+    OpenTabs,
     Actions,
 }
 
@@ -117,6 +118,7 @@ impl DesktopView {
         self.remember_focus(window, cx);
         self.close_popup_menu(cx);
         let placeholder = match kind {
+            PickerKind::OpenTabs => msg::NAV_TABS,
             PickerKind::Repositories => msg::TOOLBAR_SEARCH_NAME_PATH_OR_BRANCH_ACTION,
             PickerKind::Actions => msg::TOOLBAR_FIND_ACTION_ACTION,
         };
@@ -152,7 +154,12 @@ impl DesktopView {
             return Rc::clone(&results.rows);
         }
         let ids = matching_repos(&self.workspace, &self.recent_repos, query);
-        let rows = Rc::new(ids.into_iter().map(PickerRow::Repository).collect());
+        let rows = Rc::new(
+            ids.into_iter()
+                .filter(|id| picker.kind != PickerKind::OpenTabs || self.repo_tabs.contains(*id))
+                .map(PickerRow::Repository)
+                .collect(),
+        );
         *cache = Some(RepoResults {
             version: self.workspace.board_version,
             current: self.workspace.selected,
@@ -218,7 +225,7 @@ impl DesktopView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let repositories = picker.kind == PickerKind::Repositories;
+        let repositories = picker.kind != PickerKind::Actions;
         let query = picker.input.read(cx).text().trim();
         let rows = if repositories {
             self.repo_picker_rows(picker, query)
@@ -298,7 +305,11 @@ impl DesktopView {
                     .px(px(5.))
                     .py(px(3.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr!(TOOLBAR_SWITCH_REPOSITORY)),
+                    .child(if picker.kind == PickerKind::OpenTabs {
+                        tr!(NAV_TABS)
+                    } else {
+                        tr!(TOOLBAR_SWITCH_REPOSITORY)
+                    }),
             );
         }
         panel = panel.child(picker.input.clone());

@@ -141,10 +141,16 @@ impl DesktopView {
     }
 
     pub(super) fn can_start_repo_op(&self) -> bool {
-        self.daily_can_write()
-            && !self.workspace.cherry_pick.loading
-            && !self.workspace.cherry_pick.preparing
+        !self.workspace.cherry_pick.loading
             && !self.workspace.repo_ops.loading
+            && !self.workspace.cherry_pick.state_failed
+            && !self.workspace.repo_ops.state_failed
+            && self.repo_operation_idle()
+    }
+
+    pub(super) fn repo_operation_idle(&self) -> bool {
+        self.daily_can_write()
+            && !self.workspace.cherry_pick.preparing
             && !self.workspace.repo_ops.preparing
             && !self.has_ongoing_operation()
     }

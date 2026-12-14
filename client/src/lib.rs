@@ -4,6 +4,7 @@ pub mod branch_ops;
 pub mod cherry_pick;
 pub mod code_style;
 pub mod conflict_ops;
+pub mod cross_history;
 pub mod diff_apply;
 pub mod git;
 pub mod git_env;

@@ -3,6 +3,7 @@ mod browse_cache;
 mod cherry_pick;
 mod daily;
 mod details;
+mod indicators;
 mod refresh;
 mod repo_ops;
 mod runtime;
@@ -44,6 +45,7 @@ pub use cherry_pick::{CherryPickAction, CherryPickState};
 pub use daily::{
     ActiveWrite, CommitReceipt, DailyAction, DailyReview, DailyState, ReviewKind, WriteKind,
 };
+pub use indicators::TabIndicators;
 pub use repo_ops::{FileInspectData, RepoOpAction, RepoOpPreview, RepoOpsState};
 use runtime::Runtime;
 pub use shelves::{ShelfAction, ShelfState};
@@ -392,6 +394,9 @@ pub struct Workspace {
     batch_fetch: Option<status::BatchFetchTracker>,
     pub ready: bool,
     pub board_version: u64,
+    // Unlike status updates, only catalog changes can add/remove or repair a tab.
+    pub catalog_version: u64,
+    preferred_start: Vec<WorktreeId>,
     pub groups: Vec<GroupView>,
     pub repos: Vec<RepoRow>,
     pub nested: BTreeMap<WorktreeId, NestedChildrenView>,
@@ -507,6 +512,8 @@ impl Workspace {
                 batch_fetch: None,
                 ready: false,
                 board_version: 0,
+                catalog_version: 0,
+                preferred_start: Vec::new(),
                 groups: vec![],
                 repos: vec![],
                 nested: BTreeMap::new(),
@@ -590,6 +597,14 @@ impl Workspace {
             },
             events,
         )
+    }
+
+    /// Set before the registry response arrives. Do not briefly load an
+    /// unrelated repository before reactivating the last retained tab.
+    pub fn prefer_initial_tabs(&mut self, ids: Vec<WorktreeId>) {
+        if !self.ready {
+            self.preferred_start = ids;
+        }
     }
 
     pub fn is_background_dirty_scanning(&self) -> bool {
@@ -1253,14 +1268,21 @@ impl Workspace {
             Action::MoveMember { id, from, to } => {
                 self.edit_catalog(move |db| db.move_member(id, from, to))
             }
-            Action::SelectCommit(oid) => self.select_commit(&oid),
+            Action::SelectCommit(oid) => {
+                self.browse.wanted = None;
+                self.select_commit(&oid)
+            }
             Action::SelectCommits {
                 oids,
                 primary,
                 anchor,
-            } => self.select_commits(&oids, primary.as_deref(), anchor.as_deref()),
+            } => {
+                self.browse.wanted = None;
+                self.select_commits(&oids, primary.as_deref(), anchor.as_deref())
+            }
             Action::SetBranchFilter(filter) => {
                 if self.branch_filter != filter {
+                    self.browse.wanted = None;
                     self.branch_filter = filter;
                     self.history_limit = crate::history::RECENT_LIMIT;
                     self.load_history();
@@ -1642,6 +1664,7 @@ impl Workspace {
     }
 
     fn apply_board(&mut self, board: RegistryBoard, reload: bool) {
+        self.catalog_version = self.catalog_version.wrapping_add(1);
         self.ready = true;
         let previous = self.owner_target();
         let mut old: BTreeMap<_, _> = std::mem::take(&mut self.repos)
@@ -1771,10 +1794,18 @@ impl Workspace {
                 members,
             });
         }
+        let startup = std::mem::take(&mut self.preferred_start);
         let id = self
             .selected
             .filter(|id| self.repo(*id).is_some())
-            .or_else(|| self.repos.first().map(|r| r.target.id));
+            .or_else(|| startup.into_iter().find(|id| self.repo(*id).is_some()))
+            .or_else(|| {
+                if self.browse.explicit_empty {
+                    None
+                } else {
+                    self.repos.first().map(|r| r.target.id)
+                }
+            });
         let target_changed = previous != id.and_then(|id| self.repo(id)).map(|r| r.target.clone());
         if target_changed {
             self.active_linked = None;

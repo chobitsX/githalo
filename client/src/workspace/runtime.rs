@@ -3,7 +3,15 @@ use crate::registry::Registry;
 use crate::tr;
 use crate::tr_format;
 use async_channel::{Receiver, Sender, unbounded};
-use std::{fs, path::PathBuf, thread};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    thread,
+};
 
 /// Replacing or dropping a slot invalidates queued reads, including those
 /// belonging to a checkout that is no longer active. Never used for writes.
@@ -54,6 +62,26 @@ impl Pool {
             let _ = events.send_blocking(Update(f()));
         });
     }
+    /// For replaceable reads only. Superseded jobs must neither start Git nor
+    /// wake the UI after a slow result. The UI still checks IDs on delivery.
+    pub(super) fn read_latest(
+        &self,
+        latest: Arc<AtomicU64>,
+        request: u64,
+        read: impl FnOnce() -> Event + Send + 'static,
+    ) {
+        let events = self.events.clone();
+        self.execute(move || {
+            if latest.load(Ordering::Relaxed) != request {
+                return;
+            }
+            let result = read();
+            if latest.load(Ordering::Relaxed) == request {
+                let _ = events.send_blocking(Update(result));
+            }
+        });
+    }
+
     pub(super) fn execute(&self, job: impl FnOnce() + Send + 'static) {
         let events = self.events.clone();
         let _ = self.jobs.try_send(Box::new(move || {
@@ -212,5 +240,36 @@ impl Runtime {
         op: impl FnOnce(&mut Registry) -> Result<Event, String> + Send + 'static,
     ) {
         self.store_handle().run(op);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaced_reads_skip_queued_work_and_drop_in_flight_results_before_ui_delivery() {
+        let (tx, rx) = unbounded();
+        let pool = Pool::new("replaced-reads", 1, tx);
+        let current = Arc::new(AtomicU64::new(2));
+        pool.read_latest(current.clone(), 1, || panic!("obsolete read ran"));
+        let changed = current.clone();
+        pool.read_latest(current.clone(), 2, move || {
+            changed.store(3, Ordering::Relaxed);
+            Event::Noop
+        });
+        pool.read_latest(current, 3, || Event::StatusUnchanged {
+            target: crate::worktree::WorktreeTarget {
+                id: crate::worktree::WorktreeId::new(1).unwrap(),
+                root: "current".into(),
+                path_revision: 1,
+            },
+        });
+        drop(pool);
+        assert!(matches!(
+            rx.recv_blocking().unwrap().0,
+            Event::StatusUnchanged { .. }
+        ));
+        assert!(rx.recv_blocking().is_err());
     }
 }

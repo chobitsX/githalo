@@ -258,6 +258,12 @@ impl TextField {
     }
 
     pub(super) fn set_text(&mut self, value: String, cx: &mut Context<Self>) {
+        self.restore_text(value, cx);
+        cx.emit(Changed);
+    }
+
+    // Restoring a saved query must not enqueue an input event that scrolls the list to the top.
+    pub(super) fn restore_text(&mut self, value: String, cx: &mut Context<Self>) {
         let len = value.len();
         self.text = value;
         self.anchor = len;
@@ -271,7 +277,6 @@ impl TextField {
         self.undo_bytes = 0;
         self.last_edit_at = None;
         self.last_edit_kind = None;
-        cx.emit(Changed);
         cx.notify();
     }
 

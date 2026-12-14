@@ -119,8 +119,17 @@ pub struct CommitReceipt {
 
 type WorkingKey = (DiffSide, PathBuf, crate::history::DiffQueryOptions);
 
+pub(super) struct WorkingDisplay {
+    snapshot: Arc<ChangesSnapshot>,
+    summary: LocalChangesCount,
+    selection: Option<(DiffSide, PathBuf)>,
+    preview: Option<Arc<ChangeDiff>>,
+}
+
 #[derive(Default)]
 pub struct DailyState {
+    // Never returned as `changes`: cached rows cannot be used for a write.
+    display: Option<Arc<ChangesSnapshot>>,
     pub changes: Option<Arc<ChangesSnapshot>>,
     pub changes_summary: LocalChangesCount,
     pub selection: Option<(DiffSide, PathBuf)>,
@@ -150,6 +159,12 @@ pub struct DailyState {
 }
 
 impl DailyState {
+    pub fn display_changes(&self) -> Option<&Arc<ChangesSnapshot>> {
+        self.changes.as_ref().or(self.display.as_ref())
+    }
+    pub fn awaiting_validation(&self) -> bool {
+        self.display.is_some()
+    }
     pub fn display_diff(&self) -> Option<&Arc<ChangeDiff>> {
         self.diff.as_ref().or(self.preview.as_ref())
     }
@@ -260,7 +275,49 @@ impl Workspace {
     }
 
     pub(super) fn reset_daily(&mut self) {
-        self.daily = DailyState::default();
+        if let Some(snapshot) = self.daily.changes.as_ref()
+            && snapshot.staged.len() + snapshot.unstaged.len() <= 512
+            && !self.writing(snapshot.worktree.id)
+        {
+            let preview = self
+                .daily
+                .display_diff()
+                .filter(|d| {
+                    d.worktree == snapshot.worktree
+                        && d.text.len() <= 128 * 1024
+                        && d.hunks.len() <= 512
+                })
+                .cloned();
+            self.browse.working.put(
+                snapshot.worktree.clone(),
+                WorkingDisplay {
+                    snapshot: snapshot.clone(),
+                    summary: self.daily.changes_summary,
+                    selection: self.daily.selection.clone(),
+                    preview,
+                },
+            );
+        }
+        self.daily = DailyState {
+            diff_ignore_whitespace: self.diff_ignore_whitespace,
+            ..Default::default()
+        };
+        if self.panel == Panel::Commit
+            && let Some(target) = self.current_target()
+            && !self.writing(target.id)
+            && let Some(cached) = self.browse.working.get(&target)
+        {
+            self.daily.display = Some(cached.snapshot.clone());
+            self.daily.changes_summary = cached.summary;
+            self.daily.selection = cached.selection.clone();
+            self.daily.preview = cached
+                .preview
+                .as_ref()
+                .filter(|d| {
+                    d.ignore_whitespace == self.daily.diff_ignore_whitespace && !d.full_context
+                })
+                .cloned();
+        }
         if let Some(result) = self
             .selected
             .and_then(|id| self.writes.get(&id))
@@ -309,16 +366,13 @@ impl Workspace {
             .store(serial, Ordering::Relaxed);
         self.daily.changes_loading = true;
         let latest = self.latest_working_changes_request.clone();
-        let previous = self.daily.changes.clone();
+        let previous = self.daily.display_changes().cloned();
         let pool = if self.panel == Panel::Commit {
             &self.runtime.detail
         } else {
             &self.runtime.prefetch
         };
-        pool.run(move || {
-            if latest.load(Ordering::Relaxed) != serial {
-                return event(DailyEvent::Changes(serial, Err(String::new())));
-            }
+        pool.read_latest(latest, serial, move || {
             let result = staging::changes(&target).map(|snapshot| {
                 let summary = summarize_changes_snapshot(&snapshot);
                 let shared = previous
@@ -436,10 +490,7 @@ impl Workspace {
         } else {
             None
         };
-        self.runtime.prefetch.run(move || {
-            if latest.load(Ordering::Relaxed) != serial {
-                return Event::Noop;
-            }
+        self.runtime.prefetch.read_latest(latest, serial, move || {
             let stamp = super::refresh::RefStamp::read(&target.root);
             if let Some((prior, snapshot)) = previous
                 && stamp.as_ref() == Some(&prior)
@@ -1076,7 +1127,26 @@ impl Workspace {
         match e {
             DailyEvent::Changes(tag, result) if tag == self.daily.changes_request => {
                 self.daily.changes_loading = false;
+                self.browse.indicators.current.changes = result
+                    .as_ref()
+                    .ok()
+                    .map(|(s, c)| (*c, s.staged.len(), s.unstaged.len()));
+                self.daily.display = None;
                 self.daily.previews = Default::default();
+                if let Some(d) = self
+                    .daily
+                    .preview
+                    .as_ref()
+                    .filter(|d| d.text.len() <= 128 * 1024 && d.hunks.len() <= 512)
+                {
+                    let options = crate::history::DiffQueryOptions {
+                        full_context: d.full_context,
+                        ignore_whitespace: d.ignore_whitespace,
+                    };
+                    self.daily
+                        .previews
+                        .put((d.side, d.file.path.clone(), options), d.clone());
+                }
                 self.daily.cancel_diff();
                 match result {
                     Ok((s, summary)) => {

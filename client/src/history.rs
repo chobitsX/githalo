@@ -1168,7 +1168,7 @@ pub(crate) fn changed_files_from(cmd: &mut Command) -> Result<Vec<ChangedFile>, 
     parse_name_status_z(&data)
 }
 
-fn parse_name_status_z(data: &[u8]) -> Result<Vec<ChangedFile>, String> {
+pub(crate) fn parse_name_status_z(data: &[u8]) -> Result<Vec<ChangedFile>, String> {
     if data.is_empty() {
         return Ok(Vec::new());
     }

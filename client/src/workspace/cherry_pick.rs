@@ -47,6 +47,7 @@ pub enum CherryPickAction {
 pub struct CherryPickState {
     pub status: Option<Arc<CherryPickStatus>>,
     pub loading: bool,
+    pub state_failed: bool,
     pub preparing: bool,
     pub preview: Option<Arc<CherryPickPreview>>,
     pub preview_id: u64,
@@ -78,10 +79,7 @@ impl Workspace {
             .store(request, Ordering::Relaxed);
         self.cherry_pick.loading = true;
         let latest = self.latest_cherry_pick_state_request.clone();
-        self.runtime.prefetch.run(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return event(CherryPickEvent::State(request, Ok(None)));
-            }
+        self.runtime.prefetch.read_latest(latest, request, move || {
             event(CherryPickEvent::State(
                 request,
                 cherry_pick::read_state(&target),
@@ -322,6 +320,8 @@ impl Workspace {
         match event {
             CherryPickEvent::State(serial, result) if serial == self.cherry_pick.state_request => {
                 self.cherry_pick.loading = false;
+                self.cherry_pick.state_failed = result.is_err();
+                self.browse.indicators.current.cherry_blocked = !matches!(result, Ok(None));
                 match result {
                     Ok(Some(status)) => {
                         if self.cherry_pick.status.as_deref() != Some(&status) {
