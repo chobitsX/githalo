@@ -827,12 +827,6 @@ impl DesktopView {
                         row.child(icon(Icon::RepoBook, if active { t.brand } else { t.muted }))
                     })
                     .child(elide(name).flex_1().when(temp, |l| l.italic()))
-                    .when(temp, |row| {
-                        row.child(
-                            pill(tr!(NAV_TEMP), t.brand_bg, t.brand_border, t.brand_text)
-                                .text_size(rems(0.65)),
-                        )
-                    })
                     .when(draft, |row| {
                         row.child(
                             div()

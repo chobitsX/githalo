@@ -3527,7 +3527,6 @@ cross-repo = Repository
 cross-date = Date
 nav-history = History
 nav-files = Files
-nav-temp = Preview
 nav-preview-tip = Click to preview, double-click to keep open
 nav-keep = Keep tab open
 nav-close = Close repository tab

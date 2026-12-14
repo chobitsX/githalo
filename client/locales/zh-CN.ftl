@@ -3323,7 +3323,6 @@ cross-repo = 仓库
 cross-date = 日期
 nav-history = 历史
 nav-files = 文件
-nav-temp = 临时
 nav-preview-tip = 单击临时打开，双击常驻
 nav-keep = 常驻此标签
 nav-close = 关闭仓库标签
