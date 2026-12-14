@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/design/githalo-logo.svg" width="92" height="92" alt="GitHalo" />
+  <img src="docs/design/githalo-logo.svg" width="112" height="112" alt="GitHalo Logo" />
 </p>
 
 <h1 align="center">GitHalo</h1>
 
 <p align="center">
-  <strong>在一个窗口里管理多个 Git 仓库</strong><br />
-  按项目查看同步状态，保留常用仓库标签，跨仓追踪一次改动。
+  <strong>基于 Rust + GPUI 构建的原生高性能桌面 Git 客户端</strong><br />
+  将多仓标签驾驶舱、跨仓历史搜索、JetBrains 级完整 Git 工作流，以及大文件与图片 Diff 毫秒秒开融于一体，彻底告别 JVM 与 Electron 的资源开销与卡顿。
 </p>
 
 <p align="center">
@@ -15,10 +15,12 @@
 
 <p align="center">
   <a href="https://github.com/chobitsX/githalo/releases/latest">下载</a> ·
-  <a href="#安装与快速开始">安装</a> ·
-  <a href="#跨仓搜索">跨仓搜索</a> ·
-  <a href="#界面实拍">界面实拍</a> ·
-  <a href="#高频快捷键">快捷键</a>
+  <a href="#核心能力一览">能力对比</a> ·
+  <a href="#核心亮点">核心亮点</a> ·
+  <a href="#界面实机预览">界面实拍</a> ·
+  <a href="#性能表现">性能实测</a> ·
+  <a href="#高频快捷键">快捷键</a> ·
+  <a href="#安装与快速开始">安装指南</a>
 </p>
 
 <p align="center">
@@ -28,180 +30,270 @@
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-1f6feb?logo=apple" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/Windows-x64%20%26%20WSL2-0078d4?logo=windows" alt="Windows x64 & WSL2" />
   <img src="https://img.shields.io/badge/Ubuntu-amd64-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu amd64" />
+  <img src="https://img.shields.io/badge/Tests-440%2B%20项测试通过-brightgreen" alt="440+ Tests Passing" />
 </p>
 
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/zh-dashboard-light.png" />
-  <img src="docs/screenshots/zh-dashboard.png" alt="仓库按商城业务、公共组件和平台服务分组。顶部保留 web-app 和 payment-core，临时标签 order-api 显示提交图、分支和变更文件。" width="100%" />
-</picture>
+---
 
-GitHalo 是基于 **Rust 与 GPUI** 的开源桌面 Git 客户端，支持 macOS、Windows、WSL2 和 Ubuntu。它调用本机 Git，沿用你的 SSH、凭据、签名和 Git 钩子配置。界面可随系统切换简体中文和英文。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/zh-dashboard-light.png" />
+    <img src="docs/screenshots/zh-dashboard.png" alt="GitHalo 多仓分组看板、顶部临时/常驻仓库标签、分支树与抗锯齿提交图谱" width="100%" />
+  </picture>
+</p>
 
-> 截图来自 [`f3c268e` 源码构建](https://github.com/chobitsX/githalo/tree/f3c268e3c0df4d79f084b879823c61e71db6ffb1)，使用本地示例仓库。[浅色界面](docs/screenshots/zh-dashboard-light.png) · [深色界面](docs/screenshots/zh-dashboard.png) · [从源码运行](#从源码构建并运行)
+<p align="center">
+  <sub>随系统主题自动切换视图：<a href="docs/screenshots/zh-dashboard-light.png">查看浅色界面</a> · <a href="docs/screenshots/zh-dashboard.png">查看深色界面</a></sub>
+</p>
 
-## 多仓工作区
+## 为什么做 GitHalo？
 
-**左侧是所有仓库，顶部是正在处理的仓库。** 比如你正在联调 `web-app` 和 `payment-core`，想顺手查一下 `order-api` 的计税逻辑。把前两个仓库常驻在顶部，第三个单击预览就够了。
+现代研发很少只守着单个仓库——微服务拆分、前后端联调、公共组件库，再加上多个并行开发的 `git worktree`，挑一款趁手的桌面 Git 工具常常要面临尴尬的取舍：
 
-| 想做什么 | 操作 |
-| --- | --- |
-| 临时看几个仓库 | 单击左侧仓库名。依次打开其他未常驻仓库时，复用同一个**临时**标签。点已打开的仓库会回到原标签。 |
-| 同时保留几个仓库 | 双击仓库名或临时标签。常驻标签会在重启后恢复。点 `×` 或用鼠标中键关闭标签，仓库仍在左侧。 |
-| 在很多仓库里切换 | 点标签旁的 `+`，按名称、路径或分支查找已登记的仓库。标签会自动收窄，放不下时可横向滚动或用两侧箭头翻动。点右端的标签总数，可搜索已打开的标签。 |
-| 找到需要处理的仓库 | 在**全部 / 有改动 / 待同步**之间切换。`↓` 表示落后上游，`↑` 表示领先上游。图中的 `order-api` 落后 1 个提交、领先 2 个。 |
-| 给历史或代码腾出空间 | 点**文件**左侧的布局图标，在**仓库列表下方、标签页内左侧、隐藏**之间切换分支树。按住 Shift 单击可反向轮换，右键可直接选位置。 |
+- **JVM / Electron 客户端**：功能丰富，但动辄占用数百 MiB 到数 GiB 内存，冷启动慢，多仓切换掉帧，遇到万行级大文件多变动 Diff 时更是容易卡顿甚至假死。
+- **轻量开源 GUI**：轻便易用，但在真正需要跨仓排查提交、交互式 Rebase、内置三方冲突编辑器、按变更块局部提交或独立 Shelf 搁置时力不从心。
+- **高性能原生客户端**：体验顺滑，但大多闭源且需要付费订阅。
 
-切换时，每个标签分别记住当前页面、历史筛选、选中的提交和滚动位置。写下提交说明后，临时标签会自动常驻。提交草稿按工作树保留在当前窗口中。
+**GitHalo** 希望给出一个干净的解法：以 **Rust + GPUI**（[Zed](https://github.com/zed-industries/zed) 同源 GPU 渲染引擎）从零原生编写、完全开源免费，把**多仓标签同步驾驶舱**、**跨仓历史检索**、**完整专业级 Git 工作流**与 **100% 本机 Git CLI 兼容性**合而为一。
 
-第一次整理仓库时，可以把包含多个 Git 仓库的目录拖进窗口，选择要加入分组的仓库。已有父仓库里的子仓可以挂在父仓下面，用箭头或子仓数量展开。仓库栏的 `+` 用于添加仓库或新建分组。
+### 核心能力一览
 
-标签底部的渐变亮线会跟随选择移动。偏好设置中的**工作区布局 → 减少动态效果**可以关闭切换动画。
+| 维度 | GitHalo | Rebased / IntelliJ Git | GitKraken | Fork / Sublime Merge | GitHub Desktop |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| **开源免费** | Apache-2.0 | Apache-2.0 | 闭源付费 | 闭源付费 | MIT |
+| **底层引擎** | **Rust + GPUI (GPU 加速)** | JVM | Electron | 原生 / C++ | Electron |
+| **多仓分组同步看板 (`↓ / ↑`) + 临时/常驻标签** | **原生内置（分组 + 双态标签）** | 单项目视角 | 收藏夹 + 标签 | 仅标签页 | 单仓切换 |
+| **跨仓历史搜索、Diff 预览与无损定位** | **原生内置（并发检索 + 一键返回）** | 仅当前工程 | 不支持 | 不支持 | 不支持 |
+| **异步嵌套子仓库发现 & 可折叠子树** | **原生内置** | 仅平铺检测 | 不支持 | 不支持 | 不支持 |
+| **拖拽文件夹入组 & 容器目录批量建组** | **原生内置** | 手动添加 | 基础拖拽 | 基础拖拽 | 基础拖拽 |
+| **Git Worktrees 一等管理** | **完整支持（独立面板 + 一键同步主工作树）** | 完整支持 | 有限支持 | 有限支持 | 不支持 |
+| **按块暂存与局部提交 (Hunk Commit)** | **完整支持** | 完整支持 | 付费版 | 完整支持 | 按行暂存 |
+| **交互式 Rebase & 内置三方解冲突** | **完整支持** | 完整支持 | 付费版 | 完整支持 | 不支持 |
+| **独立 Shelf 补丁搁置（不污染 Stash）** | **完整支持** | 完整支持 | 不支持 | 不支持 | 不支持 |
+| **大文件多变动 & 全屏全文件 Diff** | **毫秒级秒开（~52 ms）+ 全屏模式** | 完整支持 | 易卡顿 | 较快 | 基础对比 |
+| **图片可视 Diff（对照 / 滑动分割线 + 透明网格）** | **原生内置（历史 / 暂存 / 工作区 / Stash）** | 基础对比 | 有限支持 | 支持 | 支持 |
+| **多选提交净变更聚合 & 批量操作** | **完整支持（批量管线）** | 完整支持 | 有限支持 | 完整支持 | 不支持 |
+| **本机 Git 兼容 & 分仓库 Git 版本** | **100% 原生 + 分仓独立配置** | 原生 | libgit2 | 原生 | 原生 |
+| **Windows WSL2 仓库原生直连路由** | **原生内置（`wsl.exe` 零 I/O 自动路由）** | 部分支持 | 较慢 / 受限 | 受限 | 受限 |
+| **跨平台原生桌面支持** | **macOS (Apple Silicon & Intel), Windows x64 + WSL2, Ubuntu amd64** | JVM | Electron | 原生 / C++ | Electron |
+| **原生中 / 英双语** | **原生内置（随系统切换）** | 需插件 | 仅英文 | 仅英文 | 仅英文 |
 
-## 跨仓搜索
+---
 
-**结账金额变了，改动来自前端、订单服务，还是支付服务？** 在**历史**搜索框输入 `checkout`，点旁边的**跨仓搜索**。首次打开会带入搜索词，默认查询已打开仓库最近 7 天的提交。也可以从分组标题的搜索图标直接查这一组。
+## 核心亮点
 
-<picture>
-  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/zh-cross-search-light.png" />
-  <img src="docs/screenshots/zh-cross-search.png" alt="搜索 checkout 后，三个仓库的 12 条提交按时间排列。选中 web-app 的收据修复后，右侧显示 Checkout.tsx 新增的抵扣金额。" width="100%" />
-</picture>
+### 1. 多仓标签工作区、分组同步驾驶舱与跨仓历史搜索
 
-1. **选范围。** 可指定仓库和起止日期，按提交标题、正文或哈希查找。搜索读取本地分支和远端跟踪分支上的历史。要查远端的新提交，先执行**获取**。
-2. **看差异。** 单击结果或按 `↑` / `↓` 选择提交。点变更文件直接看 Diff。上图能看到 `web-app` 在收据上增加了抵扣金额，`order-api` 则调整了计税顺序。
-3. **定位并返回。** 点**在仓库中定位**打开对应仓库的历史，Git 分支保持不变。[定位后的工具栏](docs/screenshots/zh-located.png)提供**返回搜索结果**和**返回原页**。后者恢复目标标签定位前的视图。
+- **左侧全局仓库栏 + 顶部双态仓库标签（临时预览 / 常驻保留）**：
+  - **把所有仓库放左侧，把正在联调的仓库留在顶部。** 单击左侧仓库名时复用同一个**临时**预览标签，方便连续巡检多个服务而不堆积废标签；双击仓库名或临时标签（或在其中写下提交说明）即可转为**常驻**标签，重启应用自动恢复。关闭标签仅移出顶部，仓库仍保留在左侧分组中。
+  - **全状态独立记忆与百仓丝滑切换**：每个标签分别记住自己的页面（文件 / 历史 / Commit / Worktree / Stash）、历史筛选条件、选中提交、滚动位置与提交草稿。标签旁的 `+` 支持按名称、路径或当前分支速搜已登记仓库；标签较多时自动收窄并支持横向滚动、两侧箭头翻动，点击右端总数可直接搜索已打开标签。活动标签底部的渐变亮线跟随切换（可在「偏好设置 → 工作区布局 → 减少动态效果」中关闭动效）。
+- **跨仓历史搜索、Diff 预览与一键定位返回**：
+  - **一次改动横跨前端、订单与支付服务？不再逐仓翻日志。** 在「历史」搜索框旁点击**跨仓搜索**（默认带入搜索词并检索已打开标签最近 7 天的提交），或直接点分组标题的搜索图标对整组仓库发起并发检索，按自定义日期范围、提交标题、正文或哈希合并呈现全部匹配提交。
+  - 支持 `↑ / ↓` 快速切换结果并在右侧直接预览文件 Diff；点击**在仓库中定位**，**无需切换 Git 分支**即可直达目标仓库提交图，[顶部定位横幅](docs/screenshots/zh-located.png)同时提供**返回搜索结果**与**返回原页**（完整恢复该标签定位前的视图状态）。搜索可随时中止，个别仓库读取失败不影响浏览已有结果，并可单独重试失败仓库。
 
-搜索可随时停止。个别仓库读取失败时，已找到的结果仍可浏览，并可单独重试失败的仓库。
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/zh-cross-search-light.png" />
+    <img src="docs/screenshots/zh-cross-search.png" alt="跨仓搜索：按关键词与日期范围并发检索多个仓库提交，直接预览 Diff 并一键定位至目标仓库" width="100%" />
+  </picture>
+</p>
 
-## 界面实拍
+- **按业务自定义分组、容器目录批量建组 & 异步嵌套子仓库子树**：
+  - 将本地仓库归入不同业务组（同一仓库可属于多个分组并共享实时状态）。支持直接从访达（Finder）/ 文件资源管理器拖入单个或多个仓库到指定分组或空白处，也支持应用内跨组拖拽；把包含多个 Git 项目的普通目录直接拖进窗口，会自动后台扫描并弹窗一键按目录名建组导入。
+  - 添加含大量嵌套微服务子仓的父项目时，主仓零等待立即可用，后台低优先级剪枝扫描（跳过 `node_modules` / `target` / 符号链接，命中 `.git` 即止）快速发现全部子仓库，可一键纳管为**父仓下的可折叠子树**（双击父仓行或点子仓数量展开，支持汇总同步角标与「刷新主仓及全部子仓库」），每个子仓享有 100% 完整的 Git 能力。
+- **零噪音实时同步看板 & 分支树三态自由布局**：
+  - 仓库栏内置 **`全部 / 有改动 / 待同步`** 即时筛选，仅在存在变动或提交差时显示紧凑彩色改动数、`↓ 落后 / ↑ 领先` 胶囊与 `{n} wt` 关联工作树徽章（彻底消除 `0 / 0` 噪音）。
+  - 点击「文件」左侧的布局图标（Shift 反向轮换、右键直选，或按 `⌘B` / `Ctrl+B`），可在**仓库列表下方、标签页内历史左侧、完全隐藏**三种分支与标签树位置之间自由切换；仓库栏也可通过 `⌘\` / `Ctrl+\` 一键收起，把完整画布留给历史图谱或代码。
+- **并发可控、故障隔离的后台 Fetch & 静默定时自动 Fetch**：支持单仓、父仓及全部子仓、整组一键后台获取，内置并发控制与请求去重，并提供可配置间隔、作用域和失败退避的静默定时自动 Fetch。断网、HTTP 401、路径失效或已停止的 WSL 仓库绝不阻塞健康仓库，支持单独重试。
+- **一等公民 Git Worktree 工作区 & 一键同步主工作树**：
+  - 独立 **`Worktree`** 视图（`⌘4` / `Ctrl+4`）专为多分支并行开发与 AI Coding Agent 工作树场景打造——无感切入任意关联 worktree（完整接管文件、历史、Commit、Diff 与分支树而**不污染主仓库树**），顶栏展示 `WT · <name>` 身份胶囊与一键回主仓按钮，失效路径可自动清理自愈。
+  - 异步汇总每棵工作树的本地改动数与相对主工作树的 `↓ / ↑` 提交差，触发**「同步主工作树」**时先预览目标目录、基准分支与即将引入的提交，再智能推荐 Fast-Forward / Rebase `--autostash` / Merge（主仓领先远端时可切换同步基准），全流程隔离在目标工作树内执行，遇冲突自动跳入 Commit 三方解冲突闭环。
 
-点击图片查看原图。分支树和仓库栏可以独立调整，下面的提交和文件视图收起了仓库栏。
+### 2. 完整的专业级 Git 工作流
+
+- **双模式变更树与精准局部提交**：默认**合并视图**采用**纯 UI 复选框原子提交**——以醒目橙色 `U` 徽标区分未跟踪文件，勾选不提前污染 Git 暂存区、文件列表绝不跳动瞬移；同时支持一键切换经典「已暂存 / 未暂存」双区视图（三态复选框直连 Git Index，局部 Hunk 自动呈现半选态 `−`）。支持按文件或单个变更块暂存/取消暂存/局部提交，内置 7 键专业工具栏、右键加入 `.gitignore` / 回滚 / 搁置 / 编辑器打开、提交历史消息下拉、`⌘Enter` / `Ctrl+Enter` 快速提交、提交前审查窗口以及 `-s` Signed-off-by、`--no-verify`、Conventional 前缀选项。
+- **双模式分支与标签树**：按 `HEAD / Local / Remote / Tags` 分组展示，支持 `/` 目录折叠、星标置顶、实时搜索、单击筛选历史，以及完整右键菜单（检出远端跟踪分支、Checkout & Rebase、修订对比、与工作树 Diff、`F2` 重命名与安全删除）。
+- **可视化交互式 Rebase 与中断恢复**：支持标准 Rebase（含 `--autostash`）与可视化交互式 Rebase（上下调序、`Pick / Reword / Squash / Fixup / Drop` 与改写提交说明）；冲突中断后显示持久进度横幅，重启应用仍可无缝 `Continue / Skip / Abort`。
+- **内置三方冲突解决器**：按操作语义（Merge / Rebase / Cherry-pick / Revert）清晰标注 `Base / Yours / Theirs`，支持一键采用本地、采用传入、保留双方，或在内置多行编辑器中直接修改并保存暂存。
+- **Merge、Cherry-pick、Reset 与 Revert**：合并支持快进 / `--no-ff` / `--ff-only` / `--squash`；Cherry-pick 支持 `-x` 与合并提交 `-m`；支持 Undo Commit（`--soft HEAD^`）、Reset（`Soft / Mixed / Hard / Keep`）与 Revert（含完整冲突恢复）。
+- **一体双仓搁置体系：Stash 与独立 Shelf** *（统一整合于 `Stash` 视图顶部的 `Stash | Shelf` 分段开关）*：
+  - **Stash**：按已暂存、未暂存、未跟踪三层独立预览逐文件 Diff，支持 Apply（保留原记录）、Pop（恢复并移除）、Drop 以及从原基点恢复到新分支。
+  - **Shelf**：独立补丁存储于 `<git-common-dir>/githalo-shelf/`，完全不触碰 `refs/stash`；支持按文件选择性搁置、补丁 Diff 预览、Unshelve（保留或移出）及删除。
+- **远端、分支、标签、默认克隆目录与分仓库 Git 路由**：支持 Clone（配置**默认本地克隆目录**后，粘贴 HTTPS/SSH 地址自动推断仓库名并拼接路径）、Init、多 Remotes 管理、上游跟踪绑定/解除、轻量与附注标签管理；Pull 支持 `--ff-only` / `Merge` / `Rebase --autostash`；Push 清晰核对实际目标远端与分支（尤其适合 Fork 上游与推送目标不同的场景），支持 `--force-with-lease` 安全强推与「推送至此提交」。偏好设置支持全局默认 Git 与分仓库/父目录独立 Git 二进制覆盖（内存零 I/O 最长前缀路由、**父仓配置自动继承给全部子仓**、后台探测版本号），并在 macOS / Unix 图形界面启动时自动补齐常用 `PATH` 目录，开箱兼容 Homebrew Git 与 `git-lfs`。
+
+### 3. 万行级大文件 Diff 秒开、图片可视对比、代码排版引擎与内置编辑器
+
+- **万行级大文件 Diff 毫秒秒开（零主线程卡顿）**：提交 Diff、工作区 Diff、Stash Diff 与 Shelf Diff 全部采用可见区虚拟化渲染，点击文件**即刻呈现 Diff 正文与词级行内差异**，再由后台线程池无感异步贴上 `syntect` TextMate 语法高亮（自动丢弃过期任务）。针对超大改动与压缩文件，内置新旧流分离、按 Hunk 重置解析状态与嵌套深度/耗时熔断保护，哪怕面对 **17,500+ 行 / 30 Hunks** 的巨型改动文件也能毫秒级展开、丝滑滚动。
+- **全屏全文件 Diff、空白符控制与丝滑交互**：清透三色语义（修改冰蓝 / 新增薄荷绿 / 删除柔玫瑰），配备中间双行号、GPUI 矢量三次贝塞尔连接带、右侧**可拖拽差异缩略标尺**、左右同步横向滚动、**自由文本划词复制**及 `↑ / ↓` 差异跳转。支持一键切入**全屏完整文件 Diff 阅读器**（完整保留按块暂存/取消暂存/回滚按钮与 `← / →` 文件翻页），全链路贯通 `--ignore-all-space`（开启时自动护栏防止局部 Hunk 破坏索引），并通过纯 Canvas 覆盖层可视化空格/Tab/行尾空白，确保划词复制 100% 纯净。
+- **原生图片可视 Diff 与项目图片只读预览**：
+  - 全面覆盖**提交历史、暂存区、工作区改动与 Stash**，支持 `PNG / JPEG / GIF / WebP / BMP / ICO` 原生图像比对（自动识别 Git LFS 指针并设置单图体积、边长与总像素安全上限，后台线程异步解码且带代次校验防串图）。
+  - 提供**对照（并排对比）**与**滑动（可拖拽分割线对比）**两种模式，支持滚轮缩放、适应窗口 / 原始像素（1:1）、拖拽平移、**透明网格背景**切换以及分辨率、格式、位深与体积元信息展示；在「文件」视图中点击图片也可直接高清只读预览。
+- **无锁全局代码排版引擎（「代码与差异」专属设置页）**：内置**实时拟真 Diff 预览**，自由配置本机等宽字体、代码字号（`10–22px`，支持 `⌥⌘= / - / 0` 或 `Ctrl+Alt+= / - / 0` 随时缩放）、行距密度（紧凑 `1.45×` / 标准 `1.60×` / 舒展 `1.75×`）、Tab 宽度及 Diff/编辑器默认开关，全视图即时生效。
+- **灵活提交详情停靠、多选提交净变更聚合与批量操作**：提交详情支持一键切换「右侧停靠」或「日志下方宽屏分栏」并记忆分隔高度。日志中支持 `Shift+点击`、`⌘/Ctrl+点击`、`Shift+↑/↓`、`⌘A` 多选任意提交——连续区间直出净变更，非连续跨分支提交经单进程 `git --stdin` 批量管线毫秒聚合；支持批量 Cherry-pick、Revert、修订对比与复制，并异步展示所属分支与标签胶囊。
+- **原生一体化代码编辑器与行号槽 Git 集成**：项目文件树配备 30+ 种彩色矢量文件图标与实时筛选，支持 50+ 门语言（含 HTML 内嵌 CSS/JS）后台防抖异步高亮、撤销/重做、智能缩进、中文 IME、查找/替换（`⌘F`/`⌥⌘F`）、跳转行（`⌘G`）、软换行、书签（`F3`）、**行内嵌入式 Git Blame 栏**以及**行号槽实时变更色条与单块 Diff 预览/可撤销回滚**。
+- **抗锯齿贝塞尔提交图谱、精细时间与结构化检索**：双段曲率连续贝塞尔曲线按设备像素对齐并后台预栅格化缓存复用（绘制提速约 11 倍，1×/2× 屏零锯齿），搭配双环 `HEAD` 节点、Conventional 前缀弱化、作者首字母头像、相对时间与本地日期一键切换（点时钟/日历图标，同步至全部仓库与文件历史，悬停或详情可看秒数），支持关键词与 `author:`、`branch:`、`after:`、`before:` 组合筛选、单文件历史/逐行 Blame 与任意修订对比。
+
+### 4. 为极致性能、零闪烁交互、Windows WSL2 与原生桌面质感而生
+
+- **切仓零闪烁与显示/写权限严格分离**：回到已访问的仓库时，先瞬时恢复该工作树自有历史与计数快照，再在后台静默核对——数据未变时 Commit / Stash 计数保持稳定绝不先清空再闪烁。校验期间缓存不授予任何写入权限；快速连切时过时读取自动丢弃，迟到结果绝不串仓或覆盖草稿。
+- **性能优先架构 & Pull/Push 实时流式进度**：所有 Git 子进程、磁盘 I/O、图像解码与语法高亮全部运行在后台线程池；内联弹出菜单消除窗口焦点切换与着色器编译卡顿。Pull / Push 支持跨仓并发执行（同仓互斥），实时流式解析 `git --progress` 阶段与百分比，同步呈现在顶栏、进度横幅、侧栏胶囊与状态栏。
+- **Windows WSL2 仓库原生直连支持（`wsl.exe` 自动路由）**：在 Windows 上直接添加或拖入 `\\wsl.localhost\<distro>\...` / `\\wsl$\<distro>\...` 下的 WSL2 仓库——GitHalo 零磁盘 I/O 自动识别，通过无窗口 `wsl.exe -d <distro> --exec` 直连发行版内原生 Linux `git`，彻底告别跨 9P 运行 Windows `git.exe` 的卡顿与权限/行尾异常；支持发行版内直开终端、分仓库指定 Linux Git 路径、侧栏悬停展示 `WSL2 (<distro>)`，发行版未启动时安全隔离报错。
+- **原生桌面打磨、静默更新与全局自适应缩放**：完整 7 组 macOS 原生菜单栏、侧栏仓库原生向外拖拽目录至终端/访达/编辑器、Windows x64 安装程序与便携 ZIP（含 SHA-256 校验更新）、Ubuntu amd64 `.deb` 安装包、**无打扰按小时静默检查更新**、底部状态栏悬停预览与持久化 `90%`–`130%` 全局缩放。
+- **100% 直接驱动本机 Git CLI、显式确认与原生中/英双语**：不依赖 `libgit2` 重写协议层，天然兼容本机 SSH Agent、GPG 签名、Git Hooks、`.gitconfig` `includeIf` 与凭据管理器；破坏性及远端写入操作均带明确确认预览；界面原生提供简体中文与英文，随系统自动切换或手动指定。
+
+---
+
+## 界面实机预览
+
+点击任意截图查看高清原图。分支树与全局仓库栏均可独立开关或调整停靠位置。
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-branches.png"><img src="docs/screenshots/zh-branches.png" alt="分支与标签 · 把分支树移到历史左侧，展开本地分支、远端和标签。单击分支可筛选历史。" width="100%" /></a>
-      <br /><strong>分支与标签</strong><br />把分支树移到历史左侧，展开本地分支、远端和标签。单击分支可筛选历史。
+      <a href="docs/screenshots/zh-branches.png"><img src="docs/screenshots/zh-branches.png" alt="分支与标签 · 分支树移至历史左侧，清晰浏览本地分支、远端和标签并单击筛选" width="100%" /></a>
+      <br /><strong>三态分支与标签树</strong><br />将分支树停靠至历史左侧（或底栏抽屉/隐藏），按目录分组浏览本地分支、远端与标签，单击即筛选日志。
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-files-editor.png"><img src="docs/screenshots/zh-files-editor.png" alt="文件与编辑器 · 在文件树中打开 checkout.rs。行号旁的标记指出工作区改动，文件历史和逐行追溯可帮助查找来源。" width="100%" /></a>
-      <br /><strong>文件与编辑器</strong><br />在文件树中打开 checkout.rs。行号旁的标记指出工作区改动，文件历史和逐行追溯可帮助查找来源。
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-commit-diff.png"><img src="docs/screenshots/zh-commit-diff.png" alt="按需提交 · 三个文件都有改动，这次只勾选 checkout.rs。还可以在 Diff 里选择单个变更块。" width="100%" /></a>
-      <br /><strong>按需提交</strong><br />三个文件都有改动，这次只勾选 checkout.rs。还可以在 Diff 里选择单个变更块。
-    </td>
-    <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-fullscreen-diff.png"><img src="docs/screenshots/zh-fullscreen-diff.png" alt="全屏文件对比 · 在完整文件中查看免运费逻辑，沿右侧标尺跳到下一处差异。可切换并排或统一视图。" width="100%" /></a>
-      <br /><strong>全屏文件对比</strong><br />在完整文件中查看免运费逻辑，沿右侧标尺跳到下一处差异。可切换并排或统一视图。
+      <a href="docs/screenshots/zh-files-editor.png"><img src="docs/screenshots/zh-files-editor.png" alt="文件与内置编辑器 · 项目文件树、彩色矢量图标、行号槽变更标记、文件历史与行内 Blame" width="100%" /></a>
+      <br /><strong>项目文件树与一体化代码编辑器</strong><br />直接编辑代码或只读预览项目图片；行号槽实时标示本地变更，一键查看单文件历史与逐行 Blame。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-worktree.png"><img src="docs/screenshots/zh-worktree.png" alt="并行工作树 · 同时保留 main、退款和运费分支的独立目录，查看各自的改动和提交差距。" width="100%" /></a>
-      <br /><strong>并行工作树</strong><br />同时保留 main、退款和运费分支的独立目录，查看各自的改动和提交差距。
+      <a href="docs/screenshots/zh-commit-diff.png"><img src="docs/screenshots/zh-commit-diff.png" alt="按需原子提交与三色并排 Diff · 合并视图纯 UI 勾选，不污染暂存区，支持单块精准操作" width="100%" /></a>
+      <br /><strong>合并视图纯 UI 勾选与按需提交</strong><br />纯 UI 复选框按需勾取本次提交文件（不污染暂存区、不跳行），右侧支持词级高亮与单 Hunk 精准暂存。
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-worktree-sync.png"><img src="docs/screenshots/zh-worktree-sync.png" alt="同步前先预览 · 核对目标目录、基准分支和将要引入的提交，再选择适用的同步方式。" width="100%" /></a>
-      <br /><strong>同步前先预览</strong><br />核对目标目录、基准分支和将要引入的提交，再选择适用的同步方式。
+      <a href="docs/screenshots/zh-fullscreen-diff.png"><img src="docs/screenshots/zh-fullscreen-diff.png" alt="全屏全文件 Diff 阅读器 · 完整文件上下文、可拖拽差异缩略标尺与并排/统一视图切换" width="100%" /></a>
+      <br /><strong>全屏全文件 Diff 阅读器</strong><br />在完整文件上下文中审阅改动，保留逐块暂存/回滚按钮、右侧可拖拽差异缩略标尺与并排/统一视图切换。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-stash.png"><img src="docs/screenshots/zh-stash.png" alt="Stash 与 Shelf · 预览免运费改动再恢复，也可切到 Shelf，仅搁置指定文件。" width="100%" /></a>
-      <br /><strong>Stash 与 Shelf</strong><br />预览免运费改动再恢复，也可切到 Shelf，仅搁置指定文件。
+      <a href="docs/screenshots/zh-worktree.png"><img src="docs/screenshots/zh-worktree.png" alt="一等公民 Worktree 工作区 · 多分支独立目录并行开发，实时汇总本地改动与提交差" width="100%" /></a>
+      <br /><strong>一等公民 Worktree 工作区</strong><br />同时管理多棵关联工作树的独立目录，实时展示各自本地改动与相对主仓的 <code>↓ / ↑</code> 差值，点击无感切入。
     </td>
     <td width="50%" valign="top">
-      <a href="docs/screenshots/zh-code-settings.png"><img src="docs/screenshots/zh-code-settings.png" alt="代码与差异 · 调整字号、行高和 Tab 宽度时，可以直接查看 Diff 的排版效果。" width="100%" /></a>
-      <br /><strong>代码与差异</strong><br />调整字号、行高和 Tab 宽度时，可以直接查看 Diff 的排版效果。
+      <a href="docs/screenshots/zh-worktree-sync.png"><img src="docs/screenshots/zh-worktree-sync.png" alt="一键同步主工作树预览 · 核对目标目录、基准分支与引入提交，智能推荐同步策略" width="100%" /></a>
+      <br /><strong>一键同步主工作树与智能策略预览</strong><br />同步前清晰核对目标目录、基准分支与待引入提交，智能推荐 Fast-Forward / Rebase <code>--autostash</code> / Merge。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/zh-stash.png"><img src="docs/screenshots/zh-stash.png" alt="Stash 与 Shelf 一体化管理 · 三层差异独立预览，支持不污染 Stash 的独立 Shelf 补丁搁置" width="100%" /></a>
+      <br /><strong>Stash 与独立 Shelf 一体化管理</strong><br />在恢复前分别审阅已暂存、未暂存与未跟踪三层 Diff；一键切至 Shelf，将指定文件存为独立补丁。
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/zh-code-settings.png"><img src="docs/screenshots/zh-code-settings.png" alt="代码与差异排版设置 · 实时拟真 Diff 预览，调节等宽字体、字号、行高与 Tab 宽度" width="100%" /></a>
+      <br /><strong>无锁「代码与差异」排版设置</strong><br />调节等宽字体、字号、行距与 Tab 宽度时提供实时拟真 Diff 预览，修改即刻同步至全部代码与对比视图。
     </td>
   </tr>
 </table>
 
-## 日常 Git 操作
-
-- **分组同步。** 同一仓库可以放入多个组。可对单仓、父仓及其子仓或整组执行后台获取，也可以设置定时获取。Pull 和 Push 会显示进度。切到别的标签后，任务仍归属于发起操作的工作树。
-- **提交与审查。** 合并列表中的勾选只决定本次提交范围，不改动 Git 暂存区。也可以分开查看已暂存和未暂存文件，按文件或变更块操作。提交前可核对每个文件的实际差异。
-- **历史与分支。** 用 `author:`、`branch:`、`after:` 和 `before:` 筛选当前仓库的历史。多选连续提交查看净变更，非连续提交可汇总查看。提交详情可放到右侧或底部。点击时间列旁的时钟或日历可切换相对时间与本地日期。
-- **并行开发。** 在 **Worktree** 中创建、打开和管理关联工作树。在 **Stash** 中可保留或移除已恢复的条目，也可以切到 **Shelf**，把选定文件存为独立补丁，稍后按文件恢复。
-- **整理提交。** 用交互式 Rebase 调整顺序、修改说明、合并或丢弃提交。支持 Merge、Cherry-pick、Revert 和 Reset。发生冲突时可对照共同基线、当前版本和传入版本，在三方编辑器里解决后继续或中止操作。
-- **仓库配置。** 管理远端、上游、分支和标签，可设置默认克隆目录、全局或单仓 Git 可执行文件。推送前可核对实际远端和目标分支，尤其适合上游与推送地址不同的项目。
+---
 
 ## 性能表现
 
-回到已访问的仓库时，GitHalo 先恢复该工作树自己的历史和计数，再在后台核对。数据没变，Commit 和 Stash 数字就不必消失再出现。校验期间，缓存不会授予写入权限。快速连切时，已过期的读取结果会被丢弃。
+**极致性能与零卡顿高体感是 GitHalo 的第一工程准则。** 所有 Git 子进程、磁盘 I/O、图像解码与语法高亮均在后台线程池异步执行；长提交图、万级文件树与巨型 Diff 一律采用可见区虚拟化渲染（`uniform_list`）及预计算索引，杜绝渲染热路径全量扫描。
+
+### 百仓标签切换实测（无闪烁等待帧）
+
+回到已访问仓库时，GitHalo 先恢复该工作树自有历史与计数，再在后台核对；快速连切时自动取消/丢弃过时读取，且缓存绝不授予写入权限：
 
 | 100 个仓库标签 | 更新选中状态 | 首次画出可读历史 | 后台核对完成后绘制 |
 | --- | ---: | ---: | ---: |
-| 首次打开目标仓库 | 0.22 ms | 92.7 ms | 235.9 ms |
-| 返回刚看过的仓库 | 0.16 ms | 7.1 ms | 218.0 ms |
-| 连续切换 6 次，最后打开未访问的仓库 | 0.33 ms | 94.8 ms | 295.7 ms |
+| 首次打开目标仓库 | **0.22 ms** | **92.7 ms** | 235.9 ms |
+| 返回刚看过的仓库 | **0.16 ms** | **7.1 ms** | 218.0 ms |
+| 连续切换 6 次，最后打开未访问仓库 | **0.33 ms** | **94.8 ms** | 295.7 ms |
 
-在 Apple Silicon Mac 上使用优化构建的开发版和 100 个本地示例仓库，测试三轮，取各列中位数。各列均从程序收到首次选择操作时起算，不含显示器刷新。实际耗时取决于仓库规模、磁盘和缓存状态。[测量方法与回归步骤](docs/interaction-performance_ZH.md#仓库标签的等待帧)
+> 在 Apple Silicon Mac 上使用优化构建的开发版与 100 个本地示例仓库测试三轮，取各列中位数（均从收到首次选择起算，不含显示器刷新）。详见[测量方法与交互性能回归步骤](docs/interaction-performance_ZH.md#仓库标签的等待帧)。
 
-长列表和大段 Diff 按可见区域绘制，语法高亮在后台补全。下列命令可单独测量工作区加载、文本 Diff 和批量获取等数据层操作。
+### 渲染、大文件 Diff 与数据层实测样本（macOS Apple Silicon）
+
+- **极致轻量体积**：压缩后的 macOS `.dmg` 安装包仅 **6.6 MiB**（原生 Mach-O arm64 单可执行文件 **15 MiB**），无需 Electron 或 JVM 运行时。
+- **万行级大文件多变动 Diff 秒开（主线程 0 ms 阻塞）**：打开真实工程中 **17,500+ 行 / 30 个 Hunk** 的重度改动 JS 文件时，点击即刻虚拟化呈现正文与词级差异，全量后台 `syntect` 语法贴色仅需 **~52 ms**，配合新旧流分离、按 Hunk 重置与熔断保护，超大改动或压缩代码也能丝滑滚动。
+- **跨分支多选提交约百倍提速**：选中 **30+ 条跨分支提交**聚合变更文件与 Diff，经单进程 `git log --stdin` + `git diff-tree --stdin` 批量管线仅需 **~15 ms**（相比逐条调用 90+ 子进程的 ~1.6 s 提速约 **100 倍**）。
+- **抗锯齿贝塞尔提交图谱提速约 11 倍**：设备像素对齐的双段贝塞尔曲线后台预栅格化缓存复用，常见跨度单帧 CPU 绘制中位数由 **318.6 µs 降至 28.0 µs**。
+- **原生窗口与内存占用（Debug 构建）**：首帧可交互 **232–402 ms**，稳态内存 RSS **68.7–69.4 MiB**。
+- **8 仓库分组工作区（Release 数据层基准，热缓存，3 轮中位数）**：
+  - 恢复 SQLite 登记与分组：**3.1 ms**
+  - 展开组至全部 8 仓本地 `↓ / ↑` 计数就绪：**463.7 ms**
+  - 切仓至首个文本 Diff 解析就绪：**184.0 ms**
+  - 整组 8 仓后台并发 Fetch 完成：**860.2 ms**
+
+> 数据层基准基于 Apple Silicon macOS、本机 Git 2.50.1 与内置离线测试夹具（`client/src/git/fixtures/sync.bundle`）。可在本地一键复跑：
 
 ```bash
 cd client
 cargo test --release --locked --no-default-features --test integration first_release_timings -- --ignored --nocapture
 ```
 
+---
+
 ## 高频快捷键
 
-| macOS | Windows / Linux | 操作 |
+| macOS | Windows / Linux | 功能 |
 | --- | --- | --- |
-| `⌘O` | `Ctrl+O` | 添加本地仓库 |
-| `⌘1` | `Ctrl+1` | 打开仓库栏，回到历史 |
+| `⌘O` | `Ctrl+O` | 打开并添加本地仓库 |
+| `⌘1` | `Ctrl+1` | 显示仓库栏并回到历史 |
 | `⌘2` / `⌘3` / `⌘4` / `⌘5` | `Ctrl+2` / `Ctrl+3` / `Ctrl+4` / `Ctrl+5` | 分别打开文件、Commit、Worktree、Stash（含 Shelf） |
 | `⌘\` | `Ctrl+\` | 显示或隐藏全局仓库栏 |
-| `⌘B` | `Ctrl+B` | 在两个分支树位置之间切换，隐藏时恢复上次的位置 |
-| `⌘L` | `Ctrl+L` | 聚焦历史搜索框 |
-| `⌘K` / `⇧⌘K` | `Ctrl+K` / `Ctrl+Shift+K` | 打开 Commit / 推送确认 |
-| `⌘T` | `Ctrl+T` | 打开拉取对话框 |
-| `⇧⌘P` | `Ctrl+Shift+P` | 在 `···` 菜单中查找操作 |
-| `⌘S` | `Ctrl+S` | 保存编辑器中的文件 |
-| `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 放大、缩小或重置界面比例。加按 Option / Alt 可调整代码字号 |
-| `←` / `→` | `←` / `→` | 在全宽提交 Diff 中切换上一份 / 下一份文件 |
+| `⌘B` | `Ctrl+B` | 在分支树停靠位置间切换（隐藏时恢复上次位置） |
+| `⌘L` | `Ctrl+L` | 聚焦提交历史搜索与筛选栏 |
+| `⌘K` / `⇧⌘K` | `Ctrl+K` / `Ctrl+Shift+K` | 打开 Commit 提交页 / Push 推送确认 |
+| `⌘T` | `Ctrl+T` | 打开 Pull 拉取对话框 |
+| `⇧⌘P` | `Ctrl+Shift+P` | 在 `···` 菜单中查找命令与设置 |
+| `⌘S` | `Ctrl+S` | 保存内置编辑器中的文件 |
+| `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | 全局自适应缩放（`90%`–`130%`）/ 重置；加按 `Option` / `Alt` 调整代码与 Diff 字号（`10–22px`） |
+| `←` / `→` | `←` / `→` | 在全宽提交 Diff 中切换上一份 / 下一份变更文件 |
+
+---
 
 ## 安装与快速开始
 
-运行 GitHalo 需要可用的 **Git 2.43+**。从 [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest) 选择对应平台的安装包。首次打开后，按 `⌘O` / `Ctrl+O` 添加本地仓库。若安装版本还没有仓库标签，可[从源码运行](#从源码构建并运行)。
+运行 GitHalo 需要可用的 **Git 2.43+**（使用 `git fetch --porcelain`、`git show-ref --exists` 及局部块提交所需的 `git merge-file --object-id`）。前往 **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)** 下载对应平台安装包，首次启动后按 `⌘O` / `Ctrl+O` 即可添加本地仓库。
 
 ### macOS
 
-下载 `GitHalo-<version>-macos-arm64.dmg`（Apple Silicon）或 `GitHalo-<version>-macos-x86_64.dmg`（Intel），将 **GitHalo.app** 拖入 `/Applications`。官方安装包使用 Apple Developer ID 签名并经过公证。应用内的**检查更新**会匹配本机架构并校验下载的安装包。
+下载对应本机架构的 `.dmg` 安装包，将 **GitHalo.app** 拖入 `/Applications`：
+
+- **Apple Silicon（M1 / M2 / M3 / M4+）**：`GitHalo-<version>-macos-arm64.dmg`
+- **Intel Mac（x86_64）**：`GitHalo-<version>-macos-x86_64.dmg`
+
+应用内的**检查更新**会自动匹配本机架构并校验安装包 SHA-256。
+
+> **已签名并通过 Apple 官方公证**：官方发布的 macOS 安装包均使用 Apple Developer ID 证书（Hardened Runtime）签名、通过 Apple Notary Service 公证并离线装订票据，拖入 `/Applications` 后即可直接运行，无 Gatekeeper 隔离告警。
 
 ### Windows x64 与 WSL2
 
-安装 Git for Windows，确保终端可以找到 `git`。选择以下一种安装方式。
+请先安装 Git for Windows 并确保终端可执行 `git`，按需选择以下安装包：
 
-- **安装程序** `GitHalo-<version>-windows-x86_64-setup.exe` 支持中英文，按当前用户安装，可选择目录。卸载时保留仓库和偏好设置。
-- **便携版** `GitHalo-<version>-windows-x86_64.zip` 解压到独立文件夹，保留同目录的 DLL，运行 **GitHalo.exe**。较早的版本可能只提供 ZIP。
+- **安装程序** `GitHalo-<version>-windows-x86_64-setup.exe`：支持简体中文与英文，当前用户免管理员权限安装，可自定义安装目录与桌面快捷方式；卸载时保留仓库列表与偏好设置。
+- **便携版** `GitHalo-<version>-windows-x86_64.zip`：解压至独立目录，保留同目录所有 DLL 后直接运行 **GitHalo.exe**。
 
-使用**检查更新 → 下载更新**获取新版本。应用校验 SHA-256 后，可打开安装包，按提示关闭 GitHalo 并更新。使用便携版时将 ZIP 解压到新目录再启动。工作区保存在 `%LOCALAPPDATA%\githalo`。Windows 包目前没有 Authenticode 签名，系统可能提示发布者未知。
+通过**检查更新 → 下载更新**获取新版本，GitHalo 校验 SHA-256 后可打开安装程序按提示更新（便携版解压至新目录启动即可继承配置）。工作区位于 `%LOCALAPPDATA%\githalo`。Windows 安装包目前尚未配备 Authenticode 签名，系统可能弹出未知发布者提示。
 
-可直接添加或拖入 `\\wsl.localhost\<distro>\...` 或 `\\wsl$\<distro>\...` 下的仓库。GitHalo 通过 `wsl.exe --exec` 调用对应发行版中的 Linux Git，并可在该发行版中打开终端。每个仓库都可以单独指定 Git 路径。如果 Windows Git 在克隆或初始化时报告根目录过长，可改用 `D:\repos` 等较短路径。
+**原生 WSL2 仓库支持**：可直接添加或拖入 `\\wsl.localhost\<distro>\...` 或 `\\wsl$\<distro>\...` 下的仓库。GitHalo 自动通过无窗口 `wsl.exe --exec` 调用发行版内原生 Linux `git`，支持在对应发行版内打开终端及分仓库指定 Linux Git 路径。若 Windows Git 提示仓库根路径超长，可改用 `D:\repos` 等较短路径。
 
 <details>
-<summary>在 Windows 上构建安装包</summary>
+<summary>在 Windows 上本地打包安装包</summary>
 
-在装有 Rust、C++ 桌面开发工具和 Windows SDK 的 x64 Visual Studio Developer PowerShell 中运行 `.\client\windows\package.ps1`，在 Cargo 目标目录的 `packages` 下生成 ZIP 和 SHA-256 文件。
+在已安装 Rust、C++ 桌面开发工具和 Windows SDK 的 x64 Visual Studio Developer PowerShell 中运行 `.\client\windows\package.ps1`，将在 Cargo 目标目录的 `packages` 下生成便携 ZIP 及 `.sha256` 校验文件。
 
-如需同时构建安装程序，请安装 Inno Setup 7.1.1，运行 `.\client\windows\package.ps1 -Installer -IsccPath 'C:\path\to\ISCC.exe'`。也可直接对已有 ZIP 运行 `.\client\windows\installer.ps1 -ArchivePath 'C:\path\to\GitHalo-<version>-windows-x86_64.zip' -IsccPath 'C:\path\to\ISCC.exe'`。
+如需同时生成安装程序，请安装 Inno Setup 7.1.1 并运行 `.\client\windows\package.ps1 -Installer -IsccPath 'C:\path\to\ISCC.exe'`；也可对已有 ZIP 直接运行 `.\client\windows\installer.ps1 -ArchivePath 'C:\path\to\GitHalo-<version>-windows-x86_64.zip' -IsccPath 'C:\path\to\ISCC.exe'`。两种格式均包含所需 C++ 运行时 DLL 与 SHA-256 校验文件。
 
 </details>
 
 ### Ubuntu amd64
 
-从 [GitHub 最新发行版](https://github.com/chobitsX/githalo/releases/latest) 下载 `GitHalo-<version>-linux-amd64.deb` 和同名的 `.sha256` 校验文件，单独放在同一目录。自动安装检查覆盖 Ubuntu 24.04 和 26.04 的 x86-64 环境。如果系统已经装好依赖，可在该目录中校验并安装。
+从 [GitHub 最新发行版](https://github.com/chobitsX/githalo/releases/latest)下载 `GitHalo-<version>-linux-amd64.deb` 与同名 `.sha256` 文件并单独置于同一目录（自动安装校验覆盖 Ubuntu 24.04 与 26.04 x86-64）。已满足系统依赖时可直接安装：
 
 ```bash
 sha256sum --check GitHalo-*-linux-amd64.deb.sha256 &&
   sudo dpkg -i ./GitHalo-*-linux-amd64.deb
 ```
 
-首次安装或缺少依赖时，建议用 APT 自动处理依赖。如果下载目录仅自己可读，APT 可能提示 `_apt` 权限不足。下面的命令只让 APT 读取安装包的临时副本，保留主目录原有的权限。
+首次安装或需要自动补齐依赖时，推荐使用 APT（通过临时副本避免 `_apt` 无法读取私有下载目录权限，不改动主目录权限）：
 
 ```bash
 (
@@ -217,9 +309,7 @@ sha256sum --check GitHalo-*-linux-amd64.deb.sha256 &&
 
 ### 从源码构建并运行
 
-要复现截图中的版本，可以下载[对应的源码压缩包](https://github.com/chobitsX/githalo/archive/f3c268e3c0df4d79f084b879823c61e71db6ffb1.zip)，解压后在项目根目录执行下方最后一条 `cargo run` 命令。要运行默认分支，请从 `git clone` 开始。
-
-需要支持 Rust 2024 Edition 的稳定版 Rust 工具链。macOS 还需安装 Xcode 命令行工具。其他平台依赖见[贡献指南](CONTRIBUTING.md)。
+需要支持 Rust 2024 Edition 的稳定版 Rust 工具链；macOS 还需安装 Xcode 命令行工具。其他平台依赖详见[贡献指南](CONTRIBUTING.md)。
 
 ```bash
 git clone https://github.com/chobitsX/githalo.git
@@ -232,20 +322,20 @@ cargo run --release --manifest-path client/Cargo.toml --locked
 常用运行环境变量：
 
 ```bash
-# 选择“跟随系统”时可临时指定界面语言（"en" 或 "zh"）
+# 选择“跟随系统”时临时指定界面语言（"en" 或 "zh"）
 GITHALO_LANG=en ./client/target/release/githalo
 
 # 临时指定外观主题（"light" 或 "dark"，默认跟随系统外观）
 GITHALO_THEME=light ./client/target/release/githalo
 
-# 使用独立的 SQLite 工作区数据库（适合体验或隔离测试）
+# 指定独立的 SQLite 工作区数据库（适合体验或隔离测试）
 GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 ```
 
-仓库登记、分组与 Fetch 记录保存在本机，视图和语言偏好保存在数据库同目录的 `preferences.ini` 中。
+仓库登记、分组与 Fetch 记录保存在本地应用数据目录，视图与语言偏好保存在同目录的 `preferences.ini` 中：
 
-- macOS 使用 `~/Library/Application Support/githalo/workspace.sqlite3`
-- Windows 使用 `%LOCALAPPDATA%\githalo\workspace.sqlite3`
+- **macOS**：`~/Library/Application Support/githalo/workspace.sqlite3`
+- **Windows**：`%LOCALAPPDATA%\githalo\workspace.sqlite3`
 
 ---
 
@@ -253,11 +343,11 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 
 | 平台 | 当前状态 | 说明 |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | 已实机验证 | 桌面窗口与自动化回归均在 Apple Silicon 上验证 |
+| **macOS (Apple Silicon)** | 已实机验证 | 完整桌面交互与 440+ 项自动化测试回归验证 |
 | **macOS (Intel x64)** | 预编译 DMG | 独立签名并公证的 `macos-x86_64.dmg`，复用 GPUI Metal 后端 |
 | **Ubuntu amd64** | 预编译 DEB | [安装说明](#ubuntu-amd64) · 已在虚拟 GNOME Wayland 会话验证窗口操作 |
-| **其他 Linux 发行版** | 实验性支持 | 可从源码构建 Wayland / X11 客户端 |
-| **Windows（x64 & WSL2）** | Windows 11 实机验证 | GPUI 原生桌面客户端，内置 WSL2 `wsl.exe` 自动路由，支持安装程序和便携 ZIP |
+| **其他 Linux 发行版** | 实验性支持 | 可从源码构建 Wayland / X11 原生客户端 |
+| **Windows（x64 & WSL2）** | Windows 11 实机验证 | GPUI 原生桌面客户端，内置 WSL2 `wsl.exe` 自动路由，提供安装程序与便携 ZIP |
 
 **后续规划**
 - 自定义主题与用户配色方案扩展
@@ -268,7 +358,7 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 
 ## 参与贡献
 
-非常欢迎提交 Issue 和 Pull Request！开发环境配置、架构模块说明与验证命令请参考 [CONTRIBUTING.md](CONTRIBUTING.md)。
+非常欢迎提交 Issue 和 Pull Request！开发环境配置、架构模块说明与验证规范请参考 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ```bash
 cd client
