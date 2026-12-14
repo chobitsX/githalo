@@ -69,6 +69,33 @@ struct Bookmark {
     return_to: Option<ViewState>,
 }
 
+struct PendingTabFile {
+    target: WorktreeTarget,
+    oid: String,
+    path: PathBuf,
+    parent: Option<String>,
+    expanded: bool,
+}
+
+impl PendingTabFile {
+    fn take_ready(pending: &mut Option<Self>, workspace: &Workspace) -> Option<Self> {
+        let file = pending.as_ref()?;
+        if workspace.active_target() != Some(&file.target) {
+            *pending = None;
+            return None;
+        }
+        // Returning from a search keeps the located commit visible until the
+        // original history arrives. A matching cached selection is usable now.
+        if workspace.selected_commit.as_ref() != Some(&file.oid) {
+            if !workspace.history_loading {
+                *pending = None;
+            }
+            return None;
+        }
+        pending.take_if(|_| !workspace.changes_loading)
+    }
+}
+
 #[derive(Default)]
 struct Rail {
     ids: Vec<WorktreeId>,
@@ -162,7 +189,7 @@ pub(super) struct RepoTabs {
     pub reduce_motion: bool,
     pub system_reduce_motion: bool,
     pub prefer_column: bool,
-    pending_file: Option<(WorktreeTarget, String, PathBuf, Option<String>, bool)>,
+    pending_file: Option<PendingTabFile>,
     pub drawer: bool,
     pub narrow: bool,
     last_catalog: u64,
@@ -385,34 +412,32 @@ impl DesktopView {
             view.selected,
             view.diff_path,
         ) {
-            (Some(target), Some(oid), Some(path)) => {
-                Some((target, oid, path, view.diff_parent, view.expanded))
-            }
+            (Some(target), Some(oid), Some(path)) => Some(PendingTabFile {
+                target,
+                oid,
+                path,
+                parent: view.diff_parent,
+                expanded: view.expanded,
+            }),
             _ => None,
         };
         self.restore_tab_file();
         self.sync_history_view(cx);
     }
     pub(super) fn restore_tab_file(&mut self) {
-        if self.repo_tabs.pending_file.is_none() || self.workspace.changes_loading {
-            return;
-        }
-        if self.workspace.history_loading && self.workspace.selected_commit.is_none() {
-            return;
-        }
-        let Some((target, oid, path, parent, expanded)) = self.repo_tabs.pending_file.take() else {
+        let Some(file) =
+            PendingTabFile::take_ready(&mut self.repo_tabs.pending_file, &self.workspace)
+        else {
             return;
         };
-        if self.workspace.active_target() != Some(&target)
-            || self.workspace.selected_commit.as_ref() != Some(&oid)
-        {
-            return;
-        }
-        self.workspace.dispatch(match parent {
-            Some(parent_oid) => Action::SelectParentFile { parent_oid, path },
-            None => Action::SelectFile(path),
+        self.workspace.dispatch(match file.parent {
+            Some(parent_oid) => Action::SelectParentFile {
+                parent_oid,
+                path: file.path,
+            },
+            None => Action::SelectFile(file.path),
         });
-        self.commit_diff_expanded = expanded && self.workspace.selected_file.is_some();
+        self.commit_diff_expanded = file.expanded && self.workspace.selected_file.is_some();
     }
     pub(super) fn open_repo_panel(
         &mut self,
@@ -658,7 +683,7 @@ impl DesktopView {
                 .is_some_and(|b| b.target == *t && b.return_to.is_some())
         })
     }
-    pub(super) fn restore_location(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restore_location(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.can_restore_location() {
             return;
         }
@@ -675,6 +700,8 @@ impl DesktopView {
         self.stash_sub_tab = state.stash;
         self.dispatch(Action::ShowPanel(state.panel), cx);
         self.restore_tab_ui(state, cx);
+        // The focused return button disappears with the location banner.
+        self.focus.focus(window, cx);
         cx.notify();
     }
 }
@@ -1016,6 +1043,59 @@ mod tests {
     fn id(n: i64) -> WorktreeId {
         WorktreeId::new(n).unwrap()
     }
+
+    #[test]
+    fn returning_from_search_restores_the_file_once_the_original_commit_is_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut workspace, _updates) = Workspace::new(dir.path().join("workspace.sqlite3"));
+        let target = WorktreeTarget {
+            id: id(1),
+            root: dir.path().to_owned(),
+            path_revision: 1,
+        };
+        workspace.selected = Some(target.id);
+        workspace
+            .repos
+            .push(githalo::workspace::RepoRow::test_stub(target.clone()));
+        let bookmark = || {
+            Some(PendingTabFile {
+                target: target.clone(),
+                oid: "original".into(),
+                path: "image.png".into(),
+                parent: Some("parent".into()),
+                expanded: true,
+            })
+        };
+        let mut pending = bookmark();
+        workspace.selected_commit = Some("located".into());
+        workspace.history_loading = true;
+        assert!(PendingTabFile::take_ready(&mut pending, &workspace).is_none());
+        workspace.selected_commit = Some("original".into());
+        workspace.history_loading = false;
+        workspace.changes_loading = true;
+        assert!(PendingTabFile::take_ready(&mut pending, &workspace).is_none());
+        workspace.changes_loading = false;
+        let file = PendingTabFile::take_ready(&mut pending, &workspace).unwrap();
+        assert_eq!(file.path, PathBuf::from("image.png"));
+        assert_eq!(file.parent.as_deref(), Some("parent"));
+        assert!(file.expanded && pending.is_none());
+
+        // Warm tab switches need not wait for the background history refresh.
+        workspace.history_loading = true;
+        assert!(PendingTabFile::take_ready(&mut bookmark(), &workspace).is_some());
+        // Never replay an old bookmark after a path change or a different selection.
+        let mut stale = bookmark();
+        workspace.repos[0].target.path_revision += 1;
+        assert!(PendingTabFile::take_ready(&mut stale, &workspace).is_none());
+        assert!(stale.is_none());
+        workspace.repos[0].target = target.clone();
+        workspace.history_loading = false;
+        workspace.selected_commit = Some("other".into());
+        let mut superseded = bookmark();
+        assert!(PendingTabFile::take_ready(&mut superseded, &workspace).is_none());
+        assert!(superseded.is_none());
+    }
+
     #[test]
     fn preview_is_unique_and_permanent_tabs_never_demote() {
         let mut r = Rail::default();

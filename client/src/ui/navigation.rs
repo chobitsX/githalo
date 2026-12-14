@@ -265,7 +265,7 @@ impl DesktopView {
                         )
                         .child(
                             text_button("back-to-repo", tr!(CROSS_RESTORE), false)
-                                .on_click(cx.listener(|v, _, _, cx| v.restore_location(cx))),
+                                .on_click(cx.listener(|v, _, w, cx| v.restore_location(w, cx))),
                         ),
                 );
             }
