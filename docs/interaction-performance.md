@@ -27,6 +27,26 @@ The [single-commit detail view](../client/src/ui/history.rs) in v0.9.20 delayed 
 - **Give the latest selection priority.** Scope results by worktree, path revision, commit and parent, file, and view options as applicable. Bound caches and speculative reads. Skip obsolete work before starting it and check the request generation again on completion.
 - **Keep previews separate from write authorization.** External edits can leave HEAD unchanged. Verify the target, index, file, and selected hunks as appropriate before staging, reverting, or committing. Apply the same checks to mouse, menu, and keyboard actions.
 
+## Repository tabs during validation
+
+A tab can look correct before and after a switch and still flash in between. In the December 2026 tab review, two repositories each had one working change, one linked worktree, and one Stash entry. On returning to a tab, the Commit and Stash counts disappeared. The Cherry-pick and new branch buttons briefly dimmed.
+
+To repeat the check, visit both repositories in History, then switch A → B → A. Capture A immediately on return, while the reads are pending, and after validation. Exclude the animated tab strip. Repeat with a slow read, rapid selections, and a clean third repository. Counts should stay stable when unchanged and clear when a clean state is confirmed. Try Cherry-pick during validation and after a failed state read. Neither attempt should open the action.
+
+The [indicator cache](../client/src/workspace/indicators.rs) stores small display values per worktree. The [background queue](../client/src/workspace/runtime.rs) checks for superseded reads before starting work and again before sending results. Run `cargo test --locked --test integration tab_indicators` from `client/` to check the values after each update.
+
+### How the README timings were sampled
+
+We ran an optimized development build on an Apple Silicon Mac with 100 registered local sample repositories and 100 tabs. Each of three runs started a new process on tab 1. We visited 2, then 3, then 2 again. In one event loop turn we selected 7, 15, 21, 88, 65, and 100. Each column in the README reports its own median.
+
+| Scenario | First draw with history rows, three runs (ms) | Draw after checks, three runs (ms) |
+| --- | --- | --- |
+| First visit to 2 | 92.7 / 81.7 / 98.8 | 242.3 / 219.6 / 235.9 |
+| Return to 2 | 7.1 / 7.1 / 11.4 | 362.1 / 211.6 / 218.0 |
+| Rapid switches ending at 100 | 86.8 / 94.8 / 100.7 | 277.1 / 296.6 / 295.7 |
+
+The clock started before dispatching the first selection. We recorded the selection update in memory, then timed GPUI draws. Roughly every 3 ms we checked history, changed files, containing refs, working changes, branches, worktree list, Stash, Shelf, and operation status. A draw counted as readable when it contained history rows. The final draw required all those reads to settle. These samples exclude display refresh. The separate `first_release_timings` benchmark measures workspace events.
+
 ## Review a change
 
 1. Use two test worktrees with different contents at the same path. In both right and bottom layouts, visit an unseen commit and switch A → B → A. Watch the file tree, count, divider, and scroll position.

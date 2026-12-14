@@ -1,16 +1,24 @@
 <p align="center">
-  <img src="docs/design/githalo-logo.svg" width="120" height="120" alt="GitHalo Logo" />
+  <img src="docs/design/githalo-logo.svg" width="92" height="92" alt="GitHalo" />
 </p>
 
 <h1 align="center">GitHalo</h1>
 
 <p align="center">
-  <strong>A fast, native desktop Git client built with Rust and GPUI.</strong><br />
-  Complete JetBrains-style Git workflows, a multi-repo grouped sync dashboard, and instant diffs even on massive multi-hunk files — without JVM or Electron overhead.
+  <strong>Work across Git repositories in one window.</strong><br />
+  Group repositories, keep tabs open, and trace a change across services.
 </p>
 
 <p align="center">
   <strong>English</strong> · <a href="README_ZH.md">简体中文</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/chobitsX/githalo/releases/latest">Download</a> ·
+  <a href="#installation--quick-start">Install</a> ·
+  <a href="#search-across-repositories">Search across repositories</a> ·
+  <a href="#visual-walkthrough">Screenshots</a> ·
+  <a href="#keyboard-shortcuts">Shortcuts</a>
 </p>
 
 <p align="center">
@@ -20,219 +28,171 @@
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-1f6feb?logo=apple" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/Windows-x64%20%26%20WSL2-0078d4?logo=windows" alt="Windows x64 & WSL2" />
   <img src="https://img.shields.io/badge/Ubuntu-amd64-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu amd64" />
-  <img src="https://img.shields.io/badge/Tests-330%2B%20Passing-brightgreen" alt="330+ Tests Passing" />
 </p>
 
----
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/en-dashboard-light.png" />
+  <img src="docs/screenshots/en-dashboard.png" alt="Repositories grouped by project. The web-app and payment-core tabs stay open while the order-api preview shows branches, commit history, and changed files." width="100%" />
+</picture>
 
-<p align="center">
-  <img src="docs/screenshots/en-dashboard.png" alt="GitHalo Multi-Repo Grouped Sync Board, Nested Sub-Repositories, and Antialiased Commit Graph" width="100%" />
-</p>
+GitHalo is an open-source desktop Git client built with **Rust and GPUI** for macOS, Windows, WSL2, and Ubuntu. It runs your local Git executable and uses your SSH agent, credential helpers, signing settings, and hooks. The interface supports English and Simplified Chinese.
 
-## Why GitHalo?
+> Screenshots use local sample repositories and a [build from `f3c268e`](https://github.com/chobitsX/githalo/tree/f3c268e3c0df4d79f084b879823c61e71db6ffb1). [Light theme](docs/screenshots/en-dashboard-light.png) · [Dark theme](docs/screenshots/en-dashboard.png) · [Build from source](#build--run-from-source)
 
-Modern developers rarely work on a single repository. Between microservices, frontend/backend splits, shared libraries, and multiple `git worktree` checkouts, choosing a desktop Git client usually forces an uncomfortable trade-off:
+## Working across repositories
 
-- **JVM & Electron clients** offer rich visuals, yet consume hundreds of megabytes to gigabytes of RAM, lag across large multi-repo workspaces, and frequently freeze when opening heavily modified files with tens of thousands of diff lines.
-- **Lightweight open-source GUIs** stay minimal, but drop out when you need interactive rebase, a built-in 3-way conflict editor, hunk-level partial commits, or an independent patch shelf.
-- **Fast native clients** are largely closed-source and locked behind paid subscriptions.
+**The sidebar lists every repository. The tab strip holds the ones you're working on.** If you're integrating `web-app` with `payment-core`, keep both open. You can still peek at the tax calculation in `order-api` without losing your place.
 
-**GitHalo** bridges that gap: an open-source, GPU-accelerated native desktop client written from scratch in **Rust + GPUI** (the same rendering engine powering [Zed](https://github.com/zed-industries/zed)), combining a **multi-repo sync cockpit** with **full professional Git workflows** and **100% native Git CLI compatibility**.
+| Task | How it works |
+| --- | --- |
+| Browse a few repositories | Click a name in the sidebar. Each new preview reuses a **single preview tab**. Clicking an open repository selects its existing tab. |
+| Keep several open | Double-click a repository name or its preview tab. GitHalo restores these tabs on restart. Click `×` or middle-click a tab to close it. The repository stays in the sidebar. |
+| Find a repository | Use `+` next to the tabs to search by name, path, or branch. Tabs shrink to fit, then scroll horizontally. Use the arrows to scroll or click the tab count on the right to search open tabs. |
+| Find work that needs attention | Filter by **All**, **Changes**, or **Sync**. In the screenshot, `↓1 ↑2` means `order-api` is one commit behind its upstream and two ahead. |
+| Make room for history or code | Click the layout icon just left of **Files** to move the branch tree below the repositories, beside the history, or out of view. Shift-click to cycle backwards or right-click to choose a position. |
 
-### At a Glance
+Each tab remembers its view, history filter, selected commit, and scroll position as you switch. Starting a commit message keeps the preview tab open automatically. Drafts stay with their worktree in the current window.
 
-| Capability | GitHalo | Rebased / IntelliJ Git | GitKraken | Fork / Sublime Merge | GitHub Desktop |
-| --- | :---: | :---: | :---: | :---: | :---: |
-| **Open Source & Free** | Apache-2.0 | Apache-2.0 | Proprietary | Proprietary | MIT |
-| **Engine & Rendering** | **Rust + GPUI (GPU)** | JVM | Electron | Native / C++ | Electron |
-| **Multi-Repo Grouped Sync Board (`↓ / ↑`)** | **Built-in** | Single project | Favorites | Tabs | Single repo |
-| **Async Nested Repo Discovery & Sub-Tree** | **Built-in** | Flat roots | None | None | None |
-| **Drag-and-Drop Folder & Group Import** | **Built-in** | Manual | Basic | Basic | Basic |
-| **First-Class Git Worktrees** | **Full (Top-Level Tab + Sync)** | Full | Limited | Limited | None |
-| **Hunk Staging & Partial Hunk Commit** | **Full** | Full | Pro | Full | Line-level |
-| **Interactive Rebase & 3-Way Resolver** | **Full** | Full | Pro | Full | None |
-| **Independent Patch Shelf (Non-Stash)** | **Full** | Full | None | None | None |
-| **Large Multi-Hunk & Full-File Diff** | **Instant (~52 ms) + Fullscreen** | Full | Often lags | Fast | Basic |
-| **Multi-Commit Net Diff & Batch Ops** | **Full (Batch CLI)** | Full | Limited | Full | None |
-| **Native Git CLI & Per-Repo Git Binary** | **100% Native + Per-Repo** | Native | libgit2 | Native | Native |
-| **Windows WSL2 Native Git Routing** | **Built-in (`wsl.exe` Auto)** | Partial | Slow / Limited | Limited | Limited |
-| **Cross-Platform Native** | **macOS (Apple Silicon & Intel), Windows x64 + WSL2, Ubuntu amd64** | JVM | Electron | Native / C++ | Electron |
-| **Bilingual UI (English & Chinese)** | **Built-in** | Plugin | English | English | English |
+To get started, drop a directory containing several repositories into the window and choose which ones to group. You can nest child repositories under a parent and expand them with the arrow or the child count. Use the `+` in the sidebar to add a repository or create a group.
 
----
+The gradient under the active tab follows your selection. Turn on **Reduce motion** under **Preferences → Workspace** to disable the transition.
 
-## Core Highlights
+## Search across repositories
 
-### 1. Multi-Repo Sync Cockpit, Nested Sub-Repos & First-Class Worktrees
-- **Business-Oriented Repo Groups & Drag-and-Drop**: Organize repositories into custom groups (one repo can belong to multiple groups with shared live state). Drag single or multiple local folders straight from Finder / File Explorer onto any group (or onto the empty list area), drag rows between groups in-app, and see live totals even when collapsed.
-- **Async Nested Repository Discovery & Collapsible Sub-Trees**: Add a parent repo that contains dozens of nested service repos underneath — GitHalo adds the parent immediately with zero wait, then runs a pruned, low-priority background scan (skipping `node_modules`, `target`, symlinks, and stopping at `.git` roots). Adopt discovered sub-repos via a clean checklist modal either as a **collapsible sub-tree under the parent** (use the disclosure arrow or the count pill to toggle, with aggregated sync badges & one-click `Fetch Repo & All Nested`) or into a new group. Every sub-repo gets 100% first-class Git capabilities.
-- **Smart Container Folder Import**: Drop a plain non-Git parent folder containing multiple Git repositories — GitHalo automatically scans it in the background and offers one-click grouped import by folder name.
-- **Zero-Noise Live Sync Status, Quick Filters & Adaptive Sidebar Counters**: Filter the repository board instantly by **`All` / `Changes` / `Sync`**, surface compact color-coded `↓ behind` / `↑ ahead` pills, local change counts, and `{n} wt` linked-worktree badges only when present (eliminating `0 / 0` noise), while the segmented sidebar tabs (`Repos` / `Commit` / `Worktree` / `Stash`, with `Stash` housing a unified `Stash | Shelf` switcher) display adaptive status pills/dots backed by stale-while-revalidate silent window-focus refresh — staying crisp without ellipsis across sidebar widths.
-- **Concurrent, Fault-Isolated Refresh & Silent Periodic Auto-Fetch**: Fetch a single repository, a parent with all its nested sub-repos, or an entire group in the background with concurrency limiting and request deduplication, or enable **silent periodic automatic Fetch** with configurable intervals, scope, and failure backoff. Offline, HTTP 401, or stopped-WSL repositories never block healthy ones and can be retried individually.
-- **Snapshot-Verified Async Ownership**: Every background read/write is bound to its originating worktree, branch, and upstream. Switching repositories or branches mid-flight never leaks stale results or overwrites another workspace's draft.
-- **First-Class Git Worktree Workspace & One-Click Sync**: Dedicated top-level **`Worktree`** tab (`⌘4` / `Ctrl+4`) designed for parallel workflows and AI coding agents — switch seamlessly into any linked worktree to inspect its Log, Commit, Diff, and Branches without polluting the repository tree (featuring a top-bar `WT · <name>` identity pill with one-click exit, parent row `{n} wt` counters, and automatic stale-path self-healing). Monitor local change counts and `↓ / ↑` divergence from the main worktree, and run one-click **Sync with Main Worktree** (smart strategy selection across Fast-Forward / Rebase `--autostash` / Merge, switchable upstream base when main is ahead of remote, isolated execution in the target worktree, and automatic handoff to Commit's 3-way resolver on conflict).
+**A checkout total changed. Did the fix land in the web app, the order service, or the payment service?** Type `checkout` in **History** and click **Search repositories** beside the search field. The first search carries over the term and covers the last seven days in open tabs. The search icon on a group header starts with that group instead.
 
-### 2. Complete Professional Git Workflows
-- **Dual-Mode Commit Tree & Precision Staging**: Choose between the default **Merged View** — which uses pure-UI checkboxes for zero-pollution atomic commits and distinguishes untracked files with an orange `U` badge without jumping rows on check — or the classic **Staged / Unstaged** dual view (tri-state checkboxes wired directly to the Git index with partial-hunk indeterminate `−` state). Includes a 7-action toolbar, right-click to add to `.gitignore` / rollback / shelve / open in editor, resizable commit box, message history, and `⌘Enter` / `Ctrl+Enter` instant commit (with optional review dialog, `-s` Signed-off-by, `--no-verify`, and Conventional Commit prefixes).
-- **Dual-Mode Branches & Tags Tree (Sidebar Drawer + `⌘B` Standalone Column)**: Browse `HEAD`, `Local`, `Remote`, and `Tags` (enabled by default) either inside the **resizable bottom sidebar drawer** (enabled by default for a clean 3-column layout) or expanded as a **standalone Log side column (`⌘B`)**. Features `/` directory grouping, favorites pinning, real-time filtering, click-to-filter or navigate Log history, and full branch context actions (checkout remote tracking branch, Checkout & Rebase, Compare, Diff with Working Tree, rename `F2`, delete).
-- **Repository tabs.** Click a repository once to preview it. Double-click its name or tab to keep it open. Use **+** for the searchable repository picker. Each tab remembers its view, search, and scroll position. Closing a tab leaves the repository in the library. Kept tabs reopen on startup.
-- **Search repositories.** In **History**, search commit messages or hashes across open tabs, a group, or selected repositories. Choose a local date range, preview changed files and diffs, then locate the commit in its repository. Return to your results or resume the previous view. This search uses local history and never fetches.
-- **Branch panel.** The icon to the left of **Files** cycles between the drawer below the repository list, a column beside the log, and hidden. Right-click for a specific layout or use Shift-click to cycle in reverse.
-- **Repository switcher and More Actions**: Click the repository name to search every registered worktree by name, path or branch. Recent worktrees appear first. Open **···** or press `⇧⌘P` to find Git commands and application settings.
-- **Interactive Rebase & Guided Recovery**: Visual Interactive Rebase (`Pick`, `Reword`, `Squash`, `Fixup`, `Drop`, reorder) plus standard Rebase (`--autostash`). Mid-operation conflict banners persist across restarts with `Continue`, `Skip`, and confirmed `Abort`.
-- **Built-In 3-Way Conflict Resolver**: Inspect `Base`, `Yours`, and `Theirs` with operation-aware labels (Merge, Rebase, Cherry-pick, Revert), accept either or both sides, or edit the merged result directly in the built-in multi-line editor before staging.
-- **Merge, Cherry-Pick, Reset & Revert**: Merge with fast-forward / `--no-ff` / `--ff-only` / `--squash`, Cherry-pick with `-x` and merge parent `-m`, Undo Commit (`--soft HEAD^`), Reset (`Soft` / `Mixed` / `Hard` / `Keep`), and Revert with full conflict recovery.
-- **Unified Shelving — Stash & Independent Shelf** *(via the `Stash | Shelf` segmented switch in the `Stash` panel)*:
-  - **Stash**: Inspect staged, unstaged, and untracked layers separately with per-file Diffs; Apply, Pop, Drop, or restore from original base into a new branch.
-  - **Shelf**: Patch-based shelving stored under `<git-common-dir>/githalo-shelf/` without touching `refs/stash` — selectively shelve files, preview patches, unshelve (keep or remove), and delete.
-- **Remotes, Branches, Tags & Smart Default Clone Directory**: Clone (with a configurable **default local clone directory** that auto-appends inferred repository names from HTTPS/SSH URLs), Init, manage multiple Remotes, configure branch upstream tracking (including one-click binding from the sidebar footer), create/push/delete lightweight & annotated Tags, Pull with strategy selection (`--ff-only`, `Merge`, `Rebase --autostash`), safe force push (`--force-with-lease`), and `Push up to commit`.
-- **Global & Per-Repository Git Executable Routing**: Configure a global default Git binary or override specific repositories/parent directories with zero-disk-I/O longest-prefix routing, **automatic parent-to-subrepo inheritance**, and async version probing. On macOS/Unix GUI launches, GitHalo also augments `PATH` with common tool directories so Homebrew Git and `git-lfs` work out of the box.
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/en-cross-search-light.png" />
+  <img src="docs/screenshots/en-cross-search.png" alt="Twelve checkout commits from three repositories, sorted by date. Selecting the web-app receipt fix reveals the added credit line in Checkout.tsx." width="100%" />
+</picture>
 
-### 3. Instant Large-File Diff, Fullscreen Full-File Viewer, Code Typography & Integrated Editor
-- **Instant Large-File Side-by-Side Diff (Zero UI Freeze)**: Across Commit, Working Tree, Stash, and Shelf diffs, GitHalo renders viewport-virtualized diff text and word-level highlights **immediately**, then streams `syntect` TextMate syntax colors from a background thread pool with zero main-thread blocking. Separate left/right parse streams, per-hunk state resets, and scope-depth/time-budget circuit breakers guarantee that even massive 17,000+ line multi-hunk diffs or minified bundles open in milliseconds without ever freezing the UI.
-- **Fullscreen Full-File Diff, Whitespace Controls & Smooth Navigation**: Clean three-tone semantics (modified blue, added green, removed rose) with centered dual line numbers, vector cubic-bezier connector bands, an interactive **draggable overview diff scrollbar**, synchronized horizontal scrolling, **free text selection & copy**, and `↑ / ↓` hunk jumping. Switch effortlessly between **Changes Only** and **Fullscreen Full-File Diff** (preserving every per-hunk stage/unstage/revert action and file stepper), toggle end-to-end `--ignore-all-space` (with automatic safety guardrails against partial-hunk index corruption), and visualize spaces/tabs/trailing whitespace via pure Canvas overlays that keep copied text 100% clean.
-- **Lock-Free Code Typography Engine (`Code & Diff` Settings)**: Customize code font family (filtered to local monospace fonts), font size (`10–22px`, or live-zoom via `⌥⌘= / - / 0` · `Ctrl+Alt+= / - / 0`), line height (`Compact 1.45×` / `Standard 1.60×` / `Relaxed 1.75×`), tab width, and Diff/Editor defaults with a **real-time live Diff preview** — applied instantly across all Diffs, the built-in editor, Blame, and 3-way conflict views.
-- **Flexible Commit Details Layout (Right or Bottom Widescreen Dock)**: Dock the Commit Details pane either on the right or **below the Commit Log in a widescreen split view** with a one-click header toggle and persisted splitter height.
-- **Multi-Commit Selection, Net Diff & Batch Operations**: Select contiguous or non-contiguous commits in the Log (`Shift+Click`, `Cmd/Ctrl+Click`, `Shift+↑/↓`, `Cmd+A`) to inspect true net changes or aggregated diffs in milliseconds via batched single-process `git --stdin` pipelines — plus one-click batch Cherry-pick, Revert, Compare, and Copy, and async containing branches/tags badges on every commit.
-- **Integrated Native Code Editor & Git Gutter**: Double-click any project file (with 30+ color-coded vector file icons) to open it directly in an editable GPUI code view featuring debounced async `syntect` syntax highlighting (50+ languages including embedded HTML `<style>`/`<script>`), undo/redo, smart indentation, IME input, in-file Find & Replace (`⌘F`/`⌥⌘F`), Go to Line (`⌘G`), Soft-Wrap, bookmarks (`F3`), **inline Git Blame gutter**, and **real-time Git change markers with single-hunk diff preview & undoable rollback**.
-- **Antialiased Bezier Commit Graph, Fine-Grained Timestamps & Structured Search**: Curvature-continuous dual-cubic Bezier curves aligned to device pixels and cached as background-rasterized antialiased tiles (~11× faster curve drawing), double-ring `HEAD` markers, muted Conventional Commit prefixes, deterministic author initials avatars, and configurable timestamps. Filter by keywords or structured syntax (`author:`, `branch:`, `after:`, `before:`), and paginate seamlessly beyond the initial 200 commits.
-- **Commit times** default to relative labels such as `5 minutes ago`. Click the clock beside **When** in the commit log to show local dates and times (`YYYY-MM-DD HH:MM`). Click the calendar to switch back. The same setting is available under **Preferences → Workspace → Commit Time Format**. It applies across repositories and file histories and persists across restarts. Hover over a time in the log or open commit details to see seconds.
-- **File History, Blame & Revision Compare**: Open tabbed **File History / Line-by-Line Blame** right from the Diff header, or mark any commit as a comparison base to diff arbitrary revisions.
+1. **Choose a scope.** Pick repositories and dates, then search commit subjects, bodies, or hashes. The search reads local branches and remote-tracking branches. Run **Fetch** first if you need newer remote commits.
+2. **Inspect the change.** Click a result or press `↑` / `↓`. Select a file to preview its diff. Here, `web-app` adds credit to the receipt while `order-api` changes when tax is calculated.
+3. **Follow a result.** Choose **Locate in repository** to open the commit in its history without checking out a branch. The [bar above the commit graph](docs/screenshots/en-located.png) lets you go **Back to results** or **Return to previous view** to restore that tab's earlier state.
 
-### 4. Built for Speed, Safety, Windows WSL2 & Native Desktop Craft
-- **Performance-First Architecture & Live Pull/Push Progress**: Every Git subprocess, disk read, and syntax highlight pass runs off the UI thread with generation-based stale-task cancellation. Inline overlay menus eliminate popup focus/shader stutter, and Pull/Push run concurrently across independent repositories (with per-repo mutual exclusion) while streaming live `git --progress` phases & percentages to the top bar, progress banner, sidebar badges, and status bar.
-- **Native Windows WSL2 Repository Support (`wsl.exe` Auto-Routing)**: Add WSL2 repositories via `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...` UNC paths — GitHalo detects them with zero disk I/O and routes every Git command directly to native Linux `git` inside the target distro via windowless `wsl.exe -d <distro> --exec`, avoiding cross-9P Windows `git.exe` slowdowns and line-ending/permission issues. Includes distro-native terminal launch, per-repo Linux Git executable overrides, `WSL2 (<distro>)` sidebar hover summaries, and graceful fault isolation if a distro is stopped.
-- **Native Desktop Craft (macOS & Windows), Quiet Updates & Adaptive UI Scaling**: Complete 7-group native macOS application menu bar, native outbound folder drag from sidebar repos into Terminal/Finder/editors, Windows x64 native desktop integration (`Ctrl+` shortcuts, `%LOCALAPPDATA%\githalo`, and portable ZIP with SHA-256 verified self-updates), **quiet hourly background update checks** surfaced via an unobtrusive bottom-right indicator and download progress pill, unobtrusive status-bar hover previews, native pointer cursors, and persisted adaptive UI scaling (`90%`–`130%` via `⌘=` / `⌘-` / `⌘0` or `Ctrl+=` / `Ctrl+-` / `Ctrl+0`).
-- **100% Native Git CLI Execution**: Because GitHalo invokes your system `git` binary instead of reimplementing Git via `libgit2`, your existing SSH agents, GPG signing, `pre-commit` / `pre-push` hooks, `.gitconfig` `includeIf` rules, and credential helpers work out of the box.
-- **Explicit Confirmation Before Destructive or Remote Actions**: Commits, Pushes (clearly distinguishing fork push targets from pull upstreams), `--force-with-lease`, Hard Reset, and Abort dialogs always show the exact worktree, branch, target remote, and affected files before running.
-- **English and Simplified Chinese.** Follow the system language or switch in Preferences. Unsupported languages and missing translations fall back to English.
+You can stop a search at any time. If some repositories fail, browse the results already available and retry just the failed repositories.
 
----
+## Visual walkthrough
 
-## Visual Walkthrough
+Select a screenshot to open it at full size. You can hide the repository sidebar while keeping the branch tree visible in History. The Commit and Files examples hide the repository sidebar.
 
 <table>
   <tr>
-    <td width="50%">
-      <strong>First-Class Worktree Workspace</strong><br />
-      Dedicated top-level Worktree tab with seamless context switching, <code>WT · &lt;name&gt;</code> identity pill, and live <code>• dirty</code> / <code>↓ behind</code> / <code>↑ ahead</code> counters relative to main.
-      <img src="docs/screenshots/en-worktree.png" alt="First-Class Worktree Workspace" />
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-branches.png"><img src="docs/screenshots/en-branches.png" alt="Branches and tags · Move the tree beside History to see local branches, remotes, and tags. Select a branch to filter the log." width="100%" /></a>
+      <br /><strong>Branches and tags</strong><br />Move the tree beside History to see local branches, remotes, and tags. Select a branch to filter the log.
     </td>
-    <td width="50%">
-      <strong>One-Click Sync Worktree with Main</strong><br />
-      Smart strategy picker (Fast-Forward, Rebase with <code>--autostash</code>, or Merge), switchable upstream base, and isolated execution with automatic 3-way conflict handoff.
-      <img src="docs/screenshots/en-worktree-sync.png" alt="One-Click Sync Worktree with Main" />
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-files-editor.png"><img src="docs/screenshots/en-files-editor.png" alt="Files and editor · Open checkout.rs in the file tree. Gutter markers show local changes. Use file history and Blame to find their origin." width="100%" /></a>
+      <br /><strong>Files and editor</strong><br />Open checkout.rs in the file tree. Gutter markers show local changes. Use file history and Blame to find their origin.
     </td>
   </tr>
   <tr>
-    <td width="50%">
-      <strong>Side-by-Side Word Diff &amp; Pure-UI Commit Tree</strong><br />
-      Merged commit tree with pure-UI atomic selection, distinct <code>U</code> untracked badges, whitespace controls, split word-level syntax-highlighted diffs, and hunk staging.
-      <img src="docs/screenshots/en-commit-diff.png" alt="Side-by-Side Word Diff and Pure-UI Commit Tree" />
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-commit-diff.png"><img src="docs/screenshots/en-commit-diff.png" alt="Selective commits · Three files changed, but only checkout.rs is checked. Select individual hunks in the diff for a smaller commit." width="100%" /></a>
+      <br /><strong>Selective commits</strong><br />Three files changed, but only checkout.rs is checked. Select individual hunks in the diff for a smaller commit.
     </td>
-    <td width="50%">
-      <strong>Fullscreen Full-File Diff Viewer</strong><br />
-      Expand any diff into a distraction-free full-file comparison with preserved per-hunk stage/revert controls, whitespace toggles, file stepping, and a draggable overview scrollbar.
-      <img src="docs/screenshots/en-fullscreen-diff.png" alt="Fullscreen Full-File Diff Viewer" />
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-fullscreen-diff.png"><img src="docs/screenshots/en-fullscreen-diff.png" alt="Full-file diff · Review the shipping change in context. Jump between changes with the overview ruler and switch between split and unified views." width="100%" /></a>
+      <br /><strong>Full-file diff</strong><br />Review the shipping change in context. Jump between changes with the overview ruler and switch between split and unified views.
     </td>
   </tr>
   <tr>
-    <td width="50%">
-      <strong>Unified Stash &amp; Independent Shelf</strong><br />
-      Switch effortlessly between Stash and Shelf under one tab; inspect Staged, Unstaged, and Untracked layers with side-by-side diffs before Apply, Pop, or Restore.
-      <img src="docs/screenshots/en-stash.png" alt="Unified Stash and Independent Shelf" />
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-worktree.png"><img src="docs/screenshots/en-worktree.png" alt="Linked worktrees · Keep main, refunds, and shipping in separate directories. See local changes and how far each branch is ahead or behind." width="100%" /></a>
+      <br /><strong>Linked worktrees</strong><br />Keep main, refunds, and shipping in separate directories. See local changes and how far each branch is ahead or behind.
     </td>
-    <td width="50%">
-      <strong>Lock-Free Code Typography &amp; Diff Settings</strong><br />
-      Tune monospace font family, code font size, line height, tab width, and Diff/Editor defaults with a live realistic Diff preview that updates every code view immediately.
-      <img src="docs/screenshots/en-code-settings.png" alt="Code Typography and Diff Settings" />
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-worktree-sync.png"><img src="docs/screenshots/en-worktree-sync.png" alt="Sync preview · Check the destination directory, base branch, and incoming commits before choosing a sync strategy." width="100%" /></a>
+      <br /><strong>Sync preview</strong><br />Check the destination directory, base branch, and incoming commits before choosing a sync strategy.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-stash.png"><img src="docs/screenshots/en-stash.png" alt="Stash and Shelf · Inspect the free-shipping patch before applying it. Switch to Shelf to set aside just the files you choose." width="100%" /></a>
+      <br /><strong>Stash and Shelf</strong><br />Inspect the free-shipping patch before applying it. Switch to Shelf to set aside just the files you choose.
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/en-code-settings.png"><img src="docs/screenshots/en-code-settings.png" alt="Code &amp; Diff · Preview the diff as you adjust font size, line height, and tab width." width="100%" /></a>
+      <br /><strong>Code &amp; Diff</strong><br />Preview the diff as you adjust font size, line height, and tab width.
     </td>
   </tr>
 </table>
 
----
+## Everyday Git workflows
+
+- **Sync by project.** A repository can belong to multiple groups. Fetch one repository, its nested repositories, or a whole group in the background. Schedule automatic fetches and follow live Pull and Push progress. Tasks stay with their original worktree when you switch tabs.
+- **Build a focused commit.** Check files in the combined list to choose what to commit while leaving the Git index untouched. You can also use separate staged and unstaged lists, work by file or hunk, and review the diff before committing.
+- **Read history.** Filter a single repository with `author:`, `branch:`, `after:`, and `before:`. Select consecutive commits for a net diff or combine changes from separate commits. Dock details to the right or below the graph. Click the clock or calendar to switch between relative and local times.
+- **Work in parallel.** Create, open, and manage linked worktrees in **Worktree**. In **Stash**, keep or remove an entry after applying it, or switch to **Shelf** to save selected files as a separate patch and restore them individually.
+- **Edit history.** Reorder, reword, squash, or drop commits in an interactive rebase. GitHalo also supports Merge, Cherry-pick, Revert, and Reset. Resolve conflicts in a three-way editor with the base, current, and incoming versions, then continue or abort.
+- **Configure each repository.** Manage remotes, upstreams, branches, and tags. Set a default clone directory and override the Git executable per repository. Review the actual destination before pushing, including when it differs from the upstream.
 
 ## Performance
 
-**Performance and zero-jank responsiveness are GitHalo's #1 engineering rule.** All Git subprocesses, file I/O, and syntax highlighting run off the UI thread; long commit graphs, 10,000-file change trees, and massive diffs use viewport virtualization (`uniform_list`) plus precomputed diff-block and ruler indices — never per-frame full scans.
+When you return to a repository, GitHalo restores that worktree's history and counts while it checks for changes in the background. Unchanged Commit and Stash counts stay visible. Cached data cannot authorize a write. If you switch again, GitHalo discards obsolete reads.
 
-### Measured Samples (macOS Apple Silicon)
+| 100 tabs | Selected | History drawn | Checks done |
+| --- | ---: | ---: | ---: |
+| First visit | 0.22 ms | 92.7 ms | 235.9 ms |
+| Return to a recent tab | 0.16 ms | 7.1 ms | 218.0 ms |
+| Six rapid switches | 0.33 ms | 94.8 ms | 295.7 ms |
 
-- **Compact Installer & Native Binary**: **6.6 MiB** compressed `.dmg` installer (**15 MiB** self-contained Mach-O arm64 executable) — no Electron bundle, no JVM runtime.
-- **Instant Large Multi-Hunk Diff (Zero Main-Thread Freeze)**: Where many desktop Git clients stall or lock up on huge diffs, GitHalo opens a real-world **17,500+ line / 30-hunk** heavily modified JavaScript file **instantly** (viewport-virtualized code + word-level diff on frame 1) and completes full background `syntect` syntax highlighting in **~52 ms** — backed by separate left/right parse streams, per-hunk state resets, and parser circuit breakers for minified/complex files.
-- **Multi-Commit Aggregated Diff (~100× Faster Batching)**: Selecting **30+ cross-branch commits** aggregates all changed files and diffs via single-process `git log --stdin` + `git diff-tree --stdin` pipelines in **~15 ms** (down from ~1.6 s across 90+ per-commit subprocesses), with instant stale-request skipping during rapid selection.
-- **Antialiased Commit Graph Curves (~11× Faster Rendering)**: Device-pixel-aligned dual-cubic Bezier branch junctions are rasterized off the UI thread and cached by geometry/color — reducing median CPU paint time across common lane spans from **318.6 µs to 28.0 µs**.
-- **Native Window (Debug build)**: First interactive frame in **232–402 ms**, steady-state RSS **68.7–69.4 MiB** (with loaded worktrees).
-- **8-Repository Grouped Workspace (Release data-layer benchmark, warm cache, 3-round median)**:
-  - Reopen persisted SQLite registry & groups: **3.1 ms**
-  - Expand group to all 8 local `↓ / ↑` counts ready: **463.7 ms**
-  - Switch repository to first parsed text Diff: **184.0 ms**
-  - Concurrent local bare-remote Fetch across all 8 repos: **860.2 ms**
+Each column measures elapsed time from the same navigation event. GitHalo updates the selection, draws readable history, then draws again after the background checks finish. The six-switch run ends on a previously unseen repository.
 
-> Measured on Apple Silicon macOS with Git 2.50.1 and the built-in offline Git test fixture (`client/src/git/fixtures/sync.bundle`).
+These are medians from three runs of an optimized development build with 100 local sample repositories on an Apple Silicon Mac. Timing excludes display refresh. Repository size, storage, and cache state affect results. [Measurement method and regression steps](docs/interaction-performance.md#repository-tabs-during-validation)
 
-Reproduce the benchmark locally:
+GitHalo draws visible rows in long lists and large diffs, then adds syntax highlighting in the background. To measure workspace loading, text diffs, and batch fetching separately at the data layer, run the following benchmark.
 
 ```bash
 cd client
 cargo test --release --locked --no-default-features --test integration first_release_timings -- --ignored --nocapture
 ```
 
----
+## Keyboard shortcuts
 
-## Keyboard Shortcuts
-
-| Shortcut (macOS / Linux & Win) | Action |
-| --- | --- |
-| `Cmd+Shift+P` / `Ctrl+Shift+P` | Find an action in the **···** menu |
-| `Cmd+O` / `Ctrl+O` | Add a local repository |
-| `Cmd+K` / `Ctrl+K` | Open Commit panel |
-| `Cmd+Shift+K` / `Ctrl+Shift+K` | Open Push confirmation |
-| `Cmd+T` / `Ctrl+T` | Open Pull dialog |
-| `Cmd+L` / `Ctrl+L` | Focus Commit Log search & filter |
-| `Cmd+B` / `Ctrl+B` | Toggle standalone Branches column in Log |
-| `Cmd+\` / `Ctrl+\` | Show / hide sidebar |
-| `Cmd+1`–`Cmd+5` / `Ctrl+1`–`Ctrl+5` | Switch between Repos, Project Files, Commit, Worktree, and Stash (with Shelf) |
-| `Cmd+=` / `Cmd+-` / `Cmd+0` · `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom UI scale (`90%`–`130%`) / reset to `100%` |
-| `Option+Cmd+=` / `-` / `0` · `Ctrl+Alt+=` / `-` / `0` | Adjust code & Diff font size (`10–22px`) / reset |
-| `←` / `→` | Navigate previous / next file in full-width Commit Diff tab |
-
----
+| macOS | Windows / Linux | Action |
+| --- | --- | --- |
+| `⌘O` | `Ctrl+O` | Add a local repository |
+| `⌘1` | `Ctrl+1` | Show repositories and return to History |
+| `⌘2` / `⌘3` / `⌘4` / `⌘5` | `Ctrl+2` / `Ctrl+3` / `Ctrl+4` / `Ctrl+5` | Open Files, Commit, Worktree, or Stash (including Shelf), respectively |
+| `⌘\` | `Ctrl+\` | Show or hide the repository sidebar |
+| `⌘B` | `Ctrl+B` | Switch branch tree positions, or restore the last position if hidden |
+| `⌘L` | `Ctrl+L` | Focus history search |
+| `⌘K` / `⇧⌘K` | `Ctrl+K` / `Ctrl+Shift+K` | Open Commit / review a push |
+| `⌘T` | `Ctrl+T` | Open the Pull dialog |
+| `⇧⌘P` | `Ctrl+Shift+P` | Find an action in the `···` menu |
+| `⌘S` | `Ctrl+S` | Save the file in the editor |
+| `⌘=` / `⌘-` / `⌘0` | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | Zoom in, zoom out, or reset. Add Option / Alt to adjust code size |
+| `←` / `→` | `←` / `→` | Move between files in the full-width commit diff |
 
 ## Installation & Quick Start
 
-### Prerequisites
+GitHalo requires **Git 2.43+**. Choose a package from [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest). Launch GitHalo and press `⌘O` / `Ctrl+O` to add a local repository. If your release predates repository tabs, you can [build from source](#build--run-from-source).
 
-- **Git 2.43+** (requires `git fetch --porcelain`, `git show-ref --exists`, and `git merge-file --object-id`)
-- **Rust** (stable toolchain with Rust 2024 edition support)
-- **macOS**: Xcode Command Line Tools (uses system fonts and runtime-compiled Metal shaders)
+### macOS
 
-### Download Prebuilt Release (macOS)
-
-Download the `.dmg` matching your Mac from the **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)** page and drag **GitHalo.app** into `/Applications`:
-
-- **Apple Silicon (M1 / M2 / M3 / M4+)**: `GitHalo-<version>-macos-arm64.dmg`
-- **Intel Mac (x86_64)**: `GitHalo-<version>-macos-x86_64.dmg`
-
-In-app updates (**Check for Updates**) automatically match and verify the DMG for your Mac's architecture.
-
-> **Signed & Apple-Notarized:** Official macOS release builds (starting from `v0.6.0` for Apple Silicon, and subsequent dual-arch releases for Intel x64) are signed with an Apple Developer ID certificate (Hardened Runtime), notarized by Apple, and stapled for offline Gatekeeper verification — drag to `/Applications` and open directly with no quarantine warnings.
+Download `GitHalo-<version>-macos-arm64.dmg` for Apple Silicon or `GitHalo-<version>-macos-x86_64.dmg` for Intel. Drag **GitHalo.app** into `/Applications`. Official packages are signed with an Apple Developer ID and notarized. **Check for Updates** matches and verifies the download for your Mac.
 
 ### Windows x64 & WSL2
 
-Download **GitHalo-<version>-windows-x86_64-setup.exe** from [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest). The installer supports English and Simplified Chinese, installs for the current user without administrator rights, and lets you choose the destination. It adds a Start menu entry and an optional desktop shortcut. Uninstall from Windows Settings → Apps; repositories and preferences are preserved. Git for Windows must be on PATH. Use **Ctrl+O** to open a repository and **Ctrl+Shift+P** for more actions. The workspace is stored in `%LOCALAPPDATA%\githalo`.
+Install Git for Windows and make sure `git` is on PATH. Choose one of the following packages.
 
-The **Windows x86_64 ZIP** remains available for portable use: extract it to its own folder and open **GitHalo.exe**, keeping all included DLLs together. Releases predating installer support only provide this ZIP.
+- **Installer** `GitHalo-<version>-windows-x86_64-setup.exe` supports English and Simplified Chinese and installs for the current user. Choose a destination and an optional desktop shortcut. Uninstalling preserves repositories and preferences.
+- **Portable ZIP** `GitHalo-<version>-windows-x86_64.zip` can be extracted to its own directory. Keep all included DLLs together and run **GitHalo.exe**. Earlier releases may only provide this ZIP.
 
-**Native WSL2 Repositories:** Add repositories located under `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...` directly from the folder picker or drag-and-drop. GitHalo automatically routes Git execution to Linux `git` inside that WSL2 distribution via windowless `wsl.exe --exec` (avoiding slow cross-9P Windows `git.exe` calls), opens WSL terminals in the Linux directory, and supports per-repo Linux Git binary overrides in Settings.
+Choose **Check for Updates → Download Update**. Once GitHalo verifies the SHA-256 checksum, open the package and follow the installer. Close the app when prompted. For portable updates, extract to a new folder and launch the new executable. The workspace lives in `%LOCALAPPDATA%\githalo`. Windows packages currently have no Authenticode signature, so Windows may show an unknown-publisher warning.
 
-To update, choose **Check for Updates**, then **Download Update**. After GitHalo verifies the package against its published SHA-256, choose **Open Update Package** and follow the installer. Close GitHalo when prompted to replace running files. The installer reuses the previous installation directory. Releases with only a verified ZIP fall back to portable updates: extract to a new folder and launch **GitHalo.exe**. Your repositories and preferences carry over.
+Add or drop a repository under `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...`. GitHalo invokes Linux Git in that distribution through `wsl.exe --exec` and can open a terminal there. You can override the Git executable per repository. If Windows Git reports a path length limit during clone or init, try a shorter root such as `D:\repos`.
 
-Git for Windows can track files with long paths. Some installations cannot use a repository root longer than 260 characters. If Git reports this limit during clone or init, choose a shorter root such as `D:\repos`.
+<details>
+<summary>Build Windows packages locally</summary>
 
 To build a portable ZIP locally, run `.\client\windows\package.ps1` in an x64 Visual Studio Developer PowerShell with Rust, the C++ desktop tools and a Windows SDK installed. The script writes the ZIP and its SHA-256 file to the Cargo target directory under `packages`.
 
-To build both formats, install Inno Setup 7.1.1 and run `.\client\windows\package.ps1 -Installer -IsccPath 'C:\path\to\ISCC.exe'`. To package an existing ZIP without rebuilding Rust, use `.\client\windows\installer.ps1 -ArchivePath 'C:\path\to\GitHalo-<version>-windows-x86_64.zip' -IsccPath 'C:\path\to\ISCC.exe'`. Both formats include the required C++ runtime DLLs and a SHA-256 file. Windows packages currently have no Authenticode signature; Windows may display an unknown-publisher warning.
+To build both formats, install Inno Setup 7.1.1 and run `.\client\windows\package.ps1 -Installer -IsccPath 'C:\path\to\ISCC.exe'`. To package an existing ZIP without rebuilding Rust, use `.\client\windows\installer.ps1 -ArchivePath 'C:\path\to\GitHalo-<version>-windows-x86_64.zip' -IsccPath 'C:\path\to\ISCC.exe'`. Both formats include the required C++ runtime DLLs and a SHA-256 file.
+
+</details>
 
 ### Ubuntu amd64
 
@@ -259,6 +219,10 @@ For a first install or missing dependencies, use APT to resolve them. If `_apt` 
 
 ### Build & Run from Source
 
+To reproduce the screenshots, download the [matching source archive](https://github.com/chobitsX/githalo/archive/f3c268e3c0df4d79f084b879823c61e71db6ffb1.zip), extract it, and run just the `cargo run` command below from the project root. For the default branch, start with `git clone`.
+
+Use stable Rust with Rust 2024 edition support. On macOS, install Xcode Command Line Tools. See [CONTRIBUTING.md](CONTRIBUTING.md) for platform dependencies.
+
 ```bash
 git clone https://github.com/chobitsX/githalo.git
 cd githalo
@@ -280,10 +244,10 @@ GITHALO_THEME=light ./client/target/release/githalo
 GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 ```
 
-Workspace registrations, group memberships, and fetch history are stored locally in:
-- **macOS**: `~/Library/Application Support/githalo/workspace.sqlite3`
-- **Windows**: `%LOCALAPPDATA%\githalo\workspace.sqlite3`
-- UI preferences live alongside it in `preferences.ini`.
+GitHalo stores repository registrations, group memberships, and fetch history locally. UI preferences live alongside the database in `preferences.ini`.
+
+- macOS uses `~/Library/Application Support/githalo/workspace.sqlite3`
+- Windows uses `%LOCALAPPDATA%\githalo\workspace.sqlite3`
 
 ---
 
@@ -291,13 +255,13 @@ Workspace registrations, group memberships, and fetch history are stored locally
 
 | Platform | Status | Notes |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | Verified | Full desktop & 330+ test regression suite verified on Apple Silicon |
+| **macOS (Apple Silicon)** | Verified | Desktop UI and automated regression suite verified on Apple Silicon |
 | **macOS (Intel x64)** | Prebuilt DMG | Dedicated signed & notarized `macos-x86_64.dmg` built via GPUI Metal backend |
 | **Ubuntu amd64** | Prebuilt DEB | [Installation instructions](#ubuntu-amd64) · Window controls tested in a virtual GNOME Wayland session |
 | **Other Linux distributions** | Experimental | Wayland / X11 builds from source |
-| **Windows (x64 & WSL2)** | Tested on Windows 11 | Native GPUI desktop client with WSL2 `wsl.exe` auto-routing and portable ZIP on GitHub Releases |
+| **Windows (x64 & WSL2)** | Tested on Windows 11 | Native GPUI desktop client with WSL2 `wsl.exe` auto-routing with installer and portable ZIP packages |
 
-**Upcoming Focus Areas:**
+**Upcoming focus areas**
 - Custom themes & user-defined color schemes
 - Git Submodules & Git LFS management
 - Additional Linux package formats and Homebrew Cask distribution
