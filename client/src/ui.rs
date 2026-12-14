@@ -611,6 +611,14 @@ impl DesktopView {
         let worktrees_ui = worktrees::WorktreesUi::new(cx);
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // A responsive control (such as the history time toggle) can disappear
+        // while focused. Keep shortcuts routed through its nearest visible parent.
+        cx.on_focus_lost(window, |_, window, cx| {
+            if let Some(target) = window.focus_lost_restore_target(cx) {
+                target.focus(window, cx);
+            }
+        })
+        .detach();
         let mut view = Self {
             #[cfg(target_os = "linux")]
             linux_window: linux_window::WindowFrame::default(),
