@@ -394,6 +394,7 @@ pub struct RepoOpsState {
     pub compare_diff_loading: bool,
     pub admin_busy: bool,
     pub loading: bool,
+    pub state_failed: bool,
     pub preparing: bool,
     pub preview: Option<RepoOpPreview>,
     pub preview_id: u64,
@@ -420,6 +421,10 @@ pub struct RepoOpsState {
 }
 
 impl RepoOpsState {
+    pub fn comparison_request(&self) -> u64 {
+        self.compare_diff_request
+    }
+
     fn remember_inspect(&mut self) {
         if let Some(data) = self.file_inspect.as_ref()
             && !self.file_inspect_loading
@@ -527,17 +532,7 @@ impl Workspace {
             .store(request, Ordering::Relaxed);
         self.repo_ops.loading = true;
         let latest = self.latest_repo_op_states_request.clone();
-        self.runtime.prefetch.run(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return event(RepoOpEvent::States(
-                    request,
-                    Box::new(RepoOpStates {
-                        merge: Ok(None),
-                        revert: Ok(None),
-                        rebase: Ok(None),
-                    }),
-                ));
-            }
+        self.runtime.prefetch.read_latest(latest, request, move || {
             let merge = merge_ops::read_state(&target);
             let revert = history_ops::read_revert_state(&target);
             let rebase = rebase_ops::read_state(&target);
@@ -574,10 +569,7 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
-        pool.run(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return event(RepoOpEvent::Worktrees(request, owner, Ok(Vec::new())));
-            }
+        pool.read_latest(latest, request, move || {
             let result = repo_admin::list_worktrees(&owner);
             event(RepoOpEvent::Worktrees(request, owner, result))
         });
@@ -1867,6 +1859,13 @@ impl Workspace {
                     self.repo_ops.compare_diff_loading = false;
                     return;
                 };
+                #[cfg(feature = "desktop")]
+                if crate::image_diff::supports_change(&file) {
+                    compare.selected_file = Some(file);
+                    compare.diff = None;
+                    self.repo_ops.compare_diff_loading = false;
+                    return;
+                }
                 if crate::git::is_oid(from_oid.as_bytes()) && crate::git::is_oid(to_oid.as_bytes())
                 {
                     if let Some(diff) = self.browse.patches.get(&key) {
@@ -1940,6 +1939,15 @@ impl Workspace {
                 if !self.repo_ops.compare.as_ref().is_some_and(|c| {
                     c.target == target && c.to_working_tree && c.from_oid == from_oid
                 }) {
+                    self.repo_ops.compare_diff_loading = false;
+                    return;
+                }
+                #[cfg(feature = "desktop")]
+                if crate::image_diff::supports_change(&file)
+                    && let Some(compare) = self.repo_ops.compare.as_mut()
+                {
+                    compare.selected_file = Some(file);
+                    compare.diff = None;
                     self.repo_ops.compare_diff_loading = false;
                     return;
                 }
@@ -2128,6 +2136,9 @@ impl Workspace {
                     rebase,
                 } = *results;
                 self.repo_ops.loading = false;
+                self.repo_ops.state_failed = merge.is_err() || revert.is_err() || rebase.is_err();
+                self.browse.indicators.current.other_blocked =
+                    !matches!((&merge, &revert, &rebase), (Ok(None), Ok(None), Ok(None)));
                 match merge {
                     Ok(Some(status)) => {
                         if self.repo_ops.merge_status.as_deref() != Some(&status) {
@@ -2247,6 +2258,12 @@ impl Workspace {
                     match result {
                         Ok(list) => {
                             let linked_count = list.iter().filter(|w| !w.is_main).count();
+                            self.browse.indicators.current.worktrees =
+                                Some(super::indicators::WorktreeCounts {
+                                    total: list.len(),
+                                    linked: linked_count,
+                                    prunable: list.iter().filter(|w| w.prunable.is_some()).count(),
+                                });
                             if let Some(row) = self.repo_mut(target.id)
                                 && row.linked_worktree_count != linked_count
                             {
@@ -2287,6 +2304,9 @@ impl Workspace {
                             }
                         }
                         Err(err) => {
+                            if self.repo_ops.worktrees.is_none() {
+                                self.browse.indicators.current.worktrees = None;
+                            }
                             if self.panel == Panel::Worktrees {
                                 self.daily_error(err);
                             }

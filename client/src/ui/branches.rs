@@ -32,6 +32,7 @@ const BRANCHES_MAX_WIDTH: f32 = 400.;
 
 #[derive(Default)]
 struct BranchesTreeCache {
+    has_head: bool,
     snapshot: Option<Arc<BranchSnapshot>>,
     query: String,
     group_by_dir: bool,
@@ -787,6 +788,16 @@ impl DesktopView {
     ) {
         let worktree = self.active_worktree().cloned();
         if self.branches_ui.worktree != worktree {
+            self.favorite_branches = self
+                .workspace
+                .selected
+                .and_then(|id| self.workspace.repo(id))
+                .and_then(|r| {
+                    self.repo_favorites
+                        .get(&(r.target.id.get(), r.target.path_revision))
+                })
+                .unwrap_or(&self.default_favorites)
+                .clone();
             let ui = &mut self.branches_ui;
             let mut cache = ui.tree_cache.take();
             cache.snapshot = None;
@@ -869,6 +880,7 @@ impl DesktopView {
                 collapsed: &self.branches_ui.collapsed,
             },
         ));
+        cache.has_head = snap.head_oid().is_some();
         cache.snapshot = Some(Arc::clone(snap));
         cache.query.clear();
         cache.query.push_str(query);
@@ -892,20 +904,22 @@ impl DesktopView {
     }
 
     pub(super) fn toggle_branches_panel(&mut self, cx: &mut Context<Self>) {
-        self.show_branches_panel = !self.show_branches_panel;
-        self.save_preferences();
-        if self.show_branches_panel
-            && self.active_branch_snapshot().is_none()
-            && !self.workspace.daily.branches_loading
-        {
-            self.dispatch_daily(DailyAction::LoadBranches, cx);
-        }
-        cx.notify();
+        self.swap_branch_position(cx);
     }
 
     fn toggle_favorite_ref(&mut self, ref_str: &str, cx: &mut Context<Self>) {
         if !self.favorite_branches.remove(ref_str) {
             self.favorite_branches.insert(ref_str.to_owned());
+        }
+        if let Some(r) = self
+            .workspace
+            .selected
+            .and_then(|id| self.workspace.repo(id))
+        {
+            self.repo_favorites.insert(
+                (r.target.id.get(), r.target.path_revision),
+                self.favorite_branches.clone(),
+            );
         }
         self.save_preferences();
         cx.notify();
@@ -936,6 +950,13 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         self.branches_ui.focus.focus(window, cx);
+        if !matches!(
+            row,
+            BranchTreeRow::Section { .. } | BranchTreeRow::Folder { .. }
+        ) && self.workspace.panel != githalo::workspace::Panel::Repositories
+        {
+            self.show_repo_view(githalo::workspace::Panel::Repositories, cx);
+        }
         match row {
             BranchTreeRow::Section { key, .. } | BranchTreeRow::Folder { key, .. } => {
                 self.branches_ui.selected_key = Some(key.clone());
@@ -1018,14 +1039,14 @@ impl DesktopView {
         let query_text = self.branches_ui.search.read(cx).text().to_owned();
         let rows = self.cached_branch_tree_rows(snapshot.as_ref(), &query_text);
 
-        let header = self.branches_header_bar(
-            "drawer",
-            tr!(BRANCH_MENU_BRANCHES_TAGS),
-            snapshot.as_ref(),
-            &rows,
-            false,
-            cx,
-        );
+        let title = self
+            .workspace
+            .selected
+            .and_then(|id| self.workspace.repo(id))
+            .map(|r| tr_format!(NavDisclosure, name = r.name.clone()))
+            .unwrap_or_else(|| tr!(BRANCH_MENU_BRANCHES_TAGS).to_owned());
+        let header =
+            self.branches_header_bar("drawer", &title, snapshot.as_ref(), &rows, false, cx);
         let body = self.branches_tree_body(
             "drawer-branches-list",
             snapshot.as_ref(),
@@ -1053,7 +1074,8 @@ impl DesktopView {
                     MouseButton::Left,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
                         if event.click_count >= 2 {
-                            view.branches_drawer_height = px(236.);
+                            view.branches_drawer_height = px(302.);
+                            view.save_preferences();
                             cx.notify();
                         } else {
                             view.branches_drawer_drag = Some((event.position.y, current_h));
@@ -1128,7 +1150,7 @@ impl DesktopView {
     fn branches_header_bar(
         &self,
         scope: &'static str,
-        title: &'static str,
+        title: &str,
         snapshot: Option<&Arc<BranchSnapshot>>,
         rows: &[BranchTreeRow],
         standalone: bool,
@@ -1138,7 +1160,15 @@ impl DesktopView {
         let selected = self.selected_branch_row(rows);
         let head_oid = snapshot.and_then(|s| s.head_oid().map(ToOwned::to_owned));
 
-        let can_create = writable && snapshot.is_some_and(|s| s.head_oid().is_some());
+        // Only a fresh snapshot can supply action targets. The saved tree
+        // knows whether the buttons were available, even when HEAD was filtered out.
+        let checking_head = snapshot.is_none()
+            && self.workspace.daily.branches_loading
+            && self.branches_ui.tree_cache.borrow().has_head;
+        let create = ButtonAvailability::for_refresh(
+            writable && head_oid.is_some(),
+            writable && checking_head,
+        );
         let create_origin = match selected {
             Some(BranchTreeRow::LocalBranch { oid, full_name, .. })
             | Some(BranchTreeRow::RemoteBranch { oid, full_name, .. })
@@ -1156,13 +1186,17 @@ impl DesktopView {
                 ..
             })
             | Some(BranchTreeRow::RemoteBranch { oid, full_name, .. })
-            | Some(BranchTreeRow::Tag { oid, full_name, .. })
-                if head_oid.is_some() =>
-            {
+            | Some(BranchTreeRow::Tag { oid, full_name, .. }) => {
                 Some((oid.clone(), full_name.clone()))
             }
             _ => None,
         };
+
+        let compare = ButtonAvailability::for_refresh(
+            compare_target.is_some() && head_oid.is_some(),
+            compare_target.is_some() && checking_head,
+        );
+        let compare_target = compare_target.filter(|_| compare.enabled());
 
         let fav_target = match selected {
             Some(BranchTreeRow::LocalBranch {
@@ -1187,10 +1221,11 @@ impl DesktopView {
         let hdr_btn = |name: &'static str,
                        kind: Icon,
                        tip: &str,
-                       enabled: bool,
+                       availability: ButtonAvailability,
                        active: bool,
                        tint: Option<u32>| {
-            let color = if !enabled {
+            let enabled = availability.enabled();
+            let color = if availability == ButtonAvailability::Disabled {
                 theme().subtle
             } else if let Some(c) = tint {
                 c
@@ -1203,7 +1238,13 @@ impl DesktopView {
                 .id(SharedString::from(format!("{scope}-{name}")))
                 .role(Role::Button)
                 .aria_label(tip.to_owned())
-                .tooltip(tooltip(tip.to_owned()))
+                .map(|b| {
+                    if availability == ButtonAvailability::Checking {
+                        availability.describe(b)
+                    } else {
+                        b.tooltip(tooltip(tip.to_owned()))
+                    }
+                })
                 .size(px(22.))
                 .flex()
                 .flex_shrink_0()
@@ -1234,7 +1275,7 @@ impl DesktopView {
                 h.border_b_1().border_color(rgb(theme().border))
             })
             .child(
-                elide(title)
+                elide(title.to_owned())
                     .flex_1()
                     .text_size(rems(0.75))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1246,11 +1287,11 @@ impl DesktopView {
                     "branches-new",
                     Icon::Add,
                     tr!(COMMON_NEW_BRANCH_ACTION),
-                    can_create,
+                    create,
                     false,
                     None,
                 )
-                .when(can_create, |btn| {
+                .when(create.enabled(), |btn| {
                     btn.on_click(cx.listener(move |view, _, window, cx| {
                         if let Some((oid, name)) = &create_origin {
                             view.open_create_branch_at_dialog(
@@ -1275,7 +1316,7 @@ impl DesktopView {
                     "branches-compare",
                     Icon::Compare,
                     tr!(BRANCH_MENU_COMPARE_CURRENT_BRANCH),
-                    compare_target.is_some(),
+                    compare,
                     false,
                     None,
                 )
@@ -1311,7 +1352,7 @@ impl DesktopView {
                         Icon::Star
                     },
                     tip,
-                    true,
+                    ButtonAvailability::Enabled,
                     self.branches_only_favorites && !fav_enabled,
                     if selected_is_fav || self.branches_only_favorites {
                         Some(theme().warning)
@@ -1334,7 +1375,7 @@ impl DesktopView {
                     "branches-settings",
                     Icon::Settings,
                     tr!(BRANCH_MENU_BRANCH_VIEW_OPTIONS_ACTIONS_ACTION),
-                    true,
+                    ButtonAvailability::Enabled,
                     false,
                     None,
                 )
@@ -1349,23 +1390,19 @@ impl DesktopView {
                     "branches-dock-drawer",
                     Icon::ChevronLeft,
                     tr!(BRANCH_MENU_DOCK_BACK_SIDEBAR_DRAWER_B),
-                    true,
+                    ButtonAvailability::Enabled,
                     false,
                     None,
                 )
                 .on_click(cx.listener(|view, _, _, cx| {
-                    view.show_branches_panel = false;
-                    view.show_branches_drawer = true;
-                    view.save_preferences();
-                    view.refresh_app_menus(cx);
-                    cx.notify();
+                    view.dock_branch_tree(cx);
                 }))
             } else {
                 hdr_btn(
                     "branches-popout-col",
                     Icon::PanelLeft,
                     tr!(BRANCH_MENU_EXPAND_STANDALONE_COLUMN_B),
-                    true,
+                    ButtonAvailability::Enabled,
                     false,
                     None,
                 )
@@ -1374,23 +1411,23 @@ impl DesktopView {
                     view.refresh_app_menus(cx);
                 }))
             })
-            .when(!standalone, |bar| {
-                bar.child(
-                    hdr_btn(
-                        "branches-close-drawer",
-                        Icon::Close,
-                        tr!(BRANCH_MENU_HIDE_BRANCHES_DRAWER),
-                        true,
-                        false,
-                        None,
-                    )
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.show_branches_drawer = false;
-                        view.save_preferences();
-                        cx.notify();
-                    })),
+            .child(
+                hdr_btn(
+                    "branches-close-drawer",
+                    Icon::Close,
+                    tr!(BRANCH_MENU_HIDE_BRANCHES_DRAWER),
+                    ButtonAvailability::Enabled,
+                    false,
+                    None,
                 )
-            })
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.show_branches_drawer = false;
+                    view.show_branches_panel = false;
+                    view.save_preferences();
+                    view.refresh_app_menus(cx);
+                    cx.notify();
+                })),
+            )
     }
 
     fn branches_tree_body(

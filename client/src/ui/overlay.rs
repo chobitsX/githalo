@@ -60,6 +60,8 @@ use super::{Confirm, DesktopView, Dismiss, TextField};
 
 #[derive(Clone)]
 pub(super) enum MenuKind {
+    RepoTab(githalo::worktree::WorktreeId),
+    BranchPlacement,
     EditorTools,
     HistoryScope,
     WorkingDiffActions,
@@ -124,10 +126,7 @@ pub(super) enum PathOperation {
 pub(super) enum PendingDirtyAction {
     CloseFile(PathBuf),
     ReloadFile(PathBuf),
-    SwitchRepo {
-        id: WorktreeId,
-        group: Option<Option<GroupId>>,
-    },
+    SwitchRepo(super::repo_tabs::Switch),
     SwitchLinkedWorktree {
         path: Option<PathBuf>,
         open_commit: bool,
@@ -150,6 +149,7 @@ pub(super) enum Overlay {
 }
 
 pub(super) enum Dialog {
+    CrossHistory,
     GroupName {
         group: Option<GroupId>,
         input: Entity<TextField>,
@@ -222,6 +222,7 @@ pub(super) enum Dialog {
     About,
     Shortcuts,
     AppUpdate,
+    CloseRepoTab(githalo::worktree::WorktreeTarget),
     UnsavedChanges(PendingDirtyAction),
     ErrorDetail {
         title: String,
@@ -1165,6 +1166,9 @@ impl DesktopView {
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
+        if matches!(previous, Some(Overlay::Dialog(Dialog::CrossHistory))) {
+            self.cross.dismiss()
+        }
         if matches!(previous, Some(Overlay::Dialog(Dialog::GitReview { .. })))
             && (self.workspace.daily.preparing || self.workspace.daily.review.is_some())
         {
@@ -1508,6 +1512,8 @@ impl DesktopView {
 
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match kind {
+            MenuKind::RepoTab(id) => self.repo_tab_menu(*id, cx),
+            MenuKind::BranchPlacement => self.placement_menu(cx),
             MenuKind::EditorTools => self.editor_tools(cx),
             MenuKind::HistoryScope => [
                 (true, tr!(COMMON_CURRENT_BRANCH)),
@@ -1605,6 +1611,18 @@ impl DesktopView {
                     .iter()
                     .any(|row| row.id == group && !row.members.is_empty());
                 let mut items = vec![add_worktree(group, cx)];
+                if has_members {
+                    items.push(menu_item(
+                        "search-group",
+                        tr!(CROSS_FROM_GROUP),
+                        None,
+                        cx,
+                        move |v, _, w, cx| {
+                            v.close_overlay(w, cx);
+                            v.cross_from_group(group, w, cx);
+                        },
+                    ));
+                }
                 if let Some(id) = group {
                     items.push(menu_item(
                         "rename-group",
@@ -2778,6 +2796,54 @@ impl DesktopView {
                     .aria_label(tr!(COMMON_SOFTWARE_UPDATE))
                     .w(px(500.))
                     .child(self.app_update_dialog(cx));
+            }
+            Dialog::CrossHistory => {
+                let scale = self.ui_scale as f32 / 100.;
+                container = container
+                    .aria_label(tr!(CROSS_TITLE))
+                    .overflow_hidden()
+                    .bg(rgb(theme().sidebar_bg))
+                    .p(px(0.))
+                    .gap(px(0.))
+                    .w((viewport_width - px(28.)).min(px(1170. * scale)))
+                    .h((viewport_height - px(38.)).min(px(715. * scale)))
+                    .child(self.cross_dialog(viewport_size, cx));
+            }
+            Dialog::CloseRepoTab(target) => {
+                let target = target.clone();
+                let name = self
+                    .workspace
+                    .repo(target.id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_default();
+                let label = tr_format!(NavDraftClose, name);
+                container = container
+                    .aria_label(label.clone())
+                    .w(px(410.))
+                    .child(dialog_heading(label))
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                text_button("close-tab-cancel", tr!(COMMON_CANCEL), false)
+                                    .on_click(cx.listener(|v, _, w, cx| v.close_overlay(w, cx))),
+                            )
+                            .child(
+                                text_button("close-tab-ok", tr!(NAV_CONFIRM_CLOSE), true).on_click(
+                                    cx.listener(move |v, _, w, cx| {
+                                        v.close_overlay(w, cx);
+                                        if v.workspace
+                                            .repo(target.id)
+                                            .is_some_and(|r| r.target == target)
+                                        {
+                                            v.close_repo_tab(target.id, true, w, cx);
+                                        }
+                                    }),
+                                ),
+                            ),
+                    );
             }
             Dialog::UnsavedChanges(action) => {
                 container = container

@@ -1868,6 +1868,7 @@ dependencies = [
  "fluent-syntax",
  "gpui",
  "gpui_platform",
+ "image",
  "libc",
  "proc-macro2",
  "pulldown-cmark",

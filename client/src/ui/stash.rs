@@ -255,10 +255,18 @@ impl DesktopView {
             return empty(tr!(STASH_PANEL_SELECT_REPOSITORY_VIEW_STASHES_SHELVES));
         }
         let sub = self.stash_sub_tab;
-        let stash_count = self.stash_snapshot().map_or(0, |snap| snap.entries().len());
-        let shelf_count = self.shelf_snapshot().map_or(0, |snap| snap.entries().len());
-        let stash_writable = self.stash_can_write();
-        let shelf_writable = self.daily_can_write() && !self.workspace.shelves.loading;
+        let counts = self.workspace.tab_indicators();
+        let stash_count = counts.stash.unwrap_or_default();
+        let shelf_count = counts.shelf.unwrap_or_default();
+        let writable = self.daily_can_write();
+        let stash_save = ButtonAvailability::for_refresh(
+            self.stash_can_write(),
+            writable && self.workspace.stashes.loading && counts.stash.is_some(),
+        );
+        let shelve = ButtonAvailability::for_refresh(
+            writable && !self.workspace.shelves.loading,
+            writable && self.workspace.shelves.loading && counts.shelf.is_some(),
+        );
 
         let sub_tab_btn = |id: &'static str,
                            target: StashSubTab,
@@ -367,34 +375,28 @@ impl DesktopView {
                 })),
             })
             .child(match sub {
-                StashSubTab::Stash => command_button(
-                    "save-stash",
-                    tr!(STASH_PANEL_SAVE_ACTION),
-                    true,
-                    stash_writable,
-                )
-                .h(px(23.))
-                .px(px(8.))
-                .text_size(gpui::rems(0.74))
-                .when(stash_writable, |button| {
-                    button.on_click(cx.listener(|view, _, window, cx| {
-                        view.open_stash_save(window, cx);
-                    }))
-                }),
-                StashSubTab::Shelf => command_button(
-                    "shelve-all",
-                    tr!(STASH_PANEL_SHELVE_ACTION),
-                    true,
-                    shelf_writable,
-                )
-                .h(px(23.))
-                .px(px(8.))
-                .text_size(gpui::rems(0.74))
-                .when(shelf_writable, |button| {
-                    button.on_click(cx.listener(|view, _, window, cx| {
-                        view.open_shelve_dialog(Vec::new(), window, cx);
-                    }))
-                }),
+                StashSubTab::Stash => {
+                    command_button("save-stash", tr!(STASH_PANEL_SAVE_ACTION), true, stash_save)
+                        .h(px(23.))
+                        .px(px(8.))
+                        .text_size(gpui::rems(0.74))
+                        .when(stash_save.enabled(), |button| {
+                            button.on_click(cx.listener(|view, _, window, cx| {
+                                view.open_stash_save(window, cx);
+                            }))
+                        })
+                }
+                StashSubTab::Shelf => {
+                    command_button("shelve-all", tr!(STASH_PANEL_SHELVE_ACTION), true, shelve)
+                        .h(px(23.))
+                        .px(px(8.))
+                        .text_size(gpui::rems(0.74))
+                        .when(shelve.enabled(), |button| {
+                            button.on_click(cx.listener(|view, _, window, cx| {
+                                view.open_shelve_dialog(Vec::new(), window, cx);
+                            }))
+                        })
+                }
             });
 
         let body = match sub {
@@ -571,6 +573,10 @@ impl DesktopView {
                 )
             };
         };
+        let image = self.stash_ui.file.as_ref().and_then(|file| {
+            githalo::image_diff::Request::stash(self.active_worktree()?, entry, file)
+        });
+        let picture = image.is_some();
         let (title, origin) = stash_title(&entry.message);
         let time = entry
             .saved_at_secs()
@@ -594,7 +600,9 @@ impl DesktopView {
         } else {
             self.stash_files(entry, cx)
         };
-        let diff = if (state.diff_loading || self.stash_ui.patch_loader.pending())
+        let diff = if let Some(image) = &image {
+            self.image_preview(image, available < px(580.), cx)
+        } else if (state.diff_loading || self.stash_ui.patch_loader.pending())
             && self.stash_ui.patch.is_none()
         {
             empty(tr!(STASH_PANEL_LOADING_STASH_DIFF_ACTION)).into_any_element()
@@ -672,21 +680,25 @@ impl DesktopView {
                             r.child(div().text_color(rgb(theme().muted)).child(part))
                         })
                     })
-                    .child(self.diff_whitespace_controls("stash-diff-ws", true, cx))
-                    .child(self.diff_context_toggle(
-                        "stash-diff-context",
-                        self.workspace.stashes.diff_full_context,
-                        true,
-                        None,
-                        |view, full, cx| {
-                            view.dispatch(
-                                Action::Stash(Box::new(StashAction::SetDiffFullContext(full))),
+                    .when(!picture, |row| {
+                        row.child(self.diff_whitespace_controls("stash-diff-ws", true, cx))
+                            .child(self.diff_context_toggle(
+                                "stash-diff-context",
+                                self.workspace.stashes.diff_full_context,
+                                true,
+                                None,
+                                |view, full, cx| {
+                                    view.dispatch(
+                                        Action::Stash(Box::new(StashAction::SetDiffFullContext(
+                                            full,
+                                        ))),
+                                        cx,
+                                    );
+                                },
                                 cx,
-                            );
-                        },
-                        cx,
-                    ))
-                    .child(self.diff_mode_toggle("stash-diff-mode", cx))
+                            ))
+                            .child(self.diff_mode_toggle("stash-diff-mode", cx))
+                    })
                     .child(
                         icon_button(
                             "fullscreen-stash-diff",
@@ -695,10 +707,10 @@ impl DesktopView {
                         )
                         .size(px(23.))
                         .when(self.stash_ui.file.is_some(), |btn| {
-                            btn.on_click(cx.listener(|view, _, window, cx| {
+                            btn.on_click(cx.listener(move |view, _, window, cx| {
                                 view.enter_fullscreen_diff(
                                     FullscreenDiffSource::Stash,
-                                    true,
+                                    !picture || view.workspace.stashes.diff_full_context,
                                     None,
                                     window,
                                     cx,
@@ -748,6 +760,10 @@ impl DesktopView {
         let (title, _) = stash_title(&entry.message);
         let part = part_label(&file.part);
         let path = stash_path(&file.change);
+        let image = self
+            .active_worktree()
+            .and_then(|target| githalo::image_diff::Request::stash(target, &entry, &file));
+        let picture = image.is_some();
         let writable = self.stash_can_write();
         let current_idx = state.files.iter().position(|f| f == &file);
         let prev_file = current_idx
@@ -767,6 +783,7 @@ impl DesktopView {
             self.fullscreen_header_shell(cx)
                 .child(
                     command_button("fs-stash-prev-diff", "↑", false, diff_count > 0)
+                        .when(picture, |button| button.hidden())
                         .h(px(23.))
                         .px(px(6.))
                         .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
@@ -778,6 +795,7 @@ impl DesktopView {
                 )
                 .child(
                     command_button("fs-stash-next-diff", "↓", false, diff_count > 0)
+                        .when(picture, |button| button.hidden())
                         .h(px(23.))
                         .px(px(6.))
                         .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
@@ -869,21 +887,23 @@ impl DesktopView {
                             )
                         }),
                 )
-                .child(self.diff_whitespace_controls("fs-stash-diff-ws", true, cx))
-                .child(self.diff_context_toggle(
-                    "fs-stash-diff-context",
-                    self.workspace.stashes.diff_full_context,
-                    true,
-                    None,
-                    |view, full, cx| {
-                        view.dispatch(
-                            Action::Stash(Box::new(StashAction::SetDiffFullContext(full))),
+                .when(!picture, |row| {
+                    row.child(self.diff_whitespace_controls("fs-stash-diff-ws", true, cx))
+                        .child(self.diff_context_toggle(
+                            "fs-stash-diff-context",
+                            self.workspace.stashes.diff_full_context,
+                            true,
+                            None,
+                            |view, full, cx| {
+                                view.dispatch(
+                                    Action::Stash(Box::new(StashAction::SetDiffFullContext(full))),
+                                    cx,
+                                );
+                            },
                             cx,
-                        );
-                    },
-                    cx,
-                ))
-                .child(self.diff_mode_toggle("fs-stash-diff-mode", cx))
+                        ))
+                        .child(self.diff_mode_toggle("fs-stash-diff-mode", cx))
+                })
                 .child(
                     command_button(
                         "fs-stash-apply",
@@ -921,6 +941,8 @@ impl DesktopView {
                     .on_click(cx.listener(|v, _, _, cx| v.dispatch_stash(StashAction::Reload, cx))),
             )
             .into_any_element()
+        } else if let Some(image) = &image {
+            self.image_preview(image, false, cx)
         } else if (state.diff_loading || self.stash_ui.patch_loader.pending())
             && self.stash_ui.patch.is_none()
         {

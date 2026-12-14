@@ -338,3 +338,47 @@ mod tests {
         );
     }
 }
+
+/// Read the desktop preference outside any window/render callback. The
+/// application preference can always further reduce motion.
+pub fn reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETCLIENTAREAANIMATION, SystemParametersInfoW,
+        };
+        let mut enabled: i32 = 1;
+        // SAFETY: SPI_GETCLIENTAREAANIMATION writes exactly one Win32 BOOL.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                std::ptr::from_mut(&mut enabled).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled == 0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        background_command("/usr/bin/defaults")
+            .args(["read", "com.apple.universalaccess", "reduceMotion"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && matches!(o.stdout.first(), Some(b'1' | b'y' | b'Y'))
+            })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        background_command("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "false"
+            })
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+    {
+        false
+    }
+}

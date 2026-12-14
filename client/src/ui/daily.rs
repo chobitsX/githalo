@@ -850,7 +850,7 @@ impl DesktopView {
     }
 
     pub(super) fn sync_daily_view(&mut self, cx: &mut Context<Self>) {
-        if self.workspace.daily.changes.is_none() {
+        if self.workspace.daily.display_changes().is_none() {
             *self.daily_ui.tree_cache.get_mut() = CommitTreeCache::default();
         }
         let worktree = self.active_worktree().cloned();
@@ -972,8 +972,13 @@ impl DesktopView {
                         field.set_height(Some(draft_height), cx);
                         field
                     });
-                    cx.subscribe(&draft, |_, _, _: &text_field::Changed, cx| cx.notify())
-                        .detach();
+                    cx.subscribe(&draft, |view, field, _: &text_field::Changed, cx| {
+                        if view.draft() == Some(&field) && !field.read(cx).text().is_empty() {
+                            view.retain_active_tab();
+                        }
+                        cx.notify();
+                    })
+                    .detach();
                     draft
                 });
             if self.daily_ui.amend
@@ -1220,6 +1225,7 @@ impl DesktopView {
         if paths.is_empty() {
             return;
         }
+        self.retain_active_tab();
         let key = draft_key(&snapshot.worktree);
         let staged_set: HashSet<&Path> = snapshot
             .staged
@@ -1294,9 +1300,11 @@ impl DesktopView {
         stage: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.daily_can_write() || paths.is_empty() {
+        if self.workspace.daily.awaiting_validation() || !self.daily_can_write() || paths.is_empty()
+        {
             return;
         }
+        self.retain_active_tab();
         self.clear_inclusion_overrides(draft_key(&snapshot.worktree), &paths);
         let action = if stage {
             DailyAction::BatchStage { snapshot, paths }
@@ -1346,6 +1354,13 @@ impl DesktopView {
             }
         }
         (include_full, include_staged_only)
+    }
+
+    pub(super) fn has_repo_draft(&self, target: &WorktreeTarget, cx: &gpui::App) -> bool {
+        self.daily_ui
+            .drafts
+            .get(&draft_key(target))
+            .is_some_and(|d| !d.read(cx).text().is_empty())
     }
 
     fn draft(&self) -> Option<&Entity<TextField>> {
@@ -1736,16 +1751,19 @@ impl DesktopView {
                 }),
             )
             .child(div().flex_1())
-            .when(state.changes_loading && state.changes.is_none(), |bar| {
-                bar.child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(theme().subtle))
-                        .child(tr!(COMMIT_LOADING_ACTION)),
-                )
-            });
+            .when(
+                state.changes_loading && state.display_changes().is_none(),
+                |bar| {
+                    bar.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme().subtle))
+                            .child(tr!(COMMIT_LOADING_ACTION)),
+                    )
+                },
+            );
 
-        let changes = match &state.changes {
+        let changes = match state.display_changes() {
             Some(snapshot) => self.working_files(snapshot, cx),
             None if state.changes_loading => {
                 empty(tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION)).into_any_element()
@@ -1792,7 +1810,18 @@ impl DesktopView {
             )
             .child(toolbar)
             .children(self.commit_panel_ongoing_banner(cx))
-            .child(changes)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(changes)
+                    .when(state.awaiting_validation(), |area| {
+                        area.child(div().absolute().inset_0().occlude())
+                    }),
+            )
     }
 
     pub(super) fn focus_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2378,7 +2407,7 @@ impl DesktopView {
             cache.build = Some(cx.spawn(async move |view, cx| {
                 let (input, (rows, stats)) = job.await;
                 let _ = view.update(cx, |view, cx| {
-                    if !same_arc(view.workspace.daily.changes.as_ref(), Some(&input))
+                    if !same_arc(view.workspace.daily.display_changes(), Some(&input))
                         || view.daily_ui.collapsed_version != collapsed_version
                         || view.daily_ui.inclusion_version != inclusion_version
                         || view.commit_staging_view != staging_view
@@ -3708,6 +3737,8 @@ impl DesktopView {
         let path = path.to_string_lossy().into_owned();
         let state = &self.workspace.daily;
         let patch = self.daily_ui.patch.as_ref();
+        let image = patch.and_then(|p| self.images.working(&p.diff));
+        let picture = image.is_some();
         let side = patch.map_or(*side, |p| p.diff.side);
         let path_display = patch.map_or_else(|| path.clone(), |patch| path_label(&patch.diff.file));
         let diff_count = patch.map_or(0, |p| {
@@ -3748,6 +3779,7 @@ impl DesktopView {
             .border_color(rgb(theme().border))
             .child(
                 command_button("working-diff-prev", "↑", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .aria_label(tr!(COMMON_PREVIOUS_DIFFERENCE))
@@ -3760,6 +3792,7 @@ impl DesktopView {
             )
             .child(
                 command_button("working-diff-next", "↓", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .aria_label(tr!(COMMON_NEXT_DIFFERENCE))
@@ -3804,9 +3837,10 @@ impl DesktopView {
             })
             .child(div().flex_1())
             .children(patch.map(|patch| self.working_patch_commands(patch, cx)));
-        let show_ws_banner =
-            patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
+        let show_ws_banner = !picture
+            && patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
+            _ if picture => self.image_preview(image.as_ref().unwrap(), width < px(580.), cx),
             _ if (state.diff_loading || self.daily_ui.patch_loader.pending())
                 && patch.is_none() =>
             {
@@ -3833,9 +3867,14 @@ impl DesktopView {
                     tr!(COMMIT_WORKING_TREE_DIFF),
                     format!("{}  ·  {path_display}", side_label(side)),
                 )
-                .child(
-                    self.working_view_controls(width < px(640. * self.ui_scale as f32 / 100.), cx),
-                )
+                .when(!picture, |d| {
+                    d.child(
+                        self.working_view_controls(
+                            width < px(640. * self.ui_scale as f32 / 100.),
+                            cx,
+                        ),
+                    )
+                })
                 .child(
                     icon_button(
                         "fullscreen-working-diff",
@@ -3843,10 +3882,10 @@ impl DesktopView {
                         tr!(COMMON_FULLSCREEN_FULL_FILE_DIFF),
                     )
                     .size(px(24.))
-                    .on_click(cx.listener(|view, _, window, cx| {
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         view.enter_fullscreen_diff(
                             FullscreenDiffSource::Working,
-                            true,
+                            !picture || view.workspace.daily.diff_full_context,
                             None,
                             window,
                             cx,
@@ -3885,6 +3924,8 @@ impl DesktopView {
         };
         let state = &self.workspace.daily;
         let patch = self.daily_ui.patch.as_ref();
+        let image = patch.and_then(|p| self.images.working(&p.diff));
+        let picture = image.is_some();
         let path_display = patch.map_or_else(
             || path.to_string_lossy().into_owned(),
             |p| path_label(&p.diff.file),
@@ -3940,6 +3981,7 @@ impl DesktopView {
             .fullscreen_header_shell(cx)
             .child(
                 command_button("fs-working-prev-diff", "↑", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .tooltip(tooltip(tr!(COMMON_PREVIOUS_DIFFERENCE).to_owned()))
@@ -3951,6 +3993,7 @@ impl DesktopView {
             )
             .child(
                 command_button("fs-working-next-diff", "↓", false, diff_count > 0)
+                    .when(picture, |button| button.hidden())
                     .h(px(23.))
                     .px(px(6.))
                     .tooltip(tooltip(tr!(COMMON_NEXT_DIFFERENCE).to_owned()))
@@ -4086,12 +4129,17 @@ impl DesktopView {
                         }),
                 )
             })
-            .child(self.working_view_controls(width < px(1100. * self.ui_scale as f32 / 100.), cx))
+            .when(!picture, |d| {
+                d.child(
+                    self.working_view_controls(width < px(1100. * self.ui_scale as f32 / 100.), cx),
+                )
+            })
             .children(patch.map(|p| self.working_patch_commands(p, cx)));
 
-        let show_ws_banner =
-            patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
+        let show_ws_banner = !picture
+            && patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
+            _ if picture => self.image_preview(image.as_ref().unwrap(), width < px(580.), cx),
             _ if (state.diff_loading || self.daily_ui.patch_loader.pending())
                 && patch.is_none() =>
             {
@@ -4914,6 +4962,7 @@ impl DesktopView {
                     if same_arc(view.workspace.daily.diff.as_ref(), Some(&diff))
                         && !view.daily_ui.selected_hunks.remove(&id)
                     {
+                        view.retain_active_tab();
                         view.daily_ui.selected_hunks.insert(id);
                     }
                     cx.notify();

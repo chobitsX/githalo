@@ -68,19 +68,19 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let keep = self.toolbar_picker_open(PickerKind::Repositories);
         self.close_overlay(window, cx);
         match cmd {
             ToolbarAction::SwitchRepo(id) => {
                 if self.workspace.repo(id).is_some() {
-                    self.select_repo(id, None, window, cx);
+                    self.request_tab(id, None, keep, None, window, cx);
                 }
             }
             ToolbarAction::ChooseRepository => {
                 self.open_toolbar_picker(PickerKind::Repositories, window, cx)
             }
             ToolbarAction::ShowPanel(panel) => {
-                self.sidebar_visible = true;
-                self.dispatch(Action::ShowPanel(panel), cx);
+                self.show_repo_view(panel, cx);
                 self.refresh_app_menus(cx);
             }
             ToolbarAction::Fetch => {

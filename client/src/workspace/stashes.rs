@@ -107,10 +107,7 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
-        pool.run(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return Event::Stash(Box::new(StashEvent::List(request, Err(String::new()))));
-            }
+        pool.read_latest(latest, request, move || {
             Event::Stash(Box::new(StashEvent::List(
                 request,
                 stash::read_stashes(&target),
@@ -219,6 +216,13 @@ impl Workspace {
         let key = (entry_key(&entry), file.clone(), options);
         self.stashes.patch_read.cancel();
         self.stashes.pending = None;
+        #[cfg(feature = "desktop")]
+        if crate::image_diff::supports_change(&file.change) {
+            // The validated stash file list already identifies both Git blobs.
+            self.stashes.diff = None;
+            self.stashes.diff_loading = false;
+            return;
+        }
         if !same_target && let Some(text) = self.stashes.patches.get(&key) {
             self.stashes.diff = Some(text.clone());
             self.stashes.diff_loading = false;
@@ -319,6 +323,8 @@ impl Workspace {
         match event {
             StashEvent::List(serial, result) if serial == self.stashes.list_request => {
                 self.stashes.loading = false;
+                self.browse.indicators.current.stash =
+                    result.as_ref().ok().map(|s| s.entries().len());
                 let snapshot = match result {
                     Ok(snapshot) => snapshot,
                     Err(err) => {

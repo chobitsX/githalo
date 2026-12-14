@@ -100,10 +100,7 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
-        pool.run(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return event(ShelfEvent::List(request, Err(String::new())));
-            }
+        pool.read_latest(latest, request, move || {
             event(ShelfEvent::List(request, shelf::list_shelves(&target)))
         });
     }
@@ -255,6 +252,8 @@ impl Workspace {
         match event {
             ShelfEvent::List(serial, result) if serial == self.shelves.list_request => {
                 self.shelves.loading = false;
+                self.browse.indicators.current.shelf =
+                    result.as_ref().ok().map(|s| s.entries().len());
                 self.shelves.previews = Default::default();
                 let snapshot = match result {
                     Ok(s) => s,

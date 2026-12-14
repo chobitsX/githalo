@@ -2061,3 +2061,433 @@ fn project_tree_keeps_rows_until_one_batch_and_respects_intervening_collapse() {
     h.wait("keep collapsed", |w| !w.tree_loading);
     assert!(!has_tree_entry(&h.workspace, MAIN_FILE));
 }
+
+#[cfg(feature = "desktop")]
+#[test]
+fn image_diff_uses_the_net_range_and_distinguishes_index_from_disk() {
+    use githalo::{
+        image_diff::Request,
+        staging::{self, DiffSide},
+    };
+    use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "pictures", "local");
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    let name = "a picture.PNG";
+    let picture = |width: u32| {
+        let mut bytes = Vec::new();
+        PngEncoder::new(&mut bytes)
+            .write_image(
+                &vec![42; width as usize * 4],
+                width,
+                1,
+                ExtendedColorType::Rgba8,
+            )
+            .unwrap();
+        fs::write(repo.join(name), bytes).unwrap();
+    };
+    for i in 1..=3 {
+        picture(i);
+        git(&repo, &["add", "--", name]);
+        git(&repo, &["commit", "-qm", "test picture"]);
+    }
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("initial image commit", settled);
+    let oids: Vec<_> = h
+        .workspace
+        .commits
+        .iter()
+        .take(3)
+        .map(|c| c.oid.clone())
+        .collect();
+    let load = |h: &mut Harness, count: usize| {
+        h.workspace.dispatch(Action::SelectCommits {
+            oids: oids[..count].to_vec(),
+            primary: Some(oids[0].clone()),
+            anchor: None,
+        });
+        h.wait("read range", |w| !w.changes_loading);
+        h.workspace.dispatch(Action::SelectFile(name.into()));
+        assert!(h.workspace.diff.is_none() && !h.workspace.diff_loading);
+        let request = h.workspace.image_diff.clone().unwrap();
+        h.workspace.dispatch(Action::CloseDiff);
+        assert!(h.workspace.image_diff.is_none());
+        request
+    };
+    let single = load(&mut h, 1);
+    assert_eq!(single.before.unwrap().load(&repo).unwrap().width, 2);
+    assert_eq!(single.after.unwrap().load(&repo).unwrap().width, 3);
+    let pair = load(&mut h, 2);
+    assert_eq!(pair.before.unwrap().load(&repo).unwrap().width, 1);
+    assert_eq!(pair.after.unwrap().load(&repo).unwrap().width, 3);
+    assert!(load(&mut h, 3).before.is_none());
+    picture(4);
+    git(&repo, &["add", "--", name]);
+    picture(5);
+    let snapshot = staging::changes(h.workspace.active_target().unwrap()).unwrap();
+    let staged = staging::diff(&snapshot, DiffSide::Staged, &snapshot.staged[0]).unwrap();
+    let unstaged = staging::diff(&snapshot, DiffSide::Unstaged, &snapshot.unstaged[0]).unwrap();
+    for (d, b, a) in [(&staged, 3, 4), (&unstaged, 4, 5)] {
+        let request = Request::working(d, 1).unwrap();
+        assert_eq!(request.before.unwrap().load(&repo).unwrap().width, b);
+        assert_eq!(request.after.unwrap().load(&repo).unwrap().width, a);
+    }
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn project_images_are_read_only_and_refresh_does_not_reuse_a_closed_tab() {
+    use githalo::project_files::ProjectFileContent;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "viewer", "local");
+    let path = PathBuf::from("src/snapshot.PNG");
+    let pointer = "version https://git-lfs.github.com/spec/v1\n";
+    fs::write(repo.join(&path), pointer).unwrap();
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("open project", settled);
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.workspace.dispatch(Action::OpenProjectFile(path.clone()));
+    let image_revision = |w: &Workspace| {
+        let file = &w.open_project_files[0];
+        assert_eq!(w.active_project_file.as_deref(), Some(path.as_path()));
+        assert!(!file.loading && file.error.is_none());
+        assert_eq!(file.content, Some(ProjectFileContent::Image));
+        file.revision
+    };
+    let first = image_revision(&h.workspace);
+    h.workspace.dispatch(Action::SaveProjectFile {
+        path: path.clone(),
+        content: "should not write".into(),
+    });
+    h.workspace.dispatch(Action::OpenProjectFile(path.clone()));
+    assert_eq!(image_revision(&h.workspace), first);
+    h.workspace
+        .dispatch(Action::ReloadProjectFile(path.clone()));
+    let fresh = image_revision(&h.workspace);
+    assert!(fresh > first);
+    h.workspace.dispatch(Action::CloseProjectFile(path.clone()));
+    h.workspace.dispatch(Action::OpenProjectFile(path.clone()));
+    assert!(image_revision(&h.workspace) > fresh);
+    let text = path.with_extension("txt");
+    h.workspace.dispatch(Action::RenameProjectEntry {
+        from: path.clone(),
+        to: text.clone(),
+    });
+    h.wait("image renamed to a text file",|w| w.active_project_file.as_ref()==Some(&text)
+        && matches!(&w.open_project_files[0].content,Some(ProjectFileContent::Text{ content,..}) if content==pointer));
+    h.workspace.dispatch(Action::RenameProjectEntry {
+        from: text,
+        to: path.clone(),
+    });
+    h.wait("restore image preview", |w| {
+        w.active_project_file.as_ref() == Some(&path)
+    });
+    assert!(image_revision(&h.workspace) > fresh);
+    assert_eq!(fs::read_to_string(repo.join(&path)).unwrap(), pointer);
+}
+
+#[test]
+fn cross_history_merges_requests_by_registration_and_previews_without_writes() {
+    use githalo::cross_history::{Query, Results, files, patch};
+    use githalo::worktree::WorktreeTarget;
+    use std::sync::atomic::AtomicBool;
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "one", "local");
+    let b = clone_worktree(&root, Path::new(BUNDLE), "two", "upstream");
+    let target = |i, root| WorktreeTarget {
+        id: WorktreeId::new(i).unwrap(),
+        root,
+        path_revision: 1,
+    };
+    let targets = vec![
+        target(1, a.clone()),
+        target(2, b.clone()),
+        target(1, a.clone()),
+        target(3, root.join("does-not-exist")),
+    ];
+    let cancel = AtomicBool::new(false);
+    let query = |word: &str| Query::parse("2000-01-01", "2099-12-31", word).unwrap();
+    let result = Results::default().search(targets.clone(), query(""), 100, &cancel);
+    assert_eq!(result.failures.len(), 1, "{:?}", result.failures);
+    assert!(
+        result
+            .hits
+            .windows(2)
+            .all(|w| w[0].timestamp >= w[1].timestamp)
+    );
+    assert_eq!(result.hits.iter().filter(|h| h.oid == LOCAL).count(), 1);
+    let item = result.hits.iter().find(|h| h.oid == LOCAL).unwrap();
+    let day = &item.time[..10];
+    let q = Query::parse(day, day, &LOCAL[..12]).unwrap();
+    let hits = Results::default().search(targets.clone(), q, 10, &cancel);
+    assert_eq!(hits.hits.len(), 1);
+    assert_eq!(hits.hits[0].oid, LOCAL);
+    let list = files(item, &cancel).unwrap();
+    assert!(!list.is_empty());
+    let lines = patch(item, &list[0], &cancel).unwrap();
+    assert!(lines.iter().any(|s| s.starts_with("diff --git")));
+    let words = Results::default().search(targets.clone(), query("FEAT: FFMPEG"), 50, &cancel);
+    assert_eq!(words.hits.len(), 1);
+    assert_eq!(words.hits[0].oid, UPSTREAM);
+    let limited = Results::default().search(targets.clone(), query(""), 1, &cancel);
+    assert!(limited.limited);
+    assert_eq!(limited.hits.len(), 1);
+    let none = Results::default().search(targets.clone(), query("unmatched xyz"), 20, &cancel);
+    assert!(none.hits.is_empty());
+    assert!(Query::parse("2026-01-02", "2026-01-01", "").is_err());
+    assert!(Query::parse("2026-01-01", "2026-01-02", &"a".repeat(513)).is_err());
+    assert!(
+        Results::default()
+            .search(targets, query(""), 100, &AtomicBool::new(true))
+            .hits
+            .is_empty()
+    );
+    assert!(git(&a, &["status", "--porcelain"]).is_empty());
+    assert!(git(&b, &["status", "--porcelain"]).is_empty());
+}
+
+#[test]
+fn tab_restore_preserves_view_but_never_grants_a_write_from_cached_rows() {
+    use githalo::{staging::DiffSide, workspace::DailyAction};
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "one", "local");
+    let b = clone_worktree(&root, Path::new(BUNDLE), "two", "upstream");
+    let db = root.join("workspace.sqlite3");
+    let mut registry = Registry::open(&db).unwrap();
+    let one = registry.register(&a, None).unwrap();
+    let two = registry.register(&b, None).unwrap();
+    drop(registry);
+    fs::write(a.join(MAIN_FILE), "first edit\n").unwrap();
+    let mut h = Harness::open(&db);
+    h.workspace.dispatch(Action::ShowPanel(Panel::Commit));
+    h.wait("commit files", settled);
+    let a_target = h.workspace.repo(one).unwrap().target.clone();
+    let b_target = h.workspace.repo(two).unwrap().target.clone();
+    let snapshot = h.workspace.daily.changes.clone().unwrap();
+    h.workspace.dispatch(Action::Daily(DailyAction::OpenChange {
+        snapshot: snapshot.clone(),
+        side: DiffSide::Unstaged,
+        path: MAIN_FILE.into(),
+    }));
+    h.wait("first diff", settled);
+    assert!(h.workspace.daily.diff.is_some());
+    h.workspace
+        .activate_tab(Some(&b_target), Panel::Repositories, None, None, 200);
+    assert!(h.workspace.daily.display_changes().is_none());
+    fs::write(a.join(MAIN_FILE), "second edit\n").unwrap();
+    h.workspace.activate_tab(
+        Some(&a_target),
+        Panel::Commit,
+        Some("HEAD".into()),
+        None,
+        200,
+    );
+    assert!(h.workspace.daily.awaiting_validation());
+    assert!(
+        h.workspace
+            .daily
+            .display_diff()
+            .unwrap()
+            .text
+            .contains("first edit")
+    );
+    assert!(h.workspace.daily.diff.is_none());
+    assert!(h.workspace.daily.changes.is_none());
+    h.workspace.dispatch(Action::Daily(DailyAction::BatchStage {
+        snapshot,
+        paths: vec![MAIN_FILE.into()],
+    }));
+    assert!(!h.workspace.writing(one));
+    h.wait("revalidate commit preview", settled);
+    assert!(
+        h.workspace
+            .daily
+            .diff
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("second edit")
+    );
+    assert!(git(&a, &["diff", "--cached", "--name-only"]).is_empty());
+    let mut stale = a_target.clone();
+    stale.path_revision += 1;
+    assert!(
+        !h.workspace
+            .activate_tab(Some(&stale), Panel::Repositories, None, None, 200)
+    );
+    h.workspace.activate_tab(
+        Some(&b_target),
+        Panel::Repositories,
+        Some(UPSTREAM.into()),
+        Some(UPSTREAM.into()),
+        200,
+    );
+    h.wait("locate on other repo", settled);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(UPSTREAM));
+    h.workspace
+        .activate_tab(None, Panel::Repositories, None, None, 200);
+    assert!(h.workspace.selected.is_none() && h.workspace.commits.is_empty());
+    h.workspace.dispatch(Action::Reload);
+    h.wait("all tabs closed", settled);
+    assert_eq!(h.workspace.selected, None);
+}
+
+#[test]
+fn cross_history_searches_bodies_and_retries_only_failed_worktrees() {
+    use githalo::cross_history::{Query, Results};
+    use githalo::worktree::WorktreeTarget;
+    use std::sync::atomic::AtomicBool;
+
+    let directory = tempdir().unwrap();
+    let dir = directory.path().canonicalize().unwrap();
+    let a = clone_worktree(&dir, Path::new(BUNDLE), "a", "local");
+    let b = dir.join("b");
+    let source = WorktreeTarget {
+        id: WorktreeId::new(1).unwrap(),
+        root: a.clone(),
+        path_revision: 1,
+    };
+    let failed = WorktreeTarget {
+        id: WorktreeId::new(2).unwrap(),
+        root: b.clone(),
+        path_revision: 1,
+    };
+    // Only in the test's disposable clone. The search word appears in the body, never the title.
+    successful_git(git_command(&a).args([
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "Only a title",
+        "-m",
+        "Sample text: invoice.refund[7]",
+    ]));
+    let q = Query::parse("2000-01-01", "2099-12-31", "invoice.refund[7]").unwrap();
+    let stop = AtomicBool::new(false);
+    let first = Results::default().search(vec![source, failed.clone()], q.clone(), 100, &stop);
+    assert_eq!(first.hits.len(), 1);
+    assert_eq!(first.hits[0].subject, "Only a title");
+    assert!(first.hits[0].body.contains("invoice.refund[7]"));
+    assert!(first.failures.contains_key(&failed.id));
+    fs::create_dir(&b).unwrap();
+    git(&b, &["init", "--quiet"]);
+    let second = first.search(vec![failed], q, 100, &stop);
+    assert!(second.failures.is_empty(), "{:?}", second.failures);
+    assert_eq!(second.hits.len(), 1);
+}
+
+#[test]
+fn tab_indicators_stay_stable_through_each_update_without_restoring_action_snapshots() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let db = root.join("board.sqlite3");
+    let mut registry = Registry::open(&db).unwrap();
+    let [one, two] = ["one", "two"].map(|name| {
+        let path = clone_worktree(&root, Path::new(BUNDLE), name, "local");
+        let id = registry.register(&path, None).unwrap();
+        git(&path, &["config", "user.name", "Test"]);
+        git(&path, &["config", "user.email", "test@example.invalid"]);
+        fs::write(path.join(MAIN_FILE), "stored\n").unwrap();
+        git(&path, &["stash", "push", "-m", "stored"]);
+        fs::write(path.join(MAIN_FILE), "shelved\n").unwrap();
+        githalo::shelf::shelve_files(
+            &githalo::worktree::WorktreeTarget {
+                id,
+                root: path.clone(),
+                path_revision: 1,
+            },
+            "saved",
+            &[MAIN_FILE.into()],
+            false,
+        )
+        .unwrap();
+        fs::write(path.join(MAIN_FILE), "pending\n").unwrap();
+        id
+    });
+    let clean = registry
+        .register(
+            &clone_worktree(&root, Path::new(BUNDLE), "clean", "local"),
+            None,
+        )
+        .unwrap();
+    drop(registry);
+    let mut h = Harness::open(&db);
+    let [a, b, c] = [one, two, clean].map(|id| h.workspace.repo(id).unwrap().target.clone());
+    let visit = |w: &mut Workspace, target, panel| {
+        assert!(w.activate_tab(Some(target), panel, Some("HEAD".into()), None, 200));
+    };
+    let ready = |w: &Workspace| settled(w) && !w.repo_ops.worktrees_loading;
+    visit(&mut h.workspace, &a, Panel::Repositories);
+    h.wait("first tab", ready);
+    let expected = h.workspace.tab_indicators();
+    assert_eq!(expected.changes.unwrap().files, 1);
+    assert_eq!(expected.staged_and_unstaged, Some((0, 1)));
+    assert_eq!(expected.stash, Some(1));
+    assert_eq!(expected.shelf, Some(1));
+    assert_eq!(expected.worktree_total, Some(1));
+
+    visit(&mut h.workspace, &b, Panel::Repositories);
+    assert_eq!(
+        h.workspace.tab_indicators().stash,
+        None,
+        "cold tab must not borrow another tab's stash"
+    );
+    h.wait("second tab", ready);
+    assert_eq!(h.workspace.tab_indicators(), expected);
+    visit(&mut h.workspace, &c, Panel::Repositories);
+    h.wait("clean tab", ready);
+    let zero = h.workspace.tab_indicators();
+    assert_eq!(zero.changes.unwrap().files, 0);
+    assert_eq!((zero.stash, zero.shelf), (Some(0), Some(0)));
+
+    for panel in [
+        Panel::Repositories,
+        Panel::Stash,
+        Panel::Worktrees,
+        Panel::Commit,
+    ] {
+        for (target, counts) in [(&b, expected), (&c, zero), (&b, expected), (&a, expected)] {
+            visit(&mut h.workspace, target, panel);
+            assert_eq!(h.workspace.tab_indicators(), counts);
+            assert!(h.workspace.daily.changes.is_none());
+            assert!(
+                h.workspace.stashes.snapshot.is_none() && h.workspace.shelves.snapshot.is_none()
+            );
+            assert!(h.workspace.cherry_pick.loading && h.workspace.repo_ops.loading);
+        }
+        let deadline = Instant::now() + WAIT;
+        while !ready(&h.workspace) {
+            let event = h.receive("revalidate current tab", deadline);
+            h.workspace.apply_to_view(event);
+            assert_eq!(h.workspace.tab_indicators(), expected);
+        }
+        assert!(!h.workspace.cherry_pick.state_failed && !h.workspace.repo_ops.state_failed);
+    }
+
+    // A genuine change must replace the hints as soon as the fresh reads finish.
+    visit(&mut h.workspace, &c, Panel::Repositories);
+    git(&a.root, &["restore", "--", MAIN_FILE]);
+    git(&a.root, &["stash", "drop"]);
+    visit(&mut h.workspace, &a, Panel::Repositories);
+    h.wait("real change to zero", ready);
+    let updated = h.workspace.tab_indicators();
+    assert_eq!(updated.changes.unwrap().files, 0);
+    assert_eq!((updated.stash, updated.shelf), (Some(0), Some(1)));
+    assert!(
+        h.workspace
+            .activate_tab(None, Panel::Repositories, None, None, 200)
+    );
+    assert_eq!(h.workspace.tab_indicators(), Default::default());
+}

@@ -2711,8 +2711,24 @@ impl DesktopView {
                     .p(px(5.))
                     .child(left_content);
 
-                let right_content: AnyElement = if state.compare_diff_loading && data.diff.is_none()
-                {
+                let images = data.selected_file.as_ref().and_then(|file| {
+                    use githalo::image_diff::{Request, Version};
+                    let (after, generation) = if data.to_working_tree {
+                        (Version::Worktree, state.comparison_request())
+                    } else {
+                        (Version::Commit(data.to_oid.clone()), 0)
+                    };
+                    Request::between(
+                        &data.target,
+                        file,
+                        Some(Version::Commit(data.from_oid.clone())),
+                        after,
+                        generation,
+                    )
+                });
+                let right_content: AnyElement = if let Some(request) = &images {
+                    self.image_preview(request, true, cx)
+                } else if state.compare_diff_loading && data.diff.is_none() {
                     div()
                         .p(px(4.))
                         .text_color(rgb(theme().subtle))
@@ -2795,6 +2811,7 @@ impl DesktopView {
                 let right = div()
                     .flex_1()
                     .min_w_0()
+                    .when(images.is_some(), |d| d.flex().flex_col())
                     .h(body_h)
                     .rounded(px(6.))
                     .bg(rgb(theme().panel))
@@ -6810,6 +6827,9 @@ impl DesktopView {
                                 false,
                                 cx.listener(|view, _, _, cx| {
                                     view.show_branches_drawer = !view.show_branches_drawer;
+                                    if view.show_branches_drawer {
+                                        view.show_branches_panel = false;
+                                    }
                                     if view.show_branches_drawer
                                         && view.active_branch_snapshot().is_none()
                                         && !view.workspace.daily.branches_loading
@@ -6834,6 +6854,19 @@ impl DesktopView {
                             true,
                             cx.listener(|view, _, _, cx| {
                                 view.toggle_branches_panel(cx);
+                            }),
+                        ))
+                        .child(settings_toggle_row(
+                            "settings-reduce-motion",
+                            tr!(NAV_NO_MOTION),
+                            tr!(NAV_MOTION_DESC),
+                            None,
+                            self.repo_tabs.reduce_motion,
+                            true,
+                            cx.listener(|v, _, _, cx| {
+                                v.repo_tabs.reduce_motion = !v.repo_tabs.reduce_motion;
+                                v.save_preferences();
+                                cx.notify();
                             }),
                         ))
                         .child(settings_choice_row(

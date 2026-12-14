@@ -1168,7 +1168,7 @@ pub(crate) fn changed_files_from(cmd: &mut Command) -> Result<Vec<ChangedFile>, 
     parse_name_status_z(&data)
 }
 
-fn parse_name_status_z(data: &[u8]) -> Result<Vec<ChangedFile>, String> {
+pub(crate) fn parse_name_status_z(data: &[u8]) -> Result<Vec<ChangedFile>, String> {
     if data.is_empty() {
         return Ok(Vec::new());
     }
@@ -1718,7 +1718,7 @@ pub fn changed_files_for_commits_with_parents(
     Ok(bundle)
 }
 
-fn git_path_spec_arg(oid: &str, path: &Path) -> Result<OsString, String> {
+pub(crate) fn git_path_spec_arg(oid: &str, path: &Path) -> Result<OsString, String> {
     verify_worktree_path(path)?;
     let mut spec = OsString::from(oid);
     spec.push(":");
@@ -1819,7 +1819,11 @@ pub fn file_content_at_revision(
     })
 }
 
-fn read_blob_bounded(root: &Path, spec: &OsString, max_bytes: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn read_blob_bounded(
+    root: &Path,
+    spec: &OsString,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut cmd = read_command(root);
     cmd.args(["cat-file", "blob"])
         .arg(spec)

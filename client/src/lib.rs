@@ -4,12 +4,15 @@ pub mod branch_ops;
 pub mod cherry_pick;
 pub mod code_style;
 pub mod conflict_ops;
+pub mod cross_history;
 pub mod diff_apply;
 pub mod git;
 pub mod git_env;
 pub mod history;
 pub mod history_ops;
 pub mod i18n;
+#[cfg(feature = "desktop")]
+pub mod image_diff;
 pub mod markdown;
 pub mod merge_ops;
 pub mod nested;

@@ -152,7 +152,11 @@ impl PatchCache {
 
 #[derive(Default)]
 pub(super) struct BrowseCache {
-    pages: Recent<WorktreeTarget, Page, 8>,
+    pub indicators: super::indicators::IndicatorCache,
+    pages: Recent<(WorktreeTarget, Option<String>), Page, 8>,
+    pub wanted: Option<String>,
+    pub explicit_empty: bool,
+    pub working: Recent<WorktreeTarget, super::daily::WorkingDisplay, 6>,
     details: Recent<DetailKey, Details, 64>,
     refs: Recent<(WorktreeTarget, String), Arc<Vec<CommitRef>>, 64>,
     pub patches: PatchCache,
@@ -162,11 +166,12 @@ pub(super) struct BrowseCache {
 }
 
 impl BrowseCache {
-    pub fn page(&mut self, target: &WorktreeTarget) -> Option<Page> {
-        self.pages.get(target).cloned()
+    pub fn page(&mut self, target: &WorktreeTarget, filter: &Option<String>) -> Option<Page> {
+        self.pages.get(&(target.clone(), filter.clone())).cloned()
     }
 
-    pub fn store_page(&mut self, target: WorktreeTarget, page: &Page) {
+    pub fn store_page(&mut self, target: WorktreeTarget, filter: Option<String>, page: &Page) {
+        let target = (target, filter);
         self.pages.take(&target);
         if page.cacheable {
             self.pages.put(target, page.clone());
@@ -179,8 +184,11 @@ impl BrowseCache {
         commits: &Arc<Vec<Commit>>,
         oid: Option<&String>,
     ) {
-        if let Some(page) = self.pages.get(target)
-            && Arc::ptr_eq(&page.commits, commits)
+        if let Some((_, page)) = self
+            .pages
+            .0
+            .iter_mut()
+            .find(|((t, _), p)| t == target && Arc::ptr_eq(&p.commits, commits))
         {
             page.selected = oid.cloned();
         }
@@ -216,8 +224,10 @@ impl BrowseCache {
                 .binary_search_by_key(&t.id, |r| r.target.id)
                 .is_ok_and(|i| repos[i].target.path_revision == t.path_revision)
         };
+        self.indicators.recent.0.retain(|(target, _)| valid(target));
+        self.working.0.retain(|(target, _)| valid(target));
         self.patches.0.0.retain(|(k, _)| valid(&k.target));
-        self.pages.0.retain(|(t, _)| valid(t));
+        self.pages.0.retain(|((t, _), _)| valid(t));
         self.details.0.retain(|(k, _)| valid(&k.target));
         self.refs.0.retain(|((t, _), _)| valid(t));
     }
