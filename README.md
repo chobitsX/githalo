@@ -39,7 +39,7 @@
   <img src="docs/screenshots/en-dashboard.png" alt="GitHalo dark theme workspace: multi-repo grouped sync board, nested sub-repos, italic preview and retained tabs, and antialiased commit graph" width="100%" />
 </p>
 
-| **6.6 MiB** | **~52 ms** | **7.1 ms** | **~100×** | **100%** |
+| **~12.9 MiB** | **~52 ms** | **7.1 ms** | **~100×** | **100%** |
 | :---: | :---: | :---: | :---: | :---: |
 | Native macOS DMG<br /><sub>No Electron · No JVM</sub> | 17,500+ line diff<br /><sub>Instant open · Async highlight</sub> | 100-tab warm switch<br /><sub>First readable history frame</sub> | 30+ commit net diff<br /><sub>Batched CLI in ~15 ms</sub> | Native Git CLI<br /><sub>SSH · GPG · Hooks ready</sub> |
 
@@ -222,7 +222,7 @@ When returning to a visited repository, GitHalo restores that worktree's history
 
 ### Rendering, Large-Diff & Data-Layer Benchmarks (macOS Apple Silicon)
 
-- **Compact Installer & Native Binary**: **6.6 MiB** compressed `.dmg` installer (**15 MiB** self-contained Mach-O arm64 executable) — no Electron bundle, no JVM runtime.
+- **Compact Native Installers**: **~12.9 MiB** signed & notarized Apple Silicon `.dmg` (**~10.5 MiB** Windows x64 installer, **~14.9 MiB** Ubuntu amd64 `.deb` as of v0.10.2) — no Electron bundle, no JVM runtime.
 - **Instant Large Multi-Hunk Diff (Zero Main-Thread Freeze)**: Opens a real-world **17,500+ line / 30-hunk** heavily modified JavaScript file **instantly** (viewport-virtualized code + word-level diff on frame 1) and finishes full background `syntect` syntax highlighting in **~52 ms** — backed by separate left/right parse streams, per-hunk state resets, and parser circuit breakers for minified files.
 - **Multi-Commit Aggregated Diff (~100× Faster Batching)**: Selecting **30+ cross-branch commits** aggregates all changed files and diffs via single-process `git log --stdin` + `git diff-tree --stdin` pipelines in **~15 ms** (down from ~1.6 s across 90+ per-commit subprocesses).
 - **Antialiased Commit Graph Curves (~11× Faster Rendering)**: Device-pixel-aligned dual-cubic Bezier branch junctions are rasterized off the UI thread and cached — cutting median CPU paint time across common lane spans from **318.6 µs to 28.0 µs**.
