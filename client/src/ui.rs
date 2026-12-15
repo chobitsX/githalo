@@ -451,6 +451,32 @@ pub struct DesktopView {
     last_handled_conflict_seq: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowCloseAction {
+    ExitFullscreenDiff,
+    ConfirmUnsaved,
+    QuitApp,
+    CloseWindow,
+}
+
+fn window_close_action(
+    approved: bool,
+    fullscreen_diff: bool,
+    has_dirty_editors: impl FnOnce() -> bool,
+) -> WindowCloseAction {
+    if !approved && fullscreen_diff {
+        WindowCloseAction::ExitFullscreenDiff
+    } else if !approved && has_dirty_editors() {
+        WindowCloseAction::ConfirmUnsaved
+    } else if cfg!(target_os = "macos") {
+        // Closing the last GPUI window first can invalidate AppKit's Touch Bar
+        // observations. Quit while the main view is still attached (#23).
+        WindowCloseAction::QuitApp
+    } else {
+        WindowCloseAction::CloseWindow
+    }
+}
+
 fn should_reload_on_window_activation(
     now: Instant,
     last_reload: Option<Instant>,
@@ -1665,20 +1691,26 @@ impl DesktopView {
     }
 
     fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if !self.allow_window_close && self.fullscreen_diff.is_some() {
-            self.exit_fullscreen_diff(window, cx);
-            return false;
+        match window_close_action(
+            self.allow_window_close,
+            self.fullscreen_diff.is_some(),
+            || self.file_viewer_ui.has_dirty_editors(cx),
+        ) {
+            WindowCloseAction::ExitFullscreenDiff => self.exit_fullscreen_diff(window, cx),
+            WindowCloseAction::ConfirmUnsaved => {
+                self.open_confirmation(
+                    Dialog::UnsavedChanges(PendingDirtyAction::CloseWindow),
+                    window,
+                    cx,
+                );
+            }
+            WindowCloseAction::QuitApp => self.quit_app(cx),
+            WindowCloseAction::CloseWindow => {
+                self.destroy_popup_menu(cx);
+                return true;
+            }
         }
-        if !self.allow_window_close && self.file_viewer_ui.has_dirty_editors(cx) {
-            self.open_confirmation(
-                Dialog::UnsavedChanges(PendingDirtyAction::CloseWindow),
-                window,
-                cx,
-            );
-            return false;
-        }
-        self.destroy_popup_menu(cx);
-        true
+        false
     }
 
     fn titlebar_shell(&self, _cx: &mut Context<Self>) -> Div {
@@ -2413,7 +2445,13 @@ impl DesktopView {
             );
             return;
         }
+        self.quit_app(cx);
+    }
+
+    fn quit_app(&mut self, cx: &mut Context<Self>) {
         self.allow_window_close = true;
+        // On macOS let app termination dispose of the cached panel as well.
+        #[cfg(not(target_os = "macos"))]
         self.destroy_popup_menu(cx);
         cx.quit();
     }
@@ -2463,14 +2501,11 @@ impl DesktopView {
             }
             PendingDirtyAction::CloseWindow => {
                 self.allow_window_close = true;
-                self.destroy_popup_menu(cx);
-                window.remove_window();
+                if self.should_close_window(window, cx) {
+                    window.remove_window();
+                }
             }
-            PendingDirtyAction::QuitApp => {
-                self.allow_window_close = true;
-                self.destroy_popup_menu(cx);
-                cx.quit();
-            }
+            PendingDirtyAction::QuitApp => self.quit_app(cx),
             PendingDirtyAction::RestartUpdate => {
                 self.allow_window_close = true;
                 self.destroy_popup_menu(cx);
@@ -3911,7 +3946,35 @@ fn format_remote_action_tip(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{format_sync_badge_count, should_reload_on_window_activation};
+    use super::{
+        WindowCloseAction, format_sync_badge_count, should_reload_on_window_activation,
+        window_close_action,
+    };
+
+    #[test]
+    fn close_exits_fullscreen_diff_before_asking_about_edits() {
+        assert_eq!(
+            window_close_action(false, true, || panic!("must leave the diff first")),
+            WindowCloseAction::ExitFullscreenDiff,
+        );
+        assert_eq!(
+            window_close_action(false, false, || true),
+            WindowCloseAction::ConfirmUnsaved,
+        );
+    }
+
+    #[test]
+    fn clean_and_confirmed_closes_use_the_same_platform_exit_path() {
+        #[cfg(target_os = "macos")]
+        let expected = WindowCloseAction::QuitApp;
+        #[cfg(not(target_os = "macos"))]
+        let expected = WindowCloseAction::CloseWindow;
+        assert_eq!(window_close_action(false, false, || false), expected);
+        assert_eq!(
+            window_close_action(true, false, || panic!("already confirmed")),
+            expected,
+        );
+    }
 
     #[test]
     fn sync_badge_hides_zero_and_caps_large_counts() {
