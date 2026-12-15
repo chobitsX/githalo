@@ -386,6 +386,7 @@ cargo test --locked
 - **[Zed Industries / GPUI](https://github.com/zed-industries/zed)**：提供高性能 Rust GPU 桌面渲染框架（`Apache-2.0`）。
 - **[Rebased](https://github.com/DetachHead/rebased)**（`1.1.24`）：作为 Git 交互与工作流的参考基线，启发了 GitHalo 的 Rust 独立实现。
 - **[Scap](https://github.com/zed-industries/scap)**：离线测试夹具所用的公开 Git 历史来源（`MIT`）。
+- **[LINUX DO](https://linux.do)**：热心的中文开源与开发者社区，感谢社区与佬友的交流与反馈。
 
 完整第三方许可与归属声明见 [NOTICE](NOTICE)。
 

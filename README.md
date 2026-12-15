@@ -386,6 +386,7 @@ cargo test --locked
 - **[Zed Industries / GPUI](https://github.com/zed-industries/zed)** for the high-performance Rust GPU UI framework (`Apache-2.0`).
 - **[Rebased](https://github.com/DetachHead/rebased)** (`1.1.24`) as the workflow and interaction baseline that inspired GitHalo's clean-room Rust implementation.
 - **[Scap](https://github.com/zed-industries/scap)** for the public Git history used in the offline test fixture (`MIT`).
+- **[LINUX DO](https://linux.do)** — an open-source and developer community where GitHalo is shared and discussed.
 
 See [NOTICE](NOTICE) for full third-party attribution details.
 
