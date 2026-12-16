@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $file = Get-Item -LiteralPath $Path
 $info = $file.VersionInfo
-if ($info.ProductName.Trim() -cne 'GitHalo' -or $info.ProductVersion.Trim() -cne $Version) {
+if ($info.ProductName -cne 'GitHalo' -or $info.ProductVersion -cne $Version) {
     throw 'Product name or version mismatch'
 }
 
