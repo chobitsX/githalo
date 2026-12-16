@@ -4,6 +4,11 @@ name: Windows SignPath test
 on:
   push:
     branches: [codex/signpath-windows-test]
+    paths:
+      - client/**
+      - .github/workflows/windows-signpath-test.yml
+      - LICENSE
+      - NOTICE
 
 permissions:
   contents: read
