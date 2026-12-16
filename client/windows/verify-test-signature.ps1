@@ -63,6 +63,23 @@ $win = Get-AuthenticodeSignature -LiteralPath $file.FullName
 if ($win.SignerCertificate.Thumbprint -ne $signer.Thumbprint -or !$win.TimeStamperCertificate) {
     throw 'Windows could not identify the expected signer and timestamp'
 }
+$stamps = @($cms.SignerInfos[0].UnsignedAttributes | Where-Object {
+    $_.Oid.Value -in '1.3.6.1.4.1.311.3.3.1', '1.2.840.113549.1.9.16.2.14'
+})
+if ($stamps.Count -ne 1) { throw 'Expected one RFC 3161 timestamp' }
+$stamp = $null
+$tsa = $null
+$used = 0
+[ReadOnlyMemory[byte]]$raw = $stamps[0].Values[0].RawData
+if (![Security.Cryptography.Pkcs.Rfc3161TimestampToken]::TryDecode($raw, [ref]$stamp, [ref]$used) -or
+    $used -ne $raw.Length -or !$stamp.VerifySignatureForSignerInfo($cms.SignerInfos[0], [ref]$tsa, $null) -or
+    $tsa.Thumbprint -ne $win.TimeStamperCertificate.Thumbprint) {
+    throw 'Timestamp does not authenticate this signature'
+}
+$time = $stamp.TokenInfo.Timestamp.UtcDateTime
+if ($time -lt $signer.NotBefore.ToUniversalTime() -or $time -gt $signer.NotAfter.ToUniversalTime()) {
+    throw 'Timestamp is outside the certificate validity period'
+}
 "Verified $($file.Name) $Version (test certificate only), Windows trust: $($win.Status)"
-"Timestamp authority: $($win.TimeStamperCertificate.Subject)"
+"RFC 3161 timestamp: $($time.ToString('o')) from $($tsa.Subject)"
 "SHA-256: $((Get-FileHash $file.FullName).Hash)"
