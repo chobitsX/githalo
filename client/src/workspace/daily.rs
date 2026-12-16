@@ -150,7 +150,7 @@ pub struct DailyState {
     pub review: Option<DailyReview>,
     pub error: Option<String>,
     pub notice: Option<String>,
-    changes_request: u64,
+    pub(super) changes_request: u64,
     diff_request: u64,
     branch_request: u64,
     branch_stamp: Option<super::refresh::RefStamp>,

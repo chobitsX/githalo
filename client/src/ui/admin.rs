@@ -6857,6 +6857,18 @@ impl DesktopView {
                             }),
                         ))
                         .child(settings_toggle_row(
+                            "settings-prioritize-changed-children",
+                            tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN),
+                            tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN_DESC),
+                            None,
+                            self.prioritize_changed_children,
+                            true,
+                            cx.listener(|v, _, _, cx| {
+                                v.prioritize_changed_children = !v.prioritize_changed_children;
+                                v.sidebar_order_changed(cx);
+                            }),
+                        ))
+                        .child(settings_toggle_row(
                             "settings-reduce-motion",
                             tr!(NAV_NO_MOTION),
                             tr!(NAV_MOTION_DESC),

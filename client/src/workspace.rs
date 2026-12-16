@@ -1523,6 +1523,31 @@ impl Workspace {
         }
     }
 
+    /// Which worktree can have new board status after this update? A clean
+    /// result may complete a refresh without changing any visible counters.
+    pub fn status_update_target(&self, update: &Update) -> Option<WorktreeId> {
+        let target = match &update.0 {
+            Event::Status { snapshot, .. } => &snapshot.worktree,
+            Event::StatusUnchanged { target }
+            | Event::DirtyCount {
+                target,
+                result: Ok(_),
+            } => target,
+            Event::Daily(event) => match event.as_ref() {
+                daily::DailyEvent::Changes(tag, Ok((snapshot, _)))
+                    if *tag == self.daily.changes_request =>
+                {
+                    &snapshot.worktree
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        self.repo(target.id)
+            .filter(|row| row.target == *target)
+            .map(|_| target.id)
+    }
+
     /// Cache-only results must not trigger a full desktop view sync or repaint.
     pub fn apply_to_view(&mut self, update: Update) -> bool {
         let visible = match &update.0 {

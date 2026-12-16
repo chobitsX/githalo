@@ -1631,6 +1631,19 @@ impl DesktopView {
                         cx,
                         move |view, _, window, cx| view.open_group_name(Some(id), window, cx),
                     ));
+                    if !self.sidebar_group_order.is_empty() {
+                        items.push(menu_item(
+                            "reset-sidebar-group-order",
+                            tr!(DIALOG_RESET_SIDEBAR_GROUP_ORDER),
+                            None,
+                            cx,
+                            |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.sidebar_group_order.clear();
+                                view.sidebar_order_changed(cx);
+                            },
+                        ));
+                    }
                     items.push(menu_rule());
                     if has_members {
                         items.push(menu_item(

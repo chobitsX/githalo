@@ -317,8 +317,11 @@ pub struct DesktopView {
     repo_filter_mode: sidebar::RepoFilterMode,
     nested_visible_limits: BTreeMap<WorktreeId, usize>,
     nested_limits_version: u64,
+    sidebar_group_order: Vec<i64>,
+    prioritize_changed_children: bool,
     group_repo_order: BTreeMap<i64, Vec<i64>>,
     nested_repo_order: BTreeMap<i64, Vec<i64>>,
+    nested_order_holds: i18n::NestedOrderHolds,
     repo_order_version: u64,
     sidebar_board_cache: sidebar::SidebarBoardCache,
     sidebar_list_state: ListState,
@@ -563,15 +566,17 @@ impl DesktopView {
             while let Ok(first) = updates.recv().await {
                 if view
                     .update(cx, |view, cx| {
+                        let catalog = view.workspace.catalog_version;
+                        let mut order_changed = false;
                         let branches_pending = view.workspace.daily.branches_loading;
-                        let mut visible = view.workspace.apply_to_view(first);
+                        let mut visible = view.apply_sidebar_update(first, &mut order_changed);
                         // Drain already-queued updates in one batch so bursty background status
                         // completions coalesce into a single UI sync + repaint frame.
                         let mut drained = 1usize;
                         while drained < 128 {
                             match updates.try_recv() {
                                 Ok(next) => {
-                                    visible |= view.workspace.apply_to_view(next);
+                                    visible |= view.apply_sidebar_update(next, &mut order_changed);
                                     drained += 1;
                                 }
                                 Err(_) => break,
@@ -586,6 +591,12 @@ impl DesktopView {
                             && let Some(handle) = view.popup_menu
                         {
                             let _ = handle.update(cx, |_, _, cx| cx.notify());
+                        }
+                        if catalog != view.workspace.catalog_version {
+                            order_changed |= view.prune_nested_order_holds();
+                        }
+                        if order_changed {
+                            view.save_preferences();
                         }
                         view.sync_catalog_tabs();
                         view.restore_tab_file();
@@ -683,8 +694,11 @@ impl DesktopView {
             repo_filter_mode: sidebar::RepoFilterMode::All,
             nested_visible_limits: BTreeMap::new(),
             nested_limits_version: 0,
+            sidebar_group_order: prefs.sidebar_group_order,
+            prioritize_changed_children: prefs.prioritize_changed_children,
             group_repo_order: prefs.group_repo_order.clone(),
-            nested_repo_order: prefs.nested_repo_order.clone(),
+            nested_repo_order: prefs.nested_repo_order,
+            nested_order_holds: prefs.nested_order_holds,
             repo_order_version: 0,
             sidebar_board_cache: sidebar::SidebarBoardCache::default(),
             sidebar_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
@@ -923,8 +937,11 @@ impl DesktopView {
                 .map_or(260, |p| f32::from(p).round() as u16),
             branch_pane_height: f32::from(self.branches_drawer_height).round() as u16,
             reduce_motion: self.repo_tabs.reduce_motion,
+            sidebar_group_order: self.sidebar_group_order.clone(),
+            prioritize_changed_children: self.prioritize_changed_children,
             group_repo_order: self.group_repo_order.clone(),
             nested_repo_order: self.nested_repo_order.clone(),
+            nested_order_holds: self.nested_order_holds.clone(),
             git_path: self.git_path.clone(),
             repo_git_paths: self.repo_git_paths.clone(),
             proxy_mode: self.proxy_mode,

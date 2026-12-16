@@ -434,6 +434,10 @@ pub fn normalize_commit_details_bottom_height(raw: u16) -> u16 {
 
 pub const COMMIT_DETAILS_SPLIT_SCALE: u16 = 1_000;
 
+/// Child ID → parent ID → path revision. A manual position takes precedence
+/// until the child is confirmed clean. The saved order itself is independent.
+pub type NestedOrderHolds = BTreeMap<i64, BTreeMap<i64, u64>>;
+
 /// Persisted lightweight desktop preferences stored next to the workspace database.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPreferences {
@@ -508,10 +512,14 @@ pub struct AppPreferences {
     pub branch_pane_width: u16,
     pub branch_pane_height: u16,
     pub reduce_motion: bool,
+    /// Custom sidebar group IDs. Ungrouped has no ID and is always last.
+    pub sidebar_group_order: Vec<i64>,
+    pub prioritize_changed_children: bool,
     /// Custom drag-and-drop repository order per group (`0` = ungrouped, `> 0` = GroupId).
     pub group_repo_order: BTreeMap<i64, Vec<i64>>,
     /// Custom drag-and-drop nested child order per parent worktree ID (pinned ahead of alphabetical).
     pub nested_repo_order: BTreeMap<i64, Vec<i64>>,
+    pub nested_order_holds: NestedOrderHolds,
     /// 全局自定义 Git 可执行文件或安装目录路径（留空则使用系统 `PATH` 中的 `git`）。
     pub git_path: String,
     /// 按项目根路径配置的独立 Git 覆盖映射（`repo_root -> git_path_or_dir`）。
@@ -597,8 +605,11 @@ impl Default for AppPreferences {
             branch_pane_width: 260,
             branch_pane_height: 302,
             reduce_motion: false,
+            sidebar_group_order: Vec::new(),
+            prioritize_changed_children: true,
             group_repo_order: BTreeMap::new(),
             nested_repo_order: BTreeMap::new(),
+            nested_order_holds: BTreeMap::new(),
             git_path: String::new(),
             repo_git_paths: BTreeMap::new(),
             proxy_mode: crate::proxy::GlobalProxyMode::System,
@@ -768,7 +779,30 @@ impl AppPreferences {
                 "branch_pane_height" => {
                     prefs.branch_pane_height = value.parse::<u16>().unwrap_or(302).clamp(140, 460)
                 }
+                // The earlier preview appended a fingerprint and two counters.
+                // Only the registration identity is needed for the current cycle.
+                "nested_order_hold" | "nested_order_stamp" => {
+                    let mut fields = value.split(',');
+                    if let (Some(parent), Some(child), Some(revision)) = (
+                        fields.next().and_then(|s| s.parse::<i64>().ok()),
+                        fields.next().and_then(|s| s.parse::<i64>().ok()),
+                        fields.next().and_then(|s| s.parse::<u64>().ok()),
+                    ) && parent > 0
+                        && child > 0
+                        && revision > 0
+                    {
+                        prefs
+                            .nested_order_holds
+                            .entry(child)
+                            .or_default()
+                            .insert(parent, revision);
+                    }
+                }
                 "reduce_motion" => prefs.reduce_motion = parse_bool(value),
+                "sidebar_group_order" => prefs.sidebar_group_order = parse_id_list(value),
+                "prioritize_changed_children" => {
+                    prefs.prioritize_changed_children = parse_bool(value)
+                }
                 "recent_repos" => {
                     prefs.recent_repos = parse_id_list(value);
                     prefs.recent_repos.truncate(RECENT_REPO_LIMIT);
@@ -958,6 +992,19 @@ impl AppPreferences {
                 .join(",");
             content.push_str(&format!("recent_repos={ids}\n"));
         }
+        content.push_str(&format!(
+            "prioritize_changed_children={}\n",
+            self.prioritize_changed_children
+        ));
+        if !self.sidebar_group_order.is_empty() {
+            let joined = self
+                .sidebar_group_order
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            content.push_str(&format!("sidebar_group_order={joined}\n"));
+        }
         for (&group_key, ids) in &self.group_repo_order {
             if !ids.is_empty() {
                 let joined = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
@@ -968,6 +1015,11 @@ impl AppPreferences {
             if !ids.is_empty() {
                 let joined = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
                 content.push_str(&format!("nested_repo_order_{parent_key}={joined}\n"));
+            }
+        }
+        for (child, parents) in &self.nested_order_holds {
+            for (parent, revision) in parents {
+                content.push_str(&format!("nested_order_hold={parent},{child},{revision}\n"));
             }
         }
         for (repo, git_path) in &self.repo_git_paths {
@@ -1136,6 +1188,8 @@ mod tests {
         let legacy = AppPreferences::load(&path);
         assert!(!legacy.show_commit_details);
         assert!(legacy.commit_refs_expanded);
+        assert!(legacy.prioritize_changed_children);
+        assert!(legacy.sidebar_group_order.is_empty());
 
         let mut favorites = BTreeSet::new();
         favorites.insert("refs/heads/main".to_owned());
@@ -1219,8 +1273,11 @@ mod tests {
             branch_pane_width: 262,
             branch_pane_height: 300,
             reduce_motion: true,
+            sidebar_group_order: vec![5, 1, 8],
+            prioritize_changed_children: false,
             group_repo_order,
             nested_repo_order,
+            nested_order_holds: BTreeMap::from([(101, BTreeMap::from([(42, 1)]))]),
             git_path: "/usr/local/git/bin".to_owned(),
             repo_git_paths,
             proxy_mode: crate::proxy::GlobalProxyMode::Custom,

@@ -1,11 +1,13 @@
 mod group_status;
+mod order;
+
+use order::{Edge, apply_group_repo_order, ordered_groups, sort_nested_children};
 
 use githalo::i18n::is_zh;
 use githalo::tr;
 use githalo::tr_format;
 use group_status::{BadgeKind, Detail, GroupSummary, Inspection};
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -325,67 +327,6 @@ fn scoped_repo_element_key(group: Option<GroupId>, id: WorktreeId, nested: bool)
     ((g ^ r.rotate_left(17)) ^ u64::from(nested)) as usize
 }
 
-/// Applies user custom order to a top-level group's repository list.
-/// Repositories present in `custom_order` appear first in that exact order; remaining
-/// repositories preserve their original relative order.
-fn apply_group_repo_order(members: &mut [WorktreeId], custom_order: Option<&[i64]>) {
-    let Some(order) = custom_order else {
-        return;
-    };
-    if order.is_empty() || members.len() <= 1 {
-        return;
-    }
-    let rank: HashMap<i64, usize> = order
-        .iter()
-        .enumerate()
-        .map(|(idx, &id)| (id, idx))
-        .collect();
-    // Stable sort keeps unranked repositories in their original registration order.
-    members.sort_by_key(|id| rank.get(&id.get()).copied().unwrap_or(usize::MAX));
-}
-
-/// Sorts nested children so actionable repositories (pending push/pull, then blocking errors)
-/// always float to the top ahead of synced repositories, while respecting user custom drag order
-/// both within actionable items and ahead of alphabetical synced repositories.
-/// Uses precomputed `name_lower` to avoid heap allocations during O(N log N) comparisons.
-fn sort_nested_children(children: &mut [&RepoRow], custom_order: Option<&[i64]>) {
-    let rank: HashMap<i64, usize> = custom_order
-        .map(|ids| ids.iter().enumerate().map(|(idx, &id)| (id, idx)).collect())
-        .unwrap_or_default();
-    children.sort_by(|a, b| {
-        let ka = nested_sort_key(a, &rank);
-        let kb = nested_sort_key(b, &rank);
-        ka.cmp(&kb)
-            .then_with(|| a.name_lower.cmp(&b.name_lower))
-            .then_with(|| a.target.id.cmp(&b.target.id))
-    });
-}
-
-fn nested_sort_key(
-    repo: &RepoRow,
-    custom_rank: &HashMap<i64, usize>,
-) -> (u8, u8, usize, std::cmp::Reverse<u64>) {
-    let custom = custom_rank
-        .get(&repo.target.id.get())
-        .copied()
-        .unwrap_or(usize::MAX);
-    let diverged_counts = repo.counts.filter(|c| c.behind > 0 || c.ahead > 0);
-    let dirty_files = repo.local_changes.map_or(0, |c| c.files as u64);
-    if diverged_counts.is_some() || dirty_files > 0 {
-        // 有实时待同步提交或本地未提交改动的子仓统一置顶（Tier 0），同层内尊重用户拖拽常用顺序。
-        let live_rank = u8::from(diverged_counts.is_some() && repo.historical && dirty_files == 0);
-        let commit_delta = diverged_counts.map_or(0, |c| c.ahead.saturating_add(c.behind));
-        let magnitude = commit_delta.saturating_add(dirty_files);
-        (0, live_rank, custom, std::cmp::Reverse(magnitude))
-    } else if repo_has_blocking_issue(repo) {
-        (1, 0, custom, std::cmp::Reverse(0))
-    } else {
-        // Synced & clean repos: user custom-ordered repos appear ahead of alphabetical repos.
-        let custom_tier = u8::from(custom == usize::MAX);
-        (2, custom_tier, custom, std::cmp::Reverse(0))
-    }
-}
-
 /// Picks the visible slice of sorted nested children according to `limit`, ensuring the
 /// currently selected child stays visible even if it falls beyond the initial fold cutoff.
 fn select_visible_nested_children<'a>(
@@ -410,6 +351,12 @@ fn select_visible_nested_children<'a>(
 }
 
 #[derive(Clone)]
+struct DraggedGroup {
+    id: GroupId,
+    name: String,
+}
+
+#[derive(Clone)]
 struct DraggedRepo {
     verified_dir: bool,
     id: WorktreeId,
@@ -429,20 +376,25 @@ fn outbound_repo_drag_payload(path: &Path, verified_dir: bool) -> Option<Externa
     )])))
 }
 
-struct DragRepoBadge(String);
+struct DragRepoBadge(String, gpui::Point<Pixels>);
 
 impl Render for DragRepoBadge {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px(px(10.))
-            .py(px(5.))
-            .rounded(px(6.))
-            .bg(rgb(theme().brand_bg))
-            .border_1()
-            .border_color(rgb(theme().brand))
-            .text_size(px(12.))
-            .text_color(rgb(theme().text))
-            .child(self.0.clone())
+        // GPUI anchors the drag view at the source row's origin. Offset the
+        // label past the pointer so neither the target name nor its edge is hidden.
+        div().pl(self.1.x + px(18.)).pt(self.1.y + px(14.)).child(
+            div()
+                .max_w(px(240.))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(6.))
+                .bg(rgb(theme().brand_bg))
+                .border_1()
+                .border_color(rgb(theme().brand))
+                .text_size(px(12.))
+                .text_color(rgb(theme().text))
+                .child(elide(self.0.clone())),
+        )
     }
 }
 
@@ -662,8 +614,9 @@ impl DesktopView {
                 .is_some_and(|idx| matched_flags[idx])
         };
 
+        let groups = ordered_groups(&self.workspace.groups, &self.sidebar_group_order);
         let visible_group = selected.and_then(|id| {
-            let mut expanded = self.workspace.groups.iter().filter(|group| {
+            let mut expanded = groups.iter().map(|&(_, g)| g).filter(|group| {
                 (filtering
                     || group.expanded
                     || next_key
@@ -685,7 +638,7 @@ impl DesktopView {
         let mut rows = Vec::with_capacity(self.workspace.groups.len() * 4 + 16);
         let mut visible_group_count = 0usize;
 
-        for (group_index, group) in self.workspace.groups.iter().enumerate() {
+        for (group_index, group) in groups {
             if group.id.is_none() && group.members.is_empty() {
                 continue;
             }
@@ -852,27 +805,17 @@ impl DesktopView {
                         .nested_repo_order
                         .get(&member_id.get())
                         .map(Vec::as_slice);
-                    sort_nested_children(&mut sorted_children, custom_order);
-
+                    let promoted = sort_nested_children(
+                        &mut sorted_children,
+                        custom_order,
+                        Some((&self.nested_order_holds, member_id.get())),
+                        self.prioritize_changed_children,
+                    );
                     let total_children = sorted_children.len();
-                    let diverged_count = sorted_children
-                        .iter()
-                        .filter(|child| repo_is_actionable(child))
-                        .count();
-                    let custom_pinned_count = custom_order.map_or(0, |ids| {
-                        sorted_children
-                            .iter()
-                            .filter(|child| {
-                                !repo_is_actionable(child) && ids.contains(&child.target.id.get())
-                            })
-                            .count()
-                    });
                     let default_limit = if show_filtered_children {
                         FILTERED_NESTED_VISIBLE_LIMIT
                     } else {
-                        DEFAULT_NESTED_VISIBLE_LIMIT.max(
-                            (diverged_count + custom_pinned_count).min(AUTO_DIVERGED_NESTED_CAP),
-                        )
+                        DEFAULT_NESTED_VISIBLE_LIMIT.max(promoted.min(AUTO_DIVERGED_NESTED_CAP))
                     };
                     let current_limit = self
                         .nested_visible_limits
@@ -978,8 +921,22 @@ impl DesktopView {
             {
                 suffix += 1;
             }
+            // A splice that includes the viewport start resets it to the first
+            // changed row. Keep the visible slot and fractional offset on reorders.
+            let keep_position = self
+                .sidebar_board_cache
+                .key
+                .as_ref()
+                .is_some_and(|previous| previous.repo_order_version != next_key.repo_order_version);
+            let scroll = self.sidebar_list_state.logical_scroll_top();
             self.sidebar_list_state
                 .splice(prefix..(old_len - suffix), new_len - prefix - suffix);
+            if keep_position
+                && (prefix..old_len - suffix).contains(&scroll.item_ix)
+                && scroll.item_ix < new_len
+            {
+                self.sidebar_list_state.scroll_to(scroll);
+            }
         }
 
         if has_query {
@@ -1987,6 +1944,7 @@ impl DesktopView {
                     return div().into_any_element();
                 };
                 self.render_group_header_row(
+                    ix,
                     group,
                     group_id,
                     visible_member_count,
@@ -2018,6 +1976,8 @@ impl DesktopView {
                     return div().into_any_element();
                 };
                 let row = self.render_repo_row_virtual(
+                    ix,
+                    detail.is_some(),
                     repo,
                     group,
                     nested_parent,
@@ -2134,6 +2094,7 @@ impl DesktopView {
     #[allow(clippy::too_many_arguments)]
     fn render_group_header_row(
         &self,
+        ix: usize,
         group: &GroupView,
         id: Option<GroupId>,
         visible_member_count: usize,
@@ -2182,8 +2143,22 @@ impl DesktopView {
         let both = changed > 0 && uncertain > 0;
         let tight = both && width < window.rem_size() * 19.;
         let compact_issue = both && width < window.rem_size() * if is_zh() { 15.5 } else { 18.5 };
+        let summary = if id.is_some() {
+            format!("{summary}\n{}", tr!(SIDEBAR_DRAG_GROUP))
+        } else {
+            summary
+        };
         let toggle = div()
             .id(("toggle-group", group_key))
+            .when_some(id, |row, id| {
+                row.cursor(gpui::CursorStyle::OpenHand).on_drag(
+                    DraggedGroup {
+                        id,
+                        name: group_title.clone(),
+                    },
+                    |group, offset, _, cx| cx.new(|_| DragRepoBadge(group.name.clone(), offset)),
+                )
+            })
             .role(Role::Button)
             .aria_label(group_title.clone())
             .aria_description(summary.clone())
@@ -2248,6 +2223,7 @@ impl DesktopView {
 
         div()
             .id(("repo-group", group_key))
+            .w_full()
             .role(Role::Group)
             .aria_label(group_title)
             .relative()
@@ -2265,7 +2241,27 @@ impl DesktopView {
                     .bg(rgb(theme().brand_bg))
                     .border_color(rgb(theme().brand))
             })
-            .drag_over::<DraggedRepo>(|style, _, _, _| {
+            .when_some(id, |header, id| {
+                let list = self.sidebar_list_state.clone();
+                header
+                    .drag_over::<DraggedGroup>(move |style, dragged, window, _| {
+                        if dragged.id == id {
+                            return style;
+                        }
+                        Edge::for_row(&list, ix, window, None).highlight(style)
+                    })
+                    .on_drop::<DraggedGroup>(window.listener_for(
+                        entity,
+                        move |view, dragged: &DraggedGroup, window, cx| {
+                            let edge = Edge::for_row(&view.sidebar_list_state, ix, window, None);
+                            view.reorder_sidebar_group(dragged.id, id, edge, cx);
+                        },
+                    ))
+            })
+            .drag_over::<DraggedRepo>(|style, dragged, _, _| {
+                if dragged.nested_parent.is_some() {
+                    return style;
+                }
                 style
                     .bg(rgb(theme().brand_bg))
                     .border_color(rgb(theme().brand))
@@ -2708,158 +2704,6 @@ impl DesktopView {
         }
     }
 
-    pub(super) fn reorder_group_repo(
-        &mut self,
-        group: Option<GroupId>,
-        dragged_id: WorktreeId,
-        before_target: Option<WorktreeId>,
-        cx: &mut Context<Self>,
-    ) {
-        if before_target == Some(dragged_id) {
-            return;
-        }
-        let key = group_order_key(group);
-        let mut ordered: Vec<WorktreeId> = self
-            .workspace
-            .groups
-            .iter()
-            .find(|g| g.id == group)
-            .map(|g| g.members.clone())
-            .unwrap_or_default();
-        apply_group_repo_order(
-            &mut ordered,
-            self.group_repo_order.get(&key).map(Vec::as_slice),
-        );
-        ordered.retain(|&id| id != dragged_id);
-        let insert_pos = match before_target {
-            Some(target_id) => ordered
-                .iter()
-                .position(|&id| id == target_id)
-                .unwrap_or(ordered.len()),
-            None => 0,
-        };
-        ordered.insert(insert_pos, dragged_id);
-        let raw_ids: Vec<i64> = ordered.into_iter().map(WorktreeId::get).collect();
-        self.group_repo_order.insert(key, raw_ids);
-        self.repo_order_version = self.repo_order_version.wrapping_add(1);
-        self.save_preferences();
-        cx.notify();
-    }
-
-    pub(super) fn reorder_nested_repo(
-        &mut self,
-        parent_id: WorktreeId,
-        dragged_id: WorktreeId,
-        before_target: Option<WorktreeId>,
-        cx: &mut Context<Self>,
-    ) {
-        if before_target == Some(dragged_id) {
-            return;
-        }
-        let Some(nested) = self.workspace.nested.get(&parent_id) else {
-            return;
-        };
-        let parent_key = parent_id.get();
-        let mut sorted: Vec<&RepoRow> = nested
-            .children
-            .iter()
-            .filter_map(|&cid| self.workspace.repo(cid))
-            .collect();
-        let existing_custom = self
-            .nested_repo_order
-            .get(&parent_key)
-            .cloned()
-            .unwrap_or_default();
-        sort_nested_children(&mut sorted, Some(&existing_custom));
-
-        let dragged_actionable = self
-            .workspace
-            .repo(dragged_id)
-            .is_some_and(repo_is_actionable);
-        let dragged_name = self
-            .workspace
-            .repo(dragged_id)
-            .map(|r| r.name.clone())
-            .unwrap_or_default();
-
-        let mut next_custom = existing_custom;
-        next_custom.retain(|&id| id != dragged_id.get());
-
-        match before_target {
-            None => {
-                // Pin dragged child to the top of custom order.
-                next_custom.insert(0, dragged_id.get());
-                if !dragged_actionable && sorted.iter().any(|r| repo_is_actionable(r)) {
-                    self.notice = Some(tr_format!(
-                        SidebarPinnedTopCustomOrderModifiedDivergedRepos,
-                        dragged_name
-                    ));
-                }
-            }
-            Some(target_id) => {
-                let target_actionable = self
-                    .workspace
-                    .repo(target_id)
-                    .is_some_and(repo_is_actionable);
-                if !dragged_actionable && target_actionable {
-                    // Dragged synced/clean child onto an actionable child: pin to top of custom clean tier
-                    // so modified/diverged auto-front stays intact and user gets clear feedback.
-                    next_custom.insert(0, dragged_id.get());
-                    self.notice = Some(tr_format!(
-                        SidebarPinnedTopCustomOrderModifiedDivergedRepos,
-                        dragged_name
-                    ));
-                } else {
-                    // Snapshot every same-tier child currently ahead of `target_id` so the dragged
-                    // child lands at the exact visual slot before `target_id`.
-                    let target_tier_actionable = target_actionable;
-                    let target_pos_in_sorted = sorted
-                        .iter()
-                        .position(|r| r.target.id == target_id)
-                        .unwrap_or(sorted.len());
-                    let mut prefix_ids: Vec<i64> = Vec::new();
-                    for child in sorted.iter().take(target_pos_in_sorted) {
-                        let cid = child.target.id.get();
-                        if cid == dragged_id.get() {
-                            continue;
-                        }
-                        if repo_is_actionable(child) == target_tier_actionable
-                            || next_custom.contains(&cid)
-                        {
-                            prefix_ids.push(cid);
-                        }
-                    }
-                    let mut merged: Vec<i64> =
-                        Vec::with_capacity(next_custom.len() + prefix_ids.len() + 2);
-                    for id in prefix_ids {
-                        if !merged.contains(&id) {
-                            merged.push(id);
-                        }
-                    }
-                    merged.push(dragged_id.get());
-                    if !merged.contains(&target_id.get()) {
-                        merged.push(target_id.get());
-                    }
-                    for id in next_custom {
-                        if !merged.contains(&id) {
-                            merged.push(id);
-                        }
-                    }
-                    next_custom = merged;
-                }
-            }
-        }
-
-        // Prune IDs that are no longer children of this parent.
-        let valid_children: BTreeSet<i64> = nested.children.iter().map(|id| id.get()).collect();
-        next_custom.retain(|id| valid_children.contains(id));
-
-        self.nested_repo_order.insert(parent_key, next_custom);
-        self.repo_order_version = self.repo_order_version.wrapping_add(1);
-        self.save_preferences();
-        cx.notify();
-    }
-
     pub(super) fn reset_group_repo_order(
         &mut self,
         group: Option<GroupId>,
@@ -2870,10 +2714,8 @@ impl DesktopView {
             .remove(&group_order_key(group))
             .is_some()
         {
-            self.repo_order_version = self.repo_order_version.wrapping_add(1);
-            self.save_preferences();
             self.notice = Some(tr!(SIDEBAR_RESTORED_DEFAULT_GROUP_ORDER).to_owned());
-            cx.notify();
+            self.sidebar_order_changed(cx);
         }
     }
 
@@ -2882,11 +2724,10 @@ impl DesktopView {
         parent_id: WorktreeId,
         cx: &mut Context<Self>,
     ) {
+        self.clear_nested_order_holds(parent_id);
         if self.nested_repo_order.remove(&parent_id.get()).is_some() {
-            self.repo_order_version = self.repo_order_version.wrapping_add(1);
-            self.save_preferences();
             self.notice = Some(tr!(SIDEBAR_RESTORED_DEFAULT_NESTED_REPOSITORY_ORDER).to_owned());
-            cx.notify();
+            self.sidebar_order_changed(cx);
         }
     }
 
@@ -2910,6 +2751,8 @@ impl DesktopView {
     #[allow(clippy::too_many_arguments)]
     fn render_repo_row_virtual(
         &self,
+        ix: usize,
+        inspected: bool,
         repo: &RepoRow,
         group: Option<GroupId>,
         nested_parent: Option<WorktreeId>,
@@ -3206,6 +3049,12 @@ impl DesktopView {
             filtered_child_matches,
         ) && !repo.historical;
 
+        // An expanded status explanation shares the list slot, but only the
+        // repository row itself is a drop target. Measure just that one row.
+        let midpoint = inspected.then(|| Rc::new(std::cell::Cell::new(None)));
+        let preview_midpoint = midpoint.clone();
+        let drop_midpoint = midpoint.clone();
+        let list = self.sidebar_list_state.clone();
         let base_row = div()
             .id(("repository", row_key))
             .group("repo-row")
@@ -3229,11 +3078,22 @@ impl DesktopView {
             .min_w_0()
             .rounded(px(6.))
             .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgb(theme().brand_bg)))
-            .drag_over::<DraggedRepo>(|style, _, _, _| {
-                style
-                    .bg(rgb(theme().brand_bg))
-                    .border_t_2()
-                    .border_color(rgb(theme().brand))
+            .drag_over::<DraggedRepo>(move |style, dragged, window, _| {
+                if dragged.id == id {
+                    return style;
+                }
+                match (dragged.nested_parent, nested_parent) {
+                    (Some(parent), None) if parent == id => style.bg(rgb(theme().brand_bg)),
+                    (None, Some(_)) if dragged.from != group => style.bg(rgb(theme().brand_bg)),
+                    (a, b) if a == b => Edge::for_row(
+                        &list,
+                        ix,
+                        window,
+                        preview_midpoint.as_ref().and_then(|m| m.get()),
+                    )
+                    .highlight(style),
+                    _ => style,
+                }
             })
             .on_drop::<ExternalPaths>(window.listener_for(
                 entity,
@@ -3243,13 +3103,27 @@ impl DesktopView {
             ))
             .on_drop::<DraggedRepo>(window.listener_for(
                 entity,
-                move |view, dragged: &DraggedRepo, _, cx| {
+                move |view, dragged: &DraggedRepo, window, cx| {
+                    if dragged.id == id {
+                        return;
+                    }
+                    let edge = Edge::for_row(
+                        &view.sidebar_list_state,
+                        ix,
+                        window,
+                        drop_midpoint.as_ref().and_then(|m| m.get()),
+                    );
                     match (dragged.nested_parent, nested_parent) {
-                        // Reorder nested child before another child of the same parent
+                        // Only siblings can be reordered inside a parent.
                         (Some(drag_parent), Some(target_parent))
                             if drag_parent == target_parent =>
                         {
-                            view.reorder_nested_repo(target_parent, dragged.id, Some(id), cx);
+                            view.reorder_nested_repo(
+                                target_parent,
+                                dragged.id,
+                                Some((id, edge)),
+                                cx,
+                            );
                         }
                         // Drag nested child onto its own parent row -> pin to top
                         (Some(drag_parent), None) if drag_parent == id => {
@@ -3262,7 +3136,7 @@ impl DesktopView {
                             if dragged.from != group {
                                 view.drop_repo_to_group(dragged, group, cx);
                             }
-                            view.reorder_group_repo(group, dragged.id, Some(id), cx);
+                            view.reorder_group_repo(group, dragged.id, Some((id, edge)), cx);
                         }
                         // Top-level repo dropped onto a nested child row -> move to its group
                         (None, Some(_)) => {
@@ -3292,7 +3166,7 @@ impl DesktopView {
                             Some(ComparisonIssue::Unavailable | ComparisonIssue::ReadFailed)
                         ),
                 },
-                |dragged, _, _, cx| cx.new(|_| DragRepoBadge(dragged.name.clone())),
+                |dragged, offset, _, cx| cx.new(|_| DragRepoBadge(dragged.name.clone(), offset)),
             )
             .external_drag_payload(|dragged: &DraggedRepo, _, _| {
                 outbound_repo_drag_payload(&dragged.path, dragged.verified_dir)
@@ -3724,6 +3598,11 @@ impl DesktopView {
             .w_full()
             .min_w_0()
             .py(px(1.))
+            .when_some(midpoint, |row, center| {
+                row.on_children_prepainted(move |bounds, _, _| {
+                    center.set(bounds.first().map(|b| b.center().y));
+                })
+            })
             .child(row_el)
             .into_any_element()
     }
@@ -4313,7 +4192,7 @@ mod tests {
 
     use super::*;
 
-    fn fake_repo(
+    pub(super) fn fake_repo(
         id: i64,
         name: &str,
         branch: &str,
@@ -4393,7 +4272,7 @@ mod tests {
             &gamma_push,
             &delta_both,
         ];
-        sort_nested_children(&mut list, None);
+        sort_nested_children(&mut list, None, None, true);
         let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
@@ -4443,7 +4322,7 @@ mod tests {
             &d_diverged_fav,
         ];
         // User pinned: z-favorite (3), y-second-fav (4), d-diverged-fav (6)
-        sort_nested_children(&mut list, Some(&[3, 4, 6]));
+        sort_nested_children(&mut list, Some(&[3, 4, 6]), None, true);
         let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
@@ -4595,7 +4474,7 @@ mod tests {
 
         let mut list = vec![&a_clean, &b_pinned, &z_dirty, &m_diverged];
         // 用户将 b-pinned (3) 与 z-local-edit (1) 置顶
-        sort_nested_children(&mut list, Some(&[3, 1]));
+        sort_nested_children(&mut list, Some(&[3, 1]), None, true);
         let names: Vec<&str> = list.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(
             names,
