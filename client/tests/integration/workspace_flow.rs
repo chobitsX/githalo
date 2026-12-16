@@ -2036,6 +2036,87 @@ fn cached_history_patch_is_scoped_by_options_and_worktree() {
 }
 
 #[test]
+fn project_ignore_refresh_is_scoped_and_preserves_open_files_and_tree_selection() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let first = clone_worktree(&root, Path::new(BUNDLE), "first", "base");
+    let second = clone_worktree(&root, Path::new(BUNDLE), "second", "base");
+    let config = Path::new(".env");
+    for repo in [&first, &second] {
+        fs::create_dir(repo.join("output")).unwrap();
+        fs::write(repo.join("output/generated.log"), "generated").unwrap();
+        fs::write(repo.join(config), "local setting").unwrap();
+    }
+    fs::write(first.join(".gitignore"), "output/\n.env\n").unwrap();
+    fs::write(second.join(".gitignore"), "").unwrap();
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    let a = h.add_repo(&first, None);
+    let b = h.add_repo(&second, None);
+    h.workspace.dispatch(Action::Select(a));
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.wait("load root", |w| {
+        !w.tree_loading && has_tree_entry(w, ".env")
+    });
+    let version = h.workspace.tree_version;
+    let rows: Vec<_> = (0..h.workspace.tree.len()).collect();
+    h.workspace.request_project_ignores(&rows);
+    assert!(!h.workspace.project_path_ignored(config));
+    h.wait("decorate root", |w| {
+        w.project_path_ignored(config) && w.project_path_ignored(Path::new("output"))
+    });
+    assert_eq!(h.workspace.tree_version, version);
+    assert!(!h.workspace.needs_project_ignore(config));
+    assert!(!h.workspace.needs_project_ignore(Path::new(".gitignore")));
+    h.workspace.dispatch(Action::ToggleDir("output".into()));
+    h.wait("expand ignored directory", |w| {
+        has_tree_entry(w, "output/generated.log")
+    });
+    let path = Path::new("output/generated.log");
+    h.workspace.dispatch(Action::OpenProjectFile(path.into()));
+    h.wait("editor has its own lookup", |w| {
+        w.project_path_ignored(path)
+            && w.open_project_files
+                .iter()
+                .any(|f| f.path == path && f.content.is_some())
+    });
+    let revision = h.workspace.open_project_files[0].revision;
+    h.workspace.dispatch(Action::ToggleDir("output".into()));
+    assert!(!has_tree_entry(&h.workspace, "output/generated.log"));
+    assert!(h.workspace.project_path_ignored(path));
+    fs::write(first.join(".gitignore"), ".env\n").unwrap();
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    assert!(h.workspace.project_path_ignored(path));
+    h.wait("release ignored file", |w| {
+        !w.tree_loading
+            && !w.project_path_ignored(path)
+            && !w.project_path_ignored(Path::new("output"))
+    });
+    assert_eq!(h.workspace.open_project_files[0].revision, revision);
+    assert_eq!(h.workspace.active_project_file.as_deref(), Some(path));
+    assert!(h.workspace.project_path_ignored(config));
+    git(&first, &["add", "-f", "--", ".env"]);
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    h.wait("indexed file wins", |w| {
+        !w.project_path_ignored(config) && w.project_git_status.contains_key(config)
+    });
+    git(&first, &["restore", "--staged", "--", ".env"]);
+    h.workspace.dispatch(Action::RefreshActive);
+    h.wait("index is re-read", |w| w.project_path_ignored(config));
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    h.workspace.dispatch(Action::Select(b));
+    h.workspace.dispatch(Action::Select(a));
+    h.workspace.dispatch(Action::Select(b));
+    assert!(!h.workspace.project_path_ignored(config));
+    h.wait("second root", |w| has_tree_entry(w, ".env"));
+    h.workspace.request_project_ignores(&rows);
+    h.wait("second state", |w| {
+        w.project_git_status.contains_key(config)
+    });
+    assert!(!h.workspace.project_path_ignored(config));
+    assert!(h.workspace.open_project_files.is_empty());
+}
+
+#[test]
 fn project_tree_keeps_rows_until_one_batch_and_respects_intervening_collapse() {
     let d = tempdir().unwrap();
     let root = d.path().canonicalize().unwrap();

@@ -1055,6 +1055,7 @@ impl DesktopView {
         let is_dirty = editor.as_ref().is_some_and(|e| e.read(cx).is_dirty());
         let is_read_only = editor.as_ref().is_some_and(|e| e.read(cx).is_read_only());
         let git_status = self.workspace.project_git_status.get(&path).copied();
+        let ignored = self.workspace.project_path_ignored(&path);
         let target = self.active_worktree().cloned();
         let abs_path = target.as_ref().map(|t| t.root.join(&path));
 
@@ -1087,7 +1088,29 @@ impl DesktopView {
         } else {
             breadcrumbs
         };
-        let page_heading = workspace_header(file_name, context)
+        let ignore_badge = ignored.then(|| {
+            let t = theme();
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(gpui::rems(0.25))
+                .px(gpui::rems(0.4))
+                .py(gpui::rems(0.125))
+                .rounded(px(5.))
+                .bg(rgb(t.ignored_bg))
+                .text_color(rgb(t.ignored_fg))
+                .text_size(gpui::rems(0.7))
+                .line_height(gpui::rems(1.))
+                .font_weight(FontWeight::MEDIUM)
+                .child(icon_sized(
+                    Icon::EyeOff,
+                    t.ignored_fg,
+                    14. * self.ui_scale as f32 / 100.,
+                ))
+                .child(tr!(EDITOR_GIT_IGNORED))
+        });
+        let page_heading = workspace_header_with_badge(file_name, context, ignore_badge)
             .when_some(git_status, |bar, status| {
                 let (bg, border, fg) = match status {
                     FileGitStatus::Modified => {

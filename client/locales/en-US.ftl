@@ -1045,6 +1045,7 @@ editor-path = Path
 editor-permanently-deletes-file-disk-committed-history-can = This permanently deletes the file from disk (committed history can still be recovered via Git).
 editor-permanently-deletes-folder-all-its-contents-disk = This permanently deletes the folder and all its contents from disk.
 editor-preview = Preview
+editor-git-ignored = Ignored by Git
 editor-read-only-large = Read-only (Large)
 editor-reload-disk-action = Reload from disk…
 editor-remove-bookmark-f3 = Remove Bookmark (F3)

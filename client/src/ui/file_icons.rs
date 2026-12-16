@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use githalo::theme as app_theme;
-use gpui::{IntoElement, prelude::*, rems, rgb, svg};
+use gpui::{prelude::*, rems, rgb, svg};
 
 use super::components::theme;
 
@@ -348,7 +348,7 @@ pub(super) fn file_icon_spec(path: &Path) -> FileIconSpec {
     }
 }
 
-pub(super) fn file_type_icon(path: &Path) -> impl IntoElement {
+pub(super) fn file_type_icon(path: &Path) -> gpui::Svg {
     let spec = file_icon_spec(path);
     svg()
         .data(spec.svg)
@@ -357,7 +357,7 @@ pub(super) fn file_type_icon(path: &Path) -> impl IntoElement {
         .text_color(rgb(spec.color))
 }
 
-pub(super) fn folder_type_icon(name: &str, expanded: bool) -> impl IntoElement {
+pub(super) fn folder_type_icon(name: &str, expanded: bool) -> gpui::Svg {
     let c = icon_colors();
     let lower = name.to_ascii_lowercase();
     let special = matches!(

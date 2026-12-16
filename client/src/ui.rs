@@ -138,6 +138,7 @@ actions!(
 
 /// 独立状态栏悬停提示实体：鼠标滑过侧栏或工具按钮时仅局部重绘此提示条，不触发主窗口全量重绘。
 struct HoveredHintBar {
+    project_row: Option<(usize, PathBuf)>,
     hint: Option<String>,
     fallback: Option<String>,
 }
@@ -145,6 +146,7 @@ struct HoveredHintBar {
 impl HoveredHintBar {
     fn new() -> Self {
         Self {
+            project_row: None,
             hint: None,
             fallback: None,
         }
@@ -157,9 +159,34 @@ impl HoveredHintBar {
         }
     }
 
+    // Ignore results can arrive after the pointer stopped moving. Refresh the
+    // one hovered row without requiring a leave/re-enter or invalidating the tree.
+    fn sync_project_hint(&mut self, workspace: &Workspace, cx: &mut Context<Self>) {
+        let Some((index, path)) = &self.project_row else {
+            return;
+        };
+        if workspace.panel != Panel::ProjectFiles
+            || workspace
+                .tree
+                .get(*index)
+                .is_none_or(|row| row.path != *path)
+        {
+            self.project_row = None;
+            self.set_hint(None, cx);
+            return;
+        }
+        let text = workspace
+            .project_path_ignored(path)
+            .then(|| tr!(EDITOR_GIT_IGNORED));
+        if text != self.hint.as_deref() {
+            self.set_hint(text.map(str::to_owned), cx);
+        }
+    }
+
     fn set_fallback(&mut self, fallback: Option<String>, cx: &mut Context<Self>) {
         if self.fallback != fallback {
             // The old row may have been unmounted without a mouse-leave event.
+            self.project_row = None;
             self.hint = None;
             self.fallback = fallback;
             cx.notify();
@@ -569,6 +596,7 @@ impl DesktopView {
                         let catalog = view.workspace.catalog_version;
                         let mut order_changed = false;
                         let branches_pending = view.workspace.daily.branches_loading;
+                        let mut decorations_only = first.is_project_decoration();
                         let mut visible = view.apply_sidebar_update(first, &mut order_changed);
                         // Drain already-queued updates in one batch so bursty background status
                         // completions coalesce into a single UI sync + repaint frame.
@@ -576,6 +604,7 @@ impl DesktopView {
                         while drained < 128 {
                             match updates.try_recv() {
                                 Ok(next) => {
+                                    decorations_only &= next.is_project_decoration();
                                     visible |= view.apply_sidebar_update(next, &mut order_changed);
                                     drained += 1;
                                 }
@@ -583,6 +612,10 @@ impl DesktopView {
                             }
                         }
                         if !visible {
+                            return;
+                        }
+                        if decorations_only {
+                            cx.notify();
                             return;
                         }
                         if branches_pending
@@ -860,8 +893,30 @@ impl DesktopView {
     }
 
     pub(super) fn set_hovered_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
-        self.hovered_hint_bar
-            .update(cx, |bar, cx| bar.set_hint(hint, cx));
+        self.hovered_hint_bar.update(cx, |bar, cx| {
+            // A mouse-leave from the previous control can arrive just after
+            // mouse-enter on a file whose Git decoration is still pending.
+            if hint.is_some() || bar.project_row.is_none() {
+                bar.project_row = None;
+                bar.set_hint(hint, cx);
+            }
+        });
+    }
+
+    fn hover_project_row(&self, index: usize, hovered: bool, cx: &mut Context<Self>) {
+        self.hovered_hint_bar.update(cx, |bar, cx| {
+            if hovered {
+                bar.project_row = self
+                    .workspace
+                    .tree
+                    .get(index)
+                    .map(|row| (index, row.path.clone()));
+                bar.sync_project_hint(&self.workspace, cx);
+            } else if bar.project_row.as_ref().is_some_and(|(i, _)| *i == index) {
+                bar.project_row = None;
+                bar.set_hint(None, cx);
+            }
+        });
     }
 
     pub(super) fn ensure_branches_loaded_if_visible(&mut self, cx: &mut Context<Self>) {
@@ -3624,8 +3679,10 @@ impl Render for DesktopView {
         let fallback_path = self
             .active_worktree()
             .map(|target| abbreviate_home_path(&target.root.to_string_lossy()));
-        self.hovered_hint_bar
-            .update(cx, |bar, cx| bar.set_fallback(fallback_path, cx));
+        self.hovered_hint_bar.update(cx, |bar, cx| {
+            bar.set_fallback(fallback_path, cx);
+            bar.sync_project_hint(&self.workspace, cx);
+        });
         let viewport = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
         let sidebar_counts = self.sidebar_badge_counts();

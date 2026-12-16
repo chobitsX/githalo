@@ -3,6 +3,7 @@ mod browse_cache;
 mod cherry_pick;
 mod daily;
 mod details;
+mod ignored;
 mod indicators;
 mod refresh;
 mod repo_ops;
@@ -344,6 +345,7 @@ enum Event {
     Directory(u64, PathBuf, Result<Vec<ProjectEntry>, String>),
     TreeBatch(u64, Box<details::TreeBatch>),
     ProjectGitStatus(u64, BTreeMap<PathBuf, FileGitStatus>),
+    ProjectIgnores(u64, Box<ignored::Batch>),
     ProjectFileLoaded {
         request: u64,
         path: PathBuf,
@@ -473,6 +475,7 @@ pub struct Workspace {
     dir_requests: BTreeMap<PathBuf, u64>,
     tree_read: runtime::LatestRead,
     project_status_request: u64,
+    project_ignores: ignored::IgnoreCache,
     project_file_requests: BTreeMap<PathBuf, u64>,
     project_blame_requests: BTreeMap<PathBuf, u64>,
     project_gutter_requests: BTreeMap<PathBuf, (u64, runtime::LatestRead)>,
@@ -592,6 +595,7 @@ impl Workspace {
                 dir_requests: BTreeMap::new(),
                 tree_read: Default::default(),
                 project_status_request: 0,
+                project_ignores: Default::default(),
                 project_file_requests: BTreeMap::new(),
                 project_blame_requests: BTreeMap::new(),
                 project_gutter_requests: BTreeMap::new(),
@@ -879,6 +883,8 @@ impl Workspace {
             self.probe_refresh(false);
             if self.panel == Panel::ProjectFiles {
                 self.refresh_tree_silently();
+            } else if self.active_project_file.is_some() {
+                self.load_project_git_status();
             }
             // HEAD alone says nothing about edits or staged files.
             self.load_working_changes();
@@ -1552,6 +1558,7 @@ impl Workspace {
     pub fn apply_to_view(&mut self, update: Update) -> bool {
         let visible = match &update.0 {
             Event::Neighbors(..) | Event::Noop => false,
+            Event::ProjectIgnores(tag, _) => *tag == self.project_status_request,
             Event::Changes(t, _) => *t == self.changes_request,
             Event::CommitRefs(t, _) => *t == self.commit_refs_request,
             Event::History(t, _) => *t == self.history_request,
@@ -1644,6 +1651,7 @@ impl Workspace {
                 self.apply_directory(path, data)
             }
             Event::TreeBatch(tag, batch) => self.apply_tree_batch(tag, *batch),
+            Event::ProjectIgnores(tag, batch) => self.apply_project_ignores(tag, *batch),
             Event::ProjectGitStatus(tag, map) if tag == self.project_status_request => {
                 self.project_git_status = map;
             }

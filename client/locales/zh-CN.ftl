@@ -993,6 +993,7 @@ editor-path = 目标路径
 editor-permanently-deletes-file-disk-committed-history-can = 将从磁盘永久删除该文件（已提交到 Git 的版本仍可通过历史恢复）。
 editor-permanently-deletes-folder-all-its-contents-disk = 将从磁盘永久删除该文件夹及其内部所有文件，请谨慎确认。
 editor-preview = 预览
+editor-git-ignored = Git 已忽略
 editor-read-only-large = 只读预览（超大文件）
 editor-reload-disk-action = 从磁盘重新载入…
 editor-remove-bookmark-f3 = 移除此行书签 (F3)

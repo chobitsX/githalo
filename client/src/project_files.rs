@@ -1,3 +1,5 @@
+pub(crate) mod ignored;
+
 use crate::tr;
 use crate::tr_format;
 use crate::wsl::GitCommandExt as _;

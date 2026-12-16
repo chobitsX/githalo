@@ -1,5 +1,7 @@
 //! Git commands scoped to a registered worktree.
 
+pub(crate) mod read_process;
+
 use crate::tr;
 use crate::tr_format;
 use crate::wsl::GitCommandExt as _;

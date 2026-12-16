@@ -243,6 +243,7 @@ impl Workspace {
         self.tree.clear();
         self.tree_version = self.tree_version.wrapping_add(1);
         self.project_git_status.clear();
+        self.project_ignores = Default::default();
         self.open_project_files.clear();
         self.active_project_file = None;
         self.tree_loading = false;
@@ -1022,6 +1023,7 @@ impl Workspace {
         self.runtime
             .prefetch
             .run(move || Event::ProjectGitStatus(tag, project_files::git_status_map(&target.root)));
+        self.refresh_project_ignores();
     }
 
     pub(super) fn collapse_all_dirs(&mut self) {
@@ -1037,6 +1039,7 @@ impl Workspace {
             return;
         };
         self.active_project_file = Some(path.clone());
+        self.request_project_ignores(&[]);
         if !force_reload && self.project_file_requests.contains_key(&path) {
             return;
         }
@@ -1160,6 +1163,7 @@ impl Workspace {
             Some(path) => {
                 if self.open_project_files.iter().any(|f| f.path == path) {
                     self.active_project_file = Some(path);
+                    self.request_project_ignores(&[]);
                 } else {
                     self.open_project_file(path, false);
                 }
@@ -1181,6 +1185,7 @@ impl Workspace {
             } else {
                 self.open_project_files.last().map(|f| f.path.clone())
             };
+            self.request_project_ignores(&[]);
         }
     }
 

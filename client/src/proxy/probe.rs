@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::io::{Read, Seek as _};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -13,7 +13,6 @@ use super::{
     EffectiveProxyPolicy, apply_proxy_policy_to_git_command, clean_probe_git_command,
     parse_proxy_parts, redact_proxy_secrets, redact_proxy_url,
 };
-use crate::wsl::GitCommandExt as _;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -244,20 +243,13 @@ fn run_probe_command(
     cmd: &mut Command,
     deadline: &ProbeDeadline<'_>,
 ) -> Result<std::process::ExitStatus, String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
     deadline.remaining()?;
-    let mut child = cmd
-        .git_spawn()
+    let mut process = crate::git::read_process::ReadProcess::spawn(cmd)
         .map_err(|err| tr_format!(ProxyProbeFailedStartGitTestRemote, err))?;
-    #[cfg(windows)]
-    let _job = ProbeJob::attach(&child);
     loop {
         let wait = deadline.remaining().and_then(|remaining| {
-            child
+            process
+                .child
                 .try_wait()
                 .map(|status| (remaining, status))
                 .map_err(|err| err.to_string())
@@ -266,67 +258,10 @@ fn run_probe_command(
             Ok((_, Some(status))) => return Ok(status),
             Ok((remaining, None)) => std::thread::sleep(remaining.min(POLL_INTERVAL)),
             Err(error) => {
-                stop_probe(child);
+                process.stop();
                 return Err(error);
             }
         }
-    }
-}
-
-fn stop_probe(mut child: Child) {
-    #[cfg(unix)]
-    // SAFETY: process_group(0) makes the child's PID its group ID.
-    unsafe {
-        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-    }
-    let _ = child.kill();
-    if matches!(child.try_wait(), Ok(None)) {
-        let _ = std::thread::Builder::new()
-            .name("githalo-proxy-reap".to_owned())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-    }
-}
-
-#[cfg(windows)]
-struct ProbeJob(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl ProbeJob {
-    fn attach(child: &Child) -> Option<Self> {
-        use std::os::windows::io::AsRawHandle as _;
-        use windows_sys::Win32::System::JobObjects::*;
-
-        // SAFETY: arguments are null or point at initialized Win32 structures.
-        unsafe {
-            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if handle.is_null() {
-                return None;
-            }
-            let job = Self(handle);
-            let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                handle,
-                JobObjectExtendedLimitInformation,
-                std::ptr::from_ref(&limits).cast(),
-                std::mem::size_of_val(&limits) as u32,
-            ) == 0
-                || AssignProcessToJobObject(handle, child.as_raw_handle().cast()) == 0
-            {
-                return None;
-            }
-            Some(job)
-        }
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ProbeJob {
-    fn drop(&mut self) {
-        // SAFETY: this guard owns the job handle.
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
     }
 }
 

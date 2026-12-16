@@ -1355,6 +1355,8 @@ impl Workspace {
                 self.load_history();
                 if self.panel == Panel::ProjectFiles {
                     self.refresh_tree_silently();
+                } else if self.active_project_file.is_some() {
+                    self.load_project_git_status();
                 }
                 self.reload_open_project_files_silently();
                 self.load_branches();
@@ -1373,7 +1375,7 @@ impl Workspace {
                 {
                     self.load_repo_op_states();
                 }
-                if self.panel == Panel::ProjectFiles {
+                if self.panel == Panel::ProjectFiles || self.active_project_file.is_some() {
                     self.load_project_git_status();
                 }
                 self.load_working_changes();

@@ -172,6 +172,7 @@ struct ProjectTreeFilterCache {
     tree_version: u64,
     query: String,
     indices: Rc<Vec<usize>>,
+    pending_ignore_rows: Option<std::ops::Range<usize>>,
 }
 
 #[derive(Default)]
@@ -3693,6 +3694,56 @@ impl DesktopView {
             .into_any_element()
     }
 
+    // Keep only the latest viewport while scrolling. Do no Git or filesystem work
+    // here, and never walk all the entries of an expanded directory to decorate it.
+    fn schedule_ignore_rows(
+        &self,
+        range: std::ops::Range<usize>,
+        indices: &[usize],
+        entity: &gpui::Entity<Self>,
+        cx: &gpui::App,
+    ) {
+        if range.is_empty() || (range == (0..1) && indices.len() > 1) {
+            return; // uniform_list also asks for row zero to measure its height.
+        }
+        if !range.clone().any(|i| {
+            indices
+                .get(i)
+                .and_then(|ix| self.workspace.tree.get(*ix))
+                .is_some_and(|entry| self.workspace.needs_project_ignore(&entry.path))
+        }) {
+            return;
+        }
+        let mut cache = self.sidebar_board_cache.project_tree_cache.borrow_mut();
+        if cache.pending_ignore_rows.replace(range).is_some() {
+            return;
+        }
+        let weak = entity.downgrade();
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(32));
+        cx.spawn(async move |cx| {
+            delay.await;
+            let _ = weak.update(cx, |view, _| {
+                let mut cache = view.sidebar_board_cache.project_tree_cache.borrow_mut();
+                let Some(range) = cache.pending_ignore_rows.take() else {
+                    return;
+                };
+                if cache.tree_version != view.workspace.tree_version
+                    || view.workspace.panel != Panel::ProjectFiles
+                {
+                    return;
+                }
+                let start = range.start.saturating_sub(48);
+                let end = (range.end + 96).min(cache.indices.len());
+                if let Some(rows) = cache.indices.get(start..end) {
+                    view.workspace.request_project_ignores(rows);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn project_files(&self, cx: &mut Context<Self>) -> Div {
         let Some(repo) = self
             .workspace
@@ -3758,6 +3809,7 @@ impl DesktopView {
                             return Vec::new();
                         };
                         let view = entity.read(cx);
+                        view.schedule_ignore_rows(range.clone(), &visible_indices, &entity, cx);
                         range
                             .filter_map(|row_idx| {
                                 let source_idx = *visible_indices.get(row_idx)?;
@@ -3767,6 +3819,8 @@ impl DesktopView {
                                 let folder = entry.is_dir;
                                 let expanded = entry.expanded;
                                 let is_selected = selected_tree_path.as_ref() == Some(&entry_path);
+                                let ignored = view.workspace.project_path_ignored(&entry_path);
+                                let dimmed = ignored && !is_selected;
                                 let status = if folder {
                                     None
                                 } else {
@@ -3778,20 +3832,34 @@ impl DesktopView {
                                         theme().success
                                     }
                                     Some(FileGitStatus::Conflicted) => theme().error,
+                                    None if dimmed => theme().subtle,
                                     None => theme().text,
                                 };
                                 let click_path = entry_path.clone();
                                 let menu_path = entry_path.clone();
-                                let entry_icon: AnyElement = if folder {
-                                    folder_type_icon(&name, expanded).into_any_element()
+                                let entry_icon = if folder {
+                                    folder_type_icon(&name, expanded)
                                 } else {
-                                    file_type_icon(&entry_path).into_any_element()
-                                };
+                                    file_type_icon(&entry_path)
+                                }
+                                .when(dimmed, |icon| {
+                                    icon.text_color(rgb(theme().subtle)).opacity(0.72)
+                                });
                                 let row = div()
                                     .id(("project-entry", source_idx))
                                     .role(Role::TreeItem)
                                     .aria_label(name.clone())
+                                    .when(ignored, |el| {
+                                        el.aria_description(tr!(EDITOR_GIT_IGNORED))
+                                    })
+                                    .on_hover(window.listener_for(
+                                        &entity,
+                                        move |view, hovered: &bool, _, cx| {
+                                            view.hover_project_row(source_idx, *hovered, cx);
+                                        },
+                                    ))
                                     .aria_level(entry.depth + 1)
+                                    .w_full()
                                     .aria_selected(is_selected)
                                     .tab_index(0)
                                     .relative()
@@ -3826,6 +3894,13 @@ impl DesktopView {
                                     ))
                                     .child(entry_icon)
                                     .child(elide(name).flex_1().text_color(rgb(status_color)))
+                                    .when(ignored && is_selected, |row| {
+                                        row.child(icon_sized(
+                                            Icon::EyeOff,
+                                            theme().muted,
+                                            14. * view.ui_scale as f32 / 100.,
+                                        ))
+                                    })
                                     .when_some(status, |el, st| {
                                         el.child(
                                             div()

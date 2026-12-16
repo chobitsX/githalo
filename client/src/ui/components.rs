@@ -22,6 +22,8 @@ pub(super) struct ThemePalette {
     pub text: u32,
     pub muted: u32,
     pub subtle: u32,
+    pub ignored_fg: u32,
+    pub ignored_bg: u32,
 
     // 悬停与选中态
     pub hover: u32,
@@ -154,6 +156,8 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     text: 0xe7e9ed,
     muted: 0xa4aab6,
     subtle: 0x868d9b,
+    ignored_fg: 0xb2c2db,
+    ignored_bg: 0x292f3c,
 
     hover: 0x23262e,
     select_soft: 0x262932,
@@ -287,6 +291,8 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     text: 0x171c26,
     muted: 0x4b5668,
     subtle: 0x5c677a,
+    ignored_fg: 0x4e6382,
+    ignored_bg: 0xecf1f8,
 
     hover: 0xe5eaf2,
     select_soft: 0xffffff,
@@ -437,6 +443,7 @@ pub(super) enum Icon {
     DownloadTray,
     ExpandAll,
     Eye,
+    EyeOff,
     File,
     Folder,
     Globe,
@@ -617,6 +624,18 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                 Icon::Upload => {
                     draw(&[(8., 13.2), (8., 3.5)]);
                     draw(&[(4.5, 7.), (8., 3.4), (11.5, 7.)]);
+                    &[]
+                }
+                Icon::EyeOff => {
+                    draw(&[(2., 2.), (14., 14.)]);
+                    stroke.move_to(at(6.1, 3.8));
+                    stroke.cubic_bezier_to(at(14.8, 8.), at(9.5, 2.8), at(13., 4.9));
+                    stroke.cubic_bezier_to(at(12.8, 10.6), at(14.3, 9.), at(13.6, 9.9));
+                    stroke.move_to(at(4., 4.7));
+                    stroke.cubic_bezier_to(at(1.2, 8.), at(2.7, 5.6), at(1.9, 6.7));
+                    stroke.cubic_bezier_to(at(11.5, 11.5), at(3.4, 12.), at(7.7, 13.8));
+                    stroke.move_to(at(9.5, 9.5));
+                    stroke.arc_to(rad(2.12), px(0.), false, true, at(6.5, 6.5));
                     &[]
                 }
                 Icon::Eye => {
@@ -1248,6 +1267,28 @@ pub(super) fn workspace_header(
     title: impl Into<SharedString>,
     context: impl Into<SharedString>,
 ) -> Div {
+    workspace_header_with_badge(title, context, None)
+}
+
+pub(super) fn workspace_header_with_badge(
+    title: impl Into<SharedString>,
+    context: impl Into<SharedString>,
+    badge: Option<Div>,
+) -> Div {
+    let title = elide(title)
+        .text_size(rems(1.20))
+        .line_height(rems(1.55))
+        .font_weight(FontWeight::SEMIBOLD);
+    let title = match badge {
+        Some(badge) => div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap(rems(0.55))
+            .child(title)
+            .child(badge),
+        None => title,
+    };
     div()
         .w_full()
         .min_w_0()
@@ -1267,12 +1308,7 @@ pub(super) fn workspace_header(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(
-                    elide(title)
-                        .text_size(rems(1.20))
-                        .line_height(rems(1.55))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
+                .child(title)
                 .child(
                     elide(context)
                         .text_size(rems(0.73))
