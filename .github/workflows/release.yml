@@ -73,15 +73,17 @@ jobs:
           if-no-files-found: error
 
   build-ubuntu-amd64:
-    name: Build Ubuntu (amd64)
+    name: Build Linux (DEB and AppImage)
     runs-on: ubuntu-24.04
     outputs:
       packaged: ${{ steps.package.outcome == 'success' }}
+      # Older tags use the DEB-only action, which has no appimage output.
+      appimage: ${{ steps.package.outputs.appimage == 'true' }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag || github.ref }}
-      - name: Build and verify Ubuntu package
+      - name: Build and verify Linux packages
         id: package
         # A manual rebuild of a historical tag may predate Linux packaging.
         if: github.event_name != 'workflow_dispatch' || hashFiles('client/linux/package.sh') != ''
@@ -96,6 +98,8 @@ jobs:
           path: |
             ${{ runner.temp }}/githalo-linux/*.deb
             ${{ runner.temp }}/githalo-linux/*.deb.sha256
+            ${{ runner.temp }}/githalo-linux/*.AppImage
+            ${{ runner.temp }}/githalo-linux/*.AppImage.sha256
 
   build-macos:
     name: Build macOS (${{ matrix.label }})
@@ -346,6 +350,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           HAS_UBUNTU: ${{ needs.build-ubuntu-amd64.outputs.packaged }}
+          HAS_APPIMAGE: ${{ needs.build-ubuntu-amd64.outputs.appimage }}
           HAS_WINDOWS: ${{ needs.build-windows-x64.outputs.packaged }}
           HAS_WINDOWS_INSTALLER: ${{ needs.build-windows-x64.outputs.installer }}
         run: |
@@ -354,6 +359,9 @@ jobs:
           packages=("GitHalo-$version-macos-arm64.dmg" "GitHalo-$version-macos-x86_64.dmg")
           if [[ "$HAS_UBUNTU" == true ]]; then
             packages+=("GitHalo-$version-linux-amd64.deb")
+          fi
+          if [[ "$HAS_APPIMAGE" == true ]]; then
+            packages+=("GitHalo-$version-linux-x86_64.AppImage")
           fi
           if [[ "$HAS_WINDOWS" == true ]]; then
             packages+=("GitHalo-$version-windows-x86_64.zip")

@@ -1,5 +1,5 @@
-name: Build and verify the Ubuntu amd64 DEB
-description: Package GitHalo on Ubuntu 24.04 and check installation on both supported LTS versions.
+name: Build and verify Linux x86-64 packages
+description: Build the DEB once, package the same client as an AppImage and test both formats.
 inputs:
   preview:
     description: Optional run number and attempt for a pull request build
@@ -7,6 +7,10 @@ inputs:
   release-ref:
     description: Release tag to check against the package version
     default: ""
+outputs:
+  appimage:
+    description: Whether the AppImage and its SHA-256 file were built and tested
+    value: ${{ steps.appimage.outcome == 'success' }}
 runs:
   using: composite
   steps:
@@ -16,6 +20,7 @@ runs:
         sudo apt-get update
         sudo apt-get install -y --no-install-recommends \
           build-essential desktop-file-utils dpkg-dev jq pkg-config \
+          dbus-daemon xvfb xauth x11-utils sqlite3 libvulkan1 mesa-vulkan-drivers fonts-dejavu-core \
           libfontconfig1-dev libfreetype-dev libwayland-dev libxcb1-dev libxkbcommon-x11-dev
     - uses: dtolnay/rust-toolchain@stable
       with:
@@ -32,6 +37,7 @@ runs:
     - name: Verify installation on Ubuntu 24.04 and 26.04
       shell: bash
       run: |
+        set -euo pipefail
         cd "$RUNNER_TEMP/githalo-linux"
         sha256sum --check --strict ./*.deb.sha256
         packages=(./GitHalo-*-linux-amd64.deb)
@@ -48,3 +54,21 @@ runs:
             ldd /usr/bin/githalo | awk "/not found/ { print; missing = 1 } END { exit missing }"
           '
         done
+    - name: Build AppImage and verify startup with system Git
+      id: appimage
+      shell: bash
+      run: |
+        set -euo pipefail
+        out="$RUNNER_TEMP/githalo-linux"
+        # Use an older userland for the small fallback libraries. Check the
+        # strong glibc requirements of the complete payload on the runner.
+        docker run --rm --platform linux/amd64 \
+          --volume "$GITHUB_WORKSPACE/client/linux:/src:ro" \
+          --volume "$out:/packages" ubuntu:22.04 bash -euo pipefail -c '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              ca-certificates curl binutils desktop-file-utils file libxkbcommon-x11-0
+            bash /src/appimage.sh /packages/GitHalo-*-linux-amd64.deb
+          '
+        dbus-run-session -- xvfb-run -a -s "-screen 0 1440x960x24 -nolisten tcp -noreset" \
+          bash client/linux/test-appimage.sh "$out"/GitHalo-*-linux-x86_64.AppImage

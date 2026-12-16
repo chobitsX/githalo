@@ -43,7 +43,7 @@
 | :---: | :---: | :---: | :---: | :---: |
 | 原生安装包体积<br /><sub>无 Electron / 无 JVM</sub> | 17,500+ 行大文件 Diff<br /><sub>点击即开 · 后台异步高亮</sub> | 百仓标签热切换<br /><sub>首帧画出可读历史</sub> | 30+ 跨分支提交聚合<br /><sub>批量管线 ~15 ms 完成</sub> | 本机 Git CLI 兼容<br /><sub>SSH / GPG / Hooks 开箱即用</sub> |
 
-> 免费开源（Apache-2.0），现已提供 **macOS 签名公证 DMG（Apple Silicon & Intel）**、**Windows x64 安装程序 / 便携版（内置 WSL2 直连路由）** 与 **Ubuntu amd64 DEB**。[前往 GitHub Releases 免费下载 →](https://github.com/chobitsX/githalo/releases/latest)
+> 免费开源（Apache-2.0），现已提供 **macOS 签名公证 DMG（Apple Silicon & Intel）**、**Windows x64 安装程序 / 便携版（内置 WSL2 直连路由）** 与 **Ubuntu amd64 DEB**。其他 Linux 发行版可参考 [AppImage 使用说明](#linux-x86-64-appimage)。[前往 GitHub Releases 免费下载 →](https://github.com/chobitsX/githalo/releases/latest)
 
 ---
 
@@ -320,6 +320,20 @@ sha256sum --check GitHalo-*-linux-amd64.deb.sha256 &&
 )
 ```
 
+### Linux x86-64 AppImage
+
+如果发行版不使用 DEB，可在 [GitHub Releases](https://github.com/chobitsX/githalo/releases) 选择提供 AppImage 的版本。将 `GitHalo-<version>-linux-x86_64.AppImage` 和对应的 `.sha256` 单独放在同一目录中，以普通用户身份运行。Ubuntu 用户仍可选择 [DEB 安装包](#ubuntu-amd64)。
+
+```bash
+sha256sum --check GitHalo-*-linux-x86_64.AppImage.sha256 &&
+  chmod +x GitHalo-*-linux-x86_64.AppImage &&
+  ./GitHalo-*-linux-x86_64.AppImage
+```
+
+需要 x86-64 Linux、glibc 2.35 或更高版本、Git 2.43+、Wayland 或 X11 桌面、支持 Vulkan 的驱动、libxcb 和系统字体。文件选择器依赖桌面门户。AppImage 使用系统 Git、凭据助手和 SSH 配置。与 DEB 共用工作区和偏好设置。更新时先退出应用，校验新文件后替换原文件并重新授予执行权限。
+
+正常启动使用 FUSE 按需读取。系统限制 FUSE 时，可使用 `./GitHalo-*-linux-x86_64.AppImage --appimage-extract-and-run`。经常使用时，在空目录中用 `--appimage-extract` 解包一次，以后直接运行 `./squashfs-root/AppRun`，省去每次解包的时间。
+
 ### 从源码构建并运行
 
 需要支持 Rust 2024 Edition 的稳定版 Rust 工具链；macOS 还需安装 Xcode 命令行工具。其他平台依赖详见[贡献指南](CONTRIBUTING.md)。
@@ -359,7 +373,7 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 | **macOS (Apple Silicon)** | 已实机验证 | 完整桌面交互与 440+ 项自动化测试回归验证 |
 | **macOS (Intel x64)** | 预编译 DMG | 独立签名并公证的 `macos-x86_64.dmg`，复用 GPUI Metal 后端 |
 | **Ubuntu amd64** | 预编译 DEB | [安装说明](#ubuntu-amd64) · 已在虚拟 GNOME Wayland 会话验证窗口操作 |
-| **其他 Linux 发行版** | 实验性支持 | 可从源码构建 Wayland / X11 原生客户端 |
+| **其他 Linux 发行版** | 实验性支持 | [x86-64 AppImage](#linux-x86-64-appimage) · 也可从源码构建 Wayland / X11 原生客户端 |
 | **Windows（x64 & WSL2）** | Windows 11 实机验证 | GPUI 原生桌面客户端，内置 WSL2 `wsl.exe` 自动路由，提供安装程序与便携 ZIP |
 
 **后续规划**

@@ -24,6 +24,28 @@ GITHALO_LANG=zh cargo run --manifest-path client/Cargo.toml --locked
 GITHALO_DB=/tmp/githalo-dev.sqlite3 cargo run --manifest-path client/Cargo.toml --locked
 ```
 
+## Linux packages
+
+CI builds the x86-64 release binary once on Ubuntu 24.04. The [Linux packaging action](.github/actions/ubuntu-deb/action.yml) tests the DEB on Ubuntu 24.04 and 26.04, then runs the AppImage packager in Ubuntu 22.04 to keep the fallback XKB libraries compatible with glibc 2.35. The DEB keeps its original dependencies. Use an empty output directory and Docker with x86-64 Linux containers.
+
+```bash
+out=$(mktemp -d)
+bash client/linux/package.sh "$out"
+docker run --rm --platform linux/amd64 \
+  -v "$PWD/client/linux:/src:ro" -v "$out:/packages" ubuntu:22.04 bash -euo pipefail -c '
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      ca-certificates curl binutils desktop-file-utils file libxkbcommon-x11-0
+    bash /src/appimage.sh /packages/GitHalo-*-linux-amd64.deb
+  '
+dbus-run-session -- xvfb-run -a -s "-screen 0 1440x960x24 -nolisten tcp -noreset" \
+  bash client/linux/test-appimage.sh "$out"/GitHalo-*-linux-x86_64.AppImage
+```
+
+Use the action's host dependencies for the smoke test. It verifies the desktop entry, icon, glibc symbol versions and bundled library resolution, then opens a window and reads an offline fixture with host Git. Neither building nor running this test requires a FUSE mount. For a release, also test normal FUSE startup, Wayland, X11 and a non-DEB desktop with and without the system XKB X11 bridge.
+
+The [packager](client/linux/appimage.sh) accepts an existing GitHalo DEB with a matching checksum. Its tool, static runtime and license are pinned by SHA-256. To build offline, set `GITHALO_APPIMAGE_TOOLS` to a directory containing those three files under the names used by the script. The same digests are checked offline. Update the version and digest together when changing a tool. Keep Git and graphics drivers on the host and avoid changing library search paths for child processes.
+
 ## Quality Checks Before Opening a PR
 
 Please make sure all of the following checks pass with zero warnings:

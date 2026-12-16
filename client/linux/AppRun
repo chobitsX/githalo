@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+
+# Use the distro's matched XKB libraries and Compose data when available.
+# If the X11 bridge is missing, load our entire compatible set together.
+# --library-path is process-local, so Git, hooks and helpers retain their
+# normal environment. Do not export LD_LIBRARY_PATH or change directories.
+root=${0%/*}
+for dir in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
+    if [ -r "$dir/libxkbcommon-x11.so.0" ] && [ -r "$dir/libxkbcommon.so.0" ] &&
+       [ -r "$dir/libxcb-xkb.so.1" ]; then
+        exec "$root/usr/bin/githalo" "$@"
+    fi
+done
+exec /lib64/ld-linux-x86-64.so.2 --library-path "$root/usr/lib" "$root/usr/bin/githalo" "$@"

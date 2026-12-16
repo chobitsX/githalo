@@ -43,7 +43,7 @@
 | :---: | :---: | :---: | :---: | :---: |
 | Native macOS DMG<br /><sub>No Electron · No JVM</sub> | 17,500+ line diff<br /><sub>Instant open · Async highlight</sub> | 100-tab warm switch<br /><sub>First readable history frame</sub> | 30+ commit net diff<br /><sub>Batched CLI in ~15 ms</sub> | Native Git CLI<br /><sub>SSH · GPG · Hooks ready</sub> |
 
-> Open source and free (`Apache-2.0`). Signed &amp; notarized **macOS DMG (Apple Silicon &amp; Intel)**, **Windows x64 installer / portable ZIP (with native WSL2 routing)**, and **Ubuntu amd64 DEB**. [Download from GitHub Releases →](https://github.com/chobitsX/githalo/releases/latest)
+> Open source and free (`Apache-2.0`). Signed &amp; notarized **macOS DMG (Apple Silicon &amp; Intel)**, **Windows x64 installer / portable ZIP (with native WSL2 routing)**, and **Ubuntu amd64 DEB**. See the [AppImage instructions](#linux-x86-64-appimage) for other Linux distributions. [Download from GitHub Releases →](https://github.com/chobitsX/githalo/releases/latest)
 
 ---
 
@@ -320,6 +320,20 @@ For a first install or missing dependencies, use APT (via a temporary copy so `_
 )
 ```
 
+### Linux x86-64 AppImage
+
+For distributions without DEB support, choose a [release](https://github.com/chobitsX/githalo/releases) that lists an AppImage. Save `GitHalo-<version>-linux-x86_64.AppImage` and its matching `.sha256` in a directory containing only this pair. Run as your normal user. Ubuntu users can also [install the DEB](#ubuntu-amd64).
+
+```bash
+sha256sum --check GitHalo-*-linux-x86_64.AppImage.sha256 &&
+  chmod +x GitHalo-*-linux-x86_64.AppImage &&
+  ./GitHalo-*-linux-x86_64.AppImage
+```
+
+Requires x86-64 Linux, glibc 2.35 or newer, Git 2.43+, a Wayland or X11 desktop, a Vulkan-capable driver, libxcb and system fonts. File dialogs use the desktop portal. The AppImage uses your system Git, credential helpers and SSH configuration. It shares workspace data and preferences with the DEB. To update, quit GitHalo, verify the new file, replace the old one and make it executable.
+
+Normal startup uses FUSE to read files on demand. If FUSE is unavailable, run `./GitHalo-*-linux-x86_64.AppImage --appimage-extract-and-run`. For frequent use, run the AppImage with `--appimage-extract` once in an empty directory and launch `./squashfs-root/AppRun` to avoid unpacking it each time.
+
 ### Build & Run from Source
 
 Use stable Rust with Rust 2024 edition support. On macOS, install Xcode Command Line Tools. See [CONTRIBUTING.md](CONTRIBUTING.md) for platform dependencies.
@@ -359,7 +373,7 @@ Workspace registrations, group memberships, and fetch history are stored locally
 | **macOS (Apple Silicon)** | Verified | Desktop UI and 440+ automated regression tests verified on Apple Silicon |
 | **macOS (Intel x64)** | Prebuilt DMG | Dedicated signed & notarized `macos-x86_64.dmg` built via GPUI Metal backend |
 | **Ubuntu amd64** | Prebuilt DEB | [Installation instructions](#ubuntu-amd64) · Window controls tested in a virtual GNOME Wayland session |
-| **Other Linux distributions** | Experimental | Wayland / X11 native builds from source |
+| **Other Linux distributions** | Experimental | [x86-64 AppImage](#linux-x86-64-appimage) or native Wayland / X11 builds from source |
 | **Windows (x64 & WSL2)** | Tested on Windows 11 | Native GPUI desktop client with WSL2 `wsl.exe` auto-routing, installer, and portable ZIP |
 
 **Upcoming Focus Areas**
