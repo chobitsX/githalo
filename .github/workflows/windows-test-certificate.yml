@@ -1,0 +1,107 @@
+name: Windows test certificate check
+
+# One-time diagnostic for the self-signed test certificate only.
+# Direct uploads do not establish build provenance. Never use this for releases.
+on:
+  push:
+    branches: [codex/signpath-windows-test]
+    paths: [.github/workflows/windows-test-certificate.yml]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  verify:
+    if: github.repository == 'chobitsX/githalo'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check the exact ZIP produced by this repository's Windows build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $dir = "$env:RUNNER_TEMP/githalo-test-only"
+          [void][IO.Directory]::CreateDirectory($dir)
+          $artifact = "$env:GITHUB_API_URL/repos/chobitsX/githalo/actions/artifacts/16958122709"
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $data = Invoke-RestMethod -Headers $headers -Uri $artifact
+          if ($data.workflow_run.id -ne 49707485789 -or $data.workflow_run.head_sha -ne '0731ab30b525daa148838ab65dd55d9e5cb34e1f') {
+            throw 'The source workflow or commit is incorrect'
+          }
+          Invoke-WebRequest -Uri "$artifact/zip" -Headers $headers -OutFile "$dir/app.zip"
+          if ((Get-FileHash "$dir/app.zip").Hash -ne '950a1558e3eb134f643ef9c9be29da133c295a0b309a241c573883f8e91ffa2c') {
+            throw 'Unsigned workflow artifact digest mismatch'
+          }
+          Expand-Archive "$dir/app.zip" "$dir/unsigned"
+          $info = (Get-Item "$dir/unsigned/GitHalo.exe").VersionInfo
+          if ($info.ProductName -cne 'GitHalo' -or $info.ProductVersion -ne '0.10.2') { throw 'Incorrect PE metadata' }
+          "SIGNING_DIR=$dir" >> $env:GITHUB_ENV
+      - name: Test the signing and verification of GitHalo.exe and its installer
+        env:
+          SP_TOKEN: ${{ secrets.SIGNPATH_TEST_API_TOKEN }}
+          SP_ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          GITHALO_VERSION: '0.10.2'
+        run: |
+          $out = $env:SIGNING_DIR
+          $version = $env:GITHALO_VERSION
+          $auth = $env:SP_TOKEN
+          Remove-Item Env:SP_TOKEN
+          function Invoke-GitHaloTestSigning($label, $config, $archive, $exe) {
+            if (!$auth -or !$env:SP_ORG) { throw 'Missing SignPath test credentials' }
+            $requests = "https://app.signpath.io/Api/v1/$([guid]$env:SP_ORG)/SigningRequests"
+            $headers = @{ Authorization = "Bearer $auth" }
+            $form = @{
+              projectSlug = 'githalo'
+              signingPolicySlug = 'test-signing'
+              artifactConfigurationSlug = $config
+              artifact = Get-Item $archive
+              description = "GitHalo 0.10.2 $label. Direct test upload only. Build 49707485789. No verified origin. Do not release."
+              'parameters.version' = $version
+            }
+            $result = Invoke-WebRequest -Method Post -Headers $headers -Form $form -Uri "$requests/SubmitWithArtifact" -MaximumRedirection 0
+            if ($result.StatusCode -ne 201) { throw 'Expected a new signing request' }
+            $location = [string](@($result.Headers.Location)[0])
+            $id = [guid]($location.TrimEnd('/').Split('/')[-1])
+            "Test request: $id"
+            for ($i=0; $i -lt 100; $i++) {
+              $state = Invoke-RestMethod -Headers $headers -Uri "$requests/$id/Status"
+              if ($state.isFinalStatus) { break }
+              Start-Sleep -Seconds 3
+            }
+            if ($state.status -ne 'Completed') { throw "Test signing status $($state.workflowStatus)" }
+            Invoke-WebRequest -Headers $headers -Uri "$requests/$id/SignedArtifact" -OutFile "$out/$label-result.zip"
+            Expand-Archive -LiteralPath "$out/$label-result.zip" -DestinationPath "$out/$label-signed"
+            ./client/windows/verify-test-signature.ps1 -Path "$out/$label-signed/$exe" -Version $version
+          }
+          Invoke-GitHaloTestSigning 'app' 'githalo-windows-x64' "$out/app.zip" 'GitHalo.exe'
+          $stage = "$out/payload"
+          [void][IO.Directory]::CreateDirectory($stage)
+          Copy-Item -LiteralPath @("$out/app-signed/GitHalo.exe", "LICENSE", "NOTICE") -Destination $stage
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $crt = Get-ChildItem "$env:VCToolsRedistDir/x64" -Directory -Filter "Microsoft.VC*.CRT" |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if (!$crt) { throw 'No x64 CRT found' }
+          Copy-Item "$($crt.FullName)/*.dll" -Destination $stage
+          [IO.Compression.ZipFile]::CreateFromDirectory($stage, "$out/GitHalo-$version-windows-x86_64.zip")
+          $download = Join-Path $out 'innosetup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $download
+          if ((Get-FileHash $download).Hash -ne '8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0') { throw 'Inno Setup checksum mismatch' }
+          $signature = Get-AuthenticodeSignature $download
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Pyrsys B.V.') { throw 'Invalid Inno Setup signature' }
+          $tools = Join-Path $out 'inno'
+          $process = Start-Process $download -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/NOICONS', "/DIR=$tools") -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed: $($process.ExitCode)" }
+          $zip = "$out/GitHalo-$env:GITHALO_VERSION-windows-x86_64.zip"
+          ./client/windows/installer.ps1 -ArchivePath $zip -IsccPath "$tools/ISCC.exe"
+          $setup = "GitHalo-$version-windows-x86_64-setup.exe"
+          Compress-Archive -LiteralPath "$out/$setup" -DestinationPath "$out/setup.zip"
+          Invoke-GitHaloTestSigning 'setup' 'githalo-windows-x64-setup' "$out/setup.zip" $setup
