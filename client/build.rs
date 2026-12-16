@@ -24,11 +24,30 @@ fn main() {
             std::env::var_os("GPUI_FXC_PATH").map(|p| PathBuf::from(p).with_file_name("rc.exe"))
         })
         .unwrap_or_else(|| PathBuf::from("rc.exe"));
-    let res =
-        PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR")).join("githalo.res");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
+    let res = out.join("githalo.res");
+    // Keep the PE version resource and the installer on the same Cargo version.
+    let version = env!("CARGO_PKG_VERSION");
+    let parts = [
+        env!("CARGO_PKG_VERSION_MAJOR"),
+        env!("CARGO_PKG_VERSION_MINOR"),
+        env!("CARGO_PKG_VERSION_PATCH"),
+    ]
+    .map(|part| part.parse::<u16>().expect("Windows version component"));
+    let [major, minor, patch] = parts;
+    std::fs::write(
+        out.join("githalo-version.h"),
+        format!(
+            "#define GITHALO_VERSION {major},{minor},{patch},0\n\
+             #define GITHALO_VERSION_TEXT \"{version}\"\n"
+        ),
+    )
+    .expect("cannot generate Windows version resource header");
     let status = Command::new(compiler)
         .current_dir("windows")
-        .args(["/nologo", "/fo"])
+        .args(["/nologo", "/i"])
+        .arg(&out)
+        .arg("/fo")
         .arg(&res)
         .arg("githalo.rc")
         .status()

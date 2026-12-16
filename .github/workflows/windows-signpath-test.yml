@@ -1,0 +1,137 @@
+name: Windows SignPath test
+
+# Test certificates only. This workflow cannot publish or update a release.
+on:
+  push:
+    branches: [codex/signpath-windows-test]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: windows-signpath-test
+  cancel-in-progress: false
+
+jobs:
+  sign:
+    if: github.repository == 'chobitsX/githalo'
+    runs-on: windows-latest
+    timeout-minutes: 65
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: client -> target
+          save-if: 'false'
+
+      - name: Build GitHalo from the checked-out revision
+        id: build
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          & "$vs/Common7/Tools/Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          $out = "$env:RUNNER_TEMP/githalo-signing"
+          ./client/windows/package.ps1 -OutputDirectory $out
+          $archive = @(Get-ChildItem -LiteralPath $out -Filter '*.zip')
+          if ($archive.Count -ne 1 -or $archive[0].Name -notmatch '^GitHalo-(\d+\.\d+\.\d+)-windows-x86_64\.zip$') {
+            throw 'Expected exactly one versioned Windows x64 ZIP'
+          }
+          $version = $Matches[1]
+          Expand-Archive -LiteralPath $archive[0].FullName -DestinationPath "$out/payload"
+          $info = (Get-Item "$out/payload/GitHalo.exe").VersionInfo
+          if ($info.ProductName -cne 'GitHalo' -or $info.ProductVersion -cne $version) {
+            throw 'GitHalo.exe must identify the same product and version as the package'
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "SIGNING_DIR=$out" >> $env:GITHUB_ENV
+          "GITHALO_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Stage only GitHalo.exe for signing
+        id: app
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-githalo-app-${{ github.run_attempt }}
+          path: ${{ env.SIGNING_DIR }}/payload/GitHalo.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Test-sign GitHalo.exe
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_TEST_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: githalo
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: githalo-windows-x64
+          github-artifact-id: ${{ steps.app.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.build.outputs.version }}"
+          wait-for-completion: true
+          output-artifact-directory: ${{ env.SIGNING_DIR }}/signed-app
+
+      - name: Verify application and package the signed payload
+        run: |
+          $out = $env:SIGNING_DIR
+          $app = "$out/signed-app/GitHalo.exe"
+          ./client/windows/verify-test-signature.ps1 -Path $app -Version $env:GITHALO_VERSION
+          Copy-Item -LiteralPath $app -Destination "$out/payload/GitHalo.exe" -Force
+          $zip = "$out/GitHalo-$env:GITHALO_VERSION-windows-x86_64.zip"
+          [IO.Compression.ZipFile]::CreateFromDirectory("$out/payload", "$zip.tmp")
+          Move-Item -LiteralPath "$zip.tmp" -Destination $zip -Force
+          $hash = (Get-FileHash -LiteralPath $zip).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$zip.sha256", "$hash  $(Split-Path $zip -Leaf)`n", [Text.Encoding]::ASCII)
+          Expand-Archive -LiteralPath $zip -DestinationPath "$out/check"
+          if ((Get-FileHash "$out/check/GitHalo.exe").Hash -ne (Get-FileHash $app).Hash) {
+            throw 'Portable ZIP does not contain the signed application'
+          }
+          "Portable ZIP SHA-256: $hash" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Build installer from the verified portable ZIP
+        run: |
+          $out = $env:SIGNING_DIR
+          $download = Join-Path $out 'innosetup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $download
+          if ((Get-FileHash $download).Hash -ne '8A5A6711C3766A6E5FB74F280BA0E3551E719CE94538D901FDBD1F8F9920B3F0') { throw 'Inno Setup checksum mismatch' }
+          $signature = Get-AuthenticodeSignature $download
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'O=Pyrsys B.V.') { throw 'Invalid Inno Setup signature' }
+          $tools = Join-Path $out 'inno'
+          $process = Start-Process $download -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/NOICONS', "/DIR=$tools") -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup installation failed: $($process.ExitCode)" }
+          $zip = "$out/GitHalo-$env:GITHALO_VERSION-windows-x86_64.zip"
+          ./client/windows/installer.ps1 -ArchivePath $zip -IsccPath "$tools/ISCC.exe"
+
+      - name: Stage only the installer for signing
+        id: setup
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-githalo-setup-${{ github.run_attempt }}
+          path: ${{ env.SIGNING_DIR }}/GitHalo-${{ steps.build.outputs.version }}-windows-x86_64-setup.exe
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Test-sign installer
+        uses: SignPath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_TEST_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: githalo
+          signing-policy-slug: test-signing
+          artifact-configuration-slug: githalo-windows-x64-setup
+          github-artifact-id: ${{ steps.setup.outputs.artifact-id }}
+          parameters: |
+            version: "${{ steps.build.outputs.version }}"
+          wait-for-completion: true
+          output-artifact-directory: ${{ env.SIGNING_DIR }}/signed-setup
+
+      - name: Verify installer without publishing test builds
+        run: |
+          $setup = "$env:SIGNING_DIR/signed-setup/GitHalo-$env:GITHALO_VERSION-windows-x86_64-setup.exe"
+          ./client/windows/verify-test-signature.ps1 -Path $setup -Version $env:GITHALO_VERSION
+          "Test signing only. No release was published." >> $env:GITHUB_STEP_SUMMARY

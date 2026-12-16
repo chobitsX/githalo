@@ -10,6 +10,11 @@
 AppId={{B57E7979-CFA7-41D5-A28F-1838716C41E1}
 AppName=GitHalo
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoTextVersion={#AppVersion}
+VersionInfoProductName=GitHalo
+VersionInfoProductVersion={#AppVersion}.0
+VersionInfoProductTextVersion={#AppVersion}
 AppPublisher=GitHalo Contributors
 AppPublisherURL=https://github.com/chobitsX/githalo
 AppSupportURL=https://github.com/chobitsX/githalo/issues

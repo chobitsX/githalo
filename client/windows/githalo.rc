@@ -1,1 +1,31 @@
+#include "githalo-version.h"
+
 1 ICON "githalo.ico"
+
+1 VERSIONINFO
+FILEVERSION GITHALO_VERSION
+PRODUCTVERSION GITHALO_VERSION
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "GitHalo Contributors"
+            VALUE "FileDescription", "GitHalo"
+            VALUE "FileVersion", GITHALO_VERSION_TEXT
+            VALUE "InternalName", "GitHalo"
+            VALUE "OriginalFilename", "GitHalo.exe"
+            VALUE "ProductName", "GitHalo"
+            VALUE "ProductVersion", GITHALO_VERSION_TEXT
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
