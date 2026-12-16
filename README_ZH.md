@@ -15,6 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/chobitsX/githalo/releases/latest"><strong>立即下载最新版</strong></a> ·
+  <a href="CODE_SIGNING.md#中文">代码签名政策（Code signing policy）</a> ·
   <a href="#核心能力一览">对比其他工具</a> ·
   <a href="#核心亮点">核心亮点</a> ·
   <a href="#界面实机预览">深色界面实拍</a> ·
@@ -277,6 +278,8 @@ cargo test --release --locked --no-default-features --test integration first_rel
 > **已签名并通过 Apple 官方公证**：官方发布的 macOS 安装包均使用 Apple Developer ID 证书（Hardened Runtime）签名、通过 Apple Notary Service 公证并离线装订票据，拖入 `/Applications` 后即可直接运行，无 Gatekeeper 隔离告警。
 
 ### Windows x64 与 WSL2
+
+有关 Windows 签名状态、审核分工与发布者验证方法，请参阅[代码签名政策（Code signing policy）](CODE_SIGNING.md#中文)。
 
 请先安装 Git for Windows 并确保终端可执行 `git`，按需选择以下安装包：
 

@@ -15,6 +15,7 @@
 
 <p align="center">
   <a href="https://github.com/chobitsX/githalo/releases/latest"><strong>Download Latest</strong></a> ·
+  <a href="CODE_SIGNING.md">Code signing policy</a> ·
   <a href="#at-a-glance">Compare</a> ·
   <a href="#core-highlights">Highlights</a> ·
   <a href="#visual-walkthrough">Screenshots</a> ·
@@ -277,6 +278,8 @@ In-app **Check for Updates** automatically matches and SHA-256 verifies the pack
 > **Signed & Apple-Notarized:** Official macOS release builds are signed with an Apple Developer ID certificate (Hardened Runtime), notarized by Apple, and stapled for offline Gatekeeper verification — drag to `/Applications` and open directly with no quarantine warnings.
 
 ### Windows x64 & WSL2
+
+See the [Code signing policy](CODE_SIGNING.md) for Windows signing status, review responsibilities and how to check the publisher.
 
 Install Git for Windows and ensure `git` is on PATH. Choose either package:
 
