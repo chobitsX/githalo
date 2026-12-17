@@ -1,5 +1,6 @@
 use super::browse_cache::{DetailKey, Details, Page};
 use super::*;
+use crate::project_files::{EditorFile, FileVersion, ProjectFileSave};
 use crate::tr;
 use crate::tr_format;
 use crate::{history, project_files};
@@ -257,6 +258,7 @@ impl Workspace {
         self.file_search = Default::default();
         self.open_project_files.clear();
         self.active_project_file = None;
+        self.project_file_redirect = None;
         self.tree_loading = false;
         self.message = None;
         self.refresh = Default::default();
@@ -1051,6 +1053,7 @@ impl Workspace {
             return;
         };
         self.active_project_file = Some(path.clone());
+        self.project_file_redirect = None;
         self.request_project_ignores(&[]);
         if !force_reload && self.project_file_requests.contains_key(&path) {
             return;
@@ -1073,6 +1076,8 @@ impl Workspace {
                 content: None,
                 error: None,
                 revision: 0,
+                version: None,
+                from_save: false,
                 gutter_diff: Arc::default(),
                 inline_blame: None,
                 inline_blame_loading: false,
@@ -1099,13 +1104,28 @@ impl Workspace {
             return;
         }
         self.project_file_requests.insert(path.clone(), request);
+        #[cfg(windows)]
+        let open = if foreground {
+            self.open_project_files
+                .iter()
+                .filter(|f| f.path != path && f.content.is_some())
+                .map(|f| f.path.clone())
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let pool = if foreground {
             &self.runtime.detail
         } else {
             &self.runtime.prefetch
         };
         pool.run(move || {
-            let result = project_files::read_file(&root, &path);
+            let result = project_files::read_for_editor(
+                &root,
+                &path,
+                #[cfg(windows)]
+                &open,
+            );
             Event::ProjectFileLoaded {
                 request,
                 path,
@@ -1202,26 +1222,52 @@ impl Workspace {
     }
 
     pub(super) fn save_project_file(&mut self, path: PathBuf, content: String) {
-        #[cfg(feature = "desktop")]
-        if crate::image_diff::supported(&path) {
-            return;
-        }
-        let Some(target) = self.current_target() else {
+        let Some(expected) = self
+            .open_project_files
+            .iter()
+            .find(|f| f.path == path)
+            .and_then(|f| f.version)
+        else {
             return;
         };
+        let _ = self.save_project_files(vec![ProjectFileSave {
+            path,
+            expected,
+            content,
+        }]);
+    }
+
+    /// Serialize explicit saves and save-before-close with other file mutations.
+    /// The reply is sent only once the workspace has applied successful writes.
+    pub fn save_project_files(
+        &mut self,
+        saves: Vec<ProjectFileSave>,
+    ) -> Receiver<Result<(), String>> {
+        let (reply, receiver) = async_channel::bounded(1);
+        let Some(target) = self.current_target() else {
+            return receiver;
+        };
         if self.writing(target.id) {
-            self.message = Some(tr!(WORKSPACE_BUSY_SAVE_FILE).to_owned());
-            return;
+            let err = tr!(WORKSPACE_BUSY_SAVE_FILE).to_owned();
+            self.message = Some(err.clone());
+            let _ = reply.try_send(Err(err));
+            return receiver;
         }
-        let target_clone = target.clone();
         self.runtime.file_io.run(move || {
-            let result = project_files::write_file(&target_clone.root, &path, &content)
-                .map(|()| ProjectFileMutation::Saved { path, content });
-            Event::ProjectFileMutated {
-                target: target_clone,
+            let mut saved = Vec::new();
+            let result = saves.into_iter().try_for_each(|save| {
+                let version = save.write(&target.root)?;
+                saved.push((save, version));
+                Ok(())
+            });
+            Event::ProjectFilesSaved {
+                target,
+                saved,
                 result,
+                reply,
             }
         });
+        receiver
     }
 
     pub(super) fn create_project_file(&mut self, path: PathBuf) {
@@ -1302,34 +1348,51 @@ impl Workspace {
 
     pub(super) fn apply_project_file_loaded(
         &mut self,
-        path: PathBuf,
-        result: Result<ProjectFileContent, String>,
+        mut path: PathBuf,
+        result: Result<EditorFile, String>,
     ) {
         self.project_file_requests.remove(&path);
-        let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) else {
+        let Some(index) = self.open_project_files.iter().position(|f| f.path == path) else {
             return;
         };
+        // Only redirect an initial placeholder. Reloading an existing tab must
+        // never drop its editor or replace a different tab's unsaved buffer.
+        if self.open_project_files[index].content.is_none()
+            && let Ok(loaded) = &result
+            && loaded.path != path
+        {
+            if self.active_project_file.as_ref() == Some(&path) {
+                self.project_file_redirect = Some((path.clone(), loaded.path.clone()));
+                self.active_project_file = Some(loaded.path.clone());
+            }
+            if self
+                .open_project_files
+                .iter()
+                .any(|f| f.path == loaded.path)
+            {
+                self.close_project_file(&path);
+                return;
+            }
+            path = loaded.path.clone();
+            self.open_project_files[index].path = path.clone();
+        }
+        let entry = &mut self.open_project_files[index];
         entry.loading = false;
         entry.gutter_diff = Arc::default();
-        let needs_markers = matches!(
-            &result,
-            Ok(ProjectFileContent::Text {
-                truncated: false,
-                ..
-            })
-        );
         match result {
-            Ok(content) => {
-                entry.content = Some(content);
+            Ok(loaded) => {
+                entry.content = Some(loaded.content);
+                entry.version = loaded.version;
+                entry.from_save = false;
                 entry.error = None;
                 entry.revision = entry.revision.saturating_add(1);
+                if entry.version.is_some() {
+                    self.refresh_project_file_gutter(path);
+                }
             }
             Err(err) => {
                 entry.error = Some(err);
             }
-        }
-        if needs_markers {
-            self.refresh_project_file_gutter(path);
         }
     }
 
@@ -1353,6 +1416,44 @@ impl Workspace {
         }
     }
 
+    pub(super) fn apply_project_files_saved(
+        &mut self,
+        target: WorktreeTarget,
+        saved: Vec<(ProjectFileSave, FileVersion)>,
+        result: &Result<(), String>,
+    ) {
+        if self.current_target().as_ref() != Some(&target) {
+            if !saved.is_empty() {
+                self.start_dirty_check(target.id);
+            }
+            return;
+        }
+        if !saved.is_empty() {
+            for (ProjectFileSave { path, content, .. }, version) in saved {
+                self.project_file_requests.remove(&path);
+                if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
+                    entry.content = Some(ProjectFileContent::Text {
+                        total_bytes: content.len() as u64,
+                        content,
+                        truncated: false,
+                    });
+                    entry.error = None;
+                    entry.loading = false;
+                    entry.version = Some(version);
+                    entry.from_save = true;
+                    entry.revision = entry.revision.saturating_add(1);
+                }
+                self.message = Some(tr_format!(WorkspaceDetailsSavedFile, path = path.display()));
+                self.refresh_project_file_gutter(path);
+            }
+            self.load_project_git_status();
+            self.load_working_changes();
+        }
+        if let Err(err) = result {
+            self.message = Some(err.clone());
+        }
+    }
+
     pub(super) fn apply_project_file_mutated(
         &mut self,
         target: WorktreeTarget,
@@ -1367,24 +1468,6 @@ impl Workspace {
             return;
         }
         match result {
-            Ok(ProjectFileMutation::Saved { path, content }) => {
-                self.project_file_requests.remove(&path);
-                let bytes = content.len() as u64;
-                if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
-                    entry.content = Some(ProjectFileContent::Text {
-                        content,
-                        total_bytes: bytes,
-                        truncated: false,
-                    });
-                    entry.error = None;
-                    entry.loading = false;
-                    entry.revision = entry.revision.saturating_add(1);
-                }
-                self.message = Some(tr_format!(WorkspaceDetailsSavedFile, path = path.display()));
-                self.load_project_git_status();
-                self.refresh_project_file_gutter(path.clone());
-                self.load_working_changes();
-            }
             Ok(ProjectFileMutation::CreatedFile(path)) => {
                 // Ensure ancestor dirs are expanded so the newly created file is visible.
                 let mut cur = path.parent();

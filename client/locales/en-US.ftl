@@ -1114,6 +1114,7 @@ file-failed-read-file-information = Could not read file information for { $relat
 file-failed-read-relative-e = Could not read { $relative } ({ $e })
 file-failed-rename = Could not rename { $from } to { $to } ({ $e })
 file-failed-save-file = Could not save file { $relative } ({ $e })
+file-save-conflict = { $relative } has changed on disk or was deleted. Your edits are still in the editor. Copy them before reloading the file.
 file-invalid-file-path = Invalid file path
 file-invalid-parent-directory = Invalid parent directory
 file-new-name-same-original = The new name is the same as the original

@@ -5,11 +5,12 @@ pub mod search;
 use crate::tr;
 use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
     fs,
-    io::Read,
+    io::{Read, Seek, Write},
     path::{Component, Path, PathBuf},
     process::Stdio,
 };
@@ -100,6 +101,10 @@ fn canonical_root(root: &Path) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn resolve_existing(root: &Path, relative: &Path) -> Result<PathBuf, String> {
+    resolve_with_root(root, relative).map(|(_, real)| real)
+}
+
+fn resolve_with_root(root: &Path, relative: &Path) -> Result<(PathBuf, PathBuf), String> {
     validate_relative(relative, false)?;
     let root_real = canonical_root(root)?;
     let full = root_real.join(relative);
@@ -109,7 +114,38 @@ pub(crate) fn resolve_existing(root: &Path, relative: &Path) -> Result<PathBuf, 
     if !real.starts_with(&root_real) {
         return Err(tr!(FILE_TARGET_PATH_OUTSIDE_REPOSITORY_WORKTREE).into());
     }
-    Ok(real)
+    Ok((root_real, real))
+}
+
+/// Git can retain the old spelling after a case-only rename. Trust the name
+/// returned by the filesystem, never a case-folded key shared by two files.
+/// Preserve the logical path through symlinks and case-sensitive WSL paths.
+#[cfg(windows)]
+pub fn disk_spelling(root: &Path, relative: &Path) -> PathBuf {
+    if !crate::wsl::is_wsl_path(root)
+        && let Ok((base, real)) = resolve_with_root(root, relative)
+    {
+        return resolved_spelling(&base, &real, relative);
+    }
+    relative.to_owned()
+}
+
+#[cfg(windows)]
+fn resolved_spelling(base: &Path, real: &Path, relative: &Path) -> PathBuf {
+    if let Ok(disk) = real.strip_prefix(base)
+        && disk != relative
+        && case_variant(disk, relative)
+    {
+        return disk.to_owned();
+    }
+    relative.to_owned()
+}
+
+#[cfg(windows)]
+fn case_variant(a: &Path, b: &Path) -> bool {
+    a.iter()
+        .map(|p| p.to_string_lossy().to_lowercase())
+        .eq(b.iter().map(|p| p.to_string_lossy().to_lowercase()))
 }
 
 fn resolve_new_target(root: &Path, relative: &Path) -> Result<PathBuf, String> {
@@ -231,7 +267,54 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
 
 pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, String> {
     let real = resolve_existing(root, relative)?;
-    let meta = fs::metadata(&real).map_err(|e| {
+    read_resolved(&real, relative)
+}
+
+pub(crate) struct EditorFile {
+    pub path: PathBuf,
+    pub content: ProjectFileContent,
+    pub version: Option<FileVersion>,
+}
+
+pub(crate) fn read_for_editor(
+    root: &Path,
+    relative: &Path,
+    #[cfg(windows)] open: &[PathBuf],
+) -> Result<EditorFile, String> {
+    let (base, real) = resolve_with_root(root, relative)?;
+    #[cfg(windows)]
+    let path = if crate::wsl::is_wsl_path(root) {
+        relative.to_owned()
+    } else {
+        let disk = resolved_spelling(&base, &real, relative);
+        // The file may have been renamed since its first tab was opened.
+        // Only reuse a different path if the filesystem still resolves both
+        // spellings to this very same path (case-sensitive directories exist).
+        open.iter()
+            .find(|other| {
+                **other != disk
+                    && case_variant(other, &disk)
+                    && base.join(other).canonicalize().is_ok_and(|p| p == real)
+            })
+            .cloned()
+            .unwrap_or(disk)
+    };
+    #[cfg(not(windows))]
+    let path = {
+        let _ = base;
+        relative.to_owned()
+    };
+    let content = read_resolved(&real, relative)?;
+    let version = FileVersion::for_editor(&content);
+    Ok(EditorFile {
+        path,
+        content,
+        version,
+    })
+}
+
+fn read_resolved(real: &Path, relative: &Path) -> Result<ProjectFileContent, String> {
+    let meta = fs::metadata(real).map_err(|e| {
         tr_format!(
             FileFailedReadFileInformation,
             relative = relative.display(),
@@ -242,11 +325,11 @@ pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, Str
         return Ok(ProjectFileContent::Directory);
     }
     let total_bytes = meta.len();
-    let mut file = fs::File::open(&real)
+    let mut file = fs::File::open(real)
         .map_err(|e| tr_format!(FileFailedOpen, relative = relative.display(), e))?;
     let mut buf = Vec::new();
     let read_cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
-    file.by_ref()
+    Read::by_ref(&mut file)
         .take(read_cap)
         .read_to_end(&mut buf)
         .map_err(|e| tr_format!(FileFailedReadRelativeE, relative = relative.display(), e))?;
@@ -266,14 +349,83 @@ pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, Str
     })
 }
 
-pub fn write_file(root: &Path, relative: &Path, content: &str) -> Result<(), String> {
-    let full = resolve_new_target(root, relative)?;
-    if let Some(parent) = full.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| tr_format!(CommonFailedCreateDirectory, parent = parent.display(), e))?;
+/// Fingerprint the UTF-8 text, including line endings, before editor normalization.
+/// Lossy previews will not match the original bytes and cannot overwrite them.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FileVersion {
+    len: u64,
+    digest: [u8; 32],
+}
+
+impl FileVersion {
+    fn of(bytes: &[u8]) -> Self {
+        Self {
+            len: bytes.len() as u64,
+            digest: Sha256::digest(bytes).into(),
+        }
     }
-    fs::write(&full, content.as_bytes())
-        .map_err(|e| tr_format!(FileFailedSaveFile, relative = relative.display(), e))
+
+    fn for_editor(content: &ProjectFileContent) -> Option<Self> {
+        match content {
+            ProjectFileContent::Text {
+                content,
+                truncated: false,
+                ..
+            } => Some(Self::of(content.as_bytes())),
+            _ => None,
+        }
+    }
+}
+
+pub struct ProjectFileSave {
+    pub path: PathBuf,
+    pub expected: FileVersion,
+    pub content: String,
+}
+
+impl ProjectFileSave {
+    /// Verify and write on the same handle. Never create or truncate a file
+    /// before the comparison, even when the user saves on close.
+    pub(crate) fn write(&self, root: &Path) -> Result<FileVersion, String> {
+        let relative = &self.path;
+        let conflict = || tr_format!(FileSaveConflict, relative = relative.display());
+        let failed =
+            |e: std::io::Error| tr_format!(FileFailedSaveFile, relative = relative.display(), e);
+        let full = resolve_existing(root, relative).map_err(|_| conflict())?;
+        let mut options = fs::OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        }
+        let mut file = options.open(full).map_err(failed)?;
+        #[cfg(unix)]
+        file.try_lock().map_err(|err| failed(err.into()))?;
+        let meta = file.metadata().map_err(failed)?;
+        let next = FileVersion::of(self.content.as_bytes());
+        if !meta.is_file() || (meta.len() != self.expected.len && meta.len() != next.len) {
+            return Err(conflict());
+        }
+        let mut hash = Sha256::new();
+        let bytes = std::io::copy(&mut Read::by_ref(&mut file).take(meta.len() + 1), &mut hash)
+            .map_err(failed)?;
+        let current = FileVersion {
+            len: bytes,
+            digest: hash.finalize().into(),
+        };
+        // A retry after a partially successful multi-file save is harmless.
+        if current == next {
+            return Ok(next);
+        }
+        if current != self.expected {
+            return Err(conflict());
+        }
+        file.rewind().map_err(failed)?;
+        file.write_all(self.content.as_bytes()).map_err(failed)?;
+        file.set_len(next.len).map_err(failed)?;
+        Ok(next)
+    }
 }
 
 pub fn create_file(root: &Path, relative: &Path) -> Result<(), String> {
@@ -290,7 +442,8 @@ pub fn create_file(root: &Path, relative: &Path) -> Result<(), String> {
             )
         })?;
     }
-    fs::write(&full, b"")
+    fs::File::create_new(&full)
+        .map(|_| ())
         .map_err(|e| tr_format!(FileFailedCreateFile, relative = relative.display(), e))
 }
 
@@ -683,7 +836,14 @@ mod tests {
 
         create_dir(&root, Path::new("src/nested")).unwrap();
         create_file(&root, Path::new("src/nested/hello.rs")).unwrap();
-        write_file(&root, Path::new("src/nested/hello.rs"), "fn main() {}\n").unwrap();
+        ProjectFileSave {
+            path: "src/nested/hello.rs".into(),
+            expected: FileVersion::of(b""),
+            content: "fn main() {}\n".into(),
+        }
+        .write(&root)
+        .unwrap();
+        assert!(create_file(&root, Path::new("src/nested/hello.rs")).is_err());
 
         let content = read_file(&root, Path::new("src/nested/hello.rs")).unwrap();
         assert_eq!(
@@ -720,6 +880,57 @@ mod tests {
         assert!(!root.join("src/nested/app.rs").exists());
         delete_entry(&root, Path::new("src")).unwrap();
         assert!(!root.join("src").exists());
+    }
+
+    #[test]
+    fn editor_detects_eol_changes_and_never_truncates_a_newer_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("draft.txt");
+        let mut save = ProjectFileSave {
+            path: "draft.txt".into(),
+            expected: FileVersion::of(b"a\r\nb\n"),
+            content: "x".into(),
+        };
+        fs::write(&file, b"a\nb\r\n").unwrap();
+        assert!(save.write(dir.path()).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"a\nb\r\n");
+        fs::write(&file, b"a\r\nb\n").unwrap();
+        let first = save.write(dir.path()).unwrap();
+        assert_eq!(save.write(dir.path()).unwrap(), first);
+        save.content = "y".into();
+        assert!(save.write(dir.path()).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"x");
+        save.expected = first;
+        save.content.clear();
+        save.write(dir.path()).unwrap();
+        assert!(fs::read(&file).unwrap().is_empty());
+    }
+
+    #[test]
+    fn editor_concurrent_writers_cannot_both_replace_the_same_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("draft.txt");
+        fs::write(&file, b"old").unwrap();
+        let start = std::sync::Barrier::new(2);
+        let write = |content: &str| {
+            let save = ProjectFileSave {
+                path: "draft.txt".into(),
+                expected: FileVersion::of(b"old"),
+                content: content.into(),
+            };
+            start.wait();
+            save.write(dir.path())
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let a = s.spawn(|| write("one"));
+            let b = write("two");
+            (a.join().unwrap(), b)
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(
+            fs::read(&file).unwrap(),
+            if a.is_ok() { b"one" } else { b"two" }
+        );
     }
 
     #[test]

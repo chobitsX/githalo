@@ -146,6 +146,8 @@ pub struct OpenProjectFile {
     pub content: Option<ProjectFileContent>,
     pub error: Option<String>,
     pub revision: u64,
+    pub version: Option<crate::project_files::FileVersion>,
+    pub from_save: bool,
     pub gutter_diff: Arc<GutterDiffMap>,
     pub inline_blame: Option<Arc<Vec<BlameLine>>>,
     pub inline_blame_loading: bool,
@@ -368,7 +370,7 @@ enum Event {
     ProjectFileLoaded {
         request: u64,
         path: PathBuf,
-        result: Result<ProjectFileContent, String>,
+        result: Result<crate::project_files::EditorFile, String>,
     },
     ProjectFileBlameLoaded {
         request: u64,
@@ -384,6 +386,15 @@ enum Event {
         target: WorktreeTarget,
         result: Result<ProjectFileMutation, String>,
     },
+    ProjectFilesSaved {
+        target: WorktreeTarget,
+        saved: Vec<(
+            crate::project_files::ProjectFileSave,
+            crate::project_files::FileVersion,
+        )>,
+        result: Result<(), String>,
+        reply: async_channel::Sender<Result<(), String>>,
+    },
     NestedScan {
         target: WorktreeTarget,
         outcome: NestedScanOutcome,
@@ -397,7 +408,6 @@ enum Event {
 }
 
 enum ProjectFileMutation {
-    Saved { path: PathBuf, content: String },
     CreatedFile(PathBuf),
     CreatedDir(PathBuf),
     Renamed { from: PathBuf, to: PathBuf },
@@ -470,6 +480,7 @@ pub struct Workspace {
     pub project_git_status: BTreeMap<PathBuf, FileGitStatus>,
     pub open_project_files: Vec<OpenProjectFile>,
     pub active_project_file: Option<PathBuf>,
+    pub project_file_redirect: Option<(PathBuf, PathBuf)>,
     pub message: Option<String>,
     pub history_loading: bool,
     pub changes_loading: bool,
@@ -592,6 +603,7 @@ impl Workspace {
                 project_git_status: BTreeMap::new(),
                 open_project_files: vec![],
                 active_project_file: None,
+                project_file_redirect: None,
                 message: None,
                 history_loading: false,
                 changes_loading: false,
@@ -1757,6 +1769,15 @@ impl Workspace {
             }
             Event::ProjectFileMutated { target, result } => {
                 self.apply_project_file_mutated(target, result);
+            }
+            Event::ProjectFilesSaved {
+                target,
+                saved,
+                result,
+                reply,
+            } => {
+                self.apply_project_files_saved(target, saved, &result);
+                let _ = reply.try_send(result);
             }
             Event::NestedScan {
                 target,

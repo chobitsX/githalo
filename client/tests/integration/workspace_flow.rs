@@ -2661,6 +2661,190 @@ fn repository_notes_are_bound_to_the_clone_and_only_repaint_the_sidebar() {
 }
 
 #[test]
+fn project_editor_rejects_overwriting_a_changed_or_deleted_file() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "save", "base");
+    let path = Path::new("src/编辑 本地.txt");
+    let file = repo.join(path);
+    fs::write(&file, b"one\r\n").unwrap();
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("settle", settled);
+    h.workspace.dispatch(Action::OpenProjectFile(path.into()));
+    h.wait("read original", |w| {
+        w.open_project_files[0].content.is_some()
+    });
+    let save = |h: &mut Harness, draft: &str| {
+        h.workspace.message = None;
+        h.workspace.dispatch(Action::SaveProjectFile {
+            path: path.into(),
+            content: draft.into(),
+        });
+        h.wait("finish save", |w| w.message.is_some());
+    };
+    let revision = h.workspace.open_project_files[0].revision;
+    fs::write(&file, b"two\r\n").unwrap();
+    save(&mut h, "draft");
+    assert_eq!(fs::read(&file).unwrap(), b"two\r\n");
+    assert_eq!(h.workspace.open_project_files[0].revision, revision);
+    h.workspace.dispatch(Action::ReloadProjectFile(path.into()));
+    h.wait("explicit reload", |w| {
+        w.open_project_files[0].revision > revision
+    });
+    save(&mut h, "new\r\n");
+    assert_eq!(fs::read(&file).unwrap(), b"new\r\n");
+    save(&mut h, "again");
+    assert_eq!(fs::read(&file).unwrap(), b"again");
+    fs::remove_file(&file).unwrap();
+    save(&mut h, "stale");
+    assert!(!file.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn project_editor_reuses_search_and_tree_paths_after_a_case_only_rename() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "spelling", "base");
+    let disk = Path::new("Src/Main.RS");
+    fs::rename(repo.join("src"), repo.join("temp-dir")).unwrap();
+    fs::rename(repo.join("temp-dir"), repo.join("Src")).unwrap();
+    fs::rename(repo.join("Src/main.rs"), repo.join("Src/temp.rs")).unwrap();
+    fs::rename(repo.join("Src/temp.rs"), repo.join(disk)).unwrap();
+    if !repo.join(MAIN_FILE).exists() {
+        // A case-sensitive parent does not have an alias for the old name.
+        return;
+    }
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("settle", settled);
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.workspace.set_file_search(r"SRC\main.rs", false);
+    h.wait("find tracked path", |w| w.file_search.ready());
+    let hit = h.workspace.file_search.results().unwrap().get(0).unwrap();
+    assert_eq!(hit.path, Path::new(MAIN_FILE));
+    h.workspace
+        .dispatch(Action::OpenProjectFile(hit.path.clone()));
+    h.wait("load search result", |w| {
+        w.open_project_files.iter().any(|f| f.content.is_some())
+    });
+    assert_eq!(h.workspace.active_project_file.as_deref(), Some(disk));
+    h.workspace.dispatch(Action::OpenProjectFile(disk.into()));
+    assert_eq!(h.workspace.open_project_files.len(), 1);
+    h.workspace.dispatch(Action::OpenProjectFile(hit.path));
+    h.wait("reuse the same editor", |w| {
+        w.open_project_files.iter().all(|f| !f.loading)
+    });
+    assert_eq!(h.workspace.open_project_files.len(), 1);
+    assert_eq!(h.workspace.active_project_file.as_deref(), Some(disk));
+    assert_eq!(
+        githalo::project_files::disk_spelling(&repo, Path::new(MAIN_FILE)),
+        disk
+    );
+    h.workspace.dispatch(Action::CloseProjectFile(disk.into()));
+    h.workspace
+        .dispatch(Action::OpenProjectFile(MAIN_FILE.into()));
+    h.workspace.dispatch(Action::OpenProjectFile(disk.into()));
+    h.wait("coalesce concurrent opens", |w| {
+        w.open_project_files.iter().all(|f| !f.loading)
+    });
+    assert_eq!(h.workspace.open_project_files.len(), 1);
+    assert_eq!(h.workspace.active_project_file.as_deref(), Some(disk));
+    fs::rename(repo.join(disk), repo.join("Src/move.rs")).unwrap();
+    fs::rename(repo.join("Src/move.rs"), repo.join("Src/main.rs")).unwrap();
+    h.workspace
+        .dispatch(Action::OpenProjectFile("Src/main.rs".into()));
+    h.wait("reuse the tab after a second rename", |w| {
+        w.open_project_files.iter().all(|f| !f.loading)
+    });
+    assert_eq!(h.workspace.open_project_files.len(), 1);
+    assert_eq!(h.workspace.active_project_file.as_deref(), Some(disk));
+}
+
+#[test]
+fn project_editor_batch_rejects_stale_drafts_even_after_a_background_read() {
+    use githalo::project_files::ProjectFileSave;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "batch", "base");
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("settle", settled);
+    for name in ["a.txt", "b.txt"] {
+        fs::write(repo.join(name), "old\n").unwrap();
+        h.workspace.dispatch(Action::OpenProjectFile(name.into()));
+    }
+    h.wait("read both", |w| {
+        w.open_project_files.iter().all(|f| f.version.is_some())
+    });
+    let drafts = h
+        .workspace
+        .open_project_files
+        .iter()
+        .map(|f| ProjectFileSave {
+            path: f.path.clone(),
+            content: "new\n".into(),
+            expected: f.version.unwrap(),
+        })
+        .collect();
+    fs::write(repo.join("b.txt"), "ext\n").unwrap();
+    h.workspace
+        .dispatch(Action::ReloadProjectFile("b.txt".into()));
+    h.wait("newer disk snapshot", |w| {
+        w.open_project_files[1].revision > 1
+    });
+    let reply = h.workspace.save_project_files(drafts);
+    h.wait("partial batch", |_| !reply.is_empty());
+    assert!(reply.try_recv().unwrap().is_err());
+    assert!(h.workspace.open_project_files[0].from_save);
+    assert!(!h.workspace.open_project_files[1].from_save);
+    assert_eq!(fs::read(repo.join("a.txt")).unwrap(), b"new\n");
+    assert_eq!(fs::read(repo.join("b.txt")).unwrap(), b"ext\n");
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires WSL2 with a case-sensitive filesystem and GITHALO_TEST_WSL_DISTRO"]
+fn wsl_live_project_editor_keeps_case_distinct_files_independent() {
+    let distro = std::env::var("GITHALO_TEST_WSL_DISTRO").unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("githalo-case-")
+        .tempdir_in(format!(r"\\wsl.localhost\{distro}\tmp"))
+        .unwrap();
+    let db = tempdir().unwrap();
+    let repo =
+        githalo::repo_admin::init_repository(&tmp.path().join("repo"), Some("main")).unwrap();
+    let mut h = Harness::open(&db.path().join("board.sqlite3"));
+    fs::write(repo.join("demo.txt"), "lower").unwrap();
+    fs::write(repo.join("Demo.txt"), "upper").unwrap();
+    h.add_repo(&repo, None);
+    for name in ["demo.txt", "Demo.txt"] {
+        h.workspace.dispatch(Action::OpenProjectFile(name.into()));
+        h.wait("open case-sensitive file", |w| {
+            w.open_project_files.iter().all(|f| !f.loading)
+        });
+        assert_eq!(
+            h.workspace.active_project_file.as_deref(),
+            Some(Path::new(name))
+        );
+    }
+    assert_eq!(h.workspace.open_project_files.len(), 2);
+    let file = &h.workspace.open_project_files[1];
+    let reply = h
+        .workspace
+        .save_project_files(vec![githalo::project_files::ProjectFileSave {
+            path: file.path.clone(),
+            expected: file.version.unwrap(),
+            content: "changed".into(),
+        }]);
+    h.wait("write one WSL file", |_| !reply.is_empty());
+    reply.try_recv().unwrap().unwrap();
+    assert_eq!(fs::read(repo.join("Demo.txt")).unwrap(), b"changed");
+    assert_eq!(fs::read(repo.join("demo.txt")).unwrap(), b"lower");
+}
+
+#[test]
 fn file_search_uses_a_worktree_snapshot_and_preserves_the_tree_during_refresh() {
     fn hits(w: &Workspace) -> Vec<PathBuf> {
         let rows = w.file_search.results().unwrap();

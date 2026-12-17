@@ -149,13 +149,12 @@ impl DesktopView {
         if !self.file_results_current() || self.file_viewer_ui.tree_filter.read(cx).is_composing() {
             return;
         }
-        if let Some(hit) = self
-            .workspace
-            .file_search
-            .results()
-            .and_then(|r| r.get(self.workspace.file_search.cursor()))
+        if let Some(rows) = self.workspace.file_search.results().cloned()
+            && let Some(hit) = rows.get(self.workspace.file_search.cursor())
         {
-            self.open_project_file_tab(hit.path, true, window, cx);
+            self.with_search_path(&rows, &hit.path, window, cx, |view, path, window, cx| {
+                view.open_project_file_tab(path, true, window, cx);
+            });
         }
     }
 
@@ -166,11 +165,54 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.with_search_path(rows, path, window, cx, |view, path, window, cx| {
+            view.reveal_project_path(&path, window, cx);
+        });
+    }
+
+    // Resolve only the chosen result, before showing a loading tab. Resolving
+    // the entire index would put filesystem I/O on every search.
+    pub(super) fn with_search_path(
+        &mut self,
+        rows: &Arc<SearchResults>,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, PathBuf, &mut Window, &mut Context<Self>) + 'static,
+    ) {
         // A popup can outlive its query or worktree. Only act on the row
         // that originally opened it, never the current cursor or editor.
         if !self.accepts_file_row(rows) {
             return;
         }
+        #[cfg(windows)]
+        {
+            let Some(target) = self.active_worktree().cloned() else {
+                return;
+            };
+            let rows = rows.clone();
+            let path = path.to_owned();
+            cx.spawn_in(window, async move |weak, cx| {
+                let root = target.root.clone();
+                let path = cx
+                    .background_executor()
+                    .spawn(async move { githalo::project_files::disk_spelling(&root, &path) })
+                    .await;
+                let _ = cx.update(|window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        if view.active_worktree() == Some(&target) && view.accepts_file_row(&rows) {
+                            apply(view, path, window, cx);
+                        }
+                    });
+                });
+            })
+            .detach();
+        }
+        #[cfg(not(windows))]
+        apply(self, path.to_owned(), window, cx);
+    }
+
+    fn reveal_project_path(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
         self.file_viewer_ui
             .tree_filter
             .update(cx, |field, cx| field.clear(window, cx));

@@ -2607,7 +2607,7 @@ impl DesktopView {
             self.apply_pending_dirty_action_now(action, window, cx);
             return;
         }
-        let saves: Vec<(PathBuf, String)> = match &action {
+        let saves = match &action {
             PendingDirtyAction::CloseFile(path) | PendingDirtyAction::ReloadFile(path) => self
                 .file_viewer_ui
                 .collect_dirty_save_for_path(path, cx)
@@ -2615,33 +2615,39 @@ impl DesktopView {
                 .collect(),
             _ => self.file_viewer_ui.collect_dirty_saves(cx),
         };
-        let Some(root) = self.active_worktree().map(|t| t.root.clone()) else {
-            self.apply_pending_dirty_action_now(action, window, cx);
-            return;
-        };
         if saves.is_empty() {
             self.apply_pending_dirty_action_now(action, window, cx);
             return;
         }
-        let main_handle = window.window_handle();
-        let entity = cx.entity().clone();
-        cx.spawn(async move |_this, cx| {
-            let result: Result<(), String> = cx
-                .background_executor()
-                .spawn(async move {
-                    for (path, content) in saves {
-                        project_files::write_file(&root, &path, &content)?;
+        self.save_editor_changes(saves, Some(action), window, cx);
+    }
+
+    fn save_editor_changes(
+        &mut self,
+        saves: Vec<project_files::ProjectFileSave>,
+        action: Option<PendingDirtyAction>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.active_worktree().cloned() else {
+            return;
+        };
+        let reply = self.workspace.save_project_files(saves);
+        cx.spawn_in(window, async move |weak, cx| {
+            let Ok(result) = reply.recv().await else {
+                return;
+            };
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.active_worktree() != Some(&target) {
+                        return;
                     }
-                    Ok(())
-                })
-                .await;
-            let _ = main_handle.update(cx, |_, window, cx| {
-                entity.update(cx, |view, cx| match result {
-                    Ok(()) => {
-                        view.apply_pending_dirty_action_now(action, window, cx);
-                    }
-                    Err(err) => {
-                        view.notice = Some(err.clone());
+                    if let Err(err) = result {
+                        // The dialog owns this error. A second copy in the status
+                        // bar would keep claiming edits are pending after reload.
+                        if view.workspace.message.as_ref() == Some(&err) {
+                            view.workspace.message = None;
+                        }
                         view.open_confirmation(
                             Dialog::ErrorDetail {
                                 title: tr!(WINDOW_FAILED_SAVE_FILE).to_owned(),
@@ -2650,6 +2656,18 @@ impl DesktopView {
                             window,
                             cx,
                         );
+                    } else if let Some(action) = action {
+                        // Never close on edits made while the save was in flight.
+                        let dirty = match &action {
+                            PendingDirtyAction::CloseFile(path)
+                            | PendingDirtyAction::ReloadFile(path) => {
+                                view.file_viewer_ui.is_dirty(path, cx)
+                            }
+                            _ => view.file_viewer_ui.has_dirty_editors(cx),
+                        };
+                        if !dirty {
+                            view.apply_pending_dirty_action_now(action, window, cx);
+                        }
                     }
                 });
             });
@@ -3851,9 +3869,9 @@ impl Render for DesktopView {
                     view.refresh_app_menus(cx);
                 }
             }))
-            .on_action(cx.listener(|view, _: &SaveFile, _, cx| {
+            .on_action(cx.listener(|view, _: &SaveFile, window, cx| {
                 if view.overlay.is_none() {
-                    view.save_active_project_file(cx);
+                    view.save_active_project_file(window, cx);
                 }
             }))
             .on_action(cx.listener(|view, _: &ToggleMarkdownPreview, window, cx| {

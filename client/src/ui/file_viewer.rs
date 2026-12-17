@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 
 use githalo::i18n::MarkdownViewMode;
 use githalo::markdown::{self, ResolvedLink};
-use githalo::project_files::{GutterDiffHunk, GutterDiffKind};
+use githalo::project_files::{FileVersion, GutterDiffHunk, GutterDiffKind, ProjectFileSave};
 use githalo::syntax;
 use githalo::workspace::{
     Action, ChangedFile, FileGitStatus, OpenProjectFile, Panel, ProjectFileContent,
@@ -234,13 +234,10 @@ impl FileViewerUi {
             .collect()
     }
 
-    pub(super) fn collect_dirty_saves(&self, cx: &App) -> Vec<(PathBuf, String)> {
+    pub(super) fn collect_dirty_saves(&self, cx: &App) -> Vec<ProjectFileSave> {
         self.editors
-            .iter()
-            .filter_map(|(path, ed)| {
-                let e = ed.read(cx);
-                (!e.is_read_only() && e.is_dirty()).then(|| (path.clone(), e.text_for_save()))
-            })
+            .values()
+            .filter_map(|ed| ed.read(cx).pending_save())
             .collect()
     }
 
@@ -248,9 +245,22 @@ impl FileViewerUi {
         &self,
         path: &Path,
         cx: &App,
-    ) -> Option<(PathBuf, String)> {
-        let ed = self.editors.get(path)?.read(cx);
-        (!ed.is_read_only() && ed.is_dirty()).then(|| (path.to_path_buf(), ed.text_for_save()))
+    ) -> Option<ProjectFileSave> {
+        self.editors.get(path)?.read(cx).pending_save()
+    }
+
+    fn redirect_open(&mut self, from: &Path, to: &Path) {
+        for path in [&mut self.pending_focus_path, &mut self.selected_tree_path] {
+            if path.as_deref() == Some(from) {
+                *path = Some(to.to_owned());
+            }
+        }
+        if self.pending_inline_blame.remove(from) {
+            self.pending_inline_blame.insert(to.to_owned());
+        }
+        if let Some(anchor) = self.pending_markdown_anchors.remove(from) {
+            self.pending_markdown_anchors.insert(to.to_owned(), anchor);
+        }
     }
 }
 
@@ -396,6 +406,9 @@ impl DesktopView {
             }
         }
 
+        if let Some((from, to)) = self.workspace.project_file_redirect.take() {
+            self.file_viewer_ui.redirect_open(&from, &to);
+        }
         self.sync_file_search(cx);
 
         let open_paths: HashSet<&PathBuf> = self
@@ -413,7 +426,10 @@ impl DesktopView {
 
         for open in &self.workspace.open_project_files {
             if let Some(editor) = self.file_viewer_ui.editors.get(&open.path).cloned() {
-                let force = self.file_viewer_ui.force_reload_paths.remove(&open.path);
+                let force = !open.loading
+                    && self.file_viewer_ui.force_reload_paths.remove(&open.path)
+                    && open.error.is_none()
+                    && !open.from_save;
                 let gutter = open.gutter_diff.clone();
                 let blame = open.inline_blame.clone();
                 let blame_loading = open.inline_blame_loading;
@@ -424,12 +440,20 @@ impl DesktopView {
                     if let Some(ProjectFileContent::Text {
                         content, truncated, ..
                     }) = &open.content
+                        && (force || open.revision > ed.base_revision())
                     {
-                        ed.set_read_only(*truncated, cx);
-                        if force || open.revision > ed.base_revision() {
-                            ed.sync_saved_revision(content, open.revision, force, cx);
+                        if force || !ed.is_dirty() || open.from_save {
+                            ed.set_read_only(*truncated, cx);
                             text_synced = true;
                         }
+                        ed.sync_saved_revision(
+                            content,
+                            open.revision,
+                            open.version,
+                            open.from_save,
+                            force,
+                            cx,
+                        );
                     }
                 });
                 if text_synced
@@ -457,6 +481,7 @@ impl DesktopView {
             path: PathBuf,
             content: String,
             revision: u64,
+            version: Option<FileVersion>,
             read_only: bool,
             gutter: std::sync::Arc<githalo::project_files::GutterDiffMap>,
             blame: Option<std::sync::Arc<Vec<githalo::workspace::BlameLine>>>,
@@ -480,6 +505,7 @@ impl DesktopView {
                     path: open.path.clone(),
                     content: content.clone(),
                     revision: open.revision,
+                    version: open.version,
                     read_only: *truncated,
                     gutter: open.gutter_diff.clone(),
                     blame: open.inline_blame.clone(),
@@ -492,6 +518,7 @@ impl DesktopView {
             path,
             content,
             revision,
+            version,
             read_only,
             gutter,
             blame,
@@ -499,7 +526,8 @@ impl DesktopView {
         } in pending
         {
             let editor = cx.new(|cx| {
-                let mut ed = CodeEditor::new(path.clone(), content, revision, read_only, cx);
+                let mut ed =
+                    CodeEditor::new(path.clone(), content, revision, version, read_only, cx);
                 ed.set_gutter_diff(gutter, cx);
                 ed.set_inline_blame(blame, blame_loading, cx);
                 ed
@@ -510,6 +538,9 @@ impl DesktopView {
                 window,
                 move |view, _, event: &EditorEvent, window, cx| match event {
                     EditorEvent::Changed => {
+                        // Discard only the edits the user saw when confirming
+                        // reload. New typing while the read is pending wins.
+                        view.file_viewer_ui.force_reload_paths.remove(&event_path);
                         view.retain_active_tab();
                         if markdown::is_markdown_path(&event_path)
                             && view.markdown_view_mode != MarkdownViewMode::Source
@@ -587,13 +618,16 @@ impl DesktopView {
                     self.dispatch(Action::LoadProjectFileBlame(path.clone()), cx);
                 }
             }
-            if self.file_viewer_ui.pending_focus_path.as_ref() == Some(&path) {
-                self.file_viewer_ui.pending_focus_path = None;
-                if !markdown::is_markdown_path(&path)
-                    || self.markdown_view_mode != MarkdownViewMode::Preview
-                {
-                    editor.focus_handle(cx).focus(window, cx);
-                }
+        }
+        if let Some(path) = self.file_viewer_ui.pending_focus_path.clone()
+            && self.workspace.active_project_file.as_ref() == Some(&path)
+            && let Some(editor) = self.file_viewer_ui.editors.get(&path)
+        {
+            self.file_viewer_ui.pending_focus_path = None;
+            if !markdown::is_markdown_path(&path)
+                || self.markdown_view_mode != MarkdownViewMode::Preview
+            {
+                editor.focus_handle(cx).focus(window, cx);
             }
         }
 
@@ -799,20 +833,13 @@ impl DesktopView {
         }
     }
 
-    pub(super) fn save_active_project_file(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(path) = self.workspace.active_project_file.clone() else {
-            return false;
-        };
-        let Some(editor) = self.file_viewer_ui.editors.get(&path) else {
-            return false;
-        };
-        let ed = editor.read(cx);
-        if ed.is_read_only() || !ed.is_dirty() {
-            return false;
+    pub(super) fn save_active_project_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(save) = self
+            .active_editor()
+            .and_then(|ed| ed.read(cx).pending_save())
+        {
+            self.save_editor_changes(vec![save], None, window, cx);
         }
-        let content = ed.text_for_save();
-        self.dispatch(Action::SaveProjectFile { path, content }, cx);
-        true
     }
 
     pub(super) fn dismiss_editor_bars(
@@ -1161,8 +1188,8 @@ impl DesktopView {
                     command_button("save-project-file", save_label, true, true)
                         .h(px(23.))
                         .text_size(px(11.5))
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.save_active_project_file(cx);
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.save_active_project_file(window, cx);
                         })),
                 )
             });
@@ -1658,7 +1685,9 @@ impl DesktopView {
 
         let body: AnyElement = if open.loading && open.content.is_none() {
             empty(tr!(EDITOR_LOADING_FILE_CONTENTS_ACTION)).into_any_element()
-        } else if let Some(err) = &open.error {
+        } else if let Some(err) = &open.error
+            && !is_dirty
+        {
             empty(err.clone()).into_any_element()
         } else if let Some(image) = image_body {
             image
@@ -2449,6 +2478,32 @@ impl DesktopView {
             )
     }
 
+    fn open_project_entry(
+        &mut self,
+        target: &ProjectEntryMenuTarget,
+        blame: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_overlay(window, cx);
+        let open =
+            move |view: &mut Self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>| {
+                view.open_project_file_tab(path.clone(), true, window, cx);
+                if blame {
+                    view.enable_inline_blame_for_path(&path, cx);
+                }
+            };
+        match target {
+            ProjectEntryMenuTarget::File(path) => open(self, path.clone(), window, cx),
+            ProjectEntryMenuTarget::SearchFile { path, results } => {
+                if let Some(rows) = results.upgrade() {
+                    self.with_search_path(&rows, path, window, cx, open);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Context menu for files and folders in the Project Files sidebar.
     pub(super) fn project_entry_menu_items(
         &self,
@@ -2462,9 +2517,9 @@ impl DesktopView {
         match target {
             ProjectEntryMenuTarget::File(path)
             | ProjectEntryMenuTarget::SearchFile { path, .. } => {
-                let p_open = path.clone();
+                let open = target.clone();
                 let p_hist = path.clone();
-                let p_blame = path.clone();
+                let blame = target.clone();
                 let p_new_file = path.parent().map(Path::to_path_buf).unwrap_or_default();
                 let p_new_dir = p_new_file.clone();
                 let p_rename = path.clone();
@@ -2480,10 +2535,7 @@ impl DesktopView {
                     tr!(EDITOR_OPEN_EDITOR),
                     None,
                     cx,
-                    move |view, _, window, cx| {
-                        view.close_overlay(window, cx);
-                        view.open_project_file_tab(p_open.clone(), true, window, cx);
-                    },
+                    move |view, _, window, cx| view.open_project_entry(&open, false, window, cx),
                 ));
                 if let ProjectEntryMenuTarget::SearchFile { results, .. } = target {
                     let results = results.clone();
@@ -2522,11 +2574,7 @@ impl DesktopView {
                     tr!(EDITOR_ANNOTATE_GIT_BLAME_DETAIL),
                     None,
                     cx,
-                    move |view, _, window, cx| {
-                        view.close_overlay(window, cx);
-                        view.open_project_file_tab(p_blame.clone(), true, window, cx);
-                        view.enable_inline_blame_for_path(&p_blame, cx);
-                    },
+                    move |view, _, window, cx| view.open_project_entry(&blame, true, window, cx),
                 ));
                 if let Some(head_oid) = self
                     .active_branch_snapshot()

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use githalo::code_style;
 use githalo::project_files::{
-    GutterDiffHunk, GutterDiffKind, GutterDiffMap, rollback_hunk_in_text,
+    FileVersion, GutterDiffHunk, GutterDiffKind, GutterDiffMap, ProjectFileSave,
+    rollback_hunk_in_text,
 };
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::workspace::BlameLine;
@@ -262,6 +263,7 @@ pub(super) struct CodeEditor {
     original_text: String,
     dirty: bool,
     base_revision: u64,
+    disk_version: Option<FileVersion>,
     text_version: u64,
     line_starts: Vec<usize>,
     highlights: Vec<Vec<SyntaxSpan>>,
@@ -305,6 +307,7 @@ impl CodeEditor {
         path: PathBuf,
         raw_content: String,
         revision: u64,
+        disk_version: Option<FileVersion>,
         read_only: bool,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -327,6 +330,7 @@ impl CodeEditor {
             text: normalized,
             dirty: false,
             base_revision: revision,
+            disk_version,
             text_version: 1,
             line_starts,
             highlights: Vec::new(),
@@ -376,17 +380,24 @@ impl CodeEditor {
         &mut self,
         raw_content: &str,
         revision: u64,
+        disk_version: Option<FileVersion>,
+        from_save: bool,
         force_replace: bool,
         cx: &mut Context<Self>,
     ) {
+        self.base_revision = revision;
+        // A background refresh can observe somebody else's edit while a draft
+        // is open. Only a successful save or explicit reload can rebase it.
+        if !from_save && !should_replace_on_external_sync(self.is_dirty(), force_replace) {
+            return;
+        }
+        self.disk_version = disk_version;
         let uses_crlf = raw_content.contains("\r\n");
         let normalized = normalize_newlines(raw_content);
-        // 必须在更新 `original_text` 之前判定原缓冲是否已有未保存改动，防止外部刷新误判为脏。
-        let replace_text = should_replace_on_external_sync(self.is_dirty(), force_replace);
-        self.base_revision = revision;
         self.uses_crlf = uses_crlf;
         self.original_text = normalized.clone();
-        if replace_text {
+        // The user may have continued typing or undone edits during the write.
+        if !from_save {
             if self.text != normalized {
                 self.text = normalized;
                 self.anchor = self.anchor.min(self.text.len());
@@ -431,12 +442,21 @@ impl CodeEditor {
         self.dirty = !self.read_only && self.text != self.original_text;
     }
 
-    pub(super) fn text_for_save(&self) -> String {
-        if self.uses_crlf {
+    pub(super) fn pending_save(&self) -> Option<ProjectFileSave> {
+        if !self.is_dirty() {
+            return None;
+        }
+        let expected = self.disk_version?;
+        let content = if self.uses_crlf {
             self.text.replace('\n', "\r\n")
         } else {
             self.text.clone()
-        }
+        };
+        Some(ProjectFileSave {
+            path: self.path.clone(),
+            expected,
+            content,
+        })
     }
 
     pub(super) fn uses_crlf(&self) -> bool {

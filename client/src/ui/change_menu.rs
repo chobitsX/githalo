@@ -410,7 +410,7 @@ impl DesktopView {
             {
                 let p = path.clone();
                 let text = content.clone();
-                let ed = cx.new(|cx| CodeEditor::new(p, text, 1, true, cx));
+                let ed = cx.new(|cx| CodeEditor::new(p, text, 1, None, true, cx));
                 *editor = Some(ed);
             }
         }
