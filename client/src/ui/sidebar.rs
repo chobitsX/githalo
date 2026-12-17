@@ -3058,6 +3058,13 @@ impl DesktopView {
         let list = self.sidebar_list_state.clone();
         let base_row = div()
             .id(("repository", row_key))
+            .when_some(self.workspace.repository_note(id), |row, note| {
+                let note = gpui::SharedString::from(note);
+                row.tooltip(move |_, cx| {
+                    cx.new(|_| super::repository_note::NoteTooltip(note.clone()))
+                        .into()
+                })
+            })
             .group("repo-row")
             .when(cursor, |r| {
                 r.child(

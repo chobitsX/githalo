@@ -43,6 +43,7 @@ mod overlay;
 mod rebase;
 mod repo_ops;
 mod repo_tabs;
+mod repository_note;
 mod shelf;
 mod sidebar;
 mod stash;
@@ -262,6 +263,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", PaletteUp, Some("CrossHistory")),
         KeyBinding::new("down", PaletteDown, Some("CrossHistory")),
         KeyBinding::new("enter", Confirm, Some("GroupNameDialog")),
+        KeyBinding::new(&format!("{mod_key}-enter"), Confirm, Some("RepositoryNote")),
         KeyBinding::new("enter", Confirm, Some("StashForm")),
         KeyBinding::new("enter", Confirm, Some("ToolbarPicker > TextField")),
         KeyBinding::new("up", PaletteUp, Some("ToolbarPicker > TextField")),
@@ -596,7 +598,7 @@ impl DesktopView {
                         let catalog = view.workspace.catalog_version;
                         let mut order_changed = false;
                         let branches_pending = view.workspace.daily.branches_loading;
-                        let mut decorations_only = first.is_project_decoration();
+                        let mut decorations_only = first.is_decoration();
                         let mut visible = view.apply_sidebar_update(first, &mut order_changed);
                         // Drain already-queued updates in one batch so bursty background status
                         // completions coalesce into a single UI sync + repaint frame.
@@ -604,7 +606,7 @@ impl DesktopView {
                         while drained < 128 {
                             match updates.try_recv() {
                                 Ok(next) => {
-                                    decorations_only &= next.is_project_decoration();
+                                    decorations_only &= next.is_decoration();
                                     visible |= view.apply_sidebar_update(next, &mut order_changed);
                                     drained += 1;
                                 }

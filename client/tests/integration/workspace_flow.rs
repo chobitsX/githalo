@@ -2572,3 +2572,90 @@ fn tab_indicators_stay_stable_through_each_update_without_restoring_action_snaps
     );
     assert_eq!(h.workspace.tab_indicators(), Default::default());
 }
+
+#[test]
+fn repository_notes_are_bound_to_the_clone_and_only_repaint_the_sidebar() {
+    use githalo::workspace::RepoOpAction;
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let db = root.join("workspace.sqlite3");
+    let remote = bare_remote(&root);
+    let mut h = Harness::open(&db);
+    let group = h.create_group("Product");
+    let first = clone_worktree(&root, &remote, "first", "local");
+    let first_id = h.add_repo(&first, None);
+    h.workspace.dispatch(Action::Select(first_id));
+    let second = root.join("second");
+    let clone = |note: &str| {
+        Action::RepoOp(Box::new(RepoOpAction::CloneRepository {
+            url: remote.to_string_lossy().into_owned(),
+            destination: second.clone(),
+            branch: Some("local".into()),
+            group: Some(group),
+            note: note.into(),
+            proxy_override: None,
+            save_proxy_override: false,
+        }))
+    };
+    h.workspace.dispatch(clone("支付\nOn call"));
+    h.wait("register the successful clone with a note", |w| {
+        w.repos.len() == 2 && settled(w)
+    });
+    let second_id = h.group(Some(group)).members[0];
+    let target = h.workspace.repo(second_id).unwrap().target.clone();
+    assert_eq!(target.root, second);
+    assert_eq!(
+        h.workspace.repository_note(second_id).unwrap().as_ref(),
+        "支付\nOn call"
+    );
+    assert!(h.workspace.repository_note(first_id).is_none());
+    let version = h.workspace.catalog_version;
+    let saved = h
+        .workspace
+        .save_repository_note(target.clone(), "Revised".into());
+    h.wait("edit a note without rebuilding the catalog", |_| {
+        !saved.is_empty()
+    });
+    saved.try_recv().unwrap().unwrap();
+    assert_eq!(h.workspace.catalog_version, version);
+    assert_eq!(h.workspace.selected, Some(first_id));
+    assert_eq!(
+        h.workspace.repository_note(second_id).unwrap().as_ref(),
+        "Revised"
+    );
+    let mut stale = target.clone();
+    stale.path_revision += 1;
+    let failed = h.workspace.save_repository_note(stale, "obsolete".into());
+    h.wait("reject a stale note edit", |_| !failed.is_empty());
+    assert!(failed.try_recv().unwrap().is_err());
+    h.workspace
+        .dispatch(clone("Must not overwrite a note on failure"));
+    h.wait("fail cloning into a non-empty destination", |w| {
+        !w.repo_ops.admin_busy
+    });
+    assert_eq!(
+        h.workspace.repository_note(second_id).unwrap().as_ref(),
+        "Revised"
+    );
+    let mut reopened = Harness::open(&db);
+    assert_eq!(
+        reopened
+            .workspace
+            .repository_note(second_id)
+            .unwrap()
+            .as_ref(),
+        "Revised"
+    );
+    let clear = reopened.workspace.save_repository_note(target, "  ".into());
+    reopened.wait("clear the repository note", |_| !clear.is_empty());
+    clear.try_recv().unwrap().unwrap();
+    assert!(reopened.workspace.repository_note(second_id).is_none());
+    assert!(
+        Registry::open(&db)
+            .unwrap()
+            .board()
+            .unwrap()
+            .notes
+            .is_empty()
+    );
+}

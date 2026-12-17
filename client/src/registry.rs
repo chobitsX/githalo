@@ -8,6 +8,7 @@ use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
@@ -15,6 +16,17 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use crate::worktree::{SyncCounts, UpstreamConfig, WorktreeId, WorktreeTarget};
 
 const SCHEMA_VERSION: i64 = 3;
+
+pub const REPOSITORY_NOTE_LIMIT: usize = 512;
+
+// Optional extension to v3. Older clients can still open the catalog, and their
+// existing unregister operations remove notes through the foreign key.
+const REPOSITORY_NOTES: &str = "
+    CREATE TABLE IF NOT EXISTS repository_notes (
+        worktree_id INTEGER PRIMARY KEY REFERENCES worktrees(id) ON DELETE CASCADE,
+        note TEXT NOT NULL
+    ) STRICT;
+";
 
 const SCHEMA_V1: &str = "
     CREATE TABLE worktrees (
@@ -121,6 +133,7 @@ pub struct RegistryNested {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegistryBoard {
     pub worktrees: Vec<WorktreeTarget>,
+    pub notes: BTreeMap<WorktreeId, Arc<str>>,
     pub groups: Vec<RegistryGroup>,
     pub ungrouped_expanded: bool,
     pub nested: BTreeMap<WorktreeId, RegistryNested>,
@@ -138,6 +151,8 @@ pub enum RegistryError {
     Sqlite(rusqlite::Error),
     UnsupportedSchema(i64),
     EmptyGroupName,
+    NoteTooLong,
+    NoteTargetChanged,
     UnknownGroup(GroupId),
     UnknownWorktree(WorktreeId),
     RelativeWorktreeRoot(PathBuf),
@@ -154,6 +169,11 @@ impl fmt::Display for RegistryError {
                 version
             )),
             Self::EmptyGroupName => f.write_str(crate::i18n::GROUP_NAME_REQUIRED.get()),
+            Self::NoteTooLong => f.write_str(&tr_format!(
+                RepositoryNoteLimit,
+                limit = REPOSITORY_NOTE_LIMIT
+            )),
+            Self::NoteTargetChanged => f.write_str(tr!(REPOSITORY_NOTE_TARGET_CHANGED)),
             Self::UnknownGroup(group) => f.write_str(&tr_format!(
                 RegistryGroupHasBeenRemoved,
                 value = group.get()
@@ -239,6 +259,7 @@ impl Registry {
             version => return Err(RegistryError::UnsupportedSchema(version)),
         }
 
+        connection.execute_batch(REPOSITORY_NOTES)?;
         Ok(Self { connection })
     }
 
@@ -251,6 +272,15 @@ impl Registry {
             statement
                 .query_map([], read_worktree)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        let notes = {
+            let mut statement =
+                transaction.prepare("SELECT worktree_id, note FROM repository_notes")?;
+            statement
+                .query_map([], |row| {
+                    Ok((read_worktree_id(row, 0)?, row.get::<_, Arc<str>>(1)?))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
         };
         let mut groups = {
             let mut statement = transaction.prepare("SELECT id, name, expanded FROM groups")?;
@@ -336,6 +366,7 @@ impl Registry {
 
         Ok(RegistryBoard {
             worktrees,
+            notes,
             groups: groups.into_values().collect(),
             ungrouped_expanded,
             nested,
@@ -466,6 +497,16 @@ impl Registry {
 
     /// Registers an already normalized worktree root, reusing its ID on repeated calls.
     pub fn register(&mut self, root: &Path, group: Option<GroupId>) -> Result<WorktreeId> {
+        self.register_with_note(root, group, "")
+    }
+
+    /// A blank note during registration must not erase an existing local note.
+    pub fn register_with_note(
+        &mut self,
+        root: &Path,
+        group: Option<GroupId>,
+        note: &str,
+    ) -> Result<WorktreeId> {
         let encoded_root = encode_root(root)?;
         let transaction = self
             .connection
@@ -481,8 +522,37 @@ impl Registry {
         if let Some(group) = group {
             insert_member(&transaction, id, group)?;
         }
+        if !note.is_empty() {
+            write_note(&transaction, id, note)?;
+        }
         transaction.commit()?;
         Ok(id)
+    }
+
+    pub fn set_repository_note(&mut self, target: &WorktreeTarget, note: &str) -> Result<()> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = transaction
+            .query_row(
+                "SELECT id, root, path_revision FROM worktrees WHERE id = ?1",
+                [target.id.get()],
+                read_worktree,
+            )
+            .optional()?;
+        if current.as_ref() != Some(target) {
+            return Err(RegistryError::NoteTargetChanged);
+        }
+        if note.trim().is_empty() {
+            transaction.execute(
+                "DELETE FROM repository_notes WHERE worktree_id = ?1",
+                [target.id.get()],
+            )?;
+        } else {
+            write_note(&transaction, target.id, note)?;
+        }
+        transaction.commit()?;
+        Ok(())
     }
 
     pub fn unregister(&mut self, worktree: WorktreeId) -> Result<()> {
@@ -889,6 +959,21 @@ impl Registry {
 
 fn schema_version(connection: &Connection) -> rusqlite::Result<i64> {
     connection.pragma_query_value(None, "user_version", |row| row.get(0))
+}
+
+fn write_note(connection: &Connection, id: WorktreeId, note: &str) -> Result<()> {
+    if note.chars().nth(REPOSITORY_NOTE_LIMIT).is_some() {
+        return Err(RegistryError::NoteTooLong);
+    }
+    let note = note.trim();
+    if !note.is_empty() {
+        connection.execute(
+            "INSERT INTO repository_notes (worktree_id, note) VALUES (?1, ?2)
+             ON CONFLICT(worktree_id) DO UPDATE SET note = excluded.note",
+            params![id.get(), note],
+        )?;
+    }
+    Ok(())
 }
 
 fn group_name(name: &str) -> Result<&str> {

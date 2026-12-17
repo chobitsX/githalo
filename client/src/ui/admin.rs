@@ -74,6 +74,7 @@ pub(super) struct CloneRepoForm {
     pub(super) url_input: Entity<TextField>,
     pub(super) dest_input: Entity<TextField>,
     pub(super) branch_input: Entity<TextField>,
+    pub(super) note_input: Option<Entity<TextField>>,
     pub(super) proxy_mode: CloneProxyMode,
     pub(super) proxy_url_input: Entity<TextField>,
     pub(super) save_proxy_for_repo: bool,
@@ -547,6 +548,7 @@ impl DesktopView {
                 url_input: url_input.clone(),
                 dest_input,
                 branch_input,
+                note_input: None,
                 proxy_mode: CloneProxyMode::Inherit,
                 proxy_url_input,
                 save_proxy_for_repo: true,
@@ -752,16 +754,19 @@ impl DesktopView {
         self.dispatch_repo_op(RepoOpAction::LoadRemotes { target }, cx);
     }
 
-    pub(super) fn clone_repo_dialog(&self, form: &CloneRepoForm, cx: &mut Context<Self>) -> Div {
+    pub(super) fn clone_repo_dialog(
+        &self,
+        form: &CloneRepoForm,
+        viewport_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let enabled = !self.workspace.repo_ops.admin_busy;
         let has_default_dir = !self.default_clone_dir.trim().is_empty();
-        div()
-            .key_context("GroupNameDialog")
+        let gap = px(if viewport_height < px(540.) { 4. } else { 10. });
+        let fields = div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .on_action(cx.listener(|view, _: &Confirm, window, cx| view.submit_clone(window, cx)))
-            .child(dialog_heading(tr!(SETTINGS_CLONE_REPOSITORY)))
+            .gap(gap)
             .child(
                 div()
                     .text_size(px(12.))
@@ -823,7 +828,26 @@ impl DesktopView {
                     .child(tr!(COMMON_BRANCH_NAME)),
             )
             .child(form.branch_input.clone())
-            .child(self.clone_proxy_section(form, cx))
+            .child(Self::clone_note_section(form.note_input.as_ref(), cx))
+            .child(self.clone_proxy_section(form, cx));
+
+        // A note and a custom proxy can both be expanded on a short display.
+        // Scroll the fields while keeping validation and the actions in view.
+        div()
+            .key_context("GroupNameDialog")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .gap(gap)
+            .on_action(cx.listener(|view, _: &Confirm, window, cx| view.submit_clone(window, cx)))
+            .child(dialog_heading(tr!(SETTINGS_CLONE_REPOSITORY)).flex_shrink_0())
+            .child(
+                div()
+                    .id("clone-fields")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(fields),
+            )
             .children(
                 form.error
                     .clone()
@@ -964,6 +988,10 @@ impl DesktopView {
         if form.url_input.read(cx).is_composing()
             || form.dest_input.read(cx).is_composing()
             || form.branch_input.read(cx).is_composing()
+            || form
+                .note_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).is_composing())
             || form.proxy_url_input.read(cx).is_composing()
         {
             return;
@@ -1003,6 +1031,11 @@ impl DesktopView {
             url,
             destination: PathBuf::from(dest),
             branch: (!branch.is_empty()).then_some(branch),
+            note: form
+                .note_input
+                .as_ref()
+                .map(|input| input.read(cx).text().trim().to_owned())
+                .unwrap_or_default(),
             group: form.group,
             proxy_override,
             save_proxy_override,

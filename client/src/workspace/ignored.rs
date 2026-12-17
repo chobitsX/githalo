@@ -1,7 +1,7 @@
 //! Display-only ignore state. The UI supplies indices in viewport order.
 //! Only one batch is in flight. A refreshed tree may keep its old decorations
 //! until the next result, but a different worktree starts with an empty cache.
-use super::{Event, Path, PathBuf, Update, Workspace, runtime::LatestRead};
+use super::{Event, Path, PathBuf, Workspace, runtime::LatestRead};
 use crate::project_files::ignored::{MAX_BATCH, MAX_PATH, Tracked, query};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -51,14 +51,6 @@ impl IgnoreCache {
         let key: Arc<Path> = path.into();
         self.fifo.push_back(key.clone());
         self.entries.insert(key, (generation, ignored));
-    }
-}
-
-impl Update {
-    /// A decoration must not trigger editor synchronization, history parsing,
-    /// or branch loading on every scroll.
-    pub fn is_project_decoration(&self) -> bool {
-        matches!(self.0, Event::ProjectIgnores(..))
     }
 }
 

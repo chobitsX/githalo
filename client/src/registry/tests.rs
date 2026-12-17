@@ -28,6 +28,7 @@ fn reopening_preserves_cross_group_memberships_and_expansion() {
             ungrouped_expanded: true,
             nested: BTreeMap::new(),
             dismissed_nested: BTreeMap::new(),
+            notes: BTreeMap::new(),
         }
     );
 
@@ -486,6 +487,7 @@ fn version_one_migration_preserves_registrations_and_fetch_times() {
         ungrouped_expanded: false,
         nested: BTreeMap::new(),
         dismissed_nested: BTreeMap::new(),
+        notes: BTreeMap::new(),
     };
     drop(legacy);
 
@@ -880,4 +882,64 @@ fn unregister_with_nested_optionally_removes_exclusive_children_only() {
         .collect();
     assert!(!ids.contains(&parent_two));
     assert!(ids.contains(&kept_child));
+}
+
+#[test]
+fn repository_notes_follow_registrations_across_groups_repairs_and_restarts() {
+    let directory = tempdir().unwrap();
+    let database = directory.path().join("registry.sqlite");
+    let root = root_in(&directory, "api");
+    let repaired = root_in(&directory, "new/api");
+    let mut registry = Registry::open(&database).unwrap();
+    let group = registry.create_group("backend").unwrap();
+    let another = registry.create_group("product").unwrap();
+    let id = registry
+        .register_with_note(&root, Some(group), "  支付服务\nOwner: Kai  ")
+        .unwrap();
+    let original = registry.worktree(id).unwrap().unwrap();
+    assert_eq!(registry.register(&root, Some(another)).unwrap(), id);
+    let child = registry
+        .attach_nested_repos(id, &[root.join("api")])
+        .unwrap()[0];
+    let nested = registry.worktree(child).unwrap().unwrap();
+    registry.set_repository_note(&nested, "Child").unwrap();
+    let moved = registry.repair_path(id, &repaired).unwrap();
+    assert!(matches!(
+        registry.set_repository_note(&original, "Stale"),
+        Err(RegistryError::NoteTargetChanged)
+    ));
+    drop(registry);
+    let mut registry = Registry::open(&database).unwrap();
+    let board = registry.board().unwrap();
+    assert_eq!(board.notes[&id].as_ref(), "支付服务\nOwner: Kai");
+    assert_eq!(board.notes[&child].as_ref(), "Child");
+    registry.set_repository_note(&nested, "  \n ").unwrap();
+    assert!(!registry.board().unwrap().notes.contains_key(&child));
+    registry.set_repository_note(&moved, "updated").unwrap();
+    registry.unregister(id).unwrap();
+    let again = registry.register(&repaired, None).unwrap();
+    assert_ne!(id, again);
+    assert!(registry.board().unwrap().notes.is_empty());
+    assert!(registry.set_repository_note(&moved, "Wrong").is_err());
+}
+
+#[test]
+fn repository_note_limit_is_unicode_aware_and_failed_registration_is_atomic() {
+    let directory = tempdir().unwrap();
+    let mut registry = Registry::open(&directory.path().join("registry.sqlite")).unwrap();
+    let root = root_in(&directory, "api");
+    let max = "仓".repeat(REPOSITORY_NOTE_LIMIT);
+    let over = format!("{max}库");
+    assert!(matches!(
+        registry.register_with_note(&root, None, &over),
+        Err(RegistryError::NoteTooLong)
+    ));
+    assert!(registry.board().unwrap().worktrees.is_empty());
+    let id = registry.register_with_note(&root, None, &max).unwrap();
+    let target = registry.worktree(id).unwrap().unwrap();
+    assert!(matches!(
+        registry.set_repository_note(&target, &over),
+        Err(RegistryError::NoteTooLong)
+    ));
+    assert_eq!(registry.board().unwrap().notes[&id].as_ref(), max);
 }

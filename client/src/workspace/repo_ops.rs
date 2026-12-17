@@ -205,6 +205,7 @@ pub enum RepoOpAction {
         group: Option<super::GroupId>,
         proxy_override: Option<crate::proxy::RepoProxyRule>,
         save_proxy_override: bool,
+        note: String,
     },
     InitRepository {
         directory: PathBuf,
@@ -506,6 +507,7 @@ pub(super) enum RepoOpEvent {
         owner_id: Option<WorktreeId>,
         switch_after: bool,
         cloned_proxy_rule: Option<crate::proxy::RepoProxyRule>,
+        note: String,
         result: Result<(PathBuf, String), String>,
     },
     FileHistory(u64, Result<Vec<Commit>, String>),
@@ -1411,6 +1413,7 @@ impl Workspace {
                 group,
                 proxy_override,
                 save_proxy_override,
+                note,
             } => {
                 let serial = self.next_id();
                 self.repo_ops.admin_request = serial;
@@ -1429,6 +1432,7 @@ impl Workspace {
                                         owner_id: None,
                                         switch_after: false,
                                         cloned_proxy_rule: None,
+                                        note: String::new(),
                                         result: Err(err),
                                     });
                                 }
@@ -1458,6 +1462,7 @@ impl Workspace {
                         owner_id: None,
                         switch_after: false,
                         cloned_proxy_rule,
+                        note,
                         result,
                     })
                 });
@@ -1485,6 +1490,7 @@ impl Workspace {
                         owner_id: None,
                         switch_after: false,
                         cloned_proxy_rule: None,
+                        note: String::new(),
                         result,
                     })
                 });
@@ -1664,6 +1670,7 @@ impl Workspace {
                         owner_id: Some(owner_id),
                         switch_after,
                         cloned_proxy_rule: None,
+                        note: String::new(),
                         result,
                     })
                 });
@@ -2334,6 +2341,7 @@ impl Workspace {
                 owner_id,
                 switch_after,
                 cloned_proxy_rule,
+                note,
                 result,
             } if serial == self.repo_ops.admin_request => {
                 self.repo_ops.admin_busy = false;
@@ -2345,10 +2353,7 @@ impl Workspace {
                             self.repo_ops.pending_cloned_proxy_save = Some((root.clone(), rule));
                         }
                         if register {
-                            self.dispatch(super::Action::AddRepo {
-                                path: root.clone(),
-                                group,
-                            });
+                            self.add_repository(root.clone(), group, note);
                         }
                         if owner_id.is_some() && owner_id == self.selected {
                             self.load_worktrees(self.panel == Panel::Worktrees);

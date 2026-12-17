@@ -133,6 +133,16 @@ pub(super) fn bind_keys(cx: &mut App) {
 #[derive(Clone, Copy)]
 pub(super) struct Changed;
 
+pub(super) struct LimitReached;
+
+fn fits_replacement(text: &str, range: &Range<usize>, insert: &str, limit: usize) -> bool {
+    insert.len() <= limit.saturating_mul(4)
+        && text[..range.start].chars().count()
+            + text[range.end..].chars().count()
+            + insert.chars().count()
+            <= limit
+}
+
 #[derive(Clone)]
 struct TextSnapshot {
     text: String,
@@ -156,6 +166,7 @@ pub(super) struct TextField {
     placeholder: LocalizedText,
     text: String,
     multiline: bool,
+    max_chars: Option<usize>,
     search: bool,
     custom_height: Option<Pixels>,
     anchor: usize,
@@ -201,6 +212,7 @@ impl TextField {
             placeholder,
             text,
             multiline: false,
+            max_chars: None,
             search: false,
             custom_height: None,
             anchor: if select_all { 0 } else { end },
@@ -223,6 +235,21 @@ impl TextField {
             multiline: true,
             ..Self::new(placeholder, String::new(), false, cx)
         }
+    }
+
+    pub(super) fn with_char_limit(mut self, limit: usize) -> Self {
+        self.max_chars = Some(limit);
+        self
+    }
+
+    fn accepts_edit(&self, range: &Range<usize>, insert: &str, cx: &mut Context<Self>) -> bool {
+        if let Some(limit) = self.max_chars
+            && !fits_replacement(&self.text, range, insert, limit)
+        {
+            cx.emit(LimitReached);
+            return false;
+        }
+        true
     }
 
     pub(super) fn search(placeholder: LocalizedText, cx: &mut Context<Self>) -> Self {
@@ -688,6 +715,7 @@ impl FieldLayout {
 }
 
 impl EventEmitter<Changed> for TextField {}
+impl EventEmitter<LimitReached> for TextField {}
 
 impl Focusable for TextField {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -754,14 +782,22 @@ impl EntityInputHandler for TextField {
     ) {
         let target = range
             .map(|range| self.byte_range(range))
-            .or_else(|| self.marked.take())
+            .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
+        // Reject very large pastes before normalizing or shaping them.
+        if self
+            .max_chars
+            .is_some_and(|limit| text.len() > limit.saturating_mul(4))
+        {
+            cx.emit(LimitReached);
+            return;
+        }
         let text = if self.multiline {
             text.replace("\r\n", "\n").replace('\r', "\n")
         } else {
             text.replace(['\r', '\n'], " ")
         };
-        if target.is_empty() && text.is_empty() {
+        if !self.accepts_edit(&target, &text, cx) || (target.is_empty() && text.is_empty()) {
             return;
         }
         let kind = if target.is_empty() && text.chars().count() == 1 && text != "\n" {
@@ -792,8 +828,11 @@ impl EntityInputHandler for TextField {
         let was_marked = self.marked.is_some();
         let target = range
             .map(|range| self.byte_range(range))
-            .or_else(|| self.marked.take())
+            .or_else(|| self.marked.clone())
             .unwrap_or_else(|| self.selection());
+        if !self.accepts_edit(&target, text, cx) {
+            return;
+        }
         if !was_marked && (!target.is_empty() || !text.is_empty()) {
             self.record_undo(EditKind::Other);
         }
@@ -1190,4 +1229,18 @@ impl Render for TextField {
             })
             .into_any_element()
     }
+}
+
+#[test]
+fn limited_multiline_edit_preserves_unicode_and_rejects_oversized_pastes() {
+    let note = "中文\n🚀";
+    assert!(fits_replacement(note, &(0..6), "备注", 4));
+    assert!(!fits_replacement(note, &(0..0), "a", 4));
+    assert!(fits_replacement(note, &(0..0), "", 4));
+    assert!(!fits_replacement(
+        note,
+        &(0..note.len()),
+        &"x".repeat(1_000_000),
+        512
+    ));
 }

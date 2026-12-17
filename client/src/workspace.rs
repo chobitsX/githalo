@@ -281,6 +281,16 @@ pub enum Action {
 // Only the originating worker can construct a result. Consumers feed it back to apply().
 pub struct Update(Event);
 
+impl Update {
+    /// These display-only updates need a repaint without an editor or catalog sync.
+    pub fn is_decoration(&self) -> bool {
+        matches!(
+            self.0,
+            Event::ProjectIgnores(..) | Event::RepositoryNoteSaved { .. }
+        )
+    }
+}
+
 enum Event {
     RefProbe(u64, bool, Option<refresh::RefStamp>),
     Daily(Box<daily::DailyEvent>),
@@ -292,6 +302,12 @@ enum Event {
         board: RegistryBoard,
         reload: bool,
         notice: Option<String>,
+    },
+    RepositoryNoteSaved {
+        target: WorktreeTarget,
+        note: String,
+        result: Result<(), String>,
+        reply: async_channel::Sender<Result<(), String>>,
     },
     Error(String),
     Status {
@@ -401,6 +417,7 @@ pub struct Workspace {
     preferred_start: Vec<WorktreeId>,
     pub groups: Vec<GroupView>,
     pub repos: Vec<RepoRow>,
+    repository_notes: BTreeMap<WorktreeId, Arc<str>>,
     pub nested: BTreeMap<WorktreeId, NestedChildrenView>,
     dismissed_nested: BTreeMap<WorktreeId, BTreeSet<PathBuf>>,
     pub discovered_nested: BTreeMap<WorktreeId, Vec<DiscoveredNestedRepo>>,
@@ -521,6 +538,7 @@ impl Workspace {
                 preferred_start: Vec::new(),
                 groups: vec![],
                 repos: vec![],
+                repository_notes: BTreeMap::new(),
                 nested: BTreeMap::new(),
                 dismissed_nested: BTreeMap::new(),
                 discovered_nested: BTreeMap::new(),
@@ -951,6 +969,52 @@ impl Workspace {
         self.mutate(move |db| op(db).map_err(|e| e.to_string()));
     }
 
+    fn add_repository(&self, path: PathBuf, group: Option<GroupId>, note: String) {
+        // Run `git::discover` on the status worker pool rather than blocking the single
+        // SQLite registry thread on filesystem/git subprocess I/O.
+        let store = self.runtime.store_handle();
+        self.runtime
+            .status
+            .execute(move || match git::discover(&path) {
+                Ok(root) => store.run(move |db| {
+                    db.register_with_note(&root, group, &note)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Event::Board {
+                        board: db.board().map_err(|e| e.to_string())?,
+                        reload: false,
+                        notice: None,
+                    })
+                }),
+                Err(err) => store.run(move |_| Err(err)),
+            });
+    }
+
+    pub fn repository_note(&self, id: WorktreeId) -> Option<&Arc<str>> {
+        self.repository_notes.get(&id)
+    }
+
+    /// Only acknowledge the save once it has been applied in registry event order.
+    /// Changing a note must not reload the board, scan for nested repos or run Git.
+    pub fn save_repository_note(
+        &self,
+        target: WorktreeTarget,
+        note: String,
+    ) -> Receiver<Result<(), String>> {
+        let (reply, saved) = async_channel::bounded(1);
+        self.runtime.store(move |db| {
+            let result = db
+                .set_repository_note(&target, &note)
+                .map_err(|e| e.to_string());
+            Ok(Event::RepositoryNoteSaved {
+                target,
+                note,
+                result,
+                reply,
+            })
+        });
+        saved
+    }
+
     pub fn dispatch(&mut self, action: Action) {
         match action {
             Action::Daily(action) => self.dispatch_daily(action),
@@ -1132,24 +1196,7 @@ impl Workspace {
                 }
                 self.edit_catalog(move |db| db.clear_group(group).map(|_| ()));
             }
-            Action::AddRepo { path, group } => {
-                // Run `git::discover` on the status worker pool rather than blocking the single
-                // SQLite registry thread on filesystem/git subprocess I/O.
-                let store = self.runtime.store_handle();
-                self.runtime
-                    .status
-                    .execute(move || match git::discover(&path) {
-                        Ok(root) => store.run(move |db| {
-                            db.register(&root, group).map_err(|e| e.to_string())?;
-                            Ok(Event::Board {
-                                board: db.board().map_err(|e| e.to_string())?,
-                                reload: false,
-                                notice: None,
-                            })
-                        }),
-                        Err(err) => store.run(move |_| Err(err)),
-                    });
-            }
+            Action::AddRepo { path, group } => self.add_repository(path, group, String::new()),
             Action::AddRepos { paths, group } => {
                 if paths.is_empty() {
                     return;
@@ -1587,6 +1634,22 @@ impl Workspace {
                     self.message = notice;
                 }
             }
+            Event::RepositoryNoteSaved {
+                target,
+                note,
+                result,
+                reply,
+            } => {
+                if result.is_ok() && self.repo(target.id).is_some_and(|row| row.target == target) {
+                    let note = note.trim();
+                    if note.is_empty() {
+                        self.repository_notes.remove(&target.id);
+                    } else {
+                        self.repository_notes.insert(target.id, Arc::from(note));
+                    }
+                }
+                let _ = reply.try_send(result);
+            }
             Event::Error(message) => {
                 self.ready = true;
                 self.message = Some(message);
@@ -1703,6 +1766,7 @@ impl Workspace {
     fn apply_board(&mut self, board: RegistryBoard, reload: bool) {
         self.catalog_version = self.catalog_version.wrapping_add(1);
         self.ready = true;
+        self.repository_notes = board.notes;
         let previous = self.owner_target();
         let mut old: BTreeMap<_, _> = std::mem::take(&mut self.repos)
             .into_iter()

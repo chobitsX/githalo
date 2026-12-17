@@ -203,6 +203,7 @@ pub(super) enum Dialog {
     Unshelve(UnshelveDialog),
     DeleteShelf(DeleteShelfDialog),
     CloneRepo(CloneRepoForm),
+    RepositoryNote(super::repository_note::NoteDialog),
     InitRepo(InitRepoForm),
     Remotes(RemotesDialog),
     GitPathConfig(GitPathConfigDialog),
@@ -1770,6 +1771,17 @@ impl DesktopView {
                         },
                     ),
                     menu_item(
+                        "repository-note",
+                        if self.workspace.repository_note(id).is_some() {
+                            tr!(REPOSITORY_NOTE_EDIT_ACTION)
+                        } else {
+                            tr!(REPOSITORY_NOTE_ADD_ACTION)
+                        },
+                        None,
+                        cx,
+                        move |view, _, window, cx| view.open_repository_note(id, window, cx),
+                    ),
+                    menu_item(
                         "copy-path",
                         tr!(COMMON_COPY_REPOSITORY_PATH),
                         None,
@@ -2677,11 +2689,18 @@ impl DesktopView {
                     .w(px(440.))
                     .child(self.delete_shelf_dialog(dialog, cx));
             }
+            Dialog::RepositoryNote(form) => {
+                container = container
+                    .aria_label(tr!(REPOSITORY_NOTE_TITLE))
+                    .w(px(440.))
+                    .overflow_y_scroll()
+                    .child(self.repository_note_dialog(form, cx));
+            }
             Dialog::CloneRepo(form) => {
                 container = container
                     .aria_label(tr!(DIALOG_CLONE_REPOSITORY))
                     .w(px(500.))
-                    .child(self.clone_repo_dialog(form, cx));
+                    .child(self.clone_repo_dialog(form, viewport_height, cx));
             }
             Dialog::InitRepo(form) => {
                 container = container
