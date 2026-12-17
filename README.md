@@ -5,8 +5,9 @@
 <h1 align="center">GitHalo</h1>
 
 <p align="center">
-  <strong>A fast, native desktop Git client built with Rust and GPUI.</strong><br />
-  Multi-repo workspace tabs, cross-repository history search, complete JetBrains-style Git workflows, and instant large-file &amp; visual image diffs — without JVM or Electron overhead.
+  <strong>A fast, native Git client for multi-repo projects. Free and open source.</strong><br />
+  Open a parent repo. GitHalo automatically discovers nested Git repositories.<br />
+  Choose which ones to track, see what needs syncing, and search their commits together.
 </p>
 
 <p align="center">
@@ -15,6 +16,9 @@
 
 <p align="center">
   <a href="https://github.com/chobitsX/githalo/releases/latest"><strong>Download Latest</strong></a> ·
+  <a href="https://githalo.dev/">Website</a> ·
+  <a href="https://githalo.dev/#tour">30s demo</a> ·
+  <a href="#automatic-nested-repository-discovery">Nested repos</a> ·
   <a href="#at-a-glance">Compare</a> ·
   <a href="#core-highlights">Highlights</a> ·
   <a href="#visual-walkthrough">Screenshots</a> ·
@@ -49,17 +53,26 @@
 
 ## Why GitHalo?
 
-Modern developers rarely work on a single repository. Between microservices, frontend/backend splits, shared libraries, and multiple `git worktree` checkouts, choosing a desktop Git client usually forces an uncomfortable trade-off:
+### Automatic nested repository discovery
 
-- **JVM & Electron clients** offer rich visuals, yet consume hundreds of megabytes to gigabytes of RAM, lag across large multi-repo workspaces, and frequently freeze when opening heavily modified files with tens of thousands of diff lines.
-- **Lightweight open-source GUIs** stay minimal, but drop out when you need cross-repository commit search, interactive rebase, a built-in 3-way conflict editor, hunk-level partial commits, or an independent patch shelf.
-- **Fast native clients** are largely closed-source and locked behind paid subscriptions.
+Your frontend, order service, and payment service each have their own Git history. Drag the parent repository `commerce-suite` into GitHalo once. You can start working while GitHalo scans for nested repositories in the background. **No Git submodule setup is required.**
 
-**GitHalo** bridges that gap: an open-source, GPU-accelerated native desktop client written from scratch in **Rust + GPUI** (the same rendering engine powering [Zed](https://github.com/zed-industries/zed)), combining a **multi-repo tab & sync cockpit**, **cross-repository history search**, **complete professional Git workflows**, and **100% native Git CLI compatibility**:
+<p align="center">
+  <a href="docs/screenshots/en-nested-found.png"><img src="docs/screenshots/en-nested-found.png" width="370" alt="GitHalo finds three nested repositories inside commerce-suite and offers to adopt them" /></a>
+  <a href="docs/screenshots/en-nested-tree.png"><img src="docs/screenshots/en-nested-tree.png" width="370" alt="After confirmation, the parent lists order-api, payment-core and web-app with separate branches and sync counts" /></a>
+</p>
 
-- **Microservices & multi-repo teams**: Track every repository group, nested sub-repo, and `↓ / ↑` divergence from one sidebar, keep active repos open as tabs, and trace a change across services in seconds.
-- **Parallel branches & AI coding agents**: Manage linked worktrees as first-class workspaces, preview incoming commits before syncing with main (Fast-Forward / Rebase / Merge), and resolve conflicts in a built-in 3-way editor.
-- **Engineers who care about native speed**: Zero main-thread blocking, flicker-free tab switching across 100 repos, native swipe image diffs, lock-free code typography, and bilingual UI out of the box.
+1. **Choose what to track.** Select **Adopt…**, review the paths, and confirm your selection. Keep the repositories under their parent or place them in a separate group.
+2. **Spot the work that needs attention.** The parent badge `3 sub · 2/1` means three nested repos, two out of sync with their upstreams, and one with local changes. Expand the tree to see that `order-api` is one commit behind and two ahead. Use **Fetch Repo & All Nested** to fetch updates for the whole tree.
+3. **Trace a fix across services.** Search the group for `checkout` to include nested repos even when the tree is collapsed. Preview each diff and jump to the matching commit without switching branches. Each repo keeps its own staging area and commit history.
+
+[See cross-repository search](docs/screenshots/en-cross-search.png)
+
+### Keep your place across projects
+
+- **Workspace tabs** remember each repository’s filters, selected commit, scroll position, and draft. Open a second branch in a linked worktree while you keep the first one intact.
+- **Native performance** comes from Rust and GPUI. With 100 tabs open, returning to a recent tab showed cached history in [7.1 ms on our test Mac](#performance). Git continues checking that worktree in the background.
+- **Code and image review** share one workspace. Stage individual hunks, swipe between image revisions, and resolve conflicts in the three-way editor. GitHalo runs your local Git CLI with your SSH, GPG, and hook configuration.
 
 ### At a Glance
 
@@ -69,7 +82,7 @@ Modern developers rarely work on a single repository. Between microservices, fro
 | **Engine & Rendering** | **Rust + GPUI (GPU)** | JVM | Electron | Native / C++ | Electron |
 | **Multi-Repo Grouped Sync Board (`↓ / ↑`) & Tabs** | **Built-in (Groups + Preview/Retained Tabs)** | Single project | Favorites + Tabs | Tabs only | Single repo |
 | **Cross-Repo History Search & Diff Preview** | **Built-in (Concurrent + Locate & Return)** | Single project | None | None | None |
-| **Async Nested Repo Discovery & Sub-Tree** | **Built-in** | Flat roots | None | None | None |
+| **Automatic nested repository discovery** | **Choose repos, collapse the tree, fetch together** | Flat roots | None | None | None |
 | **Drag-and-Drop Folder & Group Import** | **Built-in** | Manual | Basic | Basic | Basic |
 | **First-Class Git Worktrees** | **Full (Dedicated View + One-Click Sync)** | Full | Limited | Limited | None |
 | **Hunk Staging & Partial Hunk Commit** | **Full** | Full | Pro | Full | Line-level |
@@ -87,7 +100,7 @@ Modern developers rarely work on a single repository. Between microservices, fro
 
 ## Core Highlights
 
-### 1. Multi-Repo Workspace Tabs, Grouped Sync Cockpit & Cross-Repository Search
+### 1. Nested repositories, workspace tabs, and cross-repository search
 
 - **Global Repository Sidebar + Italic Preview & Retained Tabs**:
   - **Every repository lives in the sidebar; your active ones stay open in the tab strip.** Single-clicking a repository opens it in a shared **italic preview tab** (just like modern IDEs), letting you inspect multiple services without cluttering the bar. Double-click a repository name or preview tab (or start typing a commit message) to keep it as a **retained tab** that restores automatically on restart. Closing a tab removes it from the strip while keeping the repository registered in the sidebar.
@@ -100,11 +113,11 @@ Modern developers rarely work on a single repository. Between microservices, fro
   <img src="docs/screenshots/en-cross-search.png" alt="GitHalo cross-repository search: concurrently search commits across multiple repositories by keyword and date range, inspect file diffs, and locate commits in place" width="100%" />
 </p>
 
-- **Business-Oriented Repo Groups, Container Folder Import & Async Nested Sub-Trees**:
+- **Group repositories by project**
   - Organize repositories into custom groups (one repository can belong to multiple groups with shared live state). Drag local folders straight from Finder / File Explorer onto any group or empty area, drag rows between groups in-app, or drop a plain container folder holding multiple Git repos for one-click grouped import by folder name.
   - **Arrange the sidebar** by dragging group headings, repositories, or nested repositories under the same parent. Hover over the top or bottom half of a row. The line shows where the item will land. GitHalo remembers the order across restarts and keeps Ungrouped last. You can move a changed nested repository anywhere among its siblings. Once you move it, more edits and changes to the sync counts leave it in place. It can move up again after it is clean and in sync and a new change appears. To always keep your manual order, turn off **Preferences → Workspace → Show changed nested repositories first**.
   - **Repository notes** stay on this device. Select **Add note** when cloning, or right-click a repository or nested repository in the sidebar to add or edit a multiline note. Hover over the row to preview it. Clear the text and save to remove it.
-  - Add a parent repo with dozens of nested service repos underneath — GitHalo opens the parent with zero wait, then runs a pruned background scan (skipping `node_modules`, `target`, symlinks, and stopping at `.git` roots). Adopt discovered sub-repos as a **collapsible sub-tree under the parent** (with aggregated sync badges and one-click `Fetch Repo & All Nested`), with every sub-repo receiving 100% first-class Git capabilities.
+  - **Scan again** from the parent’s menu after adding another repository on disk. The automatic scan searches up to four levels and 4,000 directories, skips symlinks and common dependency and build directories, and stops at each Git root. You can add a deeper repository directly.
 - **Zero-Noise Live Sync Board & Three-Position Branch Tree Layout**:
   - Filter instantly by **`All` / `Changes` / `Sync`**, surfacing compact color-coded `↓ behind` / `↑ ahead` pills, local change counts, and `{n} wt` badges only when non-zero.
   - Click the layout icon left of **Files** (Shift-click to reverse, right-click to pick directly, or press `⌘B` / `Ctrl+B`) to dock the branch & tag tree **below the repository list**, **beside History inside the tab**, or **hidden**. Toggle the global repository sidebar anytime with `⌘\` / `Ctrl+\` to maximize screen space for history or code.
