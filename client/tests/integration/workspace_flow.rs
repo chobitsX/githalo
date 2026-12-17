@@ -2731,6 +2731,7 @@ fn file_search_uses_a_worktree_snapshot_and_preserves_the_tree_during_refresh() 
     h.workspace.set_file_search("src/checkout", false);
     h.workspace.file_search.defer_query();
     h.workspace.set_file_search("checkout/index", false);
+    h.workspace.set_file_search("src/js", false);
     h.wait("latest match only", |w| w.file_search.ready());
     assert_eq!(hits(&h.workspace), std::slice::from_ref(&nested));
     fs::write(first.join(".gitignore"), "build/\nsrc/checkout/\n").unwrap();

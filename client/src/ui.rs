@@ -45,6 +45,7 @@ mod rebase;
 mod repo_ops;
 mod repo_tabs;
 mod repository_note;
+mod scrollbar;
 mod shelf;
 mod sidebar;
 mod stash;

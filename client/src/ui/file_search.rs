@@ -5,7 +5,8 @@ use super::components::*;
 use super::file_icons::file_type_icon;
 use super::file_viewer::ProjectEntryMenuTarget;
 use super::overlay::MenuKind;
-use githalo::project_files::search::{FileHit, PAGE_SIZE, SearchError, SearchResults};
+use super::scrollbar::ListScrollbar;
+use githalo::project_files::search::{FileHit, SearchError, SearchResults};
 use githalo::workspace::{Action, FileGitStatus, Panel};
 use githalo::{tr, tr_format};
 use gpui::{
@@ -21,7 +22,7 @@ pub(super) struct SearchUi {
     query: String,
     timer: Option<Task<()>>,
     reset_scroll: bool,
-    limit: usize,
+    scrollbar: ListScrollbar,
     scroll: UniformListScrollHandle,
     reveal: Option<PathBuf>,
 }
@@ -96,10 +97,9 @@ impl DesktopView {
         let ui = &mut self.file_search_ui;
         let cursor = self.workspace.file_search.cursor();
         if std::mem::take(&mut ui.reset_scroll) {
-            ui.limit = PAGE_SIZE;
+            ui.scrollbar = ListScrollbar::default();
             ui.scroll = UniformListScrollHandle::new();
         } else if cursor != previous_cursor {
-            ui.limit = ui.limit.max((cursor / PAGE_SIZE + 1) * PAGE_SIZE);
             ui.scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
         }
     }
@@ -141,9 +141,6 @@ impl DesktopView {
             old.saturating_sub(1).min(last)
         };
         self.workspace.file_search.select(cursor);
-        if cursor >= ui.limit {
-            ui.limit += PAGE_SIZE;
-        }
         ui.scroll.scroll_to_item(cursor, ScrollStrategy::Nearest);
         cx.notify();
     }
@@ -303,11 +300,12 @@ impl DesktopView {
             );
         }
         if let Some(rows) = rows.filter(|r| !r.is_empty()) {
-            let shown = count.min(ui.limit.max(PAGE_SIZE));
+            // The matcher already holds the full order as compact IDs.
+            // Only materialize the visible range, even when dragging to the end.
             let rows = Arc::clone(rows);
             let weak = cx.weak_entity();
-            panel = panel.child(
-                gpui::uniform_list("file-search-results", shown, move |range, window, cx| {
+            let list =
+                gpui::uniform_list("file-search-results", count, move |range, window, cx| {
                     let Some(entity) = weak.upgrade() else {
                         return Vec::new();
                     };
@@ -321,31 +319,27 @@ impl DesktopView {
                 })
                 .track_scroll(&ui.scroll)
                 .flex_1()
-                .min_h_0()
+                .min_w_0()
+                .h_full()
                 .when(!ready, |list| {
                     list.opacity(if state.has_index() { 1. } else { 0.75 })
-                }),
+                });
+            let track = div()
+                .id("file-search-scrollbar")
+                .w(px(12.))
+                .flex_shrink_0()
+                .h_full();
+            panel = panel.child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .child(
+                        ui.scrollbar
+                            .render(track, ui.scroll.clone(), |_, _| {}, |_| None),
+                    ),
             );
-            if count > shown {
-                panel = panel.child(
-                    command_button("more-file-results", tr!(CROSS_MORE), false, ready)
-                        .mx(px(7.))
-                        .my(px(4.))
-                        .when(ready, |button| {
-                            button.on_click(cx.listener(|view, _, window, cx| {
-                                if !view.file_results_current() {
-                                    return;
-                                }
-                                view.file_search_ui.limit += PAGE_SIZE;
-                                view.file_viewer_ui
-                                    .tree_filter
-                                    .focus_handle(cx)
-                                    .focus(window, cx);
-                                cx.notify();
-                            }))
-                        }),
-                );
-            }
         } else if ready && !busy && warning.is_none() {
             panel = panel.child(empty(tr!(FILE_SEARCH_EMPTY)));
         } else if rows.is_none() && !self.workspace.tree.is_empty() {
@@ -380,11 +374,13 @@ impl DesktopView {
         } = hit;
         let selected = self.workspace.file_search.cursor() == index;
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| tr!(EDITOR_REPOSITORY_ROOT).into());
+        let parent = path.parent().unwrap_or(Path::new("")).to_string_lossy();
+        let marks = rows.highlights(index);
+        let parent = if parent.is_empty() {
+            tr!(EDITOR_REPOSITORY_ROOT).to_owned()
+        } else {
+            parent.into_owned()
+        };
         let status = self
             .workspace
             .project_file_status(&path)
@@ -429,7 +425,7 @@ impl DesktopView {
                             .text_size(rems(0.80))
                             .line_height(rems(1.12))
                             .text_color(rgb(color))
-                            .child(highlight(&name, &rows.query)),
+                            .child(highlight(name.into_owned(), marks.name)),
                     )
                     .child(
                         div()
@@ -440,7 +436,7 @@ impl DesktopView {
                             .line_height(rems(1.0))
                             .text_color(rgb(theme().muted))
                             .tooltip(tooltip(label))
-                            .child(parent),
+                            .child(highlight(parent, marks.parent)),
                     ),
             )
             .when_some(status, |r, s| {
@@ -537,25 +533,19 @@ impl DesktopView {
     }
 }
 
-fn highlight(name: &str, query: &str) -> StyledText {
-    let text = StyledText::new(name.to_owned());
-    let q = query.rsplit('/').next().unwrap_or_default();
-    if q.is_empty() {
+fn highlight(label: String, ranges: Vec<std::ops::Range<usize>>) -> StyledText {
+    let text = StyledText::new(label);
+    if ranges.is_empty() {
         return text;
     }
-    text.with_highlights(
-        name.to_ascii_lowercase()
-            .match_indices(&q.to_ascii_lowercase())
-            .take(8)
-            .map(|(i, m)| {
-                (
-                    i..i + m.len(),
-                    gpui::HighlightStyle {
-                        color: Some(rgb(theme().brand_text).into()),
-                        background_color: Some(rgb(theme().brand_bg).into()),
-                        ..Default::default()
-                    },
-                )
-            }),
-    )
+    text.with_highlights(ranges.into_iter().map(|range| {
+        (
+            range,
+            gpui::HighlightStyle {
+                color: Some(rgb(theme().brand_text).into()),
+                background_color: Some(rgb(theme().brand_bg).into()),
+                ..Default::default()
+            },
+        )
+    }))
 }

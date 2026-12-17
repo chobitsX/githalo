@@ -38,6 +38,7 @@ use super::components::*;
 use super::file_icons::{file_type_icon, folder_type_icon};
 use super::graph;
 use super::overlay::MenuKind;
+use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
 mod preview;
@@ -5109,195 +5110,11 @@ impl SplitHScroll {
 }
 
 pub(super) const DIFF_VSCROLL_WIDTH: f32 = 14.0;
-const VSCROLL_PAD_Y: f32 = 2.0;
-const VSCROLL_MIN_THUMB: f32 = 28.0;
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum DiffRulerMode {
     SplitVisible,
     SplitAll,
     Unified,
-}
-
-/// 根据滚动状态与轨道尺寸计算纵向滑块的 `(offset_y, thumb_h, travel)`。
-fn compute_vscroll_thumb_geometry(
-    scroll_y: f32,
-    max_y: f32,
-    viewport_h: f32,
-    track_h: f32,
-) -> Option<(f32, f32, f32)> {
-    let usable_h = track_h - VSCROLL_PAD_Y * 2.0;
-    if max_y <= 0.5 || usable_h <= 4.0 {
-        return None;
-    }
-    let vp = viewport_h.max(1.0);
-    let content_h = (vp + max_y).max(vp + 1.0);
-    let min_thumb = VSCROLL_MIN_THUMB.min(usable_h);
-    let thumb_h = ((vp / content_h) * usable_h).clamp(min_thumb, usable_h);
-    let travel = (usable_h - thumb_h).max(0.0);
-    let progress = (scroll_y / max_y).clamp(0.0, 1.0);
-    let thumb_offset_y = VSCROLL_PAD_Y + progress * travel;
-    Some((thumb_offset_y, thumb_h, travel))
-}
-
-fn diff_vscroll_thumb_rgba(hovered: bool, dragging: bool) -> u32 {
-    let alpha = if dragging {
-        0xb8
-    } else if hovered {
-        0x8c
-    } else {
-        0x66
-    };
-    (theme().scrollbar_thumb_rgba & 0xFFFF_FF00) | alpha
-}
-
-fn read_vscroll_metrics(
-    scroll: &gpui::UniformListScrollHandle,
-    track_h: f32,
-) -> (f32, f32, f32, f32) {
-    let state = scroll.0.borrow();
-    let max_y = f32::from(state.base_handle.max_offset().y).max(0.0);
-    let viewport_h = state
-        .last_item_size
-        .map_or(track_h, |s| f32::from(s.item.height))
-        .max(1.0);
-    let content_h = state
-        .last_item_size
-        .map_or(viewport_h + max_y, |s| f32::from(s.contents.height))
-        .max(viewport_h);
-    let scroll_y = (-f32::from(state.base_handle.offset().y)).clamp(0.0, max_y);
-    (scroll_y, max_y, viewport_h, content_h)
-}
-
-#[derive(Default)]
-struct DiffVScrollState {
-    track_bounds: Option<Bounds<Pixels>>,
-    hovered: bool,
-    /// `(origin_mouse_y, start_scroll_y, travel)` while dragging the vertical scrollbar thumb.
-    drag: Option<(f32, f32, f32)>,
-}
-
-/// 跨帧持久化的 Diff 纵向滚动条拖拽与悬停状态。
-#[derive(Clone, Default)]
-pub(super) struct DiffVScroll(Rc<RefCell<DiffVScrollState>>);
-
-impl DiffVScroll {
-    fn set_track_bounds(&self, bounds: Bounds<Pixels>) {
-        self.0.borrow_mut().track_bounds = Some(bounds);
-    }
-
-    fn hovered(&self) -> bool {
-        self.0.borrow().hovered
-    }
-
-    fn set_hovered(&self, hovered: bool) -> bool {
-        let mut s = self.0.borrow_mut();
-        if s.hovered != hovered {
-            s.hovered = hovered;
-            true
-        } else {
-            false
-        }
-    }
-
-    fn is_dragging(&self) -> bool {
-        self.0.borrow().drag.is_some()
-    }
-
-    fn apply_scroll_y(scroll: &gpui::UniformListScrollHandle, next_y: f32) -> bool {
-        let mut state = scroll.0.borrow_mut();
-        let max_y = f32::from(state.base_handle.max_offset().y).max(0.0);
-        if max_y <= 0.5 {
-            return false;
-        }
-        let cur = state.base_handle.offset();
-        let cur_y = (-f32::from(cur.y)).clamp(0.0, max_y);
-        let target_y = next_y.clamp(0.0, max_y);
-        // 清除延时滚动请求，防止列表重排时覆盖当前拖拽偏移。
-        state.deferred_scroll_to_item = None;
-        if (target_y - cur_y).abs() <= 0.1 {
-            return false;
-        }
-        state.base_handle.set_offset(point(cur.x, px(-target_y)));
-        true
-    }
-
-    fn begin_drag(
-        &self,
-        scroll: &gpui::UniformListScrollHandle,
-        mouse_y: f32,
-        total_rows: usize,
-        blocks: &[DiffBlockMark],
-    ) -> bool {
-        let Some(bounds) = self.0.borrow().track_bounds else {
-            return false;
-        };
-        let track_top = f32::from(bounds.top());
-        let track_h = f32::from(bounds.size.height).max(1.0);
-        let (scroll_y, max_y, viewport_h, content_h) = read_vscroll_metrics(scroll, track_h);
-        let Some((thumb_offset_y, thumb_h, travel)) =
-            compute_vscroll_thumb_geometry(scroll_y, max_y, viewport_h, track_h)
-        else {
-            return false;
-        };
-
-        let thumb_top = track_top + thumb_offset_y;
-        let thumb_bottom = thumb_top + thumb_h;
-        if mouse_y >= thumb_top - 1.0 && mouse_y <= thumb_bottom + 1.0 {
-            self.0.borrow_mut().drag = Some((mouse_y, scroll_y, travel.max(1.0)));
-            return true;
-        }
-
-        // 点击在滑块外时，优先吸附附近差异块居中定位，否则将滑块中点跳转到点击位置。
-        let rows = total_rows.max(1);
-        let rel = ((mouse_y - track_top) / track_h).clamp(0.0, 1.0);
-        let target_row = ((rel * rows as f32) as usize).min(rows.saturating_sub(1));
-        let snapped = blocks
-            .iter()
-            .min_by_key(|b| {
-                if target_row >= b.start_row && target_row <= b.end_row {
-                    0
-                } else if target_row < b.start_row {
-                    b.start_row - target_row
-                } else {
-                    target_row - b.end_row
-                }
-            })
-            .filter(|b| target_row.abs_diff(b.start_row) <= 4)
-            .map(|b| b.start_row);
-
-        let desired_y = if let Some(snapped_row) = snapped {
-            let row_h = content_h / rows as f32;
-            ((snapped_row as f32 + 0.5) * row_h - viewport_h * 0.5).clamp(0.0, max_y)
-        } else if travel > 0.5 {
-            let desired_top =
-                (mouse_y - track_top - VSCROLL_PAD_Y - thumb_h * 0.5).clamp(0.0, travel);
-            (desired_top / travel) * max_y
-        } else {
-            0.0
-        };
-
-        Self::apply_scroll_y(scroll, desired_y);
-        self.0.borrow_mut().drag = Some((mouse_y, desired_y, travel.max(1.0)));
-        true
-    }
-
-    fn update_drag(&self, scroll: &gpui::UniformListScrollHandle, mouse_y: f32) -> bool {
-        let Some((origin_y, start_y, travel)) = self.0.borrow().drag else {
-            return false;
-        };
-        let max_y = f32::from(scroll.0.borrow().base_handle.max_offset().y).max(0.0);
-        if max_y <= 0.5 || travel <= 0.5 {
-            return false;
-        }
-        let next_y = start_y + ((mouse_y - origin_y) / travel) * max_y;
-        Self::apply_scroll_y(scroll, next_y)
-    }
-
-    fn end_drag(&self) -> bool {
-        let mut s = self.0.borrow_mut();
-        s.drag.take().is_some()
-    }
 }
 
 /// Diff 文本选区所属侧别：左右对比严禁跨栏混选，统一视图自成一侧。
@@ -5898,16 +5715,16 @@ impl PatchData {
                 longest,
                 unified_block_starts,
                 unified_block_rows,
-                unified_diff_blocks,
+                unified_diff_blocks: Rc::new(unified_diff_blocks),
                 split_rows,
                 split_meta,
                 visible_split_rows,
-                diff_blocks,
-                visible_diff_blocks,
+                diff_blocks: Rc::new(diff_blocks),
+                visible_diff_blocks: Rc::new(visible_diff_blocks),
                 tab_size,
                 syntax_template,
                 h_scroll: SplitHScroll::new(max_cols),
-                v_scroll: DiffVScroll::default(),
+                v_scroll: ListScrollbar::default(),
                 selection: DiffSelection::default(),
                 syntax: Rc::new(RefCell::new(None)),
                 syntax_gen: Rc::new(Cell::new(0)),
@@ -5999,16 +5816,16 @@ pub(super) struct ParsedPatch {
     /// Precomputed unified line indices of every contiguous diff block for O(1) ↑/↓ navigation.
     pub(super) unified_block_rows: Vec<usize>,
     /// 统一视图下每个差异块的行范围，供右侧缩略标尺与点击跳转使用。
-    pub(super) unified_diff_blocks: Vec<DiffBlockMark>,
+    pub(super) unified_diff_blocks: Rc<Vec<DiffBlockMark>>,
     pub(super) split_rows: Vec<SplitDiffRow>,
     pub(super) split_meta: Vec<SplitRowMeta>,
     /// Indices into `split_rows` for read-only split view (omits redundant `@@ -1,... @@` top banner).
     pub(super) visible_split_rows: Vec<usize>,
-    pub(super) diff_blocks: Vec<DiffBlockMark>,
+    pub(super) diff_blocks: Rc<Vec<DiffBlockMark>>,
     /// Precomputed block ranges mapped into `visible_split_rows` indices.
-    pub(super) visible_diff_blocks: Vec<DiffBlockMark>,
+    pub(super) visible_diff_blocks: Rc<Vec<DiffBlockMark>>,
     pub(super) h_scroll: SplitHScroll,
-    pub(super) v_scroll: DiffVScroll,
+    pub(super) v_scroll: ListScrollbar,
     pub(super) selection: DiffSelection,
     pub(super) tab_size: u8,
     /// Populated asynchronously by a background `DiffSyntaxJob` (supports in-place re-highlighting on theme switch).
@@ -7320,127 +7137,62 @@ pub(super) fn diff_overview_ruler(
         DiffRulerMode::SplitAll => patch.split_rows.len().max(1),
         DiffRulerMode::Unified => patch.lines.len().max(1),
     };
-    let visible_blocks: Vec<DiffBlockMark> = match mode {
+    let visible_blocks = match mode {
         DiffRulerMode::SplitVisible => patch.visible_diff_blocks.clone(),
         DiffRulerMode::SplitAll => patch.diff_blocks.clone(),
         DiffRulerMode::Unified => patch.unified_diff_blocks.clone(),
     };
     let click_blocks = visible_blocks.clone();
-    let v_scroll = patch.v_scroll.clone();
-    let prepaint_vscroll = v_scroll.clone();
-    let paint_vscroll = v_scroll.clone();
-    let paint_scroll = scroll.clone();
-    let down_vscroll = v_scroll;
-    let down_scroll = scroll;
-
-    div()
-        .id("diff-overview-ruler")
-        .w(px(DIFF_VSCROLL_WIDTH))
-        .h_full()
-        .flex_shrink_0()
-        .bg(rgb(theme().panel))
-        .border_l_1()
-        .border_color(rgb(theme().border))
-        .child(
-            canvas(
-                move |bounds, _, _| {
-                    prepaint_vscroll.set_track_bounds(bounds);
-                },
-                move |bounds, _, window, _| {
-                    let t = theme();
-                    let track_h = f32::from(bounds.size.height).max(1.);
-                    let total = total_rows as f32;
-                    for block in &visible_blocks {
-                        let y_start = (block.start_row as f32 / total) * track_h;
-                        let y_end = ((block.end_row + 1) as f32 / total) * track_h;
-                        let bar_h = (y_end - y_start).max(3.5);
-                        let color = match block.kind {
-                            DiffBlockKind::Modified => t.diff_ruler_modified,
-                            DiffBlockKind::Added => t.diff_ruler_added,
-                            DiffBlockKind::Removed => t.diff_ruler_removed,
-                        };
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(bounds.left() + px(2.), bounds.top() + px(y_start)),
-                                size((bounds.size.width - px(4.)).max(px(4.)), px(bar_h)),
-                            ),
-                            rgb(color),
-                        ));
-                    }
-
-                    // 绘制半透明纵向滚动滑块，可与底层差异色条同时辨识。
-                    let (scroll_y, max_y, viewport_h, _) =
-                        read_vscroll_metrics(&paint_scroll, track_h);
-                    let dragging = paint_vscroll.is_dragging();
-                    let hovered = paint_vscroll.hovered();
-                    if let Some((thumb_offset_y, thumb_h, _)) =
-                        compute_vscroll_thumb_geometry(scroll_y, max_y, viewport_h, track_h)
-                    {
-                        let thumb_w = (f32::from(bounds.size.width) - 6.0).clamp(6.0, 8.0);
-                        let thumb_x = f32::from(bounds.left())
-                            + (f32::from(bounds.size.width) - thumb_w) * 0.5;
-                        window.paint_quad(
-                            fill(
-                                Bounds::new(
-                                    point(px(thumb_x), bounds.top() + px(thumb_offset_y)),
-                                    size(px(thumb_w), px(thumb_h)),
-                                ),
-                                rgba(diff_vscroll_thumb_rgba(hovered, dragging)),
-                            )
-                            .corner_radii(gpui::Corners::all(px(thumb_w * 0.5))),
-                        );
-                    }
-
-                    // 窗口级监听鼠标移动与释放，确保拖出 14px 轨道边界后仍持续平滑跟手。
-                    let move_vscroll = paint_vscroll.clone();
-                    let move_scroll = paint_scroll.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Bubble {
-                            return;
-                        }
-                        if move_vscroll.is_dragging() {
-                            if event.pressed_button != Some(MouseButton::Left) {
-                                if move_vscroll.end_drag() {
-                                    window.refresh();
-                                }
-                                return;
-                            }
-                            if move_vscroll.update_drag(&move_scroll, f32::from(event.position.y)) {
-                                window.refresh();
-                            }
-                            cx.stop_propagation();
-                        } else {
-                            let inside = bounds.contains(&event.position);
-                            if move_vscroll.set_hovered(inside) {
-                                window.refresh();
-                            }
-                        }
-                    });
-
-                    let up_vscroll = paint_vscroll.clone();
-                    window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
-                        if phase == DispatchPhase::Bubble
-                            && event.button == MouseButton::Left
-                            && up_vscroll.end_drag()
-                        {
-                            window.refresh();
-                        }
-                    });
-                },
-            )
-            .size_full(),
-        )
-        .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-            if down_vscroll.begin_drag(
-                &down_scroll,
-                f32::from(event.position.y),
-                total_rows,
-                &click_blocks,
-            ) {
-                window.refresh();
+    patch.v_scroll.render(
+        div()
+            .id("diff-overview-ruler")
+            .w(px(DIFF_VSCROLL_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .bg(rgb(theme().panel))
+            .border_l_1()
+            .border_color(rgb(theme().border)),
+        scroll,
+        move |bounds, window| {
+            let t = theme();
+            let track_h = f32::from(bounds.size.height).max(1.);
+            let total = total_rows as f32;
+            for block in visible_blocks.iter() {
+                let y_start = (block.start_row as f32 / total) * track_h;
+                let y_end = ((block.end_row + 1) as f32 / total) * track_h;
+                let bar_h = (y_end - y_start).max(3.5);
+                let color = match block.kind {
+                    DiffBlockKind::Modified => t.diff_ruler_modified,
+                    DiffBlockKind::Added => t.diff_ruler_added,
+                    DiffBlockKind::Removed => t.diff_ruler_removed,
+                };
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(bounds.left() + px(2.), bounds.top() + px(y_start)),
+                        size((bounds.size.width - px(4.)).max(px(4.)), px(bar_h)),
+                    ),
+                    rgb(color),
+                ));
             }
-            cx.stop_propagation();
-        })
+        },
+        move |rel| {
+            let rows = total_rows;
+            let target_row = ((rel * rows as f32) as usize).min(rows.saturating_sub(1));
+            click_blocks
+                .iter()
+                .min_by_key(|b| {
+                    if target_row >= b.start_row && target_row <= b.end_row {
+                        0
+                    } else if target_row < b.start_row {
+                        b.start_row - target_row
+                    } else {
+                        target_row - b.end_row
+                    }
+                })
+                .filter(|b| target_row.abs_diff(b.start_row) <= 4)
+                .map(|b| (b.start_row as f32 + 0.5) / rows as f32)
+        },
+    )
 }
 
 /// 为虚拟化 Diff 列表接入鼠标划选（含分侧隔离、双击选词、三击选行、Shift 扩展、边缘自动滚屏及右键复制菜单）。
@@ -7564,13 +7316,13 @@ pub(super) fn attach_diff_selection_handlers(
                                         * 0.4)
                                         .clamp(8.0, 36.0);
                                     changed |=
-                                        DiffVScroll::apply_scroll_y(&move_scroll, cur_y - delta);
+                                        ListScrollbar::apply_scroll_y(&move_scroll, cur_y - delta);
                                 } else if event.position.y > list_bounds.bottom() {
                                     let delta =
                                         (f32::from(event.position.y - list_bounds.bottom()) * 0.4)
                                             .clamp(8.0, 36.0);
                                     changed |=
-                                        DiffVScroll::apply_scroll_y(&move_scroll, cur_y + delta);
+                                        ListScrollbar::apply_scroll_y(&move_scroll, cur_y + delta);
                                 }
                             }
                         }
@@ -9879,26 +9631,7 @@ mod tests {
     }
 
     #[test]
-    fn vertical_scrollbar_geometry_and_unified_blocks_are_consistent() {
-        // 不可滚动时不绘制滑块。
-        assert_eq!(compute_vscroll_thumb_geometry(0.0, 0.0, 400.0, 400.0), None);
-
-        // 标准比例、顶底边界与行程映射。
-        let (top_y, thumb_h, travel) =
-            compute_vscroll_thumb_geometry(0.0, 1200.0, 400.0, 404.0).unwrap();
-        assert!((top_y - VSCROLL_PAD_Y).abs() < 1e-3);
-        assert!((thumb_h - 100.0).abs() < 1e-3);
-        assert!((travel - 300.0).abs() < 1e-3);
-
-        let (bot_y, bot_h, _) =
-            compute_vscroll_thumb_geometry(1200.0, 1200.0, 400.0, 404.0).unwrap();
-        assert!((bot_h - 100.0).abs() < 1e-3);
-        assert!((bot_y - (404.0 - VSCROLL_PAD_Y - 100.0)).abs() < 1e-3);
-
-        // 超大文件强制保留最小可抓握高度。
-        let (_, min_h, _) = compute_vscroll_thumb_geometry(0.0, 500_000.0, 800.0, 800.0).unwrap();
-        assert!((min_h - VSCROLL_MIN_THUMB).abs() < 1e-3);
-
+    fn unified_blocks_cover_all_change_kinds() {
         // Unified 标尺块覆盖修改、新增、删除三类差异，并与起始行索引一一对应。
         let raw = concat!(
             "diff --git a/demo.rs b/demo.rs\n",
