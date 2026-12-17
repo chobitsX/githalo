@@ -1,12 +1,50 @@
-.DS_Store
-/rebased/
+# The desktop client is developed here. The website and reference checkout are local.
 /website/
-/client/target/
+/rebased/
+/docs/rebased-parity.md
+
+# Local planning, AI instructions, design drafts and verification evidence.
 /PRD.md
 /TASKS.md
 /AGENTS.md
-/docs/rebased-parity.md
+/.codex/
+/.claude/settings.local.json
 /docs/design/drafts/
 /docs/design/first-screen-v04.png
 /docs/verification/
+
+# Build and packaging output. Keep client/build/ and Cargo.lock in Git.
+/client/target/
+/target/
+/dist/
+/client/dist/
+
+# Local GitHalo data, including SQLite sidecar files.
+workspace.sqlite3
+workspace.sqlite3-shm
+workspace.sqlite3-wal
+workspace.sqlite3-journal
+/preferences.ini
+/client/preferences.ini
+**/githalo/preferences.ini
+
+# Local environments, deployment state and signing credentials.
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+/.wrangler/
+*.p8
+*.p12
+*.pfx
+*.key
+
+# Machine-specific editor and OS files.
+.idea/
+**/.vscode/settings.json
+.DS_Store
+Thumbs.db
+
+# Required by offline Git tests and the AppImage smoke test.
 !/client/src/git/fixtures/sync.bundle
