@@ -2659,3 +2659,224 @@ fn repository_notes_are_bound_to_the_clone_and_only_repaint_the_sidebar() {
             .is_empty()
     );
 }
+
+#[test]
+fn file_search_uses_a_worktree_snapshot_and_preserves_the_tree_during_refresh() {
+    fn hits(w: &Workspace) -> Vec<PathBuf> {
+        let rows = w.file_search.results().unwrap();
+        (0..rows.len()).map(|i| rows.get(i).unwrap().path).collect()
+    }
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let first = clone_worktree(&root, Path::new(BUNDLE), "first", "base");
+    let second = clone_worktree(&root, Path::new(BUNDLE), "second", "base");
+    for dir in ["src/checkout", "build/output"] {
+        fs::create_dir_all(first.join(dir)).unwrap();
+    }
+    fs::write(first.join(".gitignore"), "build/\n").unwrap();
+    fs::write(first.join("src/checkout/index.js"), "A").unwrap();
+    fs::write(first.join("build/output/index.js"), "ignored").unwrap();
+    fs::write(second.join("index.js"), "B").unwrap();
+
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    let a = h.add_repo(&first, None);
+    let b = h.add_repo(&second, None);
+    h.workspace.dispatch(Action::Select(a));
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.wait("read tree", |w| !w.tree_loading && has_tree_entry(w, "src"));
+    assert!(!h.workspace.file_search.has_index());
+    assert!(!has_tree_entry(&h.workspace, "src/checkout/index.js"));
+    let tree = h.workspace.tree.clone();
+    h.workspace.set_file_search("unused", false);
+    h.workspace.set_file_search("INDEX.JS", false);
+    h.wait("find untracked nested file", |w| w.file_search.ready());
+    let nested = PathBuf::from("src/checkout/index.js");
+    assert_eq!(hits(&h.workspace), std::slice::from_ref(&nested));
+    assert_eq!(h.workspace.tree, tree);
+    h.workspace.set_file_search("INDEX.JS", true);
+    h.wait("include ignored files", |w| {
+        w.file_search.ready() && !w.file_search.busy()
+    });
+    assert_eq!(
+        hits(&h.workspace),
+        [nested.clone(), "build/output/index.js".into()]
+    );
+    assert!(
+        h.workspace
+            .file_search
+            .results()
+            .unwrap()
+            .get(1)
+            .unwrap()
+            .ignored
+    );
+
+    h.workspace.set_file_search("", false);
+    assert!(h.workspace.file_search.has_index());
+    assert!(h.workspace.file_search.results().is_none());
+    assert_eq!(h.workspace.tree, tree);
+    h.workspace.set_file_search("index.js", false);
+    h.wait("repeat query", |w| w.file_search.ready());
+    h.workspace.file_search.select(0);
+    fs::write(first.join("index.js"), "new").unwrap();
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    assert!(!h.workspace.file_search.ready());
+    assert_eq!(hits(&h.workspace), std::slice::from_ref(&nested));
+    h.wait("pick up new file on refresh", |w| w.file_search.ready());
+    assert_eq!(
+        hits(&h.workspace),
+        [PathBuf::from("index.js"), nested.clone()]
+    );
+    assert_eq!(h.workspace.file_search.cursor(), 1);
+    h.workspace.set_file_search("src/checkout", false);
+    h.workspace.file_search.defer_query();
+    h.workspace.set_file_search("checkout/index", false);
+    h.wait("latest match only", |w| w.file_search.ready());
+    assert_eq!(hits(&h.workspace), std::slice::from_ref(&nested));
+    fs::write(first.join(".gitignore"), "build/\nsrc/checkout/\n").unwrap();
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    h.wait("new ignore rule", |w| w.file_search.ready());
+    assert!(hits(&h.workspace).is_empty());
+    h.workspace.set_file_search("index.js", true);
+    h.workspace.dispatch(Action::Select(b));
+    assert!(!h.workspace.file_search.has_index());
+    assert!(h.workspace.file_search.results().is_none());
+    h.workspace.set_file_search("index.js", false);
+    h.wait("isolate other worktree", |w| w.file_search.ready());
+    assert_eq!(hits(&h.workspace), [PathBuf::from("index.js")]);
+    h.workspace.dispatch(Action::ShowPanel(Panel::Repositories));
+    assert!(h.workspace.file_search.results().is_none());
+    assert!(!h.workspace.file_search.busy());
+}
+
+#[test]
+fn project_file_status_resolves_untracked_directories_without_marking_ignored_or_nested_files() {
+    use githalo::workspace::FileGitStatus::{Added, Untracked};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "web-app", "base");
+    fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+    let file = Path::new("src/local/deep/bridge.js");
+    let ignored = Path::new("src/local/debug.log");
+    let nested = Path::new("src/local/nested/src/main.rs");
+    // The nested worktree must not taint the next sibling in tree order.
+    let sibling = Path::new("src/local/z-other/ordinary.js");
+    fs::create_dir_all(repo.join(sibling.parent().unwrap())).unwrap();
+    fs::write(repo.join(sibling), "regular").unwrap();
+    fs::create_dir_all(repo.join("src/local/deep")).unwrap();
+    fs::write(repo.join(file), "export default true;").unwrap();
+    fs::write(repo.join(ignored), "ignored").unwrap();
+    clone_worktree(&repo.join("src/local"), Path::new(BUNDLE), "nested", "base");
+
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    let id = h.add_repo(&repo, None);
+    h.workspace.dispatch(Action::Select(id));
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.wait("get collapsed untracked directory", |w| {
+        w.project_git_status.get(Path::new("src/local")) == Some(&Untracked)
+    });
+    assert!(!h.workspace.project_git_status.contains_key(file));
+    // Opening directly from a search must work even without expanded ancestors.
+    h.workspace
+        .dispatch(Action::OpenProjectFile(file.to_owned()));
+    h.wait("resolve active file status", |w| {
+        w.project_file_status(file) == Some(Untracked)
+    });
+    assert!(!has_tree_entry(&h.workspace, "src/local/deep/bridge.js"));
+    h.workspace.dispatch(Action::ExpandProjectDir(PathBuf::from(
+        "src/local/nested/src",
+    )));
+    h.workspace
+        .dispatch(Action::ExpandProjectDir(PathBuf::from("src/local/deep")));
+    h.workspace
+        .dispatch(Action::ExpandProjectDir(PathBuf::from("src/local/z-other")));
+    h.wait("expand parent folders", |w| {
+        !w.tree_loading && w.tree.iter().any(|e| e.path == nested)
+    });
+    let viewport = (0..h.workspace.tree.len()).collect::<Vec<_>>();
+    h.workspace.request_project_ignores(&viewport);
+    h.wait("check mixed contents", |w| w.project_path_ignored(ignored));
+    assert_eq!(h.workspace.project_file_status(file), Some(Untracked));
+    assert_eq!(h.workspace.project_file_status(ignored), None);
+    assert_eq!(h.workspace.project_file_status(nested), None);
+    assert_eq!(
+        h.workspace.project_file_decoration(sibling),
+        (Some(Untracked), false)
+    );
+    assert_eq!(h.workspace.project_file_decoration(ignored), (None, true));
+    assert_eq!(
+        h.workspace.project_file_status(Path::new("src/main.rs")),
+        None
+    );
+
+    h.workspace.set_file_search("bridge.js", false);
+    h.wait("get search result", |w| w.file_search.ready());
+    let hit = h.workspace.file_search.results().unwrap().get(0).unwrap();
+    assert_eq!(hit.path, file);
+    assert!(hit.untracked);
+    git(&repo, &["add", "--", "src/local/deep/bridge.js"]);
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    h.wait("show staged file", |w| {
+        w.project_file_status(file) == Some(Added) && w.file_search.ready()
+    });
+    assert!(
+        !h.workspace
+            .file_search
+            .results()
+            .unwrap()
+            .get(0)
+            .unwrap()
+            .untracked
+    );
+    git(
+        &repo,
+        &["restore", "--staged", "--", "src/local/deep/bridge.js"],
+    );
+    fs::write(repo.join(".gitignore"), "*.log\nbridge.js\n").unwrap();
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    h.wait("switch to ignored", |w| {
+        w.project_path_ignored(file) && w.file_search.ready()
+    });
+    assert_eq!(h.workspace.project_file_status(file), None);
+    assert!(h.workspace.file_search.results().unwrap().is_empty());
+}
+
+#[test]
+fn project_ignore_refresh_follows_a_return_to_already_cached_rows() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "viewport", "base");
+    fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+    for name in ["a.log", "b.log"] {
+        fs::write(repo.join(name), "test").unwrap();
+    }
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    let id = h.add_repo(&repo, None);
+    h.workspace.dispatch(Action::Select(id));
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.wait("read tree", |w| {
+        !w.tree_loading && has_tree_entry(w, "b.log")
+    });
+    let mut first = None;
+    for name in ["a.log", "b.log"] {
+        let row = h
+            .workspace
+            .tree
+            .iter()
+            .position(|e| e.path == Path::new(name))
+            .unwrap();
+        first.get_or_insert(row);
+        h.workspace.request_project_ignores(&[row]);
+        h.wait("cache row", |w| w.project_path_ignored(Path::new(name)));
+    }
+    let row = first.unwrap();
+    assert!(!h.workspace.needs_project_ignore(Path::new("a.log")));
+    // The first row is visible again without a new check-ignore command.
+    h.workspace.remember_project_viewport(row..row + 1);
+    fs::write(repo.join(".gitignore"), "b.log\n").unwrap();
+    h.workspace.dispatch(Action::ReloadProjectTree);
+    h.wait("revalidate the visible row", |w| {
+        !w.needs_project_ignore(Path::new("a.log")) && w.needs_project_ignore(Path::new("b.log"))
+    });
+    assert!(!h.workspace.project_path_ignored(Path::new("a.log")));
+}

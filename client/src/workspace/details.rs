@@ -20,8 +20,18 @@ fn flatten_tree(
     };
     let mut stack: Vec<_> = roots.iter().rev().collect();
     let mut rows = Vec::new();
+    // Depth-first traversal keeps a nested worktree contiguous. Propagate
+    // its boundary without walking the parents of every visible path.
+    let mut nested_depth = None;
     while let Some(entry) = stack.pop() {
         let mut row = entry.clone();
+        if nested_depth.is_some_and(|depth| row.depth < depth) {
+            nested_depth = None;
+        }
+        if row.nested_worktree {
+            nested_depth.get_or_insert(row.depth);
+        }
+        row.nested_worktree = nested_depth.is_some();
         row.expanded = row.is_dir && expanded.contains(&row.path);
         if row.expanded
             && let Some(children) = dirs.get(&row.path)
@@ -244,6 +254,7 @@ impl Workspace {
         self.tree_version = self.tree_version.wrapping_add(1);
         self.project_git_status.clear();
         self.project_ignores = Default::default();
+        self.file_search = Default::default();
         self.open_project_files.clear();
         self.active_project_file = None;
         self.tree_loading = false;
@@ -1024,6 +1035,7 @@ impl Workspace {
             .prefetch
             .run(move || Event::ProjectGitStatus(tag, project_files::git_status_map(&target.root)));
         self.refresh_project_ignores();
+        self.refresh_file_search();
     }
 
     pub(super) fn collapse_all_dirs(&mut self) {

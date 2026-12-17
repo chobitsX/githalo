@@ -398,6 +398,7 @@ impl DesktopView {
         self.file_viewer_ui
             .tree_filter
             .update(cx, |f, cx| f.restore_text(view.project_filter, cx));
+        self.sync_file_search(cx);
         if let Some(path) = view.project_path {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 self.workspace

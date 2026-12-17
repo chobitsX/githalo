@@ -3,6 +3,7 @@ mod browse_cache;
 mod cherry_pick;
 mod daily;
 mod details;
+mod file_search;
 mod ignored;
 mod indicators;
 mod refresh;
@@ -46,6 +47,7 @@ pub use cherry_pick::{CherryPickAction, CherryPickState};
 pub use daily::{
     ActiveWrite, CommitReceipt, DailyAction, DailyReview, DailyState, ReviewKind, WriteKind,
 };
+pub use file_search::FileSearch;
 pub use indicators::TabIndicators;
 pub use repo_ops::{FileInspectData, RepoOpAction, RepoOpPreview, RepoOpsState};
 use runtime::Runtime;
@@ -286,12 +288,13 @@ impl Update {
     pub fn is_decoration(&self) -> bool {
         matches!(
             self.0,
-            Event::ProjectIgnores(..) | Event::RepositoryNoteSaved { .. }
+            Event::ProjectIgnores(..) | Event::FileSearch(..) | Event::RepositoryNoteSaved { .. }
         )
     }
 }
 
 enum Event {
+    FileSearch(file_search::SearchUpdate),
     RefProbe(u64, bool, Option<refresh::RefStamp>),
     Daily(Box<daily::DailyEvent>),
     Stash(Box<stashes::StashEvent>),
@@ -463,6 +466,7 @@ pub struct Workspace {
     pub diff_ignore_whitespace: bool,
     pub tree: Vec<ProjectEntry>,
     pub tree_version: u64,
+    pub file_search: FileSearch,
     pub project_git_status: BTreeMap<PathBuf, FileGitStatus>,
     pub open_project_files: Vec<OpenProjectFile>,
     pub active_project_file: Option<PathBuf>,
@@ -584,6 +588,7 @@ impl Workspace {
                 diff_ignore_whitespace: false,
                 tree: vec![],
                 tree_version: 0,
+                file_search: FileSearch::default(),
                 project_git_status: BTreeMap::new(),
                 open_project_files: vec![],
                 active_project_file: None,
@@ -1051,6 +1056,9 @@ impl Workspace {
                         self.stashes.suspend_reads();
                         self.shelves.suspend_reads();
                     }
+                }
+                if p != Panel::ProjectFiles {
+                    self.file_search = FileSearch::default();
                 }
                 self.panel = p;
                 match p {
@@ -1714,6 +1722,7 @@ impl Workspace {
                 self.apply_directory(path, data)
             }
             Event::TreeBatch(tag, batch) => self.apply_tree_batch(tag, *batch),
+            Event::FileSearch(update) => self.apply_file_search(update),
             Event::ProjectIgnores(tag, batch) => self.apply_project_ignores(tag, *batch),
             Event::ProjectGitStatus(tag, map) if tag == self.project_status_request => {
                 self.project_git_status = map;

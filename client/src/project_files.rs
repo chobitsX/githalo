@@ -1,4 +1,6 @@
+mod git_paths;
 pub(crate) mod ignored;
+pub mod search;
 
 use crate::tr;
 use crate::tr_format;
@@ -23,6 +25,8 @@ pub struct ProjectEntry {
     pub is_dir: bool,
     pub depth: usize,
     pub expanded: bool,
+    /// The enclosing directory or an expanded ancestor owns a separate Git index.
+    pub(crate) nested_worktree: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,11 +196,14 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
     let listing =
         fs::read_dir(&real).map_err(|e| tr_format!(FileFailedRead, real = real.display(), e))?;
     let depth = relative.components().count();
+    let mut nested_worktree = false;
     let mut entries = Vec::new();
     for entry in listing {
         let entry = entry.map_err(|e| e.to_string())?;
         let name = entry.file_name();
         if is_git_dir_name(&name) {
+            // Both .git directories and gitfiles mark a worktree boundary.
+            nested_worktree = depth != 0;
             continue;
         }
         let ty = match entry.file_type() {
@@ -210,7 +217,13 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
             is_dir: crate::platform::can_descend(&entry, ty),
             depth,
             expanded: false,
+            nested_worktree: false,
         });
+    }
+    if nested_worktree {
+        for entry in &mut entries {
+            entry.nested_worktree = true;
+        }
     }
     entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.path.cmp(&b.path)));
     Ok(entries)

@@ -249,7 +249,14 @@ impl DesktopView {
                 .status_update_target(&update)
                 .filter(|id| self.nested_order_holds.contains_key(&id.get()))
         };
+        let cursor = self.workspace.file_search.cursor();
+        let was_ready = self.workspace.file_search.ready();
         let visible = self.workspace.apply_to_view(update);
+        if self.workspace.file_search.ready()
+            && (!was_ready || cursor != self.workspace.file_search.cursor())
+        {
+            self.file_search_published(cursor);
+        }
         if let Some(id) = target
             && !self.workspace.writing(id)
             && !(self.workspace.selected == Some(id) && self.workspace.daily.changes_loading)

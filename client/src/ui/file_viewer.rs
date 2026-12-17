@@ -94,9 +94,20 @@ pub(super) struct FileViewerUi {
 
 impl FileViewerUi {
     pub(super) fn new(window: &mut Window, cx: &mut Context<DesktopView>) -> Self {
-        let tree_filter =
-            cx.new(|cx| TextField::new(msg::EDITOR_FILTER_FILES_ACTION, String::new(), false, cx));
-        cx.subscribe(&tree_filter, |_, _, _: &text_field::Changed, cx| {
+        let tree_filter = cx.new(|cx| {
+            TextField::new(msg::EDITOR_FILTER_FILES_ACTION, String::new(), false, cx)
+                .with_char_limit(githalo::project_files::search::QUERY_LIMIT)
+        });
+        cx.subscribe(&tree_filter, |view, _, _: &text_field::LimitReached, cx| {
+            view.notice = Some(tr_format!(
+                FileSearchQueryLimit,
+                limit = githalo::project_files::search::QUERY_LIMIT
+            ));
+            cx.notify();
+        })
+        .detach();
+        cx.subscribe(&tree_filter, |view, _, _: &text_field::Changed, cx| {
+            view.sync_file_search(cx);
             cx.notify();
         })
         .detach();
@@ -246,6 +257,10 @@ impl FileViewerUi {
 #[derive(Clone)]
 pub(super) enum ProjectEntryMenuTarget {
     File(PathBuf),
+    SearchFile {
+        path: PathBuf,
+        results: std::sync::Weak<githalo::project_files::search::SearchResults>,
+    },
     Dir(PathBuf),
     Root,
 }
@@ -352,6 +367,7 @@ impl DesktopView {
     pub(super) fn sync_file_viewer(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let worktree = self.active_worktree().cloned();
         if self.file_viewer_ui.worktree != worktree {
+            self.file_search_ui = Default::default();
             self.file_viewer_ui.worktree = worktree;
             self.file_viewer_ui.selected_tree_path = None;
             self.file_viewer_ui.pending_focus_path = None;
@@ -379,6 +395,8 @@ impl DesktopView {
                     .update(cx, |f, cx| f.clear(window, cx));
             }
         }
+
+        self.sync_file_search(cx);
 
         let open_paths: HashSet<&PathBuf> = self
             .workspace
@@ -1054,8 +1072,7 @@ impl DesktopView {
             .flatten();
         let is_dirty = editor.as_ref().is_some_and(|e| e.read(cx).is_dirty());
         let is_read_only = editor.as_ref().is_some_and(|e| e.read(cx).is_read_only());
-        let git_status = self.workspace.project_git_status.get(&path).copied();
-        let ignored = self.workspace.project_path_ignored(&path);
+        let (git_status, ignored) = self.workspace.project_file_decoration(&path);
         let target = self.active_worktree().cloned();
         let abs_path = target.as_ref().map(|t| t.root.join(&path));
 
@@ -2443,7 +2460,8 @@ impl DesktopView {
         };
         let mut items = Vec::new();
         match target {
-            ProjectEntryMenuTarget::File(path) => {
+            ProjectEntryMenuTarget::File(path)
+            | ProjectEntryMenuTarget::SearchFile { path, .. } => {
                 let p_open = path.clone();
                 let p_hist = path.clone();
                 let p_blame = path.clone();
@@ -2467,6 +2485,22 @@ impl DesktopView {
                         view.open_project_file_tab(p_open.clone(), true, window, cx);
                     },
                 ));
+                if let ProjectEntryMenuTarget::SearchFile { results, .. } = target {
+                    let results = results.clone();
+                    let path = path.clone();
+                    items.push(menu_item(
+                        "pf-reveal-in-tree",
+                        tr!(FILE_SEARCH_REVEAL),
+                        None,
+                        cx,
+                        move |view, _, window, cx| {
+                            view.close_overlay(window, cx);
+                            if let Some(rows) = results.upgrade() {
+                                view.reveal_search_hit(&rows, &path, window, cx);
+                            }
+                        },
+                    ));
+                }
                 items.push(menu_rule());
                 items.push(menu_item(
                     "pf-history",

@@ -1,12 +1,9 @@
 //! Bounded, read-only ignore decoration for the project tree. Git interprets
 //! the rules. Nothing here is used to authorize a worktree operation.
 use crate::git::read_command;
-use crate::git::read_process::ReadProcess;
 use std::collections::HashSet;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub(crate) const MAX_BATCH: usize = 256;
@@ -73,56 +70,13 @@ impl Tracked {
     }
 }
 
-// Drain stdout while feeding stdin. Either pipe can fill before Git has
-// consumed all the input. Check cancellation even if no output has arrived.
 fn run(
-    mut cmd: Command,
+    cmd: Command,
     input: Option<&[u8]>,
     cap: usize,
     live: &(impl Fn() -> bool + Sync),
 ) -> Option<Vec<u8>> {
-    if !live() {
-        return None;
-    }
-    if input.is_some() {
-        cmd.stdin(Stdio::piped());
-    }
-    let mut process = ReadProcess::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::null())).ok()?;
-    let stdout = process.child.stdout.take()?;
-    let stdin = process.child.stdin.take();
-    let mut output = Vec::new();
-    thread::scope(|scope| {
-        let writer = input
-            .zip(stdin)
-            .map(|(data, mut pipe)| scope.spawn(move || pipe.write_all(data)));
-        let reader = scope.spawn(|| stdout.take(cap as u64 + 1).read_to_end(&mut output));
-        let status = loop {
-            if !live() {
-                process.stop();
-                return None;
-            }
-            if reader.is_finished() && writer.as_ref().is_none_or(|job| job.is_finished()) {
-                match process.child.try_wait() {
-                    Ok(Some(status)) => break status,
-                    Ok(None) => {}
-                    Err(_) => {
-                        process.stop();
-                        return None;
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(5));
-        };
-        if let Some(writer) = writer {
-            writer.join().ok()?.ok()?;
-        }
-        let size = reader.join().ok()?.ok()?;
-        // check-ignore returns 1 when none of the input paths match.
-        (size <= cap
-            && (status.success() || (input.is_some() && size == 0 && status.code() == Some(1))))
-        .then_some(())
-    })?;
-    Some(output)
+    super::git_paths::read(cmd, input, cap, live).filter(|output| output.len() <= cap)
 }
 
 pub(crate) fn query(

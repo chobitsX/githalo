@@ -29,6 +29,7 @@ mod components;
 mod cross_search;
 mod daily;
 mod file_icons;
+mod file_search;
 mod file_viewer;
 mod graph;
 mod history;
@@ -268,6 +269,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Confirm, Some("ToolbarPicker > TextField")),
         KeyBinding::new("up", PaletteUp, Some("ToolbarPicker > TextField")),
         KeyBinding::new("down", PaletteDown, Some("ToolbarPicker > TextField")),
+        KeyBinding::new("enter", Confirm, Some("ProjectSearch > TextField")),
+        KeyBinding::new("up", PaletteUp, Some("ProjectSearch > TextField")),
+        KeyBinding::new("down", PaletteDown, Some("ProjectSearch > TextField")),
         KeyBinding::new("enter", Confirm, Some("RepositorySearch > TextField")),
         KeyBinding::new("up", PaletteUp, Some("RepositorySearch > TextField")),
         KeyBinding::new("down", PaletteDown, Some("RepositorySearch > TextField")),
@@ -381,6 +385,7 @@ pub struct DesktopView {
     commit_refs_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     project_scroll: UniformListScrollHandle,
+    file_search_ui: file_search::SearchUi,
     history_details: HistoryDetails,
     images: image_diff::Images,
     custom_tabs: change_menu::CustomTabsUi,
@@ -764,6 +769,7 @@ impl DesktopView {
             commit_refs_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
             project_scroll: UniformListScrollHandle::new(),
+            file_search_ui: Default::default(),
             history_details: HistoryDetails::default(),
             images: Default::default(),
             custom_tabs: change_menu::CustomTabsUi::default(),
@@ -3712,6 +3718,13 @@ impl Render for DesktopView {
                     if !view.cancel_admin_removal(cx) {
                         view.close_overlay(window, cx);
                     }
+                } else if view
+                    .file_viewer_ui
+                    .tree_filter
+                    .focus_handle(cx)
+                    .is_focused(window)
+                {
+                    view.dismiss_search(&view.file_viewer_ui.tree_filter, window, cx);
                 } else if view.repo_tabs.drawer {
                     view.repo_tabs.drawer = false;
                     cx.notify();

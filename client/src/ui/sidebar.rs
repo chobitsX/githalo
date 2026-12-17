@@ -168,10 +168,8 @@ struct SidebarCacheKey {
 }
 
 #[derive(Default)]
-struct ProjectTreeFilterCache {
+struct ProjectTreeCache {
     tree_version: u64,
-    query: String,
-    indices: Rc<Vec<usize>>,
     pending_ignore_rows: Option<std::ops::Range<usize>>,
 }
 
@@ -191,7 +189,7 @@ pub(super) struct SidebarBoardCache {
     pub(super) matched_repo_count: usize,
     pub(super) filtered_empty: bool,
     pub(super) has_query: bool,
-    project_tree_cache: RefCell<ProjectTreeFilterCache>,
+    project_tree_cache: RefCell<ProjectTreeCache>,
     search: RepoSearch,
 }
 
@@ -3706,25 +3704,31 @@ impl DesktopView {
     fn schedule_ignore_rows(
         &self,
         range: std::ops::Range<usize>,
-        indices: &[usize],
         entity: &gpui::Entity<Self>,
         cx: &gpui::App,
     ) {
-        if range.is_empty() || (range == (0..1) && indices.len() > 1) {
+        if range.is_empty() || (range == (0..1) && self.workspace.tree.len() > 1) {
             return; // uniform_list also asks for row zero to measure its height.
         }
+        let start = range.start.saturating_sub(48);
+        let end = (range.end + 96).min(self.workspace.tree.len());
+        self.workspace.remember_project_viewport(start..end);
+        let mut cache = self.sidebar_board_cache.project_tree_cache.borrow_mut();
+        if cache.pending_ignore_rows.is_some() {
+            cache.tree_version = self.workspace.tree_version;
+            cache.pending_ignore_rows = Some(start..end);
+            return;
+        }
         if !range.clone().any(|i| {
-            indices
+            self.workspace
+                .tree
                 .get(i)
-                .and_then(|ix| self.workspace.tree.get(*ix))
                 .is_some_and(|entry| self.workspace.needs_project_ignore(&entry.path))
         }) {
             return;
         }
-        let mut cache = self.sidebar_board_cache.project_tree_cache.borrow_mut();
-        if cache.pending_ignore_rows.replace(range).is_some() {
-            return;
-        }
+        cache.tree_version = self.workspace.tree_version;
+        cache.pending_ignore_rows = Some(start..end);
         let weak = entity.downgrade();
         let delay = cx
             .background_executor()
@@ -3741,11 +3745,8 @@ impl DesktopView {
                 {
                     return;
                 }
-                let start = range.start.saturating_sub(48);
-                let end = (range.end + 96).min(cache.indices.len());
-                if let Some(rows) = cache.indices.get(start..end) {
-                    view.workspace.request_project_ignores(rows);
-                }
+                let rows: Vec<_> = range.take(256).collect();
+                view.workspace.request_project_ignores(&rows);
             });
         })
         .detach();
@@ -3759,44 +3760,8 @@ impl DesktopView {
         else {
             return empty(tr!(SIDEBAR_SELECT_REPOSITORY_BROWSE_PROJECT_FILES));
         };
-        let query = self
-            .file_viewer_ui
-            .tree_filter
-            .read(cx)
-            .text()
-            .trim()
-            .to_lowercase();
-        let filtering = !query.is_empty();
-        let visible_indices: Rc<Vec<usize>> = {
-            let mut cache = self.sidebar_board_cache.project_tree_cache.borrow_mut();
-            if cache.tree_version == self.workspace.tree_version
-                && cache.query == query
-                && (!cache.indices.is_empty() || self.workspace.tree.is_empty() || filtering)
-            {
-                Rc::clone(&cache.indices)
-            } else {
-                let computed: Vec<usize> = self
-                    .workspace
-                    .tree
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, entry)| {
-                        if !filtering {
-                            return Some(idx);
-                        }
-                        let matches = entry.name.to_lowercase().contains(&query)
-                            || entry.path.to_string_lossy().to_lowercase().contains(&query);
-                        matches.then_some(idx)
-                    })
-                    .collect();
-                let rc = Rc::new(computed);
-                cache.tree_version = self.workspace.tree_version;
-                cache.query = query.clone();
-                cache.indices = Rc::clone(&rc);
-                rc
-            }
-        };
-        let visible_empty = visible_indices.is_empty();
+        let filtering = self.file_search_ui.active();
+        let visible_empty = self.workspace.tree.is_empty();
         let selected_tree_path = self.file_viewer_ui.selected_tree_path.clone();
         let weak_view = cx.weak_entity();
         let tree = div()
@@ -3810,29 +3775,34 @@ impl DesktopView {
             .child(
                 gpui::uniform_list(
                     "project-entries",
-                    visible_indices.len(),
+                    self.workspace.tree.len(),
                     move |range, window, cx| {
                         let Some(entity) = weak_view.upgrade() else {
                             return Vec::new();
                         };
                         let view = entity.read(cx);
-                        view.schedule_ignore_rows(range.clone(), &visible_indices, &entity, cx);
+                        view.schedule_ignore_rows(range.clone(), &entity, cx);
                         range
-                            .filter_map(|row_idx| {
-                                let source_idx = *visible_indices.get(row_idx)?;
+                            .filter_map(|source_idx| {
                                 let entry = view.workspace.tree.get(source_idx)?;
                                 let entry_path = entry.path.clone();
                                 let name = entry.name.clone();
                                 let folder = entry.is_dir;
                                 let expanded = entry.expanded;
                                 let is_selected = selected_tree_path.as_ref() == Some(&entry_path);
-                                let ignored = view.workspace.project_path_ignored(&entry_path);
-                                let dimmed = ignored && !is_selected;
-                                let status = if folder {
-                                    None
+                                let (status, ignored) = if folder {
+                                    (None, view.workspace.project_path_ignored(&entry_path))
                                 } else {
-                                    view.workspace.project_git_status.get(&entry_path).copied()
+                                    view.workspace.project_file_decoration(&entry_path)
                                 };
+                                let ignored_hint = ignored.then(|| {
+                                    if folder {
+                                        tr!(EDITOR_GIT_IGNORED_FOLDER)
+                                    } else {
+                                        tr!(EDITOR_GIT_IGNORED_FILE)
+                                    }
+                                });
+                                let dimmed = ignored && !is_selected;
                                 let status_color = match status {
                                     Some(FileGitStatus::Modified) => theme().link,
                                     Some(FileGitStatus::Added | FileGitStatus::Untracked) => {
@@ -3856,9 +3826,7 @@ impl DesktopView {
                                     .id(("project-entry", source_idx))
                                     .role(Role::TreeItem)
                                     .aria_label(name.clone())
-                                    .when(ignored, |el| {
-                                        el.aria_description(tr!(EDITOR_GIT_IGNORED))
-                                    })
+                                    .when_some(ignored_hint, |el, hint| el.aria_description(hint))
                                     .on_hover(window.listener_for(
                                         &entity,
                                         move |view, hovered: &bool, _, cx| {
@@ -3901,12 +3869,21 @@ impl DesktopView {
                                     ))
                                     .child(entry_icon)
                                     .child(elide(name).flex_1().text_color(rgb(status_color)))
-                                    .when(ignored && is_selected, |row| {
-                                        row.child(icon_sized(
-                                            Icon::EyeOff,
-                                            theme().muted,
-                                            14. * view.ui_scale as f32 / 100.,
-                                        ))
+                                    .when_some(ignored_hint.filter(|_| is_selected), |row, hint| {
+                                        row.child(
+                                            div()
+                                                .id("project-ignored-icon")
+                                                .flex_shrink_0()
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .tooltip(tooltip(hint.to_owned()))
+                                                .child(icon_sized(
+                                                    Icon::EyeOff,
+                                                    theme().muted,
+                                                    14. * view.ui_scale as f32 / 100.,
+                                                )),
+                                        )
                                     })
                                     .when_some(status, |el, st| {
                                         el.child(
@@ -4071,6 +4048,16 @@ impl DesktopView {
                         .child(icon(Icon::Search, theme().subtle))
                         .child(
                             div()
+                                .key_context("ProjectSearch")
+                                .on_action(cx.listener(|view, _: &PaletteUp, _, cx| {
+                                    view.step_file_search(false, cx)
+                                }))
+                                .on_action(cx.listener(|view, _: &PaletteDown, _, cx| {
+                                    view.step_file_search(true, cx)
+                                }))
+                                .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                                    view.open_search_hit(window, cx)
+                                }))
                                 .flex_1()
                                 .min_w_0()
                                 .child(self.file_viewer_ui.tree_filter.clone()),
@@ -4094,11 +4081,11 @@ impl DesktopView {
                         }),
                 ),
             )
-            .child(if visible_empty {
+            .child(if filtering {
+                self.file_search_panel(tree, cx).into_any_element()
+            } else if visible_empty {
                 empty(if self.workspace.tree_loading {
                     tr!(SIDEBAR_LOADING_PROJECT_FILES_ACTION)
-                } else if filtering {
-                    tr!(SIDEBAR_NO_MATCHING_FILES_EXPANDED_FOLDERS)
                 } else if self.workspace.message.is_some() {
                     tr!(SIDEBAR_PROJECT_FILES_UNAVAILABLE)
                 } else {
@@ -4109,7 +4096,7 @@ impl DesktopView {
                 tree.into_any_element()
             })
             .when(
-                self.workspace.tree_loading && !self.workspace.tree.is_empty(),
+                !filtering && self.workspace.tree_loading && !self.workspace.tree.is_empty(),
                 |panel| {
                     panel.child(
                         div()
