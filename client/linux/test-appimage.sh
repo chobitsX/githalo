@@ -16,7 +16,7 @@ stop_client() {
     pid=
   fi
 }
-# shellcheck disable=SC2317 # Called by the EXIT trap.
+# shellcheck disable=SC2317,SC2329 # Called by the EXIT trap.
 cleanup() {
   stop_client
   if [[ -f $tmp/client.log ]]; then cat "$tmp/client.log"; fi
@@ -54,17 +54,37 @@ for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
   grep -F "$lib => $root/usr/lib/$lib " "$tmp/libs"
 done
 
+check_client() {
+  if ! kill -0 "$pid" 2>/dev/null; then
+    local status=0
+    wait "$pid" || status=$?
+    echo "GitHalo exited with status $status while waiting for $1." >&2
+    return 1
+  fi
+}
+
 start_client() {
+  local pending='startup' db_error
   setsid "$@" >> "$tmp/client.log" 2>&1 &
   pid=$!
   for _ in {1..150}; do
-    kill -0 "$pid" 2>/dev/null || break
-    if [[ -s $GITHALO_DB ]] && xwininfo -name GitHalo 2>/dev/null | grep -q 'Map State: IsViewable'; then
-      return 0
+    check_client "$pending" || return 1
+    # The window can open before the registry worker commits its schema.
+    # Notes are created separately, so probe both tables before stopping the client.
+    if [[ ! -s $GITHALO_DB ]]; then
+      pending='the registry file'
+    elif ! xwininfo -name GitHalo 2>/dev/null | grep -F 'Map State: IsViewable' >/dev/null; then
+      pending='a visible X11 window'
+    elif db_error=$(sqlite3 -readonly -batch -bail "$GITHALO_DB" \
+        'SELECT root FROM worktrees LIMIT 0; SELECT note FROM repository_notes LIMIT 0;' 2>&1); then
+      check_client 'registry initialization'
+      return
+    else
+      pending="the registry schema ($db_error)"
     fi
     sleep 0.2
   done
-  echo 'GitHalo did not open a visible X11 window.' >&2
+  echo "Timed out waiting for $pending." >&2
   return 1
 }
 
@@ -90,8 +110,8 @@ chmod +x "$HOME/git-probe"
 printf 'git_path=%s/git-probe\n' "$HOME" >> "$HOME/preferences.ini"
 start_client "${runner[@]}" "$image" --appimage-extract-and-run
 for _ in {1..100}; do
+  check_client 'git status from the AppImage'
   if [[ -f $HOME/git-ok ]]; then
-    kill -0 "$pid"
     echo 'AppImage opened the repository using host Git.'
     exit 0
   fi
