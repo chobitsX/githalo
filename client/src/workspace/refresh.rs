@@ -17,6 +17,11 @@ impl RefStamp {
             return None;
         }
         let started = Instant::now();
+        Self::read_local(root, || started.elapsed())
+    }
+
+    // Keep the layout checks independent of filesystem speed in tests.
+    fn read_local(root: &Path, elapsed: impl Fn() -> Duration) -> Option<Self> {
         let git = root.join(".git");
         if !fs::symlink_metadata(&git).ok()?.is_dir() {
             return None;
@@ -70,7 +75,7 @@ impl RefStamp {
             }
             for entry in fs::read_dir(dir).ok()? {
                 count += 1;
-                if count > 512 || started.elapsed() > Duration::from_millis(12) {
+                if count > 512 || elapsed() > Duration::from_millis(12) {
                     return None;
                 }
                 let entry = entry.ok()?;
@@ -163,20 +168,39 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn ref_probe_falls_back_for_special_layouts_and_in_progress_operations() {
+
+    fn plain_checkout() -> tempfile::TempDir {
         let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        let git = root.join(".git");
+        let git = temp.path().join(".git");
         fs::create_dir_all(git.join("refs/heads")).unwrap();
         fs::write(git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        let first = RefStamp::read(root).unwrap();
+        temp
+    }
+
+    #[test]
+    fn ref_probe_falls_back_for_special_layouts_and_in_progress_operations() {
+        let temp = plain_checkout();
+        let git = temp.path().join(".git");
+        let probe = || RefStamp::read_local(temp.path(), || Duration::ZERO);
+
+        let first = probe().expect("plain checkout should have a stamp");
         fs::write(git.join("refs/heads/main"), "a".repeat(40)).unwrap();
-        assert_ne!(RefStamp::read(root), Some(first));
+        let updated = probe().expect("a loose ref should still allow a stamp");
+        assert_ne!(updated, first);
+
         fs::write(git.join("MERGE_HEAD"), "b".repeat(40)).unwrap();
-        assert!(RefStamp::read(root).is_none());
+        assert!(probe().is_none());
         fs::remove_file(git.join("MERGE_HEAD")).unwrap();
+        assert_eq!(probe(), Some(updated));
         fs::create_dir(git.join("reftable")).unwrap();
-        assert!(RefStamp::read(root).is_none());
+        assert!(probe().is_none());
+    }
+
+    #[test]
+    fn ref_probe_respects_the_scan_time_limit() {
+        let temp = plain_checkout();
+        let probe = |ms| RefStamp::read_local(temp.path(), || Duration::from_millis(ms));
+        assert!(probe(12).is_some());
+        assert!(probe(13).is_none());
     }
 }
