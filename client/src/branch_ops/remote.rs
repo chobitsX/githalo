@@ -223,8 +223,9 @@ fn preview_pull_for_branch(
             .flatten();
         (Some(endpoint), tracking_ref, upstream_oid)
     };
-    let known_diverged = if !is_current_branch
-        && let Some(upstream_oid) = upstream_oid.as_deref()
+    // The current branch can diverge too. The preview is prepared on the
+    // Git worker; render and confirmation use this one immutable result.
+    let known_diverged = if let Some(upstream_oid) = upstream_oid.as_deref()
         && upstream_oid != branch_oid
     {
         !is_ancestor(&state, &branch_oid, upstream_oid)?

@@ -4,7 +4,7 @@ use gpui::{Bounds, canvas, fill, point, size};
 use sidebar::SidebarBadgeCounts;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Placement {
+pub(super) enum Placement {
     Below,
     Beside,
     Hidden,
@@ -78,17 +78,24 @@ impl DesktopView {
         (self.show_branches_panel || self.show_branches_drawer && !self.board_visible())
             && self.workspace.panel == Panel::Repositories
     }
+    pub(super) fn set_branch_preference(&mut self, placement: Placement, cx: &mut Context<Self>) {
+        // Settings must not redirect a user editing a file or a commit draft.
+        self.apply_placement(placement, false, cx);
+    }
     fn set_placement(&mut self, placement: Placement, cx: &mut Context<Self>) {
+        self.apply_placement(placement, true, cx);
+    }
+    fn apply_placement(&mut self, placement: Placement, reveal: bool, cx: &mut Context<Self>) {
         if placement != Placement::Hidden {
             self.repo_tabs.prefer_column = placement == Placement::Beside;
         }
         self.show_branches_drawer = placement == Placement::Below;
         self.show_branches_panel = placement == Placement::Beside;
-        self.repo_tabs.drawer = placement == Placement::Below && self.repo_tabs.narrow;
+        self.repo_tabs.drawer = reveal && placement == Placement::Below && self.repo_tabs.narrow;
         if placement == Placement::Below {
             self.sidebar_visible = true;
         }
-        if placement == Placement::Beside && self.workspace.panel != Panel::Repositories {
+        if reveal && placement == Placement::Beside && self.workspace.panel != Panel::Repositories {
             self.show_repo_view(Panel::Repositories, cx);
         }
         self.ensure_branches_loaded_if_visible(cx);

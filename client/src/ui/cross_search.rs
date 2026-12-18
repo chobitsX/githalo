@@ -81,6 +81,21 @@ pub(super) struct CrossSearch {
     scroll: UniformListScrollHandle,
     scope_scroll: UniformListScrollHandle,
 }
+impl Preview {
+    fn ready_file(&self, hit: &Hit) -> Option<&std::path::Path> {
+        let shown = self.shown.as_ref()?;
+        if shown.target != hit.target
+            || shown.oid != hit.oid
+            || self.read.is_some()
+            || self.requested_file.is_some()
+            || self.error.is_some()
+        {
+            return None;
+        }
+        self.files.get(self.file).map(|file| file.path.as_path())
+    }
+}
+
 impl CrossSearch {
     pub fn new(cx: &mut Context<DesktopView>) -> Self {
         let term = cx.new(|cx| TextField::search(msg::CROSS_TERM, cx));
@@ -146,6 +161,12 @@ impl CrossSearch {
             .as_ref()
             .zip(self.hit())
             .is_some_and(|(old, new)| old.oid != new.oid || old.target != new.target)
+    }
+    fn ready_file(&self) -> Option<&std::path::Path> {
+        if !self.usable() {
+            return None;
+        }
+        self.preview.ready_file(self.hit()?)
     }
     fn usable(&self) -> bool {
         !self.dirty && self.run.is_none() && self.applied.is_some()
@@ -520,6 +541,9 @@ impl DesktopView {
         cx.notify();
     }
     fn locate_hit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.locate_cross_result(false, w, cx);
+    }
+    fn locate_cross_result(&mut self, with_file: bool, w: &mut Window, cx: &mut Context<Self>) {
         if !self.cross.usable() || self.cross.holds_previous() {
             return;
         }
@@ -535,8 +559,25 @@ impl DesktopView {
             cx.notify();
             return;
         }
+        // Copy the exact Git path before dismissing the read-only preview.
+        // The normal tab guard must still run for unsaved editors and linked trees.
+        let file = if with_file {
+            let Some(path) = self.cross.ready_file() else {
+                return;
+            };
+            Some(path.to_owned())
+        } else {
+            None
+        };
         self.close_overlay(w, cx);
-        self.request_tab(hit.target.id, None, false, Some(hit.oid), w, cx);
+        self.request_tab(
+            hit.target.id,
+            None,
+            false,
+            Some(repo_tabs::SearchLocation { oid: hit.oid, file }),
+            w,
+            cx,
+        );
     }
     fn step_hit(&mut self, down: bool, cx: &mut Context<Self>) {
         if !self.cross.usable() || self.cross.results.hits.is_empty() {
@@ -621,7 +662,7 @@ impl DesktopView {
                     .text_size(rems(1.))
                     .child(tr!(CROSS_TITLE)),
             )
-            .child(elide(tr!(CROSS_READ_ONLY)).text_color(rgb(t.muted)))
+            .child(pill(tr!(CROSS_READ_ONLY), t.chrome, t.border, t.muted))
             .child(div().flex_1())
             .child(
                 icon_button("cross-close", Icon::Close, tr!(COMMON_CLOSE))
@@ -674,7 +715,11 @@ impl DesktopView {
         } else if s.results.limited && s.limit == MAX_HITS {
             tr!(CROSS_LIMIT).into()
         } else {
-            tr_format!(CrossResultCount, count = results, repos)
+            if results == 0 && s.results.failures.is_empty() {
+                tr_format!(CrossNoHits, count)
+            } else {
+                tr_format!(CrossResultCount, count = results, repos)
+            }
         };
         footer = footer.child(
             elide(status.clone())
@@ -724,11 +769,20 @@ impl DesktopView {
                     .repo(h.target.id)
                     .is_some_and(|r| r.target == *h.target)
             });
-        footer = footer.child(
-            command_button("cross-go", tr!(CROSS_LOCATE), true, enabled).when(enabled, |b| {
-                b.on_click(cx.listener(|v, _, w, cx| v.locate_hit(w, cx)))
-            }),
-        );
+        let file_ready = enabled && s.ready_file().is_some();
+        footer = footer
+            .child(
+                command_button("cross-go", tr!(CROSS_LOCATE), false, enabled).when(enabled, |b| {
+                    b.on_click(cx.listener(|v, _, w, cx| v.locate_hit(w, cx)))
+                }),
+            )
+            .child(
+                command_button("cross-go-file", tr!(CROSS_LOCATE_FILE), true, file_ready)
+                    .when(file_ready, |b| {
+                        b.on_click(cx.listener(|v, _, w, cx| v.locate_cross_result(true, w, cx)))
+                    }),
+            );
+
         let body = div()
             .flex()
             .flex_1()
@@ -736,8 +790,25 @@ impl DesktopView {
             .border_t_1()
             .border_color(rgb(t.border))
             .bg(rgb(t.panel))
-            .child(self.cross_list(small, cx))
-            .child(self.cross_details(width, height, cx));
+            .when(
+                s.usable() && results == 0 && s.results.failures.is_empty(),
+                |body| {
+                    body.child(
+                        workspace_empty(Icon::Search, tr!(CROSS_NONE), tr!(CROSS_WIDEN_SEARCH))
+                            .child(
+                                text_button("cross-expand-scope", tr!(CROSS_SCOPE), false)
+                                    .on_click(cx.listener(|v, _, w, cx| v.open_scope(w, cx))),
+                            ),
+                    )
+                },
+            )
+            .when(
+                !s.usable() || results > 0 || !s.results.failures.is_empty(),
+                |body| {
+                    body.child(self.cross_list(small, cx))
+                        .child(self.cross_details(width, height, cx))
+                },
+            );
         div()
             .relative()
             .size_full()
@@ -770,6 +841,12 @@ impl DesktopView {
         }
         match self.cross.flyout {
             Flyout::Scope => self.apply_scope(w, cx),
+            Flyout::None
+                if self.cross.term.focus_handle(cx).is_focused(w)
+                    && self.cross.ready_file().is_some() =>
+            {
+                self.locate_cross_result(true, w, cx)
+            }
             Flyout::Dates | Flyout::None => {
                 self.cross.before_dates = None;
                 self.dismiss_cross_flyout(w, cx);
@@ -792,23 +869,6 @@ impl DesktopView {
         let t = theme();
         let s = &self.cross;
         let count = s.results.hits.len();
-        let repo_width = rems(if small { 6.1 } else { 7.6 });
-        let time_width = rems(if small { 5.8 } else { 8.25 });
-        let header = div()
-            .flex()
-            .items_center()
-            .px(px(10.))
-            .h(rems(1.9))
-            .flex_shrink_0()
-            .gap(px(5.))
-            .border_b_1()
-            .border_color(rgb(t.border))
-            .text_color(rgb(t.muted))
-            .text_size(rems(0.73))
-            .child(elide(tr!(CROSS_REPO)).w(repo_width).flex_shrink_0())
-            .child(elide(tr!(LOG_SUBJECT)).flex_1())
-            .when(!small, |r| r.child(elide(tr!(COMMON_AUTHOR)).w(rems(6.5))))
-            .child(elide(tr!(CROSS_DATE)).text_right().w(time_width));
         let body = if count == 0 {
             let label = if s.run.is_some() {
                 tr!(CROSS_RUNNING)
@@ -839,8 +899,6 @@ impl DesktopView {
                                 .map_or_else(|| tr!(CROSS_MISSING).to_owned(), |r| r.name.clone());
                             let selected = v.cross.selected == i;
                             let active = v.cross.usable();
-                            let color =
-                                t.graph_colors[hit.target.id.get() as usize % t.graph_colors.len()];
                             let time = if small {
                                 hit.time.get(5..).unwrap_or(&hit.time)
                             } else {
@@ -860,62 +918,73 @@ impl DesktopView {
                                     .min_w_0()
                                     .overflow_hidden()
                                     .flex()
-                                    .h(rems(2.31))
-                                    .items_center()
-                                    .px(px(10.))
-                                    .gap(px(5.))
+                                    .flex_col()
+                                    .h(rems(3.65))
+                                    .justify_center()
+                                    .relative()
+                                    .px(px(13.))
+                                    .gap(px(3.))
                                     .border_b_1()
                                     .border_color(rgb(t.border))
                                     .tooltip(tooltip(tip))
-                                    .when(selected, |row| row.bg(rgb(t.active)))
+                                    .when(selected, |row| {
+                                        row.bg(rgb(t.brand_bg)).child(selection_bar())
+                                    })
                                     .when(!selected && active, |row| {
                                         row.hover(|st| st.bg(rgb(theme().hover)))
                                     })
                                     .when(!active, |row| row.opacity(0.7))
                                     .child(
                                         div()
+                                            .w_full()
                                             .flex()
                                             .items_center()
-                                            .gap(px(6.))
-                                            .w(repo_width)
-                                            .flex_shrink_0()
+                                            .min_w_0()
+                                            .gap(px(7.))
+                                            .when(!small, |r| {
+                                                r.child(
+                                                    elide(name.clone())
+                                                        .max_w(rems(8.))
+                                                        .text_size(rems(0.72))
+                                                        .text_color(rgb(t.brand_text))
+                                                        .font_weight(FontWeight::SEMIBOLD),
+                                                )
+                                            })
                                             .child(
-                                                div()
-                                                    .size(px(7.))
-                                                    .rounded_full()
-                                                    .bg(rgb(color))
-                                                    .flex_shrink_0(),
-                                            )
-                                            .child(elide(name)),
+                                                div().flex_1().min_w_0().truncate().child(
+                                                    highlight_subject(
+                                                        &hit.subject,
+                                                        v.cross
+                                                            .applied
+                                                            .as_ref()
+                                                            .map_or("", |q| q.term.as_str()),
+                                                    ),
+                                                ),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .flex_1()
+                                            .w_full()
+                                            .flex()
                                             .min_w_0()
-                                            .overflow_hidden()
-                                            .truncate()
-                                            .child(highlight_subject(
-                                                &hit.subject,
-                                                v.cross
-                                                    .applied
-                                                    .as_ref()
-                                                    .map_or("", |q| q.term.as_str()),
-                                            )),
-                                    )
-                                    .when(!small, |r| {
-                                        r.child(
-                                            elide(hit.author.clone())
-                                                .w(rems(6.5))
-                                                .text_color(rgb(t.muted)),
-                                        )
-                                    })
-                                    .child(
-                                        elide(time.to_owned())
-                                            .text_right()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .text_color(rgb(t.muted))
                                             .text_size(rems(0.72))
-                                            .w(time_width)
-                                            .flex_shrink_0()
-                                            .text_color(rgb(t.muted)),
+                                            .when(small, |r| {
+                                                r.child(
+                                                    elide(name)
+                                                        .max_w(rems(7.))
+                                                        .text_color(rgb(t.brand_text))
+                                                        .font_weight(FontWeight::MEDIUM),
+                                                )
+                                            })
+                                            .child(
+                                                elide(hit.oid[..8].to_owned())
+                                                    .font_family(history::mono_font()),
+                                            )
+                                            .child(elide(hit.author.clone()).flex_1().min_w_0())
+                                            .child(elide(time.to_owned()).flex_shrink_0()),
                                     )
                                     .when(active, |r| {
                                         r.on_click(cx.listener(
@@ -947,7 +1016,6 @@ impl DesktopView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(header)
             .child(body)
     }
     fn cross_details(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
@@ -955,7 +1023,7 @@ impl DesktopView {
         let s = &self.cross;
         let preview = &s.preview;
         let mut pane = div()
-            .w((width * 0.32).clamp(px(220.), px(385.)))
+            .w((width * 0.39).clamp(px(220.), px(465.)))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -966,7 +1034,13 @@ impl DesktopView {
             .border_color(rgb(t.border))
             .when(!s.usable(), |p| p.opacity(0.70));
         let Some(h) = preview.shown.as_ref().or_else(|| s.hit()) else {
-            return pane.child(empty(tr!(CROSS_PICK)));
+            return pane.child(empty(if s.run.is_some() {
+                tr!(CROSS_RUNNING)
+            } else if !s.results.failures.is_empty() {
+                tr!(CROSS_MISSING)
+            } else {
+                tr!(CROSS_PICK)
+            }));
         };
         let title = self
             .workspace
@@ -1388,4 +1462,60 @@ fn highlight_subject(subject: &str, term: &str) -> gpui::StyledText {
                 )
             }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cross_file_requires_the_same_revision_target_and_finished_preview() {
+        let hit = Hit {
+            target: Arc::new(WorktreeTarget {
+                id: WorktreeId::new(1).unwrap(),
+                root: "/example".into(),
+                path_revision: 1,
+            }),
+            oid: "12345678".into(),
+            author: "A".into(),
+            subject: String::new(),
+            body: String::new(),
+            timestamp: 0,
+            time: String::new(),
+        };
+        let mut preview = Preview {
+            shown: Some(hit.clone()),
+            files: ["a/index.rs", "b/index.rs"]
+                .map(|path| ChangedFile {
+                    path: path.into(),
+                    status: "M".into(),
+                    previous_path: None,
+                })
+                .to_vec(),
+            file: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            preview.ready_file(&hit),
+            Some(std::path::Path::new("b/index.rs"))
+        );
+        let mut other = hit.clone();
+        Arc::make_mut(&mut other.target).path_revision += 1;
+        assert!(preview.ready_file(&other).is_none());
+        assert!(
+            preview
+                .ready_file(&Hit {
+                    oid: "deadbeef".into(),
+                    ..hit.clone()
+                })
+                .is_none()
+        );
+        preview.read = Some(Read(Arc::new(AtomicBool::new(false))));
+        assert!(preview.ready_file(&hit).is_none());
+        preview.read = None;
+        preview.requested_file = Some(0);
+        assert!(preview.ready_file(&hit).is_none());
+        preview.requested_file = None;
+        preview.error = Some("unavailable".into());
+        assert!(preview.ready_file(&hit).is_none());
+    }
 }

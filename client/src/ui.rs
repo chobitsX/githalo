@@ -390,6 +390,7 @@ pub struct DesktopView {
     commit_refs_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
     project_scroll: UniformListScrollHandle,
+    main_tabs: history::MainTabs,
     file_search_ui: file_search::SearchUi,
     history_details: HistoryDetails,
     images: image_diff::Images,
@@ -404,6 +405,9 @@ pub struct DesktopView {
     pub(super) stash_sub_tab: StashSubTab,
     pub(super) compare_base: Option<(WorktreeId, String)>,
     settings_section: admin::SettingsSection,
+    settings_filter: Entity<TextField>,
+    shortcut_filter: Entity<TextField>,
+    panel_highlight: Rc<std::cell::RefCell<sidebar::PanelHighlight>>,
     pub(super) language_pref: LanguagePreference,
     pub(super) theme_pref: ThemePreference,
     pub(super) ui_scale: u16,
@@ -418,6 +422,7 @@ pub struct DesktopView {
     pub(super) editor_show_git_markers: bool,
     pub(super) editor_show_inline_blame: bool,
     pub(super) monospace_fonts_cache: Option<Vec<String>>,
+    fonts_loading: bool,
     pub(super) default_pull_strategy: PullStrategy,
     commit_time_format: CommitTimeFormat,
     relative_time_ticker: Option<gpui::Task<()>>,
@@ -592,6 +597,7 @@ impl DesktopView {
             cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
             view.history_details.cancel_file_location();
+            view.cancel_tab_file();
             view.workspace.cancel_commit_location();
             view.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
             cx.notify();
@@ -730,6 +736,14 @@ impl DesktopView {
             }
         })
         .detach();
+        let settings_filter =
+            cx.new(|cx| TextField::search(msg::SETTINGS_SEARCH_SECTIONS, cx).with_char_limit(80));
+        let shortcut_filter =
+            cx.new(|cx| TextField::search(msg::SETTINGS_SEARCH_KEYS, cx).with_char_limit(80));
+        for input in [&settings_filter, &shortcut_filter] {
+            cx.subscribe(input, |_, _, _: &text_field::Changed, cx| cx.notify())
+                .detach();
+        }
         let mut view = Self {
             #[cfg(target_os = "linux")]
             linux_window: linux_window::WindowFrame::default(),
@@ -777,6 +791,7 @@ impl DesktopView {
             commit_refs_scroll: UniformListScrollHandle::new(),
             diff_scroll: UniformListScrollHandle::new(),
             project_scroll: UniformListScrollHandle::new(),
+            main_tabs: history::MainTabs::default(),
             file_search_ui: Default::default(),
             history_details: HistoryDetails::default(),
             images: Default::default(),
@@ -791,6 +806,9 @@ impl DesktopView {
             stash_sub_tab: StashSubTab::Stash,
             compare_base: None,
             settings_section: admin::SettingsSection::Appearance,
+            settings_filter,
+            shortcut_filter,
+            panel_highlight: Default::default(),
             language_pref: prefs.language,
             theme_pref: prefs.theme,
             ui_scale,
@@ -805,6 +823,7 @@ impl DesktopView {
             editor_show_git_markers: prefs.editor_show_git_markers,
             editor_show_inline_blame: prefs.editor_show_inline_blame,
             monospace_fonts_cache: None,
+            fonts_loading: false,
             default_pull_strategy: prefs.pull_strategy,
             commit_time_format: prefs.commit_time_format,
             relative_time_ticker: None,
@@ -1237,11 +1256,28 @@ impl DesktopView {
         self.file_viewer_ui.remeasure_previews(cx);
     }
 
-    pub(super) fn ensure_monospace_fonts_cached(&mut self, window: &Window) {
-        if self.monospace_fonts_cache.is_none() {
-            let all = window.text_system().all_font_names();
-            self.monospace_fonts_cache = Some(code_style::filter_monospace_fonts(&all));
+    pub(super) fn ensure_monospace_fonts_cached(&mut self, cx: &mut Context<Self>) {
+        if self.monospace_fonts_cache.is_some() || self.fonts_loading {
+            return;
         }
+        self.fonts_loading = true;
+        let system = cx.text_system().clone();
+        let scan = cx.background_spawn(async move {
+            code_style::filter_monospace_fonts(&system.all_font_names())
+        });
+        cx.spawn(async move |weak, cx| {
+            let fonts = scan.await;
+            let _ = weak.update(cx, |view, cx| {
+                view.fonts_loading = false;
+                view.monospace_fonts_cache = Some(fonts);
+                if view.settings_section == admin::SettingsSection::CodeAndDiff
+                    && matches!(view.overlay, Some(Overlay::Dialog(Dialog::Settings)))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn set_code_font_size(&mut self, size: u16, cx: &mut Context<Self>) {
@@ -1934,7 +1970,13 @@ impl DesktopView {
             self.fullscreen_restore_full_context = Some(prev_full);
         }
         self.fullscreen_diff = Some(source);
-        self.fullscreen_pending_line = target_line;
+        self.fullscreen_pending_line =
+            if source == FullscreenDiffSource::Working && !prev_full && full_context {
+                let visible = self.capture_working_viewport();
+                target_line.or(visible)
+            } else {
+                target_line
+            };
         if prev_full != full_context {
             self.set_fullscreen_source_full_context(source, full_context, cx);
         } else {
@@ -2287,6 +2329,13 @@ impl DesktopView {
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
         if action.cancels_commit_location() {
             self.history_details.cancel_file_location();
+            self.cancel_tab_file();
+        }
+        if matches!(
+            &action,
+            Action::OpenProjectFile(_) | Action::ActivateProjectFile(_) | Action::ShowPanel(_)
+        ) {
+            self.main_tabs.reveal();
         }
         if let Action::ShowPanel(panel) = &action {
             self.set_hovered_hint(None, cx);
@@ -3106,11 +3155,8 @@ impl DesktopView {
             };
             div()
                 .flex_shrink_0()
-                .h(rems(1.6875))
+                .h(rems(1.75))
                 .rounded(px(6.))
-                .border_1()
-                .border_color(rgb(theme().border_strong))
-                .bg(rgb(theme().card))
                 .overflow_hidden()
                 .flex()
                 .items_center()
@@ -3136,7 +3182,7 @@ impl DesktopView {
                         }))
                     }),
                 )
-                .child(div().w(px(1.)).h_full().bg(rgb(theme().border_strong)))
+                .child(vertical_rule())
                 .child(
                     seg(
                         "pull-current",
@@ -3155,7 +3201,7 @@ impl DesktopView {
                         }))
                     }),
                 )
-                .child(div().w(px(1.)).h_full().bg(rgb(theme().border_strong)))
+                .child(vertical_rule())
                 .child(
                     seg(
                         "push-current",
@@ -3299,6 +3345,15 @@ impl DesktopView {
             .children(branch)
             .child(self.titlebar_drag_region())
             .children(action_group)
+            .child(
+                icon_button(
+                    "open-preferences",
+                    Icon::Settings,
+                    tr!(SETTINGS_PREFERENCES),
+                )
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|v, _, w, cx| v.open_settings_dialog(w, cx))),
+            )
             .child(
                 icon_button("more-actions", Icon::More, toolbar::more_actions_tooltip())
                     .aria_expanded(more_open)
@@ -3940,11 +3995,7 @@ impl Render for DesktopView {
                     } else if let Some((origin, start_w)) = view.file_viewer_ui.markdown_split_drag
                     {
                         let viewport = window.viewport_size().width;
-                        let sidebar_w = if view.sidebar_visible {
-                            view.sidebar_width_for(viewport) + px(4.)
-                        } else {
-                            px(0.)
-                        };
+                        let sidebar_w = viewport - view.main_content_width(viewport);
                         let scale = view.ui_scale as f32 / 100.;
                         let max_w =
                             (viewport - px(38. * scale) - sidebar_w - px(240.)).max(px(220.));

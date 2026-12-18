@@ -1872,17 +1872,12 @@ fn render_worktree_row(
         .px(px(8.))
         .py(px(6.))
         .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(if is_active {
-            theme().active_border
-        } else {
-            theme().border
-        }))
         .bg(rgb(if is_active {
-            theme().active
+            theme().brand_bg
         } else {
-            theme().card
+            theme().sidebar_bg
         }))
+        .focus_visible(|s| s.border_1().border_color(rgb(theme().brand)))
         .hover(move |s| {
             s.bg(rgb(if is_active {
                 theme().active

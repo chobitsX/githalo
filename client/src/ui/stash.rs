@@ -494,13 +494,18 @@ impl DesktopView {
             .tab_index(0)
             .w_full()
             .min_w_0()
-            .h(px(43.))
+            .h(px(51.))
+            .relative()
             .flex()
             .flex_col()
             .justify_center()
             .px(px(7.))
             .rounded(px(4.))
-            .when(selected, |row| row.bg(rgb(theme().active)))
+            .when(selected, |row| {
+                row.relative()
+                    .bg(rgb(theme().brand_bg))
+                    .child(selection_bar())
+            })
             .hover(move |row| {
                 row.bg(rgb(if selected {
                     theme().active
@@ -1061,7 +1066,11 @@ impl DesktopView {
             .gap(px(5.))
             .px(px(6.))
             .rounded(px(4.))
-            .when(selected, |row| row.bg(rgb(theme().active)))
+            .when(selected, |row| {
+                row.relative()
+                    .bg(rgb(theme().brand_bg))
+                    .child(selection_bar())
+            })
             .hover(move |row| {
                 row.bg(rgb(if selected {
                     theme().active

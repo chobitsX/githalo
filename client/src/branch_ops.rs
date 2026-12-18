@@ -127,6 +127,8 @@ pub struct TagBranch {
 pub struct BranchSnapshot {
     state: WorktreeState,
     branches: Vec<LocalBranch>,
+    quick_pull: Vec<usize>,
+    quick_push: Vec<usize>,
     remote_branches: Vec<RemoteBranch>,
     tags: Vec<TagBranch>,
     tag_remotes: tag_locations::TagRemotes,
@@ -150,6 +152,64 @@ impl BranchSnapshot {
         &self.branches
     }
 
+    /// read_branches requests Git's bytewise refname order. Match the full
+    /// reference, not the (possibly lossy) short label shown in the menu.
+    pub fn local_branch(&self, reference: &OsStr) -> Option<&LocalBranch> {
+        let index = self
+            .branches
+            .binary_search_by(|b| {
+                b.reference
+                    .as_encoded_bytes()
+                    .cmp(reference.as_encoded_bytes())
+            })
+            .ok()?;
+        self.branches.get(index)
+    }
+
+    /// Merge at most four priority refs with the worker's pre-ranked candidates.
+    pub fn quick_branches(
+        &self,
+        pull: bool,
+        preview: &OsStr,
+        selected: Option<&str>,
+        filter: Option<&str>,
+    ) -> Vec<&LocalBranch> {
+        let mut rows = Vec::with_capacity(8);
+        for branch in [
+            self.branch_ref(),
+            Some(preview),
+            selected.map(OsStr::new),
+            filter.map(OsStr::new),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|r| self.local_branch(r))
+        {
+            if !pull || branch.reference == preview || pull_candidate(branch, &self.state) {
+                rows.push(branch);
+            }
+        }
+        let best = if pull {
+            &self.quick_pull
+        } else {
+            &self.quick_push
+        };
+        rows.extend(best.iter().map(|&i| &self.branches[i]));
+        rows.sort_unstable_by_key(|b| {
+            let r = b.reference.as_os_str();
+            (
+                self.branch_ref() != Some(r),
+                r != preview,
+                Some(r) != selected.map(OsStr::new) && Some(r) != filter.map(OsStr::new),
+                std::cmp::Reverse(if pull { b.behind } else { b.ahead }),
+                &b.name,
+            )
+        });
+        rows.dedup_by(|a, b| a.reference == b.reference);
+        rows.truncate(4);
+        rows
+    }
+
     pub fn remote_branches(&self) -> &[RemoteBranch] {
         &self.remote_branches
     }
@@ -157,6 +217,40 @@ impl BranchSnapshot {
     pub fn tags(&self) -> &[TagBranch] {
         &self.tags
     }
+}
+
+fn pull_candidate(branch: &LocalBranch, state: &WorktreeState) -> bool {
+    branch.upstream.is_some()
+        && !branch.upstream_gone
+        && (state.branch_ref.as_ref() == Some(&branch.reference)
+            || branch
+                .worktree_path
+                .as_ref()
+                .is_none_or(|path| path == &state.target.root))
+}
+
+// Already in name order; insert after equal metrics to retain the tie break.
+// Work and storage per candidate are bounded independently of branch count.
+fn ranked_branches(branches: &[LocalBranch], state: &WorktreeState, pull: bool) -> Vec<usize> {
+    let score = |i: usize| {
+        if pull {
+            branches[i].behind
+        } else {
+            branches[i].ahead
+        }
+    };
+    let mut best = Vec::with_capacity(5);
+    for (i, branch) in branches.iter().enumerate() {
+        if pull && !pull_candidate(branch, state) {
+            continue;
+        }
+        let at = best.partition_point(|&other| score(other) >= score(i));
+        if at < 4 {
+            best.insert(at, i);
+            best.truncate(4)
+        }
+    }
+    best
 }
 
 pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> {
@@ -257,6 +351,8 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
         }
     }
     Ok(BranchSnapshot {
+        quick_pull: ranked_branches(&branches, &state, true),
+        quick_push: ranked_branches(&branches, &state, false),
         state,
         branches,
         remote_branches,

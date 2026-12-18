@@ -1,3 +1,5 @@
+mod preferences;
+
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -3286,9 +3288,11 @@ impl DesktopView {
     }
 
     pub(super) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_filter.update(cx, |s, cx| s.clear(window, cx));
+        self.shortcut_filter.update(cx, |s, cx| s.clear(window, cx));
         match self.settings_section {
             SettingsSection::General => self.refresh_global_git_probe(cx),
-            SettingsSection::CodeAndDiff => self.ensure_monospace_fonts_cached(window),
+            SettingsSection::CodeAndDiff => self.ensure_monospace_fonts_cached(cx),
             _ => {}
         }
         self.open_confirmation(Dialog::Settings, window, cx);
@@ -3300,7 +3304,6 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         self.settings_section = SettingsSection::CodeAndDiff;
-        self.ensure_monospace_fonts_cached(window);
         self.open_settings_dialog(window, cx);
     }
 
@@ -4788,8 +4791,15 @@ impl DesktopView {
             ),
         };
 
+        let query = self.settings_filter.read(cx).text().trim().to_lowercase();
+        let visible: Vec<_> = nav_items
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (section, _, label))| section.matches(label, &query))
+            .collect();
+        let first = visible.first().map(|(_, item)| item.0);
         let left_rail = div()
-            .w(px(188.))
+            .w(px(199.))
             .flex_shrink_0()
             .h_full()
             .rounded_l(px(11.))
@@ -4800,114 +4810,94 @@ impl DesktopView {
             .flex_col()
             .child(
                 div()
-                    .px(px(14.))
-                    .pt(px(15.))
-                    .pb(px(12.))
+                    .px(px(15.))
+                    .h(px(61.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(9.))
+                    .child(app_mark(34.))
                     .child(
-                        div()
-                            .size(px(28.))
-                            .rounded(px(7.))
-                            .bg(rgb(theme().brand_bg))
-                            .border_1()
-                            .border_color(rgb(theme().brand_border))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon(Icon::Settings, theme().brand)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme().text))
-                                    .child(tr!(SETTINGS_PREFERENCES)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(theme().subtle))
-                                    .child("GitHalo"),
-                            ),
+                        elide(tr!(SETTINGS_PREFERENCES))
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD),
                     ),
             )
             .child(
                 div()
+                    .mx(px(12.))
+                    .mb(px(10.))
+                    .flex_shrink_0()
+                    .child(self.settings_filter.clone()),
+            )
+            .child(
+                div()
+                    .id("settings-section-list")
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .flex_1()
-                    .px(px(8.))
+                    .px(px(10.))
                     .py(px(4.))
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .children(nav_items.into_iter().enumerate().map(
-                        |(idx, (section, ico, label))| {
-                            let selected = active_section == section;
+                    .when(first.is_none(), |col| {
+                        col.child(
                             div()
-                                .id(("settings-nav", idx))
-                                .role(Role::Tab)
-                                .aria_label(label)
-                                .aria_selected(selected)
-                                .tab_index(0)
-                                .relative()
-                                .h(px(32.))
-                                .px(px(10.))
-                                .rounded(px(6.))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .bg(rgb(if selected {
+                                .p(px(8.))
+                                .text_color(rgb(theme().muted))
+                                .child(tr!(SETTINGS_NO_RESULTS)),
+                        )
+                    })
+                    .children(visible.into_iter().map(|(idx, (section, ico, label))| {
+                        let selected = active_section == section;
+                        div()
+                            .id(("settings-nav", idx))
+                            .role(Role::Tab)
+                            .aria_label(label)
+                            .aria_selected(selected)
+                            .tab_index(0)
+                            .relative()
+                            .h(px(36.))
+                            .flex_shrink_0()
+                            .px(px(10.))
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .bg(rgb(if selected {
+                                theme().active
+                            } else {
+                                theme().sidebar_bg
+                            }))
+                            .text_size(px(13.))
+                            .text_color(rgb(if selected {
+                                theme().brand_text
+                            } else {
+                                theme().muted
+                            }))
+                            .when(selected, |item| item.font_weight(FontWeight::SEMIBOLD))
+                            .hover(move |s| {
+                                s.bg(rgb(if selected {
                                     theme().active
                                 } else {
-                                    theme().sidebar_bg
+                                    theme().hover
                                 }))
-                                .text_size(px(12.5))
-                                .text_color(rgb(if selected {
-                                    theme().text
+                                .text_color(rgb(theme().text))
+                            })
+                            .child(icon(
+                                ico,
+                                if selected {
+                                    theme().brand
                                 } else {
                                     theme().muted
-                                }))
-                                .when(selected, |item| {
-                                    item.font_weight(FontWeight::MEDIUM).child(selection_bar())
-                                })
-                                .hover(move |s| {
-                                    s.bg(rgb(if selected {
-                                        theme().active
-                                    } else {
-                                        theme().hover
-                                    }))
-                                    .text_color(rgb(theme().text))
-                                })
-                                .child(icon(
-                                    ico,
-                                    if selected {
-                                        theme().brand
-                                    } else {
-                                        theme().muted
-                                    },
-                                ))
-                                .child(elide(label))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.settings_section = section;
-                                    if section == SettingsSection::CodeAndDiff {
-                                        view.ensure_monospace_fonts_cached(window);
-                                    }
-                                    if section == SettingsSection::General
-                                        && view.git_probe_cache.is_none()
-                                        && !view.git_probing
-                                    {
-                                        view.refresh_global_git_probe(cx);
-                                    }
-                                    cx.notify();
-                                }))
-                        },
-                    )),
+                                },
+                            ))
+                            .child(elide(label))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.select_settings_section(section, window, cx);
+                            }))
+                    })),
             )
             .child(
                 div()
@@ -4950,7 +4940,7 @@ impl DesktopView {
             SettingsSection::NetworkProxy => self.settings_proxy_pane(cx).into_any_element(),
             SettingsSection::Updates => self.settings_updates_pane(cx).into_any_element(),
             SettingsSection::Workspace => self.settings_workspace_pane(cx).into_any_element(),
-            SettingsSection::Shortcuts => self.settings_shortcuts_pane().into_any_element(),
+            SettingsSection::Shortcuts => self.settings_shortcuts_pane(cx).into_any_element(),
         };
 
         let right_pane = div()
@@ -4963,9 +4953,9 @@ impl DesktopView {
             .flex_col()
             .child(
                 div()
-                    .h(px(56.))
+                    .h(px(64.))
                     .flex_shrink_0()
-                    .px(px(22.))
+                    .px(px(23.))
                     .border_b_1()
                     .border_color(rgb(theme().border))
                     .flex()
@@ -4980,7 +4970,7 @@ impl DesktopView {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(px(14.5))
+                                    .text_size(px(18.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(theme().text))
                                     .child(page_title),
@@ -5011,19 +5001,19 @@ impl DesktopView {
             )
             .child(
                 div()
-                    .id("settings-scroll-body")
+                    .id(("settings-scroll-body", active_section as usize))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px(px(22.))
+                    .px(px(23.))
                     .py(px(18.))
                     .child(body_content),
             )
             .child(
                 div()
-                    .h(px(44.))
+                    .h(px(54.))
                     .flex_shrink_0()
-                    .px(px(22.))
+                    .px(px(23.))
                     .rounded_br(px(11.))
                     .bg(rgb(theme().sidebar_bg))
                     .border_t_1()
@@ -5055,13 +5045,26 @@ impl DesktopView {
                             ),
                     )
                     .child(
-                        text_button("close-settings-dialog", tr!(COMMON_DONE), true).on_click(
-                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                        ),
+                        text_button("close-settings-dialog", tr!(COMMON_DONE), true)
+                            .min_w(px(72.))
+                            .on_click(
+                                cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
+                            ),
                     ),
             );
 
         div()
+            .on_action(cx.listener(move |v, _: &Confirm, window, cx| {
+                if !v.settings_filter.focus_handle(cx).is_focused(window)
+                    || v.settings_filter.read(cx).is_composing()
+                {
+                    return;
+                }
+                if let Some(section) = first {
+                    v.select_settings_section(section, window, cx);
+                    v.overlay_focus.focus(window, cx);
+                }
+            }))
             .flex()
             .w_full()
             .h_full()
@@ -5071,23 +5074,32 @@ impl DesktopView {
     }
 
     fn settings_appearance_pane(&self, cx: &mut Context<Self>) -> Div {
-        let row = |name: &'static str, control: AnyElement| {
+        let row = |name: &'static str, hint: &'static str, control: AnyElement| {
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.))
-                .py(px(15.))
-                .border_b_1()
-                .border_color(rgb(theme().border))
-                .child(div().font_weight(FontWeight::MEDIUM).child(name))
+                .px(px(14.))
+                .py(px(13.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(elide(name).font_weight(FontWeight::MEDIUM))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .line_height(px(16.))
+                                .text_color(rgb(theme().muted))
+                                .child(hint),
+                        ),
+                )
                 .child(control)
         };
-        let themes = [
-            (ThemePreference::System, tr!(SYSTEM)),
-            (ThemePreference::Light, tr!(SETTINGS_LIGHT)),
-            (ThemePreference::Dark, tr!(SETTINGS_DARK)),
-        ];
         let langs = LanguagePreference::ALL
             .iter()
             .map(|&pref| (pref, pref.label()));
@@ -5103,54 +5115,127 @@ impl DesktopView {
         div()
             .flex()
             .flex_col()
-            .child(row(
-                tr!(SETTINGS_THEME),
-                choices()
-                    .children(themes.into_iter().enumerate().map(|(i, (value, label))| {
-                        text_button(("settings-theme", i), label, self.theme_pref == value)
-                            .aria_selected(self.theme_pref == value)
-                            .on_click(cx.listener(move |v, _, w, cx| v.set_theme(value, w, cx)))
-                    }))
-                    .into_any_element(),
-            ))
-            .child(row(
-                tr!(SETTINGS_INTERFACE_SCALE),
+            .gap(px(19.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .child(settings_section_label(tr!(SETTINGS_THEME)))
+                    .child(self.theme_choices(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .child(settings_section_label(tr!(SETTINGS_INTERFACE)))
+                    .child(
+                        settings_card()
+                            .child(row(
+                                tr!(SETTINGS_INTERFACE_SCALE),
+                                tr!(SETTINGS_SCALE_HINT),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        command_button(
+                                            "settings-zoom-out",
+                                            "−",
+                                            false,
+                                            self.ui_scale > 90,
+                                        )
+                                        .aria_label(tr!(SETTINGS_ZOOM_OUT))
+                                        .when(
+                                            self.ui_scale > 90,
+                                            |b| {
+                                                b.on_click(cx.listener(|v, _, w, cx| {
+                                                    v.step_ui_scale(-5, w, cx)
+                                                }))
+                                            },
+                                        ),
+                                    )
+                                    .child(
+                                        text_button(
+                                            "settings-zoom-reset",
+                                            format!("{}%", self.ui_scale),
+                                            false,
+                                        )
+                                        .aria_label(tr!(SETTINGS_RESET_100))
+                                        .tooltip(tooltip(tr!(SETTINGS_RESET_100).to_owned()))
+                                        .on_click(
+                                            cx.listener(|v, _, w, cx| v.set_ui_scale(100, w, cx)),
+                                        ),
+                                    )
+                                    .child(
+                                        command_button(
+                                            "settings-zoom-in",
+                                            "+",
+                                            false,
+                                            self.ui_scale < 130,
+                                        )
+                                        .aria_label(tr!(SETTINGS_ZOOM))
+                                        .when(
+                                            self.ui_scale < 130,
+                                            |b| {
+                                                b.on_click(cx.listener(|v, _, w, cx| {
+                                                    v.step_ui_scale(5, w, cx)
+                                                }))
+                                            },
+                                        ),
+                                    )
+                                    .into_any_element(),
+                            ))
+                            .child(
+                                row(
+                                    tr!(SETTINGS_DISPLAY_LANGUAGE),
+                                    tr!(SETTINGS_LANGUAGE_HINT),
+                                    choices()
+                                        .children(langs.enumerate().map(|(i, (value, label))| {
+                                            text_button(("settings-lang", i), label, false)
+                                                .px(px(7.))
+                                                .text_size(px(12.))
+                                                .when(self.language_pref == value, |b| {
+                                                    b.bg(rgb(theme().active))
+                                                        .border_color(rgb(theme().active_border))
+                                                        .text_color(rgb(theme().brand_text))
+                                                })
+                                                .aria_selected(self.language_pref == value)
+                                                .on_click(cx.listener(move |v, _, _, cx| {
+                                                    v.set_language(value, cx)
+                                                }))
+                                        }))
+                                        .into_any_element(),
+                                )
+                                .border_t_1()
+                                .border_color(rgb(theme().border)),
+                            ),
+                    ),
+            )
+            .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(5.))
+                    .gap(px(8.))
+                    .rounded(px(8.))
+                    .p(px(10.))
+                    .bg(rgb(theme().card))
+                    .child(icon(Icon::Compare, theme().muted))
+                    .child(elide(tr!(SETTINGS_CODE_LINK)).flex_1())
                     .child(
-                        command_button("settings-zoom-out", "−", false, self.ui_scale > 90)
-                            .aria_label(tr!(SETTINGS_ZOOM_OUT))
-                            .when(self.ui_scale > 90, |b| {
-                                b.on_click(cx.listener(|v, _, w, cx| v.step_ui_scale(-5, w, cx)))
-                            }),
-                    )
-                    .child(
-                        text_button("settings-zoom-reset", format!("{}%", self.ui_scale), false)
-                            .aria_label(tr!(SETTINGS_RESET_100))
-                            .tooltip(tooltip(tr!(SETTINGS_RESET_100).to_owned()))
-                            .on_click(cx.listener(|v, _, w, cx| v.set_ui_scale(100, w, cx))),
-                    )
-                    .child(
-                        command_button("settings-zoom-in", "+", false, self.ui_scale < 130)
-                            .aria_label(tr!(SETTINGS_ZOOM))
-                            .when(self.ui_scale < 130, |b| {
-                                b.on_click(cx.listener(|v, _, w, cx| v.step_ui_scale(5, w, cx)))
-                            }),
-                    )
-                    .into_any_element(),
-            ))
-            .child(row(
-                tr!(SETTINGS_DISPLAY_LANGUAGE),
-                choices()
-                    .children(langs.enumerate().map(|(i, (value, label))| {
-                        text_button(("settings-lang", i), label, self.language_pref == value)
-                            .aria_selected(self.language_pref == value)
-                            .on_click(cx.listener(move |v, _, _, cx| v.set_language(value, cx)))
-                    }))
-                    .into_any_element(),
-            ))
+                        icon_text_button(
+                            "settings-code-link",
+                            Icon::ChevronRight,
+                            tr!(SETTINGS_CODE_DIFF),
+                            false,
+                            true,
+                        )
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            v.select_settings_section(SettingsSection::CodeAndDiff, w, cx)
+                        })),
+                    ),
+            )
     }
 
     fn settings_code_diff_pane(&self, cx: &mut Context<Self>) -> Div {
@@ -5345,16 +5430,6 @@ impl DesktopView {
             (CodeLineHeight::Relaxed, tr!(SETTINGS_RELAXED_1_75)),
         ];
         let tab_sizes = [2u8, 4, 8];
-
-        let mut font_choices: Vec<String> = self.monospace_fonts_cache.clone().unwrap_or_default();
-        let selected_font = self.code_font_family.trim();
-        if !selected_font.is_empty()
-            && !font_choices
-                .iter()
-                .any(|f| f.eq_ignore_ascii_case(selected_font))
-        {
-            font_choices.insert(0, selected_font.to_owned());
-        }
 
         let font_shortcut_badge = if cfg!(target_os = "macos") {
             "⌥⌘= / - / 0"
@@ -5716,57 +5791,7 @@ impl DesktopView {
                                                 t.muted,
                                             )),
                                     )
-                                    .child(
-                                        div()
-                                            .id("settings-code-font-list")
-                                            .max_h(px(148.))
-                                            .overflow_y_scroll()
-                                            .p(px(6.))
-                                            .rounded(px(6.))
-                                            .bg(rgb(t.panel))
-                                            .border_1()
-                                            .border_color(rgb(t.border))
-                                            .flex()
-                                            .flex_wrap()
-                                            .gap(px(5.))
-                                            .child(
-                                                text_button(
-                                                    "settings-code-font-system",
-                                                    tr!(COMMON_SYSTEM_DEFAULT),
-                                                    self.code_font_family.trim().is_empty(),
-                                                )
-                                                .h(px(24.))
-                                                .px(px(8.))
-                                                .text_size(px(11.5))
-                                                .on_click(cx.listener(|v, _, _, cx| {
-                                                    v.set_code_font_family(String::new(), cx);
-                                                })),
-                                            )
-                                            .children(font_choices.into_iter().enumerate().map(
-                                                |(i, family)| {
-                                                    let active = self
-                                                        .code_font_family
-                                                        .trim()
-                                                        .eq_ignore_ascii_case(&family);
-                                                    let next_family = family.clone();
-                                                    text_button(
-                                                        ("settings-code-font-opt", i),
-                                                        family.clone(),
-                                                        active,
-                                                    )
-                                                    .h(px(24.))
-                                                    .px(px(8.))
-                                                    .font_family(SharedString::from(family))
-                                                    .text_size(px(11.5))
-                                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                                        v.set_code_font_family(
-                                                            next_family.clone(),
-                                                            cx,
-                                                        );
-                                                    }))
-                                                },
-                                            )),
-                                    ),
+                                    .child(self.font_picker(cx)),
                             ),
                     ),
             )
@@ -6845,162 +6870,133 @@ impl DesktopView {
     }
 
     fn settings_workspace_pane(&self, cx: &mut Context<Self>) -> Div {
-        let mod_key = if cfg!(target_os = "macos") {
-            "⌘B"
-        } else {
-            "Ctrl+B"
-        };
         let show_details = self.show_commit_details;
 
-        div().flex().flex_col().gap(px(20.)).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(settings_section_label(tr!(SETTINGS_PANELS_COMMIT_LOG)))
-                .child(
-                    settings_card()
-                        .child(
-                            settings_toggle_row(
-                                "settings-toggle-branches-drawer",
-                                tr!(SETTINGS_SIDEBAR_BRANCHES_TAGS_DRAWER),
-                                tr!(SETTINGS_SHOW_RESIZABLE_COMPACT_BRANCH_TREE_BELOW_REPOSITORIES),
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.))
+                    .child(settings_section_label(tr!(SETTINGS_LOCATION)))
+                    .child(self.layout_choices(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(settings_section_label(tr!(SETTINGS_PANELS_COMMIT_LOG)))
+                    .child(
+                        settings_card()
+                            .child(settings_toggle_row(
+                                "settings-prioritize-changed-children",
+                                tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN),
+                                tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN_DESC),
                                 None,
-                                self.show_branches_drawer,
+                                self.prioritize_changed_children,
                                 false,
-                                cx.listener(|view, _, _, cx| {
-                                    view.show_branches_drawer = !view.show_branches_drawer;
-                                    if view.show_branches_drawer {
-                                        view.show_branches_panel = false;
-                                    }
-                                    if view.show_branches_drawer
-                                        && view.active_branch_snapshot().is_none()
-                                        && !view.workspace.daily.branches_loading
-                                    {
-                                        view.dispatch_daily(
-                                            githalo::workspace::DailyAction::LoadBranches,
-                                            cx,
-                                        );
-                                    }
-                                    view.save_preferences();
+                                cx.listener(|v, _, _, cx| {
+                                    v.prioritize_changed_children = !v.prioritize_changed_children;
+                                    v.sidebar_order_changed(cx);
+                                }),
+                            ))
+                            .child(settings_toggle_row(
+                                "settings-reduce-motion",
+                                tr!(NAV_NO_MOTION),
+                                tr!(NAV_MOTION_DESC),
+                                None,
+                                self.repo_tabs.reduce_motion,
+                                true,
+                                cx.listener(|v, _, _, cx| {
+                                    v.repo_tabs.reduce_motion = !v.repo_tabs.reduce_motion;
+                                    v.save_preferences();
                                     cx.notify();
                                 }),
-                            )
-                            .rounded_t(px(7.)),
-                        )
-                        .child(settings_toggle_row(
-                            "settings-toggle-branches-panel",
-                            tr!(SETTINGS_STANDALONE_LOG_BRANCHES_COLUMN),
-                            tr!(SETTINGS_SHOW_FULL_HEIGHT_BRANCHES_TAGS_COLUMN_BESIDE_LOG),
-                            Some(mod_key),
-                            self.show_branches_panel,
-                            true,
-                            cx.listener(|view, _, _, cx| {
-                                view.toggle_branches_panel(cx);
-                            }),
-                        ))
-                        .child(settings_toggle_row(
-                            "settings-prioritize-changed-children",
-                            tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN),
-                            tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN_DESC),
-                            None,
-                            self.prioritize_changed_children,
-                            true,
-                            cx.listener(|v, _, _, cx| {
-                                v.prioritize_changed_children = !v.prioritize_changed_children;
-                                v.sidebar_order_changed(cx);
-                            }),
-                        ))
-                        .child(settings_toggle_row(
-                            "settings-reduce-motion",
-                            tr!(NAV_NO_MOTION),
-                            tr!(NAV_MOTION_DESC),
-                            None,
-                            self.repo_tabs.reduce_motion,
-                            true,
-                            cx.listener(|v, _, _, cx| {
-                                v.repo_tabs.reduce_motion = !v.repo_tabs.reduce_motion;
-                                v.save_preferences();
-                                cx.notify();
-                            }),
-                        ))
-                        .child(settings_choice_row(
-                            tr!(SETTINGS_COMMIT_TIME_FORMAT),
-                            match self.commit_time_format {
-                                CommitTimeFormat::Relative => {
-                                    tr!(SETTINGS_EXAMPLES_INCLUDE_5_MINUTES_AGO_TODAY_14_30)
-                                }
-                                CommitTimeFormat::Absolute => {
-                                    tr!(SETTINGS_LOCAL_DATE_TIME_E_G_2026_12)
-                                }
-                            },
-                            [
-                                (CommitTimeFormat::Relative, tr!(SETTINGS_RELATIVE)),
-                                (CommitTimeFormat::Absolute, tr!(SETTINGS_ABSOLUTE)),
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(i, (format, label))| {
-                                let active = self.commit_time_format == format;
-                                text_button(("settings-commit-time", i), label, active)
-                                    .aria_selected(active)
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        view.set_commit_time_format(format, cx);
-                                    }))
-                            }),
-                        ))
-                        .child(settings_toggle_row(
-                            "settings-toggle-details",
-                            tr!(SETTINGS_COMMIT_DETAILS_CHANGED_FILES),
-                            tr!(SETTINGS_DISPLAY_COMMIT_METADATA_CHANGED_FILES_TREE_INLINE_DIFF),
-                            None,
-                            show_details,
-                            true,
-                            cx.listener(|view, _, _, cx| {
-                                view.show_commit_details = !view.show_commit_details;
-                                view.save_preferences();
-                                view.refresh_app_menus(cx);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(
-                            settings_choice_row(
-                                tr!(SETTINGS_COMMIT_DETAILS_POSITION),
-                                tr!(SETTINGS_DOCK_BESIDE_LOG_RIGHT_OR_BELOW_LOG),
+                            ))
+                            .child(settings_choice_row(
+                                tr!(SETTINGS_COMMIT_TIME_FORMAT),
+                                match self.commit_time_format {
+                                    CommitTimeFormat::Relative => {
+                                        tr!(SETTINGS_EXAMPLES_INCLUDE_5_MINUTES_AGO_TODAY_14_30)
+                                    }
+                                    CommitTimeFormat::Absolute => {
+                                        tr!(SETTINGS_LOCAL_DATE_TIME_E_G_2026_12)
+                                    }
+                                },
                                 [
-                                    (CommitDetailsPosition::Right, Icon::PanelRight),
-                                    (CommitDetailsPosition::Bottom, Icon::PanelBottom),
+                                    (CommitTimeFormat::Relative, tr!(SETTINGS_RELATIVE)),
+                                    (CommitTimeFormat::Absolute, tr!(SETTINGS_ABSOLUTE)),
                                 ]
                                 .into_iter()
                                 .enumerate()
-                                .map(|(i, (pos, ico))| {
-                                    let active =
-                                        self.commit_details_position == pos && show_details;
-                                    icon_text_button(
-                                        ("settings-commit-details-pos", i),
-                                        ico,
-                                        pos.label(),
-                                        active,
-                                        show_details,
-                                    )
-                                    .aria_selected(active)
-                                    .when(
-                                        show_details,
-                                        |btn| {
-                                            btn.on_click(cx.listener(move |view, _, _, cx| {
-                                                view.set_commit_details_position(pos, cx);
-                                            }))
-                                        },
-                                    )
+                                .map(|(i, (format, label))| {
+                                    let active = self.commit_time_format == format;
+                                    text_button(("settings-commit-time", i), label, active)
+                                        .aria_selected(active)
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.set_commit_time_format(format, cx);
+                                        }))
                                 }),
-                            )
-                            .when(!show_details, |row| row.opacity(0.45)),
-                        ),
-                ),
-        )
+                            ))
+                            .child(settings_toggle_row(
+                                "settings-toggle-details",
+                                tr!(SETTINGS_COMMIT_DETAILS_CHANGED_FILES),
+                                tr!(
+                                    SETTINGS_DISPLAY_COMMIT_METADATA_CHANGED_FILES_TREE_INLINE_DIFF
+                                ),
+                                None,
+                                show_details,
+                                true,
+                                cx.listener(|view, _, _, cx| {
+                                    view.show_commit_details = !view.show_commit_details;
+                                    view.save_preferences();
+                                    view.refresh_app_menus(cx);
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(
+                                settings_choice_row(
+                                    tr!(SETTINGS_COMMIT_DETAILS_POSITION),
+                                    tr!(SETTINGS_DOCK_BESIDE_LOG_RIGHT_OR_BELOW_LOG),
+                                    [
+                                        (CommitDetailsPosition::Right, Icon::PanelRight),
+                                        (CommitDetailsPosition::Bottom, Icon::PanelBottom),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, (pos, ico))| {
+                                        let active =
+                                            self.commit_details_position == pos && show_details;
+                                        icon_text_button(
+                                            ("settings-commit-details-pos", i),
+                                            ico,
+                                            pos.label(),
+                                            active,
+                                            show_details,
+                                        )
+                                        .aria_selected(active)
+                                        .when(
+                                            show_details,
+                                            |btn| {
+                                                btn.on_click(cx.listener(move |view, _, _, cx| {
+                                                    view.set_commit_details_position(pos, cx);
+                                                }))
+                                            },
+                                        )
+                                    }),
+                                )
+                                .when(!show_details, |row| row.opacity(0.45)),
+                            ),
+                    ),
+            )
     }
 
-    fn settings_shortcuts_pane(&self) -> Div {
+    fn settings_shortcuts_pane(&self, cx: &Context<Self>) -> Div {
+        let filter = self.shortcut_filter.read(cx).text().trim().to_lowercase();
         let m = if cfg!(target_os = "macos") {
             "⌘"
         } else {
@@ -7045,6 +7041,15 @@ impl DesktopView {
             (vec!["⌫"], tr!(SETTINGS_DELETE_SELECTED_BRANCH)),
         ];
 
+        let matches = |(keys, desc): &(Vec<&'static str>, &'static str)| {
+            filter.is_empty()
+                || desc.to_lowercase().contains(&filter)
+                || keys.join("").to_lowercase().contains(&filter)
+        };
+        let mut nav_shortcuts = nav_shortcuts;
+        let mut git_shortcuts = git_shortcuts;
+        nav_shortcuts.retain(matches);
+        git_shortcuts.retain(matches);
         let render_group = |title: &'static str, rows: Vec<(Vec<&'static str>, &'static str)>| {
             div()
                 .flex()
@@ -7095,15 +7100,24 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(render_group(tr!(SETTINGS_NAVIGATION_VIEW), nav_shortcuts))
-            .child(render_group(tr!(SETTINGS_GIT_BRANCHES), git_shortcuts))
+            .child(self.shortcut_filter.clone())
+            .when(
+                nav_shortcuts.is_empty() && git_shortcuts.is_empty(),
+                |pane| pane.child(empty(tr!(TOOLBAR_NO_MATCHING_ACTIONS))),
+            )
+            .when(!nav_shortcuts.is_empty(), |pane| {
+                pane.child(render_group(tr!(SETTINGS_NAVIGATION_VIEW), nav_shortcuts))
+            })
+            .when(!git_shortcuts.is_empty(), |pane| {
+                pane.child(render_group(tr!(SETTINGS_GIT_BRANCHES), git_shortcuts))
+            })
     }
 }
 
 fn settings_section_label(title: &'static str) -> Div {
     div()
         .px(px(2.))
-        .text_size(px(11.))
+        .text_size(px(12.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(theme().muted))
         .child(title)
@@ -7111,7 +7125,7 @@ fn settings_section_label(title: &'static str) -> Div {
 
 fn settings_card() -> Div {
     div()
-        .rounded(px(8.))
+        .rounded(px(10.))
         .border_1()
         .border_color(rgb(theme().border))
         .bg(rgb(theme().card))

@@ -1122,43 +1122,60 @@ impl DesktopView {
             tr!(EDITOR_SAVE_CTRL)
         };
 
-        let file_name = path
-            .file_name()
-            .unwrap_or(path.as_os_str())
-            .to_string_lossy()
-            .into_owned();
-        let context = if breadcrumbs == file_name {
+        let context = if path.parent().is_some_and(|p| p.as_os_str().is_empty()) {
             self.workspace
                 .selected
                 .and_then(|id| self.workspace.repo(id))
-                .map(|repo| repo.name.clone())
-                .unwrap_or_default()
+                .map_or_else(
+                    || breadcrumbs.clone(),
+                    |repo| format!("{} / {breadcrumbs}", repo.name),
+                )
         } else {
             breadcrumbs
         };
-        let ignore_badge = ignored.then(|| {
-            let t = theme();
-            div()
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .gap(gpui::rems(0.25))
-                .px(gpui::rems(0.4))
-                .py(gpui::rems(0.125))
-                .rounded(px(5.))
-                .bg(rgb(t.ignored_bg))
-                .text_color(rgb(t.ignored_fg))
-                .text_size(gpui::rems(0.7))
-                .line_height(gpui::rems(1.))
-                .font_weight(FontWeight::MEDIUM)
-                .child(icon_sized(
-                    Icon::EyeOff,
-                    t.ignored_fg,
-                    14. * self.ui_scale as f32 / 100.,
-                ))
-                .child(tr!(EDITOR_GIT_IGNORED))
-        });
-        let page_heading = workspace_header_with_badge(file_name, context, ignore_badge)
+        let page_heading = div()
+            .flex()
+            .items_center()
+            .min_w_0()
+            .gap(px(8.))
+            .px(px(13.))
+            .h(gpui::rems(2.55))
+            .flex_shrink_0()
+            .bg(rgb(theme().card))
+            .border_b_1()
+            .border_color(rgb(theme().border))
+            .child(file_type_icon(&path))
+            .child(
+                elide(context.clone())
+                    .id("editor-path")
+                    .when(!ignored, |path| path.flex_1())
+                    .text_ellipsis_middle()
+                    .font_weight(FontWeight::MEDIUM)
+                    .tooltip(tooltip(context)),
+            )
+            // Keep the flexible space after the path and its ignore status.
+            .when(ignored, |bar| {
+                let color = theme().ignored_fg;
+                bar.child(
+                    div()
+                        .id("editor-ignored")
+                        .role(Role::Label)
+                        .aria_label(tr!(EDITOR_GIT_IGNORED_FILE))
+                        .flex()
+                        .flex_grow(1.)
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(gpui::rems(0.25))
+                        .text_color(rgb(color))
+                        .text_size(gpui::rems(0.71))
+                        .child(icon_sized(
+                            Icon::EyeOff,
+                            color,
+                            13. * self.ui_scale as f32 / 100.,
+                        ))
+                        .child(tr!(EDITOR_GIT_IGNORED)),
+                )
+            })
             .when_some(git_status, |bar, status| {
                 let (bg, border, fg) = match status {
                     FileGitStatus::Modified => {
@@ -1741,11 +1758,7 @@ impl DesktopView {
                                 return;
                             }
                             let viewport = window.viewport_size().width;
-                            let sidebar_w = if view.sidebar_visible {
-                                view.sidebar_width_for(viewport) + px(4.)
-                            } else {
-                                px(0.)
-                            };
+                            let sidebar_w = viewport - view.main_content_width(viewport);
                             let scale = view.ui_scale as f32 / 100.;
                             let avail = (viewport - px(38. * scale) - sidebar_w).max(px(480.));
                             let start_w = view

@@ -1063,14 +1063,14 @@ fn marker(line: &str) -> Option<(u8, usize)> {
 }
 
 pub fn unresolved_blocks(text: &str) -> usize {
-    let starts = text
-        .lines()
-        .filter(|l| matches!(marker(l), Some((b'<', _))))
-        .count();
-    let ends = text
-        .lines()
-        .filter(|l| matches!(marker(l), Some((b'>', _))))
-        .count();
+    let (mut starts, mut ends) = (0, 0);
+    for line in text.lines() {
+        match marker(line) {
+            Some((b'<', _)) => starts += 1,
+            Some((b'>', _)) => ends += 1,
+            _ => {}
+        }
+    }
     starts.max(ends)
 }
 

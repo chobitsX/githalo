@@ -43,7 +43,9 @@ use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelect
 
 mod preview;
 mod ref_overflow;
+mod tabs;
 pub(super) use ref_overflow::RefPopup;
+pub(super) use tabs::{MainTabs, Tab};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SummaryMode {
@@ -104,28 +106,16 @@ impl DesktopView {
         let working_diff = self.working_patch_open();
         let stash_diff = self.stash_patch_open();
         let shelf_diff = self.shelf_patch_open();
-        let custom_tab_active =
-            self.custom_tabs.active().is_some() && !working_diff && !stash_diff && !shelf_diff;
+        let task_active = working_diff || stash_diff || shelf_diff;
+        let custom_tab = self.custom_tabs.active();
+        let custom_tab_active = custom_tab.is_some() && !task_active;
         let has_commit_file = self.workspace.selected_file.is_some();
-        let commit_diff = self.commit_diff_expanded
-            && has_commit_file
-            && !custom_tab_active
-            && !working_diff
-            && !stash_diff
-            && !shelf_diff;
+        let commit_diff =
+            self.commit_diff_expanded && has_commit_file && !custom_tab_active && !task_active;
         let active_project_file = self.active_open_project_file();
-        let project_file_active = active_project_file.is_some()
-            && !custom_tab_active
-            && !working_diff
-            && !stash_diff
-            && !shelf_diff
-            && !commit_diff;
-        let log_active = !custom_tab_active
-            && !working_diff
-            && !stash_diff
-            && !shelf_diff
-            && !commit_diff
-            && !project_file_active;
+        let project_file_active =
+            active_project_file.is_some() && !custom_tab_active && !task_active && !commit_diff;
+        let log_active = !custom_tab_active && !task_active && !commit_diff && !project_file_active;
         let branches_panel_width = self.branches_ui.panel_width(available);
         let scale = self.ui_scale as f32 / 100.;
         let show_branch_column = self.branch_column_visible() && available >= px(490. * scale);
@@ -192,18 +182,27 @@ impl DesktopView {
                     .bg(rgb(theme().sidebar_bg))
                     .border_b_1()
                     .border_color(rgb(theme().border))
-                    .when(!has_documents, |row| row.child(self.log_meta(cx)))
-                    .when(has_documents, |row| {
+                    .when(!has_documents, |row| {
                         row.child(
                             div()
-                                .id("main-tab-strip")
-                                .flex()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_x_scroll()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(tr!(LOG_HISTORY)),
+                        )
+                        .child(self.log_meta(cx))
+                    })
+                    .when(has_documents, |row| {
+                        let strip = div()
+                            .id("main-tab-strip")
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.main_tabs.scroll)
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                self.main_tabs.tab(
+                                    log_active.then_some(Tab::History),
                                     workspace_tab("log-tab", log_tab_title, log_active)
                                         .child(icon(
                                             Icon::Branch,
@@ -235,186 +234,194 @@ impl DesktopView {
                                                 }
                                             }))
                                         }),
-                                )
-                                .children(self.workspace.open_project_files.iter().enumerate().map(
-                                    |(idx, open)| {
-                                        let is_active = project_file_active
-                                            && self.workspace.active_project_file.as_ref()
-                                                == Some(&open.path);
-                                        let name = file_name(&open.path);
-                                        let dirty = self.file_viewer_ui.is_dirty(&open.path, cx);
-                                        let label = if dirty {
-                                            format!("● {name}")
-                                        } else {
-                                            name.clone()
-                                        };
-                                        let tip = open.path.display().to_string();
-                                        let p_open = open.path.clone();
-                                        let p_close = open.path.clone();
+                                ),
+                            )
+                            .children(self.workspace.open_project_files.iter().enumerate().map(
+                                |(idx, open)| {
+                                    let is_active = project_file_active
+                                        && self.workspace.active_project_file.as_ref()
+                                            == Some(&open.path);
+                                    let name = file_name(&open.path);
+                                    let dirty = self.file_viewer_ui.is_dirty(&open.path, cx);
+                                    let label = if dirty { format!("● {name}") } else { name };
+                                    let label_path =
+                                        SharedString::from(open.path.display().to_string());
+                                    let p_open = open.path.clone();
+                                    let p_close = open.path.clone();
+                                    self.main_tabs.tab(
+                                        is_active.then(|| Tab::File(label_path.clone())),
                                         div()
+                                            .id(("project-file-tab", idx))
+                                            .role(Role::Tab)
+                                            .aria_label(label_path.clone())
+                                            .tooltip(shared_tooltip(label_path))
+                                            .aria_selected(is_active)
+                                            .tab_index(0)
                                             .flex()
                                             .flex_shrink_0()
                                             .items_center()
-                                            .gap(px(2.))
+                                            .gap(px(5.))
+                                            .h(rems(1.5625))
+                                            .pl(px(8.))
+                                            .pr(px(4.))
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(rgb(if is_active {
+                                                theme().border_strong
+                                            } else {
+                                                theme().sidebar_bg
+                                            }))
+                                            .bg(rgb(if is_active {
+                                                theme().panel
+                                            } else {
+                                                theme().sidebar_bg
+                                            }))
+                                            .hover(move |tab| {
+                                                tab.bg(rgb(if is_active {
+                                                    theme().panel
+                                                } else {
+                                                    theme().hover
+                                                }))
+                                            })
+                                            .child(file_type_icon(&open.path))
+                                            .child(
+                                                elide(label)
+                                                    .text_ellipsis_middle()
+                                                    .max_w(px(150.))
+                                                    .when(is_active, |t| {
+                                                        t.font_weight(FontWeight::MEDIUM)
+                                                    })
+                                                    .text_color(rgb(if dirty {
+                                                        theme().warning
+                                                    } else if is_active {
+                                                        theme().text
+                                                    } else {
+                                                        theme().muted
+                                                    })),
+                                            )
                                             .child(
                                                 div()
-                                                    .id(("project-file-tab", idx))
-                                                    .role(Role::Tab)
-                                                    .aria_label(tip)
-                                                    .aria_selected(is_active)
-                                                    .tab_index(0)
+                                                    .id(("close-project-file-tab", idx))
+                                                    .role(Role::Button)
+                                                    .aria_label(tr!(LOG_CLOSE_FILE_TAB))
+                                                    .size(px(16.))
+                                                    .rounded(px(3.))
                                                     .flex()
-                                                    .flex_shrink_0()
                                                     .items_center()
-                                                    .gap(px(5.))
-                                                    .h(rems(1.5625))
-                                                    .pl(px(8.))
-                                                    .pr(px(4.))
-                                                    .rounded(px(5.))
-                                                    .border_1()
-                                                    .border_color(rgb(if is_active {
-                                                        theme().border_strong
-                                                    } else {
-                                                        theme().sidebar_bg
-                                                    }))
-                                                    .bg(rgb(if is_active {
-                                                        theme().panel
-                                                    } else {
-                                                        theme().sidebar_bg
-                                                    }))
-                                                    .hover(move |tab| {
-                                                        tab.bg(rgb(if is_active {
-                                                            theme().panel
-                                                        } else {
-                                                            theme().hover
-                                                        }))
+                                                    .justify_center()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(theme().subtle))
+                                                    .hover(|s| {
+                                                        s.bg(rgb(theme().hover))
+                                                            .text_color(rgb(theme().text))
                                                     })
-                                                    .child(file_type_icon(&open.path))
-                                                    .child(
-                                                        elide(label)
-                                                            .max_w(px(150.))
-                                                            .when(is_active, |t| {
-                                                                t.font_weight(FontWeight::MEDIUM)
-                                                            })
-                                                            .text_color(rgb(if dirty {
-                                                                theme().warning
-                                                            } else if is_active {
-                                                                theme().text
-                                                            } else {
-                                                                theme().muted
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id(("close-project-file-tab", idx))
-                                                            .role(Role::Button)
-                                                            .aria_label(tr!(LOG_CLOSE_FILE_TAB))
-                                                            .size(px(16.))
-                                                            .rounded(px(3.))
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .text_size(px(11.))
-                                                            .text_color(rgb(theme().subtle))
-                                                            .hover(|s| {
-                                                                s.bg(rgb(theme().hover))
-                                                                    .text_color(rgb(theme().text))
-                                                            })
-                                                            .child("×")
-                                                            .on_click(cx.listener(
-                                                                move |view, _, window, cx| {
-                                                                    cx.stop_propagation();
-                                                                    view.request_close_project_file(
-                                                                    p_close.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                                },
-                                                            )),
-                                                    )
+                                                    .child("×")
                                                     .on_click(cx.listener(
                                                         move |view, _, window, cx| {
-                                                            view.open_project_file_tab(
-                                                                p_open.clone(),
-                                                                true,
+                                                            cx.stop_propagation();
+                                                            view.request_close_project_file(
+                                                                p_close.clone(),
                                                                 window,
                                                                 cx,
                                                             );
                                                         },
                                                     )),
                                             )
-                                    },
-                                ))
-                                .when(has_commit_file, |tabs| {
-                                    let tab_label = self
-                                        .workspace
-                                        .selected_file
-                                        .as_deref()
-                                        .map(file_name)
-                                        .unwrap_or_else(|| tr!(LOG_COMMIT_DIFF).to_owned());
-                                    tabs.child(
-                                        workspace_tab(
-                                            "commit-diff-tab",
-                                            tr!(LOG_COMMIT_DIFF),
-                                            commit_diff,
-                                        )
-                                        .child(icon(
-                                            Icon::File,
-                                            if commit_diff {
-                                                theme().brand_text
-                                            } else {
-                                                theme().muted
-                                            },
-                                        ))
-                                        .child(elide(tab_label).max_w(px(180.)))
-                                        .when(
-                                            !commit_diff,
-                                            |tab| {
-                                                tab.on_click(cx.listener(|view, _, window, cx| {
-                                                    if view.stash_patch_open() {
-                                                        view.show_stash_patch(false, cx);
-                                                    }
-                                                    if view.shelf_patch_open() {
-                                                        view.show_shelf_patch(false, cx);
-                                                    }
-                                                    if view.working_patch_open() {
-                                                        view.show_working_patch(false, cx);
-                                                    }
-                                                    view.expand_commit_diff(window, cx);
-                                                }))
-                                            },
-                                        ),
+                                            .on_click(cx.listener(move |view, _, window, cx| {
+                                                view.open_project_file_tab(
+                                                    p_open.clone(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
                                     )
-                                    .child(
-                                        icon_button(
-                                            "close-commit-diff-tab",
-                                            Icon::Close,
-                                            tr!(LOG_CLOSE_COMMIT_DIFF),
-                                        )
-                                        .size(px(22.))
-                                        .on_click(
-                                            cx.listener(|view, _, _, cx| view.close_diff(cx)),
-                                        ),
-                                    )
-                                })
-                                .when_some(
-                                    match self.workspace.panel {
-                                        githalo::workspace::Panel::Commit => Some(tr!(LOG_CHANGES)),
-                                        githalo::workspace::Panel::Stash => {
-                                            Some(match self.stash_sub_tab {
-                                                super::StashSubTab::Stash => "Stash",
-                                                super::StashSubTab::Shelf => "Shelf",
-                                            })
-                                        }
-                                        _ => None,
-                                    },
-                                    |tabs, label| {
-                                        let selected = working_diff || stash_diff || shelf_diff;
-                                        tabs.child(
-                                            workspace_tab("task-workspace-tab", label, selected)
+                                },
+                            ))
+                            .when(has_commit_file, |tabs| {
+                                let tab_label = self
+                                    .workspace
+                                    .selected_file
+                                    .as_deref()
+                                    .map(file_name)
+                                    .unwrap_or_else(|| tr!(LOG_COMMIT_DIFF).to_owned());
+                                tabs.child(
+                                    self.main_tabs.tab(
+                                        commit_diff.then_some(Tab::CommitDiff),
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .gap(px(4.))
+                                            .child(
+                                                workspace_tab(
+                                                    "commit-diff-tab",
+                                                    tr!(LOG_COMMIT_DIFF),
+                                                    commit_diff,
+                                                )
                                                 .child(icon(
                                                     Icon::File,
-                                                    if selected {
+                                                    if commit_diff {
+                                                        theme().brand_text
+                                                    } else {
+                                                        theme().muted
+                                                    },
+                                                ))
+                                                .child(
+                                                    elide(tab_label)
+                                                        .text_ellipsis_middle()
+                                                        .max_w(px(180.)),
+                                                )
+                                                .when(!commit_diff, |tab| {
+                                                    tab.on_click(cx.listener(
+                                                        |view, _, window, cx| {
+                                                            if view.stash_patch_open() {
+                                                                view.show_stash_patch(false, cx);
+                                                            }
+                                                            if view.shelf_patch_open() {
+                                                                view.show_shelf_patch(false, cx);
+                                                            }
+                                                            if view.working_patch_open() {
+                                                                view.show_working_patch(false, cx);
+                                                            }
+                                                            view.expand_commit_diff(window, cx);
+                                                        },
+                                                    ))
+                                                }),
+                                            )
+                                            .child(
+                                                icon_button(
+                                                    "close-commit-diff-tab",
+                                                    Icon::Close,
+                                                    tr!(LOG_CLOSE_COMMIT_DIFF),
+                                                )
+                                                .size(px(22.))
+                                                .on_click(cx.listener(|view, _, _, cx| {
+                                                    view.close_diff(cx)
+                                                })),
+                                            ),
+                                    ),
+                                )
+                            })
+                            .when_some(
+                                match self.workspace.panel {
+                                    githalo::workspace::Panel::Commit => Some(tr!(LOG_CHANGES)),
+                                    githalo::workspace::Panel::Stash => {
+                                        Some(match self.stash_sub_tab {
+                                            super::StashSubTab::Stash => "Stash",
+                                            super::StashSubTab::Shelf => "Shelf",
+                                        })
+                                    }
+                                    _ => None,
+                                },
+                                |tabs, label| {
+                                    tabs.child(
+                                        self.main_tabs.tab(
+                                            task_active.then_some(Tab::Task),
+                                            workspace_tab("task-workspace-tab", label, task_active)
+                                                .child(icon(
+                                                    Icon::File,
+                                                    if task_active {
                                                         theme().brand_text
                                                     } else {
                                                         theme().muted
@@ -426,11 +433,13 @@ impl DesktopView {
                                                     view.preview_first_task_file();
                                                     cx.notify();
                                                 })),
-                                        )
-                                    },
-                                )
-                                .children(self.render_custom_main_tab_strip(cx)),
-                        )
+                                        ),
+                                    )
+                                },
+                            )
+                            .children(self.render_custom_main_tab_strip(custom_tab_active, cx));
+                        row.child(self.main_tabs.viewport(strip))
+                            .when(log_active, |row| row.child(self.log_meta(cx)))
                     })
                     .when(log_active, |tabs| {
                         let details_shown = details_visible;
@@ -561,7 +570,7 @@ impl DesktopView {
                 self.stash_patch(available, cx)
             } else if shelf_diff {
                 self.shelf_patch(available, cx)
-            } else if let Some(tab) = self.custom_tabs.active() {
+            } else if let Some(tab) = custom_tab {
                 self.render_active_custom_tab(tab, cx)
             } else if commit_diff && let Some(path) = self.workspace.selected_file.as_deref() {
                 self.expanded_commit_patch(path, available, cx)
@@ -696,11 +705,10 @@ impl DesktopView {
         };
         self.log_scroll
             .scroll_to_item(index, ScrollStrategy::Center);
-        self.history_details.change_location = path.map(|path| ChangeLocation {
-            path,
-            selection: self.workspace.browse_request(),
-            patch: self.workspace.patch_request(),
-        });
+        if let Some(path) = path {
+            self.history_details
+                .request_file_reveal(&self.workspace, path);
+        }
     }
 
     fn visible_commit_indices(&self, cx: &App) -> Rc<Vec<usize>> {
@@ -1006,7 +1014,14 @@ impl DesktopView {
 
         let total = commits.len();
         let meta = match (filtered, selected_count > 1) {
-            _ if total == 0 && self.workspace.history_loading => tr!(LOG_HISTORY).to_owned(),
+            _ if total == 0 && self.workspace.history_loading => {
+                if self.history_details.delay.elapsed {
+                    tr!(LOG_LOADING_RECENT_COMMITS_ACTION).to_owned()
+                } else {
+                    String::new()
+                }
+            }
+            _ if total == 0 && self.workspace.history_failed => String::new(),
             (_, true) => tr_format!(LogSelectedLoaded, selected_count, total),
             (true, _) => tr_format!(LogMatchesLoaded, count, total),
             (_, _) => tr_format!(LogCommitsLoaded, total),
@@ -1125,22 +1140,28 @@ impl DesktopView {
                 })
         });
 
-        let content = if count == 0
-            && self.workspace.history_loading
-            && !self.history_details.delay.elapsed
-        {
+        // Keep the same neutral rows while a cold history read is pending.
+        // Only the compact status in the toolbar changes after the delay.
+        let content = if count == 0 && self.workspace.history_loading {
             pending_rows(16).into_any_element()
+        } else if count == 0 && self.workspace.history_failed {
+            workspace_empty(
+                Icon::Reload,
+                tr!(LOG_CANNOT_DISPLAY_COMMITS_REPOSITORY),
+                tr!(LOG_RETRY_HINT),
+            )
+            .child(
+                text_button("history-retry", tr!(COMMON_RETRY), true)
+                    .on_click(cx.listener(|v, _, _, cx| v.dispatch(Action::RetryHistory, cx))),
+            )
+            .into_any_element()
         } else if count == 0 {
-            let message = if self.workspace.history_loading {
-                tr!(LOG_LOADING_RECENT_COMMITS_ACTION)
-            } else if !self.workspace.ready {
+            let message = if !self.workspace.ready {
                 tr!(LOG_OPENING_WORKSPACE_ACTION)
             } else if self.workspace.selected.is_none() {
                 tr!(LOG_ADD_OR_SELECT_REPOSITORY_VIEW_COMMIT_HISTORY)
             } else if filtered {
                 tr!(LOG_NO_MATCHING_COMMITS)
-            } else if self.workspace.message.is_some() {
-                tr!(LOG_CANNOT_DISPLAY_COMMITS_REPOSITORY)
             } else {
                 tr!(LOG_NO_COMMITS_YET_REPOSITORY)
             };
@@ -1299,21 +1320,6 @@ impl DesktopView {
             .min_w_0()
             .min_h_0()
             .flex_1()
-            .when(
-                !self.workspace.open_project_files.is_empty()
-                    || !self.custom_tabs.tabs.is_empty()
-                    || self.workspace.selected_file.is_some()
-                    || self.workspace.panel != super::Panel::Repositories,
-                |col| {
-                    col.child(
-                        div()
-                            .flex()
-                            .h(rems(1.9))
-                            .flex_shrink_0()
-                            .child(self.log_meta(cx)),
-                    )
-                },
-            )
             .children(self.ongoing_operation_banner(cx))
             .children(header_row)
             .child(content)
@@ -2702,6 +2708,7 @@ impl DesktopView {
         self.history_details.file_click = None;
         self.set_hovered_hint(None, cx);
         self.custom_tabs.active_id = None;
+        self.main_tabs.reveal();
         self.commit_diff_expanded = true;
         self.focus.focus(window, cx);
         cx.notify();
@@ -2889,16 +2896,12 @@ impl DesktopView {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         };
-        let markers = self.tag_locations.has_remote();
-        if !same_extra
-            || layout.markers != markers
-            || layout.font_size != font_size
-            || !Arc::ptr_eq(&layout.refs, refs)
-        {
+        // Reserve icon width even before the remote snapshot arrives.
+        // A cached tag must not wrap to another row on revalidation.
+        if !same_extra || layout.font_size != font_size || !Arc::ptr_eq(&layout.refs, refs) {
             *layout = ContainingRefLayout {
                 refs: refs.clone(),
                 extra: extra.cloned(),
-                markers,
                 font_size,
                 ..Default::default()
             };
@@ -2921,7 +2924,6 @@ impl DesktopView {
                 None => Arc::new(measure_containing_refs(
                     &refs,
                     extra.as_ref().map_or(&[][..], |v| v.as_slice()),
-                    markers,
                     text_system,
                     font_size,
                     &cancel,
@@ -3000,13 +3002,25 @@ impl DesktopView {
                 view.set_hovered_hint(hovered.then(|| hover_label.clone()), cx);
             }))
             .focus_visible(|s| s.bg(rgb(theme().active)))
-            .child(ref_pill_full(reference).when_some(marker, |badge, marker| {
-                badge
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .child(marker.render(index, true))
-            }))
+            .child(
+                ref_pill_full(reference)
+                    .when(
+                        reference.kind == CommitRefKind::Tag && !has_marker,
+                        |badge| {
+                            badge
+                                .flex()
+                                .items_center()
+                                .child(div().w(px(20.)).flex_shrink_0())
+                        },
+                    )
+                    .when_some(marker, |badge, marker| {
+                        badge
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .child(marker.render(index, true))
+                    }),
+            )
             .on_click(cx.listener(move |view, _, _, cx| {
                 if view.history_details.holding {
                     return;
@@ -4134,7 +4148,6 @@ fn ref_pill_full(reference: &CommitRef) -> Div {
 fn measure_containing_refs(
     refs: &[CommitRef],
     extra: &[CommitRef],
-    markers: bool,
     text_system: Arc<TextSystem>,
     font_size: Pixels,
     current: &Weak<()>,
@@ -4172,7 +4185,7 @@ fn measure_containing_refs(
             text_width.ceil()
                 + PILL_HORIZONTAL_PADDING * 2.
                 + px(4.)
-                + if markers && reference.kind == CommitRefKind::Tag {
+                + if reference.kind == CommitRefKind::Tag {
                     px(20.)
                 } else {
                     px(0.)
@@ -4252,7 +4265,6 @@ struct LogViewCache {
 #[derive(Default)]
 struct ContainingRefLayout {
     extra: Option<Arc<Vec<CommitRef>>>,
-    markers: bool,
     refs: Arc<Vec<CommitRef>>,
     font_size: Pixels,
     width: Pixels,
@@ -4285,30 +4297,54 @@ impl ContainingRefLayout {
 // Neutral, fixed geometry for a first visit. Never display another worktree's
 // history, even while loading a repository with the very same file names.
 fn pending_rows(count: usize) -> Div {
+    // One paint node per empty panel. Do not lay out 3 * count temporary
+    // elements, animate them or measure text during a cold repository switch.
     div()
         .flex()
-        .flex_col()
         .flex_1()
         .min_h_0()
         .overflow_hidden()
         .px(px(12.))
         .py(px(6.))
-        .children((0..count).map(|i| {
-            div()
-                .h(rems(1.625))
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .child(div().size(px(10.)).rounded(px(3.)).bg(rgb(theme().border)))
-                .child(
-                    div()
-                        .h(px(6.))
-                        .w(relative([0.45, 0.68, 0.53, 0.34][i % 4]))
-                        .rounded(px(3.))
-                        .bg(rgb(theme().border)),
-                )
-        }))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let stride = window.rem_size() * 1.625;
+                    let color = rgb(theme().border);
+                    let origin = bounds.origin;
+                    for i in 0..count {
+                        let y = stride * (i as f32 + 0.5);
+                        if y >= bounds.size.height {
+                            break;
+                        }
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    origin + point(px(0.), y - px(5.)),
+                                    size(px(10.), px(10.)),
+                                ),
+                                color,
+                            )
+                            .corner_radii(px(3.)),
+                        );
+                        let width = (bounds.size.width * [0.45, 0.68, 0.53, 0.34][i % 4])
+                            .min((bounds.size.width - px(19.)).max(px(0.)));
+                        window.paint_quad(
+                            fill(
+                                Bounds::new(
+                                    origin + point(px(19.), y - px(3.)),
+                                    size(width, px(6.)),
+                                ),
+                                color,
+                            )
+                            .corner_radii(px(3.)),
+                        );
+                    }
+                },
+            )
+            .size_full(),
+        )
 }
 
 // Keep the last complete, internally consistent presentation separate from
@@ -4519,6 +4555,14 @@ impl HistoryDetails {
             page,
             ..Default::default()
         };
+    }
+
+    pub(super) fn request_file_reveal(&mut self, workspace: &Workspace, path: PathBuf) {
+        self.change_location = Some(ChangeLocation {
+            path,
+            selection: workspace.browse_request(),
+            patch: workspace.patch_request(),
+        });
     }
 
     pub(super) fn cancel_file_location(&mut self) {
@@ -5933,6 +5977,7 @@ impl DiffSyntaxJob {
 }
 
 pub(super) struct PatchData {
+    line_index: PatchLineIndex,
     pub(super) lines: Vec<DiffLine>,
     pub(super) longest: Option<usize>,
     /// For Unified view: maps unified line index -> `Some((block_index, kind))` on the first line
@@ -5959,6 +6004,7 @@ pub(super) struct PatchData {
 impl PatchData {
     pub(super) fn finish(self) -> (ParsedPatch, Option<DiffSyntaxJob>) {
         let Self {
+            line_index,
             lines,
             longest,
             unified_block_starts,
@@ -5980,6 +6026,7 @@ impl PatchData {
         });
         (
             ParsedPatch {
+                line_index,
                 lines,
                 longest,
                 unified_block_starts,
@@ -6077,6 +6124,7 @@ impl PatchLoader {
 }
 
 pub(super) struct ParsedPatch {
+    line_index: PatchLineIndex,
     pub(super) lines: Vec<DiffLine>,
     pub(super) longest: Option<usize>,
     /// For Unified view: maps unified line index -> `Some((block_index, kind))` on the first line
@@ -6103,8 +6151,47 @@ pub(super) struct ParsedPatch {
     syntax_template: Option<Arc<DiffSyntaxTemplate>>,
 }
 
+// An old-only row can have a higher number than the following new row.
+// Prefix maxima keep first-match semantics across deletions and file boundaries.
+// Compute during parsing. Each jump examines at most one chunk.
+const LINE_CHUNK: usize = 64;
+struct PatchLineIndex {
+    split: LineIndex,
+    unified: LineIndex,
+}
+struct LineIndex(Vec<usize>);
+impl LineIndex {
+    fn build<T>(rows: &[T], number: fn(&T) -> Option<usize>) -> Self {
+        let mut high = 0;
+        Self(
+            rows.chunks(LINE_CHUNK)
+                .map(|chunk| {
+                    high = high.max(chunk.iter().filter_map(number).max().unwrap_or(0));
+                    high
+                })
+                .collect(),
+        )
+    }
+    fn find<T>(&self, rows: &[T], target: usize, number: fn(&T) -> Option<usize>) -> Option<usize> {
+        let offset = self.0.partition_point(|&n| n < target) * LINE_CHUNK;
+        rows.get(offset..)?
+            .iter()
+            .take(LINE_CHUNK)
+            .position(|r| number(r).is_some_and(|n| n >= target))
+            .map(|i| offset + i)
+    }
+}
+fn split_number(row: &SplitDiffRow) -> Option<usize> {
+    match row {
+        SplitDiffRow::Pair { left, right } => right.line_no.or(left.line_no),
+        _ => None,
+    }
+}
+fn unified_number(line: &DiffLine) -> Option<usize> {
+    line.new.or(line.old)
+}
+
 impl ParsedPatch {
-    /// 根据新文件 1-based 行号定位 `uniform_list` 中对应的行索引（找不到更大/相等行号时回退末行）。
     pub(super) fn row_for_new_line(
         &self,
         target_line: usize,
@@ -6114,48 +6201,39 @@ impl ParsedPatch {
         if target_line == 0 {
             return None;
         }
-        if side_by_side {
-            if use_visible_rows {
-                if self.visible_split_rows.is_empty() {
-                    return None;
-                }
-                for (vis_idx, &raw_idx) in self.visible_split_rows.iter().enumerate() {
-                    if let Some(SplitDiffRow::Pair { left, right }) = self.split_rows.get(raw_idx)
-                        && (right.line_no.is_some_and(|n| n >= target_line)
-                            || (right.line_no.is_none()
-                                && left.line_no.is_some_and(|n| n >= target_line)))
-                    {
-                        return Some(vis_idx);
-                    }
-                }
-                Some(self.visible_split_rows.len().saturating_sub(1))
-            } else {
-                if self.split_rows.is_empty() {
-                    return None;
-                }
-                for (raw_idx, row) in self.split_rows.iter().enumerate() {
-                    if let SplitDiffRow::Pair { left, right } = row
-                        && (right.line_no.is_some_and(|n| n >= target_line)
-                            || (right.line_no.is_none()
-                                && left.line_no.is_some_and(|n| n >= target_line)))
-                    {
-                        return Some(raw_idx);
-                    }
-                }
-                Some(self.split_rows.len().saturating_sub(1))
-            }
+        if !side_by_side {
+            return self
+                .line_index
+                .unified
+                .find(&self.lines, target_line, unified_number)
+                .or_else(|| self.lines.len().checked_sub(1));
+        }
+        let raw = self
+            .line_index
+            .split
+            .find(&self.split_rows, target_line, split_number);
+        if use_visible_rows {
+            raw.and_then(|r| self.visible_split_rows.binary_search(&r).ok())
+                .or_else(|| self.visible_split_rows.len().checked_sub(1))
         } else {
-            if self.lines.is_empty() {
-                return None;
-            }
-            for (idx, line) in self.lines.iter().enumerate() {
-                if line.new.is_some_and(|n| n >= target_line)
-                    || (line.new.is_none() && line.old.is_some_and(|n| n >= target_line))
-                {
-                    return Some(idx);
-                }
-            }
-            Some(self.lines.len().saturating_sub(1))
+            raw.or_else(|| self.split_rows.len().checked_sub(1))
+        }
+    }
+
+    /// Prefer the current change or the next one if the viewport begins with a header.
+    pub(super) fn change_line_at(&self, top: usize, split: bool) -> Option<usize> {
+        let blocks = if split {
+            &self.diff_blocks
+        } else {
+            &self.unified_diff_blocks
+        };
+        let next = blocks.partition_point(|b| b.end_row < top);
+        let block = blocks.get(next).or_else(|| blocks.last())?;
+        let row = top.clamp(block.start_row, block.end_row);
+        if split {
+            split_number(self.split_rows.get(row)?)
+        } else {
+            unified_number(self.lines.get(row)?)
         }
     }
 
@@ -8690,6 +8768,10 @@ impl PatchData {
 
         let syntax_template = (!template.batches.is_empty()).then(|| Arc::new(template));
         Self {
+            line_index: PatchLineIndex {
+                split: LineIndex::build(&split_rows, split_number),
+                unified: LineIndex::build(&lines, unified_number),
+            },
             lines,
             longest,
             unified_block_starts,
@@ -9843,6 +9925,56 @@ mod tests {
         for (idx, (u_idx, u_kind)) in unified_blocks.iter().enumerate() {
             assert_eq!(*u_idx, idx);
             assert_eq!(*u_kind, patch.diff_blocks[idx].kind);
+        }
+    }
+
+    #[test]
+    fn fullscreen_line_index_matches_linear_lookup_across_deletions_and_headers() {
+        // Deletions can send the next line number backwards, even at a chunk boundary.
+        let mut diff = String::from("diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,220 +1,160 @@\n");
+        for row in 1..=220 {
+            diff.push_str(if (50..110).contains(&row) {
+                "-gone\n"
+            } else {
+                " same\n"
+            });
+        }
+        diff.push_str("@@ -260,2 +200,3 @@\n same\n+new\n same\n");
+        let (patch, _) = PatchData::parse(&diff, None, 4).finish();
+        for line in 1..=275 {
+            let full = patch
+                .visible_split_rows
+                .iter()
+                .position(|&i| split_number(&patch.split_rows[i]).is_some_and(|n| n >= line))
+                .or_else(|| patch.visible_split_rows.len().checked_sub(1));
+            let split = patch
+                .split_rows
+                .iter()
+                .position(|r| split_number(r).is_some_and(|n| n >= line))
+                .or_else(|| patch.split_rows.len().checked_sub(1));
+            let unified = patch
+                .lines
+                .iter()
+                .position(|r| unified_number(r).is_some_and(|n| n >= line))
+                .or_else(|| patch.lines.len().checked_sub(1));
+            assert_eq!(patch.row_for_new_line(line, true, true), full);
+            assert_eq!(patch.row_for_new_line(line, true, false), split);
+            assert_eq!(patch.row_for_new_line(line, false, false), unified);
+        }
+        assert_eq!(patch.row_for_new_line(0, true, false), None);
+    }
+
+    #[test]
+    fn fullscreen_prefers_the_change_at_or_after_the_current_viewport() {
+        let (patch, _) = PatchData::parse(
+            "@@ -36,2 +36,3 @@\n a\n+first\n b\n@@ -77,1 +78,2 @@\n c\n+second\n",
+            None,
+            4,
+        )
+        .finish();
+        for split in [true, false] {
+            assert_eq!(patch.change_line_at(0, split), Some(37));
+            assert_eq!(patch.change_line_at(usize::MAX, split), Some(79));
         }
     }
 

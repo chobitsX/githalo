@@ -227,6 +227,7 @@ pub enum Action {
     },
     SetBranchFilter(Option<String>),
     SetShowChangesToParents(bool),
+    RetryHistory,
     LoadMoreHistory,
     SelectFile(PathBuf),
     SelectParentFile {
@@ -505,6 +506,7 @@ pub struct Workspace {
     pub project_file_redirect: Option<(PathBuf, PathBuf)>,
     pub message: Option<String>,
     pub history_loading: bool,
+    pub history_failed: bool,
     pub changes_loading: bool,
     pub diff_loading: bool,
     pub tree_loading: bool,
@@ -629,6 +631,7 @@ impl Workspace {
                 project_file_redirect: None,
                 message: None,
                 history_loading: false,
+                history_failed: false,
                 changes_loading: false,
                 diff_loading: false,
                 tree_loading: false,
@@ -1392,6 +1395,11 @@ impl Workspace {
                 }
             }
             Action::SetShowChangesToParents(show) => self.set_show_changes_to_parents(show),
+            Action::RetryHistory => {
+                if self.history_failed && !self.history_loading {
+                    self.load_history();
+                }
+            }
             Action::LoadMoreHistory => {
                 self.history_limit = self
                     .history_limit

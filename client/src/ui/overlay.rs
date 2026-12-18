@@ -2018,10 +2018,10 @@ impl DesktopView {
             .occlude()
             .w(px(364.))
             .max_h((viewport_height - px(32.)).max(px(180.)))
-            .bg(rgb(theme().popup))
+            .bg(rgb(theme().panel))
             .border_1()
-            .border_color(rgb(theme().border))
-            .rounded(px(8.))
+            .border_color(rgb(theme().border_strong))
+            .rounded(px(12.))
             .shadow(popup_shadow())
             .flex()
             .flex_col()
@@ -2809,8 +2809,8 @@ impl DesktopView {
                     .child(self.create_patch_dialog(form, viewport_height, cx));
             }
             Dialog::Settings => {
-                let dialog_w = (viewport_width - px(48.)).clamp(px(580.), px(740.));
-                let dialog_h = (viewport_height - px(64.)).clamp(px(390.), px(548.));
+                let dialog_w = (viewport_width - px(32.)).clamp(px(580.), px(856.));
+                let dialog_h = (viewport_height - px(40.)).clamp(px(360.), px(604.));
                 container = container
                     .aria_label(tr!(DIALOG_SETTINGS))
                     .w(dialog_w)
@@ -3089,8 +3089,8 @@ impl DesktopView {
 pub(super) fn popup_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: rgba(theme().shadow_rgba).into(),
-        offset: point(px(0.), px(4.)),
-        blur_radius: px(14.),
+        offset: point(px(0.), px(7.)),
+        blur_radius: px(20.),
         spread_radius: px(1.),
         inset: false,
     }]
@@ -3098,7 +3098,7 @@ pub(super) fn popup_shadow() -> Vec<BoxShadow> {
 
 pub(super) fn dialog_heading(title: impl Into<SharedString>) -> gpui::Div {
     div()
-        .text_size(px(15.))
+        .text_size(px(16.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title.into())
 }

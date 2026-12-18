@@ -278,17 +278,11 @@ impl DesktopView {
                                             .px(px(8.))
                                             .py(px(5.))
                                             .rounded(px(5.))
-                                            .border_1()
-                                            .border_color(rgb(if is_selected {
-                                                theme().active_border
-                                            } else {
-                                                theme().border
-                                            }))
-                                            .bg(rgb(if is_selected {
-                                                theme().active
-                                            } else {
-                                                theme().card
-                                            }))
+                                            .relative()
+                                            .when(is_selected, |row| {
+                                                row.bg(rgb(theme().brand_bg)).child(selection_bar())
+                                            })
+                                            .focus_visible(|row| row.bg(rgb(theme().active)))
                                             .hover(move |s| {
                                                 s.bg(rgb(if is_selected {
                                                     theme().active

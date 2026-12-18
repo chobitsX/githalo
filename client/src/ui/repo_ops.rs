@@ -91,6 +91,9 @@ pub(super) struct ResolveConflictDialog {
     pub(super) path: PathBuf,
     pub(super) custom_mode: bool,
     custom_seeded: bool,
+    remaining: Option<usize>,
+    count_generation: u64,
+    count_task: Option<gpui::Task<()>>,
     show_base: bool,
     pub(super) custom_input: Entity<TextField>,
 }
@@ -2264,6 +2267,41 @@ impl DesktopView {
             )
     }
 
+    // Count on edits, never on paint. The dialog owns the debounce task, so
+    // closing it drops pending work. The worker still validates the exact
+    // content and the index before staging a user-confirmed resolution.
+    fn schedule_conflict_count(&mut self, field: Entity<TextField>, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::ResolveConflict(d))) = &mut self.overlay else {
+            return;
+        };
+        if d.custom_input != field {
+            return;
+        }
+        d.remaining = None;
+        d.count_generation = d.count_generation.wrapping_add(1);
+        let generation = d.count_generation;
+        d.count_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(45))
+                .await;
+            let text = field.read_with(cx, |input, _| input.text().to_owned());
+            let count = cx
+                .background_executor()
+                .spawn(async move { githalo::conflict_ops::unresolved_blocks(&text) })
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                if let Some(Overlay::Dialog(Dialog::ResolveConflict(d))) = &mut view.overlay
+                    && d.custom_input == field
+                    && d.count_generation == generation
+                {
+                    d.remaining = Some(count);
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
     pub(super) fn open_resolve_conflict_dialog(
         &mut self,
         path: PathBuf,
@@ -2280,7 +2318,9 @@ impl DesktopView {
             cx.new(|cx| TextField::multiline(msg::REPOSITORY_EDIT_MERGE_RESULT_ACTION, cx));
         cx.subscribe(
             &custom_input,
-            |_, _, _: &super::text_field::Changed, cx: &mut Context<Self>| cx.notify(),
+            |view, field, _: &super::text_field::Changed, cx| {
+                view.schedule_conflict_count(field, cx)
+            },
         )
         .detach();
         self.open_confirmation(
@@ -2289,6 +2329,9 @@ impl DesktopView {
                 path: path.clone(),
                 custom_mode: false,
                 custom_seeded: false,
+                remaining: None,
+                count_generation: 0,
+                count_task: None,
                 show_base: false,
                 custom_input,
             }),
@@ -2401,8 +2444,12 @@ impl DesktopView {
                 let can_edit = c.editable_working_copy().is_some();
                 let seed_conflict = c.clone();
                 let custom_mode = dialog.custom_mode;
-                let remaining =
-                    githalo::conflict_ops::unresolved_blocks(custom_input.read(cx).text());
+                let remaining = dialog.remaining;
+                let has_blocks = remaining.is_some_and(|n| n > 0) && writable;
+                let can_save = writable
+                    && can_edit
+                    && remaining == Some(0)
+                    && !custom_input.read(cx).is_composing();
                 let input_for_save = custom_input.clone();
                 let base_label = if dialog.show_base {
                     tr!(REPOSITORY_HIDE_BASE)
@@ -2479,7 +2526,7 @@ impl DesktopView {
                                 .border_color(rgb(theme().accent_border))
                                 .bg(rgb(theme().card))
                                 .child(div().flex().flex_wrap().items_center().gap(px(6.))
-                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(tr_format!(RepositoryMergeResultUnresolved, remaining)))
+                                    .child(div().font_weight(FontWeight::SEMIBOLD).child(remaining.map_or_else(||tr!(REPOSITORY_CHECKING_RESULT).to_owned(), |remaining| tr_format!(RepositoryMergeResultUnresolved, remaining))))
                                     .child(div().flex_1())
                                     .children([
                                         ("block-current",tr!(REPOSITORY_USE_CURRENT_BLOCK),githalo::conflict_ops::BlockChoice::Current),
@@ -2487,7 +2534,7 @@ impl DesktopView {
                                         ("block-both",tr!(REPOSITORY_KEEP_BOTH_BLOCK),githalo::conflict_ops::BlockChoice::Both),
                                     ].into_iter().map(|(id,label,choice)| {
                                         let input=custom_input.clone();
-                                        command_button(id,label,false,remaining>0 && writable).when(remaining>0&&writable,|btn|btn.on_click(cx.listener(move |_, _, window, cx|{
+                                        command_button(id,label,false,has_blocks).when(has_blocks,|btn|btn.on_click(cx.listener(move |_, _, window, cx|{
                                             let next=githalo::conflict_ops::choose_next_block(input.read(cx).text(),choice);
                                             if let Some(next)=next {input.update(cx,|f,cx|f.replace_merge_result(next, window, cx));}
                                         })))
@@ -2499,13 +2546,16 @@ impl DesktopView {
                                             "save-custom-conflict",
                                             tr!(REPOSITORY_SAVE_RESULT_MARK_RESOLVED),
                                             true,
-                                            writable && can_edit && remaining==0,
+                                            can_save,
                                         )
                                         .when(
-                                            writable && can_edit && remaining==0,
+                                            can_save,
                                             |btn| {
                                                 btn.on_click(cx.listener(
                                                     move |view, _, window, cx| {
+                                                        if !matches!(&view.overlay,Some(Overlay::Dialog(Dialog::ResolveConflict(d))) if
+                                                            d.custom_input==input_for_save && d.remaining==Some(0) && d.custom_mode)
+                                                            || input_for_save.read(cx).is_composing() || !view.daily_can_write(){return;}
                                                         let content = input_for_save
                                                             .read(cx)
                                                             .text()
@@ -3100,7 +3150,7 @@ fn conflict_pane(
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(title_color))
-                .child(title.to_owned()),
+                .child(elide(title.to_owned()).text_ellipsis_middle()),
         )
         .child(body)
 }

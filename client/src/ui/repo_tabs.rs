@@ -7,12 +7,18 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
+pub(super) struct SearchLocation {
+    pub oid: String,
+    pub file: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
 pub(super) struct Switch {
     pub target: Option<WorktreeTarget>,
     pub group: Option<Option<GroupId>>,
     pub keep: bool,
     pub closing: Option<WorktreeTarget>,
-    pub locate: Option<String>,
+    pub locate: Option<SearchLocation>,
     pub panel: Option<Panel>,
 }
 
@@ -75,6 +81,7 @@ struct PendingTabFile {
     path: PathBuf,
     parent: Option<String>,
     expanded: bool,
+    reveal: bool,
 }
 
 impl PendingTabFile {
@@ -377,7 +384,7 @@ impl DesktopView {
             expanded: self.commit_diff_expanded,
         }
     }
-    fn restore_tab_ui(&mut self, view: ViewState, cx: &mut Context<Self>) {
+    fn restore_tab_ui(&mut self, view: ViewState, reveal: bool, cx: &mut Context<Self>) {
         self.task_workspace_active = view.task_active;
         self.stash_sub_tab = view.stash;
         self.compact_history_details = false;
@@ -419,18 +426,28 @@ impl DesktopView {
                 path,
                 parent: view.diff_parent,
                 expanded: view.expanded,
+                reveal,
             }),
             _ => None,
         };
         self.restore_tab_file();
         self.sync_history_view(cx);
     }
+    pub(super) fn cancel_tab_file(&mut self) {
+        self.repo_tabs.pending_file = None;
+    }
+
     pub(super) fn restore_tab_file(&mut self) {
         let Some(file) =
             PendingTabFile::take_ready(&mut self.repo_tabs.pending_file, &self.workspace)
         else {
             return;
         };
+        if file.reveal {
+            self.history_details
+                .request_file_reveal(&self.workspace, file.path);
+            return;
+        }
         self.workspace.dispatch(match file.parent {
             Some(parent_oid) => Action::SelectParentFile {
                 parent_oid,
@@ -468,7 +485,7 @@ impl DesktopView {
         id: WorktreeId,
         group: Option<Option<GroupId>>,
         keep: bool,
-        locate: Option<String>,
+        locate: Option<SearchLocation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -567,7 +584,8 @@ impl DesktopView {
         if closing.as_ref().is_some_and(|t| old != Some(t.id)) {
             return;
         }
-        self.repo_tabs.pending_file = None;
+        self.cancel_tab_file();
+        self.history_details.cancel_file_location();
         let id = target.as_ref().map(|t| t.id);
         let same = id == old && (self.workspace.active_linked.is_none() || locate.is_none());
         let returning = locate.is_some();
@@ -605,7 +623,7 @@ impl DesktopView {
                 .and_then(|id| self.repo_tabs.location(id))
                 .map(|b| b.view.clone())
                 .unwrap_or_default();
-            if let (Some(oid), Some(t)) = (locate, target.as_ref()) {
+            if let (Some(SearchLocation { oid, file }), Some(t)) = (locate, target.as_ref()) {
                 let previous = state.clone();
                 let slot = self
                     .repo_tabs
@@ -620,6 +638,7 @@ impl DesktopView {
                 state = ViewState {
                     filter: Some(oid.clone()),
                     selected: Some(oid),
+                    diff_path: file,
                     ..Default::default()
                 };
             }
@@ -642,7 +661,7 @@ impl DesktopView {
             self.stash_sub_tab = state.stash;
             self.task_workspace_active = state.task_active;
             self.sync_after_dispatch(cx);
-            self.restore_tab_ui(state, cx);
+            self.restore_tab_ui(state, returning, cx);
         }
         if let Some(panel) = panel {
             self.show_repo_view(panel, cx);
@@ -657,6 +676,7 @@ impl DesktopView {
         cx.notify();
     }
     fn reset_tab_transients(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.main_tabs.reveal();
         self.set_hovered_hint(None, cx);
         self.commit_diff_expanded = false;
         self.fullscreen_diff = None;
@@ -700,7 +720,7 @@ impl DesktopView {
             .navigate_history(state.filter.clone(), state.selected.clone(), state.limit);
         self.stash_sub_tab = state.stash;
         self.dispatch(Action::ShowPanel(state.panel), cx);
-        self.restore_tab_ui(state, cx);
+        self.restore_tab_ui(state, false, cx);
         // The focused return button disappears with the location banner.
         self.focus.focus(window, cx);
         cx.notify();
@@ -824,7 +844,7 @@ impl DesktopView {
             let bg = linear_gradient(
                 180.,
                 linear_color_stop(rgb(t.panel), 0.),
-                linear_color_stop(rgb(t.active), 1.),
+                linear_color_stop(rgb(t.brand_bg), 1.),
             );
             track = track.child(
                 div()
@@ -1065,6 +1085,7 @@ mod tests {
                 path: "image.png".into(),
                 parent: Some("parent".into()),
                 expanded: true,
+                reveal: false,
             })
         };
         let mut pending = bookmark();

@@ -627,7 +627,16 @@ struct CommitTreeCache {
 
 const MAX_WORKING_UNDO_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
+struct WorkingViewport {
+    worktree: WorktreeTarget,
+    side: DiffSide,
+    path: PathBuf,
+    split: bool,
+    scroll: UniformListScrollHandle,
+}
+
 pub(super) struct DailyUi {
+    before_fullscreen: Option<WorkingViewport>,
     worktree: Option<WorktreeTarget>,
     drafts: BTreeMap<(WorktreeId, u64), Entity<TextField>>,
     recent_messages: Vec<String>,
@@ -700,6 +709,7 @@ impl Default for DailyUi {
             tree_cache: std::cell::RefCell::new(CommitTreeCache::default()),
             files_scroll: UniformListScrollHandle::new(),
             patch_scroll: UniformListScrollHandle::new(),
+            before_fullscreen: None,
             patch: None,
             patch_loader: Default::default(),
             review_loader: Default::default(),
@@ -1124,7 +1134,61 @@ impl DesktopView {
         } else {
             self.daily_ui.last_pruned_snapshot = None;
         }
+        self.restore_working_viewport();
         self.apply_pending_fullscreen_scroll(FullscreenDiffSource::Working);
+    }
+
+    pub(super) fn capture_working_viewport(&mut self) -> Option<usize> {
+        let current = self.daily_ui.patch.as_ref()?;
+        if self.workspace.daily.diff_loading
+            || !same_arc(self.workspace.daily.diff.as_ref(), Some(&current.diff))
+        {
+            return None;
+        }
+        let scroll = std::mem::take(&mut self.daily_ui.patch_scroll);
+        let top = {
+            let state = scroll.0.borrow();
+            let row_h = state
+                .last_item_size
+                .map(|s| f32::from(s.item.height))
+                .unwrap_or_else(githalo::code_style::row_height_px)
+                .max(1.);
+            (-f32::from(state.base_handle.offset().y) / row_h).max(0.) as usize
+        };
+        self.daily_ui.before_fullscreen = Some(WorkingViewport {
+            worktree: current.diff.worktree.clone(),
+            side: current.diff.side,
+            path: current.diff.file.path.clone(),
+            split: self.diff_side_by_side,
+            scroll,
+        });
+        current.patch.change_line_at(top, self.diff_side_by_side)
+    }
+
+    fn restore_working_viewport(&mut self) {
+        let Some(saved) = &self.daily_ui.before_fullscreen else {
+            return;
+        };
+        if self.active_worktree() != Some(&saved.worktree)
+            || !self
+                .workspace
+                .daily
+                .selection
+                .as_ref()
+                .is_some_and(|(side, path)| *side == saved.side && path == &saved.path)
+        {
+            self.daily_ui.before_fullscreen = None;
+            return;
+        }
+        if self.fullscreen_diff.is_none()
+            && !self.workspace.daily.diff_loading
+            && !self.daily_ui.patch_loader.pending()
+            && let Some(saved) = self.daily_ui.before_fullscreen.take()
+            && saved.split == self.diff_side_by_side
+            && !self.workspace.daily.diff_full_context
+        {
+            self.daily_ui.patch_scroll = saved.scroll;
+        }
     }
 
     pub(super) fn scroll_fullscreen_working_diff_to_line(&mut self, target_line: usize) {
@@ -1941,9 +2005,8 @@ impl DesktopView {
         let has_head = head_oid.is_some();
         let head_subject = head_oid.as_deref().filter(|_| amend).and_then(|oid| {
             self.workspace
-                .commits
-                .iter()
-                .find(|c| c.oid == oid)
+                .commit_position(oid)
+                .and_then(|i| self.workspace.commits.get(i))
                 .map(|c| c.subject.clone())
         });
         let stats = state
@@ -3725,12 +3788,21 @@ impl DesktopView {
                     tr!(COMMIT_CHECKING_INDEX_LOCAL_FILES),
                 )
             } else if let Some(error) = &state.error {
-                workspace_empty(Icon::File, tr!(COMMIT_FAILED_LOAD_CHANGES), error.clone())
+                workspace_empty(Icon::File, tr!(COMMIT_FAILED_LOAD_CHANGES), error.clone()).child(
+                    text_button("commit-retry", tr!(COMMON_RETRY), true).on_click(
+                        cx.listener(|v, _, _, cx| v.dispatch_daily(DailyAction::ReloadChanges, cx)),
+                    ),
+                )
             } else {
                 workspace_empty(
                     Icon::File,
                     tr!(COMMIT_NO_CHANGES_PREVIEW),
                     tr!(COMMIT_EDIT_PROJECT_FILE_REVIEW_STAGE_ITS_CHANGES_HERE),
+                )
+                .child(
+                    text_button("commit-show-log", tr!(LOG_HISTORY), false).on_click(
+                        cx.listener(|v, _, _, cx| v.show_repo_view(Panel::Repositories, cx)),
+                    ),
                 )
             };
         };
@@ -3863,35 +3935,57 @@ impl DesktopView {
             .min_h_0()
             .min_w_0()
             .child(
-                workspace_header(
-                    tr!(COMMIT_WORKING_TREE_DIFF),
-                    format!("{}  ·  {path_display}", side_label(side)),
-                )
-                .when(!picture, |d| {
-                    d.child(
-                        self.working_view_controls(
-                            width < px(640. * self.ui_scale as f32 / 100.),
-                            cx,
-                        ),
+                div()
+                    .flex()
+                    .items_center()
+                    .min_w_0()
+                    .gap(px(8.))
+                    .px(px(12.))
+                    .h(rems(2.55))
+                    .flex_shrink_0()
+                    .bg(rgb(theme().card))
+                    .border_b_1()
+                    .border_color(rgb(theme().border))
+                    .child(pill(
+                        side_label(side),
+                        theme().accent_bg,
+                        theme().accent_border,
+                        theme().link,
+                    ))
+                    .child(
+                        elide(path_display.clone())
+                            .id("working-file-name")
+                            .min_w_0()
+                            .flex_1()
+                            .text_ellipsis_middle()
+                            .font_weight(FontWeight::MEDIUM)
+                            .tooltip(tooltip(path_display)),
                     )
-                })
-                .child(
-                    icon_button(
-                        "fullscreen-working-diff",
-                        Icon::Maximize,
-                        tr!(COMMON_FULLSCREEN_FULL_FILE_DIFF),
-                    )
-                    .size(px(24.))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.enter_fullscreen_diff(
-                            FullscreenDiffSource::Working,
-                            !picture || view.workspace.daily.diff_full_context,
-                            None,
-                            window,
+                    .when(!picture, |d| {
+                        d.child(self.working_view_controls(
+                            width < px(770. * self.ui_scale as f32 / 100.),
                             cx,
-                        );
-                    })),
-                ),
+                        ))
+                    })
+                    .child(
+                        icon_button(
+                            "fullscreen-working-diff",
+                            Icon::Maximize,
+                            tr!(COMMON_FULLSCREEN_FULL_FILE_DIFF),
+                        )
+                        .size(px(24.))
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                view.enter_fullscreen_diff(
+                                    FullscreenDiffSource::Working,
+                                    !picture || view.workspace.daily.diff_full_context,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            },
+                        )),
+                    ),
             )
             .child(toolbar)
             .when(show_ws_banner, |panel| {

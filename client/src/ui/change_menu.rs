@@ -1170,6 +1170,7 @@ impl DesktopView {
     // -------------------------------------------------------------------------
 
     pub(super) fn deactivate_other_main_panes(&mut self, cx: &mut Context<Self>) {
+        self.main_tabs.reveal();
         self.commit_diff_expanded = false;
         if self.workspace.active_project_file.is_some() {
             self.dispatch(Action::ActivateProjectFile(None), cx);
@@ -2242,19 +2243,23 @@ impl DesktopView {
     // Rendering custom main tabs in the workspace tab bar & content pane
     // -------------------------------------------------------------------------
 
-    pub(super) fn render_custom_main_tab_strip(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    pub(super) fn render_custom_main_tab_strip(
+        &self,
+        active: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         self.custom_tabs
             .tabs
             .iter()
             .map(|tab| {
-                let is_active = self.custom_tabs.active_id == Some(tab.id);
+                let is_active = active && self.custom_tabs.active_id == Some(tab.id);
                 let tab_id = tab.id;
                 let close_id = tab.id;
                 let leading = match &tab.kind {
                     CustomMainTabKind::Diff { path, .. } => file_type_icon(path),
                     CustomMainTabKind::RepoVersion { path, .. } => file_type_icon(path),
                 };
-                div()
+                let element = div()
                     .id(("custom-main-tab", tab_id as usize))
                     .role(Role::Tab)
                     .aria_label(tab.tooltip.clone())
@@ -2289,6 +2294,7 @@ impl DesktopView {
                     .child(leading)
                     .child(
                         elide(tab.title.clone())
+                            .text_ellipsis_middle()
                             .max_w(px(190.))
                             .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
                             .text_color(rgb(if is_active {
@@ -2322,7 +2328,11 @@ impl DesktopView {
                         view.custom_tabs.active_id = Some(tab_id);
                         cx.notify();
                     }))
-                    .into_any_element()
+                    .into_any_element();
+                self.main_tabs.tab(
+                    is_active.then_some(super::history::Tab::Custom(tab_id)),
+                    element,
+                )
             })
             .collect()
     }

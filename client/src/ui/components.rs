@@ -23,7 +23,6 @@ pub(super) struct ThemePalette {
     pub muted: u32,
     pub subtle: u32,
     pub ignored_fg: u32,
-    pub ignored_bg: u32,
 
     // 悬停与选中态
     pub hover: u32,
@@ -144,87 +143,86 @@ pub(super) struct ThemePalette {
 
 // ===== GitHalo v2 深色设计令牌（克制冷石板暗色层级 + 品牌青绿强调色） =====
 pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
-    chrome: 0x131417,
-    rail_bg: 0x15161a,
-    sidebar_bg: 0x17181c,
-    panel: 0x1b1c20,
-    card: 0x22242a,
-    popup: 0x25272e,
-    border: 0x2a2c34,
-    border_strong: 0x363944,
+    chrome: 0x11161c,
+    rail_bg: 0x131920,
+    sidebar_bg: 0x141a20,
+    panel: 0x191f26,
+    card: 0x1e2630,
+    popup: 0x1b222a,
+    border: 0x2b3641,
+    border_strong: 0x3b4754,
 
-    text: 0xe7e9ed,
-    muted: 0xa4aab6,
-    subtle: 0x868d9b,
+    text: 0xe7ecf3,
+    muted: 0xacb8c6,
+    subtle: 0x95a3b3,
     ignored_fg: 0xb2c2db,
-    ignored_bg: 0x292f3c,
 
-    hover: 0x23262e,
-    select_soft: 0x262932,
-    active: 0x1c2f2e,
-    active_border: 0x34665d,
+    hover: 0x242e38,
+    select_soft: 0x232c35,
+    active: 0x183b38,
+    active_border: 0x39786c,
 
-    brand: 0x5ed6be,
-    brand_text: 0x82ead5,
-    brand_bg: 0x172e2b,
-    brand_border: 0x2d5e56,
+    brand: 0x44d3b2,
+    brand_text: 0x65ddc2,
+    brand_bg: 0x18302e,
+    brand_border: 0x32584e,
 
-    primary_bg: 0x1e6b5e,
-    primary_hover: 0x258070,
-    primary_border: 0x3ba18f,
-    primary_text: 0xeefffc,
+    primary_bg: 0x5ad8bb,
+    primary_hover: 0x74e3ca,
+    primary_border: 0x60d6bd,
+    primary_text: 0x0d2925,
 
-    link: 0x8fb4ff,
-    accent_bg: 0x1b273b,
+    link: 0x8dbdff,
+    accent_bg: 0x203551,
     accent_border: 0x324b73,
 
-    success: 0x7ccf8e,
-    success_bg: 0x192e21,
+    success: 0x6ddda6,
+    success_bg: 0x153b31,
     success_border: 0x2f5c3f,
 
-    remote_bg: 0x252038,
+    remote_bg: 0x302946,
     remote_border: 0x483b6e,
-    remote_text: 0xc49bff,
+    remote_text: 0xbaa8ff,
 
-    warning: 0xe8b968,
-    warn_bg: 0x302617,
+    warning: 0xf8c06a,
+    warn_bg: 0x433523,
     warn_border: 0x644d26,
 
-    error: 0xf08f94,
+    error: 0xffa2a9,
     danger_bg: 0x341d22,
     danger_border: 0x6e363f,
     danger_hover: 0x4a272e,
 
-    backdrop_rgba: 0x00000066,
-    shadow_rgba: 0x00000080,
+    backdrop_rgba: 0x03091486,
+    shadow_rgba: 0x00000070,
 
-    diff_hunk_bg: 0x1e222b,
-    diff_gutter_bg: 0x1b1c20,
-    diff_modified_bg: 0x1c2c44,
+    diff_hunk_bg: 0x1c252e,
+    diff_gutter_bg: 0x171e25,
+    diff_modified_bg: 0x203551,
     diff_modified_word_bg: 0x2c4d7d,
     diff_modified_border: 0x3b67a6,
     diff_modified_gutter_bg: 0x223654,
-    diff_removed_bg: 0x342226,
+    diff_removed_bg: 0x45272f,
     diff_removed_fg: 0xf0aca9,
     diff_removed_word_bg: 0x5c2c34,
     diff_removed_border: 0x82424d,
     diff_removed_gutter_bg: 0x3e272c,
-    diff_added_bg: 0x1c3124,
+    diff_added_bg: 0x153b31,
     diff_added_fg: 0xabd5a5,
     diff_added_word_bg: 0x28563a,
     diff_added_border: 0x3a7a52,
     diff_added_gutter_bg: 0x213b2b,
-    diff_empty_bg: 0x1b1c20,
+    diff_empty_bg: 0x191f26,
     diff_ruler_modified: 0x5696f5,
     diff_ruler_added: 0x56c278,
     diff_ruler_removed: 0xe06c75,
 
-    editor_chrome_bg: 0x1b1d22,
-    editor_gutter_bg: 0x1b1d21,
-    editor_gutter_border: 0x262930,
-    editor_line_num: 0x767d8c,
-    editor_current_line_bg: 0x20232b,
-    editor_selection_bg: 0x1c2f2e,
+    editor_chrome_bg: 0x171e25,
+    editor_gutter_bg: 0x171e25,
+    editor_gutter_border: 0x2b3641,
+    editor_line_num: 0x95a3b3,
+    editor_current_line_bg: 0x202e41,
+    editor_selection_bg: 0x214843,
     editor_bookmark_color: 0xe5b473,
     editor_bookmark_gutter_bg: 0x2c261c,
     editor_match_bg: 0x5d4418,
@@ -250,9 +248,9 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
         0xd98cb8, // 玫瑰
     ],
     avatar_palette: [
-        0x8ed6c6, 0x9abaff, 0xc9abff, 0xedc87e, 0x98dba6, 0xf2ab9b, 0x8cd0eb, 0xe0a5c8,
+        0x214842, 0x253c5c, 0x41355d, 0x524126, 0x254331, 0x573438, 0x1e4257, 0x4e3247,
     ],
-    avatar_fg: 0x0f1316,
+    avatar_fg: 0xe4edf6,
 
     untracked_fg: 0xe28d6a,
     check_checked_bg: 0x1c2f2e,
@@ -279,72 +277,71 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
 
 // ===== GitHalo v2 浅色设计令牌（冷白石板五级表面 + 沉稳翡翠青绿强调色） =====
 pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
-    chrome: 0xeaeef3,
-    rail_bg: 0xedf1f6,
-    sidebar_bg: 0xf3f6fa,
+    chrome: 0xeaf0f6,
+    rail_bg: 0xedf2f7,
+    sidebar_bg: 0xf2f6fa,
     panel: 0xffffff,
     card: 0xf8fafc,
     popup: 0xffffff,
-    border: 0xdce2ec,
-    border_strong: 0xc5cedd,
+    border: 0xdce3eb,
+    border_strong: 0xc8d3df,
 
-    text: 0x171c26,
-    muted: 0x4b5668,
-    subtle: 0x5c677a,
+    text: 0x192534,
+    muted: 0x526174,
+    subtle: 0x5f6e80,
     ignored_fg: 0x4e6382,
-    ignored_bg: 0xecf1f8,
 
-    hover: 0xe5eaf2,
-    select_soft: 0xffffff,
-    active: 0xe0f5f0,
-    active_border: 0x86d3c2,
+    hover: 0xe9eff5,
+    select_soft: 0xebf0f5,
+    active: 0xddf4ed,
+    active_border: 0x86cfbc,
 
-    brand: 0x0d9480,
-    brand_text: 0x0a7262,
-    brand_bg: 0xe0f5f0,
+    brand: 0x008976,
+    brand_text: 0x007564,
+    brand_bg: 0xe7f4f1,
     brand_border: 0x90d9cb,
 
-    primary_bg: 0x0e8674,
-    primary_hover: 0x0b7061,
-    primary_border: 0x096254,
+    primary_bg: 0x007965,
+    primary_hover: 0x006853,
+    primary_border: 0x006957,
     primary_text: 0xffffff,
 
-    link: 0x1d63d8,
-    accent_bg: 0xe8f0fe,
+    link: 0x1a61c6,
+    accent_bg: 0xe6f0ff,
     accent_border: 0xb4cdf9,
 
-    success: 0x15803d,
-    success_bg: 0xe6f7ec,
+    success: 0x14794d,
+    success_bg: 0xdff5e7,
     success_border: 0x9bdab2,
 
-    remote_bg: 0xf1ebfe,
+    remote_bg: 0xeeeaff,
     remote_border: 0xc9b5fa,
-    remote_text: 0x6b3dd6,
+    remote_text: 0x694cc7,
 
-    warning: 0xa66208,
-    warn_bg: 0xfef5e4,
+    warning: 0x985707,
+    warn_bg: 0xfff1d7,
     warn_border: 0xedc680,
 
-    error: 0xc92a38,
+    error: 0xb52f40,
     danger_bg: 0xfdebec,
     danger_border: 0xf1adb3,
     danger_hover: 0xfad4d8,
 
-    backdrop_rgba: 0x0f172a33,
-    shadow_rgba: 0x0f172a26,
+    backdrop_rgba: 0x23304450,
+    shadow_rgba: 0x0f1e3338,
 
     diff_hunk_bg: 0xf4f6fa,
-    diff_gutter_bg: 0xffffff,
-    diff_modified_bg: 0xd6e6fa,
+    diff_gutter_bg: 0xf8fafc,
+    diff_modified_bg: 0xe6f0ff,
     diff_modified_word_bg: 0xa7caf7,
     diff_modified_border: 0x8bb8f0,
     diff_modified_gutter_bg: 0xc2daf7,
-    diff_removed_bg: 0xf9e6e8,
+    diff_removed_bg: 0xffebed,
     diff_removed_fg: 0x82071e,
     diff_removed_word_bg: 0xf3c2c8,
     diff_removed_border: 0xdf9ea8,
     diff_removed_gutter_bg: 0xf3d4d8,
-    diff_added_bg: 0xd9f4de,
+    diff_added_bg: 0xdff5e7,
     diff_added_fg: 0x116329,
     diff_added_word_bg: 0xa4e6b2,
     diff_added_border: 0x7fd092,
@@ -354,7 +351,7 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     diff_ruler_added: 0x5bc979,
     diff_ruler_removed: 0xe27783,
 
-    editor_chrome_bg: 0xf5f7fa,
+    editor_chrome_bg: 0xf8fafc,
     editor_gutter_bg: 0xf8f9fb,
     editor_gutter_border: 0xe6eaf1,
     editor_line_num: 0x6b778a,
@@ -385,9 +382,9 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
         0xc026d3, // 绛紫红
     ],
     avatar_palette: [
-        0x0f9884, 0x346fd9, 0x764cd6, 0xc77714, 0x218c4f, 0xd45242, 0x1688b5, 0xbe4484,
+        0xccefe5, 0xdbe9ff, 0xe6dfff, 0xfce9c5, 0xd3f1df, 0xfadfdc, 0xd1ecfa, 0xf7ddeb,
     ],
-    avatar_fg: 0xffffff,
+    avatar_fg: 0x28384f,
 
     untracked_fg: 0xc25824,
     check_checked_bg: 0x0f8a77,
@@ -1028,7 +1025,7 @@ pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> 
         .role(Role::Button)
         .aria_label(label.to_owned())
         .tab_index(0)
-        .focus_visible(move |s| s.bg(rgb(t.hover)).border_color(rgb(t.active_border)))
+        .focus_visible(move |s| s.bg(rgb(t.active)).border_1().border_color(rgb(t.brand)))
         .tooltip(tooltip(label.to_owned()))
         .size(rems(1.6875))
         .flex()
@@ -1136,7 +1133,7 @@ fn action_button(
         .id(id)
         .role(Role::Button)
         .aria_label(text.clone())
-        .h(rems(if has_icon { 1.625 } else { 1.6875 }))
+        .h(rems(if has_icon { 1.6875 } else { 1.75 }))
         .px(px(if has_icon { 9. } else { 10. }))
         .gap(px(5.))
         .flex()
@@ -1317,8 +1314,8 @@ pub(super) fn workspace_header_with_badge(
     badge: Option<Div>,
 ) -> Div {
     let title = elide(title)
-        .text_size(rems(1.20))
-        .line_height(rems(1.55))
+        .text_size(rems(1.02))
+        .line_height(rems(1.34))
         .font_weight(FontWeight::SEMIBOLD);
     let title = match badge {
         Some(badge) => div()
@@ -1404,12 +1401,13 @@ pub(super) fn empty(text: impl Into<SharedString>) -> Div {
         .flex()
         .flex_1()
         .min_h_0()
+        .min_w_0()
         .items_center()
         .justify_center()
         .p(px(16.))
         .text_center()
         .text_color(rgb(theme().subtle))
-        .child(text.into())
+        .child(div().min_w_0().max_w_full().child(text.into()))
 }
 
 struct Tooltip(SharedString);
@@ -1433,7 +1431,12 @@ impl Render for Tooltip {
 }
 
 pub(super) fn tooltip(content: String) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
-    let content: SharedString = content.into();
+    shared_tooltip(content.into())
+}
+
+pub(super) fn shared_tooltip(
+    content: SharedString,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
     move |_, cx| cx.new(|_| Tooltip(content.clone())).into()
 }
 

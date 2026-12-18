@@ -243,6 +243,7 @@ impl Workspace {
         self.parent_changes = Arc::default();
         self.selected_file_parent = None;
         self.history_loading = false;
+        self.history_failed = false;
         self.changes_loading = false;
         self.expanded_dirs.clear();
         self.tree_read.cancel();
@@ -393,6 +394,7 @@ impl Workspace {
         self.history_request = tag;
         self.latest_history_request.store(tag, Ordering::Relaxed);
         self.history_loading = true;
+        self.history_failed = false;
         let latest = self.latest_history_request.clone();
         let previous = self.commits.clone();
         self.runtime.detail.read_latest(latest, tag, move || {
@@ -428,6 +430,7 @@ impl Workspace {
                 }
             }
         }
+        self.history_failed = result.is_err();
         let page = result.unwrap_or_else(|e| {
             self.message = Some(tr_format!(WorkspaceDetailsFailedReadCommitHistory, e));
             Page::new(Vec::new())
@@ -440,8 +443,12 @@ impl Workspace {
                 && page.commits.first().is_some_and(|commit| commit.oid != tip)
         });
         self.browse.invalidate_refs(&target);
-        self.browse
-            .store_page(target.clone(), self.branch_filter.clone(), &page);
+        // A failed read is not evidence of an empty branch. Do not replace
+        // a known-good bookmark with a synthetic empty page.
+        if !self.history_failed {
+            self.browse
+                .store_page(target.clone(), self.branch_filter.clone(), &page);
+        }
         self.commits = page.commits;
         self.commit_index = page.index;
         if let Some(oid) = self.browse.wanted.take()
@@ -1690,6 +1697,30 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_retry_distinguishes_failure_from_empty_and_ignores_stale_results() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        ws.repos.push(RepoRow::new(WorktreeTarget {
+            id,
+            root: temp.path().to_owned(),
+            path_revision: 1,
+        }));
+        ws.selected = Some(id);
+        ws.apply_history(Err("offline".into()));
+        assert!(ws.history_failed);
+        let previous = ws.history_request;
+        ws.dispatch(Action::RetryHistory);
+        assert!(ws.history_loading && !ws.history_failed);
+        let round = ws.history_request;
+        ws.dispatch(Action::RetryHistory);
+        assert_eq!(ws.history_request, round);
+        assert!(!ws.apply_to_view(Update(Event::History(previous, Err("late".into())))));
+        ws.apply_history(Ok(Page::new(vec![])));
+        assert!(!ws.history_failed && !ws.history_loading && ws.commits.is_empty());
+    }
 
     #[test]
     fn selecting_a_different_commit_cancels_a_late_file_location() {

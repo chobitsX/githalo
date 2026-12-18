@@ -36,6 +36,11 @@ pub(super) enum ReviewDialog {
     },
 }
 
+fn upstream_label(branch: &LocalBranch) -> Option<String> {
+    let up = branch.upstream.as_ref()?.to_string_lossy();
+    Some(up.strip_prefix("refs/remotes/").unwrap_or(&up).to_owned())
+}
+
 fn branch_matches_preview(expected: Option<&OsStr>, preview: &RemotePreview) -> bool {
     match expected {
         Some(reference) => preview.branch_ref() == reference,
@@ -44,6 +49,16 @@ fn branch_matches_preview(expected: Option<&OsStr>, preview: &RemotePreview) -> 
 }
 
 impl ReviewDialog {
+    fn blocked_fast_forward(&self, review: &DailyReview) -> bool {
+        matches!(
+            self,
+            Self::Pull {
+                strategy: PullStrategy::FastForwardOnly,
+                ..
+            }
+        ) && matches!(&review.kind, ReviewKind::Remote(preview) if preview.is_current_branch() && preview.is_known_diverged())
+    }
+
     fn title(&self) -> &'static str {
         match self {
             Self::Commit { push_after: true } => tr!(REVIEW_CONFIRM_COMMIT_PUSH),
@@ -343,13 +358,8 @@ impl DesktopView {
             let up_snap = snapshot.clone();
             let up_ref = reference.clone();
             let up_name = current_name.clone();
-            let branch_meta = snapshot.branches().iter().find(|b| b.reference == up_ref);
-            let current_upstream = branch_meta.and_then(|b| b.upstream.as_ref()).map(|u| {
-                let text = u.to_string_lossy();
-                text.strip_prefix("refs/remotes/")
-                    .unwrap_or(&text)
-                    .to_owned()
-            });
+            let branch_meta = snapshot.local_branch(&up_ref);
+            let current_upstream = branch_meta.and_then(upstream_label);
             let ahead = branch_meta.map_or(0, |b| b.ahead);
             let behind = branch_meta.map_or(0, |b| b.behind);
             let upstream_gone = branch_meta.is_some_and(|b| b.upstream_gone);
@@ -1006,7 +1016,7 @@ impl DesktopView {
         else {
             return;
         };
-        if self.daily_ui.review_loader.pending() {
+        if self.daily_ui.review_loader.pending() || kind.blocked_fast_forward(review_ref) {
             return;
         }
         let review_id = review_ref.id;
@@ -1067,6 +1077,42 @@ impl DesktopView {
         self.dismiss_overlay_after_submit(window, cx);
     }
 
+    // Follow the target bound to the failed preview, including a non-HEAD
+    // branch. Opening the existing form never submits it.
+    fn inspect_review_branch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::GitReview { kind, target })) = &self.overlay else {
+            return;
+        };
+        let Some(snapshot) = self
+            .active_branch_snapshot()
+            .filter(|s| s.worktree() == target)
+        else {
+            return;
+        };
+        if self.active_worktree() != Some(target)
+            || self.workspace.daily.preparing
+            || self.workspace.daily.error.is_none()
+        {
+            return;
+        }
+        let requested = match kind {
+            ReviewDialog::Pull { branch_ref, .. } | ReviewDialog::Push { branch_ref, .. } => {
+                branch_ref.as_deref().or(snapshot.branch_ref())
+            }
+            _ => None,
+        };
+        let Some(branch) = requested.and_then(|r| snapshot.local_branch(r)) else {
+            self.notice =
+                Some(tr!(REVIEW_SELECTED_REPOSITORY_CHANGED_REOPEN_BRANCH_MENU).to_owned());
+            cx.notify();
+            return;
+        };
+        let reference = branch.reference.clone();
+        let name = branch.name.to_string_lossy().into_owned();
+        let upstream = upstream_label(branch);
+        self.open_set_upstream_dialog(snapshot, reference, name, upstream, w, cx);
+    }
+
     pub(super) fn git_review_dialog(
         &self,
         kind: &ReviewDialog,
@@ -1080,8 +1126,9 @@ impl DesktopView {
             .review
             .as_ref()
             .filter(|review| current && kind.matches(target, review));
-        let ready =
-            review.is_some() && self.daily_can_write() && !self.daily_ui.review_loader.pending();
+        let ready = review.is_some_and(|r| !kind.blocked_fast_forward(r))
+            && self.daily_can_write()
+            && !self.daily_ui.review_loader.pending();
         let path = githalo::platform::display_path(&target.root)
             .display()
             .to_string();
@@ -1209,7 +1256,41 @@ impl DesktopView {
                         theme().subtle,
                     )
                 };
-                div().text_color(rgb(color)).child(message.to_owned())
+                let can_inspect = current
+                    && !daily.preparing
+                    && daily.error.is_some()
+                    && matches!(kind, ReviewDialog::Push { .. } | ReviewDialog::Pull { .. })
+                    && self
+                        .active_branch_snapshot()
+                        .is_some_and(|s| s.worktree() == target);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .items_start()
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(7.))
+                            .p(px(12.))
+                            .bg(rgb(if current && daily.preparing {
+                                theme().card
+                            } else {
+                                theme().danger_bg
+                            }))
+                            .text_color(rgb(color))
+                            .child(message.to_owned()),
+                    )
+                    .when(can_inspect, |d| {
+                        d.child(
+                            text_button(
+                                "review-branch-settings",
+                                tr!(REVIEW_BRANCH_SETTINGS),
+                                false,
+                            )
+                            .on_click(cx.listener(|v, _, w, cx| v.inspect_review_branch(w, cx))),
+                        )
+                    })
             }
         };
         let is_force_push = matches!(
@@ -1230,11 +1311,10 @@ impl DesktopView {
                     .active_branch_snapshot()
                     .filter(|snap| snap.worktree() == target)
                     .is_some_and(|snap| {
-                        snap.branches().iter().any(|b| {
-                            b.reference.as_os_str() == target_ref
-                                && b.worktree_path
-                                    .as_ref()
-                                    .is_none_or(|wp| wp == &snap.worktree().root)
+                        snap.local_branch(target_ref).is_some_and(|b| {
+                            b.worktree_path
+                                .as_ref()
+                                .is_none_or(|wp| wp == &snap.worktree().root)
                         })
                     });
                 can_switch.then(|| target_ref.to_os_string())
@@ -1383,15 +1463,23 @@ impl DesktopView {
                 review_detail(tr!(COMMON_REMOTE_URL), url.to_string_lossy().into_owned())
             }));
 
-        let endpoint = |label: &'static str, name: &str| {
+        let endpoint = |label: &'static str, name: &str, destination: bool| {
             div()
                 .min_w_0()
                 .flex_1()
                 .rounded(px(6.))
                 .p(px(10.))
-                .bg(rgb(theme().sidebar_bg))
+                .bg(rgb(if destination {
+                    theme().brand_bg
+                } else {
+                    theme().sidebar_bg
+                }))
                 .border_1()
-                .border_color(rgb(theme().border))
+                .border_color(rgb(if destination {
+                    theme().brand_border
+                } else {
+                    theme().border
+                }))
                 .flex()
                 .flex_col()
                 .gap(px(4.))
@@ -1412,8 +1500,8 @@ impl DesktopView {
         } else {
             tr!(REVIEW_LOCAL_BRANCH_NON_CURRENT)
         };
-        let local = endpoint(local_label, &local_name);
-        let dest = endpoint(tr!(COMMON_REMOTE_BRANCH), &remote_name);
+        let local = endpoint(local_label, &local_name, pull);
+        let dest = endpoint(tr!(COMMON_REMOTE_BRANCH), &remote_name, !pull);
         let (from, to) = if pull { (dest, local) } else { (local, dest) };
         let quick_switcher = (!matches!(dialog_kind, ReviewDialog::Push { up_to: Some(_), .. }))
             .then(|| self.remote_branch_quick_switcher(preview, cx))
@@ -1526,6 +1614,21 @@ impl DesktopView {
                     body = body.child(banner);
                 } else {
                     let current = *strategy;
+                    if preview.is_known_diverged() {
+                        body = body.child(
+                            div()
+                                .rounded(px(7.))
+                                .px(px(12.))
+                                .py(px(9.))
+                                .bg(rgb(theme().warn_bg))
+                                .text_color(rgb(theme().warning))
+                                .child(if current == PullStrategy::FastForwardOnly {
+                                    tr!(REVIEW_FF_DIVERGED)
+                                } else {
+                                    tr!(REVIEW_DIVERGED)
+                                }),
+                        );
+                    }
                     let strategies = [
                         PullStrategy::FastForwardOnly,
                         PullStrategy::Merge,
@@ -1559,17 +1662,17 @@ impl DesktopView {
                                         .rounded(px(5.))
                                         .border_1()
                                         .border_color(rgb(if selected {
-                                            theme().accent_border
+                                            theme().active_border
                                         } else {
                                             theme().border
                                         }))
                                         .bg(rgb(if selected {
-                                            theme().accent_bg
+                                            theme().active
                                         } else {
                                             theme().card
                                         }))
                                         .text_color(rgb(if selected {
-                                            theme().link
+                                            theme().brand_text
                                         } else {
                                             theme().text
                                         }))
@@ -1581,7 +1684,7 @@ impl DesktopView {
                                         })
                                         .hover(|s| {
                                             s.bg(rgb(if selected {
-                                                theme().accent_bg
+                                                theme().active
                                             } else {
                                                 theme().hover
                                             }))
@@ -1728,54 +1831,11 @@ impl DesktopView {
             .as_deref()
             .and_then(|k| k.strip_prefix("ref:"));
         let filtered_ref = self.workspace.branch_filter.as_deref();
-        let root = &snapshot.worktree().root;
-
-        let mut candidates: Vec<&LocalBranch> = snapshot
-            .branches()
-            .iter()
-            .filter(|branch| {
-                let is_active_preview = branch.reference.as_os_str() == active_preview_ref;
-                if is_active_preview {
-                    return true;
-                }
-                if is_pull {
-                    let is_head = current_head == Some(branch.reference.as_os_str());
-                    let occupied_elsewhere = branch
-                        .worktree_path
-                        .as_ref()
-                        .is_some_and(|path| path != root);
-                    branch.upstream.is_some()
-                        && !branch.upstream_gone
-                        && (is_head || !occupied_elsewhere)
-                } else {
-                    true
-                }
-            })
-            .collect();
+        let candidates =
+            snapshot.quick_branches(is_pull, active_preview_ref, selected_tree_ref, filtered_ref);
         if candidates.len() < 2 {
             return None;
         }
-        candidates.sort_by_key(|branch| {
-            let r = branch.reference.as_os_str();
-            let is_head = current_head == Some(r);
-            let is_preview = r == active_preview_ref;
-            let ref_lossy = branch.reference.to_string_lossy();
-            let is_context = selected_tree_ref == Some(ref_lossy.as_ref())
-                || filtered_ref == Some(ref_lossy.as_ref());
-            let metric = if is_pull { branch.behind } else { branch.ahead };
-            (
-                !is_head,
-                !is_preview,
-                !is_context,
-                std::cmp::Reverse(metric),
-                branch.name.clone(),
-            )
-        });
-        candidates.truncate(4);
-        if candidates.len() < 2 {
-            return None;
-        }
-
         Some(
             div()
                 .flex()

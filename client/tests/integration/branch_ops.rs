@@ -184,6 +184,36 @@ fn branches_list_real_refs_and_keep_linked_worktrees_separate() {
 }
 
 #[test]
+fn quick_branches_preserve_the_preview_context_and_rank_only_eligible_refs() {
+    let f = Fixture::new();
+    for name in ["alpha", "beta", "bravo", "delta", "eta", "fix-a", "zeta"] {
+        f.command(&["branch", name]);
+    }
+    let snapshot = read_branches(&f.target()).unwrap();
+    let preview = OsStr::new("refs/heads/zeta");
+    assert_eq!(snapshot.local_branch(preview).unwrap().name, "zeta");
+    assert!(
+        snapshot
+            .local_branch(OsStr::new("refs/remotes/origin/zeta"))
+            .is_none()
+    );
+    let names = |pull| {
+        snapshot
+            .quick_branches(
+                pull,
+                preview,
+                Some("refs/heads/fix-a"),
+                Some("refs/heads/zeta"),
+            )
+            .into_iter()
+            .map(|b| b.name.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(false), ["base", "zeta", "fix-a", "alpha"]);
+    assert_eq!(names(true), ["base", "zeta"]);
+}
+
+#[test]
 fn switching_and_fast_forward_leave_colliding_changes_intact() {
     let fixture = Fixture::new();
     fixture.command(&["fetch", "--quiet", "origin", "refs/heads/upstream"]);
@@ -314,6 +344,7 @@ fn pull_handles_local_upstreams_and_reports_divergence() {
     fixture.command(&["config", "branch.base.remote", "."]);
     fixture.command(&["config", "branch.base.merge", "refs/heads/local-source"]);
     let preview = preview_pull(&fixture.target()).unwrap();
+    assert!(!preview.is_known_diverged());
     assert_eq!(
         run_remote(&preview),
         Ok(RemoteOutcome::Pulled {
@@ -346,6 +377,10 @@ fn pull_handles_local_upstreams_and_reports_divergence() {
             oid: UPSTREAM.into(),
         }),
     );
+    // The failed fast-forward fetched the tracking ref. A subsequent UI
+    // preview can now explain the divergence before another network operation.
+    let refreshed = preview_pull(&fixture.target()).unwrap();
+    assert!(refreshed.is_current_branch() && refreshed.is_known_diverged());
     assert_eq!(ref_value(&fixture.repo, "refs/heads/base"), LOCAL);
     assert_eq!(
         ref_value(&fixture.repo, "refs/remotes/origin/upstream"),

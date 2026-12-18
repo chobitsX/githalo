@@ -1,5 +1,7 @@
 mod group_status;
 mod order;
+mod panel_highlight;
+pub(super) use panel_highlight::PanelHighlight;
 
 use order::{Edge, apply_group_repo_order, ordered_groups, sort_nested_children};
 
@@ -1106,116 +1108,137 @@ impl DesktopView {
                        badge_style: TabBadgeStyle,
                        tip: Option<String>| {
             let active = target == panel;
-            div()
-                .id(id)
-                .role(Role::Tab)
-                .aria_label(label)
-                .aria_selected(active)
-                .tab_index(0)
-                .when(tight, |t| t.min_w_0().flex_shrink(1.))
-                .when(!tight, |t| t.flex_shrink_0())
-                .h(rems(1.5))
-                .px(rems(if tight { 0.28 } else { 0.48 }))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(TAB_BADGE_GAP))
-                .bg(rgb(if active {
-                    theme().brand_bg
-                } else {
-                    theme().panel
-                }))
-                .text_color(rgb(if active { theme().text } else { theme().muted }))
-                .when(active, |t| t.font_weight(FontWeight::MEDIUM))
-                .hover(move |s| {
-                    s.bg(rgb(if active {
-                        theme().select_soft
+            // Center a label without a count in exactly the same slot it will
+            // occupy after the background indicator arrives.
+            let counted = matches!(target, Panel::Commit | Panel::Worktrees | Panel::Stash);
+            let padding = if tight { 0.32 } else { 0.58 };
+            let extra = if counted && badge_count == 0 {
+                (layout.badge_slot_width() * scale + TAB_BADGE_GAP) * 0.5
+            } else {
+                0.
+            };
+            (
+                target,
+                div()
+                    .id(id)
+                    .role(Role::Tab)
+                    .aria_label(label)
+                    .aria_selected(active)
+                    .tab_index(0)
+                    .when(tight, |t| t.min_w_0().flex_shrink(1.))
+                    .when(!tight, |t| t.flex_shrink_0())
+                    .h(rems(2.45))
+                    .px(px(padding * 16. * scale + extra))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(TAB_BADGE_GAP))
+                    .text_color(rgb(if active {
+                        theme().brand_text
                     } else {
-                        theme().hover
+                        theme().muted
                     }))
-                    .text_color(rgb(theme().text))
-                })
-                .focus_visible(|s| s.border_1().border_color(rgb(theme().brand)))
-                .when_some(tip, |tab, text| {
-                    let tip_text = text.clone();
-                    tab.tooltip(tooltip(tip_text)).on_hover(cx.listener(
-                        move |view, hovered: &bool, _, cx| {
-                            view.set_hovered_hint(hovered.then(|| text.clone()), cx);
-                        },
-                    ))
-                })
-                .when(active, |b| {
-                    b.border_1()
-                        .border_color(rgb(theme().brand_border))
-                        .text_color(rgb(theme().brand_text))
-                })
-                .when(!tight && target == Panel::ProjectFiles, |b| {
-                    b.child(icon(Icon::Folder, theme().muted))
-                })
-                .when(!tight && target == Panel::Repositories, |b| {
-                    b.child(icon(
-                        Icon::HistoryClock,
-                        if active { theme().brand } else { theme().muted },
-                    ))
-                })
-                .child(elide(label))
-                .when(
-                    !matches!(target, Panel::Repositories | Panel::ProjectFiles),
-                    |b| b.child(tab_badge(badge_count, active, layout, scale, badge_style)),
-                )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.show_repo_view(target, cx);
-                }))
+                    .font_weight(FontWeight::MEDIUM)
+                    .hover(move |s| {
+                        s.text_color(rgb(if active {
+                            theme().brand_text
+                        } else {
+                            theme().text
+                        }))
+                    })
+                    .focus_visible(|s| s.text_color(rgb(theme().brand_text)).underline())
+                    .when_some(tip, |tab, text| {
+                        let tip_text = text.clone();
+                        tab.tooltip(tooltip(tip_text)).on_hover(cx.listener(
+                            move |view, hovered: &bool, _, cx| {
+                                view.set_hovered_hint(hovered.then(|| text.clone()), cx);
+                            },
+                        ))
+                    })
+                    .when(!tight && target == Panel::ProjectFiles, |b| {
+                        b.child(icon(
+                            Icon::Folder,
+                            if active {
+                                theme().brand_text
+                            } else {
+                                theme().muted
+                            },
+                        ))
+                    })
+                    .when(!tight && target == Panel::Repositories, |b| {
+                        b.child(icon(
+                            Icon::HistoryClock,
+                            if active { theme().brand } else { theme().muted },
+                        ))
+                    })
+                    .child(elide(label))
+                    .when(counted && badge_count > 0, |b| {
+                        b.child(tab_badge(badge_count, active, layout, scale, badge_style))
+                    })
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.show_repo_view(target, cx);
+                    })),
+            )
         };
 
-        let buttons = div()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .flex_shrink_0()
-            .child(seg_tab(
+        let tabs = [
+            seg_tab(
                 "project-tool",
                 tr!(NAV_FILES),
                 Panel::ProjectFiles,
                 0,
                 repos_badge_style,
                 Some(tr!(WINDOW_PROJECT_FILES_EDITOR_2).into()),
-            ))
-            .child(seg_tab(
+            ),
+            seg_tab(
                 "repositories-tab",
                 tr!(NAV_HISTORY),
                 Panel::Repositories,
                 0,
                 repos_badge_style,
                 Some(tr!(LOG_HISTORY).into()),
-            ))
-            .child(vertical_rule())
-            .child(seg_tab(
+            ),
+            seg_tab(
                 "commit-tab",
                 "Commit",
                 Panel::Commit,
                 counts.commit_files,
                 commit_badge_style,
                 commit_tip,
-            ))
-            .child(seg_tab(
+            ),
+            seg_tab(
                 "worktree-tab",
                 "Worktree",
                 Panel::Worktrees,
-                counts.worktree_linked,
+                if counts.worktree_linked > 0 {
+                    self.workspace
+                        .tab_indicators()
+                        .worktree_total
+                        .unwrap_or(counts.worktree_linked)
+                } else {
+                    0
+                },
                 worktree_badge_style,
                 worktree_tip,
-            ))
-            .child(seg_tab(
+            ),
+            seg_tab(
                 "stash-tab",
                 "Stash",
                 Panel::Stash,
                 stash_total,
                 stash_badge_style,
                 stash_tip,
-            ));
-        let filters = self.history_filters(width, cx);
+            ),
+        ];
+        let buttons = panel_highlight::strip(
+            tabs,
+            panel,
+            self.panel_highlight.clone(),
+            !self.repo_tabs.reduce_motion
+                && !self.repo_tabs.system_reduce_motion
+                && !cx.reduce_motion(),
+        );
         let row = div()
             .flex()
             .flex_shrink_0()
@@ -1233,8 +1256,12 @@ impl DesktopView {
             .child(vertical_rule())
             .child(buttons);
         if panel != Panel::Repositories {
-            return row.child(div().flex_1());
+            return row.child(div().flex_1()).child(
+                icon_text_button("cross-history", Icon::Search, tr!(CROSS_TITLE), false, true)
+                    .on_click(cx.listener(|v, _, w, cx| v.open_cross(None, w, cx))),
+            );
         }
+        let filters = self.history_filters(width, cx);
         if width < px(660. * scale) {
             div()
                 .flex()
@@ -2170,7 +2197,7 @@ impl DesktopView {
             .min_w_0()
             .h(rems(1.625))
             .px(px(4.))
-            .pr(rems(if !has_members { 1.7 } else { 4.85 }))
+            .pr(rems(if !has_members { 1.7 } else { 4.95 }))
             .gap(px(5.))
             .rounded(px(5.))
             .hover(|s| s.bg(rgb(theme().hover)))
@@ -2220,8 +2247,29 @@ impl DesktopView {
                 }),
             );
 
+        // Keep the action slots in the layout. Mouse focus can survive closing
+        // the search dialog, so reveal on keyboard focus, not general focus.
+        let group_action = |name: &'static str, icon, label: &'static str| {
+            icon_button((name, group_key), icon, label)
+                .size(rems(1.5))
+                .opacity(if window.last_input_was_touch() {
+                    1.
+                } else {
+                    0.
+                })
+                .group_hover("repo-group-header", |s| s.opacity(1.))
+                .focus_visible(|s| {
+                    s.opacity(1.)
+                        .bg(rgb(theme().active))
+                        .border_1()
+                        .border_color(rgb(theme().brand))
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        };
+
         div()
             .id(("repo-group", group_key))
+            .group("repo-group-header")
             .w_full()
             .role(Role::Group)
             .aria_label(group_title)
@@ -2292,36 +2340,32 @@ impl DesktopView {
                     .top(px(5.))
                     .flex()
                     .items_center()
-                    .occlude()
                     .gap(px(1.))
                     .when(has_members, |actions| {
                         actions
                             .child(
-                                icon_button(
-                                    ("cross-group", group_key),
-                                    Icon::Search,
-                                    tr!(CROSS_FROM_GROUP),
-                                )
-                                .size(rems(1.4))
-                                .on_click(window.listener_for(
-                                    entity,
-                                    move |view, _, window, cx| {
-                                        cx.stop_propagation();
-                                        view.cross_from_group(id, window, cx);
-                                    },
-                                )),
+                                group_action("cross-group", Icon::Search, tr!(CROSS_FROM_GROUP))
+                                    .on_click(window.listener_for(
+                                        entity,
+                                        move |view, _, window, cx| {
+                                            cx.stop_propagation();
+                                            view.cross_from_group(id, window, cx);
+                                        },
+                                    )),
                             )
                             .child(
-                                icon_button(
-                                    ("refresh-group", group_key),
+                                group_action(
+                                    "refresh-group",
                                     Icon::Refresh,
                                     tr!(SIDEBAR_FETCH_GROUP),
                                 )
-                                .size(rems(1.5))
-                                .on_click(window.listener_for(entity, move |view, _, _, cx| {
-                                    cx.stop_propagation();
-                                    view.dispatch(Action::RefreshGroup(id), cx);
-                                })),
+                                .on_click(window.listener_for(
+                                    entity,
+                                    move |view, _, _, cx| {
+                                        cx.stop_propagation();
+                                        view.dispatch(Action::RefreshGroup(id), cx);
+                                    },
+                                )),
                             )
                     })
                     .child(
@@ -2867,20 +2911,10 @@ impl DesktopView {
         });
 
         let local_changes_badge = repo.local_changes.filter(|c| c.files > 0).map(|changes| {
-            let (bg, border, fg, dot) = if changes.has_conflicts {
-                (
-                    theme().danger_bg,
-                    theme().danger_border,
-                    theme().error,
-                    theme().error,
-                )
+            let fg = if changes.has_conflicts {
+                theme().error
             } else {
-                (
-                    theme().accent_bg,
-                    theme().accent_border,
-                    theme().link,
-                    theme().link,
-                )
+                theme().link
             };
             let count_text = format_badge_count(changes.files);
             let badge_text = if changes.has_conflicts {
@@ -2899,20 +2933,14 @@ impl DesktopView {
             div()
                 .id(("repo-dirty-pill", row_key))
                 .flex_shrink_0()
-                .px(px(4.5))
-                .py(px(0.5))
+                .px(px(3.))
+                .py(px(1.))
                 .rounded(px(4.))
-                .bg(rgb(bg))
-                .border_1()
-                .border_color(rgb(border))
-                .flex()
-                .items_center()
-                .gap(px(3.))
-                .text_size(rems(0.66))
-                .line_height(rems(0.9))
+                .text_size(rems(0.7))
+                .line_height(rems(0.94))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(fg))
-                .hover(|s| s.border_color(rgb(theme().brand)))
+                .hover(|s| s.bg(rgb(theme().hover)).underline())
                 .on_hover(
                     window.listener_for(entity, move |view, hovered: &bool, _, cx| {
                         view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
@@ -2922,81 +2950,55 @@ impl DesktopView {
                     cx.stop_propagation();
                     view.open_repo_panel(id, group, Panel::Commit, window, cx);
                 }))
-                .child(
-                    div()
-                        .size(px(4.5))
-                        .flex_shrink_0()
-                        .rounded(px(999.))
-                        .bg(rgb(dot)),
-                )
                 .child(badge_text)
         });
 
+        // Keep the down/up lanes aligned even when only one is non-zero.
         let sync_badges = repo
             .counts
-            .filter(|counts| counts.behind > 0 || counts.ahead > 0)
+            .filter(|c| c.behind > 0 || c.ahead > 0)
             .map(|counts| {
-                let mut row = div().flex().items_center().flex_shrink_0().gap(px(3.));
-                if counts.behind > 0 {
-                    let (bg, border, fg) = if count_is_historical {
-                        (theme().warn_bg, theme().warn_border, theme().warning)
-                    } else {
-                        (theme().accent_bg, theme().accent_border, theme().link)
-                    };
-                    row = row.child(
-                        div()
-                            .px(px(4.5))
-                            .py(px(0.5))
-                            .rounded(px(4.))
-                            .bg(rgb(bg))
-                            .border_1()
-                            .border_color(rgb(border))
-                            .text_size(rems(0.66))
-                            .line_height(rems(0.9))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(fg))
-                            .child(format!("↓{}", counts.behind)),
-                    );
-                }
-                if counts.ahead > 0 {
-                    let (bg, border, fg) = if count_is_historical {
-                        (theme().warn_bg, theme().warn_border, theme().warning)
-                    } else {
-                        (theme().success_bg, theme().success_border, theme().success)
-                    };
-                    row = row.child(
-                        div()
-                            .px(px(4.5))
-                            .py(px(0.5))
-                            .rounded(px(4.))
-                            .bg(rgb(bg))
-                            .border_1()
-                            .border_color(rgb(border))
-                            .text_size(rems(0.66))
-                            .line_height(rems(0.9))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(fg))
-                            .child(format!("↑{}", counts.ahead)),
-                    );
-                }
-                row
+                let lane = |label: Option<String>, color| {
+                    div()
+                        .min_w(rems(1.45))
+                        .text_right()
+                        .text_size(rems(0.70))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(if count_is_historical {
+                            theme().warning
+                        } else {
+                            color
+                        }))
+                        .children(label)
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .gap(px(2.))
+                    .child(lane(
+                        (counts.behind > 0).then(|| format!("↓{}", counts.behind)),
+                        theme().link,
+                    ))
+                    .child(lane(
+                        (counts.ahead > 0).then(|| format!("↑{}", counts.ahead)),
+                        theme().success,
+                    ))
             });
 
+        let nested_counts = match (nested_diverged > 0, nested_dirty > 0) {
+            (true, true) => Some(tr_format!(
+                SidebarNestedCounts,
+                nested_diverged,
+                nested_dirty
+            )),
+            (true, false) => Some(tr_format!(SidebarDiverged, nested_diverged)),
+            (false, true) => Some(tr_format!(SidebarModified, nested_dirty)),
+            _ => None,
+        };
         let nested_summary = (nested_parent.is_none() && nested_total > 0).then(|| {
             let has_alert = nested_diverged > 0 || nested_dirty > 0;
-            let badge_text = if nested_diverged > 0 && nested_dirty > 0 {
-                tr_format!(SidebarSub, nested_total, nested_diverged, nested_dirty)
-            } else if nested_diverged > 0 {
-                tr_format!(
-                    SidebarSubNestedTotalNestedDiverged,
-                    nested_total,
-                    nested_diverged
-                )
-            } else if nested_dirty > 0 {
-                tr_format!(SidebarSubMod, nested_total, nested_dirty)
-            } else {
-                tr_format!(SidebarSubNestedTotal, nested_total)
-            };
+            let badge_text = tr_format!(SidebarSubNestedTotal, nested_total);
             (
                 nested_expanded,
                 has_alert,
@@ -3178,11 +3180,11 @@ impl DesktopView {
                 outbound_repo_drag_payload(&dragged.path, dragged.verified_dir)
             })
             .when(selected, |row| {
-                row.bg(rgb(theme().active)).child(selection_bar())
+                row.bg(rgb(theme().brand_bg)).child(selection_bar())
             })
             .hover(move |s| {
                 s.bg(rgb(if selected {
-                    theme().active
+                    theme().brand_bg
                 } else {
                     theme().hover
                 }))
@@ -3505,6 +3507,7 @@ impl DesktopView {
         let visible_status_label = status_label.filter(|_| {
             filter_reason.is_none() || is_transient_status || repo_has_blocking_issue(repo)
         });
+        let show_counts = filter_reason.is_none() && visible_status_label.is_none();
         let second =
             div()
                 .flex()
@@ -3522,6 +3525,14 @@ impl DesktopView {
                             theme().subtle
                         })),
                 )
+                .when_some(nested_counts.filter(|_| show_counts), |row, label| {
+                    row.child(div().flex_1()).child(
+                        elide(label)
+                            .text_size(rems(0.68))
+                            .text_color(rgb(theme().muted))
+                            .max_w(gpui::relative(0.76)),
+                    )
+                })
                 .children(filter_reason.map(|(reason, fg, jump_commit)| {
                     if jump_commit {
                         div()

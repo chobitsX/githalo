@@ -520,8 +520,6 @@ impl DesktopView {
             NestedDialogSource::Parent { parent_id, .. } => Some(*parent_id),
             NestedDialogSource::Container { .. } => None,
         };
-        let all_paths_for_dismiss: Vec<PathBuf> =
-            form.repos.iter().map(|r| r.root.clone()).collect();
 
         div()
             .flex()
@@ -533,6 +531,7 @@ impl DesktopView {
                     .flex_col()
                     .gap(px(3.))
                     .child(dialog_heading(heading))
+                    .child(div().text_size(px(12.)).text_color(rgb(theme().muted)).child(tr!(UI_NESTED_LIST_ONLY)))
                     .child(
                         elide(subtitle)
                             .text_size(px(11.5))
@@ -579,16 +578,18 @@ impl DesktopView {
                     .justify_between()
                     .pt(px(4.))
                     .child(div().when_some(parent_for_dismiss, |left, parent_id| {
-                        let dismiss_paths = all_paths_for_dismiss.clone();
                         left.child(
                             text_button("nested-dismiss-all", tr!(UI_NESTED_IGNORE_THESE), false)
                                 .text_color(rgb(theme().subtle))
                                 .on_click(cx.listener(move |view, _, window, cx| {
+                                    let Some(Overlay::Dialog(Dialog::AdoptNested(active)))=&view.overlay else {return};
+                                    if !matches!(active.source,NestedDialogSource::Parent{parent_id:id,..} if id==parent_id){return}
+                                    let paths=active.repos.iter().map(|r|r.root.clone()).collect();
                                     view.close_overlay(window, cx);
                                     view.dispatch(
                                         Action::DismissNested {
                                             parent: parent_id,
-                                            paths: dismiss_paths.clone(),
+                                            paths,
                                         },
                                         cx,
                                     );
