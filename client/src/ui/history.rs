@@ -41,6 +41,7 @@ use super::overlay::MenuKind;
 use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
+mod file_change;
 mod preview;
 mod ref_overflow;
 mod tabs;
@@ -2301,20 +2302,25 @@ impl DesktopView {
         let path = file.path.clone();
         let selected = self.workspace.selected_file.as_ref() == Some(&path)
             && self.workspace.selected_file_parent == parent_oid;
-        let name = match &file.previous_path {
-            Some(old) => format!("{} → {}", file_name(old), file_name(&path)),
-            None => file_name(&path),
-        };
+        let name = file_change::row_name(file);
+        let transfer = file_change::Transfer::from_file(file);
+        let badge = transfer.map_or_else(|| file.status.clone(), |t| t.badge().to_owned());
         let (status_fg, status_bg) = match file.status.as_bytes().first() {
             Some(b'A') => (theme().success, theme().success_bg),
             Some(b'D') => (theme().error, theme().danger_bg),
-            Some(b'R' | b'C') => (theme().warning, theme().warn_bg),
+            Some(b'R' | b'C') => (theme().brand_text, theme().brand_bg),
             _ => (theme().link, theme().accent_bg),
         };
         let location = file.previous_path.as_ref().map_or_else(
             || path.display().to_string(),
             |old| format!("{} → {}", old.display(), path.display()),
         );
+        let location = if let Some(t) = transfer {
+            format!("{}  ·  {}  ·  {}", location, t.similarity(), file.status)
+        } else {
+            location
+        };
+        let location = SharedString::from(location);
         let hover_loc = location.clone();
         let click_path = path.clone();
         let click_parent = parent_oid.clone();
@@ -2329,9 +2335,12 @@ impl DesktopView {
             .aria_selected(selected)
             .tab_index(0)
             .tab_stop(!self.history_details.holding)
+            .when(transfer.is_some(), |row| {
+                row.tooltip(shared_tooltip(hover_loc.clone()))
+            })
             .relative()
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                view.set_hovered_hint(hovered.then(|| hover_loc.clone()), cx);
+                view.set_hovered_hint(hovered.then(|| hover_loc.to_string()), cx);
             }))
             .when(selected, |row| {
                 row.bg(rgb(theme().active)).child(selection_bar())
@@ -2346,7 +2355,12 @@ impl DesktopView {
             .focus_visible(|s| s.bg(rgb(theme().active)))
             .child(optional_icon(None, theme().subtle))
             .child(file_type_icon(&path))
-            .child(elide(name).flex_1().text_color(rgb(theme().text)))
+            .child(
+                elide(name)
+                    .text_ellipsis_middle()
+                    .flex_1()
+                    .text_color(rgb(theme().text)),
+            )
             .child(
                 div()
                     .flex_shrink_0()
@@ -2359,9 +2373,10 @@ impl DesktopView {
                     .items_center()
                     .justify_center()
                     .text_size(px(9.5))
+                    .when(transfer.is_some(), |d| d.text_size(rems(0.66)))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(status_fg))
-                    .child(file.status.clone()),
+                    .child(badge),
             )
             .when(!self.history_details.holding, |row| {
                 row.on_click(
@@ -3044,9 +3059,23 @@ impl DesktopView {
     }
 
     fn commit_diff_column_labels(&self, path: Option<&Path>) -> (String, String) {
-        let path_suffix = path
-            .map(|p| format!("  {}", p.display()))
-            .unwrap_or_default();
+        let left_path = path
+            .and_then(|p| {
+                let (order, files) = self.commit_file_order();
+                order
+                    .at(files, *order.positions.get(p)?)?
+                    .previous_path
+                    .as_deref()
+            })
+            .or(path);
+        let suffix = |p: Option<&Path>| p.map(|p| format!("  {}", p.display())).unwrap_or_default();
+        let before = suffix(left_path);
+        let after = suffix(path);
+        let commit_at = |oid: &str| {
+            self.workspace
+                .commits
+                .get(self.workspace.commit_position(oid)?)
+        };
         if self.workspace.selected_commits.len() > 1 {
             let newest = self
                 .workspace
@@ -3058,19 +3087,19 @@ impl DesktopView {
                 .workspace
                 .selected_commits
                 .last()
-                .and_then(|o| self.workspace.commits.iter().find(|c| &c.oid == o))
+                .and_then(|o| commit_at(o))
                 .and_then(|c| c.parents.first())
                 .map(|p| short_oid(p))
                 .unwrap_or("root");
-            let left = format!("{oldest}{path_suffix}");
-            let right = format!("{newest}{path_suffix}");
+            let left = format!("{oldest}{before}");
+            let right = format!("{newest}{after}");
             return (left, right);
         }
         if let Some(commit) = self
             .workspace
             .selected_commit
             .as_deref()
-            .and_then(|oid| self.workspace.commits.iter().find(|c| c.oid == oid))
+            .and_then(commit_at)
         {
             let parent = self
                 .workspace
@@ -3080,10 +3109,7 @@ impl DesktopView {
                 .map(short_oid)
                 .unwrap_or("root");
             let cur = short_oid(&commit.oid);
-            return (
-                format!("{parent}{path_suffix}"),
-                format!("{cur}{path_suffix}"),
-            );
+            return (format!("{parent}{before}"), format!("{cur}{after}"));
         }
         (tr!(COMMON_BEFORE).to_owned(), tr!(LOG_AFTER).to_owned())
     }
@@ -3148,72 +3174,77 @@ impl DesktopView {
         if (self.workspace.diff_loading || self.history_details.patch_loader.pending())
             && self.history_details.patch_ref().is_none()
         {
+            if let Some(summary) = &self.history_details.pending_transfer {
+                return summary.render(None, cx).into_any_element();
+            }
             empty(tr!(LOG_LOADING_DIFF_ACTION)).into_any_element()
         } else if let Some(patch) = self
             .history_details
             .patch
             .clone()
-            .filter(|patch| !patch.lines.is_empty())
+            .filter(|patch| patch.summary.is_some() || !patch.lines.is_empty())
         {
-            let list_id = match place {
-                DiffPlace::Inline => "patch-lines",
-                DiffPlace::Expanded => "expanded-patch-lines",
-                DiffPlace::Fullscreen => "fullscreen-commit-patch-lines",
-            };
-            let scroll = if place == DiffPlace::Inline && !side_by_side {
-                &self.history_details.inline_scroll
-            } else {
-                &self.diff_scroll
-            };
-            let on_expand_omitted: Option<ExpandOmittedFn> = (!self.workspace.diff_full_context)
-                .then(|| {
-                    let weak = cx.entity().downgrade();
-                    let can_full = self.workspace.selected_commits.len() <= 1
-                        || self.workspace.changes_contiguous;
-                    Rc::new(
-                        move |line: usize, window: &mut Window, app: &mut gpui::App| {
-                            let _ = weak.update(app, |view, cx| {
-                                view.enter_fullscreen_diff(
-                                    super::FullscreenDiffSource::Commit,
-                                    can_full,
-                                    Some(line),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        },
-                    ) as ExpandOmittedFn
-                });
-            if !side_by_side {
-                let gutter = if place == DiffPlace::Inline
-                    && self.commit_details_position == CommitDetailsPosition::Right
-                {
-                    UnifiedGutter::Compact
-                } else {
-                    UnifiedGutter::Both
+            patch.with_file_summary(cx, |cx| {
+                let list_id = match place {
+                    DiffPlace::Inline => "patch-lines",
+                    DiffPlace::Expanded => "expanded-patch-lines",
+                    DiffPlace::Fullscreen => "fullscreen-commit-patch-lines",
                 };
-                return render_unified_patch(
+                let scroll = if place == DiffPlace::Inline && !side_by_side {
+                    &self.history_details.inline_scroll
+                } else {
+                    &self.diff_scroll
+                };
+                let on_expand_omitted: Option<ExpandOmittedFn> =
+                    (!self.workspace.diff_full_context).then(|| {
+                        let weak = cx.entity().downgrade();
+                        let can_full = self.workspace.selected_commits.len() <= 1
+                            || self.workspace.changes_contiguous;
+                        Rc::new(
+                            move |line: usize, window: &mut Window, app: &mut gpui::App| {
+                                let _ = weak.update(app, |view, cx| {
+                                    view.enter_fullscreen_diff(
+                                        super::FullscreenDiffSource::Commit,
+                                        can_full,
+                                        Some(line),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            },
+                        ) as ExpandOmittedFn
+                    });
+                if !side_by_side {
+                    let gutter = if place == DiffPlace::Inline
+                        && self.commit_details_position == CommitDetailsPosition::Right
+                    {
+                        UnifiedGutter::Compact
+                    } else {
+                        UnifiedGutter::Both
+                    };
+                    return render_unified_patch(
+                        list_id,
+                        patch.clone(),
+                        scroll,
+                        gutter,
+                        None,
+                        on_expand_omitted,
+                        Some(self.diff_selection_host(cx)),
+                    );
+                }
+                let (left_label, right_label) = self.commit_diff_column_labels(Some(path));
+                render_patch_view_with_options(
                     list_id,
-                    patch,
+                    patch.clone(),
+                    side_by_side,
                     scroll,
-                    gutter,
+                    &left_label,
+                    &right_label,
                     None,
                     on_expand_omitted,
                     Some(self.diff_selection_host(cx)),
-                );
-            }
-            let (left_label, right_label) = self.commit_diff_column_labels(Some(path));
-            render_patch_view_with_options(
-                list_id,
-                patch,
-                side_by_side,
-                scroll,
-                &left_label,
-                &right_label,
-                None,
-                on_expand_omitted,
-                Some(self.diff_selection_host(cx)),
-            )
+                )
+            })
         } else if self.workspace.diff_loading {
             empty(tr!(LOG_LOADING_DIFF_ACTION)).into_any_element()
         } else if self.diff_ignore_whitespace && self.workspace.selected_file.is_some() {
@@ -3499,7 +3530,9 @@ impl DesktopView {
                 .when(details, |area| {
                     area.when_some(pos.and_then(|i| order.at(files, i)), |area, file| {
                         area.child(pill(
-                            file.status.clone(),
+                            file_change::Transfer::from_file(file)
+                                .map_or(file.status.as_str(), |t| t.label())
+                                .to_owned(),
                             theme().accent_bg,
                             theme().accent_border,
                             theme().link,
@@ -4452,6 +4485,7 @@ pub(super) struct HistoryDetails {
     patch: Option<Rc<ParsedPatch>>,
     patch_loader: PatchLoader,
     prepared_patch: Option<PatchData>,
+    pending_transfer: Option<Box<file_change::Summary>>,
     log_cache: RefCell<LogViewCache>,
     file_location: Option<FileLocation>,
     change_location: Option<ChangeLocation>,
@@ -4658,6 +4692,17 @@ impl HistoryDetails {
         (w.selected_file.as_ref() == Some(&request.path)).then_some(row)
     }
 
+    fn selected_change<'a>(&self, workspace: &'a Workspace) -> Option<&'a ChangedFile> {
+        if !workspace.changes_contiguous && workspace.selected_commits.len() > 1 {
+            return None;
+        }
+        let path = workspace.selected_file.as_deref()?;
+        let tree = self.prepared_tree.as_ref().unwrap_or(&self.changes);
+        let (order, files) = tree.file_order(workspace);
+        let index = *order.indices.get(*order.positions.get(path)?)?;
+        files.get(index).filter(|file| file.path == path)
+    }
+
     pub(super) fn update_async(
         &mut self,
         workspace: &mut Workspace,
@@ -4716,28 +4761,34 @@ impl HistoryDetails {
         } else {
             workspace.selected_commit.iter().cloned().collect()
         };
+        let changed_file = self.selection.worktree != worktree
+            || self.selection.commits != commits
+            || self.selection.file != workspace.selected_file
+            || self.selection.file_parent != workspace.selected_file_parent;
         let mut diff_loading = workspace.diff_loading;
         let mut diff = workspace.diff.as_deref();
         if let Some(text) = &workspace.diff
             && !diff_loading
-            && large_patch(text)
+            && !text.is_empty()
         {
             if self.patch_loader.pending()
-                || self.selection.worktree != worktree
-                || self.selection.commits != commits
-                || self.selection.file != workspace.selected_file
-                || self.selection.file_parent != workspace.selected_file_parent
+                || changed_file
                 || self.selection.diff_full_context != workspace.diff_full_context
                 || self.selection.diff_ignore_whitespace != workspace.diff_ignore_whitespace
                 || self.selection.tab_size != code_style::tab_size()
                 || self.selection.diff_loading
                 || self.patch.is_none()
             {
-                self.prepared_patch = self.patch_loader.prepare(
+                let path = workspace.selected_file.clone();
+                let file = self.selected_change(workspace).cloned();
+                self.prepared_patch = self.patch_loader.prepare_with(
                     workspace.patch_request(),
                     text,
                     |s| s,
-                    workspace.selected_file.as_deref(),
+                    move |source, tab| match file {
+                        Some(file) => PatchData::parse_commit(source, &file, tab),
+                        None => PatchData::parse(source, path.as_deref(), tab),
+                    },
                     DesktopView::sync_history_view,
                     cx,
                 );
@@ -4751,6 +4802,15 @@ impl HistoryDetails {
             if diff_loading {
                 diff = None;
             }
+        }
+        // Paths are already available on selection. Only validated patches
+        // may report unchanged content or expose the raw header.
+        if !diff_loading {
+            self.pending_transfer = None;
+        } else if !self.selection.diff_loading || changed_file {
+            self.pending_transfer = self
+                .selected_change(workspace)
+                .and_then(file_change::Summary::pending);
         }
         let mut result = self.update_details_inner(
             DetailSelection {
@@ -4952,7 +5012,7 @@ impl FileOrder {
 }
 
 impl ChangeTree {
-    fn file_order<'a>(&'a self, workspace: &'a Workspace) -> (&'a FileOrder, &'a [ChangedFile]) {
+    fn file_order<'a>(&self, workspace: &'a Workspace) -> (&FileOrder, &'a [ChangedFile]) {
         if let Some(oid) = &workspace.selected_file_parent
             && let Some((index, order)) = self.parent_orders.get(oid)
             && let Some(group) = workspace.parent_changes.get(*index)
@@ -5977,6 +6037,7 @@ impl DiffSyntaxJob {
 }
 
 pub(super) struct PatchData {
+    summary: Option<Box<file_change::Summary>>,
     line_index: PatchLineIndex,
     pub(super) lines: Vec<DiffLine>,
     pub(super) longest: Option<usize>,
@@ -6004,6 +6065,7 @@ pub(super) struct PatchData {
 impl PatchData {
     pub(super) fn finish(self) -> (ParsedPatch, Option<DiffSyntaxJob>) {
         let Self {
+            summary,
             line_index,
             lines,
             longest,
@@ -6026,6 +6088,7 @@ impl PatchData {
         });
         (
             ParsedPatch {
+                summary,
                 line_index,
                 lines,
                 longest,
@@ -6082,11 +6145,31 @@ impl PatchLoader {
         sync: fn(&mut DesktopView, &mut Context<DesktopView>),
         cx: &mut Context<DesktopView>,
     ) -> Option<PatchData> {
+        let path = path.map(Path::to_owned);
+        self.prepare_with(
+            id,
+            owner,
+            text,
+            move |source, tab| PatchData::parse(source, path.as_deref(), tab),
+            sync,
+            cx,
+        )
+    }
+
+    fn prepare_with<T: Send + Sync + ?Sized + 'static>(
+        &mut self,
+        id: u64,
+        owner: &Arc<T>,
+        text: fn(&T) -> &str,
+        parse: impl FnOnce(&str, u8) -> PatchData + Send + 'static,
+        sync: fn(&mut DesktopView, &mut Context<DesktopView>),
+        cx: &mut Context<DesktopView>,
+    ) -> Option<PatchData> {
         let tab = code_style::tab_size();
         let source = text(owner);
         if !large_patch(source) {
             self.cancel();
-            return Some(PatchData::parse(source, path, tab));
+            return Some(parse(source, tab));
         }
         let key = (
             id,
@@ -6105,12 +6188,11 @@ impl PatchLoader {
         self.cancel();
         self.key = Some(key);
         let source = owner.clone();
-        let path = path.map(Path::to_owned);
         let ready = Rc::new(RefCell::new(None));
         self.ready = ready.clone();
         let job = cx
             .background_executor()
-            .spawn(async move { PatchData::parse(text(&source), path.as_deref(), tab) });
+            .spawn(async move { parse(text(&source), tab) });
         self.task = Some(cx.spawn(async move |view, cx| {
             let data = job.await;
             *ready.borrow_mut() = Some(data);
@@ -6124,6 +6206,7 @@ impl PatchLoader {
 }
 
 pub(super) struct ParsedPatch {
+    summary: Option<Box<file_change::Summary>>,
     line_index: PatchLineIndex,
     pub(super) lines: Vec<DiffLine>,
     pub(super) longest: Option<usize>,
@@ -8768,6 +8851,7 @@ impl PatchData {
 
         let syntax_template = (!template.batches.is_empty()).then(|| Arc::new(template));
         Self {
+            summary: None,
             line_index: PatchLineIndex {
                 split: LineIndex::build(&split_rows, split_number),
                 unified: LineIndex::build(&lines, unified_number),

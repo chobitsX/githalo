@@ -1472,6 +1472,13 @@ impl DesktopView {
             cx.notify();
             return;
         }
+        let contiguous = matches!(
+            source.as_ref(),
+            DiffTabSource::CommitFile {
+                contiguous: true,
+                ..
+            }
+        );
         let ignore_whitespace = self.diff_ignore_whitespace;
         cx.spawn(async move |this, cx| {
             let root = target.root.clone();
@@ -1490,11 +1497,12 @@ impl DesktopView {
                         history::file_diff_for_commits_with_options(&root, &oids, &file, options)
                     }?;
                     let patch = (!text.trim().is_empty()).then(|| {
-                        super::history::PatchData::parse(
-                            &text,
-                            Some(&file.path),
-                            githalo::code_style::tab_size(),
-                        )
+                        let tab = githalo::code_style::tab_size();
+                        if contiguous {
+                            super::history::PatchData::parse_commit(&text, &file, tab)
+                        } else {
+                            super::history::PatchData::parse(&text, Some(&file.path), tab)
+                        }
                     });
                     Ok::<_, String>((text, patch))
                 })
@@ -1901,6 +1909,7 @@ impl DesktopView {
             let CustomMainTabKind::Diff {
                 path,
                 raw_diff: Some(text),
+                source,
                 request_seq,
                 ..
             } = &tab.kind
@@ -1908,9 +1917,20 @@ impl DesktopView {
                 continue;
             };
             let (id, seq, path, text) = (tab.id, *request_seq, path.clone(), text.clone());
+            let file = match source.as_ref() {
+                DiffTabSource::CommitFile {
+                    contiguous: true,
+                    file,
+                    ..
+                } => Some(file.clone()),
+                _ => None,
+            };
             let original = std::sync::Arc::downgrade(&text);
             let job = cx.background_executor().spawn(async move {
-                super::history::PatchData::parse(&text, Some(&path), tab_size)
+                match file {
+                    Some(file) => super::history::PatchData::parse_commit(&text, &file, tab_size),
+                    None => super::history::PatchData::parse(&text, Some(&path), tab_size),
+                }
             });
             cx.spawn(async move |view, cx| {
                 let data = job.await;
@@ -2945,17 +2965,19 @@ impl DesktopView {
             } else {
                 None
             };
-            render_patch_view_with_options(
-                list_id,
-                parsed,
-                self.diff_side_by_side,
-                scroll,
-                left_label,
-                right_label,
-                actions,
-                on_expand_omitted,
-                Some(self.diff_selection_host(cx)),
-            )
+            parsed.with_file_summary(cx, |cx| {
+                render_patch_view_with_options(
+                    list_id,
+                    parsed.clone(),
+                    self.diff_side_by_side,
+                    scroll,
+                    left_label,
+                    right_label,
+                    actions,
+                    on_expand_omitted,
+                    Some(self.diff_selection_host(cx)),
+                )
+            })
         } else if loading {
             empty(tr!(CHANGE_COMPUTING_DIFF_ACTION)).into_any_element()
         } else if ignored_ws_empty && self.diff_ignore_whitespace {
