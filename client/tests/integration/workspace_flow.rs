@@ -490,6 +490,47 @@ fn warm_history_navigation_is_immediate_and_scoped_to_the_worktree() {
 }
 
 #[test]
+fn file_history_location_uses_the_revision_path_and_verifies_the_live_index() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "paths", "base");
+    let current = Path::new("src/macos/macos.rs");
+    let rows = githalo::history::file_revisions_at(&repo, "HEAD", current).unwrap();
+    assert_eq!(rows[0].path, current);
+    assert_eq!(rows[1].path, current);
+    let old = rows.last().unwrap();
+    assert_eq!(old.path, Path::new("src/macos.rs"));
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("load log", settled);
+    let before = git(&repo, &["rev-parse", "HEAD"]);
+    h.workspace.locate_commit(&old.commit.oid);
+    h.wait("resolve pre-rename commit", settled);
+    let index = h
+        .workspace
+        .changes
+        .iter()
+        .position(|c| c.path == old.path)
+        .unwrap();
+    h.workspace.select_indexed_file(index, current);
+    assert!(h.workspace.selected_file.is_none());
+    h.workspace.select_indexed_file(index, &old.path);
+    h.wait("preview the pre-rename file", settled);
+    assert_eq!(h.workspace.selected_file.as_ref(), Some(&old.path));
+    assert!(
+        h.workspace
+            .diff
+            .as_deref()
+            .unwrap()
+            .contains("src/macos.rs")
+    );
+    h.workspace.locate_commit(&old.commit.oid);
+    assert!(h.workspace.selected_file.is_none());
+    assert_eq!(h.workspace.selected_commit.as_ref(), Some(&old.commit.oid));
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
 fn locate_commit_reuses_loaded_history_and_resolves_an_out_of_scope_oid() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();

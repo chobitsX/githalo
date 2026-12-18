@@ -276,11 +276,11 @@ impl FileInspectViewCache {
             })
             .collect();
 
-        // Seed commit subjects from `file_history_at` as fallback alongside porcelain summaries.
+        // Seed commit subjects from `file_revisions_at` as fallback alongside porcelain summaries.
         let history_subjects: HashMap<&str, &str> = data
-            .commits
+            .history
             .iter()
-            .map(|c| (c.oid.as_str(), c.subject.as_str()))
+            .map(|entry| (entry.commit.oid.as_str(), entry.commit.subject.as_str()))
             .collect();
 
         let mut rows = Vec::with_capacity(data.blame.len());
@@ -380,10 +380,11 @@ impl FileInspectViewCache {
                 .map(|(i, _)| i)
                 .collect();
             let history_indices: Vec<usize> = data
-                .commits
+                .history
                 .iter()
                 .enumerate()
-                .filter(|(_, c)| {
+                .filter(|(_, entry)| {
+                    let c = &entry.commit;
                     c.subject.to_lowercase().contains(&needle)
                         || c.author.to_lowercase().contains(&needle)
                         || c.oid.to_lowercase().contains(&needle)
@@ -1529,7 +1530,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         if !force_diff_tab || self.active_worktree() != Some(&target) {
-            self.locate_file_commit(&target, oid, window, cx);
+            self.locate_file_commit(&target, oid, None, window, cx);
             return;
         }
         self.close_overlay(window, cx);
@@ -1648,7 +1649,7 @@ impl DesktopView {
 
         let blame_total = cached.as_ref().map_or(0, |c| c.rows.len());
         let blame_visible = filtered_blame.as_ref().map_or(blame_total, |v| v.len());
-        let history_total = data.map_or(0, |d| d.commits.len());
+        let history_total = data.map_or(0, |d| d.history.len());
         let history_visible = filtered_history.as_ref().map_or(history_total, |v| v.len());
 
         let selected_oid = dialog.selected_oid.clone();
@@ -2093,7 +2094,9 @@ impl DesktopView {
                                         Some(indices) => *indices.get(visible_idx)?,
                                         None => visible_idx,
                                     };
-                                    let c = commits_arc.commits.get(raw_idx)?;
+                                    let entry = commits_arc.history.get(raw_idx)?;
+                                    let c = &entry.commit;
+                                    let jump_path = entry.path.clone();
                                     let short = c.oid.get(..8).unwrap_or(&c.oid).to_owned();
                                     let is_selected =
                                         list_selected.as_deref() == Some(c.oid.as_str());
@@ -2108,14 +2111,14 @@ impl DesktopView {
                                     let link_view = weak_view.clone();
                                     let link_target = target_wt.clone();
                                     let link_oid = c.oid.clone();
-                                    let link_path = file_path.clone();
+                                    let link_path = entry.path.clone();
                                     let cmp_oid = c.oid.clone();
                                     let cmp_target = target_wt.clone();
                                     let cmp_path = file_path.clone();
                                     let cmp_view = weak_view.clone();
                                     let rev_oid = c.oid.clone();
                                     let rev_target = target_wt.clone();
-                                    let rev_path = file_path.clone();
+                                    let rev_path = entry.path.clone();
                                     let rev_view = weak_view.clone();
 
                                     Some(
@@ -2282,7 +2285,7 @@ impl DesktopView {
                                                     .child(
                                                         command_button(
                                                             ("fh-jump", raw_idx),
-                                                            tr!(SETTINGS_LOCATE),
+                                                            tr!(SETTINGS_LOCATE_FILE),
                                                             false,
                                                             true,
                                                         )
@@ -2293,7 +2296,7 @@ impl DesktopView {
                                                             let _ =
                                                                 jump_view.update(cx, |view, cx| {
                                                                     view.locate_file_commit(
-                                                                        &jump_target, &jump_oid, window, cx,
+                                                                        &jump_target, &jump_oid, Some(&jump_path), window, cx,
                                                                     );
                                                                 });
                                                         }),
@@ -2386,7 +2389,12 @@ impl DesktopView {
                     Some(s.line_count),
                 ),
                 None => {
-                    let c = data.and_then(|d| d.commits.iter().find(|c| c.oid == oid));
+                    let c = data.and_then(|d| {
+                        d.history
+                            .iter()
+                            .map(|entry| &entry.commit)
+                            .find(|c| c.oid == oid)
+                    });
                     (
                         SharedString::from(oid.get(..8).unwrap_or(&oid).to_owned()),
                         SharedString::from(c.map_or("", |c| c.author.as_str()).to_owned()),
@@ -2443,7 +2451,7 @@ impl DesktopView {
                     command_button("inspect-jump-log", tr!(SETTINGS_LOCATE), false, true)
                         .h(px(24.))
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.locate_file_commit(&jump_target, &jump_oid, window, cx);
+                            view.locate_file_commit(&jump_target, &jump_oid, None, window, cx);
                         })),
                 )
                 .into_any_element()

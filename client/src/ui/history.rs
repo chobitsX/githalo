@@ -141,11 +141,14 @@ impl DesktopView {
         // space from it, and the normal dock returns as soon as the file closes.
         let details_width = (log_and_details_width * 0.33).clamp(px(240.), px(368.));
         let compact_history = !details_bottom && log_and_details_width < px(680. * scale);
-        let details_visible = if compact_history {
-            self.compact_history_details
-        } else {
-            self.show_commit_details
-        };
+        // A requested file preview may temporarily reveal a hidden dock.
+        // Do not change the user's saved layout preference.
+        let details_visible = (has_commit_file && self.history_details.preview.located)
+            || if compact_history {
+                self.compact_history_details
+            } else {
+                self.show_commit_details
+            };
         self.history_details
             .right_preview_visible
             .set(log_active && details_visible && !details_bottom && has_commit_file);
@@ -455,6 +458,7 @@ impl DesktopView {
                                     })
                                     .on_click(cx.listener(
                                         move |view, _, _, cx| {
+                                            view.history_details.preview.located = false;
                                             if compact_history {
                                                 view.compact_history_details = !details_shown;
                                             } else {
@@ -636,12 +640,13 @@ impl DesktopView {
             })
     }
 
-    /// The file editor or a version preview can cover the log even after
-    /// selecting a commit. Reuse the History tab transition, leaving files open.
+    /// Reveal the log without closing editors. A path requests the inline
+    /// change preview; no path leaves the whole commit summary visible.
     pub(super) fn locate_file_commit(
         &mut self,
         target: &githalo::worktree::WorktreeTarget,
         oid: &str,
+        path: Option<&Path>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -652,7 +657,11 @@ impl DesktopView {
         }
         self.notice = None;
         self.show_repo_view(super::Panel::Repositories, cx);
-        self.history_details.file_location = Some((target.clone(), oid.to_owned()));
+        self.history_details.file_location = Some(FileLocation {
+            target: target.clone(),
+            oid: oid.to_owned(),
+            path: path.map(Path::to_owned),
+        });
         self.workspace.locate_commit(oid);
         self.sync_history_view(cx);
         self.log_focus.focus(window, cx);
@@ -663,7 +672,8 @@ impl DesktopView {
         if self.workspace.locating_commit().is_some() {
             return;
         }
-        let Some((target, oid)) = self.history_details.file_location.take() else {
+        let Some(FileLocation { target, oid, path }) = self.history_details.file_location.take()
+        else {
             return;
         };
         if self.active_worktree() != Some(&target)
@@ -686,6 +696,11 @@ impl DesktopView {
         };
         self.log_scroll
             .scroll_to_item(index, ScrollStrategy::Center);
+        self.history_details.change_location = path.map(|path| ChangeLocation {
+            path,
+            selection: self.workspace.browse_request(),
+            patch: self.workspace.patch_request(),
+        });
     }
 
     fn visible_commit_indices(&self, cx: &App) -> Rc<Vec<usize>> {
@@ -4366,6 +4381,20 @@ impl LoadingDelay {
     }
 }
 
+struct FileLocation {
+    target: githalo::worktree::WorktreeTarget,
+    oid: String,
+    path: Option<PathBuf>,
+}
+
+/// Bound to the selection that actually arrived, not the page that was on
+/// screen when the user clicked. A newer file click also supersedes it.
+struct ChangeLocation {
+    path: PathBuf,
+    selection: u64,
+    patch: u64,
+}
+
 #[derive(Default)]
 pub(super) struct HistoryDetails {
     frame: DetailFrame,
@@ -4388,7 +4417,8 @@ pub(super) struct HistoryDetails {
     patch_loader: PatchLoader,
     prepared_patch: Option<PatchData>,
     log_cache: RefCell<LogViewCache>,
-    file_location: Option<(githalo::worktree::WorktreeTarget, String)>,
+    file_location: Option<FileLocation>,
+    change_location: Option<ChangeLocation>,
     log_scrolls: std::collections::VecDeque<(Weak<Vec<Commit>>, gpui::UniformListScrollHandle)>,
     containing_refs: RefCell<ContainingRefLayout>,
     multi_commit_scroll: gpui::UniformListScrollHandle,
@@ -4412,6 +4442,7 @@ pub(super) struct HistoryScrollReset {
     pub(super) worktree: bool,
     pub(super) commit: bool,
     pub(super) file: bool,
+    pub(super) located_row: Option<usize>,
 }
 
 impl DesktopView {
@@ -4490,6 +4521,11 @@ impl HistoryDetails {
         };
     }
 
+    pub(super) fn cancel_file_location(&mut self) {
+        self.file_location = None;
+        self.change_location = None;
+    }
+
     // Only the small, bounded path is built synchronously. A large result
     // enters the presentation in one step with its row and navigation indices.
     fn prepare_change_tree(&mut self, w: &Workspace, cx: &mut Context<DesktopView>) -> bool {
@@ -4500,11 +4536,16 @@ impl HistoryDetails {
             }
             self.tree_task = None;
         }
-        if self.prepared_tree.is_some()
-            || w.changes_loading
-            || (Arc::ptr_eq(&self.frame.files, &w.changes)
-                && Arc::ptr_eq(&self.frame.parents, &w.parent_changes))
-        {
+        if self.prepared_tree.is_some() || w.changes_loading {
+            return false;
+        }
+        let same = Arc::ptr_eq(&self.frame.files, &w.changes)
+            && Arc::ptr_eq(&self.frame.parents, &w.parent_changes);
+        let reveal = self
+            .change_location
+            .as_ref()
+            .filter(|request| same && self.changes.hidden(&request.path));
+        if same && reveal.is_none() {
             return false;
         }
         const INLINE_FILES: usize = 512;
@@ -4518,8 +4559,13 @@ impl HistoryDetails {
         }
         let files = w.changes.clone();
         let parents = w.parent_changes.clone();
+        let mut tree = ChangeTree::default();
+        if let Some(request) = reveal {
+            tree.collapsed = self.changes.collapsed.clone();
+            tree.collapsed_parents = self.changes.collapsed_parents.clone();
+            tree.expand_ancestors(&request.path);
+        }
         let build = cx.background_executor().spawn(async move {
-            let mut tree = ChangeTree::default();
             tree.replace_files(&files, &parents);
             tree
         });
@@ -4542,12 +4588,51 @@ impl HistoryDetails {
         true
     }
 
+    // Use the tree's exact path index only when the corresponding changes
+    // and (for large commits) their background layout are both ready.
+    fn resolve_change_location(&mut self, w: &mut Workspace) -> Option<usize> {
+        let request = self.change_location.take()?;
+        if !Arc::ptr_eq(&self.frame.files, &w.changes) && self.prepared_tree.is_none() {
+            let mut tree = ChangeTree::default();
+            tree.replace_files(&w.changes, &w.parent_changes);
+            self.prepared_tree = Some(tree);
+        }
+        let tree = self.prepared_tree.as_mut().unwrap_or(&mut self.changes);
+        let Some((source, row)) = tree.reveal(&request.path) else {
+            if w.message.is_none()
+                && let Some(oid) = &w.selected_commit
+            {
+                w.message = Some(tr_format!(
+                    LogFileNotInCommit,
+                    oid = short_oid(oid),
+                    path = request.path.display()
+                ));
+            }
+            return None;
+        };
+        w.select_indexed_file(source, &request.path);
+        (w.selected_file.as_ref() == Some(&request.path)).then_some(row)
+    }
+
     pub(super) fn update_async(
         &mut self,
-        workspace: &Workspace,
+        workspace: &mut Workspace,
         cx: &mut Context<DesktopView>,
     ) -> (HistoryScrollReset, Option<DiffSyntaxJob>) {
+        if self.change_location.as_ref().is_some_and(|r| {
+            r.selection != workspace.browse_request()
+                || r.patch != workspace.patch_request()
+                || workspace.panel != super::Panel::Repositories
+                || workspace.selected_commits.len() != 1
+        }) {
+            self.change_location = None;
+        }
         let preparing = self.prepare_change_tree(workspace, cx);
+        let located_row = if !preparing && !workspace.changes_loading {
+            self.resolve_change_location(workspace)
+        } else {
+            None
+        };
         self.delay.update(workspace, preparing, cx);
         let worktree = workspace.active_target().map(|t| (t.id, t.path_revision));
         self.holding = (workspace.changes_loading || preparing)
@@ -4564,6 +4649,7 @@ impl HistoryDetails {
                     worktree: false,
                     commit: false,
                     file: false,
+                    located_row: None,
                 },
                 None,
             );
@@ -4622,7 +4708,7 @@ impl HistoryDetails {
                 diff = None;
             }
         }
-        let result = self.update_details_inner(
+        let mut result = self.update_details_inner(
             DetailSelection {
                 worktree,
                 commits,
@@ -4646,6 +4732,10 @@ impl HistoryDetails {
         );
         if result.0.file && self.selection.file.is_some() {
             self.preview.select(workspace, &self.changes);
+        }
+        if let Some(row) = located_row {
+            self.preview.reveal(row);
+            result.0.located_row = Some(row);
         }
         result
     }
@@ -4741,6 +4831,7 @@ impl HistoryDetails {
                 worktree,
                 commit,
                 file,
+                located_row: None,
             },
             pending_job,
         )
@@ -4868,6 +4959,28 @@ impl ChangeTree {
             .map(|g| (g.parent_index, g.parent_oid.clone(), g.files.len()))
             .collect();
         self.rebuild_rows();
+    }
+
+    fn hidden(&self, path: &Path) -> bool {
+        self.order
+            .positions
+            .get(path)
+            .is_some_and(|&pos| self.order.visible_row(pos).is_none())
+    }
+
+    fn expand_ancestors(&mut self, path: &Path) {
+        for dir in path.ancestors().skip(1) {
+            self.collapsed.remove(dir);
+        }
+    }
+
+    fn reveal(&mut self, path: &Path) -> Option<(usize, usize)> {
+        let pos = *self.order.positions.get(path)?;
+        if self.order.visible_row(pos).is_none() {
+            self.expand_ancestors(path);
+            self.rebuild_rows();
+        }
+        Some((self.order.indices[pos], self.order.visible_row(pos)?))
     }
 
     fn toggle(&mut self, path: &Path) {
@@ -9330,6 +9443,28 @@ mod tests {
                 file_row(4, 1)
             ]
         );
+    }
+
+    #[test]
+    fn locate_file_reveals_only_its_ancestors_and_uses_the_full_path() {
+        let files = [
+            file("other/view.rs"),
+            file("src/a/view.rs"),
+            file("src/b/view.rs"),
+        ];
+        let mut tree = ChangeTree::default();
+        tree.replace_files(&files, &[]);
+        for dir in ["other", "src/a", "src/b", "src"] {
+            tree.toggle(Path::new(dir));
+        }
+        assert_eq!(tree.reveal(Path::new("view.rs")), None);
+        assert!(tree.hidden(Path::new("src/b/view.rs")));
+        let (source, row) = tree.reveal(Path::new("src/b/view.rs")).unwrap();
+        assert_eq!(source, 2);
+        assert_eq!(tree.rows[row], file_row(2, 2));
+        assert!(tree.hidden(Path::new("src/a/view.rs")));
+        assert!(tree.hidden(Path::new("other/view.rs")));
+        assert_eq!(tree.reveal(Path::new("src/b/view.rs")), Some((source, row)));
     }
 
     #[test]

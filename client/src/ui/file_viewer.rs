@@ -2293,7 +2293,7 @@ impl DesktopView {
                 Some(short_hash),
                 cx,
                 move |view, _, window, cx| {
-                    view.locate_file_commit(&target, &oid_locate, window, cx);
+                    view.locate_file_commit(&target, &oid_locate, None, window, cx);
                 },
             ),
             menu_item(

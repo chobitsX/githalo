@@ -13,7 +13,7 @@ use super::{
 use crate::{
     branch_ops::{self, BranchSnapshot},
     conflict_ops::{self, ConflictStrategy, ThreeWayConflict},
-    history::{self, BlameLine, ChangedFile, Commit},
+    history::{self, BlameLine, ChangedFile, FileRevision},
     history_ops::{
         self, DropChangesOutcome, ResetMode, ResetPreview, RevertAbortOutcome, RevertOptions,
         RevertOutcome, RevertPreview, RevertStatus, TagInfo,
@@ -337,7 +337,7 @@ pub struct FileInspectData {
     pub target: WorktreeTarget,
     pub path: PathBuf,
     pub revision: String,
-    pub commits: Arc<Vec<Commit>>,
+    pub history: Arc<Vec<FileRevision>>,
     pub blame: Arc<Vec<BlameLine>>,
     pub history_pending: bool,
     pub blame_pending: bool,
@@ -433,7 +433,7 @@ impl RepoOpsState {
             && data.history_error.is_none()
             && data.blame_error.is_none()
             && data.blame.len() <= 15_000
-            && data.commits.len() <= 512
+            && data.history.len() <= 512
         {
             self.inspections
                 .put((data.revision.clone(), data.path.clone()), data.clone());
@@ -510,7 +510,7 @@ pub(super) enum RepoOpEvent {
         note: String,
         result: Result<(PathBuf, String), String>,
     },
-    FileHistory(u64, Result<Vec<Commit>, String>),
+    FileHistory(u64, Result<Vec<FileRevision>, String>),
     FileBlame(u64, Result<Vec<BlameLine>, String>),
     CompareRevisions(u64, Result<Box<CompareRevisionsData>, String>),
     CompareDiff(u64, ChangedFile, Result<String, String>),
@@ -1767,7 +1767,7 @@ impl Workspace {
                     target: target.clone(),
                     revision: revision.clone(),
                     path: path.clone(),
-                    commits: Arc::default(),
+                    history: Arc::default(),
                     blame: Arc::default(),
                     history_pending: true,
                     blame_pending: true,
@@ -1790,7 +1790,7 @@ impl Workspace {
                                 }
                             }
                         });
-                        let result = history::file_history_at(&target.root, &revision, &path);
+                        let result = history::file_revisions_at(&target.root, &revision, &path);
                         if current() {
                             let _ = sender.send_blocking(super::Update(event(
                                 RepoOpEvent::FileHistory(request, result),
@@ -2372,7 +2372,7 @@ impl Workspace {
                     let mut next = (**data).clone();
                     next.history_pending = false;
                     match result {
-                        Ok(rows) => next.commits = Arc::new(rows),
+                        Ok(rows) => next.history = Arc::new(rows),
                         Err(e) => next.history_error = Some(e),
                     }
                     self.repo_ops.file_inspect_loading = next.blame_pending;

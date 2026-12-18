@@ -591,6 +591,7 @@ impl DesktopView {
         let search =
             cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
+            view.history_details.cancel_file_location();
             view.workspace.cancel_commit_location();
             view.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
             cx.notify();
@@ -2284,6 +2285,9 @@ impl DesktopView {
     }
 
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
+        if action.cancels_commit_location() {
+            self.history_details.cancel_file_location();
+        }
         if let Action::ShowPanel(panel) = &action {
             self.set_hovered_hint(None, cx);
             self.dismiss_group_inspection(cx);
@@ -2416,7 +2420,7 @@ impl DesktopView {
         self.history_details
             .sync_log(&self.workspace, &mut self.log_scroll);
         self.reveal_file_commit(cx);
-        let (selection, job) = self.history_details.update_async(&self.workspace, cx);
+        let (selection, job) = self.history_details.update_async(&mut self.workspace, cx);
         if let Some(patch) = self.history_details.patch_ref() {
             self.schedule_patch_highlight(patch, job, cx);
         }
@@ -2426,6 +2430,10 @@ impl DesktopView {
         if selection.commit {
             self.change_scroll = UniformListScrollHandle::new();
             self.commit_refs_scroll = UniformListScrollHandle::new();
+        }
+        if let Some(row) = selection.located_row {
+            self.change_scroll
+                .scroll_to_item_strict(row, gpui::ScrollStrategy::Center);
         }
         if selection.file {
             self.set_hovered_hint(None, cx);

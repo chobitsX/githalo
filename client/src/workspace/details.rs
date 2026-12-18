@@ -823,9 +823,17 @@ impl Workspace {
     }
 
     pub(super) fn select_file(&mut self, path: &Path) {
+        if let Some(index) = self.changes.iter().position(|f| f.path == path) {
+            self.select_indexed_file(index, path);
+        }
+    }
+
+    /// The virtualized change tree already knows the source index. Verify its
+    /// exact path against the live changes before starting the usual patch read.
+    pub fn select_indexed_file(&mut self, index: usize, path: &Path) {
         let (Some(target), Some(file)) = (
             self.current_target(),
-            self.changes.iter().find(|f| f.path == path).cloned(),
+            self.changes.get(index).filter(|f| f.path == path).cloned(),
         ) else {
             return;
         };

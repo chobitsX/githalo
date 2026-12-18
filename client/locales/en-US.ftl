@@ -1393,6 +1393,7 @@ log-load-earlier = Load earlier
 log-loading-diff-action = Loading Diff…
 log-locating-commit = Locating commit { $oid }…
 log-cannot-locate-commit = Could not find commit { $oid }. Refresh file history and try again.
+log-file-not-in-commit = Located commit { $oid }, but { $path } is not in its changed files.
 log-loading-recent-commits-action = Loading recent commits…
 log-matches-loaded =
     { $count ->
@@ -2344,6 +2345,7 @@ settings-loading-tags-action = Loading tags…
 settings-local-date-time-e-g-2026-12 = Local date and time, e.g. 2026-12-12 14:30
 settings-local-git-config-defines-http-proxy-selecting = Local .git/config defines http.proxy ({ $local-proxy }); selecting Direct or Custom overrides it at runtime without modifying .git/config
 settings-locate = Show in History
+settings-locate-file = Show File in History
 settings-manage-http-https-socks5-proxies = Manage HTTP, HTTPS, and SOCKS5 proxies
 settings-manage-push-tags = Manage & Push Tags
 settings-manage-remotes = Manage Remotes

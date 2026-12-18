@@ -1352,36 +1352,71 @@ pub fn file_history(root: &Path, path: &Path) -> Result<Vec<Commit>, String> {
 
 /// List commits touching `path` (following renames) reachable from `revision` (`"HEAD"` or commit OID).
 pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<Commit>, String> {
+    Ok(file_revisions_at(root, revision, path)?
+        .into_iter()
+        .map(|entry| entry.commit)
+        .collect())
+}
+
+/// One file-history row, including its path on the commit side of a rename.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileRevision {
+    pub commit: Commit,
+    pub path: PathBuf,
+}
+
+pub fn file_revisions_at(
+    root: &Path,
+    revision: &str,
+    path: &Path,
+) -> Result<Vec<FileRevision>, String> {
     if revision != "HEAD" && !is_oid(revision.as_bytes()) {
         return Err(tr!(REVISION_INVALID_COMMIT_REVISION).into());
     }
     verify_worktree_path(path)?;
     let mut cmd = read_command(root);
+    // --follow can cross both renames and copies. Request the historical
+    // filename in the very same walk, never a separate query per commit.
     cmd.args([
         "log",
         "--follow",
+        "--root",
+        "--name-only",
+        "--no-notes",
         "--no-show-signature",
         "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
         "-z",
         "--max-count=150",
-        COMMIT_LOG_FORMAT,
+        "--format=%x00%H%x00%P%x00%an%x00%as%x00%at%x00%s",
         revision,
         "--",
     ])
     .arg(crate::platform::git_path(path));
-    let data = run(&mut cmd)?;
+    parse_file_revisions(&bounded_changes_output(&mut cmd)?, path)
+}
+
+fn parse_file_revisions(data: &[u8], requested: &Path) -> Result<Vec<FileRevision>, String> {
     if data.is_empty() {
         return Ok(Vec::new());
     }
-    let mut iter = fields(&data);
-    let mut commits = Vec::new();
-    while let Some(oid) = iter.next() {
+    let invalid = || tr!(REVISION_GIT_RETURNED_INCOMPLETE_FILE_HISTORY_RECORD).to_owned();
+    let mut iter = fields(data).peekable();
+    let mut entries = Vec::new();
+    // Empty field before every header. Consume all six fixed fields first:
+    // parents and subject may themselves be empty. Paths are NUL-delimited.
+    while let Some(marker) = iter.next() {
+        if !marker.is_empty() || entries.len() >= 150 {
+            return Err(invalid());
+        }
+        let oid = iter.next().filter(|oid| is_oid(oid)).ok_or_else(invalid)?;
         let mut next = || {
             iter.next()
                 .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| tr!(REVISION_GIT_RETURNED_INCOMPLETE_FILE_HISTORY_RECORD).to_owned())
+                .ok_or_else(invalid)
         };
-        commits.push(Commit {
+        let commit = Commit {
             oid: String::from_utf8_lossy(oid).into_owned(),
             parents: next()?.split_whitespace().map(String::from).collect(),
             author: next()?,
@@ -1389,9 +1424,26 @@ pub fn file_history_at(root: &Path, revision: &str, path: &Path) -> Result<Vec<C
             timestamp: next()?.trim().parse::<i64>().ok(),
             subject: next()?,
             refs: Vec::new(),
-        });
+        };
+        let mut path = requested.to_owned();
+        if let Some(raw) = iter.next_if(|raw| !raw.is_empty()) {
+            let raw = raw
+                .strip_prefix(b"\r\n")
+                .or_else(|| raw.strip_prefix(b"\n"))
+                .unwrap_or(raw);
+            if !raw.is_empty() {
+                path = PathBuf::from(os_string(raw)?);
+                verify_worktree_path(&path)?;
+            }
+            // For a non-unique pathspec only accept the original exact path.
+            if iter.peek().is_some_and(|s| !s.is_empty()) {
+                while iter.next_if(|s| !s.is_empty()).is_some() {}
+                path = requested.to_owned();
+            }
+        }
+        entries.push(FileRevision { commit, path });
     }
-    Ok(commits)
+    Ok(entries)
 }
 
 /// Annotate (blame) a file at `revision` (e.g. a commit OID or `"HEAD"`).
@@ -2588,6 +2640,22 @@ mod tests {
             ),
             "2026-12-07 18:01:09"
         );
+    }
+
+    #[test]
+    fn file_revisions_keep_empty_headers_and_literal_whitespace_in_paths() {
+        let oid = "a".repeat(40);
+        let parent = "b".repeat(40);
+        let records = format!(
+            "\0{oid}\0{parent}\0A\x002026-01-01\x001\0\0\nnew file.rs\0\0{parent}\0\0B\x002026-01-01\x002\0root\0\nold\nfile.rs\0"
+        );
+        let entries = parse_file_revisions(records.as_bytes(), Path::new("new file.rs")).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].commit.subject.is_empty());
+        assert_eq!(entries[0].path, Path::new("new file.rs"));
+        assert!(entries[1].commit.parents.is_empty());
+        assert_eq!(entries[1].path, Path::new("old\nfile.rs"));
+        assert!(parse_file_revisions(b"\0bad\0", Path::new("a")).is_err());
     }
 
     #[test]

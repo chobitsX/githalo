@@ -12,6 +12,7 @@ pub(super) const SASH_WIDTH: Pixels = px(5.);
 #[derive(Default)]
 pub(in crate::ui) struct PreviewState {
     commit_index: Option<usize>,
+    pub(super) located: bool,
     details_open: bool,
     files_open: Option<bool>,
     scroll: UniformListScrollHandle,
@@ -28,7 +29,7 @@ impl PreviewState {
                 .map(|c| &c.oid)
                 != Some(oid)
         {
-            self.commit_index = workspace.commits.iter().position(|c| &c.oid == oid);
+            self.commit_index = workspace.commit_position(oid);
         }
         let (order, _) = changes.file_order(workspace);
         if let Some(row) = workspace
@@ -44,6 +45,14 @@ impl PreviewState {
                 self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
             }
         }
+    }
+
+    pub(super) fn reveal(&mut self, row: usize) {
+        self.located = true;
+        self.details_open = false;
+        self.files_open = Some(true);
+        self.scroll
+            .scroll_to_item_strict(row, ScrollStrategy::Center);
     }
 
     pub(super) fn width(&self, available: Pixels, default: Pixels, scale: f32) -> Pixels {
@@ -139,8 +148,9 @@ impl DesktopView {
             .and_then(|i| self.workspace.commits.get(i))
             .filter(|c| self.workspace.selected_commit.as_ref() == Some(&c.oid));
         let multi = self.workspace.selected_commits.len() > 1;
-        let can_switch =
-            self.workspace.changes.len() > 1 || !self.workspace.parent_changes.is_empty();
+        let can_switch = state.located
+            || self.workspace.changes.len() > 1
+            || !self.workspace.parent_changes.is_empty();
         let show_files = state.show_files(can_switch, height, scale);
         let expanded = state.details_open;
         let title = if expanded {

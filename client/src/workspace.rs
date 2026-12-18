@@ -282,6 +282,26 @@ pub enum Action {
     ClearMessage,
 }
 
+impl Action {
+    /// The commit lookup and its follow-up file selection share the same
+    /// cancellation rules, including a manual re-selection of the same row.
+    pub fn cancels_commit_location(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectCommit(_)
+                | Self::SelectCommits { .. }
+                | Self::SelectFile(_)
+                | Self::SelectParentFile { .. }
+                | Self::CloseDiff
+                | Self::SetBranchFilter(_)
+                | Self::LoadMoreHistory
+                | Self::ShowPanel(_)
+                | Self::ActivateProjectFile(Some(_))
+                | Self::OpenProjectFile(_)
+        )
+    }
+}
+
 // Only the originating worker can construct a result. Consumers feed it back to apply().
 pub struct Update(Event);
 
@@ -1036,18 +1056,7 @@ impl Workspace {
     }
 
     pub fn dispatch(&mut self, action: Action) {
-        if self.browse.locating.is_some()
-            && matches!(
-                &action,
-                Action::SelectCommit(_)
-                    | Action::SelectCommits { .. }
-                    | Action::SetBranchFilter(_)
-                    | Action::LoadMoreHistory
-                    | Action::ShowPanel(_)
-                    | Action::ActivateProjectFile(Some(_))
-                    | Action::OpenProjectFile(_)
-            )
-        {
+        if self.browse.locating.is_some() && action.cancels_commit_location() {
             self.cancel_commit_location();
         }
         match action {
