@@ -130,6 +130,7 @@
 
 - **双模式变更树与精准局部提交**：默认**合并视图**采用**纯 UI 复选框原子提交**——以醒目橙色 `U` 徽标区分未跟踪文件，勾选不提前污染 Git 暂存区、文件列表绝不跳动瞬移；同时支持一键切换经典「已暂存 / 未暂存」双区视图（三态复选框直连 Git Index，局部 Hunk 自动呈现半选态 `−`）。支持按文件或单个变更块暂存/取消暂存/局部提交，内置 7 键专业工具栏、右键加入 `.gitignore` / 回滚 / 搁置 / 编辑器打开、提交历史消息下拉、`⌘Enter` / `Ctrl+Enter` 快速提交、提交前审查窗口以及 `-s` Signed-off-by、`--no-verify`、Conventional 前缀选项。
 - **双模式分支与标签树**：按 `HEAD / Local / Remote / Tags` 分组展示，支持 `/` 目录折叠、星标置顶、实时搜索、单击筛选历史，以及完整右键菜单（检出远端跟踪分支、Checkout & Rebase、修订对比、与工作树 Diff、`F2` 重命名与安全删除）。
+- **标签位置**　点击「标签」旁的刷新图标核对所选远端。标签树和提交详情用电脑、云朵、带勾云朵、警告图标分别表示仅本地、仅远端、两端一致和同名差异，悬停可查看目标及核对时间。问号表示尚未核对，时钟表示上次结果。核对只读取远端引用，不会下载对象或修改标签。
 - **可视化交互式 Rebase 与中断恢复**：支持标准 Rebase（含 `--autostash`）与可视化交互式 Rebase（上下调序、`Pick / Reword / Squash / Fixup / Drop` 与改写提交说明）；冲突中断后显示持久进度横幅，重启应用仍可无缝 `Continue / Skip / Abort`。
 - **内置三方冲突解决器**：按操作语义（Merge / Rebase / Cherry-pick / Revert）清晰标注 `Base / Yours / Theirs`，支持一键采用本地、采用传入、保留双方，或在内置多行编辑器中直接修改并保存暂存。
 - **Merge、Cherry-pick、Reset 与 Revert**：合并支持快进 / `--no-ff` / `--ff-only` / `--squash`；Cherry-pick 支持 `-x` 与合并提交 `-m`；支持 Undo Commit（`--soft HEAD^`）、Reset（`Soft / Mixed / Hard / Keep`）与 Revert（含完整冲突恢复）。

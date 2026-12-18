@@ -3386,3 +3386,30 @@ cross-no-data = 暂无预览
 cross-cut = 预览已截断
 cross-year-range = 请选择 1970 年及以后的日期。
 nav-checking-state = 正在检查仓库状态，校验完成前暂不可操作。
+
+## 标签位置
+tag-check = 核对 { $remote } 的标签
+tag-choose = 选择远端
+tag-scope = 与 { $remote } 比较标签
+tag-checking = 正在核对 { $remote } 的标签…
+tag-unknown = 本地已有，{ $remote } 待核对
+tag-local-only = 仅本地 · { $remote } 未列出此标签
+tag-remote-only = 仅远端 · { $remote }
+tag-same = 本地与 { $remote } 一致
+tag-different = 目标不同
+    本地 { $local } · { $remote } { $other }
+tag-objects-differ = 提交相同，标签对象不同
+    本地 { $local } · { $remote } { $other }
+tag-checked = { $status }
+    { $oid } · { $time } 核对
+tag-stale = 上次结果 · { $status }
+tag-expired = 上次核对时间为 { $time }，请刷新确认。
+tag-failed = 无法核对 { $remote }，请检查访问权限和网络后重试。
+tag-timeout = 核对标签超时，点击重试。
+tag-limit = 远端标签列表超过大小限制。
+tag-invalid = 远端标签列表不完整或无效，点击重试。
+tag-not-in-log = 当前已加载的历史中没有目标 { $oid }，未下载任何内容。
+tag-recheck-first = 请先刷新远端标签再定位提交。
+tag-aria = { $name } · { $status }
+tag-checked-pair = { $status }
+    { $time } 核对

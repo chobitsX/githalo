@@ -3590,3 +3590,30 @@ cross-no-data = No preview available
 cross-cut = Preview truncated
 cross-year-range = Choose a date from 1970 onwards.
 nav-checking-state = Checking repository state. Actions are temporarily unavailable.
+
+## Tag locations
+tag-check = Check tags on { $remote }
+tag-choose = Select remote
+tag-scope = Compare tags with { $remote }
+tag-checking = Checking tags on { $remote }…
+tag-unknown = Local tag · { $remote } not checked
+tag-local-only = Local only · Not listed by { $remote }
+tag-remote-only = Remote only · { $remote }
+tag-same = Local and { $remote } match
+tag-different = Different targets
+    Local { $local } · { $remote } { $other }
+tag-objects-differ = Same commit, different tag objects
+    Local { $local } · { $remote } { $other }
+tag-checked = { $status }
+    { $oid } · Checked { $time }
+tag-stale = Previous result · { $status }
+tag-expired = Last check at { $time }. Refresh to verify.
+tag-failed = Cannot check { $remote }. Check access and retry.
+tag-timeout = Tag check timed out. Click to retry.
+tag-limit = Remote tag list exceeds the size limit.
+tag-invalid = Incomplete or invalid tag list. Click to retry.
+tag-not-in-log = Target { $oid } is outside the loaded history. Nothing downloaded.
+tag-recheck-first = Refresh remote tags before locating this commit.
+tag-aria = { $name } · { $status }
+tag-checked-pair = { $status }
+    Checked { $time }

@@ -214,6 +214,11 @@ impl WriteRecord {
 pub(super) enum Effect {
     IndexChanged(String),
     Changed(String),
+    TagPushed {
+        message: String,
+        remote: String,
+        name: String,
+    },
     Conflicted(String),
     Pulled {
         branch_name: String,
@@ -1287,6 +1292,14 @@ impl Workspace {
             Effect::Conflicted(text) => {
                 conflicted = true;
                 Ok(text)
+            }
+            Effect::TagPushed {
+                message,
+                remote,
+                name,
+            } => {
+                self.last_tag_push = Some((target.clone(), remote, name));
+                Ok(message)
             }
             Effect::Changed(text) | Effect::IndexChanged(text) => Ok(text),
             Effect::Committed { message, oid } => {

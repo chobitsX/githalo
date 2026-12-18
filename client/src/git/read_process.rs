@@ -1,7 +1,10 @@
 //! Cancellation for read-only Git jobs, including commands started via wrappers.
 //! A grandchild holding a pipe must not keep an expired job alive.
 use crate::wsl::GitCommandExt as _;
-use std::process::{Child, Command};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::Duration;
 
 pub(crate) struct ReadProcess {
     pub(crate) child: Child,
@@ -81,4 +84,70 @@ impl Drop for Job {
         // SAFETY: this guard owns the job handle.
         unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
     }
+}
+
+/// Read at most cap + 1 bytes. A search may display a partial list, but
+/// check-ignore must reject truncated input or output. Drain both pipes
+/// concurrently and stop the whole process group on cancellation.
+pub(crate) fn read_bounded(
+    mut cmd: Command,
+    input: Option<&[u8]>,
+    cap: usize,
+    live: &(impl Fn() -> bool + Sync),
+) -> Option<Vec<u8>> {
+    if !live() {
+        return None;
+    }
+    cmd.stdin(if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut process = ReadProcess::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::null())).ok()?;
+    let stdout = process.child.stdout.take()?;
+    let stdin = process.child.stdin.take();
+    let mut output = Vec::new();
+    thread::scope(|scope| {
+        let writer = input
+            .zip(stdin)
+            .map(|(data, mut pipe)| scope.spawn(move || pipe.write_all(data)));
+        let reader = scope.spawn(|| stdout.take(cap as u64 + 1).read_to_end(&mut output));
+        while !reader.is_finished() {
+            if !live() {
+                process.stop();
+                return None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let size = reader.join().ok().and_then(Result::ok);
+        if size.is_none_or(|n| n > cap) {
+            process.stop();
+            return size;
+        }
+        let status = loop {
+            if !live() {
+                process.stop();
+                return None;
+            }
+            if writer.as_ref().is_none_or(|job| job.is_finished()) {
+                match process.child.try_wait() {
+                    Ok(Some(status)) => break status,
+                    Ok(None) => {}
+                    Err(_) => {
+                        process.stop();
+                        return None;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        if let Some(writer) = writer {
+            writer.join().ok()?.ok()?;
+        }
+        // check-ignore returns 1 when none of the input paths match.
+        size.filter(|&n| {
+            status.success() || (input.is_some() && n == 0 && status.code() == Some(1))
+        })
+    })?;
+    Some(output)
 }

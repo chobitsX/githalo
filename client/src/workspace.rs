@@ -421,6 +421,8 @@ pub struct Workspace {
     pub repo_ops: RepoOpsState,
     pub shelves: ShelfState,
     pub last_commit: Option<CommitReceipt>,
+    /// Only a successful explicit single-tag push requests a new advertisement.
+    pub last_tag_push: Option<(WorktreeTarget, String, String)>,
     writes: BTreeMap<WorktreeId, daily::WriteRecord>,
     batch_fetch: Option<status::BatchFetchTracker>,
     pub ready: bool,
@@ -545,6 +547,7 @@ impl Workspace {
                 repo_ops: RepoOpsState::default(),
                 shelves: ShelfState::default(),
                 last_commit: None,
+                last_tag_push: None,
                 writes: BTreeMap::new(),
                 batch_fetch: None,
                 ready: false,

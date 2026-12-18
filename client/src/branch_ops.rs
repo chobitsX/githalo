@@ -15,6 +15,7 @@ use crate::git::{
 use crate::worktree::WorktreeTarget;
 
 mod remote;
+pub mod tag_locations;
 
 pub use remote::{
     PullStrategy, PushOptions, RemoteFailure, RemoteOperation, RemoteOutcome, RemotePreview,
@@ -115,6 +116,8 @@ pub struct RemoteBranch {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TagBranch {
+    /// Raw ref target, including the tag object for annotated tags.
+    pub raw_oid: String,
     pub name: String,
     pub reference: OsString,
     pub oid: String,
@@ -126,6 +129,8 @@ pub struct BranchSnapshot {
     branches: Vec<LocalBranch>,
     remote_branches: Vec<RemoteBranch>,
     tags: Vec<TagBranch>,
+    tag_remotes: tag_locations::TagRemotes,
+    tag_version: [u8; 32],
 }
 
 impl BranchSnapshot {
@@ -156,7 +161,8 @@ impl BranchSnapshot {
 
 pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> {
     let state = WorktreeState::read(target)?;
-    let remotes = configured_remotes(&state);
+    let tag_remotes = tag_locations::TagRemotes::read(&state).unwrap_or_default();
+    let remotes = &tag_remotes.names;
     let output = checked(
         state.command().env("LC_ALL", "C").args([
             "for-each-ref",
@@ -174,6 +180,8 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
     let mut remaining = output.as_slice();
     let mut branches = Vec::new();
     let mut remote_branches = Vec::new();
+    use sha2::{Digest, Sha256};
+    let mut tag_hash = Sha256::new();
     let mut tags = Vec::new();
     while !remaining.is_empty() {
         let mut next = || {
@@ -214,7 +222,7 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
             });
         } else if let Some(remote_tail) = reference.strip_prefix(REMOTES) {
             let full_short = String::from_utf8_lossy(remote_tail).into_owned();
-            let Some((remote, short_name)) = split_remote_branch(&full_short, &remotes) else {
+            let Some((remote, short_name)) = split_remote_branch(&full_short, remotes) else {
                 continue;
             };
             // 仅排除 `<remote>/HEAD` 指针，不误伤名为 `feature/HEAD` 的真实分支。
@@ -237,7 +245,11 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
             if !is_oid(target_oid) {
                 continue;
             }
+            tag_hash.update(reference);
+            tag_hash.update([0]);
+            tag_hash.update(oid_raw);
             tags.push(TagBranch {
+                raw_oid: object_id(oid_raw)?,
                 name: String::from_utf8_lossy(tag_tail).into_owned(),
                 reference: os_string(reference)?,
                 oid: object_id(target_oid)?,
@@ -248,6 +260,8 @@ pub fn read_branches(target: &WorktreeTarget) -> Result<BranchSnapshot, String> 
         state,
         branches,
         remote_branches,
+        tag_remotes,
+        tag_version: tag_hash.finalize().into(),
         tags,
     })
 }

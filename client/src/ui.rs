@@ -49,6 +49,7 @@ mod scrollbar;
 mod shelf;
 mod sidebar;
 mod stash;
+mod tag_locations;
 mod text_field;
 mod toolbar;
 mod updater_ui;
@@ -391,6 +392,7 @@ pub struct DesktopView {
     images: image_diff::Images,
     custom_tabs: change_menu::CustomTabsUi,
     branches_ui: branches::BranchesPanelUi,
+    tag_locations: tag_locations::TagLocations,
     file_viewer_ui: file_viewer::FileViewerUi,
     daily_ui: DailyUi,
     stash_ui: StashUi,
@@ -775,6 +777,7 @@ impl DesktopView {
             images: Default::default(),
             custom_tabs: change_menu::CustomTabsUi::default(),
             branches_ui,
+            tag_locations: Default::default(),
             file_viewer_ui,
             daily_ui: DailyUi::default(),
             stash_ui: StashUi::default(),

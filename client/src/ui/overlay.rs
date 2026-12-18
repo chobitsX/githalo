@@ -85,6 +85,7 @@ pub(super) enum MenuKind {
     },
     BranchTreeItem(BranchMenuTarget),
     BranchTreeSettings,
+    TagRemotes,
     ProjectEntry(ProjectEntryMenuTarget),
     EditorGutter {
         path: PathBuf,
@@ -243,7 +244,7 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
         MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(_) => 320.,
-        MenuKind::BranchTreeSettings => 272.,
+        MenuKind::BranchTreeSettings | MenuKind::TagRemotes => 272.,
         MenuKind::ProjectEntry(_) => 264.,
         MenuKind::EditorGutter { .. } => 272.,
         MenuKind::EditorBlameCommit { .. } => 260.,
@@ -1557,6 +1558,7 @@ impl DesktopView {
             } => self.branch_action_items(snapshot, reference, name, *is_current, *occupied, cx),
             MenuKind::BranchTreeItem(target) => self.branch_tree_item_menu(target, cx),
             MenuKind::BranchTreeSettings => self.branch_tree_settings_menu(cx),
+            MenuKind::TagRemotes => self.tag_remote_menu(cx),
             MenuKind::ProjectEntry(target) => self.project_entry_menu_items(target, cx),
             MenuKind::EditorGutter { path, line_idx } => {
                 self.editor_gutter_menu_items(path, *line_idx, cx)

@@ -226,3 +226,81 @@ fn compare_with_working_tree_detects_branch_and_disk_changes() {
     let snap = branch_ops::read_branches(&target).expect("read_branches dirty");
     assert_eq!(snap.head_oid(), Some(base_oid.as_str()));
 }
+
+#[test]
+fn tag_locations_compare_real_refs_without_writing_or_fetching() {
+    let (_dir, target, bare) = setup_repo_with_remote();
+    let root = &target.root;
+    let second = bare.with_file_name("other.git");
+    git(root, &["init", "--bare", second.to_str().unwrap()]);
+    git(
+        root,
+        &["remote", "add", "team/mirror", second.to_str().unwrap()],
+    );
+    let first = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["tag", "moved"]);
+    git(root, &["push", "origin", "refs/tags/moved"]);
+    git(root, &["commit", "--allow-empty", "-m", "second"]);
+    let head = git(root, &["rev-parse", "HEAD"]);
+    git(root, &["tag", "both"]);
+    git(root, &["tag", "-a", "published", "-m", "publication"]);
+    git(root, &["tag", "-a", "edited", "-m", "old"]);
+    git(root, &["tag", "-a", "仅远端", "-m", "remote"]);
+    git(
+        root,
+        &["push", "origin", "both", "published", "edited", "仅远端"],
+    );
+    git(root, &["tag", "-d", "仅远端"]);
+    git(root, &["tag", "-f", "moved"]);
+    git(root, &["tag", "-f", "-a", "edited", "-m", "new"]);
+    git(root, &["tag", "local"]);
+    git(root, &["push", "team/mirror", "local"]);
+    let before = git(root, &["show-ref"]);
+    let snap = read_branches(&target).unwrap();
+    assert_eq!(snap.tag_remotes(), ["team/mirror", "origin"]);
+    let origin = snap.read_remote_tags("origin", || true).unwrap();
+    assert!(origin.get("local").is_none());
+    assert_eq!(origin.get("moved").unwrap().target(), first);
+    assert_eq!(snap.local_tag("moved").unwrap().oid, head);
+    for name in ["both", "published", "edited"] {
+        let here = snap.local_tag(name).unwrap();
+        let there = origin.get(name).unwrap();
+        assert_eq!(here.oid, there.target());
+        assert_eq!(here.raw_oid == there.raw, name != "edited");
+    }
+    let projection = origin.local_projection(&snap, || true).unwrap();
+    assert_eq!(projection.names, ["仅远端"]);
+    assert_eq!(projection.direct[&head][0].name, "仅远端");
+    assert!(!projection.direct.contains_key(&first));
+    let mirror = snap.read_remote_tags("team/mirror", || true).unwrap();
+    assert!(mirror.get("both").is_none());
+    assert_eq!(mirror.get("local").unwrap().target(), head);
+    assert_eq!(before, git(root, &["show-ref"]));
+    assert!(snap.read_remote_tags("origin", || false).is_err());
+    assert!(
+        snap.read_remote_tags(bare.to_str().unwrap(), || true)
+            .is_err()
+    );
+    git(root, &["tag", "-d", "published"]);
+    let changed = read_branches(&target).unwrap();
+    assert!(snap.same_tag_source(&changed));
+    assert!(!snap.same_local_tags(&changed));
+    assert_eq!(
+        origin.local_projection(&changed, || true).unwrap().names,
+        ["published", "仅远端"]
+    );
+    git(
+        root,
+        &["remote", "set-url", "origin", second.to_str().unwrap()],
+    );
+    let replaced = read_branches(&target).unwrap();
+    assert!(!snap.same_tag_source(&replaced));
+    assert!(snap.read_remote_tags("origin", || true).is_err());
+    assert!(
+        replaced
+            .read_remote_tags("origin", || true)
+            .unwrap()
+            .get("local")
+            .is_some()
+    );
+}

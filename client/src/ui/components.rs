@@ -468,6 +468,11 @@ pub(super) enum Icon {
     Star,
     StarFilled,
     Tag,
+    TagLocal,
+    TagRemote,
+    TagBoth,
+    TagDifferent,
+    TagUnknown,
     Target,
     Upload,
     #[cfg(target_os = "linux")]
@@ -906,6 +911,42 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                     filled.close();
                     fill_path = Some(filled);
                     &[]
+                }
+                Icon::TagLocal => {
+                    draw(&[(1.7, 2.5), (14.3, 2.5), (14.3, 11.), (1.7, 11.), (1.7, 2.5)]);
+                    draw(&[(8., 11.), (8., 13.6)]);
+                    draw(&[(5., 13.6), (11., 13.6)]);
+                    &[]
+                }
+                Icon::TagRemote | Icon::TagBoth => {
+                    let check = matches!(kind, Icon::TagBoth);
+                    stroke.move_to(at(if check { 5. } else { 11.7 }, 12.));
+                    stroke.line_to(at(4.2, 12.));
+                    stroke.arc_to(rad(3.2), px(0.), false, true, at(3.7, 5.65));
+                    stroke.arc_to(rad(4.4), px(0.), false, true, at(12.25, 5.65));
+                    if check {
+                        stroke.arc_to(rad(3.2), px(0.), false, true, at(14.45, 6.9));
+                        stroke.move_to(at(6.6, 10.5));
+                        stroke.line_to(at(9.3, 13.2));
+                        stroke.line_to(at(14.8, 8.3));
+                    } else {
+                        stroke.arc_to(rad(3.2), px(0.), false, true, at(11.7, 12.));
+                    }
+                    &[]
+                }
+                Icon::TagDifferent => {
+                    draw(&[(8., 1.5), (14.8, 14.), (1.2, 14.), (8., 1.5)]);
+                    draw(&[(8., 5.6), (8., 9.2)]);
+                    &[(8., 11.4)]
+                }
+                Icon::TagUnknown => {
+                    stroke.move_to(at(14.3, 8.));
+                    stroke.arc_to(rad(6.3), px(0.), false, true, at(1.7, 8.));
+                    stroke.arc_to(rad(6.3), px(0.), false, true, at(14.3, 8.));
+                    stroke.move_to(at(6., 6.5));
+                    stroke.arc_to(rad(2.), px(0.), true, true, at(8., 8.35));
+                    stroke.line_to(at(8., 9.5));
+                    &[(8., 11.5)]
                 }
                 Icon::Tag => {
                     draw(&[

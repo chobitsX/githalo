@@ -987,11 +987,11 @@ impl Workspace {
             } => {
                 self.write(target.clone(), move || {
                     history_ops::push_tag(&target, &remote, &name)?;
-                    Ok(Effect::Changed(tr_format!(
-                        OperationPushedTag,
+                    Ok(Effect::TagPushed {
+                        message: tr_format!(OperationPushedTag, name, remote),
+                        remote,
                         name,
-                        remote
-                    )))
+                    })
                 });
             }
             RepoOpAction::CreateBranchAt {

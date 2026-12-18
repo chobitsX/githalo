@@ -1,3 +1,4 @@
+use githalo::branch_ops::tag_locations::RemoteOnly;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -5,7 +6,6 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use githalo::branch_ops::{BranchSnapshot, LocalBranch, RemoteBranch, RemoteOperation, TagBranch};
@@ -31,6 +31,33 @@ const BRANCHES_MIN_WIDTH: f32 = 186.;
 const BRANCHES_MAX_WIDTH: f32 = 400.;
 
 #[derive(Default)]
+struct TreeRows {
+    items: Vec<BranchTreeRow>,
+    positions: std::collections::HashMap<String, usize>,
+}
+impl std::ops::Deref for TreeRows {
+    type Target = [BranchTreeRow];
+    fn deref(&self) -> &Self::Target {
+        &self.items
+    }
+}
+impl TreeRows {
+    fn build(
+        snap: &BranchSnapshot,
+        opts: &TreeBuildOptions<'_>,
+        extra: Option<&RemoteOnly>,
+    ) -> Self {
+        let items = build_tree(snap, opts, extra);
+        let positions = items
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.key().to_owned(), i))
+            .collect();
+        Self { items, positions }
+    }
+}
+
+#[derive(Default)]
 struct BranchesTreeCache {
     has_head: bool,
     snapshot: Option<Arc<BranchSnapshot>>,
@@ -41,7 +68,9 @@ struct BranchesTreeCache {
     collapsed_version: u64,
     locale: Option<githalo::i18n::Locale>,
     favorites: BTreeSet<String>,
-    rows: Rc<Vec<BranchTreeRow>>,
+    rows: Arc<TreeRows>,
+    extra: Option<std::sync::Weak<RemoteOnly>>,
+    pending: Option<Arc<()>>,
 }
 
 // Render-only rows for switching back to a recent worktree. Never reuse
@@ -225,6 +254,10 @@ pub(super) enum BranchTreeRow {
         oid: String,
         is_favorite: bool,
     },
+    RemoteTag {
+        key: String,
+        name: String,
+    },
     Tag {
         key: String,
         depth: usize,
@@ -246,6 +279,7 @@ impl BranchTreeRow {
             | Self::Folder { key, .. }
             | Self::LocalBranch { key, .. }
             | Self::RemoteBranch { key, .. }
+            | Self::RemoteTag { key, .. }
             | Self::Tag { key, .. } => key,
         }
     }
@@ -334,6 +368,14 @@ pub(super) struct TreeBuildOptions<'a> {
 pub(super) fn build_branch_tree_rows(
     snapshot: &BranchSnapshot,
     opts: &TreeBuildOptions<'_>,
+) -> Vec<BranchTreeRow> {
+    build_tree(snapshot, opts, None)
+}
+
+fn build_tree(
+    snapshot: &BranchSnapshot,
+    opts: &TreeBuildOptions<'_>,
+    extra: Option<&RemoteOnly>,
 ) -> Vec<BranchTreeRow> {
     let query = opts.query.trim().to_lowercase();
     let filtering = !query.is_empty();
@@ -436,7 +478,7 @@ pub(super) fn build_branch_tree_rows(
             for item in locals {
                 if opts.group_by_dir {
                     let path = item.full_name.clone();
-                    let segments: Vec<&str> = path.split('/').collect();
+                    let segments: Vec<&str> = path.splitn(48, '/').collect();
                     root.insert(&segments, item);
                 } else {
                     root.leaves.push((item.full_name.clone(), item));
@@ -502,7 +544,7 @@ pub(super) fn build_branch_tree_rows(
                     for item in items {
                         if opts.group_by_dir {
                             let path = item.short_name.clone();
-                            let segments: Vec<&str> = path.split('/').collect();
+                            let segments: Vec<&str> = path.splitn(48, '/').collect();
                             root.insert(&segments, item);
                         } else {
                             root.leaves.push((item.short_name.clone(), item));
@@ -541,13 +583,24 @@ pub(super) fn build_branch_tree_rows(
         Vec::new()
     };
 
-    if (opts.show_tags && !snapshot.tags().is_empty()) || !tags.is_empty() {
+    let remote_names = extra
+        .filter(|_| (opts.show_tags || filtering) && !opts.only_favorites)
+        .map(|e| e.names.as_slice())
+        .unwrap_or_default();
+    let remote_tags = remote_names
+        .iter()
+        .filter(|name| !filtering || name.to_lowercase().contains(&query))
+        .collect::<Vec<_>>();
+    if (opts.show_tags && (!snapshot.tags().is_empty() || !snapshot.tag_remotes().is_empty()))
+        || !tags.is_empty()
+        || !remote_tags.is_empty()
+    {
         let key = "section:tags".to_owned();
         let expanded = filtering || !opts.collapsed.contains(&key);
         rows.push(BranchTreeRow::Section {
             key,
             title: tr!(BRANCH_MENU_TAGS).to_owned(),
-            count: tags.len(),
+            count: tags.len() + remote_tags.len(),
             expanded,
             is_remote_section: false,
         });
@@ -556,13 +609,22 @@ pub(super) fn build_branch_tree_rows(
             for item in tags {
                 if opts.group_by_dir {
                     let path = item.full_name.clone();
-                    let segments: Vec<&str> = path.split('/').collect();
+                    let segments: Vec<&str> = path.splitn(48, '/').collect();
                     root.insert(&segments, item);
                 } else {
                     root.leaves.push((item.full_name.clone(), item));
                 }
             }
             flatten_tag_dir(&root, "dir:tags", 1, filtering, opts.collapsed, &mut rows);
+            // Append new names after the local rows so refresh cannot shift local tags.
+            rows.extend(
+                remote_tags
+                    .into_iter()
+                    .map(|name| BranchTreeRow::RemoteTag {
+                        key: format!("remote-tag:{name}"),
+                        name: name.clone(),
+                    }),
+            );
         }
     }
 
@@ -787,6 +849,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         let worktree = self.active_worktree().cloned();
+        self.sync_tag_locations(cx);
         if self.branches_ui.worktree != worktree {
             self.favorite_branches = self
                 .workspace
@@ -800,7 +863,14 @@ impl DesktopView {
                 .clone();
             let ui = &mut self.branches_ui;
             let mut cache = ui.tree_cache.take();
-            cache.snapshot = None;
+            if let Some(old) = cache.snapshot.take()
+                && old.tags().len() > 512
+            {
+                cx.background_executor()
+                    .spawn(async move { drop(old) })
+                    .detach();
+            }
+            cache.pending = None;
             if let Some(target) = ui.worktree.take()
                 && cache.query.is_empty()
                 && !cache.rows.is_empty()
@@ -815,6 +885,10 @@ impl DesktopView {
                     scroll: std::mem::take(&mut ui.scroll),
                 });
                 ui.recent.truncate(8);
+            } else if cache.rows.len() > 512 {
+                cx.background_executor()
+                    .spawn(async move { drop(cache) })
+                    .detach();
             }
             ui.worktree = worktree;
             ui.selected_key = Some("head".to_owned());
@@ -845,9 +919,20 @@ impl DesktopView {
         &self,
         snapshot: Option<&Arc<BranchSnapshot>>,
         query: &str,
-    ) -> Rc<Vec<BranchTreeRow>> {
+        cx: &mut Context<Self>,
+    ) -> Arc<TreeRows> {
         let locale = Some(githalo::i18n::current_locale());
         let mut cache = self.branches_ui.tree_cache.borrow_mut();
+        let extra = self
+            .tag_locations
+            .extra
+            .as_ref()
+            .filter(|e| !e.names.is_empty());
+        let same_extra = match (&cache.extra, extra) {
+            (None, None) => true,
+            (Some(a), Some(b)) => std::ptr::eq(a.as_ptr(), Arc::as_ptr(b)),
+            _ => false,
+        };
         let same_view = cache.query == query
             && cache.group_by_dir == self.branches_group_by_dir
             && cache.show_tags == self.branches_show_tags
@@ -859,29 +944,28 @@ impl DesktopView {
             if same_view && self.workspace.daily.branches_loading {
                 return cache.rows.clone();
             }
-            return Rc::default();
+            return Arc::default();
         };
         if same_view
+            && same_extra
             && cache
                 .snapshot
                 .as_ref()
                 .is_some_and(|cached| Arc::ptr_eq(cached, snap))
         {
-            return Rc::clone(&cache.rows);
+            return Arc::clone(&cache.rows);
         }
-        let rows = Rc::new(build_branch_tree_rows(
-            snap,
-            &TreeBuildOptions {
-                query,
-                group_by_dir: self.branches_group_by_dir,
-                show_tags: self.branches_show_tags,
-                only_favorites: self.branches_only_favorites,
-                favorites: &self.favorite_branches,
-                collapsed: &self.branches_ui.collapsed,
-            },
-        ));
+        cache.pending = None;
+        cache.extra = extra.map(Arc::downgrade);
         cache.has_head = snap.head_oid().is_some();
-        cache.snapshot = Some(Arc::clone(snap));
+        if let Some(old) = cache.snapshot.replace(Arc::clone(snap))
+            && old.tags().len() > 512
+            && !Arc::ptr_eq(snap, &old)
+        {
+            cx.background_executor()
+                .spawn(async move { drop(old) })
+                .detach();
+        }
         cache.query.clear();
         cache.query.push_str(query);
         cache.group_by_dir = self.branches_group_by_dir;
@@ -890,8 +974,87 @@ impl DesktopView {
         cache.collapsed_version = self.branches_ui.collapsed_version;
         cache.locale = locale;
         cache.favorites = self.favorite_branches.clone();
-        cache.rows = Rc::clone(&rows);
-        rows
+        let total = snap.tags().len()
+            + snap.branches().len()
+            + snap.remote_branches().len()
+            + extra.map_or(0, |e| e.names.len());
+        let group_by_dir = cache.group_by_dir;
+        let show_tags = cache.show_tags;
+        let only_favorites = cache.only_favorites;
+        if total <= 512 {
+            if cache.rows.len() > 512 {
+                let old = std::mem::take(&mut cache.rows);
+                cx.background_executor()
+                    .spawn(async move { drop(old) })
+                    .detach();
+            }
+            cache.rows = Arc::new(TreeRows::build(
+                snap,
+                &TreeBuildOptions {
+                    query,
+                    group_by_dir,
+                    show_tags,
+                    only_favorites,
+                    favorites: &cache.favorites,
+                    collapsed: &self.branches_ui.collapsed,
+                },
+                extra.map(Arc::as_ref),
+            ));
+        } else {
+            let token = Arc::new(());
+            let live = Arc::downgrade(&token);
+            cache.pending = Some(token);
+            let snap = snap.clone();
+            let extra = extra.cloned();
+            let favorites = cache.favorites.clone();
+            let collapsed = self.branches_ui.collapsed.clone();
+            let query = query.to_owned();
+            // Only the latest query may publish. Avoid building a large directory
+            // tree on the UI thread, including while the search box is changing.
+            let debounce = (!query.is_empty()).then(|| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(35))
+            });
+            let job = cx.background_executor().spawn(async move {
+                if let Some(delay) = debounce {
+                    delay.await;
+                }
+                if live.strong_count() == 0 {
+                    return None;
+                }
+                let rows = TreeRows::build(
+                    &snap,
+                    &TreeBuildOptions {
+                        query: &query,
+                        group_by_dir,
+                        show_tags,
+                        only_favorites,
+                        favorites: &favorites,
+                        collapsed: &collapsed,
+                    },
+                    extra.as_deref(),
+                );
+                (live.strong_count() != 0).then(|| (live, Arc::new(rows)))
+            });
+            cx.spawn(async move |weak, cx| {
+                if let Some((live, rows)) = job.await {
+                    let _ = weak.update(cx, |view, cx| {
+                        if live.strong_count() == 0 {
+                            return;
+                        }
+                        let mut cache = view.branches_ui.tree_cache.borrow_mut();
+                        cache.pending = None;
+                        let old = std::mem::replace(&mut cache.rows, rows);
+                        cx.background_executor()
+                            .spawn(async move { drop(old) })
+                            .detach();
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        cache.rows.clone()
     }
 
     pub(super) fn active_branch_snapshot(&self) -> Option<Arc<BranchSnapshot>> {
@@ -926,7 +1089,7 @@ impl DesktopView {
     }
 
     pub(super) fn jump_to_commit_oid(&mut self, oid: &str, cx: &mut Context<Self>) {
-        if let Some(idx) = self.workspace.commits.iter().position(|c| c.oid == oid) {
+        if let Some(idx) = self.workspace.commit_position(oid) {
             self.dispatch(Action::SelectCommit(oid.to_owned()), cx);
             self.log_scroll.scroll_to_item(idx, ScrollStrategy::Center);
         } else if self.workspace.branch_filter.is_some() {
@@ -949,6 +1112,9 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.branches_ui.tree_cache.borrow().pending.is_some() {
+            return;
+        }
         self.branches_ui.focus.focus(window, cx);
         if !matches!(
             row,
@@ -958,6 +1124,10 @@ impl DesktopView {
             self.show_repo_view(githalo::workspace::Panel::Repositories, cx);
         }
         match row {
+            BranchTreeRow::RemoteTag { key, name } => {
+                self.branches_ui.selected_key = Some(key.clone());
+                self.locate_remote_tag(name, cx);
+            }
             BranchTreeRow::Section { key, .. } | BranchTreeRow::Folder { key, .. } => {
                 self.branches_ui.selected_key = Some(key.clone());
                 if !self.branches_ui.collapsed.remove(key) {
@@ -1024,9 +1194,9 @@ impl DesktopView {
         }
     }
 
-    fn selected_branch_row<'a>(&self, rows: &'a [BranchTreeRow]) -> Option<&'a BranchTreeRow> {
+    fn selected_branch_row<'a>(&self, rows: &'a TreeRows) -> Option<&'a BranchTreeRow> {
         let key = self.branches_ui.selected_key.as_deref()?;
-        rows.iter().find(|row| row.key() == key)
+        rows.get(*rows.positions.get(key)?)
     }
 
     /// Resizable Branches & Tags drawer docked at the bottom of the Repositories sidebar.
@@ -1037,7 +1207,8 @@ impl DesktopView {
     ) -> Div {
         let snapshot = self.active_branch_snapshot();
         let query_text = self.branches_ui.search.read(cx).text().to_owned();
-        let rows = self.cached_branch_tree_rows(snapshot.as_ref(), &query_text);
+        let rows = self.cached_branch_tree_rows(snapshot.as_ref(), &query_text, cx);
+        let snapshot = snapshot.filter(|_| self.branches_ui.tree_cache.borrow().pending.is_none());
 
         let title = self
             .workspace
@@ -1092,7 +1263,8 @@ impl DesktopView {
     pub(super) fn branches_panel(&self, panel_width: Pixels, cx: &mut Context<Self>) -> Div {
         let snapshot = self.active_branch_snapshot();
         let query_text = self.branches_ui.search.read(cx).text().to_owned();
-        let rows = self.cached_branch_tree_rows(snapshot.as_ref(), &query_text);
+        let rows = self.cached_branch_tree_rows(snapshot.as_ref(), &query_text, cx);
+        let snapshot = snapshot.filter(|_| self.branches_ui.tree_cache.borrow().pending.is_none());
 
         let header = self.branches_header_bar(
             "col",
@@ -1152,7 +1324,7 @@ impl DesktopView {
         scope: &'static str,
         title: &str,
         snapshot: Option<&Arc<BranchSnapshot>>,
-        rows: &[BranchTreeRow],
+        rows: &TreeRows,
         standalone: bool,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1434,7 +1606,7 @@ impl DesktopView {
         &self,
         list_id: &'static str,
         snapshot: Option<&Arc<BranchSnapshot>>,
-        rows: Rc<Vec<BranchTreeRow>>,
+        rows: Arc<TreeRows>,
         query_text: &str,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -1483,7 +1655,11 @@ impl DesktopView {
 
         let list_content: AnyElement = if self.workspace.selected.is_none() {
             empty(tr!(BRANCH_MENU_SELECT_REPOSITORY)).into_any_element()
-        } else if rows.is_empty() && snapshot.is_none() && self.workspace.daily.branches_loading {
+        } else if rows.is_empty()
+            && snapshot.is_none()
+            && (self.workspace.daily.branches_loading
+                || self.branches_ui.tree_cache.borrow().pending.is_some())
+        {
             empty(tr!(BRANCH_MENU_LOADING_BRANCHES_ACTION)).into_any_element()
         } else if rows.is_empty() {
             empty(if has_query {
@@ -1496,34 +1672,37 @@ impl DesktopView {
             .into_any_element()
         } else {
             let count = rows.len();
-            let view = cx.weak_entity();
             let snap_arc = snapshot.cloned();
             let active_filter = self.workspace.branch_filter.clone();
             let selected_key = self.branches_ui.selected_key.clone();
             let writable = snapshot.is_some() && self.daily_can_write();
-            uniform_list(list_id, count, move |range, window, _cx| {
-                let Some(entity) = view.upgrade() else {
-                    return Vec::new();
-                };
-                range
-                    .filter_map(|index| {
-                        let row = rows.get(index)?.clone();
-                        let is_selected = selected_key.as_deref() == Some(row.key());
-                        Some(render_branch_row(
-                            index,
-                            row,
-                            BranchRowCtx {
-                                is_selected,
-                                writable,
-                                active_filter: active_filter.as_deref(),
-                                snapshot: snap_arc.as_ref(),
-                            },
-                            &entity,
-                            window,
-                        ))
-                    })
-                    .collect::<Vec<_>>()
-            })
+            uniform_list(
+                list_id,
+                count,
+                cx.processor(move |view, range: std::ops::Range<usize>, window, cx| {
+                    let entity = cx.entity();
+                    range
+                        .filter_map(|index| {
+                            let row = rows.get(index)?.clone();
+                            let is_selected = selected_key.as_deref() == Some(row.key());
+                            Some(render_branch_row(
+                                index,
+                                row,
+                                BranchRowCtx {
+                                    is_selected,
+                                    view,
+                                    cx,
+                                    writable,
+                                    active_filter: active_filter.as_deref(),
+                                    snapshot: snap_arc.as_ref(),
+                                },
+                                &entity,
+                                window,
+                            ))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
             .track_scroll(&self.branches_ui.scroll)
             .flex_1()
             .min_h_0()
@@ -3031,7 +3210,9 @@ fn menu_item_shortcut(
         .into_any_element()
 }
 
-struct BranchRowCtx<'a> {
+struct BranchRowCtx<'a, 'b> {
+    view: &'a DesktopView,
+    cx: &'a mut Context<'b, DesktopView>,
     is_selected: bool,
     writable: bool,
     active_filter: Option<&'a str>,
@@ -3041,11 +3222,13 @@ struct BranchRowCtx<'a> {
 fn render_branch_row(
     index: usize,
     row: BranchTreeRow,
-    ctx: BranchRowCtx<'_>,
+    ctx: BranchRowCtx<'_, '_>,
     entity: &Entity<DesktopView>,
     window: &mut Window,
 ) -> AnyElement {
     let BranchRowCtx {
+        view,
+        cx,
         is_selected,
         writable,
         active_filter,
@@ -3191,6 +3374,7 @@ fn render_branch_row(
         } => {
             let menu_snap = snapshot.cloned();
             let row_el = base
+                .when(key == "section:tags", |r| r.w_full())
                 .child(icon(
                     if expanded {
                         Icon::ChevronDown
@@ -3201,7 +3385,7 @@ fn render_branch_row(
                 ))
                 .child(
                     elide(title)
-                        .flex_1()
+                        .when(key != "section:tags", |d| d.flex_1())
                         .text_size(rems(0.8125))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme().text)),
@@ -3213,6 +3397,10 @@ fn render_branch_row(
                         .text_color(rgb(theme().subtle))
                         .child(count.to_string()),
                 )
+                .when(key == "section:tags", |r| {
+                    r.child(div().flex_1())
+                        .children(view.tag_controls(false, cx))
+                })
                 .on_click(window.listener_for(
                     entity,
                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -3569,6 +3757,27 @@ fn render_branch_row(
                 )
                 .into_any_element()
         }
+        BranchTreeRow::RemoteTag { name, .. } => {
+            let marker = view.tag_locations.marker(&name);
+            let aria = marker
+                .as_ref()
+                .map_or_else(|| name.clone(), |m| m.accessible(&name));
+            base.w_full()
+                .pl(px(32.))
+                .aria_label(aria.clone())
+                .tab_index(0)
+                .focus_visible(|s| s.bg(rgb(theme().hover)))
+                .child(icon(Icon::Tag, theme().warning))
+                .child(elide(name).flex_1().text_size(rems(0.8125)))
+                .children(marker.map(|m| m.render(index, false)))
+                .on_click(window.listener_for(
+                    entity,
+                    move |view, event: &gpui::ClickEvent, w, cx| {
+                        view.handle_branch_row_click(&click_row, event.click_count(), w, cx)
+                    },
+                ))
+                .map(|row| super::tag_locations::keyboard_hint(row, index, false, aria))
+        }
         BranchTreeRow::Tag {
             key,
             depth,
@@ -3587,7 +3796,15 @@ fn render_branch_row(
                 (Icon::Tag, theme().warning)
             };
             let menu_snap = snapshot.cloned();
-            base.pl(indent)
+            let marker = view.tag_locations.marker(&full_name);
+            let aria = marker
+                .as_ref()
+                .map_or_else(|| full_name.clone(), |m| m.accessible(&full_name));
+            base.w_full()
+                .aria_label(aria.clone())
+                .tab_index(0)
+                .focus_visible(|s| s.bg(rgb(theme().hover)))
+                .pl(indent)
                 .child(icon(kind, icon_color))
                 .child(
                     elide(label)
@@ -3602,6 +3819,7 @@ fn render_branch_row(
                 .when(is_filtered, |r| {
                     r.child(div().size(px(6.)).rounded(px(999.)).bg(rgb(theme().brand)))
                 })
+                .children(marker.map(|m| m.render(index, false)))
                 .on_click(window.listener_for(
                     entity,
                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -3631,7 +3849,7 @@ fn render_branch_row(
                         },
                     ),
                 )
-                .into_any_element()
+                .map(|row| super::tag_locations::keyboard_hint(row, index, false, aria))
         }
     }
 }

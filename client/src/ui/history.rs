@@ -2624,11 +2624,17 @@ impl DesktopView {
 
     fn containing_refs_row(&self, width: Pixels, cx: &mut Context<Self>) -> Option<Div> {
         let refs = &self.history_details.frame.refs;
+        let extra = self
+            .history_details
+            .frame
+            .primary()
+            .and_then(|c| self.tag_locations.extra.as_ref()?.direct.get(&c.oid));
+        let extra_count = extra.map_or(0, |v| v.len());
         let loading = self.history_details.frame.refs_loading;
-        if loading && refs.is_empty() && !self.history_details.delay.elapsed {
+        if loading && refs.is_empty() && extra_count == 0 && !self.history_details.delay.elapsed {
             return Some(div().h(rems(COMMIT_REF_ROW_REMS)));
         }
-        if loading && refs.is_empty() {
+        if loading && refs.is_empty() && extra_count == 0 {
             return Some(
                 div()
                     .flex()
@@ -2640,7 +2646,7 @@ impl DesktopView {
                     .child(tr!(LOG_CHECKING_CONTAINING_BRANCHES_ACTION)),
             );
         }
-        if refs.is_empty() {
+        if refs.is_empty() && extra_count == 0 {
             return Some(
                 div()
                     .flex()
@@ -2655,7 +2661,7 @@ impl DesktopView {
 
         // history::containing_refs sorts by kind, with tags after all branches.
         let branch_count = refs.partition_point(|r| r.kind != CommitRefKind::Tag);
-        let tag_count = refs.len() - branch_count;
+        let tag_count = refs.len() - branch_count + extra_count;
         let summary_label =
             containing_refs_summary(branch_count, tag_count, githalo::i18n::current_locale());
 
@@ -2687,7 +2693,11 @@ impl DesktopView {
                             },
                             theme().subtle,
                         ))
-                        .child(summary_label)
+                        .child(elide(summary_label))
+                        .when(tag_count > 0, |row| {
+                            row.child(div().flex_1())
+                                .children(self.tag_controls(true, cx))
+                        })
                         .on_click(cx.listener(|view, _, _, cx| {
                             if view.history_details.holding {
                                 return;
@@ -2698,15 +2708,20 @@ impl DesktopView {
                         })),
                 )
                 .when(expanded, |section| {
-                    section.child(self.containing_ref_badges(width, cx))
+                    section.child(self.containing_ref_badges(width, extra.cloned(), cx))
                 }),
         )
     }
 
-    fn containing_ref_badges(&self, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+    fn containing_ref_badges(
+        &self,
+        width: Pixels,
+        extra: Option<Arc<Vec<CommitRef>>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let refs = &self.history_details.frame.refs;
-        let many = refs.len() > MAX_WRAPPED_COMMIT_REFS;
-        if many && let Some(rows) = self.containing_ref_rows(width, cx) {
+        let many = refs.len() + extra.as_ref().map_or(0, |r| r.len()) > MAX_WRAPPED_COMMIT_REFS;
+        if many && let Some(rows) = self.containing_ref_rows(width, extra.as_ref(), cx) {
             let refs = refs.clone();
             let row_count = rows.len();
             let height = rems(COMMIT_REF_VIEWPORT_REMS.min(COMMIT_REF_ROW_REMS * row_count as f32));
@@ -2723,11 +2738,19 @@ impl DesktopView {
                                 .items_center()
                                 .gap(COMMIT_REF_GAP)
                                 .overflow_hidden()
-                                .children(
-                                    rows[row].clone().map(|index| {
-                                        view.containing_ref_pill(index, &refs[index], cx)
-                                    }),
-                                )
+                                .children(rows[row].clone().filter_map(|index| {
+                                    let reference = if index < refs.len() {
+                                        refs.get(index)?
+                                    } else {
+                                        extra.as_ref()?.get(index - refs.len())?
+                                    };
+                                    Some(view.containing_ref_pill(
+                                        index,
+                                        reference,
+                                        index >= refs.len(),
+                                        cx,
+                                    ))
+                                }))
                         })
                         .collect::<Vec<_>>()
                 }),
@@ -2750,9 +2773,12 @@ impl DesktopView {
             })
             .children(
                 refs.iter()
+                    .chain(extra.iter().flat_map(|v| v.iter()))
                     .take(MAX_WRAPPED_COMMIT_REFS)
                     .enumerate()
-                    .map(|(index, reference)| self.containing_ref_pill(index, reference, cx)),
+                    .map(|(index, reference)| {
+                        self.containing_ref_pill(index, reference, index >= refs.len(), cx)
+                    }),
             )
             .into_any_element()
     }
@@ -2760,6 +2786,7 @@ impl DesktopView {
     fn containing_ref_rows(
         &self,
         width: Pixels,
+        extra: Option<&Arc<Vec<CommitRef>>>,
         cx: &mut Context<Self>,
     ) -> Option<Rc<Vec<Range<usize>>>> {
         let width = width.floor().max(px(1.));
@@ -2767,9 +2794,21 @@ impl DesktopView {
         let font_size = rem_size * PILL_TEXT_REMS;
         let refs = &self.history_details.frame.refs;
         let mut layout = self.history_details.containing_refs.borrow_mut();
-        if layout.font_size != font_size || !Arc::ptr_eq(&layout.refs, refs) {
+        let same_extra = match (&layout.extra, extra) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let markers = self.tag_locations.has_remote();
+        if !same_extra
+            || layout.markers != markers
+            || layout.font_size != font_size
+            || !Arc::ptr_eq(&layout.refs, refs)
+        {
             *layout = ContainingRefLayout {
                 refs: refs.clone(),
+                extra: extra.cloned(),
+                markers,
                 font_size,
                 ..Default::default()
             };
@@ -2783,6 +2822,7 @@ impl DesktopView {
         let cancel = current.clone();
         layout.pending = Some(pending);
         let refs = refs.clone();
+        let extra = extra.cloned();
         let text_system = cx.text_system().clone();
         let badge_widths = layout.badge_widths.clone();
         let background = cx.background_executor().spawn(async move {
@@ -2790,6 +2830,8 @@ impl DesktopView {
                 Some(widths) => widths,
                 None => Arc::new(measure_containing_refs(
                     &refs,
+                    extra.as_ref().map_or(&[][..], |v| v.as_slice()),
+                    markers,
                     text_system,
                     font_size,
                     &cancel,
@@ -2828,8 +2870,9 @@ impl DesktopView {
         &self,
         index: usize,
         reference: &CommitRef,
+        remote_only: bool,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> AnyElement {
         let prefix = match reference.kind {
             CommitRefKind::Head | CommitRefKind::LocalBranch => "refs/heads/",
             CommitRefKind::RemoteBranch => "refs/remotes/",
@@ -2837,12 +2880,27 @@ impl DesktopView {
         };
         let name = &reference.name;
         let full_ref = format!("{prefix}{name}");
-        let active = self.workspace.branch_filter.as_deref() == Some(full_ref.as_str());
-        let hover_label = tr_format!(LogClickFilterLog, name);
-        div()
+        let active =
+            !remote_only && self.workspace.branch_filter.as_deref() == Some(full_ref.as_str());
+        let marker = if reference.kind == CommitRefKind::Tag {
+            self.tag_locations.marker(name)
+        } else {
+            None
+        };
+        let aria = marker
+            .as_ref()
+            .map_or_else(|| name.clone(), |m| m.accessible(name));
+        let hover_label = if remote_only {
+            aria.clone()
+        } else {
+            tr_format!(LogClickFilterLog, name)
+        };
+        let remote_name = remote_only.then(|| name.clone());
+        let has_marker = marker.is_some();
+        let pill = div()
             .id(("containing-ref-pill", index))
             .role(Role::Button)
-            .aria_label(name.clone())
+            .aria_label(aria.clone())
             .tab_index(0)
             .max_w_full()
             .rounded(px(4.))
@@ -2851,9 +2909,20 @@ impl DesktopView {
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 view.set_hovered_hint(hovered.then(|| hover_label.clone()), cx);
             }))
-            .child(ref_pill_full(reference))
+            .focus_visible(|s| s.bg(rgb(theme().active)))
+            .child(ref_pill_full(reference).when_some(marker, |badge, marker| {
+                badge
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(marker.render(index, true))
+            }))
             .on_click(cx.listener(move |view, _, _, cx| {
                 if view.history_details.holding {
+                    return;
+                }
+                if let Some(name) = &remote_name {
+                    view.locate_remote_tag(name, cx);
                     return;
                 }
                 let next = if view.workspace.branch_filter.as_deref() == Some(full_ref.as_str()) {
@@ -2862,7 +2931,12 @@ impl DesktopView {
                     Some(full_ref.clone())
                 };
                 view.dispatch(Action::SetBranchFilter(next), cx);
-            }))
+            }));
+        if has_marker {
+            super::tag_locations::keyboard_hint(pill, index, true, aria)
+        } else {
+            pill.into_any_element()
+        }
     }
 
     fn commit_diff_column_labels(&self, path: Option<&Path>) -> (String, String) {
@@ -3974,18 +4048,20 @@ fn ref_pill_full(reference: &CommitRef) -> Div {
 
 fn measure_containing_refs(
     refs: &[CommitRef],
+    extra: &[CommitRef],
+    markers: bool,
     text_system: Arc<TextSystem>,
     font_size: Pixels,
     current: &Weak<()>,
 ) -> Option<Vec<Pixels>> {
-    let mut widths = Vec::with_capacity(refs.len());
+    let mut widths = Vec::with_capacity(refs.len() + extra.len());
     let font = Font::default();
     let head_font = Font {
         weight: FontWeight::MEDIUM,
         ..font.clone()
     };
     // Limit the lifetime of the shaper's glyph layout cache and check cancellation between batches.
-    for batch in refs.chunks(256) {
+    for batch in refs.chunks(256).chain(extra.chunks(256)) {
         if current.strong_count() == 0 {
             return None;
         }
@@ -4008,7 +4084,14 @@ fn measure_containing_refs(
                 .layout_line(&label, font_size, &[run], None)
                 .width;
             // Two inner border pixels plus room for the active filter's outer border.
-            text_width.ceil() + PILL_HORIZONTAL_PADDING * 2. + px(4.)
+            text_width.ceil()
+                + PILL_HORIZONTAL_PADDING * 2.
+                + px(4.)
+                + if markers && reference.kind == CommitRefKind::Tag {
+                    px(20.)
+                } else {
+                    px(0.)
+                }
         }));
     }
     Some(widths)
@@ -4083,6 +4166,8 @@ struct LogViewCache {
 
 #[derive(Default)]
 struct ContainingRefLayout {
+    extra: Option<Arc<Vec<CommitRef>>>,
+    markers: bool,
     refs: Arc<Vec<CommitRef>>,
     font_size: Pixels,
     width: Pixels,
@@ -4214,7 +4299,7 @@ impl LoadingDelay {
 #[derive(Default)]
 pub(super) struct HistoryDetails {
     frame: DetailFrame,
-    holding: bool,
+    pub(super) holding: bool,
     delay: LoadingDelay,
     selection: DetailSelection,
     pub(super) preview: preview::PreviewState,
