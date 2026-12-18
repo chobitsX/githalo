@@ -92,6 +92,7 @@ pub(super) enum MenuKind {
         line_idx: usize,
     },
     EditorBlameCommit {
+        target: WorktreeTarget,
         oid: String,
         path: PathBuf,
         line_idx: usize,
@@ -1571,10 +1572,11 @@ impl DesktopView {
                 self.editor_gutter_menu_items(path, *line_idx, cx)
             }
             MenuKind::EditorBlameCommit {
+                target,
                 oid,
                 path,
                 line_idx,
-            } => self.editor_blame_commit_menu_items(oid, path, *line_idx, cx),
+            } => self.editor_blame_commit_menu_items(target, oid, path, *line_idx, cx),
             MenuKind::WorkingChange(target) => self.working_change_menu_items(target, cx),
             MenuKind::CommitViewOptions => self.commit_view_options_menu(cx),
             MenuKind::CommitHistory => self.commit_history_menu(cx),

@@ -636,6 +636,58 @@ impl DesktopView {
             })
     }
 
+    /// The file editor or a version preview can cover the log even after
+    /// selecting a commit. Reuse the History tab transition, leaving files open.
+    pub(super) fn locate_file_commit(
+        &mut self,
+        target: &githalo::worktree::WorktreeTarget,
+        oid: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_overlay(window, cx);
+        if self.active_worktree() != Some(target) {
+            self.notice = Some(tr!(COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE).to_owned());
+            return;
+        }
+        self.notice = None;
+        self.show_repo_view(super::Panel::Repositories, cx);
+        self.history_details.file_location = Some((target.clone(), oid.to_owned()));
+        self.workspace.locate_commit(oid);
+        self.sync_history_view(cx);
+        self.log_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn reveal_file_commit(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.locating_commit().is_some() {
+            return;
+        }
+        let Some((target, oid)) = self.history_details.file_location.take() else {
+            return;
+        };
+        if self.active_worktree() != Some(&target)
+            || self.workspace.selected_commit.as_deref() != Some(oid.as_str())
+        {
+            return;
+        }
+        let Some(source) = self.workspace.commit_position(&oid) else {
+            return;
+        };
+        let index = if self.search.read(cx).text().trim().is_empty() {
+            source
+        } else if let Ok(i) = self.visible_commit_indices(cx).binary_search(&source) {
+            i
+        } else {
+            // A normal Changed event would enqueue a second scroll to row 0.
+            self.search
+                .update(cx, |s, cx| s.restore_text(String::new(), cx));
+            source
+        };
+        self.log_scroll
+            .scroll_to_item(index, ScrollStrategy::Center);
+    }
+
     fn visible_commit_indices(&self, cx: &App) -> Rc<Vec<usize>> {
         let query = self.search.read(cx).text().trim().to_lowercase();
         let commits = &self.workspace.commits;
@@ -961,6 +1013,18 @@ impl DesktopView {
                     .min_w_0()
                     .text_size(rems(0.73))
                     .text_color(rgb(theme().muted)),
+            )
+            .when_some(
+                self.workspace
+                    .locating_commit()
+                    .filter(|_| self.history_details.delay.elapsed),
+                |row, oid| {
+                    row.child(
+                        elide(tr_format!(LogLocatingCommit, oid = short_oid(oid)))
+                            .text_size(rems(0.73))
+                            .text_color(rgb(theme().muted)),
+                    )
+                },
             )
             .when(can_load_more, |row| {
                 row.child(
@@ -4278,7 +4342,7 @@ impl LoadingDelay {
         let request = (preparing
             || w.changes_loading
             || w.commit_refs_loading
-            || (w.history_loading && w.commits.is_empty()))
+            || (w.history_loading && (w.commits.is_empty() || w.locating_commit().is_some())))
         .then(|| w.browse_request());
         if self.request == request {
             return;
@@ -4324,6 +4388,7 @@ pub(super) struct HistoryDetails {
     patch_loader: PatchLoader,
     prepared_patch: Option<PatchData>,
     log_cache: RefCell<LogViewCache>,
+    file_location: Option<(githalo::worktree::WorktreeTarget, String)>,
     log_scrolls: std::collections::VecDeque<(Weak<Vec<Commit>>, gpui::UniformListScrollHandle)>,
     containing_refs: RefCell<ContainingRefLayout>,
     multi_commit_scroll: gpui::UniformListScrollHandle,

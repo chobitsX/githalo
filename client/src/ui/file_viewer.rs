@@ -578,8 +578,12 @@ impl DesktopView {
                         line_idx,
                         position,
                     } => {
+                        let Some(target) = view.active_worktree().cloned() else {
+                            return;
+                        };
                         view.open_menu(
                             MenuKind::EditorBlameCommit {
+                                target,
                                 oid: commit_oid.clone(),
                                 path: event_path.clone(),
                                 line_idx: *line_idx,
@@ -2270,6 +2274,7 @@ impl DesktopView {
     /// Context menu when clicking a commit row in the inline Git Blame gutter.
     pub(super) fn editor_blame_commit_menu_items(
         &self,
+        target: &WorktreeTarget,
         oid: &str,
         path: &Path,
         line_idx: usize,
@@ -2277,19 +2282,18 @@ impl DesktopView {
     ) -> Vec<AnyElement> {
         let short_hash: String = oid.chars().take(8).collect();
         let oid_locate = oid.to_owned();
+        let target = target.clone();
         let oid_copy = oid.to_owned();
         let p_hist = path.to_path_buf();
         let line_ref = format!("{}:{}", path.display(), line_idx + 1);
         vec![
             menu_item(
                 "blame-locate-log",
-                tr!(EDITOR_LOCATE_COMMIT_LOG),
+                tr!(SETTINGS_LOCATE),
                 Some(short_hash),
                 cx,
                 move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    view.dispatch(Action::ActivateProjectFile(None), cx);
-                    view.jump_to_commit_oid(&oid_locate, cx);
+                    view.locate_file_commit(&target, &oid_locate, window, cx);
                 },
             ),
             menu_item(

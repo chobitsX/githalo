@@ -1036,6 +1036,20 @@ impl Workspace {
     }
 
     pub fn dispatch(&mut self, action: Action) {
+        if self.browse.locating.is_some()
+            && matches!(
+                &action,
+                Action::SelectCommit(_)
+                    | Action::SelectCommits { .. }
+                    | Action::SetBranchFilter(_)
+                    | Action::LoadMoreHistory
+                    | Action::ShowPanel(_)
+                    | Action::ActivateProjectFile(Some(_))
+                    | Action::OpenProjectFile(_)
+            )
+        {
+            self.cancel_commit_location();
+        }
         match action {
             Action::Daily(action) => self.dispatch_daily(action),
             Action::Stash(action) => self.dispatch_stash(*action),

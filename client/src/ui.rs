@@ -591,6 +591,7 @@ impl DesktopView {
         let search =
             cx.new(|cx| TextField::search(msg::WINDOW_SEARCH_COMMITS_OR_HASHES_ACTION, cx));
         cx.subscribe(&search, |view, _, _: &text_field::Changed, cx| {
+            view.workspace.cancel_commit_location();
             view.log_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
             cx.notify();
         })
@@ -2414,6 +2415,7 @@ impl DesktopView {
     fn sync_history_view(&mut self, cx: &mut Context<Self>) {
         self.history_details
             .sync_log(&self.workspace, &mut self.log_scroll);
+        self.reveal_file_commit(cx);
         let (selection, job) = self.history_details.update_async(&self.workspace, cx);
         if let Some(patch) = self.history_details.patch_ref() {
             self.schedule_patch_highlight(patch, job, cx);

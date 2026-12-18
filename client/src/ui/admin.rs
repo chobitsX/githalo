@@ -1519,27 +1519,20 @@ impl DesktopView {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn open_blame_commit(
+    fn open_inspected_commit(
         &mut self,
         target: WorktreeTarget,
         oid: &str,
-        short_oid: &str,
         path: PathBuf,
         force_diff_tab: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_overlay(window, cx);
-        let in_loaded_log = !force_diff_tab && self.workspace.commits.iter().any(|c| c.oid == oid);
-        if in_loaded_log {
-            self.custom_tabs.active_id = None;
-            self.deactivate_other_main_panes(cx);
-            self.jump_to_commit_oid(oid, cx);
+        if !force_diff_tab || self.active_worktree() != Some(&target) {
+            self.locate_file_commit(&target, oid, window, cx);
             return;
         }
-        // Commit is older than the loaded log window or user held ⌘/Ctrl:
-        // open its exact file diff in a dedicated tab so clicking a Blame hash never dead-ends.
+        self.close_overlay(window, cx);
         self.open_commit_file_diff_tab(
             target,
             vec![oid.to_owned()],
@@ -1551,13 +1544,6 @@ impl DesktopView {
             None,
             cx,
         );
-        if !force_diff_tab {
-            self.notice = Some(tr_format!(
-                SettingsCommitOutsideLoadedLogOpenedItsFile,
-                short_oid
-            ));
-            cx.notify();
-        }
     }
 
     pub(super) fn file_inspect_dialog(
@@ -1853,7 +1839,6 @@ impl DesktopView {
                                     let click_view = weak_view.clone();
                                     let hash_cell: AnyElement = if show_meta {
                                         let nav_oid = row.oid.clone();
-                                        let nav_short = row.short_oid.clone();
                                         let nav_view = weak_view.clone();
                                         let nav_target = blame_target.clone();
                                         let nav_path = blame_file_path.clone();
@@ -1912,10 +1897,9 @@ impl DesktopView {
                                                             mods.platform || mods.control;
                                                         let _ =
                                                             nav_view.update(cx, |view, cx| {
-                                                                view.open_blame_commit(
+                                                                view.open_inspected_commit(
                                                                     nav_target.clone(),
                                                                     &nav_oid,
-                                                                    nav_short.as_ref(),
                                                                     nav_path.clone(),
                                                                     force_diff,
                                                                     window,
@@ -2119,7 +2103,12 @@ impl DesktopView {
                                     let sel_oid = c.oid.clone();
                                     let sel_view = weak_view.clone();
                                     let jump_oid = c.oid.clone();
+                                    let jump_target = target_wt.clone();
                                     let jump_view = weak_view.clone();
+                                    let link_view = weak_view.clone();
+                                    let link_target = target_wt.clone();
+                                    let link_oid = c.oid.clone();
+                                    let link_path = file_path.clone();
                                     let cmp_oid = c.oid.clone();
                                     let cmp_target = target_wt.clone();
                                     let cmp_path = file_path.clone();
@@ -2197,8 +2186,32 @@ impl DesktopView {
                                                             .text_color(rgb(t.subtle))
                                                             .child(
                                                                 div()
+                                                                    .id(("fh-oid", raw_idx))
+                                                                    .role(Role::Button)
+                                                                    .aria_label(tr!(SETTINGS_LOCATE))
+                                                                    .tab_index(0)
                                                                     .font_family(mono_font())
                                                                     .text_color(rgb(t.link))
+                                                                    .cursor_pointer()
+                                                                    .hover(|s| s.underline())
+                                                                    .focus_visible(|s| s.underline())
+                                                                    .tooltip(tooltip(
+                                                                        tr!(SETTINGS_CLICK_LOCATE_COMMIT_OR_VIEW_DIFF).to_owned(),
+                                                                    ))
+                                                                    .on_click(move |event, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        let mods = event.modifiers();
+                                                                        let _ = link_view.update(cx, |view, cx| {
+                                                                            view.open_inspected_commit(
+                                                                                link_target.clone(),
+                                                                                &link_oid,
+                                                                                link_path.clone(),
+                                                                                mods.platform || mods.control,
+                                                                                window,
+                                                                                cx,
+                                                                            );
+                                                                        });
+                                                                    })
                                                                     .child(short),
                                                             )
                                                             .child(elide(c.author.clone()))
@@ -2279,9 +2292,8 @@ impl DesktopView {
                                                             cx.stop_propagation();
                                                             let _ =
                                                                 jump_view.update(cx, |view, cx| {
-                                                                    view.close_overlay(window, cx);
-                                                                    view.jump_to_commit_oid(
-                                                                        &jump_oid, cx,
+                                                                    view.locate_file_commit(
+                                                                        &jump_target, &jump_oid, window, cx,
                                                                     );
                                                                 });
                                                         }),
@@ -2386,9 +2398,7 @@ impl DesktopView {
             };
             let copy_oid = oid.clone();
             let jump_oid = oid;
-            let jump_short = short.clone();
             let jump_target = dialog.target.clone();
-            let jump_path = dialog.path.clone();
             div()
                 .flex_1()
                 .min_w_0()
@@ -2430,18 +2440,10 @@ impl DesktopView {
                         })),
                 )
                 .child(
-                    command_button("inspect-jump-log", tr!(SETTINGS_LOCATE_LOG), false, true)
+                    command_button("inspect-jump-log", tr!(SETTINGS_LOCATE), false, true)
                         .h(px(24.))
                         .on_click(cx.listener(move |view, _, window, cx| {
-                            view.open_blame_commit(
-                                jump_target.clone(),
-                                &jump_oid,
-                                jump_short.as_ref(),
-                                jump_path.clone(),
-                                false,
-                                window,
-                                cx,
-                            );
+                            view.locate_file_commit(&jump_target, &jump_oid, window, cx);
                         })),
                 )
                 .into_any_element()

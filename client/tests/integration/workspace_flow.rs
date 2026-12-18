@@ -490,6 +490,74 @@ fn warm_history_navigation_is_immediate_and_scoped_to_the_worktree() {
 }
 
 #[test]
+fn locate_commit_reuses_loaded_history_and_resolves_an_out_of_scope_oid() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "locate", "local");
+    git(
+        &repo,
+        &[
+            "fetch",
+            "--no-tags",
+            "origin",
+            "refs/heads/upstream:refs/remotes/origin/other",
+        ],
+    );
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("load history", settled);
+    let page = h.workspace.commits.clone();
+    assert!(h.workspace.commit_position(UPSTREAM).is_none());
+    h.workspace.locate_commit(BASE);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+    assert!(!h.workspace.history_loading);
+    assert!(std::sync::Arc::ptr_eq(&page, &h.workspace.commits));
+    h.wait("read selected commit", settled);
+    let files = h.workspace.changes.clone();
+    h.workspace.locate_commit(BASE);
+    assert!(std::sync::Arc::ptr_eq(&files, &h.workspace.changes));
+    h.workspace.locate_commit(UPSTREAM);
+    assert_eq!(h.workspace.locating_commit(), Some(UPSTREAM));
+    assert_eq!(h.workspace.branch_filter.as_deref(), Some("HEAD"));
+    assert!(std::sync::Arc::ptr_eq(&page, &h.workspace.commits));
+    assert!(std::sync::Arc::ptr_eq(&files, &h.workspace.changes));
+    h.wait("locate commit outside current branch", settled);
+    assert!(h.workspace.locating_commit().is_none());
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(UPSTREAM));
+    assert_eq!(h.workspace.commits[0].oid, UPSTREAM);
+    assert_eq!(h.workspace.branch_filter.as_deref(), Some(UPSTREAM));
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(
+        *h.workspace.changes,
+        githalo::history::changed_files(&repo, UPSTREAM).unwrap()
+    );
+}
+
+#[test]
+fn locate_commit_failure_preserves_the_previous_page_and_retry_works() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "missing", "local");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("load history", settled);
+    let page = h.workspace.commits.clone();
+    let changes = h.workspace.changes.clone();
+    h.workspace.locate_commit(&"f".repeat(40));
+    h.wait("reject missing revision", settled);
+    assert!(h.workspace.message.is_some());
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(LOCAL));
+    assert_eq!(h.workspace.branch_filter.as_deref(), Some("HEAD"));
+    assert!(std::sync::Arc::ptr_eq(&page, &h.workspace.commits));
+    assert!(std::sync::Arc::ptr_eq(&changes, &h.workspace.changes));
+    h.workspace.locate_commit(BASE);
+    h.wait("retry in existing history", settled);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+    assert!(h.workspace.message.is_none());
+}
+
+#[test]
 fn pending_history_reads_cannot_replace_a_later_cached_selection() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();

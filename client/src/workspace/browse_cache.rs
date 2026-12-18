@@ -155,6 +155,9 @@ pub(super) struct BrowseCache {
     pub indicators: super::indicators::IndicatorCache,
     pages: Recent<(WorktreeTarget, Option<String>), Page, 8>,
     pub wanted: Option<String>,
+    /// A direct lookup keeps the previously displayed page and its scope
+    /// together until the requested revision has actually been resolved.
+    pub locating: Option<String>,
     pub explicit_empty: bool,
     pub working: Recent<WorktreeTarget, super::daily::WorkingDisplay, 6>,
     details: Recent<DetailKey, Details, 64>,

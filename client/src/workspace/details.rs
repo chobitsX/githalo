@@ -236,6 +236,7 @@ impl Workspace {
         self.browse.restored_tip = None;
         self.branch_filter = filter;
         self.browse.wanted = selected;
+        self.browse.locating = None;
         self.history_limit = limit.max(history::RECENT_LIMIT);
         self.changes = Arc::default();
         self.changes_contiguous = true;
@@ -344,13 +345,51 @@ impl Workspace {
         }
     }
 
+    /// Select a known log row immediately. For a commit outside the page,
+    /// load a single bounded page rooted at its full OID, without checking it out.
+    pub fn locate_commit(&mut self, oid: &str) {
+        if self.active_target().is_none() || !crate::git::is_oid(oid.as_bytes()) {
+            self.message = Some(tr!(INVALID_COMMIT_ID).to_owned());
+            return;
+        }
+        self.cancel_commit_location();
+        self.browse.wanted = None;
+        self.browse.restored_tip = None;
+        if !self.history_loading && self.commit_index.contains_key(oid) {
+            // Reselecting the same commit normally preserves its open diff.
+            // An explicit location should instead reveal the commit summary.
+            if self.selected_commit.as_deref() == Some(oid) && self.selected_file.is_some() {
+                self.close_diff();
+            }
+            self.select_commit(oid);
+            return;
+        }
+        self.browse.locating = Some(oid.to_owned());
+        self.load_history();
+    }
+
+    pub fn locating_commit(&self) -> Option<&str> {
+        self.browse.locating.as_deref()
+    }
+
+    pub fn cancel_commit_location(&mut self) {
+        if self.browse.locating.take().is_some() {
+            self.history_request = self.next_id();
+            self.latest_history_request
+                .store(self.history_request, Ordering::Relaxed);
+            self.history_loading = false;
+        }
+    }
+
     pub(super) fn load_history(&mut self) {
         let Some(target) = self.current_target() else {
             return;
         };
         let tag = self.next_id();
-        let limit = self.history_limit;
-        let filter = self.branch_filter.clone();
+        let (filter, limit) = match &self.browse.locating {
+            Some(oid) => (Some(oid.clone()), history::RECENT_LIMIT),
+            None => (self.branch_filter.clone(), self.history_limit),
+        };
         self.history_request = tag;
         self.latest_history_request.store(tag, Ordering::Relaxed);
         self.history_loading = true;
@@ -372,6 +411,23 @@ impl Workspace {
 
     pub(super) fn apply_history(&mut self, result: Result<Page, String>) {
         self.history_loading = false;
+        if let Some(oid) = self.browse.locating.take() {
+            match &result {
+                Ok(page) if page.index.contains_key(&oid) => {
+                    self.branch_filter = Some(oid.clone());
+                    self.history_limit = history::RECENT_LIMIT;
+                    self.browse.wanted = Some(oid);
+                }
+                Err(e) if !e.trim().is_empty() => {
+                    self.message = Some(tr_format!(WorkspaceDetailsFailedReadCommitHistory, e));
+                    return;
+                }
+                _ => {
+                    self.message = Some(tr_format!(LogCannotLocateCommit, oid = &oid[..8]));
+                    return;
+                }
+            }
+        }
         let page = result.unwrap_or_else(|e| {
             self.message = Some(tr_format!(WorkspaceDetailsFailedReadCommitHistory, e));
             Page::new(Vec::new())
@@ -1626,6 +1682,40 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selecting_a_different_commit_cancels_a_late_file_location() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        ws.repos.push(RepoRow::new(WorktreeTarget {
+            id,
+            root: temp.path().to_owned(),
+            path_revision: 1,
+        }));
+        ws.selected = Some(id);
+        let commit = |ch: char| Commit {
+            oid: ch.to_string().repeat(40),
+            parents: Vec::new(),
+            subject: String::new(),
+            author: String::new(),
+            date: String::new(),
+            timestamp: None,
+            refs: Vec::new(),
+        };
+        ws.apply_history(Ok(Page::new(vec![commit('a'), commit('b')])));
+        ws.locate_commit(&commit('c').oid);
+        let stale = ws.history_request;
+        ws.dispatch(Action::SelectCommit(commit('b').oid));
+        assert!(!ws.history_loading);
+        assert!(ws.locating_commit().is_none());
+        assert!(!ws.apply_to_view(Update(Event::History(
+            stale,
+            Ok(Page::new(vec![commit('c')]))
+        ))));
+        assert_eq!(ws.selected_commit, Some(commit('b').oid));
+        assert_eq!(ws.commits.len(), 2);
+    }
 
     #[test]
     fn a_late_patch_completion_does_not_restore_the_previous_worktree_diff() {
