@@ -42,6 +42,8 @@ use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
 mod preview;
+mod ref_overflow;
+pub(super) use ref_overflow::RefPopup;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum SummaryMode {
@@ -1128,6 +1130,15 @@ impl DesktopView {
                                     &now,
                                     view.commit_time_format,
                                     exact_time,
+                                    |skip| {
+                                        ref_overflow::button(
+                                            &view.workspace.commits,
+                                            source,
+                                            skip,
+                                            &entity,
+                                            window,
+                                        )
+                                    },
                                 ))
                                 .on_click(window.listener_for(
                                     &entity,
@@ -3771,9 +3782,9 @@ fn commit_columns(
     now: &chrono::DateTime<chrono::Local>,
     time_format: CommitTimeFormat,
     exact_time: String,
+    overflow: impl FnOnce(usize) -> AnyElement,
 ) -> impl IntoElement {
     let max_refs = usize::from(width >= px(445.));
-    let extra_refs = commit.refs.len().saturating_sub(max_refs);
     let subj_view = render_styled_subject(subject(commit));
 
     div()
@@ -3798,13 +3809,8 @@ fn commit_columns(
                             .take(max_refs)
                             .map(|r| ref_pill_compact(r).max_w(px(92.))),
                     )
-                    .when(extra_refs > 0, |row| {
-                        row.child(pill(
-                            format!("+{extra_refs}"),
-                            theme().card,
-                            theme().border_strong,
-                            theme().muted,
-                        ))
+                    .when(commit.refs.len() > max_refs, |row| {
+                        row.child(overflow(max_refs))
                     })
                 }),
         )

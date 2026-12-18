@@ -141,6 +141,7 @@ pub(super) enum PendingDirtyAction {
 }
 
 pub(super) enum Overlay {
+    CommitRefs(super::history::RefPopup),
     Menu {
         kind: MenuKind,
         anchor: Point<Pixels>,
@@ -1456,6 +1457,12 @@ impl DesktopView {
                 }),
             );
         let overlay = match self.overlay.as_ref()? {
+            Overlay::CommitRefs(popup) => div()
+                .absolute()
+                .inset_0()
+                .child(backdrop)
+                .child(popup.panel(self, window, cx))
+                .into_any_element(),
             Overlay::Menu { kind, anchor } => {
                 let items = self.menu_items(kind, cx);
                 let scale = (self.ui_scale as f32 / 100.0).max(1.0);

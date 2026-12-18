@@ -262,6 +262,9 @@ pub fn bind_keys(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, Some("GitClient")),
+        KeyBinding::new("up", PaletteUp, Some("CommitRefList")),
+        KeyBinding::new("down", PaletteDown, Some("CommitRefList")),
+        KeyBinding::new("enter", Confirm, Some("CommitRefList")),
         KeyBinding::new("enter", Confirm, Some("CrossHistory")),
         KeyBinding::new("up", PaletteUp, Some("CrossHistory")),
         KeyBinding::new("down", PaletteDown, Some("CrossHistory")),
@@ -3703,6 +3706,11 @@ impl Render for DesktopView {
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);
+        if let Some(Overlay::CommitRefs(popup)) = &self.overlay
+            && !popup.is_current(&self.workspace.commits)
+        {
+            self.close_overlay(window, cx);
+        }
         self.ensure_project_file_editors(window, cx);
         self.ensure_custom_tab_editors(cx);
         self.ensure_branches_loaded_if_visible(cx);
