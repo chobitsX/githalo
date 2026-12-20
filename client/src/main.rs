@@ -45,8 +45,22 @@ fn main() {
         .run(move |cx| {
             cx.set_window_appearance(initial_appearance);
             ui::bind_keys(cx);
+            let work_area = cx
+                .primary_display()
+                .map(|display| display.visible_bounds().size);
+            // GPUI window bounds describe the client area; leave room for the
+            // native title bar and borders, which scale with the display DPI.
+            let window_size = work_area.map_or_else(
+                || size(px(1320.), px(810.)),
+                |work| {
+                    size(
+                        px(1320.).min((work.width - px(32.)).max(px(320.))),
+                        px(810.).min((work.height - px(64.)).max(px(240.))),
+                    )
+                },
+            );
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1320.), px(810.)), cx)),
+                window_bounds: Some(WindowBounds::centered(window_size, cx)),
                 window_min_size: Some(size(px(740.), px(460.))),
                 #[cfg(target_os = "linux")]
                 app_id: Some("dev.githalo.app".into()),
