@@ -1,6 +1,8 @@
 //! Searchable titlebar popovers for switching worktrees and finding actions.
 
 mod actions;
+mod sync_hover;
+pub(super) use sync_hover::{SyncAction, SyncHover};
 
 use super::components::*;
 use super::overlay::Overlay;

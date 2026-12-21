@@ -33,6 +33,7 @@ mod file_search;
 mod file_viewer;
 mod graph;
 mod history;
+mod hover_fade;
 mod image_diff;
 #[cfg(target_os = "linux")]
 mod linux_window;
@@ -407,6 +408,7 @@ pub struct DesktopView {
     settings_section: admin::SettingsSection,
     settings_filter: Entity<TextField>,
     shortcut_filter: Entity<TextField>,
+    sync_hover: toolbar::SyncHover,
     panel_highlight: Rc<std::cell::RefCell<sidebar::PanelHighlight>>,
     pub(super) language_pref: LanguagePreference,
     pub(super) theme_pref: ThemePreference,
@@ -808,6 +810,7 @@ impl DesktopView {
             settings_section: admin::SettingsSection::Appearance,
             settings_filter,
             shortcut_filter,
+            sync_hover: Default::default(),
             panel_highlight: Default::default(),
             language_pref: prefs.language,
             theme_pref: prefs.theme,
@@ -2943,7 +2946,7 @@ impl DesktopView {
         }
     }
 
-    fn titlebar(&self, cx: &mut Context<Self>) -> Div {
+    fn titlebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let selected = self
             .workspace
             .selected
@@ -2997,6 +3000,9 @@ impl DesktopView {
                 })
         });
 
+        if selected.is_none() {
+            self.sync_hover = Default::default();
+        }
         let action_group: Option<AnyElement> = selected.map(|repo| {
             let repo_id = repo.target.id;
             let fetching = repo.fetching;
@@ -3094,21 +3100,26 @@ impl DesktopView {
                 None
             };
 
-            let seg = |id: &'static str,
+            let animate = !self.repo_tabs.reduce_motion
+                && !self.repo_tabs.system_reduce_motion
+                && !cx.reduce_motion();
+            let enabled = [!fetching, writable, writable];
+            let opacity = self.sync_hover.frame(enabled, animate, window);
+            let seg = |action: toolbar::SyncAction,
                        ico: Icon,
                        label: String,
                        tip: String,
-                       enabled: bool,
                        active_bg: Option<u32>,
                        text_tint: Option<u32>,
                        icon_tint: Option<u32>,
                        badge: Option<(String, u32, u32, u32)>| {
+                let enabled = enabled[action as usize];
                 div()
-                    .id(id)
+                    .id(action.id())
                     .role(Role::Button)
                     .aria_label(tip.clone())
                     .tooltip(tooltip(tip))
-                    .h_full()
+                    .h(rems(1.75))
                     .px(px(10.))
                     .flex()
                     .items_center()
@@ -3149,20 +3160,18 @@ impl DesktopView {
                             .text_color(rgb(fg))
                             .child(text)
                     }))
-                    .when(enabled, |b| {
-                        b.tab_index(0).hover(|s| s.bg(rgb(theme().hover)))
-                    })
+                    .map(|button| action.style(button, opacity[action as usize], enabled, cx))
             };
             div()
                 .flex_shrink_0()
-                .h(rems(1.75))
-                .rounded(px(6.))
+                .h_full()
+                .rounded_t(px(6.))
                 .overflow_hidden()
                 .flex()
                 .items_center()
                 .child(
                     seg(
-                        "refresh-current",
+                        toolbar::SyncAction::Fetch,
                         Icon::Refresh,
                         if fetching {
                             tr!(COMMON_FETCHING_ACTION).to_owned()
@@ -3170,7 +3179,6 @@ impl DesktopView {
                             tr!(WINDOW_FETCH).to_owned()
                         },
                         tr!(WINDOW_FETCH_REMOTE_UPDATES_T).to_owned(),
-                        !fetching,
                         fetching.then_some(theme().brand_bg),
                         fetching.then_some(theme().brand_text),
                         None,
@@ -3185,11 +3193,10 @@ impl DesktopView {
                 .child(vertical_rule())
                 .child(
                     seg(
-                        "pull-current",
+                        toolbar::SyncAction::Pull,
                         Icon::Download,
                         pull_label,
                         pull_tip,
-                        writable,
                         pulling.then_some(theme().accent_bg),
                         pulling.then_some(theme().link),
                         pull_icon_tint,
@@ -3204,11 +3211,10 @@ impl DesktopView {
                 .child(vertical_rule())
                 .child(
                     seg(
-                        "push-current",
+                        toolbar::SyncAction::Push,
                         Icon::Upload,
                         push_label,
                         push_tip,
-                        writable,
                         pushing.then_some(theme().success_bg),
                         pushing.then_some(theme().success),
                         push_icon_tint,
@@ -4052,9 +4058,10 @@ impl Render for DesktopView {
                 }),
             );
         let root = if let Some(source) = self.fullscreen_diff {
+            self.sync_hover = Default::default();
             root.child(self.render_fullscreen_diff(source, viewport, cx))
         } else {
-            root.child(self.titlebar(cx))
+            root.child(self.titlebar(window, cx))
                 .children(self.remote_progress_banner())
                 .child(if self.workspace.ready && self.workspace.repos.is_empty() {
                     self.first_workspace(cx).into_any_element()

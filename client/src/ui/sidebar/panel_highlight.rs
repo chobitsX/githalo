@@ -1,6 +1,7 @@
 //! One decorative layer behind the local tabs. Selection and hit targets are
 //! always the current layout. Only the background moves between tabs.
 use super::*;
+use crate::ui::hover_fade::{HoverFade, ease_out};
 use gpui::{Bounds, HitboxBehavior, canvas, fill, point, size};
 use std::time::{Duration, Instant};
 
@@ -14,54 +15,13 @@ struct Slide {
     to: Bounds<Pixels>,
 }
 
-fn progress(elapsed: Duration, duration: Duration) -> f32 {
-    let t = (elapsed.as_secs_f32() / duration.as_secs_f32()).min(1.);
-    1. - (1. - t).powi(3)
-}
-
 impl Slide {
     fn at(self, now: Instant) -> Bounds<Pixels> {
-        let t = progress(now.saturating_duration_since(self.start), SLIDE);
+        let t = ease_out(now.saturating_duration_since(self.start), SLIDE);
         let mut rect = self.to;
         rect.origin.x = self.from.left() + (self.to.left() - self.from.left()) * t;
         rect.size.width = self.from.size.width + (self.to.size.width - self.from.size.width) * t;
         rect
-    }
-}
-
-// Each transition starts at its actual on-screen opacity, even on a fast
-// reversal. The fixed five slots avoid timers per item or an animation queue.
-#[derive(Clone, Copy, Default)]
-struct Hover {
-    since: Option<Instant>,
-    from: f32,
-    visible: bool,
-}
-
-impl Hover {
-    fn opacity(&mut self, visible: bool, animate: bool, now: Instant) -> f32 {
-        let end = if self.visible { 1. } else { 0. };
-        let current = match self.since {
-            Some(start) if animate && now.saturating_duration_since(start) < FADE => {
-                self.from + (end - self.from) * progress(now.saturating_duration_since(start), FADE)
-            }
-            _ => {
-                self.since = None;
-                end
-            }
-        };
-        if visible != self.visible {
-            self.from = current;
-            self.since = animate.then_some(now);
-            self.visible = visible;
-        }
-        if animate {
-            current
-        } else if visible {
-            1.
-        } else {
-            0.
-        }
     }
 }
 
@@ -71,7 +31,7 @@ pub(crate) struct PanelHighlight {
     rect: Option<Bounds<Pixels>>,
     slide: Option<Slide>,
     bounds: Vec<Bounds<Pixels>>,
-    hover: [Hover; 5],
+    hover: [HoverFade; 5],
 }
 
 impl PanelHighlight {
@@ -140,12 +100,17 @@ pub(super) fn strip(
             let mut running = state.slide.is_some();
             let PanelHighlight { bounds, hover, .. } = &mut *state;
             for (i, (entry, rect)) in hover.iter_mut().zip(bounds.iter().skip(1)).enumerate() {
-                let opacity =
-                    entry.opacity(hovered && i != index && rect.contains(&mouse), animate, now);
+                let opacity = entry.opacity(
+                    hovered && i != index && rect.contains(&mouse),
+                    animate,
+                    now,
+                    FADE,
+                    FADE,
+                );
                 if opacity > 0. {
                     paint(*rect, theme().hover, opacity * 0.85);
                 }
-                running |= entry.since.is_some();
+                running |= entry.running();
             }
             paint(selected, theme().active, 1.);
             if running {
@@ -213,15 +178,15 @@ mod tests {
     #[test]
     fn hover_reverses_without_jumping_and_stops_requesting_frames() {
         let start = Instant::now();
-        let mut h = Hover::default();
-        assert_eq!(h.opacity(true, true, start), 0.);
+        let mut h = HoverFade::default();
+        assert_eq!(h.opacity(true, true, start, FADE, FADE), 0.);
         let t = start + FADE / 2;
-        let mid = h.opacity(true, true, t);
+        let mid = h.opacity(true, true, t, FADE, FADE);
         assert!(mid > 0. && mid < 1.);
-        assert_eq!(h.opacity(false, true, t), mid);
-        assert_eq!(h.opacity(false, true, t + FADE), 0.);
-        assert!(h.since.is_none());
-        assert_eq!(h.opacity(true, false, t + FADE), 1.);
-        assert!(h.since.is_none());
+        assert_eq!(h.opacity(false, true, t, FADE, FADE), mid);
+        assert_eq!(h.opacity(false, true, t + FADE, FADE, FADE), 0.);
+        assert!(!h.running());
+        assert_eq!(h.opacity(true, false, t + FADE, FADE, FADE), 1.);
+        assert!(!h.running());
     }
 }
