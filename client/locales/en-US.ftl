@@ -3700,10 +3700,10 @@ log-file-moved-edited-short = Moved · M
 log-file-renamed-edited-short = Renamed · M
 log-file-copied-edited-short = Copied · M
 
-## Static document previews
-html-static = Static preview · Scripts and external resources disabled
-html-limit = Preview limited for this document. Switch to Source or open the file with the default app.
-html-empty = No static content to show. Open with the default app to view a dynamic page.
+## External file actions and workbooks
+editor-browser-open = Open in Browser
+editor-browser-saved = Open Saved Version in Browser
+editor-browser-failed = Could not open the file in your browser ({ $error })
 editor-open-disk = Open saved version
 sheet-loading = Reading spreadsheet…
 sheet-limited = Partial preview · Open the file with the default app to see more.

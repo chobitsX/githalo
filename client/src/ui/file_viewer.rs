@@ -30,8 +30,17 @@ use super::overlay::{
 };
 use super::{Confirm, DesktopView, TextField, text_field};
 
-pub(super) fn has_rich_preview(path: &Path) -> bool {
-    markdown::is_markdown_path(path) || markdown::html::supported(path)
+fn is_html(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
+// Encode a local path as a file URL. Characters such as #, ? and % belong to
+// the filename, not to a fragment, a query or an existing escape sequence.
+fn browser_file_url(path: &Path) -> std::io::Result<url::Url> {
+    #[cfg(windows)]
+    let path = &githalo::platform::shell_path(path);
+    url::Url::from_file_path(path).map_err(|_| std::io::ErrorKind::InvalidInput.into())
 }
 
 struct MarkdownLayout {
@@ -380,6 +389,24 @@ pub(super) fn format_bytes(bytes: u64) -> String {
 }
 
 impl DesktopView {
+    // Opening the saved file is always explicit. Browser discovery and launch
+    // can involve OS services, so keep both off the rendering thread.
+    fn open_html_in_browser(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let launch = cx.background_executor().spawn(async move {
+            let url = browser_file_url(&path)?;
+            webbrowser::open(url.as_str())
+        });
+        cx.spawn(async move |view, cx| {
+            if let Err(error) = launch.await {
+                let _ = view.update(cx, |view, cx| {
+                    view.notice = Some(tr_format!(EditorBrowserFailed, error));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn sync_file_viewer(&mut self, window: Option<&mut Window>, cx: &mut Context<Self>) {
         let worktree = self.active_worktree().cloned();
         if self.file_viewer_ui.worktree != worktree {
@@ -618,14 +645,16 @@ impl DesktopView {
             && let Some(editor) = self.file_viewer_ui.editors.get(&path)
         {
             self.file_viewer_ui.pending_focus_path = None;
-            if !has_rich_preview(&path) || self.document_mode(&path) != MarkdownViewMode::Preview {
+            if !markdown::is_markdown_path(&path)
+                || self.markdown_view_mode != MarkdownViewMode::Preview
+            {
                 editor.focus_handle(cx).focus(window, cx);
             }
         }
 
         if let Some(active_path) = self.workspace.active_project_file.clone()
-            && has_rich_preview(&active_path)
-            && self.document_mode(&active_path) != MarkdownViewMode::Source
+            && markdown::is_markdown_path(&active_path)
+            && self.markdown_view_mode != MarkdownViewMode::Source
             && self.file_viewer_ui.editors.contains_key(&active_path)
         {
             self.ensure_markdown_preview_for_path(&active_path, window, cx);
@@ -638,7 +667,7 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !has_rich_preview(path) {
+        if !markdown::is_markdown_path(path) {
             return;
         }
         let Some(ed) = self.file_viewer_ui.editors.get(path).cloned() else {
@@ -647,7 +676,7 @@ impl DesktopView {
         let pending_anchor = self.file_viewer_ui.pending_markdown_anchors.remove(path);
 
         let layout = markdown_layout(
-            self.document_mode(path),
+            self.markdown_view_mode,
             self.main_content_width(window.viewport_size().width),
             self.file_viewer_ui.markdown_editor_width,
             self.ui_scale as f32 / 100.,
@@ -1075,19 +1104,19 @@ impl DesktopView {
         let path = open.path.clone();
         let lang_label = syntax::language_label(&path);
         let editor = self.file_viewer_ui.editors.get(&path).cloned();
-        let rich_preview = has_rich_preview(&path);
+        let is_markdown = markdown::is_markdown_path(&path);
         let workbook = matches!(open.content, Some(ProjectFileContent::Spreadsheet));
         let scaled_width = available / (self.ui_scale as f32 / 100.);
-        let html = markdown::html::supported(&path);
+        let html = is_html(&path);
         let layout = markdown_layout(
-            self.document_mode(&path),
+            self.markdown_view_mode,
             available,
             self.file_viewer_ui.markdown_editor_width,
             self.ui_scale as f32 / 100.,
         );
         let md_mode = layout.mode;
-        let show_editor = !rich_preview || md_mode != MarkdownViewMode::Preview;
-        let show_preview = rich_preview && md_mode != MarkdownViewMode::Source;
+        let show_editor = !is_markdown || md_mode != MarkdownViewMode::Preview;
+        let show_preview = is_markdown && md_mode != MarkdownViewMode::Source;
         let preview = show_preview
             .then(|| self.file_viewer_ui.markdown_previews.get(&path).cloned())
             .flatten();
@@ -1188,17 +1217,6 @@ impl DesktopView {
                     theme().subtle,
                 ))
             })
-            .when(
-                html && show_preview && scaled_width > px(630.) && !is_dirty,
-                |bar| {
-                    bar.child(pill(
-                        tr!(HTML_STATIC),
-                        theme().card,
-                        theme().border,
-                        theme().subtle,
-                    ))
-                },
-            )
             .when(is_read_only, |bar| {
                 bar.child(pill(
                     tr!(EDITOR_READ_ONLY_LARGE),
@@ -1256,7 +1274,7 @@ impl DesktopView {
             )
         };
         let header = header
-            .when(rich_preview && editor.is_some(), |bar| {
+            .when(is_markdown && editor.is_some(), |bar| {
                 let modes = [
                     (MarkdownViewMode::Source, tr!(EDITOR_SOURCE)),
                     (MarkdownViewMode::Split, tr!(EDITOR_SPLIT)),
@@ -1348,12 +1366,37 @@ impl DesktopView {
                 !matches!(open.content, Some(ProjectFileContent::Directory)),
                 |bar| {
                     bar.when_some(abs_open.clone(), |bar, full| {
+                        if html {
+                            let label = if is_dirty {
+                                tr!(EDITOR_BROWSER_SAVED)
+                            } else {
+                                tr!(EDITOR_BROWSER_OPEN)
+                            };
+                            let button = if scaled_width >= px(if is_dirty { 410. } else { 340. }) {
+                                icon_text_button(
+                                    "file-open-browser",
+                                    Icon::Globe,
+                                    label,
+                                    false,
+                                    true,
+                                )
+                                .h(px(23.))
+                                .text_size(px(11.5))
+                            } else {
+                                icon_button("file-open-browser", Icon::Globe, label).size(px(24.))
+                            };
+                            return bar.child(button.on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.open_html_in_browser(full.clone(), cx);
+                                },
+                            )));
+                        }
                         let label = if is_dirty {
                             tr!(EDITOR_OPEN_DISK)
                         } else {
                             tr!(EDITOR_OPEN_DEFAULT_APP)
                         };
-                        let button = if scaled_width > px(if rich_preview { 460. } else { 440. })
+                        let button = if scaled_width > px(if is_markdown { 460. } else { 440. })
                             && image_body.is_none()
                         {
                             text_button("file-open-default", label, false)
@@ -1769,7 +1812,7 @@ impl DesktopView {
         } else if let Some(image) = image_body {
             image
         } else if let Some(editor) = editor.clone() {
-            if rich_preview && md_mode == MarkdownViewMode::Preview {
+            if is_markdown && md_mode == MarkdownViewMode::Preview {
                 if let Some(preview_entity) = preview {
                     div()
                         .flex_1()
@@ -1782,7 +1825,7 @@ impl DesktopView {
                 } else {
                     empty(tr!(COMMON_LOADING_ACTION)).into_any_element()
                 }
-            } else if rich_preview && md_mode == MarkdownViewMode::Split {
+            } else if is_markdown && md_mode == MarkdownViewMode::Split {
                 let left_pane = div()
                     .min_h_0()
                     .w(layout.editor_width)
@@ -2770,6 +2813,24 @@ impl DesktopView {
                         }
                     },
                 ));
+                if is_html(path) {
+                    let browser_path = abs_default.clone();
+                    let label = if self.file_viewer_ui.is_dirty(path, cx) {
+                        tr!(EDITOR_BROWSER_SAVED)
+                    } else {
+                        tr!(EDITOR_BROWSER_OPEN)
+                    };
+                    items.push(menu_item(
+                        "pf-open-browser",
+                        label,
+                        None,
+                        cx,
+                        move |view, _, window, cx| {
+                            view.close_overlay(window, cx);
+                            view.open_html_in_browser(browser_path.clone(), cx);
+                        },
+                    ));
+                }
                 items.push(menu_item(
                     "pf-open-default",
                     tr!(EDITOR_OPEN_DEFAULT_APP_EDITOR),
@@ -3132,5 +3193,31 @@ impl DesktopView {
                         ),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+
+    #[test]
+    fn html_uses_source_and_external_browser_only() {
+        for name in ["index.html", "docs/报告.HTM", "report.HtMl"] {
+            assert!(is_html(Path::new(name)));
+            assert!(!markdown::is_markdown_path(Path::new(name)));
+        }
+        for name in ["index.html.txt", "index", "report.xlsx", "README.md"] {
+            assert!(!is_html(Path::new(name)));
+        }
+        assert!(markdown::is_markdown_path(Path::new("README.md")));
+    }
+
+    #[test]
+    fn browser_target_preserves_local_filenames() {
+        let path = std::env::temp_dir().join("报告 #1 50%.html");
+        let url = browser_file_url(&path).unwrap();
+        assert_eq!(url.scheme(), "file");
+        assert!(url.fragment().is_none() && url.query().is_none());
+        assert_eq!(url.to_file_path().unwrap(), path);
     }
 }

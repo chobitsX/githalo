@@ -142,14 +142,7 @@ impl MarkdownPreview {
     pub(super) fn sync_version(&mut self, version: u64, cx: &mut Context<Self>) {
         if self.version != version {
             self.version = version;
-            self.schedule_parse(
-                if markdown::html::supported(&self.path) {
-                    180
-                } else {
-                    80
-                },
-                cx,
-            );
+            self.schedule_parse(80, cx);
         }
     }
 
@@ -181,24 +174,16 @@ impl MarkdownPreview {
                     let editor = this.editor.upgrade()?;
                     let source = editor.read(cx).text();
                     let max = source.floor_char_boundary(markdown::MAX_MARKDOWN_BYTES + 4);
-                    Some((
-                        source[..max].to_owned(),
-                        source.len(),
-                        markdown::html::supported(&this.path),
-                    ))
+                    Some((source[..max].to_owned(), source.len()))
                 })
                 .ok()
                 .flatten();
-            let Some((text, original_len, html)) = payload else {
+            let Some((text, original_len)) = payload else {
                 return;
             };
             let parsed = executor
                 .spawn(async move {
-                    let mut doc = if html {
-                        markdown::html::parse(&text, light)
-                    } else {
-                        markdown::parse_markdown(&text, light)
-                    };
+                    let mut doc = markdown::parse_markdown(&text, light);
                     if let Some(MarkdownBlock::TruncatedNotice { original_bytes }) =
                         doc.blocks.last_mut()
                     {
@@ -725,14 +710,10 @@ fn render_block(
             .py(px(10.))
             .text_size(rems(0.84))
             .text_color(rgb(t.warning))
-            .child(if markdown::html::supported(&rctx.path) {
-                tr!(HTML_LIMIT).to_string()
-            } else {
-                tr_format!(
-                    MarkdownPreviewDocumentLargeKibPreviewCapped512Kib,
-                    size = format_args!("{:.1}", *original_bytes as f64 / 1024.0)
-                )
-            })
+            .child(tr_format!(
+                MarkdownPreviewDocumentLargeKibPreviewCapped512Kib,
+                size = format_args!("{:.1}", *original_bytes as f64 / 1024.0)
+            ))
             .into_any_element(),
     };
 
@@ -1322,14 +1303,9 @@ impl Render for MarkdownPreview {
         let show_toc = self.toc_visible && !doc.toc.is_empty();
 
         let body: AnyElement = if !self.has_loaded_once && self.parsing {
-            empty(tr!(COMMON_LOADING_ACTION)).into_any_element()
+            empty(tr!(MARKDOWN_PREVIEW_RENDERING_MARKDOWN_PREVIEW_ACTION)).into_any_element()
         } else if block_count == 0 {
-            empty(if markdown::html::supported(&self.path) {
-                tr!(HTML_EMPTY)
-            } else {
-                tr!(MARKDOWN_PREVIEW_EMPTY_MARKDOWN_DOCUMENT)
-            })
-            .into_any_element()
+            empty(tr!(MARKDOWN_PREVIEW_EMPTY_MARKDOWN_DOCUMENT)).into_any_element()
         } else {
             let list_state = self.list_state.clone();
             let list_doc = doc.clone();

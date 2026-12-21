@@ -10,7 +10,7 @@ publish = false
 [features]
 default = ["desktop"]
 desktop = [
-    "dep:gpui", "dep:gpui_platform", "dep:image", "dep:html5ever",
+    "dep:gpui", "dep:gpui_platform", "dep:image", "dep:url", "dep:webbrowser",
     "dep:calamine", "dep:zip", "dep:bincode", "dep:serde",
 ]
 
@@ -18,7 +18,8 @@ desktop = [
 async-channel = "2.5"
 bincode = { version = "1.3", optional = true }
 calamine = { version = "0.40", default-features = false, optional = true }
-html5ever = { version = "0.40", optional = true }
+url = { version = "2", optional = true }
+webbrowser = { version = "1.2.8", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 zip = { version = "9.1", default-features = false, features = ["deflate"], optional = true }
 chrono = "0.4"

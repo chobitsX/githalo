@@ -3496,10 +3496,10 @@ log-file-moved-edited-short = 移动并修改
 log-file-renamed-edited-short = 重命名并修改
 log-file-copied-edited-short = 复制并修改
 
-## 静态文档预览
-html-static = 静态预览 · 已停用脚本和外部资源
-html-limit = 此文档仅显示部分预览。请切换至源码或用默认应用打开。
-html-empty = 没有可显示的静态内容。动态页面可用默认应用打开。
+## 外部打开与工作簿
+editor-browser-open = 在浏览器中打开
+editor-browser-saved = 在浏览器中打开已保存的版本
+editor-browser-failed = 无法在浏览器中打开文件（{ $error }）
 editor-open-disk = 打开已保存的版本
 sheet-loading = 正在读取工作簿…
 sheet-limited = 仅显示部分内容 · 用默认应用打开可查看完整表格

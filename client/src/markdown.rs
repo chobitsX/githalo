@@ -1,6 +1,4 @@
 //! 纯 Rust CommonMark / GFM 文档解析、目录大纲（TOC）提取、代码块高亮及仓内安全链接/图片路径校验。
-#[cfg(feature = "desktop")]
-pub mod html;
 
 use crate::tr;
 use crate::tr_format;
