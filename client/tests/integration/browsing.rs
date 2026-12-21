@@ -126,6 +126,52 @@ fn file_diff_rejects_paths_outside_the_worktree_and_uses_literal_pathspecs() {
 }
 
 #[test]
+fn snapshot_tree_reads_only_the_selected_revision_and_never_the_checkout() {
+    use githalo::commit_tree::{Kind, read_directory, read_file};
+    use githalo::project_files::ProjectFileContent;
+
+    let dir = tempdir().unwrap();
+    let root = clone_fixture(&dir, "base");
+    let head = run_git(&root, &["rev-parse", "HEAD"]);
+    let revision = run_git(&root, &["rev-parse", "HEAD~1"]);
+    let expected = fs::read_to_string(root.join("README.md")).unwrap();
+    fs::write(root.join("README.md"), "dirty version").unwrap();
+    fs::write(root.join("new-local-file"), "untracked").unwrap();
+    fs::remove_file(root.join("src/main.rs")).unwrap();
+    let before = run_git(&root, &["status", "--porcelain"]);
+    let tree = read_directory(&root, &revision, || true).unwrap();
+    let entries: Vec<_> = (0..tree.len()).map(|i| tree.entry(i).unwrap()).collect();
+    assert!(
+        entries
+            .iter()
+            .all(|e| e.name != "new-local-file" && e.name != "main.rs")
+    );
+    let src = entries.iter().find(|e| e.name == "src").unwrap();
+    assert_eq!(src.kind, Kind::Tree);
+    let nested = read_directory(&root, src.oid, || true).unwrap();
+    let main = (0..nested.len())
+        .map(|i| nested.entry(i).unwrap())
+        .find(|e| e.name == "main.rs")
+        .unwrap();
+    assert_eq!(
+        main.oid,
+        run_git(&root, &["rev-parse", "HEAD~1:src/main.rs"])
+    );
+    assert_ne!(main.oid, run_git(&root, &["rev-parse", "HEAD:src/main.rs"]));
+    let readme = entries.iter().find(|e| e.name == "README.md").unwrap();
+    let ProjectFileContent::Text { content, .. } = read_file(&root, readme.oid, || true).unwrap()
+    else {
+        panic!("expected README text")
+    };
+    assert_eq!(
+        content.replace("\r\n", "\n"),
+        expected.replace("\r\n", "\n")
+    );
+    assert_eq!(run_git(&root, &["rev-parse", "HEAD"]), head);
+    assert_eq!(run_git(&root, &["status", "--porcelain"]), before);
+}
+
+#[test]
 fn project_directories_follow_the_worktree_and_read_live_changes() {
     let directory = tempdir().unwrap();
     let first = directory.path().join("first");

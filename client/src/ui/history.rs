@@ -45,9 +45,11 @@ mod dock;
 mod file_change;
 mod preview;
 mod ref_overflow;
+mod snapshot;
 mod tabs;
 pub(super) use dock::HistoryDock;
 pub(super) use ref_overflow::RefPopup;
+pub(super) use snapshot::Snapshot;
 pub(super) use tabs::{MainTabs, Tab};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -1336,7 +1338,11 @@ impl DesktopView {
         multi_commit: bool,
         file_count: usize,
         patch_open: bool,
+        cx: &mut Context<Self>,
     ) -> Div {
+        if !multi_commit && !patch_open {
+            return self.file_scope_header(width, file_count, cx);
+        }
         let file_count_label = (!self.history_details.selection.changes_loading
             || self.history_details.holding)
             .then(|| super::daily::commit_file_count_suffix(file_count));
@@ -1409,7 +1415,7 @@ impl DesktopView {
 
         let file_count = self.history_details.frame.files.len();
         let changes_header =
-            self.build_changes_header(width, selected_commits.len() > 1, file_count, false);
+            self.build_changes_header(width, selected_commits.len() > 1, file_count, false, cx);
 
         if selected_commits.len() == 1 {
             let geometry = Rc::new(Cell::new(None));
@@ -1556,7 +1562,7 @@ impl DesktopView {
             }
             let file_count = self.history_details.frame.files.len();
             let changes_header =
-                self.build_changes_header(width, selected_commits.len() > 1, file_count, false);
+                self.build_changes_header(width, selected_commits.len() > 1, file_count, false, cx);
             return div()
                 .w(width)
                 .h(height)
@@ -1586,8 +1592,13 @@ impl DesktopView {
         let left_w = (width * 0.34).clamp(px(250.), px(420.));
         let patch_open = self.workspace.selected_file.is_some();
         let file_count = self.history_details.frame.files.len();
-        let changes_header =
-            self.build_changes_header(left_w, selected_commits.len() > 1, file_count, patch_open);
+        let changes_header = self.build_changes_header(
+            left_w,
+            selected_commits.len() > 1,
+            file_count,
+            patch_open,
+            cx,
+        );
 
         let context_strip = patch_open.then(|| {
             let summary_title = if selected_commits.len() == 1 {
@@ -2051,6 +2062,9 @@ impl DesktopView {
     }
 
     fn changed_files(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.show_snapshot() {
+            return self.snapshot_tree(cx);
+        }
         self.changed_files_with_scroll(&self.change_scroll, cx)
     }
 
@@ -2293,13 +2307,6 @@ impl DesktopView {
             && self.workspace.selected_file_parent == parent_oid;
         let name = file_change::row_name(file);
         let transfer = file_change::Transfer::from_file(file);
-        let badge = transfer.map_or_else(|| file.status.clone(), |t| t.badge().to_owned());
-        let (status_fg, status_bg) = match file.status.as_bytes().first() {
-            Some(b'A') => (theme().success, theme().success_bg),
-            Some(b'D') => (theme().error, theme().danger_bg),
-            Some(b'R' | b'C') => (theme().brand_text, theme().brand_bg),
-            _ => (theme().link, theme().accent_bg),
-        };
         let location = file.previous_path.as_ref().map_or_else(
             || path.display().to_string(),
             |old| format!("{} → {}", old.display(), path.display()),
@@ -2350,23 +2357,7 @@ impl DesktopView {
                     .flex_1()
                     .text_color(rgb(theme().text)),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .min_w(px(16.))
-                    .h(px(15.))
-                    .px(px(3.5))
-                    .rounded(px(3.5))
-                    .bg(rgb(status_bg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(9.5))
-                    .when(transfer.is_some(), |d| d.text_size(rems(0.66)))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(status_fg))
-                    .child(badge),
-            )
+            .child(change_badge(file))
             .when(!self.history_details.holding, |row| {
                 row.on_click(
                     cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
@@ -4264,6 +4255,32 @@ fn file_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+fn change_badge(file: &ChangedFile) -> Div {
+    let transfer = file_change::Transfer::from_file(file);
+    let badge = transfer.map_or_else(|| file.status.clone(), |t| t.badge().to_owned());
+    let (status_fg, status_bg) = match file.status.as_bytes().first() {
+        Some(b'A') => (theme().success, theme().success_bg),
+        Some(b'D') => (theme().error, theme().danger_bg),
+        Some(b'R' | b'C') => (theme().brand_text, theme().brand_bg),
+        _ => (theme().link, theme().accent_bg),
+    };
+    div()
+        .flex_shrink_0()
+        .min_w(px(16.))
+        .h(px(15.))
+        .px(px(3.5))
+        .rounded(px(3.5))
+        .bg(rgb(status_bg))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(9.5))
+        .when(transfer.is_some(), |d| d.text_size(rems(0.66)))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(status_fg))
+        .child(badge)
 }
 
 fn file_row(depth: usize) -> Div {

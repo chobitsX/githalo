@@ -302,6 +302,29 @@ pub(super) struct CodeEditor {
     layout: Option<EditorLayout>,
 }
 
+pub(super) struct PreparedDocument {
+    uses_crlf: bool,
+    text: String,
+    indent_spaces: usize,
+    line_starts: Vec<usize>,
+}
+
+impl PreparedDocument {
+    pub(super) fn new(path: &Path, raw: &str) -> Self {
+        let text = normalize_newlines(raw);
+        Self {
+            uses_crlf: raw.contains("\r\n"),
+            indent_spaces: detect_indent_spaces_with_default(
+                path,
+                &text,
+                usize::from(code_style::tab_size()),
+            ),
+            line_starts: compute_line_starts(&text),
+            text,
+        }
+    }
+}
+
 impl CodeEditor {
     pub(super) fn new(
         path: PathBuf,
@@ -311,15 +334,24 @@ impl CodeEditor {
         read_only: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let uses_crlf = raw_content.contains("\r\n");
-        let normalized = normalize_newlines(&raw_content);
-        let indent_spaces = detect_indent_spaces_with_default(
-            &path,
-            &normalized,
-            usize::from(code_style::tab_size()),
-        );
-        let line_starts = compute_line_starts(&normalized);
+        let prepared = PreparedDocument::new(&path, &raw_content);
+        Self::from_prepared(path, prepared, revision, disk_version, read_only, cx)
+    }
 
+    pub(super) fn from_prepared(
+        path: PathBuf,
+        prepared: PreparedDocument,
+        revision: u64,
+        disk_version: Option<FileVersion>,
+        read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let PreparedDocument {
+            uses_crlf,
+            text: normalized,
+            indent_spaces,
+            line_starts,
+        } = prepared;
         let mut editor = Self {
             focus: cx.focus_handle(),
             path,

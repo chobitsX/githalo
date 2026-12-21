@@ -3,6 +3,7 @@
 pub mod branch_ops;
 pub mod cherry_pick;
 pub mod code_style;
+pub mod commit_tree;
 pub mod conflict_ops;
 pub mod cross_history;
 pub mod diff_apply;

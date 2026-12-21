@@ -16,7 +16,7 @@ use gpui::{
     ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rems, rgb,
 };
 
-use super::code_editor::CodeEditor;
+use super::code_editor::{CodeEditor, PreparedDocument};
 use super::components::*;
 use super::file_icons::file_type_icon;
 use super::file_viewer::reveal_in_file_manager;
@@ -118,6 +118,8 @@ pub(super) enum CustomMainTabKind {
         source: Box<DiffTabSource>,
     },
     RepoVersion {
+        // Only tree tabs carry this token. Closing the tab cancels its blob read.
+        snapshot: Option<std::sync::Arc<()>>,
         target: WorktreeTarget,
         path: PathBuf,
         oid: String,
@@ -396,26 +398,6 @@ fn ctx_item(
 }
 
 impl DesktopView {
-    /// Ensure every loaded `CustomMainTabKind::RepoVersion` text snapshot has a read-only
-    /// `CodeEditor` entity (called at the start of `DesktopView::render`).
-    pub(super) fn ensure_custom_tab_editors(&mut self, cx: &mut Context<Self>) {
-        for tab in &mut self.custom_tabs.tabs {
-            if let CustomMainTabKind::RepoVersion {
-                path,
-                content: Some(ProjectFileContent::Text { content, .. }),
-                editor,
-                ..
-            } = &mut tab.kind
-                && editor.is_none()
-            {
-                let p = path.clone();
-                let text = content.clone();
-                let ed = cx.new(|cx| CodeEditor::new(p, text, 1, None, true, cx));
-                *editor = Some(ed);
-            }
-        }
-    }
-
     pub(super) fn rehighlight_custom_tabs(&mut self, cx: &mut Context<Self>) {
         let jobs = self.custom_tabs.rehighlight_all(cx);
         for (patch, job) in jobs {
@@ -2190,9 +2172,24 @@ impl DesktopView {
         path: PathBuf,
         cx: &mut Context<Self>,
     ) {
+        self.open_version_tab(target, oid, path, None, cx);
+    }
+
+    pub(super) fn open_version_tab(
+        &mut self,
+        target: WorktreeTarget,
+        oid: String,
+        path: PathBuf,
+        blob: Option<(String, githalo::commit_tree::Kind)>,
+        cx: &mut Context<Self>,
+    ) {
         let short = short_hash(&oid).to_owned();
-        let key = format!("rev:{}:{}:{}", target.id.get(), oid, path.display());
-        if let Some(existing) = self.custom_tabs.tabs.iter().find(|t| t.key == key) {
+        // Display strings may collapse distinct non-UTF8 paths. Only reuse an exact match.
+        if let Some(existing) = self.custom_tabs.tabs.iter().find(|t| {
+            matches!(&t.kind, CustomMainTabKind::RepoVersion {
+                target: worktree, path: file, oid: revision, snapshot, ..
+            } if worktree == &target && file == &path && revision == &oid && snapshot.is_some() == blob.is_some())
+        }) {
             let id = existing.id;
             self.deactivate_other_main_panes(cx);
             self.custom_tabs.active_id = Some(id);
@@ -2201,13 +2198,18 @@ impl DesktopView {
         }
         let name = file_name(&path);
         let id = self.custom_tabs.alloc_id();
-        let image = githalo::image_diff::supported(&path);
+        let key = format!("rev:{id}");
+        let image = !matches!(blob, Some((_, githalo::commit_tree::Kind::Link)))
+            && githalo::image_diff::supported(&path);
+        let snapshot = blob.as_ref().map(|_| std::sync::Arc::new(()));
+        let token = snapshot.as_ref().map(std::sync::Arc::downgrade);
         let tab = CustomMainTab {
             id,
             key,
             title: format!("{name} @{short}"),
             tooltip: format!("{} @ {}", path.display(), short),
             kind: CustomMainTabKind::RepoVersion {
+                snapshot,
                 target: target.clone(),
                 path: path.clone(),
                 oid: oid.clone(),
@@ -2230,20 +2232,40 @@ impl DesktopView {
             let root = target.root.clone();
             let result = cx
                 .background_executor()
-                .spawn(async move { history::file_content_at_revision(&root, &oid, &path) })
+                .spawn(async move {
+                    let data = if let (Some((id, _)), Some(token)) = (blob, token) {
+                        githalo::commit_tree::read_file(&root, &id, || token.strong_count() != 0)
+                    } else {
+                        history::file_content_at_revision(&root, &oid, &path)
+                    }?;
+                    let prepared = match &data {
+                        ProjectFileContent::Text { content, .. } => {
+                            Some(PreparedDocument::new(&path, content))
+                        }
+                        _ => None,
+                    };
+                    Ok::<_, String>((data, prepared))
+                })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if let Some(tab) = view.custom_tabs.find_mut(tab_id_of(id))
                     && let CustomMainTabKind::RepoVersion {
                         loading,
                         error,
+                        path,
+                        editor,
                         content,
                         ..
                     } = &mut tab.kind
                 {
                     *loading = false;
                     match result {
-                        Ok(data) => {
+                        Ok((data, prepared)) => {
+                            *editor = prepared.map(|doc| {
+                                cx.new(|cx| {
+                                    CodeEditor::from_prepared(path.clone(), doc, 1, None, true, cx)
+                                })
+                            });
                             *error = None;
                             *content = Some(data);
                         }
@@ -2661,6 +2683,7 @@ impl DesktopView {
                     .child(body)
             }
             CustomMainTabKind::RepoVersion {
+                snapshot,
                 target,
                 path,
                 oid,
@@ -2720,45 +2743,49 @@ impl DesktopView {
                             pill(n, theme().warn_bg, theme().warn_border, theme().warning)
                         }),
                     )
-                    .child(
-                        command_button(
-                            "repo-ver-compare-local",
-                            tr!(COMMON_COMPARE_LOCAL),
-                            false,
-                            true,
-                        )
-                        .h(px(23.))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.open_local_compare_tab(
-                                cmp_t.clone(),
-                                vec![cmp_oid.clone()],
-                                cmp_file.clone(),
+                    .when(snapshot.is_none(), |bar| {
+                        bar.child(
+                            command_button(
+                                "repo-ver-compare-local",
+                                tr!(COMMON_COMPARE_LOCAL),
                                 false,
-                                None,
-                                cx,
-                            );
-                        })),
-                    )
-                    .child(
-                        command_button(
-                            "repo-ver-get",
-                            tr!(CHANGE_GET_REVISION_ACTION_DETAIL),
-                            false,
-                            writable,
+                                true,
+                            )
+                            .h(px(23.))
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.open_local_compare_tab(
+                                        cmp_t.clone(),
+                                        vec![cmp_oid.clone()],
+                                        cmp_file.clone(),
+                                        false,
+                                        None,
+                                        cx,
+                                    );
+                                },
+                            )),
                         )
-                        .h(px(23.))
-                        .when(writable, |btn| {
-                            btn.on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_get_from_revision_dialog(
-                                    get_t.clone(),
-                                    get_oid.clone(),
-                                    vec![get_file.clone()],
-                                    window,
-                                    cx,
-                                );
-                            }))
-                        }),
-                    )
+                        .child(
+                            command_button(
+                                "repo-ver-get",
+                                tr!(CHANGE_GET_REVISION_ACTION_DETAIL),
+                                false,
+                                writable,
+                            )
+                            .h(px(23.))
+                            .when(writable, |btn| {
+                                btn.on_click(cx.listener(move |view, _, window, cx| {
+                                    view.open_get_from_revision_dialog(
+                                        get_t.clone(),
+                                        get_oid.clone(),
+                                        vec![get_file.clone()],
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                            }),
+                        )
+                    })
                     .when(has_copy_text, |bar| {
                         bar.child(
                             command_button("repo-ver-copy", tr!(CHANGE_COPY_ALL), false, true)

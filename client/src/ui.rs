@@ -394,6 +394,7 @@ pub struct DesktopView {
     main_tabs: history::MainTabs,
     file_search_ui: file_search::SearchUi,
     history_details: HistoryDetails,
+    snapshot: history::Snapshot,
     history_dock: history::HistoryDock,
     images: image_diff::Images,
     custom_tabs: change_menu::CustomTabsUi,
@@ -801,6 +802,7 @@ impl DesktopView {
             main_tabs: history::MainTabs::default(),
             file_search_ui: Default::default(),
             history_details: HistoryDetails::default(),
+            snapshot: history::Snapshot::default(),
             history_dock: history::HistoryDock::new(
                 prefs.commit_details_width,
                 prefs.commit_preview_width,
@@ -2487,6 +2489,7 @@ impl DesktopView {
             .sync_log(&self.workspace, &mut self.log_scroll);
         self.reveal_file_commit(cx);
         let (selection, job) = self.history_details.update_async(&mut self.workspace, cx);
+        self.sync_snapshot(cx);
         if let Some(patch) = self.history_details.patch_ref() {
             self.schedule_patch_highlight(patch, job, cx);
         }
@@ -3825,7 +3828,6 @@ impl Render for DesktopView {
             self.close_overlay(window, cx);
         }
         self.ensure_project_file_editors(window, cx);
-        self.ensure_custom_tab_editors(cx);
         self.ensure_branches_loaded_if_visible(cx);
         let fallback_path = self
             .active_worktree()
