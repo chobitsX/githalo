@@ -7,11 +7,24 @@ use githalo::i18n::{self, AppPreferences};
 use githalo::theme::{self, ThemePreference};
 use githalo::tr;
 use gpui::{
-    AppContext as _, QuitMode, TitlebarOptions, WindowAppearance, WindowBounds, WindowOptions,
-    point, px, size,
+    AppContext as _, Bounds, Pixels, QuitMode, Size, TitlebarOptions, WindowAppearance,
+    WindowBounds, WindowOptions, point, px, size,
 };
 
 use ui::DesktopView;
+
+const PREFERRED_WINDOW_SIZE: Size<Pixels> = size(px(1320.), px(810.));
+const MIN_WINDOW_SIZE: Size<Pixels> = size(px(740.), px(460.));
+
+fn fit_windows_client_area(work: Bounds<Pixels>) -> (Bounds<Pixels>, Size<Pixels>) {
+    // GPUI adds the Windows title bar and borders outside the client area.
+    // Both the work area and this frame allowance are in logical pixels.
+    let available = work.size - size(px(32.), px(64.));
+    let client = PREFERRED_WINDOW_SIZE.min(&available.max(&size(px(1.), px(1.))));
+    // A fixed minimum can force the frame off-screen at very high scaling.
+    let minimum = MIN_WINDOW_SIZE.min(&client);
+    (Bounds::centered_at(work.center(), client), minimum)
+}
 
 fn main() {
     let prefs = AppPreferences::load(&AppPreferences::default_path());
@@ -45,23 +58,19 @@ fn main() {
         .run(move |cx| {
             cx.set_window_appearance(initial_appearance);
             ui::bind_keys(cx);
-            let work_area = cx
-                .primary_display()
-                .map(|display| display.visible_bounds().size);
-            // GPUI window bounds describe the client area; leave room for the
-            // native title bar and borders, which scale with the display DPI.
-            let window_size = work_area.map_or_else(
-                || size(px(1320.), px(810.)),
-                |work| {
-                    size(
-                        px(1320.).min((work.width - px(32.)).max(px(320.))),
-                        px(810.).min((work.height - px(64.)).max(px(240.))),
-                    )
-                },
-            );
+            let (bounds, minimum) = if cfg!(windows)
+                && let Some(display) = cx.primary_display()
+            {
+                fit_windows_client_area(display.visible_bounds())
+            } else {
+                (
+                    Bounds::centered(None, PREFERRED_WINDOW_SIZE, cx),
+                    MIN_WINDOW_SIZE,
+                )
+            };
             let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(window_size, cx)),
-                window_min_size: Some(size(px(740.), px(460.))),
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(minimum),
                 #[cfg(target_os = "linux")]
                 app_id: Some("dev.githalo.app".into()),
                 titlebar: Some(TitlebarOptions {
@@ -86,4 +95,41 @@ fn main() {
 
             cx.activate(true);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_keeps_preferred_size_when_the_frame_fits() {
+        let work = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1032.)));
+        let (bounds, minimum) = fit_windows_client_area(work);
+        assert_eq!(bounds.size, PREFERRED_WINDOW_SIZE);
+        assert_eq!(bounds.center(), work.center());
+        assert_eq!(minimum, MIN_WINDOW_SIZE);
+    }
+
+    #[test]
+    fn windows_fits_the_frame_at_125_percent_and_respects_work_area_origin() {
+        // 1920 × 1020 physical work area at 125% scaling.
+        let work = Bounds::new(point(px(0.), px(48.)), size(px(1536.), px(816.)));
+        let (bounds, minimum) = fit_windows_client_area(work);
+        assert_eq!(bounds.size, size(px(1320.), px(752.)));
+        assert_eq!(bounds.center(), work.center());
+        assert_eq!(minimum, MIN_WINDOW_SIZE);
+    }
+
+    #[test]
+    fn windows_relaxes_only_the_minimum_dimensions_that_do_not_fit() {
+        let work = Bounds::new(point(px(0.), px(0.)), size(px(960.), px(492.)));
+        let (bounds, minimum) = fit_windows_client_area(work);
+        assert_eq!(bounds.size, size(px(928.), px(428.)));
+        assert_eq!(minimum, size(px(740.), px(428.)));
+
+        let narrow = Bounds::new(point(px(0.), px(0.)), size(px(720.), px(600.)));
+        let (bounds, minimum) = fit_windows_client_area(narrow);
+        assert_eq!(bounds.size, size(px(688.), px(536.)));
+        assert_eq!(minimum, size(px(688.), px(460.)));
+    }
 }
