@@ -25,6 +25,8 @@ pub(super) struct SearchUi {
     scrollbar: ListScrollbar,
     scroll: UniformListScrollHandle,
     reveal: Option<PathBuf>,
+    #[cfg(windows)]
+    pending_path: Option<Arc<()>>,
 }
 
 impl SearchUi {
@@ -190,6 +192,9 @@ impl DesktopView {
             let Some(target) = self.active_worktree().cloned() else {
                 return;
             };
+            let ticket = Arc::new(());
+            let current = Arc::downgrade(&ticket);
+            self.file_search_ui.pending_path = Some(ticket);
             let rows = rows.clone();
             let path = path.to_owned();
             cx.spawn_in(window, async move |weak, cx| {
@@ -200,7 +205,10 @@ impl DesktopView {
                     .await;
                 let _ = cx.update(|window, cx| {
                     let _ = weak.update(cx, |view, cx| {
-                        if view.active_worktree() == Some(&target) && view.accepts_file_row(&rows) {
+                        if current.strong_count() != 0
+                            && view.active_worktree() == Some(&target)
+                            && view.accepts_file_row(&rows)
+                        {
                             apply(view, path, window, cx);
                         }
                     });
@@ -529,6 +537,17 @@ impl DesktopView {
                                 .tree_filter
                                 .focus_handle(cx)
                                 .focus(window, cx);
+                            if let Some(hit) = open_rows.get(index) {
+                                view.with_search_path(
+                                    &open_rows,
+                                    &hit.path,
+                                    window,
+                                    cx,
+                                    |view, path, window, cx| {
+                                        view.preview_project_file(path, window, cx);
+                                    },
+                                );
+                            }
                             cx.notify();
                         }
                     },

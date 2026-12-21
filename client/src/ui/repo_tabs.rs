@@ -37,7 +37,7 @@ struct ViewState {
     branch_scroll: UniformListScrollHandle,
     stash: StashSubTab,
     task_active: bool,
-    project_path: Option<PathBuf>,
+    files: githalo::workspace::ProjectTabs,
     project_filter: String,
     project_scroll: UniformListScrollHandle,
     diff_path: Option<PathBuf>,
@@ -60,7 +60,7 @@ impl Default for ViewState {
             branch_scroll: Default::default(),
             stash: Default::default(),
             task_active: false,
-            project_path: None,
+            files: Default::default(),
             project_filter: String::new(),
             project_scroll: Default::default(),
             diff_path: None,
@@ -376,7 +376,7 @@ impl DesktopView {
             branch_scroll: self.branches_ui.scroll.clone(),
             stash: self.stash_sub_tab,
             task_active: self.task_workspace_active,
-            project_path: self.workspace.active_project_file.clone(),
+            files: self.workspace.project_tabs(),
             project_filter: self.file_viewer_ui.tree_filter.read(cx).text().to_owned(),
             project_scroll: self.project_scroll.clone(),
             diff_path: self.workspace.selected_file.clone(),
@@ -406,13 +406,13 @@ impl DesktopView {
             .tree_filter
             .update(cx, |f, cx| f.restore_text(view.project_filter, cx));
         self.sync_file_search(cx);
-        if let Some(path) = view.project_path {
+        self.workspace.restore_project_tabs(view.files);
+        if let Some(path) = self.workspace.active_project_file.clone() {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 self.workspace
                     .dispatch(Action::ExpandProjectDir(parent.into()));
             }
-            self.workspace
-                .dispatch(Action::ActivateProjectFile(Some(path)));
+            self.file_viewer_ui.selected_tree_path = Some(path);
             self.sync_file_viewer(None, cx);
         }
         self.repo_tabs.pending_file = match (

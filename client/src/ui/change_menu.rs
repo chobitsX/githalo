@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use githalo::diff_apply;
 use githalo::history::{self, ChangedFile};
-use githalo::workspace::{Action, ProjectFileContent, RepoOpAction};
+use githalo::workspace::{Action, Panel, ProjectFileContent, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, Focusable, FontWeight, Pixels, Role,
@@ -1152,6 +1152,9 @@ impl DesktopView {
     // -------------------------------------------------------------------------
 
     pub(super) fn deactivate_other_main_panes(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.panel == Panel::ProjectFiles {
+            self.show_repo_view(Panel::Repositories, cx);
+        }
         self.main_tabs.reveal();
         self.commit_diff_expanded = false;
         if self.workspace.active_project_file.is_some() {
@@ -3933,6 +3936,9 @@ impl DesktopView {
     // -------------------------------------------------------------------------
 
     pub(super) fn trigger_selected_change_show_diff(&mut self, cx: &mut Context<Self>) {
+        if self.workspace.panel == Panel::ProjectFiles {
+            return;
+        }
         if self.workspace.selected_file.is_some() {
             self.custom_tabs.active_id = None;
             self.commit_diff_expanded = true;
@@ -3951,6 +3957,12 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.workspace.panel == Panel::ProjectFiles {
+            if let Some(path) = self.workspace.active_project_file.clone() {
+                self.open_project_file_tab(path, true, window, cx);
+            }
+            return;
+        }
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };

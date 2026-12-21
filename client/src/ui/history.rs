@@ -43,6 +43,7 @@ use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelect
 
 mod dock;
 mod file_change;
+mod file_tabs;
 mod preview;
 mod ref_overflow;
 mod snapshot;
@@ -109,6 +110,10 @@ impl DesktopView {
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.workspace.panel == super::Panel::ProjectFiles {
+            self.history_details.right_preview_visible.set(false);
+            return self.project_files_pane(available, cx);
+        }
         let working_diff = self.working_patch_open();
         let stash_diff = self.stash_patch_open();
         let shelf_diff = self.shelf_patch_open();
@@ -147,8 +152,13 @@ impl DesktopView {
             .right_preview_visible
             .set(log_active && details_visible && !details_bottom && has_commit_file);
         let log_tab_title = tr!(LOG_HISTORY);
+        // Other task panels may explicitly open a source file alongside a diff.
+        // Switching back to History should not carry over the Files tab strip.
+        let show_files = project_file_active
+            || (self.workspace.panel != super::Panel::Repositories
+                && !self.workspace.open_project_files.is_empty());
         let has_documents = !log_active
-            || !self.workspace.open_project_files.is_empty()
+            || show_files
             || !self.custom_tabs.tabs.is_empty()
             || has_commit_file
             || self.workspace.panel != super::Panel::Repositories;
@@ -240,108 +250,9 @@ impl DesktopView {
                                         }),
                                 ),
                             )
-                            .children(self.workspace.open_project_files.iter().enumerate().map(
-                                |(idx, open)| {
-                                    let is_active = project_file_active
-                                        && self.workspace.active_project_file.as_ref()
-                                            == Some(&open.path);
-                                    let name = file_name(&open.path);
-                                    let dirty = self.file_viewer_ui.is_dirty(&open.path, cx);
-                                    let label = if dirty { format!("● {name}") } else { name };
-                                    let label_path =
-                                        SharedString::from(open.path.display().to_string());
-                                    let p_open = open.path.clone();
-                                    let p_close = open.path.clone();
-                                    self.main_tabs.tab(
-                                        is_active.then(|| Tab::File(label_path.clone())),
-                                        div()
-                                            .id(("project-file-tab", idx))
-                                            .role(Role::Tab)
-                                            .aria_label(label_path.clone())
-                                            .tooltip(shared_tooltip(label_path))
-                                            .aria_selected(is_active)
-                                            .tab_index(0)
-                                            .flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .h(rems(1.5625))
-                                            .pl(px(8.))
-                                            .pr(px(4.))
-                                            .rounded(px(5.))
-                                            .border_1()
-                                            .border_color(rgb(if is_active {
-                                                theme().border_strong
-                                            } else {
-                                                theme().sidebar_bg
-                                            }))
-                                            .bg(rgb(if is_active {
-                                                theme().panel
-                                            } else {
-                                                theme().sidebar_bg
-                                            }))
-                                            .hover(move |tab| {
-                                                tab.bg(rgb(if is_active {
-                                                    theme().panel
-                                                } else {
-                                                    theme().hover
-                                                }))
-                                            })
-                                            .child(file_type_icon(&open.path))
-                                            .child(
-                                                elide(label)
-                                                    .text_ellipsis_middle()
-                                                    .max_w(px(150.))
-                                                    .when(is_active, |t| {
-                                                        t.font_weight(FontWeight::MEDIUM)
-                                                    })
-                                                    .text_color(rgb(if dirty {
-                                                        theme().warning
-                                                    } else if is_active {
-                                                        theme().text
-                                                    } else {
-                                                        theme().muted
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(("close-project-file-tab", idx))
-                                                    .role(Role::Button)
-                                                    .aria_label(tr!(LOG_CLOSE_FILE_TAB))
-                                                    .size(px(16.))
-                                                    .rounded(px(3.))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(theme().subtle))
-                                                    .hover(|s| {
-                                                        s.bg(rgb(theme().hover))
-                                                            .text_color(rgb(theme().text))
-                                                    })
-                                                    .child("×")
-                                                    .on_click(cx.listener(
-                                                        move |view, _, window, cx| {
-                                                            cx.stop_propagation();
-                                                            view.request_close_project_file(
-                                                                p_close.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                view.open_project_file_tab(
-                                                    p_open.clone(),
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
-                                    )
-                                },
-                            ))
+                            .when(show_files, |tabs| {
+                                tabs.children(self.project_document_tabs(project_file_active, cx))
+                            })
                             .when(has_commit_file, |tabs| {
                                 let tab_label = self
                                     .workspace

@@ -451,7 +451,8 @@ pub struct DesktopView {
     default_favorites: BTreeSet<String>,
     repo_favorites: BTreeMap<(i64, u64), BTreeSet<String>>,
     commit_files_width: Option<u16>,
-    commit_files_drag: Option<navigation::ColumnDrag>,
+    project_files_width: Option<u16>,
+    file_column_drag: Option<navigation::FileColumnDrag>,
     pub(super) commit_group_by_dir: bool,
     pub(super) commit_staging_view: bool,
     pub(super) commit_review_before: bool,
@@ -871,7 +872,8 @@ impl DesktopView {
             repo_favorites: prefs.repo_favorites,
             favorite_branches: prefs.favorite_branches,
             commit_files_width: prefs.commit_files_width,
-            commit_files_drag: None,
+            project_files_width: prefs.project_files_width,
+            file_column_drag: None,
             commit_group_by_dir: prefs.commit_group_by_dir,
             commit_staging_view: prefs.commit_staging_view,
             commit_review_before: prefs.commit_review_before,
@@ -1035,6 +1037,7 @@ impl DesktopView {
             favorite_branches: self.default_favorites.clone(),
             repo_favorites: self.repo_favorites.clone(),
             commit_files_width: self.commit_files_width,
+            project_files_width: self.project_files_width,
             commit_group_by_dir: self.commit_group_by_dir,
             commit_staging_view: self.commit_staging_view,
             commit_review_before: self.commit_review_before,
@@ -2331,9 +2334,20 @@ impl DesktopView {
         }
         if matches!(
             &action,
-            Action::OpenProjectFile(_) | Action::ActivateProjectFile(_) | Action::ShowPanel(_)
+            Action::PreviewProjectFile(_)
+                | Action::OpenProjectFile(_)
+                | Action::ActivateProjectFile(_)
+                | Action::ShowPanel(_)
+                | Action::CloseProjectFile(_)
         ) {
             self.main_tabs.reveal();
+        }
+        if matches!(action, Action::PreviewProjectFile(_)) {
+            // A file preview does not change history, the index or task panels.
+            self.workspace.dispatch(action);
+            self.sync_file_viewer(None, cx);
+            cx.notify();
+            return;
         }
         if let Action::ShowPanel(panel) = &action {
             self.set_hovered_hint(None, cx);
@@ -3494,7 +3508,7 @@ impl DesktopView {
             }
             cx.notify();
         }
-        self.finish_commit_files_drag(cx);
+        self.finish_file_column_drag(cx);
         self.branches_ui.drag = None;
         self.branches_drawer_drag = None;
         self.daily_ui.draft_drag = None;
@@ -4033,14 +4047,8 @@ impl Render for DesktopView {
                         view.move_commit_details_split(event, window, cx);
                     } else if let Some((origin, start_w)) = view.file_viewer_ui.markdown_split_drag
                     {
-                        let viewport = window.viewport_size().width;
-                        let sidebar_w = viewport - view.main_content_width(viewport);
-                        let scale = view.ui_scale as f32 / 100.;
-                        let max_w =
-                            (viewport - px(38. * scale) - sidebar_w - px(240.)).max(px(220.));
-                        view.file_viewer_ui.markdown_editor_width =
-                            Some((start_w + event.position.x - origin).clamp(px(220.), max_w));
-                        cx.notify();
+                        let requested = start_w + event.position.x - origin;
+                        view.resize_markdown_split(requested, window, cx);
                     }
                 }),
             )
@@ -4081,7 +4089,7 @@ impl Render for DesktopView {
         // A pending diff blocks pointer input to the stale preview. Keep an
         // active resize above that layer without lifting the preview's guard.
         let resizing = self.sidebar_drag.is_some()
-            || self.commit_files_drag.is_some()
+            || self.file_column_drag.is_some()
             || self.history_dock.dragging();
         let root = root.when(resizing, |root| {
             root.child(

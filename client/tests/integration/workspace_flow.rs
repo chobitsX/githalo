@@ -3422,3 +3422,201 @@ fn project_ignore_refresh_follows_a_return_to_already_cached_rows() {
     });
     assert!(!h.workspace.project_path_ignored(Path::new("a.log")));
 }
+
+#[test]
+fn project_file_preview_replaces_in_place_and_never_demotes_an_open_editor() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "tabs", "base");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("initial history", settled);
+    let commit = h.workspace.selected_commit.clone();
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    assert!(h.workspace.open_project_files.is_empty());
+    let first = PathBuf::from("README.md");
+    let second = PathBuf::from("Cargo.toml");
+    let third = PathBuf::from(MAIN_FILE);
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(first.clone()));
+    h.wait("preview text", |w| {
+        w.open_project_files[0].version.is_some()
+    });
+    assert!(h.workspace.open_project_files[0].preview);
+    let version = h.workspace.open_project_files[0].version.unwrap();
+    let blocked = h
+        .workspace
+        .save_project_files(vec![githalo::project_files::ProjectFileSave {
+            path: first.clone(),
+            expected: version,
+            content: "must not save".into(),
+        }]);
+    assert!(blocked.try_recv().unwrap().is_err());
+    let revision = h.workspace.open_project_files[0].revision;
+    h.workspace.dispatch(Action::OpenProjectFile(first.clone()));
+    assert!(!h.workspace.open_project_files[0].preview);
+    assert_eq!(h.workspace.open_project_files[0].revision, revision);
+    assert!(!h.workspace.open_project_files[0].loading);
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(second.clone()));
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(first.clone()));
+    assert_eq!(h.workspace.active_project_file, Some(first.clone()));
+    assert!(!h.workspace.open_project_files[0].preview);
+    assert!(h.workspace.open_project_files[1].preview);
+
+    // No update has been applied for the second tab yet. Promotion must
+    // carry through even if the first read completes after the second click.
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(third.clone()));
+    h.workspace.dispatch(Action::OpenProjectFile(third.clone()));
+    h.wait("pin pending file", |w| {
+        w.open_project_files[1].version.is_some()
+    });
+    assert_eq!(h.workspace.open_project_files.len(), 2);
+    assert_eq!(h.workspace.open_project_files[1].path, third);
+    assert_eq!(h.workspace.open_project_files[1].revision, 1);
+    assert!(!h.workspace.open_project_files[1].preview);
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(second.clone()));
+    h.wait("third file", |w| w.open_project_files[2].version.is_some());
+    h.workspace.dispatch(Action::ShowPanel(Panel::Repositories));
+    assert_eq!(h.workspace.active_project_file, None);
+    assert_eq!(h.workspace.selected_commit, commit);
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    assert_eq!(h.workspace.active_project_file, Some(second.clone()));
+    assert!(h.workspace.open_project_files[2].preview);
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(first.clone()));
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(second.clone()));
+    h.workspace.dispatch(Action::CloseProjectFile(second));
+    assert_eq!(h.workspace.active_project_file, Some(first.clone()));
+    for path in [third, first] {
+        h.workspace.dispatch(Action::CloseProjectFile(path));
+    }
+    assert!(h.workspace.open_project_files.is_empty());
+    assert_eq!(h.workspace.active_project_file, None);
+    assert_eq!(h.workspace.panel, Panel::ProjectFiles);
+    assert_eq!(h.workspace.selected_commit, commit);
+}
+
+#[test]
+fn project_file_preview_tabs_restore_lazily_only_in_their_worktree() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "first", "base");
+    let b = clone_worktree(&root, Path::new(BUNDLE), "second", "base");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    let a_id = h.add_repo(&a, None);
+    let b_id = h.add_repo(&b, None);
+    h.workspace.dispatch(Action::Select(a_id));
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.workspace
+        .dispatch(Action::OpenProjectFile("README.md".into()));
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(MAIN_FILE.into()));
+    h.wait("load both files", |w| {
+        w.open_project_files.iter().all(|f| f.version.is_some())
+    });
+    h.workspace.dispatch(Action::ShowPanel(Panel::Repositories));
+    let snapshot = h.workspace.project_tabs();
+    h.workspace.dispatch(Action::Select(b_id));
+    h.workspace.restore_project_tabs(snapshot.clone());
+    assert!(h.workspace.open_project_files.is_empty());
+    h.workspace.dispatch(Action::Select(a_id));
+    h.workspace.restore_project_tabs(snapshot);
+    assert_eq!(h.workspace.open_project_files.len(), 2);
+    assert!(
+        h.workspace
+            .open_project_files
+            .iter()
+            .all(|f| !f.loading && f.content.is_none())
+    );
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.wait("restore selected preview", |w| {
+        w.open_project_files[1].version.is_some()
+    });
+    assert_eq!(
+        h.workspace.active_project_file.as_deref(),
+        Some(Path::new(MAIN_FILE))
+    );
+    assert!(h.workspace.open_project_files[1].preview);
+    assert!(h.workspace.open_project_files[0].content.is_none());
+    h.workspace
+        .dispatch(Action::CloseProjectFile(MAIN_FILE.into()));
+    h.wait("load restored neighbor", |w| {
+        w.open_project_files[0].version.is_some()
+    });
+    assert!(!h.workspace.open_project_files[0].preview);
+}
+
+#[test]
+fn project_file_preview_rejects_late_results_and_keeps_failures_replaceable() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "rapid", "base");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.wait("load tree", settled);
+    for n in 0..120 {
+        h.workspace
+            .dispatch(Action::PreviewProjectFile(format!("gone-{n}").into()));
+    }
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(MAIN_FILE.into()));
+    h.wait("read latest file", |w| {
+        w.open_project_files[0].version.is_some()
+    });
+    assert_eq!(h.workspace.open_project_files.len(), 1);
+    assert_eq!(h.workspace.open_project_files[0].path, Path::new(MAIN_FILE));
+    h.workspace
+        .dispatch(Action::PreviewProjectFile("missing".into()));
+    h.wait("missing preview", |w| {
+        w.open_project_files[0].error.is_some()
+    });
+    assert!(h.workspace.open_project_files[0].preview);
+    h.workspace
+        .dispatch(Action::PreviewProjectFile("README.md".into()));
+    h.wait("replace failed tab", |w| {
+        w.open_project_files[0].version.is_some()
+    });
+    assert_eq!(h.workspace.open_project_files.len(), 1);
+    assert_eq!(
+        h.workspace.open_project_files[0].path,
+        Path::new("README.md")
+    );
+    assert!(h.workspace.open_project_files[0].error.is_none());
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn project_file_preview_pins_binary_views_without_reopening_them() {
+    use githalo::project_files::ProjectFileContent;
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "binaries", "base");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    for (i, (path, kind)) in [
+        ("orders.xlsx", ProjectFileContent::Spreadsheet),
+        ("icon.png", ProjectFileContent::Image),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        h.workspace
+            .dispatch(Action::PreviewProjectFile(path.into()));
+        let file = &h.workspace.open_project_files[i];
+        let revision = file.revision;
+        assert!(file.preview);
+        assert_eq!(file.content.as_ref(), Some(&kind));
+        h.workspace.dispatch(Action::OpenProjectFile(path.into()));
+        let file = &h.workspace.open_project_files[i];
+        assert!(!file.preview);
+        assert_eq!(file.version, None);
+        assert_eq!(file.revision, revision);
+    }
+}

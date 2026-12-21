@@ -20,7 +20,7 @@ use gpui::{
     MouseButton, Pixels, Role, SharedString, Window, div, prelude::*, px, rgb,
 };
 
-use super::code_editor::{CodeEditor, EditorEvent};
+use super::code_editor::{CodeEditor, EditorEvent, PreparedDocument};
 use super::components::*;
 use super::file_icons::file_type_icon;
 use super::markdown_preview::{MarkdownPreview, MarkdownPreviewEvent};
@@ -101,6 +101,8 @@ pub(super) struct FileViewerUi {
     pub(super) markdown_split_drag: Option<(Pixels, Pixels)>,
     workbook: std::cell::RefCell<Option<Entity<super::spreadsheet::Workbook>>>,
     editors: BTreeMap<PathBuf, Entity<CodeEditor>>,
+    // A single, inert previous preview while the next text read is pending.
+    previous_preview: Option<(PathBuf, Entity<CodeEditor>)>,
     markdown_previews: BTreeMap<PathBuf, Entity<MarkdownPreview>>,
     pending_markdown_anchors: BTreeMap<PathBuf, String>,
     worktree: Option<WorktreeTarget>,
@@ -169,6 +171,7 @@ impl FileViewerUi {
             markdown_split_drag: None,
             workbook: Default::default(),
             editors: BTreeMap::new(),
+            previous_preview: None,
             markdown_previews: BTreeMap::new(),
             pending_markdown_anchors: BTreeMap::new(),
             worktree: None,
@@ -419,6 +422,7 @@ impl DesktopView {
             self.file_viewer_ui.markdown_split_drag = None;
             self.file_viewer_ui.workbook.get_mut().take();
             self.file_viewer_ui.editors.clear();
+            self.file_viewer_ui.previous_preview = None;
             self.file_viewer_ui.markdown_previews.clear();
             self.file_viewer_ui.pending_markdown_anchors.clear();
             self.file_viewer_ui.find_bar_open = false;
@@ -444,9 +448,24 @@ impl DesktopView {
             self.file_viewer_ui.redirect_open(&from, &to);
         }
         self.sync_file_search(cx);
+        if !self
+            .active_open_project_file()
+            .is_some_and(|f| f.loading && f.content.is_none())
+        {
+            self.file_viewer_ui.previous_preview = None;
+        }
         let workbook = self.file_viewer_ui.workbook.get_mut();
         if workbook.as_ref().is_some_and(|entity| {
-            Some(&entity.read(cx).path) != self.workspace.active_project_file.as_ref()
+            let path = &entity.read(cx).path;
+            self.workspace
+                .active_project_file
+                .as_ref()
+                .is_some_and(|current| current != path)
+                || !self
+                    .workspace
+                    .open_project_files
+                    .iter()
+                    .any(|open| &open.path == path)
         }) {
             workbook.take();
         }
@@ -458,13 +477,22 @@ impl DesktopView {
             .map(|f| &f.path)
             .collect();
         self.file_viewer_ui
+            .pending_inline_blame
+            .retain(|p| open_paths.contains(p));
+        self.file_viewer_ui
+            .force_reload_paths
+            .retain(|p| open_paths.contains(p));
+        self.file_viewer_ui
+            .pending_markdown_anchors
+            .retain(|p, _| open_paths.contains(p));
+        self.file_viewer_ui
             .editors
             .retain(|p, _| open_paths.contains(p));
         self.file_viewer_ui
             .markdown_previews
             .retain(|p, _| open_paths.contains(p));
 
-        for open in &self.workspace.open_project_files {
+        for open in &mut self.workspace.open_project_files {
             if let Some(editor) = self.file_viewer_ui.editors.get(&open.path).cloned() {
                 let force = !open.loading
                     && self.file_viewer_ui.force_reload_paths.remove(&open.path)
@@ -477,22 +505,16 @@ impl DesktopView {
                 editor.update(cx, |ed, cx| {
                     ed.set_gutter_diff(gutter, cx);
                     ed.set_inline_blame(blame, blame_loading, cx);
-                    if let Some(ProjectFileContent::Text {
-                        content, truncated, ..
-                    }) = &open.content
-                        && (force || open.revision > ed.base_revision())
-                    {
+                    if let Some(ProjectFileContent::Text { truncated, .. }) = &open.content {
+                        // Promotion is independent of disk revision and must not
+                        // replace the editor, selection, undo stack or scroll.
                         if force || !ed.is_dirty() || open.from_save {
-                            ed.set_read_only(*truncated, cx);
+                            ed.set_read_only(open.preview || *truncated, cx);
                         }
-                        ed.sync_saved_revision(
-                            content,
-                            open.revision,
-                            open.version,
-                            open.from_save,
-                            force,
-                            cx,
-                        );
+                        if !force && open.revision <= ed.base_revision() {
+                            return;
+                        }
+                        ed.sync_saved_revision(open, force, cx);
                     }
                 });
             }
@@ -508,10 +530,11 @@ impl DesktopView {
     ) {
         struct PendingEditor {
             path: PathBuf,
-            content: String,
+            document: PreparedDocument,
             revision: u64,
             version: Option<FileVersion>,
             read_only: bool,
+            preview: bool,
             gutter: std::sync::Arc<githalo::project_files::GutterDiffMap>,
             blame: Option<std::sync::Arc<Vec<githalo::workspace::BlameLine>>>,
             blame_loading: bool,
@@ -519,7 +542,7 @@ impl DesktopView {
         let pending: Vec<PendingEditor> = self
             .workspace
             .open_project_files
-            .iter()
+            .iter_mut()
             .filter_map(|open| {
                 if self.file_viewer_ui.editors.contains_key(&open.path) {
                     return None;
@@ -532,10 +555,15 @@ impl DesktopView {
                 };
                 Some(PendingEditor {
                     path: open.path.clone(),
-                    content: content.clone(),
+                    document: open
+                        .prepared
+                        .take()
+                        .map(|d| *d)
+                        .unwrap_or_else(|| PreparedDocument::new(&open.path, content)),
                     revision: open.revision,
                     version: open.version,
-                    read_only: *truncated,
+                    read_only: *truncated || open.preview,
+                    preview: open.preview,
                     gutter: open.gutter_diff.clone(),
                     blame: open.inline_blame.clone(),
                     blame_loading: open.inline_blame_loading,
@@ -545,20 +573,30 @@ impl DesktopView {
 
         for PendingEditor {
             path,
-            content,
+            document,
             revision,
             version,
             read_only,
+            preview,
             gutter,
             blame,
             blame_loading,
         } in pending
         {
             let editor = cx.new(|cx| {
-                let mut ed =
-                    CodeEditor::new(path.clone(), content, revision, version, read_only, cx);
+                let mut ed = CodeEditor::from_prepared(
+                    path.clone(),
+                    document,
+                    revision,
+                    version,
+                    read_only,
+                    cx,
+                );
                 ed.set_gutter_diff(gutter, cx);
                 ed.set_inline_blame(blame, blame_loading, cx);
+                if preview {
+                    ed.set_show_inline_blame(false, cx);
+                }
                 ed
             });
             let event_path = path.clone();
@@ -626,7 +664,7 @@ impl DesktopView {
                 .editors
                 .insert(path.clone(), editor.clone());
             if self.file_viewer_ui.pending_inline_blame.remove(&path)
-                || githalo::code_style::editor_show_inline_blame()
+                || (!preview && githalo::code_style::editor_show_inline_blame())
             {
                 editor.update(cx, |ed, cx| ed.set_show_inline_blame(true, cx));
                 let needs_load = self
@@ -661,6 +699,28 @@ impl DesktopView {
         }
     }
 
+    pub(super) fn resize_markdown_split(
+        &mut self,
+        requested: Pixels,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (_, available) =
+            self.task_layout(self.main_content_width(window.viewport_size().width));
+        let layout = markdown_layout(
+            MarkdownViewMode::Split,
+            available,
+            Some(requested),
+            self.ui_scale as f32 / 100.,
+        );
+        if layout.split_fits
+            && self.file_viewer_ui.markdown_editor_width != Some(layout.editor_width)
+        {
+            self.file_viewer_ui.markdown_editor_width = Some(layout.editor_width);
+            cx.notify();
+        }
+    }
+
     pub(super) fn ensure_markdown_preview_for_path(
         &mut self,
         path: &Path,
@@ -675,9 +735,10 @@ impl DesktopView {
         };
         let pending_anchor = self.file_viewer_ui.pending_markdown_anchors.remove(path);
 
+        let (_, width) = self.task_layout(self.main_content_width(window.viewport_size().width));
         let layout = markdown_layout(
             self.markdown_view_mode,
-            self.main_content_width(window.viewport_size().width),
+            width,
             self.file_viewer_ui.markdown_editor_width,
             self.ui_scale as f32 / 100.,
         );
@@ -821,6 +882,49 @@ impl DesktopView {
         self.file_viewer_ui.editors.get(active).cloned()
     }
 
+    pub(super) fn preview_project_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.workspace.panel != Panel::ProjectFiles {
+            return;
+        }
+        // Even if an editor changes before its notification is delivered, a
+        // dirty file must never be eligible for replacement.
+        if let Some(old) = self
+            .workspace
+            .open_project_files
+            .iter_mut()
+            .find(|f| f.preview)
+            && self.file_viewer_ui.is_dirty(&old.path, cx)
+        {
+            old.preview = false;
+        }
+        if let Some(previous) = self.active_open_project_file()
+            && previous.preview
+            && previous.path != path
+            && let Some(editor) = self.file_viewer_ui.editors.get(&previous.path)
+        {
+            self.file_viewer_ui.previous_preview = Some((previous.path.clone(), editor.clone()));
+        }
+        if !self
+            .file_viewer_ui
+            .tree_filter
+            .focus_handle(cx)
+            .is_focused(window)
+        {
+            self.focus.focus(window, cx);
+        }
+        self.file_viewer_ui.pending_focus_path = None;
+        self.file_viewer_ui.selected_tree_path = Some(path.clone());
+        self.file_viewer_ui.goto_bar_open = false;
+        self.file_viewer_ui.find_bar_open = false;
+        self.file_viewer_ui.replace_bar_open = false;
+        self.dispatch(Action::PreviewProjectFile(path), cx);
+    }
+
     pub(super) fn open_project_file_tab(
         &mut self,
         path: PathBuf,
@@ -828,6 +932,9 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.workspace.panel == Panel::Repositories {
+            self.show_repo_view(Panel::ProjectFiles, cx);
+        }
         self.commit_diff_expanded = false;
         self.custom_tabs.active_id = None;
         if self.working_patch_open() {
@@ -846,7 +953,18 @@ impl DesktopView {
         } else if focus_editor {
             self.file_viewer_ui.pending_focus_path = Some(path.clone());
         }
+        let promote = self
+            .workspace
+            .open_project_files
+            .iter()
+            .any(|f| f.path == path && f.preview);
         self.dispatch(Action::OpenProjectFile(path.clone()), cx);
+        if promote
+            && githalo::code_style::editor_show_inline_blame()
+            && self.file_viewer_ui.editors.contains_key(&path)
+        {
+            self.enable_inline_blame_for_path(&path, cx);
+        }
         if focus_editor && let Some(editor) = self.file_viewer_ui.editors.get(&path).cloned() {
             self.file_viewer_ui.pending_focus_path = None;
             editor.focus_handle(cx).focus(window, cx);
@@ -983,7 +1101,16 @@ impl DesktopView {
         self.file_viewer_ui.force_reload_paths.remove(&path);
         self.file_viewer_ui.pending_markdown_anchors.remove(&path);
         self.file_viewer_ui.markdown_previews.remove(&path);
+        let active = self.workspace.active_project_file.as_ref() == Some(&path);
         self.dispatch(Action::CloseProjectFile(path), cx);
+        if active {
+            self.file_viewer_ui
+                .selected_tree_path
+                .clone_from(&self.workspace.active_project_file);
+            self.file_viewer_ui.pending_focus_path = None;
+            self.file_viewer_ui.find_bar_open = false;
+            self.file_viewer_ui.goto_bar_open = false;
+        }
     }
 
     pub(super) fn request_reload_project_file(
@@ -1217,14 +1344,47 @@ impl DesktopView {
                     theme().subtle,
                 ))
             })
-            .when(is_read_only, |bar| {
-                bar.child(pill(
-                    tr!(EDITOR_READ_ONLY_LARGE),
-                    theme().card,
-                    theme().border,
-                    theme().subtle,
-                ))
+            .when(open.preview, |bar| {
+                let pin = path.clone();
+                let label = if matches!(
+                    open.content,
+                    Some(ProjectFileContent::Text {
+                        truncated: false,
+                        ..
+                    })
+                ) {
+                    tr!(FILES_PIN_EDIT)
+                } else {
+                    tr!(FILES_PIN)
+                };
+                bar.child(
+                    text_button("pin-file-preview", label, false)
+                        .h(px(23.))
+                        .text_size(px(11.5))
+                        .tooltip(tooltip(tr!(FILES_PIN_HINT).to_owned()))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.open_project_file_tab(pin.clone(), true, window, cx);
+                        })),
+                )
             })
+            .when(
+                is_read_only
+                    && matches!(
+                        open.content,
+                        Some(ProjectFileContent::Text {
+                            truncated: true,
+                            ..
+                        })
+                    ),
+                |bar| {
+                    bar.child(pill(
+                        tr!(EDITOR_READ_ONLY_LARGE),
+                        theme().card,
+                        theme().border,
+                        theme().subtle,
+                    ))
+                },
+            )
             .when(is_dirty, |bar| {
                 bar.child(pill(
                     tr!(EDITOR_MODIFIED),
@@ -1776,7 +1936,47 @@ impl DesktopView {
             });
 
         let body: AnyElement = if open.loading && open.content.is_none() {
-            empty(tr!(EDITOR_LOADING_FILE_CONTENTS_ACTION)).into_any_element()
+            if let Some((source, previous)) = &self.file_viewer_ui.previous_preview {
+                div()
+                    .relative()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .opacity(0.55)
+                            .child(previous.clone()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .occlude()
+                            .flex()
+                            .items_start()
+                            .justify_center()
+                            .pt(px(12.))
+                            .child(pill(
+                                tr_format!(
+                                    FilesPreviousPreview,
+                                    name = source.file_name().unwrap_or_default().to_string_lossy()
+                                ),
+                                theme().card,
+                                theme().border,
+                                theme().muted,
+                            )),
+                    )
+                    .into_any_element()
+            } else {
+                empty(tr!(EDITOR_LOADING_FILE_CONTENTS_ACTION)).into_any_element()
+            }
         } else if let Some(err) = &open.error
             && !is_dirty
         {
@@ -1848,7 +2048,7 @@ impl DesktopView {
                     .hover(|s| s.bg(rgb(theme().brand)))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
+                        cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
                             if event.click_count >= 2 {
                                 view.file_viewer_ui.markdown_editor_width = None;
                                 view.file_viewer_ui.markdown_split_drag = None;
@@ -1856,17 +2056,8 @@ impl DesktopView {
                                 cx.stop_propagation();
                                 return;
                             }
-                            let viewport = window.viewport_size().width;
-                            let sidebar_w = viewport - view.main_content_width(viewport);
-                            let scale = view.ui_scale as f32 / 100.;
-                            let avail = (viewport - px(38. * scale) - sidebar_w).max(px(480.));
-                            let start_w = view
-                                .file_viewer_ui
-                                .markdown_editor_width
-                                .unwrap_or((avail - px(5.)) * 0.5)
-                                .clamp(px(220.), (avail - px(240.)).max(px(220.)));
                             view.file_viewer_ui.markdown_split_drag =
-                                Some((event.position.x, start_w));
+                                Some((event.position.x, layout.editor_width));
                             cx.stop_propagation();
                         }),
                     );

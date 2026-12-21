@@ -492,6 +492,8 @@ pub struct AppPreferences {
     pub favorite_branches: BTreeSet<String>,
     /// Each registration inherits the legacy set until the user changes its stars.
     pub repo_favorites: BTreeMap<(i64, u64), BTreeSet<String>>,
+    /// Preferred Files tree width in logical pixels. Independent of the Commit pane.
+    pub project_files_width: Option<u16>,
     /// Preferred Commit file pane width in logical pixels. None follows the window.
     pub commit_files_width: Option<u16>,
     pub commit_group_by_dir: bool,
@@ -603,6 +605,7 @@ impl Default for AppPreferences {
             branches_click_mode: BranchClickMode::Filter,
             favorite_branches,
             repo_favorites: Default::default(),
+            project_files_width: None,
             commit_files_width: None,
             commit_group_by_dir: true,
             commit_staging_view: true,
@@ -777,6 +780,7 @@ impl AppPreferences {
                 }
                 "commit_details_width" => prefs.commit_details_width = parse_pane_width(value),
                 "commit_preview_width" => prefs.commit_preview_width = parse_pane_width(value),
+                "project_files_width" => prefs.project_files_width = parse_pane_width(value),
                 "commit_files_width" => prefs.commit_files_width = parse_pane_width(value),
                 "commit_group_by_dir" => prefs.commit_group_by_dir = parse_bool(value),
                 "commit_staging_view" => prefs.commit_staging_view = parse_bool(value),
@@ -1006,6 +1010,7 @@ impl AppPreferences {
             ),
             ("commit_details_width", self.commit_details_width),
             ("commit_preview_width", self.commit_preview_width),
+            ("project_files_width", self.project_files_width),
             ("commit_files_width", self.commit_files_width),
         ] {
             if let Some(width) = width {
@@ -1307,6 +1312,7 @@ mod tests {
                 ((2, 1), BTreeSet::from(["refs/heads/test,abc".into()])),
                 ((3, 1), BTreeSet::new()),
             ]),
+            project_files_width: Some(285),
             commit_files_width: Some(476),
             commit_group_by_dir: false,
             commit_staging_view: true,
@@ -1403,6 +1409,34 @@ mod tests {
             .unwrap();
             assert_eq!(AppPreferences::load(&path).sidebar_width, None);
         }
+    }
+
+    #[test]
+    fn project_tree_width_is_independent_and_can_be_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        for value in ["", "0", "-1", "70000", "invalid"] {
+            fs::write(&path, format!("project_files_width={value}\n")).unwrap();
+            assert_eq!(AppPreferences::load(&path).project_files_width, None);
+        }
+        let mut prefs = AppPreferences {
+            remember_sidebar_width: false,
+            project_files_width: Some(331),
+            commit_files_width: Some(391),
+            ..Default::default()
+        };
+        prefs.save(&path).unwrap();
+        prefs = AppPreferences::load(&path);
+        assert_eq!(prefs.project_files_width.take(), Some(331));
+        prefs.save(&path).unwrap();
+        let reset = AppPreferences::load(&path);
+        assert_eq!(reset.project_files_width, None);
+        assert_eq!(reset.commit_files_width, Some(391));
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("project_files_width=")
+        );
     }
 
     #[test]

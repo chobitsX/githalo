@@ -5,6 +5,34 @@ use crate::tr;
 use crate::tr_format;
 use crate::{history, project_files};
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum OpenMode {
+    Preview,
+    Edit,
+    Activate,
+    Reload,
+}
+
+impl OpenProjectFile {
+    fn placeholder(path: PathBuf, preview: bool) -> Self {
+        Self {
+            path,
+            preview,
+            #[cfg(feature = "desktop")]
+            prepared: None,
+            loading: false,
+            content: None,
+            error: None,
+            revision: 0,
+            version: None,
+            from_save: false,
+            gutter_diff: Arc::default(),
+            inline_blame: None,
+            inline_blame_loading: false,
+        }
+    }
+}
+
 pub(super) struct TreeBatch {
     version: u64,
     dirs: BTreeMap<PathBuf, Vec<ProjectEntry>>,
@@ -259,6 +287,8 @@ impl Workspace {
         self.project_ignores = Default::default();
         self.file_search = Default::default();
         self.open_project_files.clear();
+        self.last_pinned_file = None;
+        self.suspended_project_file = None;
         self.active_project_file = None;
         self.project_file_redirect = None;
         self.tree_loading = false;
@@ -1119,42 +1149,113 @@ impl Workspace {
         self.rebuild_tree();
     }
 
-    pub(super) fn open_project_file(&mut self, path: PathBuf, force_reload: bool) {
+    pub fn project_tabs(&self) -> ProjectTabs {
+        ProjectTabs {
+            target: self.current_target(),
+            last_pinned: self.last_pinned_file.clone(),
+            paths: self
+                .open_project_files
+                .iter()
+                .map(|f| (f.path.clone(), f.preview))
+                .collect(),
+            selected: self
+                .active_project_file
+                .clone()
+                .or_else(|| self.suspended_project_file.clone()),
+            active: self.active_project_file.is_some(),
+        }
+    }
+
+    pub fn restore_project_tabs(&mut self, tabs: ProjectTabs) {
+        if tabs.target.is_none() || tabs.target != self.current_target() {
+            return;
+        }
+        // A same-repository history jump can return while editors still exist.
+        // Keep those entities and any drafts. Other tabs are loaded lazily.
+        if self.open_project_files.is_empty() {
+            self.last_pinned_file = tabs.last_pinned;
+            self.open_project_files = tabs
+                .paths
+                .into_iter()
+                .map(|(p, preview)| OpenProjectFile::placeholder(p, preview))
+                .collect();
+        }
+        if self.active_project_file.is_none() {
+            self.suspended_project_file = tabs.selected;
+            if tabs.active || self.panel == Panel::ProjectFiles {
+                self.resume_project_file();
+            }
+        }
+    }
+
+    pub(super) fn resume_project_file(&mut self) {
+        if self.active_project_file.is_some() {
+            return;
+        }
+        let path = self
+            .suspended_project_file
+            .take()
+            .filter(|p| self.open_project_files.iter().any(|f| &f.path == p))
+            .or_else(|| self.open_project_files.last().map(|f| f.path.clone()));
+        if let Some(path) = path {
+            self.activate_project_file(Some(path));
+        }
+    }
+
+    pub(super) fn open_project_file(&mut self, path: PathBuf, mode: OpenMode) {
         let Some(target) = self.current_target() else {
             return;
         };
+        self.suspended_project_file = None;
         self.active_project_file = Some(path.clone());
         self.project_file_redirect = None;
         self.request_project_ignores(&[]);
-        if !force_reload && self.project_file_requests.contains_key(&path) {
-            return;
-        }
-        let already_loaded = self
-            .open_project_files
-            .iter()
-            .find(|f| f.path == path)
-            .is_some_and(|f| !f.loading && f.content.is_some() && f.error.is_none());
-        if already_loaded && !force_reload {
-            return;
-        }
-        if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
-            entry.loading = true;
-            entry.error = None;
+        let index = if let Some(i) = self.open_project_files.iter().position(|f| f.path == path) {
+            let entry = &mut self.open_project_files[i];
+            let promoted = mode == OpenMode::Edit && entry.preview;
+            if promoted {
+                entry.preview = false;
+            }
+            if !entry.preview {
+                self.last_pinned_file = Some(path.clone());
+            }
+            // The second click only changes the tab's lifetime and editability.
+            // The first read (including its in-flight request) stays valid.
+            if mode != OpenMode::Reload
+                && (self.project_file_requests.contains_key(&path)
+                    || (entry.content.is_some() && entry.error.is_none()))
+            {
+                if promoted && entry.version.is_some() {
+                    self.refresh_project_file_gutter(path);
+                }
+                return;
+            }
+            i
         } else {
-            self.open_project_files.push(OpenProjectFile {
-                path: path.clone(),
-                loading: true,
-                content: None,
-                error: None,
-                revision: 0,
-                version: None,
-                from_save: false,
-                gutter_diff: Arc::default(),
-                inline_blame: None,
-                inline_blame_loading: false,
-            });
-        }
+            let preview = mode == OpenMode::Preview;
+            if !preview {
+                self.last_pinned_file = Some(path.clone());
+            }
+            let next = OpenProjectFile::placeholder(path.clone(), preview);
+            if preview && let Some(i) = self.open_project_files.iter().position(|f| f.preview) {
+                let old = std::mem::replace(&mut self.open_project_files[i], next);
+                self.cancel_project_reads(&old.path);
+                i
+            } else {
+                self.open_project_files.push(next);
+                self.open_project_files.len() - 1
+            }
+        };
+        let entry = &mut self.open_project_files[index];
+        entry.loading = true;
+        entry.error = None;
         self.queue_project_file(target.root, path, true);
+    }
+
+    fn cancel_project_reads(&mut self, path: &Path) {
+        self.project_file_requests.remove(path);
+        self.project_blame_requests.remove(path);
+        self.project_gutter_requests.remove(path);
     }
 
     fn queue_project_file(&mut self, root: PathBuf, path: PathBuf, foreground: bool) {
@@ -1178,7 +1279,10 @@ impl Workspace {
             }
             return;
         }
-        self.project_file_requests.insert(path.clone(), request);
+        let mut slot = super::runtime::LatestRead::default();
+        let current = slot.start();
+        self.project_file_requests
+            .insert(path.clone(), (request, slot));
         #[cfg(windows)]
         let open = if foreground {
             self.open_project_files
@@ -1195,12 +1299,18 @@ impl Workspace {
             &self.runtime.prefetch
         };
         pool.run(move || {
+            if !current() {
+                return Event::Noop;
+            }
             let result = project_files::read_for_editor(
                 &root,
                 &path,
                 #[cfg(windows)]
                 &open,
             );
+            if !current() {
+                return Event::Noop;
+            }
             Event::ProjectFileLoaded {
                 request,
                 path,
@@ -1216,6 +1326,7 @@ impl Workspace {
         let paths: Vec<_> = self
             .open_project_files
             .iter()
+            .filter(|f| !f.loading && (f.content.is_some() || f.error.is_some()))
             .map(|f| f.path.clone())
             .collect();
         for path in paths {
@@ -1265,34 +1376,37 @@ impl Workspace {
     }
 
     pub(super) fn activate_project_file(&mut self, path: Option<PathBuf>) {
-        match path {
-            None => self.active_project_file = None,
-            Some(path) => {
-                if self.open_project_files.iter().any(|f| f.path == path) {
-                    self.active_project_file = Some(path);
-                    self.request_project_ignores(&[]);
-                } else {
-                    self.open_project_file(path, false);
-                }
-            }
+        if let Some(path) = path {
+            self.open_project_file(path, OpenMode::Activate);
+        } else if let Some(path) = self.active_project_file.take() {
+            self.suspended_project_file = Some(path);
         }
     }
 
     pub(super) fn close_project_file(&mut self, path: &Path) {
-        self.project_file_requests.remove(path);
-        self.project_blame_requests.remove(path);
-        self.project_gutter_requests.remove(path);
+        self.cancel_project_reads(path);
+        if self.suspended_project_file.as_deref() == Some(path) {
+            self.suspended_project_file = None;
+        }
         let Some(pos) = self.open_project_files.iter().position(|f| f.path == path) else {
             return;
         };
-        self.open_project_files.remove(pos);
+        let closed = self.open_project_files.remove(pos);
+        if self.last_pinned_file.as_deref() == Some(path) {
+            self.last_pinned_file = None;
+        }
         if self.active_project_file.as_deref() == Some(path) {
-            self.active_project_file = if pos < self.open_project_files.len() {
-                Some(self.open_project_files[pos].path.clone())
-            } else {
-                self.open_project_files.last().map(|f| f.path.clone())
-            };
-            self.request_project_ignores(&[]);
+            self.active_project_file = None;
+            let previous = self
+                .open_project_files
+                .iter()
+                .find(|f| closed.preview && self.last_pinned_file.as_ref() == Some(&f.path));
+            if let Some(next) = previous
+                .or_else(|| self.open_project_files.get(pos))
+                .or_else(|| self.open_project_files.last())
+            {
+                self.activate_project_file(Some(next.path.clone()));
+            }
         }
     }
 
@@ -1322,6 +1436,12 @@ impl Workspace {
         let Some(target) = self.current_target() else {
             return receiver;
         };
+        if let Some(preview) = self.open_project_files.iter().find(|f| f.preview)
+            && saves.iter().any(|s| s.path == preview.path)
+        {
+            let _ = reply.try_send(Err(tr!(FILES_READ_ONLY_PREVIEW).to_owned()));
+            return receiver;
+        }
         if self.writing(target.id) {
             let err = tr!(WORKSPACE_BUSY_SAVE_FILE).to_owned();
             self.message = Some(err.clone());
@@ -1440,11 +1560,21 @@ impl Workspace {
                 self.project_file_redirect = Some((path.clone(), loaded.path.clone()));
                 self.active_project_file = Some(loaded.path.clone());
             }
-            if self
+            if self.suspended_project_file.as_ref() == Some(&path) {
+                self.suspended_project_file = Some(loaded.path.clone());
+            }
+            if self.last_pinned_file.as_ref() == Some(&path) {
+                self.last_pinned_file = Some(loaded.path.clone());
+            }
+            let pin = !self.open_project_files[index].preview;
+            if let Some(existing) = self
                 .open_project_files
-                .iter()
-                .any(|f| f.path == loaded.path)
+                .iter_mut()
+                .find(|f| f.path == loaded.path)
             {
+                if pin {
+                    existing.preview = false;
+                }
                 self.close_project_file(&path);
                 return;
             }
@@ -1456,12 +1586,16 @@ impl Workspace {
         entry.gutter_diff = Arc::default();
         match result {
             Ok(loaded) => {
+                #[cfg(feature = "desktop")]
+                {
+                    entry.prepared = loaded.prepared;
+                }
                 entry.content = Some(loaded.content);
                 entry.version = loaded.version;
                 entry.from_save = false;
                 entry.error = None;
                 entry.revision = entry.revision.saturating_add(1);
-                if entry.version.is_some() {
+                if entry.version.is_some() && !entry.preview {
                     self.refresh_project_file_gutter(path);
                 }
             }
@@ -1507,6 +1641,10 @@ impl Workspace {
             for (ProjectFileSave { path, content, .. }, version) in saved {
                 self.project_file_requests.remove(&path);
                 if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
+                    #[cfg(feature = "desktop")]
+                    {
+                        entry.prepared = None;
+                    }
                     entry.content = Some(ProjectFileContent::Text {
                         total_bytes: content.len() as u64,
                         content,
@@ -1558,7 +1696,7 @@ impl Workspace {
                 ));
                 self.reload_tree();
                 self.load_working_changes();
-                self.open_project_file(path, true);
+                self.open_project_file(path, OpenMode::Edit);
             }
             Ok(ProjectFileMutation::CreatedDir(path)) => {
                 let mut cur = Some(path.as_path());
@@ -1587,7 +1725,12 @@ impl Workspace {
                         open.path = to.join(suffix);
                     }
                 }
-                if let Some(active) = &mut self.active_project_file {
+                for active in self
+                    .active_project_file
+                    .iter_mut()
+                    .chain(&mut self.suspended_project_file)
+                    .chain(&mut self.last_pinned_file)
+                {
                     if *active == from {
                         *active = to.clone();
                     } else if let Ok(suffix) = active.strip_prefix(&from) {

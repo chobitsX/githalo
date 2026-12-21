@@ -142,6 +142,10 @@ pub enum NestedAdoptMode {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenProjectFile {
     pub path: PathBuf,
+    /// Replaceable by the next preview, never by selecting a pinned file.
+    pub preview: bool,
+    #[cfg(feature = "desktop")]
+    pub prepared: Option<Box<crate::project_files::document::PreparedDocument>>,
     pub loading: bool,
     pub content: Option<ProjectFileContent>,
     pub error: Option<String>,
@@ -151,6 +155,17 @@ pub struct OpenProjectFile {
     pub gutter_diff: Arc<GutterDiffMap>,
     pub inline_blame: Option<Arc<Vec<BlameLine>>>,
     pub inline_blame_loading: bool,
+}
+
+/// Lightweight per-worktree tab metadata. Never restores file contents,
+/// editor permissions or a saved version from a different checkout.
+#[derive(Clone, Default)]
+pub struct ProjectTabs {
+    target: Option<WorktreeTarget>,
+    paths: Vec<(PathBuf, bool)>,
+    last_pinned: Option<PathBuf>,
+    selected: Option<PathBuf>,
+    active: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +256,7 @@ pub enum Action {
     ExpandProjectDir(PathBuf),
     ReloadProjectTree,
     CollapseAllProjectDirs,
+    PreviewProjectFile(PathBuf),
     OpenProjectFile(PathBuf),
     ReloadProjectFile(PathBuf),
     LoadProjectFileBlame(PathBuf),
@@ -298,6 +314,7 @@ impl Action {
                 | Self::LoadMoreHistory
                 | Self::ShowPanel(_)
                 | Self::ActivateProjectFile(Some(_))
+                | Self::PreviewProjectFile(_)
                 | Self::OpenProjectFile(_)
         )
     }
@@ -511,6 +528,8 @@ pub struct Workspace {
     pub project_git_status: BTreeMap<PathBuf, FileGitStatus>,
     pub open_project_files: Vec<OpenProjectFile>,
     pub active_project_file: Option<PathBuf>,
+    suspended_project_file: Option<PathBuf>,
+    last_pinned_file: Option<PathBuf>,
     pub project_file_redirect: Option<(PathBuf, PathBuf)>,
     pub message: Option<String>,
     pub history_loading: bool,
@@ -540,7 +559,7 @@ pub struct Workspace {
     tree_read: runtime::LatestRead,
     project_status_request: u64,
     project_ignores: ignored::IgnoreCache,
-    project_file_requests: BTreeMap<PathBuf, u64>,
+    project_file_requests: BTreeMap<PathBuf, (u64, runtime::LatestRead)>,
     project_blame_requests: BTreeMap<PathBuf, u64>,
     project_gutter_requests: BTreeMap<PathBuf, (u64, runtime::LatestRead)>,
     dirs: BTreeMap<PathBuf, Vec<ProjectEntry>>,
@@ -638,6 +657,8 @@ impl Workspace {
                 project_git_status: BTreeMap::new(),
                 open_project_files: vec![],
                 active_project_file: None,
+                suspended_project_file: None,
+                last_pinned_file: None,
                 project_file_redirect: None,
                 message: None,
                 history_loading: false,
@@ -1109,11 +1130,17 @@ impl Workspace {
                     }
                 }
                 if p != Panel::ProjectFiles {
+                    if self.panel == Panel::ProjectFiles {
+                        self.activate_project_file(None);
+                    }
                     self.file_search = FileSearch::default();
                 }
                 self.panel = p;
                 match p {
-                    Panel::ProjectFiles => self.refresh_tree_silently(),
+                    Panel::ProjectFiles => {
+                        self.resume_project_file();
+                        self.refresh_tree_silently();
+                    }
                     Panel::Commit => self.load_working_changes(),
                     Panel::Worktrees => self.load_worktrees(true),
                     Panel::Stash => {
@@ -1478,8 +1505,13 @@ impl Workspace {
             Action::ExpandProjectDir(path) => self.expand_project_dir(&path),
             Action::ReloadProjectTree => self.refresh_tree_silently(),
             Action::CollapseAllProjectDirs => self.collapse_all_dirs(),
-            Action::OpenProjectFile(path) => self.open_project_file(path, false),
-            Action::ReloadProjectFile(path) => self.open_project_file(path, true),
+            Action::PreviewProjectFile(path) => {
+                self.open_project_file(path, details::OpenMode::Preview)
+            }
+            Action::OpenProjectFile(path) => self.open_project_file(path, details::OpenMode::Edit),
+            Action::ReloadProjectFile(path) => {
+                self.open_project_file(path, details::OpenMode::Reload)
+            }
             Action::LoadProjectFileBlame(path) => self.load_project_file_blame(path),
             Action::ActivateProjectFile(path) => self.activate_project_file(path),
             Action::CloseProjectFile(path) => self.close_project_file(&path),
@@ -1802,7 +1834,11 @@ impl Workspace {
                 request,
                 path,
                 result,
-            } if self.project_file_requests.get(&path) == Some(&request) => {
+            } if self
+                .project_file_requests
+                .get(&path)
+                .is_some_and(|(tag, _)| *tag == request) =>
+            {
                 self.apply_project_file_loaded(path, result);
             }
             Event::ProjectFileBlameLoaded {

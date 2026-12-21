@@ -3,7 +3,7 @@ use super::*;
 use gpui::{Bounds, canvas, fill, point, size};
 use sidebar::SidebarBadgeCounts;
 
-const COMMIT_SASH_WIDTH: Pixels = px(6.);
+const FILE_SASH_WIDTH: Pixels = px(6.);
 
 pub(super) fn uses_drawer(viewport: Pixels, scale: f32) -> bool {
     viewport < px(1080. * scale)
@@ -26,6 +26,12 @@ pub(super) fn repository_width(viewport: Pixels, scale: f32, preferred: Option<P
             .min(viewport * (2. / 3.))
             .floor();
     width.clamp(px(216. * scale), limit)
+}
+
+pub(super) struct FileColumnDrag {
+    panel: Panel,
+    drag: ColumnDrag,
+    editor: Option<Entity<code_editor::CodeEditor>>,
 }
 
 pub(super) struct ColumnDrag {
@@ -53,9 +59,25 @@ impl ColumnDrag {
     }
 }
 
-fn task_width(panel: Panel, available: Pixels, scale: f32, preferred: Option<Pixels>) -> Pixels {
+pub(super) fn task_width(
+    panel: Panel,
+    available: Pixels,
+    scale: f32,
+    preferred: Option<Pixels>,
+) -> Pixels {
     if panel == Panel::Repositories {
         return px(0.);
+    }
+    if panel == Panel::ProjectFiles
+        && let Some(width) = preferred
+    {
+        // Leave room for a split preview when possible. A small window still
+        // needs some travel on both sides of the automatic width.
+        let minimum = px(180. * scale).min(available * 0.44);
+        let maximum = (available - px(500. * scale))
+            .max(px(240. * scale))
+            .min(available * 0.5);
+        return width.clamp(minimum, maximum);
     }
     let minimum = px(224. * scale).min(available * 0.44);
     if panel == Panel::Commit
@@ -64,7 +86,7 @@ fn task_width(panel: Panel, available: Pixels, scale: f32, preferred: Option<Pix
         // Constrain only the displayed width. A wider window can restore the preference.
         // Keep the sash movable even at 130% UI scale in a narrow window.
         let preview = px(360. * scale).min(available * 0.5);
-        let maximum = (available - COMMIT_SASH_WIDTH - preview).max(minimum);
+        let maximum = (available - FILE_SASH_WIDTH - preview).max(minimum);
         return width.clamp(minimum, maximum);
     }
     (available * 0.265).clamp(minimum, px(312. * scale))
@@ -265,31 +287,89 @@ impl DesktopView {
         } else {
             self.dispatch(Action::ShowPanel(panel), cx);
         }
+        if panel == Panel::ProjectFiles {
+            self.file_viewer_ui
+                .selected_tree_path
+                .clone_from(&self.workspace.active_project_file);
+        } else {
+            self.file_viewer_ui.pending_focus_path = None;
+        }
         self.refresh_app_menus(cx);
     }
-    fn commit_files_sash(&self, width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
-        vertical_splitter(
-            "commit-files-sash",
-            COMMIT_SASH_WIDTH,
-            tr!(COMMIT_RESIZE_FILES),
-            self.commit_files_drag.is_some(),
-        )
-        .bg(rgb(theme().sidebar_bg))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                if event.click_count >= 2 {
-                    view.commit_files_drag = None;
-                    if view.commit_files_width.take().is_some() {
-                        view.save_preferences();
+
+    pub(super) fn task_layout(&self, project: Pixels) -> (Pixels, Pixels) {
+        let panel = self.workspace.panel;
+        let saved = match panel {
+            Panel::ProjectFiles => self.project_files_width,
+            Panel::Commit => self.commit_files_width,
+            _ => None,
+        };
+        let preferred = self
+            .file_column_drag
+            .as_ref()
+            .filter(|resize| resize.panel == panel)
+            .map(|resize| resize.drag.current)
+            .or_else(|| saved.map(|width| px(f32::from(width))));
+        let task = task_width(panel, project, self.ui_scale as f32 / 100., preferred);
+        let sash = if panel == Panel::Commit {
+            FILE_SASH_WIDTH
+        } else {
+            px(0.)
+        };
+        (task, project - task - sash)
+    }
+
+    fn set_file_column_width(&mut self, panel: Panel, width: Option<u16>) {
+        let saved = match panel {
+            Panel::ProjectFiles => &mut self.project_files_width,
+            Panel::Commit => &mut self.commit_files_width,
+            _ => return,
+        };
+        if *saved != width {
+            *saved = width;
+            self.save_preferences();
+        }
+    }
+
+    fn file_column_sash(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        let panel = self.workspace.panel;
+        let files = panel == Panel::ProjectFiles;
+        let (id, hint) = if files {
+            ("project-files-sash", tr!(FILES_RESIZE_TREE))
+        } else {
+            ("commit-files-sash", tr!(COMMIT_RESIZE_FILES))
+        };
+        let dragging = self
+            .file_column_drag
+            .as_ref()
+            .is_some_and(|r| r.panel == panel);
+        vertical_splitter(id, FILE_SASH_WIDTH, hint, dragging)
+            .when(!files, |sash| sash.bg(rgb(theme().sidebar_bg)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                    view.finish_file_column_drag(cx);
+                    if event.click_count >= 2 {
+                        view.set_file_column_width(panel, None);
+                    } else {
+                        let editor = if files {
+                            view.active_code_editor()
+                        } else {
+                            None
+                        };
+                        if let Some(editor) = &editor {
+                            editor.update(cx, |ed, _| ed.set_column_resizing(true));
+                        }
+                        view.file_column_drag = Some(FileColumnDrag {
+                            panel,
+                            drag: ColumnDrag::new(event.position.x, width),
+                            editor,
+                        });
                     }
-                } else {
-                    view.commit_files_drag = Some(ColumnDrag::new(event.position.x, width));
-                }
-                cx.notify();
-                cx.stop_propagation();
-            }),
-        )
+                    cx.notify();
+                    cx.stop_propagation();
+                }),
+            )
     }
 
     pub(super) fn move_column_resize(
@@ -324,32 +404,37 @@ impl DesktopView {
             }
             return;
         }
-        if self.workspace.panel != Panel::Commit {
-            self.finish_commit_files_drag(cx);
+        let available = self.main_content_width(viewport);
+        let Some(resize) = &mut self.file_column_drag else {
+            return;
+        };
+        if self.workspace.panel != resize.panel {
+            self.finish_file_column_drag(cx);
             return;
         }
-        let available = self.main_content_width(viewport);
-        if let Some(drag) = &mut self.commit_files_drag {
-            let next = task_width(
-                Panel::Commit,
-                available,
-                scale,
-                Some(drag.requested(event.position.x)),
-            );
-            if drag.current != next {
-                drag.current = next;
-                cx.notify();
-            }
+        let drag = &mut resize.drag;
+        let next = task_width(
+            resize.panel,
+            available,
+            scale,
+            Some(drag.requested(event.position.x)),
+        );
+        if drag.current != next {
+            drag.current = next;
+            cx.notify();
         }
     }
 
-    pub(super) fn finish_commit_files_drag(&mut self, cx: &mut Context<Self>) {
-        if let Some(drag) = self.commit_files_drag.take() {
-            if let Some(width) = drag.changed_width()
-                && self.commit_files_width != Some(width)
-            {
-                self.commit_files_width = Some(width);
-                self.save_preferences();
+    pub(super) fn finish_file_column_drag(&mut self, cx: &mut Context<Self>) {
+        if let Some(resize) = self.file_column_drag.take() {
+            if let Some(editor) = resize.editor {
+                editor.update(cx, |ed, cx| {
+                    ed.set_column_resizing(false);
+                    cx.notify();
+                });
+            }
+            if let Some(width) = resize.drag.changed_width() {
+                self.set_file_column_width(resize.panel, Some(width));
             }
             cx.notify();
         }
@@ -371,13 +456,8 @@ impl DesktopView {
         let side = self.sidebar_width_for(viewport);
         let project = self.main_content_width(viewport);
         let commit = self.workspace.panel == Panel::Commit;
-        let preferred = self
-            .commit_files_drag
-            .as_ref()
-            .map(|drag| drag.current)
-            .or_else(|| self.commit_files_width.map(|w| px(f32::from(w))));
-        let task = task_width(self.workspace.panel, project, scale, preferred);
-        let available = project - task - if commit { COMMIT_SASH_WIDTH } else { px(0.) };
+        let files = self.workspace.panel == Panel::ProjectFiles;
+        let (task, available) = self.task_layout(project);
         let h = height - px(82. * scale);
         let picked = self.workspace.selected.is_some();
         let mut center = div()
@@ -426,14 +506,25 @@ impl DesktopView {
             }
             center = center.child(
                 div()
+                    .relative()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
                     .when(task > px(0.), |row| row.child(self.task_sidebar(task, cx)))
-                    .when(commit, |row| row.child(self.commit_files_sash(task, cx)))
-                    .child(self.history(available, h, cx)),
+                    .when(commit, |row| row.child(self.file_column_sash(task, cx)))
+                    .child(self.history(available, h, cx))
+                    // Extend the hit area across the existing one-pixel border.
+                    .when(files, |row| {
+                        row.child(
+                            self.file_column_sash(task, cx)
+                                .absolute()
+                                .top_0()
+                                .left(task - FILE_SASH_WIDTH * 0.5)
+                                .occlude(),
+                        )
+                    }),
             );
         } else {
             center = center.child(
@@ -555,13 +646,40 @@ mod tests {
     }
 
     #[test]
-    fn only_commit_files_use_the_saved_width() {
+    fn only_resizable_file_columns_use_the_saved_width() {
         let width = |panel, preferred| task_width(panel, px(1000.), 1., preferred);
         assert_eq!(width(Panel::Commit, None), px(265.));
         assert_eq!(width(Panel::Commit, Some(px(490.))), px(490.));
         assert_eq!(width(Panel::Repositories, Some(px(490.))), px(0.));
-        for panel in [Panel::ProjectFiles, Panel::Stash, Panel::Worktrees] {
+        assert_eq!(width(Panel::ProjectFiles, None), px(265.));
+        assert_eq!(width(Panel::ProjectFiles, Some(px(490.))), px(490.));
+        for panel in [Panel::Stash, Panel::Worktrees] {
             assert_eq!(width(panel, Some(px(490.))), width(panel, None));
+        }
+    }
+
+    #[test]
+    fn project_files_keep_space_for_the_editor_and_recover_the_saved_width() {
+        let width = |available, scale, preferred| {
+            task_width(
+                Panel::ProjectFiles,
+                px(available),
+                scale,
+                Some(px(preferred)),
+            )
+        };
+        assert_eq!(width(1200., 1., 560.), px(560.));
+        assert_eq!(width(920., 1., 560.), px(420.));
+        assert_eq!(width(740., 1.3, 560.), px(312.));
+        assert_eq!(width(740., 1.3, 120.).round(), px(234.));
+        assert_eq!(width(1200., 1., 560.), px(560.));
+        for scale in [0.8, 1., 1.25, 1.3] {
+            for available in [360., 740., 960., 1320., 1920.] {
+                let auto = task_width(Panel::ProjectFiles, px(available), scale, None);
+                assert!(width(available, scale, 0.) <= auto);
+                assert!(width(available, scale, 9999.) >= auto);
+                assert!(width(available, scale, 9999.) <= px(available * 0.5));
+            }
         }
     }
 
@@ -570,10 +688,10 @@ mod tests {
         let width =
             |available, scale| task_width(Panel::Commit, px(available), scale, Some(px(560.)));
         assert_eq!(width(1200., 1.), px(560.));
-        assert_eq!(width(740., 1.), px(740. - 360.) - COMMIT_SASH_WIDTH);
+        assert_eq!(width(740., 1.), px(740. - 360.) - FILE_SASH_WIDTH);
         let scaled = width(740., 1.30);
         assert!(scaled > task_width(Panel::Commit, px(740.), 1.30, None));
-        assert_eq!(scaled + COMMIT_SASH_WIDTH, px(370.));
+        assert_eq!(scaled + FILE_SASH_WIDTH, px(370.));
         assert_eq!(width(1200., 1.), px(560.));
         assert_eq!(
             task_width(Panel::Commit, px(900.), 1., Some(px(-10.))),
@@ -582,7 +700,7 @@ mod tests {
     }
 
     #[test]
-    fn commit_files_click_or_drag_back_keeps_the_original_preference() {
+    fn file_column_click_or_drag_back_keeps_the_original_preference() {
         let mut drag = ColumnDrag::new(px(503.), px(264.8));
         assert_eq!(drag.changed_width(), None);
         drag.current = drag.requested(px(653.));

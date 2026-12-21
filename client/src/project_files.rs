@@ -1,3 +1,5 @@
+#[cfg(feature = "desktop")]
+pub mod document;
 mod git_paths;
 pub(crate) mod ignored;
 pub mod search;
@@ -273,6 +275,8 @@ pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, Str
 }
 
 pub(crate) struct EditorFile {
+    #[cfg(feature = "desktop")]
+    pub prepared: Option<Box<document::PreparedDocument>>,
     pub path: PathBuf,
     pub content: ProjectFileContent,
     pub version: Option<FileVersion>,
@@ -309,6 +313,13 @@ pub(crate) fn read_for_editor(
     let content = read_resolved(&real, relative)?;
     let version = FileVersion::for_editor(&content);
     Ok(EditorFile {
+        #[cfg(feature = "desktop")]
+        prepared: match &content {
+            ProjectFileContent::Text { content, .. } => {
+                Some(Box::new(document::PreparedDocument::new(&path, content)))
+            }
+            _ => None,
+        },
         path,
         content,
         version,

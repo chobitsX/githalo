@@ -3722,3 +3722,14 @@ sheet-copy-values = Copy selected values
 sheet-reading = Loading more rows…
 sheet-previous = Previous worksheet
 sheet-next = Next worksheet
+
+## Project file tabs
+files-empty-title = Select a file
+files-empty-hint = Click a file to preview it. Double-click to keep it open for editing.
+files-open-tabs = Open files
+files-resize-tree = Drag to resize the file tree · Double-click to reset
+files-pin-edit = Keep open and edit
+files-pin = Keep open
+files-pin-hint = Double-click the file or its tab to keep it open.
+files-previous-preview = Loading… Still showing { $name }
+files-read-only-preview = Keep the file open for editing before saving changes.

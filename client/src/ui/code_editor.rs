@@ -1,10 +1,16 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use githalo::code_style;
+pub(super) use githalo::project_files::document::PreparedDocument;
+use githalo::project_files::document::{
+    compute_line_starts, detect_indent_spaces_with_default, normalize_newlines,
+};
 use githalo::project_files::{
     FileVersion, GutterDiffHunk, GutterDiffKind, GutterDiffMap, ProjectFileSave,
     rollback_hunk_in_text,
@@ -299,45 +305,11 @@ pub(super) struct CodeEditor {
     dragging: bool,
     scroll_drag: Option<ScrollDrag>,
     wrap_cache: Option<WrapHeightCache>,
+    resizing_column: bool,
     layout: Option<EditorLayout>,
 }
 
-pub(super) struct PreparedDocument {
-    uses_crlf: bool,
-    text: String,
-    indent_spaces: usize,
-    line_starts: Vec<usize>,
-}
-
-impl PreparedDocument {
-    pub(super) fn new(path: &Path, raw: &str) -> Self {
-        let text = normalize_newlines(raw);
-        Self {
-            uses_crlf: raw.contains("\r\n"),
-            indent_spaces: detect_indent_spaces_with_default(
-                path,
-                &text,
-                usize::from(code_style::tab_size()),
-            ),
-            line_starts: compute_line_starts(&text),
-            text,
-        }
-    }
-}
-
 impl CodeEditor {
-    pub(super) fn new(
-        path: PathBuf,
-        raw_content: String,
-        revision: u64,
-        disk_version: Option<FileVersion>,
-        read_only: bool,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let prepared = PreparedDocument::new(&path, &raw_content);
-        Self::from_prepared(path, prepared, revision, disk_version, read_only, cx)
-    }
-
     pub(super) fn from_prepared(
         path: PathBuf,
         prepared: PreparedDocument,
@@ -398,9 +370,10 @@ impl CodeEditor {
             dragging: false,
             scroll_drag: None,
             wrap_cache: None,
+            resizing_column: false,
             layout: None,
         };
-        editor.schedule_highlight(false, cx);
+        editor.schedule_highlight(read_only, cx);
         editor
     }
 
@@ -410,13 +383,14 @@ impl CodeEditor {
 
     pub(super) fn sync_saved_revision(
         &mut self,
-        raw_content: &str,
-        revision: u64,
-        disk_version: Option<FileVersion>,
-        from_save: bool,
+        open: &mut githalo::workspace::OpenProjectFile,
         force_replace: bool,
         cx: &mut Context<Self>,
     ) {
+        let revision = open.revision;
+        let from_save = open.from_save;
+        let disk_version = open.version;
+        let prepared = open.prepared.take();
         self.base_revision = revision;
         // A background refresh can observe somebody else's edit while a draft
         // is open. Only a successful save or explicit reload can rebase it.
@@ -424,9 +398,18 @@ impl CodeEditor {
             return;
         }
         self.disk_version = disk_version;
-        let uses_crlf = raw_content.contains("\r\n");
-        let normalized = normalize_newlines(raw_content);
-        self.uses_crlf = uses_crlf;
+        let (normalized, starts) = if let Some(doc) = prepared {
+            self.uses_crlf = doc.uses_crlf;
+            (doc.text, Some(doc.line_starts))
+        } else if let Some(githalo::project_files::ProjectFileContent::Text { content, .. }) =
+            &open.content
+        {
+            // A save acknowledges a buffer already owned by this editor.
+            self.uses_crlf = content.contains("\r\n");
+            (normalize_newlines(content), None)
+        } else {
+            return;
+        };
         self.original_text = normalized.clone();
         // The user may have continued typing or undone edits during the write.
         if !from_save {
@@ -436,7 +419,13 @@ impl CodeEditor {
                 self.caret = self.caret.min(self.text.len());
                 self.snap_caret_to_char_boundary();
                 self.marked = None;
-                self.rebuild_text_caches(false, cx);
+                if let Some(starts) = starts {
+                    let previous = self.line_starts.len();
+                    self.line_starts = starts;
+                    self.finish_edit(previous, false, cx);
+                } else {
+                    self.rebuild_text_caches(false, cx);
+                }
             }
             if force_replace {
                 self.undo_stack.clear();
@@ -560,6 +549,10 @@ impl CodeEditor {
 
     pub(super) fn soft_wrap(&self) -> bool {
         self.soft_wrap
+    }
+
+    pub(super) fn set_column_resizing(&mut self, resizing: bool) {
+        self.resizing_column = resizing;
     }
 
     pub(super) fn set_soft_wrap(&mut self, soft_wrap: bool, cx: &mut Context<Self>) {
@@ -1608,6 +1601,20 @@ impl CodeEditor {
             top += h;
         }
 
+        // Width changes can move the viewport by thousands of visual rows.
+        // Preserve the top logical line and its offset unless following an edit.
+        if !self.follow_caret
+            && let Some(old) = &self.wrap_cache
+            && old.version == self.text_version
+            && old.wrap_width_px != width_px
+        {
+            let line = old
+                .line_tops
+                .partition_point(|&top| top <= self.scroll_y)
+                .saturating_sub(1);
+            let offset = self.scroll_y - old.line_tops[line];
+            self.scroll_y = line_tops[line] + offset.min(line_heights[line] - line_h);
+        }
         self.wrap_cache = Some(WrapHeightCache {
             version: self.text_version,
             wrap_width_px: width_px,
@@ -1800,9 +1807,16 @@ impl CodeEditor {
         );
         let code_width = (bounds.size.width - left_chrome - px(CODE_LEFT_PADDING)).max(px(40.));
         let code_bounds = Bounds::new(code_origin, size(code_width, bounds.size.height));
-        let wrap_width = self
-            .soft_wrap
-            .then_some((code_width - px(CODE_RIGHT_PADDING)).max(px(80.)));
+        // Clip the existing layout while resizing. Reflow the document once
+        // on release, instead of measuring every line on every pointer move.
+        let wrap_width = self.soft_wrap.then(|| {
+            if self.resizing_column
+                && let Some(cache) = &self.wrap_cache
+            {
+                return px(cache.wrap_width_px as f32);
+            }
+            (code_width - px(CODE_RIGHT_PADDING)).max(px(80.))
+        });
 
         if let Some(w) = wrap_width {
             self.ensure_wrap_cache(w, window);
@@ -2975,14 +2989,6 @@ fn clamp_shaped_line(line: &str) -> &str {
     &line[..end]
 }
 
-fn normalize_newlines(s: &str) -> String {
-    if s.contains('\r') {
-        s.replace("\r\n", "\n").replace('\r', "\n")
-    } else {
-        s.to_owned()
-    }
-}
-
 fn update_line_starts(starts: &mut Vec<usize>, replaced: Range<usize>, inserted: &str) {
     // Only newlines inside the replaced byte range change membership. A line
     // starting at the insertion point still starts there, even for an IME edit.
@@ -3000,61 +3006,6 @@ fn update_line_starts(starts: &mut Vec<usize>, replaced: Range<usize>, inserted:
                 .match_indices('\n')
                 .map(|(i, _)| replaced.start + i + 1),
         );
-    }
-}
-
-fn compute_line_starts(text: &str) -> Vec<usize> {
-    let mut starts = vec![0usize];
-    for (idx, b) in text.bytes().enumerate() {
-        if b == b'\n' {
-            starts.push(idx + 1);
-        }
-    }
-    starts
-}
-
-fn detect_indent_spaces_with_default(path: &Path, text: &str, default_tab: usize) -> usize {
-    let mut two_count = 0usize;
-    let mut four_count = 0usize;
-    for line in text.lines().take(80) {
-        let trimmed = line.trim_start_matches(' ');
-        let spaces = line.len() - trimmed.len();
-        if spaces == 0 || trimmed.is_empty() {
-            continue;
-        }
-        if spaces % 4 == 0 {
-            four_count += 1;
-        } else if spaces % 2 == 0 {
-            two_count += 1;
-        }
-    }
-    if two_count > 0 && two_count >= four_count {
-        return 2;
-    }
-    if four_count > 0 {
-        return 4;
-    }
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match ext.as_str() {
-        "html" | "htm" | "css" | "scss" | "less" | "js" | "jsx" | "ts" | "tsx" | "json"
-        | "jsonc" | "yml" | "yaml" | "vue" | "svelte" | "xml" | "svg" | "md" => {
-            if matches!(default_tab, 2 | 4 | 8) {
-                default_tab
-            } else {
-                2
-            }
-        }
-        _ => {
-            if matches!(default_tab, 2 | 4 | 8) {
-                default_tab
-            } else {
-                4
-            }
-        }
     }
 }
 

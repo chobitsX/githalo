@@ -3898,7 +3898,12 @@ impl DesktopView {
                                         theme().subtle,
                                     ))
                                     .child(entry_icon)
-                                    .child(elide(name).flex_1().text_color(rgb(status_color)))
+                                    .child(
+                                        elide(name)
+                                            .text_ellipsis_middle()
+                                            .flex_1()
+                                            .text_color(rgb(status_color)),
+                                    )
                                     .when_some(ignored_hint.filter(|_| is_selected), |row, hint| {
                                         row.child(
                                             div()
@@ -3968,9 +3973,7 @@ impl DesktopView {
                                     row.on_click(window.listener_for(
                                         &entity,
                                         move |view, event: &gpui::ClickEvent, window, cx| {
-                                            view.file_viewer_ui.selected_tree_path =
-                                                Some(click_path.clone());
-                                            if event.click_count() >= 2 {
+                                            if event.click_count() >= 2 || event.is_keyboard() {
                                                 view.open_project_file_tab(
                                                     click_path.clone(),
                                                     true,
@@ -3978,7 +3981,11 @@ impl DesktopView {
                                                     cx,
                                                 );
                                             } else {
-                                                cx.notify();
+                                                view.preview_project_file(
+                                                    click_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }
                                         },
                                     ))
@@ -4012,6 +4019,7 @@ impl DesktopView {
                     .child(folder_type_icon(&repo.name, true))
                     .child(
                         elide(repo.name.clone())
+                            .text_ellipsis_middle()
                             .flex_1()
                             .font_weight(FontWeight::SEMIBOLD),
                     )

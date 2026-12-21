@@ -3518,3 +3518,14 @@ sheet-copy-values = 复制选区的值
 sheet-reading = 正在加载更多行…
 sheet-previous = 上一个工作表
 sheet-next = 下一个工作表
+
+## 项目文件标签
+files-empty-title = 选择文件
+files-empty-hint = 单击文件临时预览，双击固定标签并编辑。
+files-open-tabs = 已打开的文件
+files-resize-tree = 拖动调整文件列表宽度 · 双击恢复自动宽度
+files-pin-edit = 固定并编辑
+files-pin = 固定标签
+files-pin-hint = 双击文件或标签也可以固定。
+files-previous-preview = 正在加载… 当前仍显示 { $name }
+files-read-only-preview = 当前为只读预览，请先固定文件再编辑。
