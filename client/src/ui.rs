@@ -383,8 +383,9 @@ pub struct DesktopView {
     task_workspace_active: bool,
     compact_history_details: bool,
     remote_details_expanded: bool,
-    sidebar_width: Option<Pixels>,
-    sidebar_drag: Option<(Pixels, Pixels)>,
+    remember_sidebar_width: bool,
+    sidebar_width: Option<u16>,
+    sidebar_drag: Option<navigation::ColumnDrag>,
     preferred_group: Option<Option<GroupId>>,
     log_scroll: UniformListScrollHandle,
     change_scroll: UniformListScrollHandle,
@@ -449,7 +450,7 @@ pub struct DesktopView {
     default_favorites: BTreeSet<String>,
     repo_favorites: BTreeMap<(i64, u64), BTreeSet<String>>,
     commit_files_width: Option<u16>,
-    commit_files_drag: Option<navigation::CommitFilesDrag>,
+    commit_files_drag: Option<navigation::ColumnDrag>,
     pub(super) commit_group_by_dir: bool,
     pub(super) commit_staging_view: bool,
     pub(super) commit_review_before: bool,
@@ -791,7 +792,8 @@ impl DesktopView {
             task_workspace_active: false,
             compact_history_details: false,
             remote_details_expanded: false,
-            sidebar_width: None,
+            remember_sidebar_width: prefs.remember_sidebar_width,
+            sidebar_width: prefs.sidebar_width,
             sidebar_drag: None,
             preferred_group: None,
             log_scroll: UniformListScrollHandle::new(),
@@ -1041,6 +1043,8 @@ impl DesktopView {
             skipped_update_version: self.skipped_update_version.clone(),
             recent_repos: self.recent_repos.clone(),
             open_tabs: self.repo_tabs.pinned(),
+            remember_sidebar_width: self.remember_sidebar_width,
+            sidebar_width: self.sidebar_width,
             branch_pane_width: self
                 .branches_ui
                 .width
@@ -3480,7 +3484,7 @@ impl DesktopView {
     const SIDEBAR_SASH_WIDTH: Pixels = px(4.);
 
     fn main_content_width(&self, viewport: Pixels) -> Pixels {
-        if self.sidebar_visible && viewport >= px(1080. * self.ui_scale as f32 / 100.) {
+        if self.sidebar_visible && !navigation::uses_drawer(viewport, self.ui_scale as f32 / 100.) {
             viewport - self.sidebar_width_for(viewport) - Self::SIDEBAR_SASH_WIDTH
         } else {
             viewport
@@ -3488,21 +3492,31 @@ impl DesktopView {
     }
 
     fn sidebar_width_for(&self, viewport: Pixels) -> Pixels {
-        let scale = self.ui_scale as f32 / 100.;
-        let min_w = px(216. * scale);
-        let default_min = px(sidebar::DEFAULT_SIDEBAR_MIN_WIDTH * scale);
-        let default_max = px(352. * scale);
-        let max = (viewport * 0.36).clamp(min_w, px(400. * scale));
-        self.sidebar_width
-            .unwrap_or_else(|| (viewport * 0.225).clamp(default_min, default_max))
-            .clamp(min_w, max)
+        let preferred = self
+            .sidebar_drag
+            .as_ref()
+            .map(|drag| drag.current)
+            .or_else(|| self.sidebar_width.map(|width| px(f32::from(width))));
+        navigation::repository_width(viewport, self.ui_scale as f32 / 100., preferred)
+    }
+
+    fn set_sidebar_width(&mut self, width: Option<u16>) {
+        if self.sidebar_width != width {
+            self.sidebar_width = width;
+            if self.remember_sidebar_width {
+                self.save_preferences();
+            }
+        }
     }
 
     fn finish_panel_resize(&mut self, cx: &mut Context<Self>) {
         if self.branches_ui.drag.is_some() || self.branches_drawer_drag.is_some() {
             self.save_preferences();
         }
-        if self.sidebar_drag.take().is_some() {
+        if let Some(drag) = self.sidebar_drag.take() {
+            if let Some(width) = drag.changed_width() {
+                self.set_sidebar_width(Some(width));
+            }
             cx.notify();
         }
         self.finish_commit_files_drag(cx);
@@ -3536,7 +3550,12 @@ impl DesktopView {
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                view.sidebar_drag = Some((event.position.x, width));
+                if event.click_count >= 2 {
+                    view.sidebar_drag = None;
+                    view.set_sidebar_width(None);
+                } else {
+                    view.sidebar_drag = Some(navigation::ColumnDrag::new(event.position.x, width));
+                }
                 cx.notify();
                 cx.stop_propagation();
             }),

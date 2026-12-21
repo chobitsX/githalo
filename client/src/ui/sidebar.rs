@@ -2167,7 +2167,7 @@ impl DesktopView {
         };
         let width = self.sidebar_width_for(window.viewport_size().width);
         let both = changed > 0 && uncertain > 0;
-        let tight = both && width < window.rem_size() * 19.;
+        let tight = width < window.rem_size() * if both { 19. } else { 17. };
         let compact_issue = both && width < window.rem_size() * if is_zh() { 15.5 } else { 18.5 };
         let summary = if id.is_some() {
             format!("{summary}\n{}", tr!(SIDEBAR_DRAG_GROUP))
@@ -3238,6 +3238,15 @@ impl DesktopView {
             } else {
                 metrics.top_icon_x
             });
+            // On very narrow, badge-heavy rows, keep the repository
+            // identifiable. The full branch and path remain in the hover hint.
+            let narrow =
+                self.sidebar_width_for(window.viewport_size().width) < window.rem_size() * 17.;
+            let crowded = narrow
+                && (sync_badges.is_some()
+                    || active_remote_pill.is_some()
+                    || wt_badge.is_some()
+                    || local_changes_badge.is_some());
             let mut row_el = base_row
                 .h(rems(if nested_parent.is_some() { 1.625 } else { 1.75 }))
                 .pl(pl)
@@ -3245,20 +3254,22 @@ impl DesktopView {
                 .flex()
                 .items_center()
                 .gap(px(SIDEBAR_ICON_GAP))
-                .child(icon(
-                    Icon::RepoBook,
-                    if selected {
-                        theme().brand_text
-                    } else if nested_parent.is_some() {
-                        theme().subtle
-                    } else {
-                        theme().muted
-                    },
-                ))
+                .when(!narrow, |row| {
+                    row.child(icon(
+                        Icon::RepoBook,
+                        if selected {
+                            theme().brand_text
+                        } else if nested_parent.is_some() {
+                            theme().subtle
+                        } else {
+                            theme().muted
+                        },
+                    ))
+                })
                 .child(
                     elide(repo.name.clone())
-                        .flex_shrink_0()
-                        .max_w(px(if nested_parent.is_some() { 124. } else { 138. }))
+                        .text_ellipsis_middle()
+                        .when(crowded, |s| s.flex_1())
                         .text_size(rems(if nested_parent.is_some() {
                             0.78
                         } else {
@@ -3273,16 +3284,19 @@ impl DesktopView {
                         })
                         .text_color(rgb(theme().text)),
                 )
-                .child(
-                    elide(branch_label)
-                        .flex_1()
-                        .text_size(rems(0.71))
-                        .text_color(rgb(if selected {
-                            theme().muted
-                        } else {
-                            theme().subtle
-                        })),
-                )
+                .when(!crowded, |row| {
+                    row.child(
+                        elide(branch_label)
+                            .flex_1()
+                            .min_w(rems(2.5))
+                            .text_size(rems(0.71))
+                            .text_color(rgb(if selected {
+                                theme().muted
+                            } else {
+                                theme().subtle
+                            })),
+                    )
+                })
                 .when_some(active_remote_pill, |r, pill| {
                     r.child(render_active_pill(pill))
                 })
@@ -3361,6 +3375,7 @@ impl DesktopView {
             ))
             .child(
                 elide(repo.name.clone())
+                    .text_ellipsis_middle()
                     .text_size(rems(0.8125))
                     .font_weight(if selected {
                         FontWeight::SEMIBOLD

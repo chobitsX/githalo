@@ -5,19 +5,49 @@ use sidebar::SidebarBadgeCounts;
 
 const COMMIT_SASH_WIDTH: Pixels = px(6.);
 
-pub(super) struct CommitFilesDrag {
-    origin: Pixels,
-    initial: Pixels,
-    current: Pixels,
+pub(super) fn uses_drawer(viewport: Pixels, scale: f32) -> bool {
+    viewport < px(1080. * scale)
 }
 
-impl CommitFilesDrag {
-    fn width_at(&self, x: Pixels, available: Pixels, scale: f32) -> Pixels {
-        let requested = (self.initial + (x - self.origin)).round();
-        task_width(Panel::Commit, available, scale, Some(requested))
+pub(super) fn repository_width(viewport: Pixels, scale: f32, preferred: Option<Pixels>) -> Pixels {
+    if uses_drawer(viewport, scale) {
+        return px(340. * scale).min(viewport * 0.75);
+    }
+    let Some(width) = preferred else {
+        return (viewport * 0.225).clamp(
+            px(sidebar::DEFAULT_SIDEBAR_MIN_WIDTH * scale),
+            px(352. * scale),
+        );
+    };
+    // Never borrow the space that keeps History in its side-by-side layout.
+    // Clamp only the displayed width, so a larger window restores the user's choice.
+    let limit =
+        (viewport - DesktopView::SIDEBAR_SASH_WIDTH - px(history::SIDE_BY_SIDE_MIN_WIDTH * scale))
+            .min(viewport * (2. / 3.))
+            .floor();
+    width.clamp(px(216. * scale), limit)
+}
+
+pub(super) struct ColumnDrag {
+    origin: Pixels,
+    initial: Pixels,
+    pub(super) current: Pixels,
+}
+
+impl ColumnDrag {
+    pub(super) fn new(origin: Pixels, initial: Pixels) -> Self {
+        Self {
+            origin,
+            initial,
+            current: initial,
+        }
     }
 
-    fn changed_width(&self) -> Option<u16> {
+    fn requested(&self, x: Pixels) -> Pixels {
+        (self.initial + (x - self.origin)).round()
+    }
+
+    pub(super) fn changed_width(&self) -> Option<u16> {
         (self.current.round() != self.initial.round())
             .then(|| f32::from(self.current.round()) as u16)
     }
@@ -254,11 +284,7 @@ impl DesktopView {
                         view.save_preferences();
                     }
                 } else {
-                    view.commit_files_drag = Some(CommitFilesDrag {
-                        origin: event.position.x,
-                        initial: width,
-                        current: width,
-                    });
+                    view.commit_files_drag = Some(ColumnDrag::new(event.position.x, width));
                 }
                 cx.notify();
                 cx.stop_propagation();
@@ -283,10 +309,17 @@ impl DesktopView {
             }
             return;
         }
-        if let Some((origin, width)) = self.sidebar_drag {
-            let next = width + (event.position.x - origin);
-            if self.sidebar_width != Some(next) {
-                self.sidebar_width = Some(next);
+        let viewport = window.viewport_size().width;
+        let scale = self.ui_scale as f32 / 100.;
+        if let Some(drag) = &mut self.sidebar_drag {
+            if !self.sidebar_visible || uses_drawer(viewport, scale) {
+                self.sidebar_drag = None;
+                cx.notify();
+                return;
+            }
+            let next = repository_width(viewport, scale, Some(drag.requested(event.position.x)));
+            if drag.current != next {
+                drag.current = next;
                 cx.notify();
             }
             return;
@@ -295,9 +328,14 @@ impl DesktopView {
             self.finish_commit_files_drag(cx);
             return;
         }
-        let available = self.main_content_width(window.viewport_size().width);
+        let available = self.main_content_width(viewport);
         if let Some(drag) = &mut self.commit_files_drag {
-            let next = drag.width_at(event.position.x, available, self.ui_scale as f32 / 100.);
+            let next = task_width(
+                Panel::Commit,
+                available,
+                scale,
+                Some(drag.requested(event.position.x)),
+            );
             if drag.current != next {
                 drag.current = next;
                 cx.notify();
@@ -325,16 +363,12 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let scale = self.ui_scale as f32 / 100.;
-        let narrow = viewport < px(1080. * scale);
+        let narrow = uses_drawer(viewport, scale);
         if narrow != self.repo_tabs.narrow {
             self.repo_tabs.drawer = false;
             self.repo_tabs.narrow = narrow;
         }
-        let side = if narrow {
-            px(340. * scale).min(viewport * 0.75)
-        } else {
-            self.sidebar_width_for(viewport)
-        };
+        let side = self.sidebar_width_for(viewport);
         let project = self.main_content_width(viewport);
         let commit = self.workspace.panel == Panel::Commit;
         let preferred = self
@@ -475,6 +509,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn repository_sidebar_keeps_automatic_width_and_reserves_the_main_pane() {
+        for (window, automatic, maximum) in [
+            (1080., 336., 396.),
+            (1320., 336., 636.),
+            (1440., 336., 756.),
+            (1920., 352., 1236.),
+            (2560., 352., 1706.),
+        ] {
+            assert_eq!(repository_width(px(window), 1., None), px(automatic));
+            assert_eq!(
+                repository_width(px(window), 1., Some(px(9000.))),
+                px(maximum)
+            );
+        }
+        for scale in [0.9, 1., 1.1, 1.25, 1.3] {
+            let viewport = px(1080. * scale);
+            assert!(!uses_drawer(viewport, scale));
+            let wide = repository_width(viewport, scale, Some(px(9000.)));
+            assert!(
+                viewport - wide - DesktopView::SIDEBAR_SASH_WIDTH
+                    >= px(history::SIDE_BY_SIDE_MIN_WIDTH * scale)
+            );
+            assert_eq!(
+                repository_width(viewport, scale, Some(px(-10.))),
+                px(216. * scale)
+            );
+        }
+    }
+
+    #[test]
+    fn repository_sidebar_restores_a_preference_after_clipping_or_drawer_mode() {
+        let preferred = Some(px(700.));
+        assert_eq!(repository_width(px(1440.), 1., preferred), px(700.));
+        let clipped = repository_width(px(1080.), 1., preferred);
+        assert_eq!(clipped, px(396.));
+        let mut drag = ColumnDrag::new(px(398.), clipped);
+        drag.current = repository_width(px(1080.), 1., Some(drag.requested(px(600.))));
+        assert_eq!(drag.changed_width(), None);
+        drag.current = repository_width(px(1080.), 1., Some(drag.requested(px(366.))));
+        assert_eq!(drag.changed_width(), Some(364));
+        assert_eq!(repository_width(px(960.), 1., preferred), px(340.));
+        assert_eq!(repository_width(px(1320.), 1.25, preferred), px(425.));
+        assert_eq!(repository_width(px(1440.), 1., preferred), px(700.));
+    }
+
+    #[test]
     fn only_commit_files_use_the_saved_width() {
         let width = |panel, preferred| task_width(panel, px(1000.), 1., preferred);
         assert_eq!(width(Panel::Commit, None), px(265.));
@@ -503,15 +583,11 @@ mod tests {
 
     #[test]
     fn commit_files_click_or_drag_back_keeps_the_original_preference() {
-        let mut drag = CommitFilesDrag {
-            origin: px(503.),
-            initial: px(264.8),
-            current: px(264.8),
-        };
+        let mut drag = ColumnDrag::new(px(503.), px(264.8));
         assert_eq!(drag.changed_width(), None);
-        drag.current = drag.width_at(px(653.), px(1000.), 1.);
+        drag.current = drag.requested(px(653.));
         assert_eq!(drag.changed_width(), Some(415));
-        drag.current = drag.width_at(drag.origin, px(1000.), 1.);
+        drag.current = drag.requested(drag.origin);
         assert_eq!(drag.changed_width(), None);
     }
 

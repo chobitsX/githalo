@@ -514,6 +514,9 @@ pub struct AppPreferences {
     pub recent_repos: Vec<i64>,
     /// Only retained registrations, in visual order. Never persist draft contents here.
     pub open_tabs: Vec<i64>,
+    pub remember_sidebar_width: bool,
+    /// Last manually chosen repository sidebar width in logical pixels.
+    pub sidebar_width: Option<u16>,
     pub branch_pane_width: u16,
     pub branch_pane_height: u16,
     pub reduce_motion: bool,
@@ -610,6 +613,8 @@ impl Default for AppPreferences {
             skipped_update_version: String::new(),
             recent_repos: Vec::new(),
             open_tabs: Vec::new(),
+            remember_sidebar_width: true,
+            sidebar_width: None,
             branch_pane_width: 260,
             branch_pane_height: 302,
             reduce_motion: false,
@@ -784,6 +789,8 @@ impl AppPreferences {
                     prefs.auto_fetch_scope = AutoFetchScope::from_key(value);
                 }
                 "open_tabs" => prefs.open_tabs = parse_id_list(value),
+                "remember_sidebar_width" => prefs.remember_sidebar_width = parse_bool(value),
+                "sidebar_width" => prefs.sidebar_width = parse_pane_width(value),
                 "branch_pane_width" => {
                     prefs.branch_pane_width = value.parse::<u16>().unwrap_or(260).clamp(186, 400)
                 }
@@ -899,6 +906,9 @@ impl AppPreferences {
                 }
             }
         }
+        if !prefs.remember_sidebar_width {
+            prefs.sidebar_width = None;
+        }
         if !has_branches_drawer_key {
             prefs.show_branches_drawer = true;
             prefs.show_branches_panel = false;
@@ -976,7 +986,15 @@ impl AppPreferences {
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
+        content.push_str(&format!(
+            "remember_sidebar_width={}\n",
+            self.remember_sidebar_width
+        ));
         for (key, width) in [
+            (
+                "sidebar_width",
+                self.sidebar_width.filter(|_| self.remember_sidebar_width),
+            ),
             ("commit_details_width", self.commit_details_width),
             ("commit_preview_width", self.commit_preview_width),
             ("commit_files_width", self.commit_files_width),
@@ -1297,6 +1315,8 @@ mod tests {
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
             open_tabs: vec![8, 12],
+            remember_sidebar_width: true,
+            sidebar_width: Some(640),
             branch_pane_width: 262,
             branch_pane_height: 300,
             reduce_motion: true,
@@ -1321,6 +1341,57 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn sidebar_width_memory_defaults_on_without_pinning_an_automatic_width() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        let fresh = AppPreferences::load(&path);
+        assert!(fresh.remember_sidebar_width);
+        assert_eq!(fresh.sidebar_width, None);
+
+        fs::write(&path, "branch_pane_width=242\n").unwrap();
+        let mut legacy = AppPreferences::load(&path);
+        assert!(legacy.remember_sidebar_width);
+        assert_eq!(legacy.sidebar_width, None);
+        assert_eq!(legacy.branch_pane_width, 242);
+        legacy.sidebar_width = Some(630);
+        legacy.save(&path).unwrap();
+        assert_eq!(AppPreferences::load(&path), legacy);
+    }
+
+    #[test]
+    fn sidebar_width_respects_explicit_opt_out_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        fs::write(&path, "sidebar_width=630\nremember_sidebar_width=false\n").unwrap();
+        let mut prefs = AppPreferences::load(&path);
+        assert!(!prefs.remember_sidebar_width);
+        assert_eq!(prefs.sidebar_width, None);
+        prefs.sidebar_width = Some(630);
+        prefs.save(&path).unwrap();
+        assert!(!AppPreferences::load(&path).remember_sidebar_width);
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .any(|s| s.starts_with("sidebar_width="))
+        );
+        prefs.remember_sidebar_width = true;
+        prefs.save(&path).unwrap();
+        assert_eq!(AppPreferences::load(&path).sidebar_width, Some(630));
+        prefs.sidebar_width = None;
+        prefs.save(&path).unwrap();
+        assert_eq!(AppPreferences::load(&path), prefs);
+        for value in ["", "0", "-5", "70000", "auto"] {
+            fs::write(
+                &path,
+                format!("sidebar_width={value}\nremember_sidebar_width=true\n"),
+            )
+            .unwrap();
+            assert_eq!(AppPreferences::load(&path).sidebar_width, None);
         }
     }
 

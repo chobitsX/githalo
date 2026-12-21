@@ -181,6 +181,7 @@ impl SettingsSection {
                 tr!(SETTINGS_LOCATION),
                 tr!(SETTINGS_COMMIT_TIME_FORMAT),
                 tr!(SETTINGS_COMMIT_DETAILS_POSITION),
+                tr!(SETTINGS_REMEMBER_SIDEBAR_WIDTH),
                 tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN),
                 tr!(NAV_NO_MOTION),
             ],

@@ -92,6 +92,7 @@ impl CommitDetailsSplitDrag {
     }
 }
 
+pub(super) const SIDE_BY_SIDE_MIN_WIDTH: f32 = 680.;
 const LOG_SHOW_DATE_MIN_WIDTH: f32 = 440.;
 const LOG_SHOW_AUTHOR_MIN_WIDTH: f32 = 620.;
 const LOG_DATE_COL_REMS: f32 = 7.25;
@@ -132,7 +133,8 @@ impl DesktopView {
         let log_and_details_width = (available - branches_occupied).max(px(280.));
         let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom
             || (show_branch_column && log_and_details_width < px(804. * scale));
-        let compact_history = !details_bottom && log_and_details_width < px(680. * scale);
+        let compact_history =
+            !details_bottom && log_and_details_width < px(SIDE_BY_SIDE_MIN_WIDTH * scale);
         // A requested file preview may temporarily reveal a hidden dock.
         // Do not change the user's saved layout preference.
         let details_visible = (has_commit_file && self.history_details.preview.located)

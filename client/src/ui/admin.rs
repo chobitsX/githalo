@@ -6893,12 +6893,25 @@ impl DesktopView {
                     .child(
                         settings_card()
                             .child(settings_toggle_row(
+                                "settings-remember-sidebar-width",
+                                tr!(SETTINGS_REMEMBER_SIDEBAR_WIDTH),
+                                tr!(SETTINGS_REMEMBER_SIDEBAR_WIDTH_DESC),
+                                None,
+                                self.remember_sidebar_width,
+                                false,
+                                cx.listener(|view, _, _, cx| {
+                                    view.remember_sidebar_width = !view.remember_sidebar_width;
+                                    view.save_preferences();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(settings_toggle_row(
                                 "settings-prioritize-changed-children",
                                 tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN),
                                 tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN_DESC),
                                 None,
                                 self.prioritize_changed_children,
-                                false,
+                                true,
                                 cx.listener(|v, _, _, cx| {
                                     v.prioritize_changed_children = !v.prioritize_changed_children;
                                     v.sidebar_order_changed(cx);
