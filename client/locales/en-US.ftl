@@ -3699,3 +3699,26 @@ log-file-copy-title = File copied
 log-file-moved-edited-short = Moved · M
 log-file-renamed-edited-short = Renamed · M
 log-file-copied-edited-short = Copied · M
+
+## Static document previews
+html-static = Static preview · Scripts and external resources disabled
+html-limit = Preview limited for this document. Switch to Source or open the file with the default app.
+html-empty = No static content to show. Open with the default app to view a dynamic page.
+editor-open-disk = Open saved version
+sheet-loading = Reading spreadsheet…
+sheet-limited = Partial preview · Open the file with the default app to see more.
+sheet-too-large = This workbook exceeds the preview limit.
+sheet-timeout = Preview stopped because the workbook took too long to read.
+sheet-invalid = This workbook may be damaged, encrypted, or in an unsupported format.
+sheet-unavailable = Could not open the workbook. Check the file and try again.
+sheet-none = No visible worksheets in this workbook.
+sheet-empty = This worksheet is empty.
+sheet-copy-limit = Select fewer cells to copy.
+sheet-no-result = No saved result
+sheet-saved = Saved values · Formulas are not recalculated
+sheet-size = { $rows } rows × { $cols } columns
+sheet-help = Drag to select or resize columns. Double-click a divider to reset its width.
+sheet-copy-values = Copy selected values
+sheet-reading = Loading more rows…
+sheet-previous = Previous worksheet
+sheet-next = Next worksheet

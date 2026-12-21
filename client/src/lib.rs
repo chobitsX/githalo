@@ -24,6 +24,8 @@ pub mod rebase_ops;
 pub mod registry;
 pub mod repo_admin;
 pub mod shelf;
+#[cfg(feature = "desktop")]
+pub mod spreadsheet;
 pub mod staging;
 pub mod stash;
 pub mod syntax;

@@ -27,6 +27,9 @@ fn fit_windows_client_area(work: Bounds<Pixels>) -> (Bounds<Pixels>, Size<Pixels
 }
 
 fn main() {
+    if githalo::spreadsheet::run_worker() {
+        return;
+    }
     let prefs = AppPreferences::load(&AppPreferences::default_path());
     i18n::apply_preference(prefs.language);
     theme::apply_preference(prefs.theme);

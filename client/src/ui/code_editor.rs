@@ -466,6 +466,10 @@ impl CodeEditor {
         !self.read_only && self.dirty
     }
 
+    pub(super) fn text_version(&self) -> u64 {
+        self.text_version
+    }
+
     pub(super) fn text(&self) -> &str {
         &self.text
     }

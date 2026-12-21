@@ -55,6 +55,8 @@ pub enum ProjectFileContent {
     /// Decoded on demand by the desktop image viewer, never by the text editor.
     #[cfg(feature = "desktop")]
     Image,
+    #[cfg(feature = "desktop")]
+    Spreadsheet,
     Text {
         content: String,
         total_bytes: u64,

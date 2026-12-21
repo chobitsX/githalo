@@ -30,6 +30,10 @@ use super::overlay::{
 };
 use super::{Confirm, DesktopView, TextField, text_field};
 
+pub(super) fn has_rich_preview(path: &Path) -> bool {
+    markdown::is_markdown_path(path) || markdown::html::supported(path)
+}
+
 struct MarkdownLayout {
     mode: MarkdownViewMode,
     editor_width: Pixels,
@@ -86,6 +90,7 @@ pub(super) struct FileViewerUi {
     pub(super) force_reload_paths: HashSet<PathBuf>,
     pub(super) markdown_editor_width: Option<Pixels>,
     pub(super) markdown_split_drag: Option<(Pixels, Pixels)>,
+    workbook: std::cell::RefCell<Option<Entity<super::spreadsheet::Workbook>>>,
     editors: BTreeMap<PathBuf, Entity<CodeEditor>>,
     markdown_previews: BTreeMap<PathBuf, Entity<MarkdownPreview>>,
     pending_markdown_anchors: BTreeMap<PathBuf, String>,
@@ -153,6 +158,7 @@ impl FileViewerUi {
             force_reload_paths: HashSet::new(),
             markdown_editor_width: None,
             markdown_split_drag: None,
+            workbook: Default::default(),
             editors: BTreeMap::new(),
             markdown_previews: BTreeMap::new(),
             pending_markdown_anchors: BTreeMap::new(),
@@ -384,6 +390,7 @@ impl DesktopView {
             self.file_viewer_ui.pending_inline_blame.clear();
             self.file_viewer_ui.force_reload_paths.clear();
             self.file_viewer_ui.markdown_split_drag = None;
+            self.file_viewer_ui.workbook.get_mut().take();
             self.file_viewer_ui.editors.clear();
             self.file_viewer_ui.markdown_previews.clear();
             self.file_viewer_ui.pending_markdown_anchors.clear();
@@ -410,6 +417,12 @@ impl DesktopView {
             self.file_viewer_ui.redirect_open(&from, &to);
         }
         self.sync_file_search(cx);
+        let workbook = self.file_viewer_ui.workbook.get_mut();
+        if workbook.as_ref().is_some_and(|entity| {
+            Some(&entity.read(cx).path) != self.workspace.active_project_file.as_ref()
+        }) {
+            workbook.take();
+        }
 
         let open_paths: HashSet<&PathBuf> = self
             .workspace
@@ -433,7 +446,7 @@ impl DesktopView {
                 let gutter = open.gutter_diff.clone();
                 let blame = open.inline_blame.clone();
                 let blame_loading = open.inline_blame_loading;
-                let mut text_synced = false;
+
                 editor.update(cx, |ed, cx| {
                     ed.set_gutter_diff(gutter, cx);
                     ed.set_inline_blame(blame, blame_loading, cx);
@@ -444,7 +457,6 @@ impl DesktopView {
                     {
                         if force || !ed.is_dirty() || open.from_save {
                             ed.set_read_only(*truncated, cx);
-                            text_synced = true;
                         }
                         ed.sync_saved_revision(
                             content,
@@ -456,16 +468,6 @@ impl DesktopView {
                         );
                     }
                 });
-                if text_synced
-                    && let Some(preview) = self
-                        .file_viewer_ui
-                        .markdown_previews
-                        .get(&open.path)
-                        .cloned()
-                {
-                    let latest = editor.read(cx).text().to_owned();
-                    preview.update(cx, |p, cx| p.update_source(latest, 0, cx));
-                }
             }
         }
     }
@@ -542,18 +544,6 @@ impl DesktopView {
                         // reload. New typing while the read is pending wins.
                         view.file_viewer_ui.force_reload_paths.remove(&event_path);
                         view.retain_active_tab();
-                        if markdown::is_markdown_path(&event_path)
-                            && view.markdown_view_mode != MarkdownViewMode::Source
-                            && let Some(preview) = view
-                                .file_viewer_ui
-                                .markdown_previews
-                                .get(&event_path)
-                                .cloned()
-                            && let Some(ed) = view.file_viewer_ui.editors.get(&event_path).cloned()
-                        {
-                            let latest = ed.read(cx).text().to_owned();
-                            preview.update(cx, |p, cx| p.update_source(latest, 80, cx));
-                        }
                         cx.notify();
                     }
                     EditorEvent::CursorMoved => {
@@ -628,16 +618,14 @@ impl DesktopView {
             && let Some(editor) = self.file_viewer_ui.editors.get(&path)
         {
             self.file_viewer_ui.pending_focus_path = None;
-            if !markdown::is_markdown_path(&path)
-                || self.markdown_view_mode != MarkdownViewMode::Preview
-            {
+            if !has_rich_preview(&path) || self.document_mode(&path) != MarkdownViewMode::Preview {
                 editor.focus_handle(cx).focus(window, cx);
             }
         }
 
-        if self.markdown_view_mode != MarkdownViewMode::Source
-            && let Some(active_path) = self.workspace.active_project_file.clone()
-            && markdown::is_markdown_path(&active_path)
+        if let Some(active_path) = self.workspace.active_project_file.clone()
+            && has_rich_preview(&active_path)
+            && self.document_mode(&active_path) != MarkdownViewMode::Source
             && self.file_viewer_ui.editors.contains_key(&active_path)
         {
             self.ensure_markdown_preview_for_path(&active_path, window, cx);
@@ -650,7 +638,7 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !markdown::is_markdown_path(path) {
+        if !has_rich_preview(path) {
             return;
         }
         let Some(ed) = self.file_viewer_ui.editors.get(path).cloned() else {
@@ -659,20 +647,20 @@ impl DesktopView {
         let pending_anchor = self.file_viewer_ui.pending_markdown_anchors.remove(path);
 
         let layout = markdown_layout(
-            self.markdown_view_mode,
+            self.document_mode(path),
             self.main_content_width(window.viewport_size().width),
             self.file_viewer_ui.markdown_editor_width,
             self.ui_scale as f32 / 100.,
         );
+        if layout.mode == MarkdownViewMode::Source {
+            return;
+        }
         let toc_visible = self.markdown_show_toc && layout.toc_fits;
         if let Some(existing) = self.file_viewer_ui.markdown_previews.get(path).cloned() {
-            let latest = (!existing.read(cx).matches_source(ed.read(cx).text()))
-                .then(|| ed.read(cx).text().to_owned());
+            let version = ed.read(cx).text_version();
             existing.update(cx, |p, cx| {
                 p.set_toc_visible(toc_visible, cx);
-                if let Some(latest) = latest {
-                    p.update_source(latest, 0, cx);
-                }
+                p.sync_version(version, cx);
                 if let Some(anchor) = pending_anchor {
                     p.set_pending_anchor(Some(anchor), cx);
                 }
@@ -680,13 +668,12 @@ impl DesktopView {
             return;
         }
 
-        let initial_text = ed.read(cx).text().to_owned();
         let worktree_root = self.active_worktree().map(|t| t.root.clone());
         let preview = cx.new(|cx| {
             let mut p = MarkdownPreview::new(
                 path.to_path_buf(),
                 worktree_root,
-                initial_text,
+                ed.clone(),
                 toc_visible,
                 cx,
             );
@@ -824,7 +811,7 @@ impl DesktopView {
             self.show_shelf_patch(false, cx);
         }
         self.file_viewer_ui.selected_tree_path = Some(path.clone());
-        if githalo::image_diff::supported(&path) {
+        if githalo::image_diff::supported(&path) || githalo::spreadsheet::supported(&path) {
             self.file_viewer_ui.pending_focus_path = None;
             self.focus.focus(window, cx);
         } else if focus_editor {
@@ -1088,16 +1075,19 @@ impl DesktopView {
         let path = open.path.clone();
         let lang_label = syntax::language_label(&path);
         let editor = self.file_viewer_ui.editors.get(&path).cloned();
-        let is_markdown = markdown::is_markdown_path(&path);
+        let rich_preview = has_rich_preview(&path);
+        let workbook = matches!(open.content, Some(ProjectFileContent::Spreadsheet));
+        let scaled_width = available / (self.ui_scale as f32 / 100.);
+        let html = markdown::html::supported(&path);
         let layout = markdown_layout(
-            self.markdown_view_mode,
+            self.document_mode(&path),
             available,
             self.file_viewer_ui.markdown_editor_width,
             self.ui_scale as f32 / 100.,
         );
         let md_mode = layout.mode;
-        let show_editor = !is_markdown || md_mode != MarkdownViewMode::Preview;
-        let show_preview = is_markdown && md_mode != MarkdownViewMode::Source;
+        let show_editor = !rich_preview || md_mode != MarkdownViewMode::Preview;
+        let show_preview = rich_preview && md_mode != MarkdownViewMode::Source;
         let preview = show_preview
             .then(|| self.file_viewer_ui.markdown_previews.get(&path).cloned())
             .flatten();
@@ -1190,6 +1180,25 @@ impl DesktopView {
                 };
                 bar.child(pill(status.badge(), bg, border, fg))
             })
+            .when(workbook && scaled_width > px(460.), |bar| {
+                bar.child(pill(
+                    tr!(CROSS_READ_ONLY),
+                    theme().card,
+                    theme().border,
+                    theme().subtle,
+                ))
+            })
+            .when(
+                html && show_preview && scaled_width > px(630.) && !is_dirty,
+                |bar| {
+                    bar.child(pill(
+                        tr!(HTML_STATIC),
+                        theme().card,
+                        theme().border,
+                        theme().subtle,
+                    ))
+                },
+            )
             .when(is_read_only, |bar| {
                 bar.child(pill(
                     tr!(EDITOR_READ_ONLY_LARGE),
@@ -1230,16 +1239,24 @@ impl DesktopView {
         } else {
             (None, None)
         };
-        let header = div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .flex_shrink_0()
-            .h(gpui::rems(2.25))
-            .px(gpui::rems(1.))
-            .border_b_1()
-            .border_color(rgb(theme().border))
-            .when(is_markdown && editor.is_some(), |bar| {
+        let (page_heading, header) = if workbook {
+            (None, page_heading)
+        } else {
+            (
+                Some(page_heading),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .flex_shrink_0()
+                    .h(gpui::rems(2.25))
+                    .px(gpui::rems(1.))
+                    .border_b_1()
+                    .border_color(rgb(theme().border)),
+            )
+        };
+        let header = header
+            .when(rich_preview && editor.is_some(), |bar| {
                 let modes = [
                     (MarkdownViewMode::Source, tr!(EDITOR_SOURCE)),
                     (MarkdownViewMode::Split, tr!(EDITOR_SPLIT)),
@@ -1324,25 +1341,36 @@ impl DesktopView {
                     )
                 })
             })
-            .child(image_tools.unwrap_or_else(|| div().flex_1()))
-            .when(image_body.is_some(), |bar| {
-                bar.when_some(abs_open.clone(), |bar, full| {
-                    bar.child(
-                        icon_button(
-                            "image-open-default",
-                            Icon::Eye,
-                            tr!(EDITOR_OPEN_DEFAULT_APP),
-                        )
-                        .size(px(24.))
-                        .on_click(cx.listener(move |view, _, _, cx| {
+            .when(!workbook, |bar| {
+                bar.child(image_tools.unwrap_or_else(|| div().flex_1()))
+            })
+            .when(
+                !matches!(open.content, Some(ProjectFileContent::Directory)),
+                |bar| {
+                    bar.when_some(abs_open.clone(), |bar, full| {
+                        let label = if is_dirty {
+                            tr!(EDITOR_OPEN_DISK)
+                        } else {
+                            tr!(EDITOR_OPEN_DEFAULT_APP)
+                        };
+                        let button = if scaled_width > px(if rich_preview { 460. } else { 440. })
+                            && image_body.is_none()
+                        {
+                            text_button("file-open-default", label, false)
+                                .h(px(23.))
+                                .text_size(px(11.5))
+                        } else {
+                            icon_button("file-open-default", Icon::Eye, label).size(px(24.))
+                        };
+                        bar.child(button.on_click(cx.listener(move |view, _, _, cx| {
                             if let Err(err) = open_with_default_app(&full, cx) {
                                 view.notice = Some(err);
                                 cx.notify();
                             }
-                        })),
-                    )
-                })
-            })
+                        })))
+                    })
+                },
+            )
             .when(editor.is_some() && show_editor, |bar| {
                 bar.child(
                     icon_button(
@@ -1710,10 +1738,38 @@ impl DesktopView {
             && !is_dirty
         {
             empty(err.clone()).into_any_element()
+        } else if matches!(open.content, Some(ProjectFileContent::Spreadsheet))
+            && let Some(target) = &target
+        {
+            let scale = self.ui_scale as f32 / 100.;
+            let mut current = self.file_viewer_ui.workbook.borrow_mut();
+            if let Some(entity) = current.as_ref().filter(|e| e.read(cx).path == path) {
+                if entity.read(cx).revision != open.revision || entity.read(cx).scale != scale {
+                    entity.update(cx, |v, cx| {
+                        v.scale = scale;
+                        if v.revision != open.revision {
+                            v.refresh(open.revision, cx);
+                        }
+                    });
+                }
+                entity.clone().into_any_element()
+            } else {
+                let entity = cx.new(|cx| {
+                    super::spreadsheet::Workbook::new(
+                        target.root.clone(),
+                        path.clone(),
+                        open.revision,
+                        scale,
+                        cx,
+                    )
+                });
+                *current = Some(entity.clone());
+                entity.into_any_element()
+            }
         } else if let Some(image) = image_body {
             image
         } else if let Some(editor) = editor.clone() {
-            if is_markdown && md_mode == MarkdownViewMode::Preview {
+            if rich_preview && md_mode == MarkdownViewMode::Preview {
                 if let Some(preview_entity) = preview {
                     div()
                         .flex_1()
@@ -1724,9 +1780,9 @@ impl DesktopView {
                         .child(preview_entity)
                         .into_any_element()
                 } else {
-                    empty(tr!(EDITOR_INITIALIZING_MARKDOWN_PREVIEW_ACTION)).into_any_element()
+                    empty(tr!(COMMON_LOADING_ACTION)).into_any_element()
                 }
-            } else if is_markdown && md_mode == MarkdownViewMode::Split {
+            } else if rich_preview && md_mode == MarkdownViewMode::Split {
                 let left_pane = div()
                     .min_h_0()
                     .w(layout.editor_width)
@@ -1788,7 +1844,7 @@ impl DesktopView {
                         .min_w(px(220.))
                         .flex()
                         .flex_col()
-                        .child(empty(tr!(EDITOR_INITIALIZING_MARKDOWN_PREVIEW_ACTION)))
+                        .child(empty(tr!(COMMON_LOADING_ACTION)))
                         .into_any_element()
                 };
 
@@ -2030,7 +2086,7 @@ impl DesktopView {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .child(page_heading)
+            .children(page_heading)
             .child(header)
             .children(find_bar)
             .children(goto_bar)

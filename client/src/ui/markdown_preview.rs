@@ -34,7 +34,8 @@ pub(super) enum MarkdownPreviewEvent {
 pub(super) struct MarkdownPreview {
     path: PathBuf,
     worktree_root: Option<PathBuf>,
-    source_text: String,
+    editor: WeakEntity<super::code_editor::CodeEditor>,
+    version: u64,
     doc: Arc<MarkdownDocument>,
     has_loaded_once: bool,
     parsing: bool,
@@ -56,7 +57,7 @@ impl MarkdownPreview {
     pub(super) fn new(
         path: PathBuf,
         worktree_root: Option<PathBuf>,
-        initial_text: String,
+        editor: gpui::Entity<super::code_editor::CodeEditor>,
         toc_visible: bool,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -72,7 +73,8 @@ impl MarkdownPreview {
         let mut this = Self {
             path,
             worktree_root,
-            source_text: initial_text,
+            version: editor.read(cx).text_version(),
+            editor: editor.downgrade(),
             doc: Arc::new(MarkdownDocument::default()),
             has_loaded_once: false,
             parsing: true,
@@ -89,10 +91,6 @@ impl MarkdownPreview {
         };
         this.schedule_parse(0, cx);
         this
-    }
-
-    pub(super) fn matches_source(&self, source: &str) -> bool {
-        self.source_text == source
     }
 
     pub(super) fn toc_count(&self) -> usize {
@@ -139,17 +137,20 @@ impl MarkdownPreview {
         cx.notify();
     }
 
-    pub(super) fn update_source(
-        &mut self,
-        new_text: String,
-        debounce_ms: u64,
-        cx: &mut Context<Self>,
-    ) {
-        if self.source_text == new_text {
-            return;
+    // Compare generations in the hot path. Copy only the bounded prefix once,
+    // after rapid edits settle, and leave the last rendered document visible.
+    pub(super) fn sync_version(&mut self, version: u64, cx: &mut Context<Self>) {
+        if self.version != version {
+            self.version = version;
+            self.schedule_parse(
+                if markdown::html::supported(&self.path) {
+                    180
+                } else {
+                    80
+                },
+                cx,
+            );
         }
-        self.source_text = new_text;
-        self.schedule_parse(debounce_ms, cx);
     }
 
     pub(super) fn rehighlight(&mut self, cx: &mut Context<Self>) {
@@ -173,16 +174,38 @@ impl MarkdownPreview {
                 executor.timer(Duration::from_millis(debounce_ms)).await;
             }
             let payload = entity
-                .read_with(cx, |this, _| {
-                    (this.generation == expected_gen).then(|| this.source_text.clone())
+                .read_with(cx, |this, cx| {
+                    if this.generation != expected_gen {
+                        return None;
+                    }
+                    let editor = this.editor.upgrade()?;
+                    let source = editor.read(cx).text();
+                    let max = source.floor_char_boundary(markdown::MAX_MARKDOWN_BYTES + 4);
+                    Some((
+                        source[..max].to_owned(),
+                        source.len(),
+                        markdown::html::supported(&this.path),
+                    ))
                 })
                 .ok()
                 .flatten();
-            let Some(text) = payload else {
+            let Some((text, original_len, html)) = payload else {
                 return;
             };
             let parsed = executor
-                .spawn(async move { markdown::parse_markdown(&text, light) })
+                .spawn(async move {
+                    let mut doc = if html {
+                        markdown::html::parse(&text, light)
+                    } else {
+                        markdown::parse_markdown(&text, light)
+                    };
+                    if let Some(MarkdownBlock::TruncatedNotice { original_bytes }) =
+                        doc.blocks.last_mut()
+                    {
+                        *original_bytes = original_len;
+                    }
+                    doc
+                })
                 .await;
             let _ = entity.update(cx, |this, cx| {
                 if this.generation != expected_gen {
@@ -702,10 +725,14 @@ fn render_block(
             .py(px(10.))
             .text_size(rems(0.84))
             .text_color(rgb(t.warning))
-            .child(tr_format!(
-                MarkdownPreviewDocumentLargeKibPreviewCapped512Kib,
-                size = format_args!("{:.1}", *original_bytes as f64 / 1024.0)
-            ))
+            .child(if markdown::html::supported(&rctx.path) {
+                tr!(HTML_LIMIT).to_string()
+            } else {
+                tr_format!(
+                    MarkdownPreviewDocumentLargeKibPreviewCapped512Kib,
+                    size = format_args!("{:.1}", *original_bytes as f64 / 1024.0)
+                )
+            })
             .into_any_element(),
     };
 
@@ -1295,9 +1322,14 @@ impl Render for MarkdownPreview {
         let show_toc = self.toc_visible && !doc.toc.is_empty();
 
         let body: AnyElement = if !self.has_loaded_once && self.parsing {
-            empty(tr!(MARKDOWN_PREVIEW_RENDERING_MARKDOWN_PREVIEW_ACTION)).into_any_element()
+            empty(tr!(COMMON_LOADING_ACTION)).into_any_element()
         } else if block_count == 0 {
-            empty(tr!(MARKDOWN_PREVIEW_EMPTY_MARKDOWN_DOCUMENT)).into_any_element()
+            empty(if markdown::html::supported(&self.path) {
+                tr!(HTML_EMPTY)
+            } else {
+                tr!(MARKDOWN_PREVIEW_EMPTY_MARKDOWN_DOCUMENT)
+            })
+            .into_any_element()
         } else {
             let list_state = self.list_state.clone();
             let list_doc = doc.clone();

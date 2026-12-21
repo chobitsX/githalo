@@ -49,6 +49,7 @@ mod repository_note;
 mod scrollbar;
 mod shelf;
 mod sidebar;
+mod spreadsheet;
 mod stash;
 mod tag_locations;
 mod text_field;
@@ -458,6 +459,7 @@ pub struct DesktopView {
     pub(super) commit_no_verify: bool,
     pub(super) commit_show_conventional: bool,
     pub(super) markdown_view_mode: MarkdownViewMode,
+    html_view_mode: MarkdownViewMode,
     pub(super) markdown_show_toc: bool,
     pub(super) commit_diff_expanded: bool,
     pub(super) commit_diff_block_idx: usize,
@@ -878,6 +880,7 @@ impl DesktopView {
             commit_no_verify: prefs.commit_no_verify,
             commit_show_conventional: prefs.commit_show_conventional,
             markdown_view_mode: prefs.markdown_view_mode,
+            html_view_mode: prefs.html_view_mode,
             markdown_show_toc: prefs.markdown_show_toc,
             commit_diff_expanded: false,
             commit_diff_block_idx: 0,
@@ -1042,6 +1045,7 @@ impl DesktopView {
             commit_show_conventional: self.commit_show_conventional,
             show_changes_to_parents: self.workspace.show_changes_to_parents,
             markdown_view_mode: self.markdown_view_mode,
+            html_view_mode: self.html_view_mode,
             markdown_show_toc: self.markdown_show_toc,
             auto_check_updates: self.auto_check_updates,
             auto_fetch_interval: self.auto_fetch_interval,
@@ -1462,16 +1466,34 @@ impl DesktopView {
         }
     }
 
+    fn document_mode(&self, path: &std::path::Path) -> MarkdownViewMode {
+        if githalo::markdown::html::supported(path) {
+            self.html_view_mode
+        } else {
+            self.markdown_view_mode
+        }
+    }
+
     pub(super) fn set_markdown_view_mode(
         &mut self,
         mode: MarkdownViewMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.markdown_view_mode == mode {
+        let current = if self
+            .workspace
+            .active_project_file
+            .as_deref()
+            .is_some_and(githalo::markdown::html::supported)
+        {
+            &mut self.html_view_mode
+        } else {
+            &mut self.markdown_view_mode
+        };
+        if *current == mode {
             return;
         }
-        self.markdown_view_mode = mode;
+        *current = mode;
         if mode != MarkdownViewMode::Source
             && let Some(active_path) = self.workspace.active_project_file.clone()
         {
@@ -1488,15 +1510,13 @@ impl DesktopView {
     }
 
     pub(super) fn toggle_markdown_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_active_md = self
-            .workspace
-            .active_project_file
-            .as_deref()
-            .is_some_and(githalo::markdown::is_markdown_path);
-        if !is_active_md {
+        let Some(path) = self.workspace.active_project_file.as_deref() else {
+            return;
+        };
+        if !file_viewer::has_rich_preview(path) {
             return;
         }
-        let next = match self.markdown_view_mode {
+        let next = match self.document_mode(path) {
             MarkdownViewMode::Split => MarkdownViewMode::Preview,
             MarkdownViewMode::Preview | MarkdownViewMode::Source => MarkdownViewMode::Split,
         };

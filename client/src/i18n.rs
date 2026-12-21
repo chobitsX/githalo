@@ -503,6 +503,7 @@ pub struct AppPreferences {
     pub show_changes_to_parents: bool,
     /// Markdown 文件打开时的默认显示模式（默认分屏并记忆上次选择）。
     pub markdown_view_mode: MarkdownViewMode,
+    pub html_view_mode: MarkdownViewMode,
     /// Markdown 预览右侧目录大纲（TOC）展开状态。
     pub markdown_show_toc: bool,
     /// 启动后在后台静默检查 GitHub 新版本（默认开启）。
@@ -612,6 +613,7 @@ impl Default for AppPreferences {
             commit_show_conventional: false,
             show_changes_to_parents: false,
             markdown_view_mode: MarkdownViewMode::Split,
+            html_view_mode: MarkdownViewMode::Source,
             markdown_show_toc: true,
             auto_check_updates: true,
             auto_fetch_interval: AutoFetchInterval::Minutes10,
@@ -785,6 +787,12 @@ impl AppPreferences {
                 "commit_no_verify" => prefs.commit_no_verify = parse_bool(value),
                 "commit_show_conventional" => prefs.commit_show_conventional = parse_bool(value),
                 "show_changes_to_parents" => prefs.show_changes_to_parents = parse_bool(value),
+                "html_view_mode" => {
+                    prefs.html_view_mode = match value {
+                        "split" | "preview" => MarkdownViewMode::from_key(value),
+                        _ => MarkdownViewMode::Source,
+                    }
+                }
                 "markdown_view_mode" => {
                     prefs.markdown_view_mode = MarkdownViewMode::from_key(value);
                 }
@@ -996,8 +1004,10 @@ impl AppPreferences {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
         content.push_str(&format!(
-            "auto_fetch_background={}\nremember_sidebar_width={}\n",
-            self.auto_fetch_background, self.remember_sidebar_width
+            "html_view_mode={}\nauto_fetch_background={}\nremember_sidebar_width={}\n",
+            self.html_view_mode.as_key(),
+            self.auto_fetch_background,
+            self.remember_sidebar_width
         ));
         for (key, width) in [
             (
@@ -1316,6 +1326,7 @@ mod tests {
             commit_show_conventional: true,
             show_changes_to_parents: true,
             markdown_view_mode: MarkdownViewMode::Preview,
+            html_view_mode: MarkdownViewMode::Split,
             markdown_show_toc: false,
             auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes20,
@@ -1458,6 +1469,10 @@ mod tests {
     #[test]
     fn markdown_view_mode_parses_and_defaults_to_split() {
         assert_eq!(MarkdownViewMode::default(), MarkdownViewMode::Split);
+        assert_eq!(
+            AppPreferences::default().html_view_mode,
+            MarkdownViewMode::Source
+        );
         assert_eq!(
             MarkdownViewMode::from_key("source"),
             MarkdownViewMode::Source

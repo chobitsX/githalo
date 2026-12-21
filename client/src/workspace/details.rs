@@ -1160,13 +1160,17 @@ impl Workspace {
     fn queue_project_file(&mut self, root: PathBuf, path: PathBuf, foreground: bool) {
         let request = self.next_id();
         self.project_gutter_requests.remove(&path);
-        // The visible image view owns its bounded read. Avoid reading a text
-        // prefix and scheduling line markers for each open image on refresh.
+        // Only visible binary previews own a bounded read. Skip the text
+        // prefix, gutter diff and editor when refreshing open binary tabs.
         #[cfg(feature = "desktop")]
-        if crate::image_diff::supported(&path) {
+        if crate::image_diff::supported(&path) || crate::spreadsheet::supported(&path) {
             self.project_file_requests.remove(&path);
             if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
-                entry.content = Some(ProjectFileContent::Image);
+                entry.content = Some(if crate::spreadsheet::supported(&path) {
+                    ProjectFileContent::Spreadsheet
+                } else {
+                    ProjectFileContent::Image
+                });
                 entry.loading = false;
                 entry.error = None;
                 // A reopen must not alias an older cache entry for the same path.

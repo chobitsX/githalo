@@ -3495,3 +3495,26 @@ log-file-copy-title = 文件已复制
 log-file-moved-edited-short = 移动并修改
 log-file-renamed-edited-short = 重命名并修改
 log-file-copied-edited-short = 复制并修改
+
+## 静态文档预览
+html-static = 静态预览 · 已停用脚本和外部资源
+html-limit = 此文档仅显示部分预览。请切换至源码或用默认应用打开。
+html-empty = 没有可显示的静态内容。动态页面可用默认应用打开。
+editor-open-disk = 打开已保存的版本
+sheet-loading = 正在读取工作簿…
+sheet-limited = 仅显示部分内容 · 用默认应用打开可查看完整表格
+sheet-too-large = 工作簿超出预览限制，请用默认应用打开。
+sheet-timeout = 读取时间过长，已停止预览。请用默认应用打开。
+sheet-invalid = 工作簿可能已损坏、已加密，或格式不受支持。
+sheet-unavailable = 无法打开工作簿，请检查文件后重试。
+sheet-none = 此工作簿没有可见的工作表。
+sheet-empty = 此工作表为空。
+sheet-copy-limit = 选区过大，请缩小范围后复制。
+sheet-no-result = 未保存计算结果
+sheet-saved = 显示文件保存的值 · 不重新计算公式
+sheet-size = { $rows } 行 × { $cols } 列
+sheet-help = 拖动选择单元格或调整列宽，双击列分隔线还原宽度。
+sheet-copy-values = 复制选区的值
+sheet-reading = 正在加载更多行…
+sheet-previous = 上一个工作表
+sheet-next = 下一个工作表
