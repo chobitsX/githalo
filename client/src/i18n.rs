@@ -333,6 +333,7 @@ pub enum AutoFetchScope {
     #[default]
     ActiveRepo,
     ActiveAndVisibleTopLevel,
+    ActiveAndAllTopLevel,
 }
 
 impl AutoFetchScope {
@@ -340,12 +341,14 @@ impl AutoFetchScope {
         match self {
             Self::ActiveRepo => "active",
             Self::ActiveAndVisibleTopLevel => "visible_top",
+            Self::ActiveAndAllTopLevel => "all_top",
         }
     }
 
     pub fn from_key(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "visible_top" | "visible" => Self::ActiveAndVisibleTopLevel,
+            "all_top" => Self::ActiveAndAllTopLevel,
             _ => Self::ActiveRepo,
         }
     }
@@ -356,6 +359,7 @@ impl AutoFetchScope {
             Self::ActiveAndVisibleTopLevel => {
                 tr!(PREFERENCE_ACTIVE_EXPANDED_TOP_LEVEL_REPOSITORIES)
             }
+            Self::ActiveAndAllTopLevel => tr!(PREFERENCE_ACTIVE_ALL_TOP_LEVEL_REPOSITORIES),
         }
     }
 
@@ -365,6 +369,7 @@ impl AutoFetchScope {
             Self::ActiveAndVisibleTopLevel => {
                 tr!(PREFERENCE_FULL_FETCH_SELECTED_REPOSITORY_PLUS_LOW_CONCURRENCY)
             }
+            Self::ActiveAndAllTopLevel => tr!(PREFERENCE_FETCH_ALL_TOP_LEVEL),
         }
     }
 }
@@ -506,6 +511,8 @@ pub struct AppPreferences {
     pub auto_fetch_interval: AutoFetchInterval,
     /// 后台静默自动获取远端更新的范围（默认仅当前选中仓库）。
     pub auto_fetch_scope: AutoFetchScope,
+    /// Allow scheduled checks while the window is inactive. Off still wins.
+    pub auto_fetch_background: bool,
     /// 上次自动检查更新的 Unix 秒时间戳（用于 1 小时冷却节流）。
     pub last_update_check_epoch: u64,
     /// 用户主动选择「跳过此版本」的版本号（如 `0.8.1`）。
@@ -609,6 +616,7 @@ impl Default for AppPreferences {
             auto_check_updates: true,
             auto_fetch_interval: AutoFetchInterval::Minutes10,
             auto_fetch_scope: AutoFetchScope::ActiveRepo,
+            auto_fetch_background: true,
             last_update_check_epoch: 0,
             skipped_update_version: String::new(),
             recent_repos: Vec::new(),
@@ -788,6 +796,7 @@ impl AppPreferences {
                 "auto_fetch_scope" => {
                     prefs.auto_fetch_scope = AutoFetchScope::from_key(value);
                 }
+                "auto_fetch_background" => prefs.auto_fetch_background = parse_bool(value),
                 "open_tabs" => prefs.open_tabs = parse_id_list(value),
                 "remember_sidebar_width" => prefs.remember_sidebar_width = parse_bool(value),
                 "sidebar_width" => prefs.sidebar_width = parse_pane_width(value),
@@ -987,8 +996,8 @@ impl AppPreferences {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
         content.push_str(&format!(
-            "remember_sidebar_width={}\n",
-            self.remember_sidebar_width
+            "auto_fetch_background={}\nremember_sidebar_width={}\n",
+            self.auto_fetch_background, self.remember_sidebar_width
         ));
         for (key, width) in [
             (
@@ -1311,6 +1320,7 @@ mod tests {
             auto_check_updates: false,
             auto_fetch_interval: AutoFetchInterval::Minutes20,
             auto_fetch_scope: AutoFetchScope::ActiveAndVisibleTopLevel,
+            auto_fetch_background: false,
             last_update_check_epoch: 1_795_740_000,
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
@@ -1460,6 +1470,36 @@ mod tests {
         assert_eq!(
             MarkdownViewMode::from_key("unknown"),
             MarkdownViewMode::Split
+        );
+    }
+
+    #[test]
+    fn background_fetch_defaults_on_but_never_enables_a_disabled_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        let fresh = AppPreferences::load(&path);
+        assert!(fresh.auto_fetch_background);
+        assert_eq!(fresh.auto_fetch_scope, AutoFetchScope::ActiveRepo);
+        assert_eq!(fresh.auto_fetch_interval, AutoFetchInterval::Minutes10);
+        fs::write(
+            &path,
+            "auto_fetch_interval=off\nauto_fetch_scope=visible_top\n",
+        )
+        .unwrap();
+        let mut prefs = AppPreferences::load(&path);
+        assert_eq!(prefs.auto_fetch_interval, AutoFetchInterval::Off);
+        assert!(prefs.auto_fetch_background);
+        assert_eq!(
+            prefs.auto_fetch_scope,
+            AutoFetchScope::ActiveAndVisibleTopLevel
+        );
+        prefs.auto_fetch_scope = AutoFetchScope::ActiveAndAllTopLevel;
+        prefs.auto_fetch_background = false;
+        prefs.save(&path).unwrap();
+        assert_eq!(AppPreferences::load(&path), prefs);
+        assert_eq!(
+            AutoFetchScope::from_key("all_top"),
+            AutoFetchScope::ActiveAndAllTopLevel
         );
     }
 

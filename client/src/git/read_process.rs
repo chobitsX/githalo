@@ -27,6 +27,20 @@ impl ReadProcess {
         })
     }
 
+    /// Give Git a chance to clean up lock files before forcing a hung
+    /// automatic fetch (including children of remote helpers) to exit.
+    pub(super) fn terminate(self) {
+        #[cfg(unix)]
+        {
+            // SAFETY: spawn created an isolated process group for this job.
+            unsafe {
+                libc::kill(-(self.child.id() as libc::pid_t), libc::SIGTERM);
+            }
+            thread::sleep(Duration::from_millis(75));
+        }
+        self.stop();
+    }
+
     pub(crate) fn stop(self) {
         let mut child = self.child;
         #[cfg(unix)]

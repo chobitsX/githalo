@@ -1,5 +1,6 @@
 //! Git commands scoped to a registered worktree.
 
+pub(crate) mod auto_fetch;
 pub(crate) mod read_process;
 
 use crate::tr;
@@ -892,6 +893,7 @@ fn remote_git_command(path: &Path, remote: &OsStr) -> Result<Command, String> {
 
 fn base_git_command(path: &Path) -> Command {
     let mut command = crate::git_env::command_for_path(Some(path));
+    auto_fetch::configure(&mut command);
     #[cfg(windows)]
     if !crate::wsl::is_wsl_path(path) {
         command.args(["-c", "core.longpaths=true"]);
@@ -1579,8 +1581,8 @@ pub(crate) fn is_oid(bytes: &[u8]) -> bool {
 }
 
 pub(crate) fn run(command: &mut Command) -> Result<Output, String> {
-    let mut output = command
-        .git_output()
+    let mut output = auto_fetch::output(command)
+        .unwrap_or_else(|| command.git_output())
         .map_err(|err| tr_format!(GitFailedRunGit, err))?;
     if crate::wsl::is_wsl_command(command) {
         crate::wsl::normalize_failure_output(&mut output);

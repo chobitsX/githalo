@@ -3156,7 +3156,11 @@ impl DesktopView {
             .on_hover(
                 window.listener_for(entity, move |view, hovered: &bool, _, cx| {
                     let hint = hovered
-                        .then(|| view.workspace.repo(id).map(repo_hover_summary))
+                        .then(|| {
+                            view.workspace.repo(id).map(|row| {
+                                repo_hover_summary(row, view.workspace.auto_fetch_failed(id))
+                            })
+                        })
                         .flatten();
                     view.set_hovered_hint(hint, cx);
                 }),
@@ -4237,7 +4241,7 @@ fn sidebar_row_shapes_match(old: &[SidebarRow], new: &[SidebarRow]) -> bool {
             .all(|(a, b)| sidebar_row_same_slot(a, b))
 }
 
-fn repo_hover_summary(repo: &RepoRow) -> String {
+fn repo_hover_summary(repo: &RepoRow, fetch_failed: bool) -> String {
     let branch = if repo.branch.is_empty() {
         "—"
     } else {
@@ -4261,6 +4265,15 @@ fn repo_hover_summary(repo: &RepoRow) -> String {
         && (counts.behind > 0 || counts.ahead > 0)
     {
         parts.push(format!("↓{} ↑{}", counts.behind, counts.ahead));
+    }
+    if fetch_failed {
+        parts.push(tr!(SIDEBAR_AUTO_FETCH_FAILED).to_owned());
+    }
+    if let Some(at) = repo.last_fetch {
+        parts.push(tr_format!(
+            SidebarAutoFetchLast,
+            time = format_fetch_time(at)
+        ));
     }
     if let Some(issue) = &repo.issue {
         parts.push(issue.clone());

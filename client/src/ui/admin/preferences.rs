@@ -168,6 +168,13 @@ impl SettingsSection {
             Self::General => &[
                 tr!(SETTINGS_DEFAULT_PULL_STRATEGY),
                 tr!(SETTINGS_AUTOMATIC_FETCH),
+                tr!(SETTINGS_FETCH_INTERVAL),
+                tr!(SETTINGS_FETCH_BACKGROUND),
+                tr!(SETTINGS_FETCH_SCOPE),
+                tr!(PREFERENCE_ACTIVE_REPOSITORY_ONLY),
+                tr!(PREFERENCE_ACTIVE_EXPANDED_TOP_LEVEL_REPOSITORIES),
+                tr!(PREFERENCE_ACTIVE_ALL_TOP_LEVEL_REPOSITORIES),
+                tr!(PREFERENCE_FETCH_ALL_TOP_LEVEL),
                 tr!(SETTINGS_DEFAULT_REPOSITORY_DIRECTORY),
                 tr!(SETTINGS_GIT_EXECUTABLE),
                 tr!(SETTINGS_CONFIGURE_PULL_STRATEGY_AUTO_FETCH_DEFAULT_REPOSITORY),
@@ -217,6 +224,225 @@ impl DesktopView {
             self.refresh_global_git_probe(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn auto_fetch_settings(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let enabled = self.auto_fetch_interval != AutoFetchInterval::Off;
+        let choices = [
+            AutoFetchScope::ActiveRepo,
+            AutoFetchScope::ActiveAndVisibleTopLevel,
+            AutoFetchScope::ActiveAndAllTopLevel,
+        ];
+        let interval = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .px(px(14.))
+            .py(px(11.))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr!(SETTINGS_FETCH_INTERVAL)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(3.))
+                            .rounded(px(6.))
+                            .bg(rgb(t.sidebar_bg))
+                            .p(px(3.))
+                            .children(AUTO_FETCH_INTERVALS.into_iter().enumerate().map(
+                                |(i, interval)| {
+                                    let active = self.auto_fetch_interval == interval;
+                                    text_button(
+                                        ("settings-auto-fetch-interval", i),
+                                        interval.label(),
+                                        active,
+                                    )
+                                    .aria_selected(active)
+                                    .on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            view.set_auto_fetch_interval(interval, cx)
+                                        },
+                                    ))
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .line_height(px(16.))
+                    .text_color(rgb(t.subtle))
+                    .child(if enabled {
+                        tr!(SETTINGS_FETCH_INTERVAL_HINT)
+                    } else {
+                        tr!(SETTINGS_FETCH_OFF_HINT)
+                    }),
+            );
+        let count = self.workspace.auto_fetch_scope_count();
+        let scope_title = if enabled && count > 0 {
+            tr_format!(SettingsFetchScopeCount, count)
+        } else {
+            tr!(SETTINGS_FETCH_SCOPE).to_owned()
+        };
+        let scopes = div()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .border_t_1()
+            .border_color(rgb(t.border))
+            .p(px(7.))
+            .child(
+                div()
+                    .px(px(7.))
+                    .py(px(3.))
+                    .text_size(px(11.5))
+                    .text_color(rgb(t.subtle))
+                    .child(scope_title),
+            )
+            .children(choices.into_iter().enumerate().map(|(i, scope)| {
+                let selected = self.auto_fetch_scope == scope;
+                div()
+                    .id(("settings-auto-fetch-scope", i))
+                    .role(Role::RadioButton)
+                    .aria_label(scope.label())
+                    .aria_description(scope.description())
+                    .aria_selected(selected)
+                    .flex()
+                    .items_start()
+                    .gap(px(10.))
+                    .px(px(8.))
+                    .py(px(7.))
+                    .rounded(px(6.))
+                    .when(selected && enabled, |r| r.bg(rgb(t.brand_bg)))
+                    .when(!enabled, |r| r.opacity(0.5))
+                    .when(enabled, |r| {
+                        r.tab_index(0)
+                            .hover(move |s| s.bg(rgb(if selected { t.brand_bg } else { t.hover })))
+                            .focus_visible(|s| s.border_1().border_color(rgb(t.brand)))
+                            .on_click(
+                                cx.listener(move |v, _, _, cx| v.set_auto_fetch_scope(scope, cx)),
+                            )
+                    })
+                    .child(div().pt(px(2.)).child(radio_dot(selected)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(if selected {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(rgb(if selected && enabled {
+                                                t.brand_text
+                                            } else {
+                                                t.text
+                                            }))
+                                            .child(scope.label()),
+                                    )
+                                    .when(scope == AutoFetchScope::ActiveRepo, |r| {
+                                        r.child(pill(
+                                            tr!(COMMON_RECOMMENDED),
+                                            t.panel,
+                                            t.brand_border,
+                                            t.brand_text,
+                                        ))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(t.subtle))
+                                    .child(scope.description()),
+                            ),
+                    )
+            }));
+        let background = div()
+            .id("settings-auto-fetch-background")
+            .role(Role::CheckBox)
+            .aria_label(tr!(SETTINGS_FETCH_BACKGROUND))
+            .aria_description(tr!(SETTINGS_FETCH_BACKGROUND_DESC))
+            .aria_toggled(if self.auto_fetch_background {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .border_t_1()
+            .border_color(rgb(t.border))
+            .px(px(14.))
+            .py(px(11.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .when(!enabled, |r| r.opacity(0.5))
+            .when(enabled, |r| {
+                r.tab_index(0)
+                    .hover(|s| s.bg(rgb(t.hover)))
+                    .focus_visible(|s| s.bg(rgb(t.hover)))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.auto_fetch_background = !view.auto_fetch_background;
+                        view.apply_auto_fetch_settings(cx);
+                    }))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr!(SETTINGS_FETCH_BACKGROUND)),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .line_height(px(16.))
+                            .text_color(rgb(t.subtle))
+                            .child(tr!(SETTINGS_FETCH_BACKGROUND_DESC)),
+                    ),
+            )
+            .child(toggle_switch(self.auto_fetch_background));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(settings_section_label(tr!(SETTINGS_AUTOMATIC_FETCH)))
+            .child(
+                settings_card()
+                    .child(interval)
+                    .child(scopes)
+                    .child(background),
+            )
     }
 
     pub(super) fn theme_choices(&self, cx: &mut Context<Self>) -> Div {

@@ -477,8 +477,10 @@ mod tests {
         let mut repo = row(1);
         repo.issue = Some(tr!(COMMON_NO_UPSTREAM).into());
         repo.branch = "topic".into();
-        let text = repo_hover_summary(&repo);
+        let text = repo_hover_summary(&repo, false);
         assert_eq!(text.matches(repo.issue.as_deref().unwrap()).count(), 1);
         assert!(!text.contains("topic →"));
+        assert!(!text.contains(tr!(SIDEBAR_AUTO_FETCH_FAILED)));
+        assert!(repo_hover_summary(&repo, true).contains(tr!(SIDEBAR_AUTO_FETCH_FAILED)));
     }
 }

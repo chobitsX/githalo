@@ -478,6 +478,7 @@ pub struct DesktopView {
     pub(super) auto_check_updates: bool,
     pub(super) auto_fetch_interval: AutoFetchInterval,
     pub(super) auto_fetch_scope: AutoFetchScope,
+    auto_fetch_background: bool,
     window_active: bool,
     auto_fetch_generation: u64,
     pub(super) git_path: String,
@@ -596,6 +597,7 @@ impl DesktopView {
         workspace.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
         workspace.daily.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
         workspace.stashes.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
+        workspace.set_auto_fetch_activity(window.is_window_active(), prefs.auto_fetch_background);
         workspace.dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
             interval: prefs.auto_fetch_interval,
             scope: prefs.auto_fetch_scope,
@@ -683,9 +685,16 @@ impl DesktopView {
             }
         })
         .detach();
+        cx.on_app_quit(|view, cx| {
+            let finish = view.workspace.stop_auto_fetch();
+            cx.background_executor().spawn(async move { finish() })
+        })
+        .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             let active = window.is_window_active();
             view.window_active = active;
+            view.workspace
+                .set_auto_fetch_activity(active, view.auto_fetch_background);
             if active {
                 let now = Instant::now();
                 let should_reload = should_reload_on_window_activation(
@@ -698,15 +707,12 @@ impl DesktopView {
                 if should_reload {
                     view.last_activation_reload = Some(now);
                     view.dispatch(Action::RefreshActive, cx);
-                    if view.auto_fetch_interval != AutoFetchInterval::Off {
-                        view.dispatch(
-                            Action::AutoFetchTick {
-                                reset_stale_backoff: true,
-                            },
-                            cx,
-                        );
-                    }
                     view.maybe_auto_check_updates(cx);
+                }
+                // When background checks are allowed, quick focus changes
+                // should not repeatedly replenish a batch of extra repositories.
+                if should_reload || !view.auto_fetch_background {
+                    view.workspace.resume_auto_fetch();
                 }
             } else {
                 view.finish_panel_resize(cx);
@@ -892,6 +898,7 @@ impl DesktopView {
             auto_check_updates: prefs.auto_check_updates,
             auto_fetch_interval: prefs.auto_fetch_interval,
             auto_fetch_scope: prefs.auto_fetch_scope,
+            auto_fetch_background: prefs.auto_fetch_background,
             window_active: window.is_window_active(),
             auto_fetch_generation: 0,
             git_path: prefs.git_path,
@@ -1039,6 +1046,7 @@ impl DesktopView {
             auto_check_updates: self.auto_check_updates,
             auto_fetch_interval: self.auto_fetch_interval,
             auto_fetch_scope: self.auto_fetch_scope,
+            auto_fetch_background: self.auto_fetch_background,
             last_update_check_epoch: self.last_update_check_epoch,
             skipped_update_version: self.skipped_update_version.clone(),
             recent_repos: self.recent_repos.clone(),
@@ -1092,21 +1100,15 @@ impl DesktopView {
             cx.background_executor().timer(Duration::from_secs(5)).await;
             loop {
                 let mut keep_going = false;
-                let updated = view.update(cx, |view, cx| {
+                let updated = view.update(cx, |view, _| {
                     if view.auto_fetch_generation != generation
                         || view.auto_fetch_interval == AutoFetchInterval::Off
                     {
                         return;
                     }
                     keep_going = true;
-                    if view.window_active && view.workspace.ready {
-                        view.dispatch(
-                            Action::AutoFetchTick {
-                                reset_stale_backoff: false,
-                            },
-                            cx,
-                        );
-                    }
+                    // Scheduling alone does not change the visible workspace.
+                    view.workspace.check_due_auto_fetches();
                 });
                 if updated.is_err() || !keep_going {
                     break;
@@ -1174,56 +1176,28 @@ impl DesktopView {
         if self.auto_fetch_interval == interval {
             return;
         }
-        let prev = self.auto_fetch_interval;
         self.auto_fetch_interval = interval;
-        self.save_preferences();
-        self.dispatch(
-            Action::ConfigureAutoFetch(AutoFetchConfig {
-                interval: self.auto_fetch_interval,
-                scope: self.auto_fetch_scope,
-            }),
-            cx,
-        );
+        self.apply_auto_fetch_settings(cx);
         self.restart_auto_fetch_loop(cx);
-        let became_enabled = prev == AutoFetchInterval::Off && interval != AutoFetchInterval::Off;
-        let shortened = matches!(
-            (prev.duration(), interval.duration()),
-            (Some(old), Some(new)) if new < old
-        );
-        if became_enabled || shortened {
-            self.dispatch(
-                Action::AutoFetchTick {
-                    reset_stale_backoff: true,
-                },
-                cx,
-            );
-        }
-        cx.notify();
     }
 
     pub(super) fn set_auto_fetch_scope(&mut self, scope: AutoFetchScope, cx: &mut Context<Self>) {
-        if self.auto_fetch_scope == scope {
-            return;
+        if self.auto_fetch_scope != scope {
+            self.auto_fetch_scope = scope;
+            self.apply_auto_fetch_settings(cx);
         }
-        let widened = self.auto_fetch_scope == AutoFetchScope::ActiveRepo
-            && scope == AutoFetchScope::ActiveAndVisibleTopLevel;
-        self.auto_fetch_scope = scope;
+    }
+
+    fn apply_auto_fetch_settings(&mut self, cx: &mut Context<Self>) {
         self.save_preferences();
-        self.dispatch(
-            Action::ConfigureAutoFetch(AutoFetchConfig {
+        self.workspace
+            .set_auto_fetch_activity(self.window_active, self.auto_fetch_background);
+        self.workspace
+            .dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
                 interval: self.auto_fetch_interval,
                 scope: self.auto_fetch_scope,
-            }),
-            cx,
-        );
-        if widened && self.auto_fetch_interval != AutoFetchInterval::Off {
-            self.dispatch(
-                Action::AutoFetchTick {
-                    reset_stale_backoff: true,
-                },
-                cx,
-            );
-        }
+            }));
+        self.workspace.check_due_auto_fetches();
         cx.notify();
     }
 

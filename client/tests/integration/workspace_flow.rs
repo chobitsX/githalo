@@ -1820,6 +1820,12 @@ fn auto_fetch_active_repo_silently_updates_refs_without_toast_or_spinner() {
             interval: AutoFetchInterval::Minutes5,
             scope: AutoFetchScope::ActiveRepo,
         }));
+    let fetch_head = repo.join(".git/FETCH_HEAD");
+    fs::write(&fetch_head, b"preserve manual fetch").unwrap();
+    harness.workspace.set_auto_fetch_activity(false, false);
+    harness.workspace.check_due_auto_fetches();
+    assert!(!harness.workspace.repo(id).unwrap().is_auto_fetching());
+    harness.workspace.set_auto_fetch_activity(false, true);
     harness.workspace.dispatch(Action::AutoFetchTick {
         reset_stale_backoff: false,
     });
@@ -1842,6 +1848,8 @@ fn auto_fetch_active_repo_silently_updates_refs_without_toast_or_spinner() {
     assert!(!row.is_auto_fetching());
     assert_eq!(harness.workspace.message, None);
 
+    assert_eq!(fs::read(fetch_head).unwrap(), b"preserve manual fetch");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]).trim(), BASE);
     // 未到 5 分钟间隔再次 tick，不应重复拉取。
     git(
         &remote,
@@ -1908,6 +1916,15 @@ fn auto_fetch_failure_stays_completely_silent_and_backs_off() {
     assert!(row.last_fetch.is_none());
     assert!(!row.fetching);
 
+    assert!(harness.workspace.auto_fetch_failed(id));
+    harness.workspace.set_auto_fetch_activity(false, false);
+    harness.workspace.set_auto_fetch_activity(true, false);
+    harness
+        .workspace
+        .dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+            interval: AutoFetchInterval::Minutes5,
+            scope: AutoFetchScope::ActiveAndAllTopLevel,
+        }));
     // 处于指数退避期内，再次 tick 不应立即重试。
     harness.workspace.dispatch(Action::AutoFetchTick {
         reset_stale_backoff: false,
@@ -1916,7 +1933,7 @@ fn auto_fetch_failure_stays_completely_silent_and_backs_off() {
 }
 
 #[test]
-fn auto_fetch_visible_top_level_skips_collapsed_groups_and_nested_children() {
+fn auto_fetch_visible_and_all_scopes_handle_collapsed_ungrouped_and_nested_repos() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let remote = bare_remote(&root);
@@ -1931,6 +1948,15 @@ fn auto_fetch_visible_top_level_skips_collapsed_groups_and_nested_children() {
     let active_id = harness.add_repo(&active_repo, Some(expanded_group));
     let visible_top_id = harness.add_repo(&visible_top, Some(expanded_group));
     let collapsed_id = harness.add_repo(&collapsed_repo, Some(collapsed_group));
+    let ungrouped = clone_worktree(&root, &remote, "ungrouped", "base");
+    // Use ordinary all-branch refspecs so a mistaken full fetch would be observable.
+    for repo in [&nested_child, &ungrouped] {
+        git(repo, &["remote", "set-branches", "origin", "*"]);
+    }
+    let ungrouped_id = harness.add_repo(&ungrouped, None);
+    if harness.group(None).expanded {
+        harness.workspace.dispatch(Action::ToggleGroup(None));
+    }
     harness.wait("settle top-level repos", settled);
 
     harness.workspace.dispatch(Action::AdoptNested {
@@ -2016,6 +2042,228 @@ fn auto_fetch_visible_top_level_skips_collapsed_groups_and_nested_children() {
         git(&collapsed_repo, &["rev-parse", "refs/remotes/origin/base"]).trim(),
         BASE
     );
+    assert_eq!(harness.workspace.auto_fetch_scope_count(), 2);
+    assert_eq!(
+        harness.workspace.repo(ungrouped_id).unwrap().last_fetch,
+        None
+    );
+    // Simulate another client fetching this ref while GitHalo is inactive.
+    // Our fetch will be a no-op but the old sidebar count must still change.
+    git(&ungrouped, &["fetch", "--quiet", "origin", "base"]);
+    assert_eq!(
+        git(&ungrouped, &["rev-parse", "refs/remotes/origin/base"]).trim(),
+        UPSTREAM
+    );
+    assert_eq!(
+        harness.workspace.repo(ungrouped_id).unwrap().counts,
+        behind(0)
+    );
+    let head = ungrouped.join(".git/FETCH_HEAD");
+    fs::write(&head, b"do not replace").unwrap();
+    git(&remote, &["update-ref", "refs/heads/unrelated", UPSTREAM]);
+    harness.workspace.set_auto_fetch_activity(false, true);
+    harness
+        .workspace
+        .dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+            interval: AutoFetchInterval::Minutes5,
+            scope: AutoFetchScope::ActiveAndAllTopLevel,
+        }));
+    assert_eq!(harness.workspace.auto_fetch_scope_count(), 4);
+    harness.workspace.check_due_auto_fetches();
+    harness.wait("fetch both collapsed groups in the background", |ws| {
+        settled(ws)
+            && [collapsed_id, ungrouped_id].iter().all(|&id| {
+                ws.repo(id).is_some_and(|r| {
+                    !r.is_auto_fetching() && r.counts == behind(1) && r.last_fetch.is_some()
+                })
+            })
+    });
+    assert_eq!(harness.workspace.selected, Some(active_id));
+    assert_eq!(harness.workspace.message, None);
+    assert!(!harness.group(None).expanded);
+    assert!(!harness.group(Some(collapsed_group)).expanded);
+    assert_eq!(fs::read(head).unwrap(), b"do not replace");
+    assert!(git(&ungrouped, &["branch", "-r", "--list", "origin/unrelated"]).is_empty());
+    assert_eq!(
+        git(&nested_child, &["rev-parse", "refs/remotes/origin/base"]).trim(),
+        BASE
+    );
+    harness.workspace.dispatch(Action::Select(child_id));
+    harness.workspace.check_due_auto_fetches();
+    harness.wait("the selected child gets a full fetch", |ws| {
+        settled(ws)
+            && ws
+                .repo(child_id)
+                .is_some_and(|r| r.last_fetch.is_some() && r.counts == behind(1))
+    });
+    assert_eq!(harness.workspace.auto_fetch_scope_count(), 5);
+    assert_eq!(
+        git(
+            &nested_child,
+            &["rev-parse", "refs/remotes/origin/unrelated"]
+        )
+        .trim(),
+        UPSTREAM
+    );
+}
+
+#[test]
+fn auto_fetch_shared_worktrees_only_credit_the_checked_upstream() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let active = clone_worktree(&root, &remote, "independent", "base");
+    let first = clone_worktree(&root, &remote, "primary", "base");
+    let mut harness = Harness::open(&root.join("workspace.sqlite3"));
+    let active_id = harness.add_repo(&active, None);
+    let first_id = harness.add_repo(&first, None);
+    git(&first, &["remote", "set-branches", "origin", "*"]);
+    git(&first, &["fetch", "--quiet", "origin"]);
+    let mut linked_ids = vec![];
+    for (branch, upstream) in [("same", "base"), ("other", "upstream")] {
+        let path = root.join(branch);
+        successful_git(
+            git_command(&first)
+                .args(["worktree", "add", "--quiet", "-b", branch])
+                .arg(githalo::platform::git_path(&path))
+                .arg("base"),
+        );
+        git(
+            &path,
+            &["branch", "--set-upstream-to", &format!("origin/{upstream}")],
+        );
+        linked_ids.push(harness.add_repo(&path, None));
+    }
+    harness.workspace.dispatch(Action::Select(active_id));
+    harness.wait("load all worktrees", settled);
+    harness.create_group("sync");
+    let ws = &mut harness.workspace;
+    ws.dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+        interval: AutoFetchInterval::Minutes10,
+        scope: AutoFetchScope::ActiveAndAllTopLevel,
+    }));
+    ws.check_due_auto_fetches();
+    assert!(ws.repo(first_id).unwrap().is_auto_fetching());
+    assert!(!ws.repo(linked_ids[0]).unwrap().is_auto_fetching());
+    assert!(!ws.repo(linked_ids[1]).unwrap().is_auto_fetching());
+    harness.wait("record the shared reference only", |ws| {
+        ws.repos.iter().all(|r| !r.is_auto_fetching())
+            && ws.repo(linked_ids[0]).unwrap().last_fetch.is_some()
+    });
+    assert_eq!(
+        harness.workspace.repo(linked_ids[1]).unwrap().last_fetch,
+        None
+    );
+    harness.workspace.check_due_auto_fetches();
+    assert!(
+        harness
+            .workspace
+            .repo(linked_ids[1])
+            .unwrap()
+            .is_auto_fetching()
+    );
+    harness.wait("check the other upstream on the next pass", |ws| {
+        ws.repo(linked_ids[1]).unwrap().last_fetch.is_some()
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn auto_fetch_pauses_queue_and_yields_to_manual_fetch_during_slow_network() {
+    use githalo::git_env::{probe_git_executable, set_test_repo_override};
+    use std::os::unix::fs::PermissionsExt;
+
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_test_repo_override(&self.0, None);
+        }
+    }
+
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let mut harness = Harness::open(&root.join("workspace.sqlite3"));
+    let repos =
+        ["active", "running", "queued"].map(|name| clone_worktree(&root, &remote, name, "base"));
+    let [active, running, queued] = repos.each_ref().map(|repo| harness.add_repo(repo, None));
+    harness.workspace.dispatch(Action::Select(active));
+    harness.wait("settle the foreground repository", settled);
+    harness.create_group("sync");
+    git(&remote, &["update-ref", "refs/heads/base", UPSTREAM]);
+
+    // Stall only the automatic network command. The manual request needs
+    // the same shared directory and must not inherit the noninteractive mode.
+    let marker = root.join("started");
+    let real_git = probe_git_executable("").unwrap().executable;
+    let wrapper = root.join("git");
+    fs::write(
+        &wrapper,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" credential.interactive=false "*" fetch "*)
+    test "$GCM_INTERACTIVE" = Never && test "$GIT_TERMINAL_PROMPT" = 0 || exit 2
+    touch '{}'
+    sleep 25
+    ;;
+esac
+exec '{}' "$@"
+"#,
+            marker.display(),
+            real_git.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let _guard = Restore(repos[0].clone());
+    set_test_repo_override(&repos[0], Some(&wrapper));
+    harness
+        .workspace
+        .dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+            interval: AutoFetchInterval::Minutes5,
+            scope: AutoFetchScope::ActiveAndAllTopLevel,
+        }));
+    harness.workspace.check_due_auto_fetches();
+    assert!(harness.workspace.repo(active).unwrap().is_auto_fetching());
+    assert!(harness.workspace.repo(running).unwrap().is_auto_fetching());
+    assert!(!harness.workspace.repo(queued).unwrap().is_auto_fetching());
+    harness.workspace.set_auto_fetch_activity(false, false);
+    let deadline = Instant::now() + WAIT;
+    while !marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "automatic Git did not use noninteractive credentials"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    harness.workspace.dispatch(Action::FetchRepo(active));
+    harness.wait(
+        "manual fetch preempts the automatic fetch, other job drains",
+        |ws| {
+            settled(ws)
+                && [active, running].iter().all(|&id| {
+                    ws.repo(id).is_some_and(|r| {
+                        !r.is_auto_fetching() && !r.fetching && r.counts == behind(1)
+                    })
+                })
+        },
+    );
+    assert!(!harness.workspace.auto_fetch_failed(active));
+    assert!(!harness.workspace.repo(queued).unwrap().is_auto_fetching());
+    assert_eq!(harness.workspace.repo(queued).unwrap().last_fetch, None);
+    assert_eq!(
+        git(&repos[2], &["rev-parse", "refs/remotes/origin/base"]).trim(),
+        BASE
+    );
+    harness.workspace.set_auto_fetch_activity(true, false);
+    harness.workspace.check_due_auto_fetches();
+    harness.wait("resume only the outstanding job", |ws| {
+        settled(ws)
+            && ws
+                .repo(queued)
+                .is_some_and(|r| r.last_fetch.is_some() && r.counts == behind(1))
+    });
 }
 
 #[cfg(unix)]

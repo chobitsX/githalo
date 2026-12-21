@@ -1321,11 +1321,7 @@ impl Workspace {
             Vec::new()
         } else if let Some((receipt, at)) = pulled {
             let common = self.known_common_dir(target.id);
-            let updated = self.record_fetch_outcome(&target, common.as_deref(), receipt, at);
-            for &id in &updated {
-                self.record_auto_fetch_manual_success(id, at);
-            }
-            updated
+            self.record_fetch_outcome(&target, common.as_deref(), receipt, at)
         } else {
             self.related_worktrees(&target)
         };

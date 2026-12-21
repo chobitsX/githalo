@@ -311,7 +311,13 @@ impl Update {
     pub fn is_decoration(&self) -> bool {
         matches!(
             self.0,
-            Event::ProjectIgnores(..) | Event::FileSearch(..) | Event::RepositoryNoteSaved { .. }
+            Event::ProjectIgnores(..)
+                | Event::FileSearch(..)
+                | Event::RepositoryNoteSaved { .. }
+                | Event::FetchTime {
+                    comparison: None,
+                    ..
+                }
         )
     }
 }
@@ -467,7 +473,9 @@ pub struct Workspace {
     auto_fetch_armed: bool,
     auto_fetch_records: BTreeMap<WorktreeId, status::AutoFetchRecord>,
     auto_fetch_queue: VecDeque<status::AutoFetchJob>,
-    auto_fetch_queued: BTreeSet<WorktreeId>,
+    auto_fetch_paused: bool,
+    auto_fetch_top_level: BTreeSet<WorktreeId>,
+    auto_fetch_outage: status::OutageGuard,
     auto_fetch_in_flight: BTreeMap<WorktreeId, status::AutoFetchFlight>,
     pub container_discovery: Option<ContainerDiscovery>,
     pub selected: Option<WorktreeId>,
@@ -592,7 +600,9 @@ impl Workspace {
                 auto_fetch_armed: false,
                 auto_fetch_records: BTreeMap::new(),
                 auto_fetch_queue: VecDeque::new(),
-                auto_fetch_queued: BTreeSet::new(),
+                auto_fetch_paused: false,
+                auto_fetch_top_level: BTreeSet::new(),
+                auto_fetch_outage: Default::default(),
                 auto_fetch_in_flight: BTreeMap::new(),
                 container_discovery: None,
                 selected: None,
@@ -1131,6 +1141,11 @@ impl Workspace {
                     }
                 }
                 if let Some(expanded) = next_expanded {
+                    if self.auto_fetch.scope
+                        == crate::i18n::AutoFetchScope::ActiveAndVisibleTopLevel
+                    {
+                        self.rebuild_auto_fetch_scope();
+                    }
                     self.bump_board_version();
                     self.runtime.store(move |db| {
                         db.set_group_expanded(id, expanded)
@@ -1657,6 +1672,16 @@ impl Workspace {
 
     /// Cache-only results must not trigger a full desktop view sync or repaint.
     pub fn apply_to_view(&mut self, update: Update) -> bool {
+        if matches!(
+            &update.0,
+            Event::Fetched { silent: true, .. }
+                | Event::FetchedAll { silent: true, .. }
+                | Event::FetchTime { .. }
+        ) {
+            let version = self.board_version;
+            self.apply(update);
+            return self.board_version != version;
+        }
         let visible = match &update.0 {
             Event::Neighbors(..) | Event::Noop => false,
             Event::ProjectIgnores(tag, _) => *tag == self.project_status_request,
@@ -1910,9 +1935,16 @@ impl Workspace {
         let valid_ids: BTreeSet<WorktreeId> = self.repos.iter().map(|r| r.target.id).collect();
         self.auto_fetch_records
             .retain(|id, _| valid_ids.contains(id));
-        self.auto_fetch_queue
-            .retain(|job| valid_ids.contains(&job.id));
-        self.auto_fetch_queued.retain(|id| valid_ids.contains(id));
+        // A repaired registration has a new path revision. Never inherit the
+        // previous location's queue entries, cooldowns or missing-remote state.
+        for id in &reads {
+            if let Some(row) = self.repo(*id)
+                && !row.has_status()
+            {
+                self.auto_fetch_records.remove(id);
+            }
+        }
+        self.auto_fetch_queue.clear();
         self.auto_fetch_in_flight
             .retain(|id, _| valid_ids.contains(id));
         self.discovered_nested
@@ -1959,6 +1991,7 @@ impl Workspace {
                 members,
             });
         }
+        self.rebuild_auto_fetch_scope();
         let startup = std::mem::take(&mut self.preferred_start);
         let id = self
             .selected

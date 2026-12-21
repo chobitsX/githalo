@@ -117,6 +117,7 @@ const BASE_WSLENV_VARS: &[&str] = &[
     "GIT_NO_LAZY_FETCH",
     "GIT_OPTIONAL_LOCKS",
     "GIT_TERMINAL_PROMPT",
+    "GCM_INTERACTIVE",
     "GIT_ASKPASS",
     "SSH_ASKPASS",
     "SSH_ASKPASS_REQUIRE",
@@ -697,6 +698,7 @@ fn is_managed_or_conflicting_env(name: &str) -> bool {
     upper == "PATH"
         || upper == "LC_ALL"
         || upper == "WSLENV"
+        || upper == "GCM_INTERACTIVE"
         || upper.starts_with("GIT_")
         || upper.starts_with("GITHALO_")
         || upper.starts_with("SSH_ASKPASS")
@@ -997,6 +999,7 @@ mod tests {
         assert!(!parts.iter().any(|p| p.starts_with("GIT_DIR")));
         assert!(!parts.iter().any(|p| p.starts_with("PATH")));
         assert!(parts.contains(&"GIT_TERMINAL_PROMPT/u"));
+        assert!(parts.contains(&"GCM_INTERACTIVE/u"));
         assert!(parts.contains(&"GIT_INDEX_FILE/u"));
         assert!(parts.contains(&"GITHALO_COMMIT_RECEIPT/u"));
         assert!(parts.contains(&"GITHALO_HOOK_FAILURE/u"));
