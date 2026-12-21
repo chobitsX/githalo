@@ -7,8 +7,6 @@ use githalo::tr_format;
 use gpui::{Animation, AnimationExt, UniformListScrollHandle};
 use std::time::Duration;
 
-pub(super) const SASH_WIDTH: Pixels = px(5.);
-
 #[derive(Default)]
 pub(in crate::ui) struct PreviewState {
     commit_index: Option<usize>,
@@ -16,8 +14,6 @@ pub(in crate::ui) struct PreviewState {
     details_open: bool,
     files_open: Option<bool>,
     scroll: UniformListScrollHandle,
-    width: Option<Pixels>,
-    drag: Option<(Pixels, Pixels)>,
 }
 
 impl PreviewState {
@@ -55,27 +51,6 @@ impl PreviewState {
             .scroll_to_item_strict(row, ScrollStrategy::Center);
     }
 
-    pub(super) fn width(&self, available: Pixels, default: Pixels, scale: f32) -> Pixels {
-        let max = (available - px(360. * scale)).max(default);
-        self.width.unwrap_or(default).clamp(default, max)
-    }
-
-    pub(in crate::ui) fn move_sash(&mut self, event: &MouseMoveEvent) -> bool {
-        let Some((origin, initial)) = self.drag else {
-            return false;
-        };
-        if event.pressed_button == Some(MouseButton::Left) {
-            self.width = Some(initial + origin - event.position.x);
-        } else {
-            self.end_drag();
-        }
-        true
-    }
-
-    pub(in crate::ui) fn end_drag(&mut self) {
-        self.drag = None;
-    }
-
     fn show_files(&self, can_switch: bool, height: Pixels, scale: f32) -> bool {
         can_switch && !self.details_open && self.files_open.unwrap_or(height >= px(600. * scale))
     }
@@ -91,47 +66,6 @@ impl DesktopView {
         // A drag across the narrow layout threshold must not switch the diff
         // mode, scroll handle or the user's full-width layout preference.
         self.commit_details_position == CommitDetailsPosition::Right || narrow_preview(width)
-    }
-
-    pub(super) fn preview_sash(&self, width: Pixels, cx: &mut Context<Self>) -> Stateful<Div> {
-        let hint = tr!(DIFF_PREVIEW_DRAG_RESIZE_PREVIEW_DOUBLE_CLICK_RESET);
-        div()
-            .id("preview-width")
-            .role(Role::Splitter)
-            .aria_label(hint)
-            .tooltip(tooltip(hint.to_owned()))
-            .w(SASH_WIDTH)
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgb(theme().sidebar_bg))
-            .border_l_1()
-            .border_color(rgb(theme().border))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|s| s.bg(rgb(theme().brand_border)))
-            .child(
-                div()
-                    .w(px(2.))
-                    .h(px(32.))
-                    .rounded(px(1.))
-                    .bg(rgb(theme().border_strong)),
-            )
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, ev: &MouseDownEvent, _, cx| {
-                    let state = &mut view.history_details.preview;
-                    if ev.click_count >= 2 {
-                        state.width = None;
-                        state.end_drag();
-                        cx.notify();
-                    } else {
-                        state.drag = Some((ev.position.x, width));
-                    }
-                    cx.stop_propagation();
-                }),
-            )
     }
 
     pub(super) fn right_diff_preview(
@@ -390,20 +324,6 @@ mod tests {
     }
 
     #[test]
-    fn preview_resize_keeps_the_log_usable_and_the_initial_boundary_stable() {
-        let mut state = PreviewState::default();
-        let width = |state: &PreviewState| state.width(px(942.), px(311.), 1.);
-        assert_eq!(width(&state), px(311.));
-        state.width = Some(px(12.));
-        assert_eq!(width(&state), px(311.));
-        state.width = Some(px(550.));
-        assert_eq!(width(&state), px(550.));
-        state.width = Some(px(1030.));
-        assert_eq!(width(&state), px(582.));
-        assert_eq!(state.width(px(690.), px(240.), 1.25), px(240.));
-    }
-
-    #[test]
     fn preview_state_follows_files_but_not_other_commits_or_a_reopened_preview() {
         let mut details = HistoryDetails::default();
         let selection = |commit: &str, file: Option<&str>| DetailSelection {
@@ -412,14 +332,12 @@ mod tests {
             ..Default::default()
         };
         details.update_details(selection("a", Some("one")), &[], None);
-        details.preview.width = Some(px(500.));
         details.preview.files_open = Some(false);
         details.update_details(selection("a", Some("two")), &[], None);
-        assert_eq!(details.preview.width, Some(px(500.)));
         assert_eq!(details.preview.files_open, Some(false));
         details.update_details(selection("a", None), &[], None);
         details.update_details(selection("a", Some("two")), &[], None);
-        assert!(details.preview.width.is_none() && details.preview.files_open.is_none());
+        assert!(details.preview.files_open.is_none());
         details.preview.details_open = true;
         details.update_details(selection("b", Some("two")), &[], None);
         assert!(!details.preview.details_open);

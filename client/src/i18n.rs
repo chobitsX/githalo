@@ -474,6 +474,9 @@ pub struct AppPreferences {
     pub commit_details_bottom_height: u16,
     /// 右侧摘要高度占面板高度的千分比，空值时按内容决定高度。
     pub commit_details_right_split: Option<u16>,
+    /// Independent right dock widths in logical pixels. None uses automatic sizing.
+    pub commit_details_width: Option<u16>,
+    pub commit_preview_width: Option<u16>,
     pub diff_side_by_side: bool,
     pub show_branches_panel: bool,
     pub show_branches_drawer: bool,
@@ -484,6 +487,8 @@ pub struct AppPreferences {
     pub favorite_branches: BTreeSet<String>,
     /// Each registration inherits the legacy set until the user changes its stars.
     pub repo_favorites: BTreeMap<(i64, u64), BTreeSet<String>>,
+    /// Preferred Commit file pane width in logical pixels. None follows the window.
+    pub commit_files_width: Option<u16>,
     pub commit_group_by_dir: bool,
     pub commit_staging_view: bool,
     pub commit_review_before: bool,
@@ -577,6 +582,8 @@ impl Default for AppPreferences {
             commit_details_position: CommitDetailsPosition::Right,
             commit_details_bottom_height: DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT,
             commit_details_right_split: None,
+            commit_details_width: None,
+            commit_preview_width: None,
             diff_side_by_side: true,
             show_branches_panel: false,
             show_branches_drawer: true,
@@ -586,6 +593,7 @@ impl Default for AppPreferences {
             branches_click_mode: BranchClickMode::Filter,
             favorite_branches,
             repo_favorites: Default::default(),
+            commit_files_width: None,
             commit_group_by_dir: true,
             commit_staging_view: true,
             commit_review_before: false,
@@ -754,6 +762,9 @@ impl AppPreferences {
                         .map(ToOwned::to_owned)
                         .collect();
                 }
+                "commit_details_width" => prefs.commit_details_width = parse_pane_width(value),
+                "commit_preview_width" => prefs.commit_preview_width = parse_pane_width(value),
+                "commit_files_width" => prefs.commit_files_width = parse_pane_width(value),
                 "commit_group_by_dir" => prefs.commit_group_by_dir = parse_bool(value),
                 "commit_staging_view" => prefs.commit_staging_view = parse_bool(value),
                 "commit_review_before" => prefs.commit_review_before = parse_bool(value),
@@ -965,6 +976,15 @@ impl AppPreferences {
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
+        for (key, width) in [
+            ("commit_details_width", self.commit_details_width),
+            ("commit_preview_width", self.commit_preview_width),
+            ("commit_files_width", self.commit_files_width),
+        ] {
+            if let Some(width) = width {
+                content.push_str(&format!("{key}={width}\n"));
+            }
+        }
         for ((id, rev), names) in &self.repo_favorites {
             let values = names
                 .iter()
@@ -1068,6 +1088,10 @@ impl AppPreferences {
         file.persist(path).map_err(|e| e.error.to_string())?;
         Ok(())
     }
+}
+
+fn parse_pane_width(value: &str) -> Option<u16> {
+    value.trim().parse().ok().filter(|&width| width > 0)
 }
 
 fn encode_pref_value(raw: &str) -> String {
@@ -1242,6 +1266,8 @@ mod tests {
             commit_details_position: CommitDetailsPosition::Bottom,
             commit_details_bottom_height: 412,
             commit_details_right_split: Some(580),
+            commit_details_width: Some(350),
+            commit_preview_width: Some(570),
             diff_side_by_side: false,
             show_branches_panel: true,
             show_branches_drawer: false,
@@ -1254,6 +1280,7 @@ mod tests {
                 ((2, 1), BTreeSet::from(["refs/heads/test,abc".into()])),
                 ((3, 1), BTreeSet::new()),
             ]),
+            commit_files_width: Some(476),
             commit_group_by_dir: false,
             commit_staging_view: true,
             commit_review_before: true,
@@ -1295,6 +1322,26 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn commit_files_width_falls_back_to_auto_and_can_be_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        for value in ["", "0", "-1", "70000", "invalid"] {
+            fs::write(&path, format!("commit_files_width={value}\n")).unwrap();
+            assert_eq!(AppPreferences::load(&path).commit_files_width, None);
+        }
+        fs::write(&path, "commit_files_width=412\n").unwrap();
+        let mut prefs = AppPreferences::load(&path);
+        assert_eq!(prefs.commit_files_width.take(), Some(412));
+        prefs.save(&path).unwrap();
+        assert!(
+            !fs::read_to_string(&path)
+                .unwrap()
+                .contains("commit_files_width=")
+        );
+        assert_eq!(AppPreferences::load(&path).commit_files_width, None);
     }
 
     #[cfg(unix)]
@@ -1393,6 +1440,8 @@ mod tests {
         assert_eq!(loaded.commit_time_format, CommitTimeFormat::Relative);
         assert_eq!(loaded.commit_details_position, CommitDetailsPosition::Right);
         assert_eq!(loaded.commit_details_right_split, None);
+        assert_eq!(loaded.commit_details_width, None);
+        assert_eq!(loaded.commit_preview_width, None);
         assert_eq!(
             loaded.commit_details_bottom_height,
             DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT

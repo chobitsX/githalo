@@ -394,6 +394,7 @@ pub struct DesktopView {
     main_tabs: history::MainTabs,
     file_search_ui: file_search::SearchUi,
     history_details: HistoryDetails,
+    history_dock: history::HistoryDock,
     images: image_diff::Images,
     custom_tabs: change_menu::CustomTabsUi,
     branches_ui: branches::BranchesPanelUi,
@@ -446,6 +447,8 @@ pub struct DesktopView {
     pub(super) favorite_branches: BTreeSet<String>,
     default_favorites: BTreeSet<String>,
     repo_favorites: BTreeMap<(i64, u64), BTreeSet<String>>,
+    commit_files_width: Option<u16>,
+    commit_files_drag: Option<navigation::CommitFilesDrag>,
     pub(super) commit_group_by_dir: bool,
     pub(super) commit_staging_view: bool,
     pub(super) commit_review_before: bool,
@@ -703,6 +706,8 @@ impl DesktopView {
                     }
                     view.maybe_auto_check_updates(cx);
                 }
+            } else {
+                view.finish_panel_resize(cx);
             }
         })
         .detach();
@@ -796,6 +801,10 @@ impl DesktopView {
             main_tabs: history::MainTabs::default(),
             file_search_ui: Default::default(),
             history_details: HistoryDetails::default(),
+            history_dock: history::HistoryDock::new(
+                prefs.commit_details_width,
+                prefs.commit_preview_width,
+            ),
             images: Default::default(),
             custom_tabs: change_menu::CustomTabsUi::default(),
             branches_ui,
@@ -850,6 +859,8 @@ impl DesktopView {
             default_favorites: prefs.favorite_branches.clone(),
             repo_favorites: prefs.repo_favorites,
             favorite_branches: prefs.favorite_branches,
+            commit_files_width: prefs.commit_files_width,
+            commit_files_drag: None,
             commit_group_by_dir: prefs.commit_group_by_dir,
             commit_staging_view: prefs.commit_staging_view,
             commit_review_before: prefs.commit_review_before,
@@ -1000,6 +1011,8 @@ impl DesktopView {
                 f32::from(self.commit_details_bottom_height).round() as u16,
             ),
             commit_details_right_split: self.commit_details_right_split,
+            commit_details_width: self.history_dock.details_width,
+            commit_preview_width: self.history_dock.preview_width,
             diff_side_by_side: self.diff_side_by_side,
             show_branches_panel: self.show_branches_panel,
             show_branches_drawer: self.show_branches_drawer,
@@ -1009,6 +1022,7 @@ impl DesktopView {
             branches_click_mode: self.branches_click_mode,
             favorite_branches: self.default_favorites.clone(),
             repo_favorites: self.repo_favorites.clone(),
+            commit_files_width: self.commit_files_width,
             commit_group_by_dir: self.commit_group_by_dir,
             commit_staging_view: self.commit_staging_view,
             commit_review_before: self.commit_review_before,
@@ -3460,9 +3474,11 @@ impl DesktopView {
             )
     }
 
+    const SIDEBAR_SASH_WIDTH: Pixels = px(4.);
+
     fn main_content_width(&self, viewport: Pixels) -> Pixels {
         if self.sidebar_visible && viewport >= px(1080. * self.ui_scale as f32 / 100.) {
-            viewport - self.sidebar_width_for(viewport) - px(4.)
+            viewport - self.sidebar_width_for(viewport) - Self::SIDEBAR_SASH_WIDTH
         } else {
             viewport
         }
@@ -3479,23 +3495,49 @@ impl DesktopView {
             .clamp(min_w, max)
     }
 
-    fn sash(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
-        div()
-            .w(px(4.))
-            .h_full()
-            .flex_shrink_0()
-            .border_l_1()
-            .border_color(rgb(theme().border))
-            .bg(rgb(theme().panel))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .hover(|s| s.bg(rgb(theme().brand)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                    view.sidebar_drag = Some((event.position.x, width));
-                    cx.stop_propagation();
-                }),
-            )
+    fn finish_panel_resize(&mut self, cx: &mut Context<Self>) {
+        if self.branches_ui.drag.is_some() || self.branches_drawer_drag.is_some() {
+            self.save_preferences();
+        }
+        if self.sidebar_drag.take().is_some() {
+            cx.notify();
+        }
+        self.finish_commit_files_drag(cx);
+        self.branches_ui.drag = None;
+        self.branches_drawer_drag = None;
+        self.daily_ui.draft_drag = None;
+        self.multi_commit_details_drag = None;
+        if self.commit_details_bottom_drag.take().is_some() {
+            self.save_preferences();
+        }
+        self.finish_commit_details_split(cx);
+        if self.history_dock.dragging() {
+            if self.history_dock.finish() {
+                self.save_preferences();
+            }
+            cx.notify();
+        }
+        self.file_viewer_ui.markdown_split_drag = None;
+    }
+
+    fn sash(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+        vertical_splitter(
+            "repository-sidebar-sash",
+            Self::SIDEBAR_SASH_WIDTH,
+            tr!(SIDEBAR_RESIZE_REPOS),
+            self.sidebar_drag.is_some(),
+        )
+        .border_l_1()
+        .border_color(rgb(theme().border))
+        .bg(rgb(theme().panel))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                view.sidebar_drag = Some((event.position.x, width));
+                cx.notify();
+                cx.stop_propagation();
+            }),
+        )
     }
 
     fn remote_progress_banner(&self) -> Option<gpui::AnyElement> {
@@ -3967,10 +4009,7 @@ impl Render for DesktopView {
                 cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
                     #[cfg(target_os = "linux")]
                     view.linux_window.handle_drag(event, window);
-                    if let Some((origin, width)) = view.sidebar_drag {
-                        view.sidebar_width = Some(width + event.position.x - origin);
-                        cx.notify();
-                    } else if let Some((origin, width)) = view.branches_ui.drag {
+                    if let Some((origin, width)) = view.branches_ui.drag {
                         view.branches_ui.width = Some(width + event.position.x - origin);
                         cx.notify();
                     } else if let Some((origin_y, start_h)) = view.branches_drawer_drag {
@@ -3996,8 +4035,6 @@ impl Render for DesktopView {
                         cx.notify();
                     } else if view.commit_details_right_drag.is_some() {
                         view.move_commit_details_split(event, window, cx);
-                    } else if view.history_details.preview.move_sash(event) {
-                        cx.notify();
                     } else if let Some((origin, start_w)) = view.file_viewer_ui.markdown_split_drag
                     {
                         let viewport = window.viewport_size().width;
@@ -4022,39 +4059,13 @@ impl Render for DesktopView {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
-                    if view.branches_ui.drag.is_some() || view.branches_drawer_drag.is_some() {
-                        view.save_preferences();
-                    }
-                    view.sidebar_drag = None;
-                    view.branches_ui.drag = None;
-                    view.branches_drawer_drag = None;
-                    view.daily_ui.draft_drag = None;
-                    view.multi_commit_details_drag = None;
-                    if view.commit_details_bottom_drag.take().is_some() {
-                        view.save_preferences();
-                    }
-                    view.finish_commit_details_split(cx);
-                    view.history_details.preview.end_drag();
-                    view.file_viewer_ui.markdown_split_drag = None;
+                    view.finish_panel_resize(cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
-                    if view.branches_ui.drag.is_some() || view.branches_drawer_drag.is_some() {
-                        view.save_preferences();
-                    }
-                    view.sidebar_drag = None;
-                    view.branches_ui.drag = None;
-                    view.branches_drawer_drag = None;
-                    view.daily_ui.draft_drag = None;
-                    view.multi_commit_details_drag = None;
-                    if view.commit_details_bottom_drag.take().is_some() {
-                        view.save_preferences();
-                    }
-                    view.finish_commit_details_split(cx);
-                    view.history_details.preview.end_drag();
-                    view.file_viewer_ui.markdown_split_drag = None;
+                    view.finish_panel_resize(cx);
                 }),
             );
         let root = if let Some(source) = self.fullscreen_diff {
@@ -4071,6 +4082,21 @@ impl Render for DesktopView {
                 })
                 .child(self.status_bar(cx))
         };
+        // A pending diff blocks pointer input to the stale preview. Keep an
+        // active resize above that layer without lifting the preview's guard.
+        let resizing = self.sidebar_drag.is_some()
+            || self.commit_files_drag.is_some()
+            || self.history_dock.dragging();
+        let root = root.when(resizing, |root| {
+            root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .on_mouse_move(cx.listener(Self::move_column_resize)),
+            )
+        });
         #[cfg(target_os = "linux")]
         let root = self.linux_window.with_resize_handles(root);
         root.children(self.render_overlay(window, cx))

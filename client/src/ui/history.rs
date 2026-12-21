@@ -41,10 +41,12 @@ use super::overlay::MenuKind;
 use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
+mod dock;
 mod file_change;
 mod preview;
 mod ref_overflow;
 mod tabs;
+pub(super) use dock::HistoryDock;
 pub(super) use ref_overflow::RefPopup;
 pub(super) use tabs::{MainTabs, Tab};
 
@@ -128,9 +130,6 @@ impl DesktopView {
         let log_and_details_width = (available - branches_occupied).max(px(280.));
         let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom
             || (show_branch_column && log_and_details_width < px(804. * scale));
-        // Opening a preview never shifts the log. Only an explicit drag borrows
-        // space from it, and the normal dock returns as soon as the file closes.
-        let details_width = (log_and_details_width * 0.33).clamp(px(240.), px(368.));
         let compact_history = !details_bottom && log_and_details_width < px(680. * scale);
         // A requested file preview may temporarily reveal a hidden dock.
         // Do not change the user's saved layout preference.
@@ -627,23 +626,13 @@ impl DesktopView {
                             .child(self.details_bottom(log_and_details_width, bottom_h, cx)),
                     )
                 } else if details_visible {
-                    let (width, grip) = if has_commit_file {
-                        (
-                            self.history_details.preview.width(
-                                log_and_details_width,
-                                details_width,
-                                scale,
-                            ),
-                            preview::SASH_WIDTH,
-                        )
-                    } else {
-                        (details_width, px(0.))
-                    };
-                    row.child(self.log((log_and_details_width - width).max(px(220.)), cx))
-                        .when(has_commit_file, |row| {
-                            row.child(self.preview_sash(width, cx))
-                        })
-                        .child(self.details(width - grip, viewport_height, cx))
+                    let dock =
+                        self.history_dock
+                            .layout(has_commit_file, log_and_details_width, scale);
+                    row.relative()
+                        .child(self.log(log_and_details_width - dock.width, cx))
+                        .child(self.details(dock.width, viewport_height, cx))
+                        .child(self.history_dock_sash(dock, cx))
                 } else {
                     row.child(self.log(log_and_details_width, cx))
                 }
@@ -2459,6 +2448,17 @@ impl DesktopView {
         let pick_state = self.cherry_pick_button_state();
         let can_pick = pick_state.enabled();
         let writable = self.daily_can_write();
+        // Reserve room for More when the right dock is dragged to its minimum.
+        let detail_action =
+            |id: &'static str, icon, label: &'static str, state: ButtonAvailability| {
+                if width < px(300.) {
+                    command_button(id, label, false, state).px(px(3.))
+                } else {
+                    icon_text_button(id, icon, label, false, state).px(px(7.))
+                }
+                .h(px(25.))
+                .text_size(px(11.5))
+            };
         let meta = |name: &'static str, value: AnyElement| {
             div()
                 .flex()
@@ -2645,16 +2645,12 @@ impl DesktopView {
                         .items_center()
                         .gap(px(6.))
                         .child(
-                            icon_text_button(
+                            detail_action(
                                 "detail-cherry-pick",
                                 Icon::CherryPick,
                                 "Cherry-pick…",
-                                false,
                                 pick_state,
                             )
-                            .h(px(25.))
-                            .px(if width < px(280.) { px(3.) } else { px(7.) })
-                            .text_size(px(11.5))
                             .when(
                                 can_pick && !self.history_details.holding,
                                 |btn| {
@@ -2665,16 +2661,12 @@ impl DesktopView {
                             ),
                         )
                         .child(
-                            icon_text_button(
+                            detail_action(
                                 "detail-new-branch",
                                 Icon::Branch,
                                 tr!(COMMON_NEW_BRANCH_ACTION),
-                                false,
-                                writable,
+                                writable.into(),
                             )
-                            .h(px(25.))
-                            .px(if width < px(280.) { px(3.) } else { px(7.) })
-                            .text_size(px(11.5))
                             .when(
                                 writable && !self.history_details.holding,
                                 |btn| {

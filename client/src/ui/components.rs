@@ -1205,6 +1205,35 @@ pub(super) fn danger_button(
         .child(text)
 }
 
+pub(super) fn vertical_splitter(
+    id: &'static str,
+    width: Pixels,
+    hint: &'static str,
+    dragging: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Splitter)
+        .aria_label(hint)
+        .tooltip(tooltip(hint.to_owned()))
+        .w(width)
+        .h_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor(CursorStyle::ResizeLeftRight)
+        .when(dragging, |sash| {
+            sash.child(
+                div()
+                    .w(px(2.))
+                    .h(px(32.))
+                    .rounded(px(1.))
+                    .bg(rgb(theme().brand)),
+            )
+        })
+}
+
 pub(super) const HORIZONTAL_SPLITTER_HEIGHT: Pixels = px(6.);
 
 pub(super) fn horizontal_splitter(id: &'static str) -> Stateful<Div> {
