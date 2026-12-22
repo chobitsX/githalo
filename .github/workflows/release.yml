@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -23,27 +24,73 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  ci-artifacts:
+    name: Find verified main builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+      windows: ${{ steps.find.outputs.windows }}
+      linux: ${{ steps.find.outputs.linux }}
+      arm: ${{ steps.find.outputs.arm }}
+    steps:
+      # A manual dispatch explicitly requests a rebuild, including historical tags.
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: github.event_name == 'push'
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/ci_artifacts.py
+          sparse-checkout-cone-mode: false
+      - id: find
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/ci_artifacts.py
+
   build-windows-x64:
+    needs: ci-artifacts
     name: Build Windows (x64)
     runs-on: windows-latest
     outputs:
       packaged: ${{ steps.package.outcome == 'success' }}
       installer: ${{ steps.installer.outcome == 'success' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.ci-artifacts.outputs.windows != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.ci-artifacts.outputs.run }}
+          artifact-ids: ${{ needs.ci-artifacts.outputs.windows }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/githalo-windows
       - uses: dtolnay/rust-toolchain@stable
+        if: needs.ci-artifacts.outputs.windows == ''
       - uses: Swatinem/rust-cache@v2
+        if: needs.ci-artifacts.outputs.windows == ''
         with:
           workspaces: client -> target
-      - name: Build portable ZIP and checksum
+          shared-key: desktop-windows-x64-v1
+          save-if: "false"
+      - name: Build or verify portable ZIP and checksum
         id: package
         # Tags before the first Windows release only have a macOS package.
         if: hashFiles('client/windows/package.ps1') != ''
         shell: pwsh
+        env:
+          CI_ZIP: ${{ needs.ci-artifacts.outputs.windows }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:CI_ZIP) {
+            $archive = Join-Path $env:RUNNER_TEMP "githalo-windows/GitHalo-$($env:RELEASE_REF.Substring(1))-windows-x86_64.zip"
+            $expected = ((Get-Content -Raw -LiteralPath "$archive.sha256") -split '\s+')[0]
+            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) { throw 'Portable ZIP checksum mismatch' }
+            exit 0
+          }
           $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
           $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
           & "$vs\Common7\Tools\Launch-VsDevShell.ps1" -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
@@ -65,7 +112,7 @@ jobs:
           $archive = Get-ChildItem "$env:RUNNER_TEMP/githalo-windows/*.zip" -File
           if (@($archive).Count -ne 1) { throw 'Expected exactly one portable ZIP' }
           ./client/windows/installer.ps1 -ArchivePath $archive.FullName -IsccPath "$tools/ISCC.exe"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.package.outcome == 'success'
         with:
           name: release-windows-x64
@@ -73,25 +120,48 @@ jobs:
           if-no-files-found: error
 
   build-ubuntu-amd64:
+    needs: ci-artifacts
     name: Build Linux (DEB and AppImage)
     runs-on: ubuntu-24.04
     outputs:
-      packaged: ${{ steps.package.outcome == 'success' }}
-      # Older tags use the DEB-only action, which has no appimage output.
-      appimage: ${{ steps.package.outputs.appimage == 'true' }}
+      packaged: ${{ steps.package.outcome == 'success' || steps.reuse.outcome == 'success' }}
+      appimage: ${{ steps.reuse.outcome == 'success' || steps.package.outputs.appimage == 'true' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.tag || github.ref }}
+          ref: ${{ inputs.tag || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.ci-artifacts.outputs.linux != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.ci-artifacts.outputs.run }}
+          artifact-ids: ${{ needs.ci-artifacts.outputs.linux }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/githalo-linux
+      - name: Verify the tested DEB and AppImage
+        id: reuse
+        if: needs.ci-artifacts.outputs.linux != ''
+        working-directory: ${{ runner.temp }}/githalo-linux
+        run: |
+          set -euo pipefail
+          version="${RELEASE_REF#v}"
+          for ext in amd64.deb x86_64.AppImage; do
+            file="GitHalo-$version-linux-$ext"
+            test -s "$file"
+            sha256sum --check --strict "$file.sha256"
+          done
+          test "$(dpkg-deb -f "GitHalo-$version-linux-amd64.deb" Version)" = "$version"
       - name: Build and verify Linux packages
         id: package
         # A manual rebuild of a historical tag may predate Linux packaging.
-        if: github.event_name != 'workflow_dispatch' || hashFiles('client/linux/package.sh') != ''
+        if: needs.ci-artifacts.outputs.linux == '' && (github.event_name != 'workflow_dispatch' || hashFiles('client/linux/package.sh') != '')
         uses: ./.github/actions/ubuntu-deb
         with:
           release-ref: ${{ env.RELEASE_REF }}
-      - uses: actions/upload-artifact@v4
-        if: steps.package.outcome == 'success'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.package.outcome == 'success' || steps.reuse.outcome == 'success'
         with:
           name: release-ubuntu-amd64
           if-no-files-found: error
@@ -101,38 +171,44 @@ jobs:
             ${{ runner.temp }}/githalo-linux/*.AppImage
             ${{ runner.temp }}/githalo-linux/*.AppImage.sha256
 
-  build-macos:
-    name: Build macOS (${{ matrix.label }})
-    runs-on: macos-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: Apple Silicon
-            arch: arm64
-            target: aarch64-apple-darwin
-          - label: Intel x64
-            arch: x86_64
-            target: x86_64-apple-darwin
-    steps:
-      - uses: actions/checkout@v4
+  build-macos-arm:
+    name: Build macOS (Apple Silicon)
+    needs: ci-artifacts
+    runs-on: macos-26
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      MAC_TARGET: aarch64-apple-darwin
+      MAC_ARCH: arm64
+      CI_RUN: ${{ needs.ci-artifacts.outputs.run }}
+      CI_BINARY: ${{ needs.ci-artifacts.outputs.arm }}
+    steps: &macos-steps
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          ref: ${{ inputs.tag || github.ref }}
-
+          ref: ${{ inputs.tag || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.CI_BINARY != ''
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ env.CI_RUN }}
+          artifact-ids: ${{ env.CI_BINARY }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: client/target/${{ env.MAC_TARGET }}/release
       - uses: dtolnay/rust-toolchain@stable
+        if: env.CI_BINARY == ''
         with:
-          targets: ${{ matrix.target }}
-
+          targets: ${{ env.MAC_TARGET }}
       - uses: Swatinem/rust-cache@v2
+        if: env.CI_BINARY == ''
         with:
           workspaces: client -> target
-          key: macos-${{ matrix.arch }}
-
+          shared-key: desktop-macos-26-${{ env.MAC_ARCH }}-v1
+          save-if: "false"
       - name: Build release binary
+        if: env.CI_BINARY == ''
         working-directory: client
-        env:
-          MACOSX_DEPLOYMENT_TARGET: "13.0"
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: cargo build --release --locked --target "$MAC_TARGET"
 
       - name: Assemble GitHalo.app
         shell: bash
@@ -152,12 +228,12 @@ jobs:
 
           APP_DIR="dist/GitHalo.app"
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-          cp "client/target/${{ matrix.target }}/release/githalo" "$APP_DIR/Contents/MacOS/githalo"
+          cp "client/target/${{ env.MAC_TARGET }}/release/githalo" "$APP_DIR/Contents/MacOS/githalo"
           chmod +x "$APP_DIR/Contents/MacOS/githalo"
 
           BUILT_ARCHS="$(lipo -archs "$APP_DIR/Contents/MacOS/githalo")"
-          if [[ "$BUILT_ARCHS" != "${{ matrix.arch }}" ]]; then
-            echo "::error::Expected Mach-O arch ${{ matrix.arch }}, got: $BUILT_ARCHS"
+          if [[ "$BUILT_ARCHS" != "${{ env.MAC_ARCH }}" ]]; then
+            echo "::error::Expected Mach-O arch ${{ env.MAC_ARCH }}, got: $BUILT_ARCHS"
             exit 1
           fi
 
@@ -216,7 +292,7 @@ jobs:
         run: |
           set -euo pipefail
           APP_DIR="dist/GitHalo.app"
-          DMG_NAME="GitHalo-${RELEASE_VERSION}-macos-${{ matrix.arch }}.dmg"
+          DMG_NAME="GitHalo-${RELEASE_VERSION}-macos-${{ env.MAC_ARCH }}.dmg"
           DMG_PATH="dist/$DMG_NAME"
           KEYCHAIN_PATH="$RUNNER_TEMP/githalo-signing.keychain-db"
           KEYCHAIN_PASS="$(openssl rand -hex 24)"
@@ -322,24 +398,37 @@ jobs:
 
       - name: Stage signed macOS assets
         if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: release-macos-${{ matrix.arch }}
+          name: release-macos-${{ env.MAC_ARCH }}
           if-no-files-found: error
           path: |
-            dist/GitHalo-*-macos-${{ matrix.arch }}.dmg
-            dist/GitHalo-*-macos-${{ matrix.arch }}.dmg.sha256
+            dist/GitHalo-*-macos-${{ env.MAC_ARCH }}.dmg
+            dist/GitHalo-*-macos-${{ env.MAC_ARCH }}.dmg.sha256
+
+  # No CI producer for Intel. Start immediately, in parallel with CI discovery.
+  build-macos-intel:
+    name: Build macOS (Intel x64)
+    runs-on: macos-26-intel
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      MAC_TARGET: x86_64-apple-darwin
+      MAC_ARCH: x86_64
+      CI_RUN: ""
+      CI_BINARY: ""
+    steps: *macos-steps
 
   publish:
     name: Publish verified release assets
-    needs: [build-macos, build-windows-x64, build-ubuntu-amd64]
+    needs: [build-macos-arm, build-macos-intel, build-windows-x64, build-ubuntu-amd64]
     if: startsWith(github.ref, 'refs/tags/v') || startsWith(inputs.tag, 'v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          digest-mismatch: error
           pattern: release-*
           merge-multiple: true
           path: dist

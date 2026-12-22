@@ -24,6 +24,18 @@ GITHALO_LANG=zh cargo run --manifest-path client/Cargo.toml --locked
 GITHALO_DB=/tmp/githalo-dev.sqlite3 cargo run --manifest-path client/Cargo.toml --locked
 ```
 
+## CI and release builds
+
+[CI](.github/workflows/ci.yml) cancels superseded runs for the same pull request or main branch. Release tags have a separate concurrency group. Only pushes to `main` populate the shared Rust dependency caches. Pull requests and release builds can restore matching caches without writing a separate copy for each ref.
+
+For a new release, push the version commit to `main` before pushing its annotated `v*` tag. The [release workflow](.github/workflows/release.yml) starts the native Intel Mac build immediately. In parallel, a Linux job looks for a successful push run of `ci.yml` from this repository's `main` branch at exactly the tagged commit. If the run is in progress, the lookup waits up to 15 minutes.
+
+- The release can reuse the verified Linux packages, Windows portable ZIP and unsigned Apple Silicon executable by artifact ID. Windows still builds the installer. Both Mac apps and DMGs still require signing, notarization, stapling and verification.
+- A missing, expired or ineligible artifact falls back to a source build. A digest mismatch fails the download. Use **Run workflow** on **Release** with the existing tag for a fresh source build. A manual rebuild bypasses CI artifact reuse.
+- [Runner recovery](.github/workflows/retry-capacity.yml) allows up to two retries on current main and tag pushes. Every unsuccessful job must be an unassigned hosted Mac job with no steps and an explicit runner acquisition error. Investigate test, build and signing failures directly. The recovery workflow runs only the default branch's policy script.
+
+Run the offline policy tests from the repository root with `python3 -B -m unittest discover -s .github/scripts`. Run `actionlint` when changing workflow YAML.
+
 ## Linux packages
 
 CI builds the x86-64 release binary once on Ubuntu 24.04. The [Linux packaging action](.github/actions/ubuntu-deb/action.yml) tests the DEB on Ubuntu 24.04 and 26.04, then runs the AppImage packager in Ubuntu 22.04 to keep the fallback XKB libraries compatible with glibc 2.35. The DEB keeps its original dependencies. Use an empty output directory and Docker with x86-64 Linux containers.
