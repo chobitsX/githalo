@@ -44,7 +44,8 @@ impl GroupSummary {
                 self.common_issue = None;
             }
             self.issues.push(repo.target.id);
-        } else if repo_is_live_diverged(repo) {
+        }
+        if repo_is_live_diverged(repo) {
             self.sync.push(repo.target.id);
         }
     }
@@ -97,7 +98,16 @@ fn issue_label(issue: Option<ComparisonIssue>) -> &'static str {
     }
 }
 
-fn explanation(repo: &RepoRow) -> String {
+fn explanation(repo: &RepoRow, kind: BadgeKind) -> String {
+    if kind == BadgeKind::Sync
+        && let Some(counts) = repo.repository_counts()
+    {
+        return tr_format!(
+            SyncRepositoryDetails,
+            behind = counts.behind,
+            ahead = counts.ahead
+        );
+    }
     match repo.comparison_issue() {
         Some(ComparisonIssue::NoUpstream) => {
             tr!(GROUP_STATUS_SET_UPSTREAM_BRANCH_COMPARE_COMMITS_AHEAD_BEHIND)
@@ -190,7 +200,7 @@ impl DesktopView {
                 "{} · {}\n{}\n{action}",
                 repo.name,
                 repo.branch,
-                explanation(repo)
+                explanation(repo, kind)
             )
         } else {
             format!("{label} · {action}")
@@ -213,6 +223,7 @@ impl DesktopView {
                 .hover(move |s| s.border_color(rgb(fg)))
                 .focus_visible(move |s| s.border_color(rgb(t.link)))
                 .tooltip(tooltip(tip))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(window.listener_for(
                     entity,
                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -257,7 +268,7 @@ impl DesktopView {
         } else {
             (theme().brand_bg, theme().brand_border, theme().brand_text)
         };
-        let message = explanation(repo);
+        let message = explanation(repo, kind);
         let key = scoped_repo_element_key(group, target, false);
         let mut controls = div().flex().items_center().gap(px(3.)).min_w_0();
         if self.active_worktree() != Some(&repo.target) {

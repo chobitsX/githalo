@@ -628,6 +628,118 @@ fn pending_history_reads_cannot_replace_a_later_cached_selection() {
 }
 
 #[test]
+fn fetch_all_checks_unique_registrations_across_hidden_groups_and_nested_worktrees() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let database = root.join("workspace.sqlite3");
+    let remote = bare_remote(&root);
+    let parent = clone_worktree(&root, &remote, "parent", "base");
+    let child = clone_worktree(&parent, &remote, "child", "base");
+    let hidden = clone_worktree(&root, &remote, "hidden", "base");
+    let loose = clone_worktree(&root, &remote, "ungrouped", "base");
+    let detached = clone_worktree(&root, &remote, "detached", "base");
+    let local = clone_worktree(&root, &remote, "local", "base");
+    git(&detached, &["switch", "--quiet", "--detach", BASE]);
+    git(&local, &["branch", "--unset-upstream"]);
+    let mut db = Registry::open(&database).unwrap();
+    let first = db.create_group("A").unwrap();
+    let second = db.create_group("B").unwrap();
+    let parent_id = db.register(&parent, Some(first)).unwrap();
+    db.add_member(parent_id, second).unwrap();
+    let child_id = db.attach_nested_repos(parent_id, &[child]).unwrap()[0];
+    db.set_nested_expanded(parent_id, false).unwrap();
+    let hidden_id = db.register(&hidden, Some(second)).unwrap();
+    let loose_id = db.register(&loose, None).unwrap();
+    db.register(&local, None).unwrap();
+    db.register(&detached, None).unwrap();
+    db.set_group_expanded(Some(second), false).unwrap();
+    db.set_group_expanded(None, false).unwrap();
+    drop(db);
+
+    let mut h = Harness::open(&database);
+    h.wait("read the registered worktrees", |ws| {
+        settled(ws) && ws.repos.len() == 6 && ws.repos.iter().all(|r| r.has_status())
+    });
+    h.workspace.dispatch(Action::Select(parent_id));
+    h.wait("select parent", settled);
+    git(&remote, &["update-ref", "refs/heads/base", UPSTREAM]);
+    let selected = h.workspace.selected_commit.clone();
+    let ids = [parent_id, child_id, hidden_id, loose_id];
+    assert!(h.workspace.can_fetch_all_repositories());
+    h.workspace.dispatch(Action::FetchAllRepositories);
+    let progress = h.workspace.batch_fetch_progress().unwrap();
+    assert_eq!(
+        (progress.completed, progress.total, progress.skipped),
+        (0, 6, 0)
+    );
+    assert!(ids.iter().all(|&id| h.workspace.repo(id).unwrap().fetching));
+    assert!(!h.workspace.can_fetch_all_repositories());
+    h.workspace.dispatch(Action::FetchAllRepositories);
+    h.workspace.dispatch(Action::RefreshGroup(Some(second)));
+    assert_eq!(h.workspace.batch_fetch_progress(), Some(progress));
+    h.wait("complete all upstream checks", |ws| {
+        settled(ws)
+            && ws.can_fetch_all_repositories()
+            && ids
+                .iter()
+                .all(|&id| ws.repo(id).unwrap().counts == behind(1))
+    });
+    assert_eq!(h.workspace.selected, Some(parent_id));
+    assert_eq!(h.workspace.selected_commit, selected);
+    assert!(!h.group(Some(second)).expanded);
+    assert!(!h.group(None).expanded);
+    assert!(!h.workspace.nested[&parent_id].expanded);
+    assert_eq!(git(&parent, &["rev-parse", "HEAD"]).trim(), BASE);
+    assert_eq!(git(&loose, &["rev-parse", "HEAD"]).trim(), BASE);
+}
+
+#[test]
+fn fetch_all_rejects_overlap_and_includes_worktrees_without_upstream() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    assert!(!h.workspace.can_fetch_all_repositories());
+    h.workspace.dispatch(Action::FetchAllRepositories);
+    assert!(h.workspace.batch_fetch_progress().is_none());
+    let remote = bare_remote(&root);
+    let local = clone_worktree(&root, &remote, "local", "base");
+    git(&local, &["branch", "--unset-upstream"]);
+    let local_id = h.add_repo(&local, None);
+    h.wait("local only", settled);
+    assert!(h.workspace.sidebar_pull(local_id).is_none());
+    h.workspace.dispatch(Action::FetchAllRepositories);
+    assert_eq!(h.workspace.batch_fetch_progress().unwrap().total, 1);
+    h.wait("fetch despite missing upstream", |w| {
+        settled(w) && w.can_fetch_all_repositories()
+    });
+
+    let group = h.create_group("active group");
+    let a = h.add_repo(&clone_worktree(&root, &remote, "a", "base"), Some(group));
+    let b = h.add_repo(&clone_worktree(&root, &remote, "b", "base"), None);
+    h.wait("wait for both", settled);
+    h.workspace.dispatch(Action::RefreshGroup(Some(group)));
+    let original = h.workspace.batch_fetch_progress().unwrap();
+    assert_eq!(original.total, 1);
+    assert!(h.workspace.sidebar_pull(a).is_none());
+    assert!(!h.workspace.can_fetch_all_repositories());
+    h.workspace.dispatch(Action::FetchAllRepositories);
+    assert_eq!(h.workspace.batch_fetch_progress(), Some(original));
+    h.workspace.dispatch(Action::CancelBatchFetch);
+    h.workspace.dispatch(Action::FetchAllRepositories);
+    assert!(!h.workspace.repo(b).unwrap().fetching);
+    assert!(h.workspace.batch_fetch_progress().unwrap().cancelling);
+    h.wait("finish cancelling", |ws| {
+        ws.can_fetch_all_repositories() && settled(ws)
+    });
+    h.workspace.dispatch(Action::FetchAllRepositories);
+    assert_eq!(h.workspace.batch_fetch_progress().unwrap().total, 3);
+    h.workspace.dispatch(Action::CancelBatchFetch);
+    h.wait("finish cancelling all", |ws| {
+        ws.can_fetch_all_repositories() && settled(ws)
+    });
+}
+
+#[test]
 fn group_fetch_updates_linked_worktrees_and_one_failure_can_retry() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -1554,7 +1666,7 @@ fn refresh_active_defers_collapsed_repos_and_refreshes_on_expand_with_fingerprin
 }
 
 #[test]
-fn group_fetch_fast_path_skips_detached_subrepos_and_batch_imports_many_repos() {
+fn group_fetch_includes_detached_subrepos_and_batch_imports_many_repos() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let remote = bare_remote(&root);
@@ -1588,20 +1700,19 @@ fn group_fetch_fast_path_skips_detached_subrepos_and_batch_imports_many_repos() 
         .and_then(|g| g.id)
         .expect("BatchImport group");
 
-    // Advance remote and trigger RefreshGroup: detached repos use lightweight fast-path while
-    // tracked branch repos fetch normally.
+    // Even detached worktrees may have local branches with incoming changes.
     git(&remote, &["update-ref", "refs/heads/base", UPSTREAM]);
     harness
         .workspace
         .dispatch(Action::RefreshGroup(Some(group_id)));
-    // Tracked repos (svc-00, svc-01) enter fetching; detached repos (svc-02..svc-11) skip fetch.
+    // Only the first two have a current branch. Every repository is fetched.
     let fetching_count = harness
         .workspace
         .repos
         .iter()
         .filter(|r| r.fetching)
         .count();
-    assert_eq!(fetching_count, 2);
+    assert_eq!(fetching_count, 12);
 
     harness.wait("finish group fetch on tracked repos", |ws| {
         settled(ws) && ws.repos.iter().filter(|r| r.counts == behind(1)).count() == 2
@@ -1654,8 +1765,8 @@ fn batch_fetch_reports_progress_and_can_cancel_queued_repos() {
         .batch_fetch_progress()
         .expect("active batch fetch progress");
     assert_eq!(progress.label, "CancelGroup");
-    assert_eq!(progress.total, 10);
-    assert_eq!(progress.skipped, 2);
+    assert_eq!(progress.total, 12);
+    assert_eq!(progress.skipped, 0);
     assert!(!progress.cancelling);
 
     // Immediately cancel the batch fetch and confirm all rows cleanly exit `fetching`.

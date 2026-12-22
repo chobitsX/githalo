@@ -51,6 +51,7 @@ mod shelf;
 mod sidebar;
 mod spreadsheet;
 mod stash;
+mod sync_review;
 mod tag_locations;
 mod text_field;
 mod toolbar;
@@ -383,7 +384,6 @@ pub struct DesktopView {
     sidebar_visible: bool,
     task_workspace_active: bool,
     compact_history_details: bool,
-    remote_details_expanded: bool,
     remember_sidebar_width: bool,
     sidebar_width: Option<u16>,
     sidebar_drag: Option<navigation::ColumnDrag>,
@@ -799,7 +799,6 @@ impl DesktopView {
             sidebar_visible: true,
             task_workspace_active: false,
             compact_history_details: false,
-            remote_details_expanded: false,
             remember_sidebar_width: prefs.remember_sidebar_width,
             sidebar_width: prefs.sidebar_width,
             sidebar_drag: None,
@@ -3022,7 +3021,18 @@ impl DesktopView {
                 .unwrap_or((None, None, false));
             let sync_counts = raw_counts.filter(|_| sync_issue.is_none() || historical);
             let behind = sync_counts.map_or(0, |counts| counts.behind);
-            let ahead = sync_counts.map_or(0, |counts| counts.ahead);
+            let current = repo
+                .branch_summary
+                .as_ref()
+                .filter(|_| {
+                    self.workspace.active_linked.is_none() && !repo.summary_failed && !historical
+                })
+                .and_then(|s| s.current())
+                .filter(|b| b.name == repo.branch);
+            let ahead = current.map_or_else(
+                || sync_counts.map_or(0, |counts| counts.ahead),
+                |b| b.counts.ahead,
+            );
             let historical = repo.historical;
 
             let pull_badge = format_sync_badge_count(behind).map(|text| {
@@ -3182,7 +3192,7 @@ impl DesktopView {
                 .child(
                     seg(
                         toolbar::SyncAction::Fetch,
-                        Icon::Refresh,
+                        Icon::Fetch,
                         if fetching {
                             tr!(COMMON_FETCHING_ACTION).to_owned()
                         } else {
@@ -3191,7 +3201,8 @@ impl DesktopView {
                         tr!(WINDOW_FETCH_REMOTE_UPDATES_T).to_owned(),
                         fetching.then_some(theme().brand_bg),
                         fetching.then_some(theme().brand_text),
-                        None,
+                        (opacity[toolbar::SyncAction::Fetch as usize] > 0.)
+                            .then_some(theme().brand_text),
                         None,
                     )
                     .when(!fetching, |b| {

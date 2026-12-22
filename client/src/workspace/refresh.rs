@@ -138,6 +138,15 @@ impl Workspace {
             self.refresh.previous = stamp;
         }
         if !initial {
+            // A non-current branch can move without changing HEAD's status.
+            if !fresh
+                && let Some(id) = self.selected
+                && self
+                    .repo(id)
+                    .is_some_and(|r| !r.loading && !r.summary_pending())
+            {
+                self.load_branch_counts(id);
+            }
             if !fresh || self.commits.is_empty() {
                 self.load_history();
             }

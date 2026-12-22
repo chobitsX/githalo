@@ -170,6 +170,8 @@ pub(super) enum Dialog {
     NewBranch(BranchForm),
     SetUpstream(SetUpstreamForm),
     GitReview {
+        picker: Option<Box<super::sync_review::BranchPicker>>,
+        remote: Option<Box<super::operations::RemoteReviewState>>,
         kind: ReviewDialog,
         target: WorktreeTarget,
     },
@@ -1724,7 +1726,19 @@ impl DesktopView {
                         view.dispatch(Action::FetchRepo(id), cx);
                     },
                 )];
-                if has_nested {
+                if let Some(request) = self.workspace.sidebar_pull(id) {
+                    items.push(menu_item(
+                        "pull-repo",
+                        tr!(COMMON_PULL_ACTION),
+                        None,
+                        cx,
+                        move |view, _, window, cx| {
+                            view.close_overlay(window, cx);
+                            view.request_sidebar_pull(request.clone(), group, window, cx);
+                        },
+                    ));
+                }
+                if has_nested && self.workspace.can_extend_batch_fetch() {
                     items.push(menu_item(
                         "refresh-with-nested",
                         tr!(DIALOG_FETCH_REPO_ALL_NESTED),
@@ -2498,11 +2512,33 @@ impl DesktopView {
                     .w(px(480.))
                     .child(self.set_upstream_dialog(form, viewport_height, cx));
             }
-            Dialog::GitReview { kind, target } => {
+            Dialog::GitReview {
+                kind,
+                target,
+                picker: Some(picker),
+                ..
+            } => {
+                container = container
+                    .aria_label(tr!(DIALOG_CONFIRM_GIT_OPERATION))
+                    .w((viewport_width - px(40.)).min(px(620.)))
+                    .child(self.branch_sync_dialog(kind, target, picker, viewport_height, cx));
+            }
+            Dialog::GitReview {
+                kind,
+                target,
+                picker: None,
+                remote,
+            } => {
                 container = container
                     .aria_label(tr!(DIALOG_CONFIRM_GIT_OPERATION))
                     .w((viewport_width - px(48.)).min(px(640.)))
-                    .child(self.git_review_dialog(kind, target, viewport_height, cx));
+                    .child(self.git_review_dialog(
+                        kind,
+                        target,
+                        remote.as_deref(),
+                        viewport_height,
+                        cx,
+                    ));
             }
             Dialog::SaveStash(form) => {
                 container = container

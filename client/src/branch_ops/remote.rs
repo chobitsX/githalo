@@ -107,6 +107,10 @@ impl RemotePreview {
         &self.branch_oid
     }
 
+    pub(super) fn tracking_oid(&self) -> Option<&str> {
+        self.expected_tracking_oid.as_deref()
+    }
+
     pub fn is_current_branch(&self) -> bool {
         self.is_current_branch
     }
@@ -244,7 +248,7 @@ fn preview_pull_for_branch(
         remote_ref,
         endpoint,
         tracking_ref,
-        expected_tracking_oid: None,
+        expected_tracking_oid: upstream_oid,
         outgoing: None,
     })
 }
@@ -545,7 +549,7 @@ fn default_push_ref(
     }
 }
 
-fn configured_push_ref(
+pub(super) fn configured_push_ref(
     branch: &OsStr,
     short_name: &OsStr,
     rules: &[OsString],

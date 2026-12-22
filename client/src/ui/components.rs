@@ -439,6 +439,7 @@ pub(super) enum Icon {
     Download,
     DownloadTray,
     ExpandAll,
+    Fetch,
     Eye,
     EyeOff,
     File,
@@ -479,19 +480,21 @@ pub(super) enum Icon {
 }
 
 pub(super) fn icon(kind: Icon, color: u32) -> impl IntoElement {
-    icon_canvas(kind, color, 1.25).size(rems(1.0))
+    icon_canvas(kind, Some(color), 1.25).size(rems(1.0))
 }
 
 pub(super) fn icon_sized(kind: Icon, color: u32, size_px: f32) -> impl IntoElement {
-    icon_canvas(kind, color, 1.55).size(px(size_px))
+    icon_canvas(kind, Some(color), 1.55).size(px(size_px))
 }
 
-fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
+fn icon_canvas(kind: Icon, color: Option<u32>, base_stroke: f32) -> gpui::Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let origin = bounds.origin;
-            let color: Hsla = rgb(color).into();
+            let color: Hsla = color
+                .map(|c| rgb(c).into())
+                .unwrap_or_else(|| window.text_style().color);
             let s = (bounds.size.width / px(16.)).max(0.5);
             let at = |x, y| origin + point(px(x * s), px(y * s));
             let rad = |r| point(px(r * s), px(r * s));
@@ -820,6 +823,22 @@ fn icon_canvas(kind: Icon, color: u32, base_stroke: f32) -> gpui::Canvas<()> {
                     &[(10.4, 5.4)]
                 }
                 Icon::More => &[(3.8, 8.), (8., 8.), (12.2, 8.)],
+                Icon::Fetch => {
+                    // Leave a gap before the arrow tip so the return stroke
+                    // reads distinctly even on the 16 px toolbar grid.
+                    stroke.move_to(at(4.35, 11.5));
+                    stroke.cubic_bezier_to(at(1.5, 8.45), at(2.7, 11.35), at(1.5, 10.1));
+                    stroke.cubic_bezier_to(at(4.55, 5.35), at(1.5, 6.75), at(2.85, 5.35));
+                    stroke.cubic_bezier_to(at(8., 2.6), at(4.95, 3.75), at(6.35, 2.6));
+                    stroke.cubic_bezier_to(at(11.5, 5.35), at(9.7, 2.6), at(11.1, 3.75));
+                    stroke.cubic_bezier_to(at(14.5, 8.45), at(13.2, 5.35), at(14.5, 6.75));
+                    stroke.cubic_bezier_to(at(11.4, 11.5), at(14.5, 10.2), at(13.1, 11.5));
+                    stroke.line_to(at(7.3, 11.5));
+                    stroke.move_to(at(9.45, 9.3));
+                    stroke.line_to(at(7.15, 11.5));
+                    stroke.line_to(at(9.45, 13.7));
+                    &[]
+                }
                 Icon::Refresh => {
                     draw(&[
                         (12., 5.),
@@ -1020,6 +1039,7 @@ pub(super) fn elide(text: impl Into<SharedString>) -> Div {
 
 pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> Stateful<Div> {
     let t = theme();
+    let fetch = matches!(kind, Icon::Fetch);
     div()
         .id(id)
         .role(Role::Button)
@@ -1033,8 +1053,15 @@ pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> 
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .hover(move |s| s.bg(rgb(t.hover)))
-        .child(icon(kind, t.muted))
+        .when(fetch, |button| button.text_color(rgb(t.muted)))
+        .hover(move |s| {
+            if fetch {
+                s.bg(rgb(t.brand_bg)).text_color(rgb(t.brand_text))
+            } else {
+                s.bg(rgb(t.hover))
+            }
+        })
+        .child(icon_canvas(kind, (!fetch).then_some(t.muted), 1.25).size(rems(1.0)))
 }
 
 pub(super) fn text_button(

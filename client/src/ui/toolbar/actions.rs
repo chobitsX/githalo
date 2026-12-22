@@ -339,7 +339,7 @@ pub(super) fn action_rows(
         );
         add(
             Fetch,
-            Icon::Refresh,
+            Icon::Fetch,
             msg::ACTION_FETCH_REMOTE_UPDATES,
             key_label("⇧⌘T", "Ctrl+Shift+T"),
         );

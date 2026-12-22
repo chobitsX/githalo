@@ -88,6 +88,7 @@ actions!(
         OpenCodeDiffSettings,
         // Git menu
         TriggerFetch,
+        FetchAllRepositories,
         MenuNewBranch,
         MenuManageRemotes,
         MenuConfigureProxy,
@@ -390,6 +391,7 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
         MenuItem::action(tr!(MENU_PULL_ACTION), TriggerPull),
         MenuItem::action(tr!(MENU_PUSH_ACTION), TriggerPush),
         MenuItem::action(tr!(MENU_FETCH), TriggerFetch),
+        MenuItem::action(tr!(MENU_FETCH_ALL_REPOSITORIES), FetchAllRepositories),
         MenuItem::separator(),
         MenuItem::action(tr!(COMMON_NEW_BRANCH_ACTION), MenuNewBranch),
         MenuItem::action(tr!(MENU_NEW_TAG_ACTION), MenuCreateTag),
@@ -782,6 +784,18 @@ impl DesktopView {
                 view.dispatch(Action::FetchRepo(id), cx);
             }
         }))
+        // GPUI validates native menu commands against the current dispatch tree.
+        // Keep menus installed while a batch runs or cancellation drains.
+        .when(
+            self.overlay.is_none() && self.workspace.can_fetch_all_repositories(),
+            |root| {
+                root.on_action(cx.listener(|view, _: &FetchAllRepositories, _, cx| {
+                    if view.overlay.is_none() {
+                        view.dispatch(Action::FetchAllRepositories, cx);
+                    }
+                }))
+            },
+        )
         .on_action(cx.listener(|view, _: &MenuNewBranch, window, cx| {
             if view.overlay.is_some() {
                 return;

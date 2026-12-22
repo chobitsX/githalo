@@ -1,15 +1,41 @@
 //! Repository-level navigation. A tab owns only a bookmark; mutable Git state
 //! always goes through Workspace and is validated again on activation.
 use super::*;
+use githalo::branch_ops::sync::BranchSummary;
+use githalo::workspace::SidebarPull;
 use gpui::{
     Bounds, ScrollWheelEvent, canvas, fill, linear_color_stop, linear_gradient, point, rgba, size,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub(super) struct SearchLocation {
     pub oid: String,
     pub file: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug)]
+enum SidebarReview {
+    Current(Box<SidebarPull>),
+    Branches(Arc<BranchSummary>, RemoteOperation),
+}
+
+impl SidebarReview {
+    fn target(&self) -> &WorktreeTarget {
+        match self {
+            Self::Current(pull) => pull.target(),
+            Self::Branches(summary, _) => &summary.target,
+        }
+    }
+    fn valid(&self, workspace: &Workspace) -> bool {
+        match self {
+            Self::Current(pull) => {
+                workspace.sidebar_pull(pull.target().id).as_ref() == Some(pull.as_ref())
+            }
+            Self::Branches(summary, _) => workspace.summary_is_current(summary),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -20,6 +46,7 @@ pub(super) struct Switch {
     pub closing: Option<WorktreeTarget>,
     pub locate: Option<SearchLocation>,
     pub panel: Option<Panel>,
+    review: Option<SidebarReview>,
 }
 
 #[derive(Clone)]
@@ -474,6 +501,7 @@ impl DesktopView {
                     closing: None,
                     locate: None,
                     panel: Some(panel),
+                    review: None,
                 },
                 window,
                 cx,
@@ -498,10 +526,59 @@ impl DesktopView {
             keep,
             locate,
             panel: None,
+            review: None,
             closing: None,
         };
         self.guard_tab_switch(request, window, cx);
     }
+    pub(super) fn request_sidebar_pull(
+        &mut self,
+        request: SidebarPull,
+        group: Option<GroupId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_sidebar_review(SidebarReview::Current(Box::new(request)), group, window, cx)
+    }
+
+    pub(super) fn request_branch_sync(
+        &mut self,
+        summary: Arc<BranchSummary>,
+        kind: RemoteOperation,
+        group: Option<GroupId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.request_sidebar_review(SidebarReview::Branches(summary, kind), group, window, cx)
+    }
+
+    fn request_sidebar_review(
+        &mut self,
+        request: SidebarReview,
+        group: Option<GroupId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay.is_some() || !request.valid(&self.workspace) {
+            return;
+        }
+        // The review intent belongs to this switch. Cancelling the dirty-file
+        // prompt drops it, so a later selection cannot accidentally consume it.
+        self.guard_tab_switch(
+            Switch {
+                target: Some(request.target().clone()),
+                group: Some(group),
+                keep: false,
+                closing: None,
+                locate: None,
+                panel: None,
+                review: Some(request),
+            },
+            window,
+            cx,
+        );
+    }
+
     fn guard_tab_switch(&mut self, request: Switch, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.active_target() != request.target.as_ref()
             && self.file_viewer_ui.has_dirty_editors(cx)
@@ -552,6 +629,7 @@ impl DesktopView {
                 keep: false,
                 locate: None,
                 panel: None,
+                review: None,
             },
             window,
             cx,
@@ -570,7 +648,15 @@ impl DesktopView {
             closing,
             locate,
             panel,
+            review,
         } = request;
+        if let Some(intent) = &review
+            && (target.as_ref() != Some(intent.target()) || !intent.valid(&self.workspace))
+        {
+            self.notice = Some(tr!(COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE).to_owned());
+            cx.notify();
+            return;
+        }
         if target
             .iter()
             .chain(closing.iter())
@@ -587,7 +673,10 @@ impl DesktopView {
         self.cancel_tab_file();
         self.history_details.cancel_file_location();
         let id = target.as_ref().map(|t| t.id);
-        let same = id == old && (self.workspace.active_linked.is_none() || locate.is_none());
+        // The sidebar describes the registered worktree, even if its tab
+        // currently displays a linked checkout with the same owner id.
+        let same = id == old
+            && (self.workspace.active_linked.is_none() || (locate.is_none() && review.is_none()));
         let returning = locate.is_some();
         if self.workspace.active_linked.is_none()
             && let Some(previous) = old
@@ -673,6 +762,27 @@ impl DesktopView {
         }
         self.focus.focus(window, cx);
         self.refresh_app_menus(cx);
+        if let Some(intent) = review
+            && self.overlay.is_none()
+            && self.daily_can_write()
+            && self.active_worktree() == Some(intent.target())
+        {
+            match intent {
+                SidebarReview::Current(pull) => self.open_git_review(
+                    operations::ReviewDialog::Pull {
+                        strategy: self.default_pull_strategy,
+                        branch_ref: None,
+                    },
+                    pull.target().clone(),
+                    DailyAction::PrepareSidebarPull(pull),
+                    window,
+                    cx,
+                ),
+                SidebarReview::Branches(summary, kind) => {
+                    self.open_branch_sync(summary, kind, window, cx)
+                }
+            }
+        }
         cx.notify();
     }
     fn reset_tab_transients(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {

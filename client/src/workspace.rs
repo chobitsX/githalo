@@ -53,7 +53,7 @@ pub use repo_ops::{FileInspectData, RepoOpAction, RepoOpPreview, RepoOpsState};
 use runtime::Runtime;
 pub use shelves::{ShelfAction, ShelfState};
 pub use stashes::{StashAction, StashState};
-pub use status::{BatchFetchProgress, ComparisonIssue, RepoRow};
+pub use status::{BatchFetchProgress, ComparisonIssue, RepoRow, SidebarPull};
 
 /// 后台定时自动 Fetch 的运行参数（由桌面配置同步注入）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -179,11 +179,13 @@ pub enum Action {
     SelectLinkedWorktree(Option<PathBuf>),
     ShowPanel(Panel),
     ToggleGroup(Option<GroupId>),
-    /// 仅刷新当前分支上游跟踪引用的轻量获取（供分组批量同步与既有状态回归测试使用）。
+    /// 仅刷新当前分支的上游跟踪引用。手动仓库和分组获取均使用完整远端配置。
     RefreshRepo(WorktreeId),
     /// 获取仓库全部远端的所有分支更新与标签（`git fetch --prune`），拉取同事新推送分支。
     FetchRepo(WorktreeId),
     RefreshGroup(Option<GroupId>),
+    /// Fetch all configured remotes across the registered repositories.
+    FetchAllRepositories,
     /// Cancels any queued repositories remaining in the active group/nested batch fetch.
     CancelBatchFetch,
     /// Lightweight refresh on window activation: refreshes active repo details and checks
@@ -326,6 +328,14 @@ pub struct Update(Event);
 impl Update {
     /// These display-only updates need a repaint without an editor or catalog sync.
     pub fn is_decoration(&self) -> bool {
+        // A validated remote preview is consumed directly by the open dialog.
+        // Commit previews still need sync_daily_view to prepare their patches.
+        if let Event::Daily(event) = &self.0 {
+            return matches!(
+                event.as_ref(),
+                daily::DailyEvent::Prepared(_, Ok(ReviewKind::Remote(_)))
+            );
+        }
         matches!(
             self.0,
             Event::ProjectIgnores(..)
@@ -369,6 +379,11 @@ enum Event {
         request: u64,
         target: WorktreeTarget,
         snapshot: SyncSnapshot,
+    },
+    BranchCounts {
+        target: WorktreeTarget,
+        request: u64,
+        summary: Option<Arc<crate::branch_ops::sync::BranchSummary>>,
     },
     StatusUnchanged {
         target: WorktreeTarget,
@@ -469,6 +484,8 @@ pub struct Workspace {
     pub last_tag_push: Option<(WorktreeTarget, String, String)>,
     writes: BTreeMap<WorktreeId, daily::WriteRecord>,
     batch_fetch: Option<status::BatchFetchTracker>,
+    // Rebuilt only when registrations or their shared Git directories change.
+    worktrees_by_common: std::sync::OnceLock<BTreeMap<PathBuf, Vec<WorktreeId>>>,
     pub ready: bool,
     pub board_version: u64,
     // Unlike status updates, only catalog changes can add/remove or repair a tab.
@@ -599,6 +616,7 @@ impl Workspace {
                 last_tag_push: None,
                 writes: BTreeMap::new(),
                 batch_fetch: None,
+                worktrees_by_common: Default::default(),
                 ready: false,
                 board_version: 0,
                 catalog_version: 0,
@@ -1225,6 +1243,13 @@ impl Workspace {
             }
             Action::RefreshRepo(id) => self.start_fetch(id),
             Action::FetchRepo(id) => self.start_fetch_all(id),
+            Action::FetchAllRepositories => {
+                if self.can_fetch_all_repositories() {
+                    // Registrations are unique even if a worktree belongs to several groups.
+                    let ids = self.repos.iter().map(|row| row.target.id).collect();
+                    self.start_batch_fetch(status::BatchScope::All, ids);
+                }
+            }
             Action::RefreshGroup(id) => {
                 if let Some(group) = self.groups.iter().find(|g| g.id == id) {
                     let label = if id.is_none() {
@@ -1239,7 +1264,7 @@ impl Workspace {
                             ids.extend(nested.children.iter().copied());
                         }
                     }
-                    self.start_batch_fetch(label, ids);
+                    self.start_batch_fetch(status::BatchScope::Named(label), ids);
                 }
             }
             Action::CancelBatchFetch => self.cancel_batch_fetch(),
@@ -1624,7 +1649,7 @@ impl Workspace {
                 if let Some(nested) = self.nested.get(&parent) {
                     ids.extend(nested.children.iter().copied());
                 }
-                self.start_batch_fetch(label, ids);
+                self.start_batch_fetch(status::BatchScope::Named(label), ids);
             }
             Action::ImportContainerRepos {
                 paths,
@@ -1683,6 +1708,7 @@ impl Workspace {
         let target = match &update.0 {
             Event::Status { snapshot, .. } => &snapshot.worktree,
             Event::StatusUnchanged { target }
+            | Event::BranchCounts { target, .. }
             | Event::DirtyCount {
                 target,
                 result: Ok(_),
@@ -1709,6 +1735,7 @@ impl Workspace {
             Event::Fetched { silent: true, .. }
                 | Event::FetchedAll { silent: true, .. }
                 | Event::FetchTime { .. }
+                | Event::BranchCounts { .. }
         ) {
             let version = self.board_version;
             self.apply(update);
@@ -1777,6 +1804,11 @@ impl Workspace {
                 snapshot,
             } => self.apply_active_linked_status(request, target, snapshot),
             Event::StatusUnchanged { target } => self.apply_status_unchanged(target),
+            Event::BranchCounts {
+                target,
+                request,
+                summary,
+            } => self.apply_branch_counts(target, request, summary),
             Event::DirtyCount { target, result } => self.apply_dirty_count(target, result),
             Event::Noop => {}
             Event::Fetched {
@@ -1889,6 +1921,7 @@ impl Workspace {
     }
 
     fn apply_board(&mut self, board: RegistryBoard, reload: bool) {
+        self.worktrees_by_common.take();
         self.catalog_version = self.catalog_version.wrapping_add(1);
         self.ready = true;
         self.repository_notes = board.notes;

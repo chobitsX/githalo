@@ -391,6 +391,78 @@ fn switching_worktrees_or_changing_the_index_invalidates_a_commit_review() {
 }
 
 #[test]
+fn sidebar_pull_reviews_only_the_selected_worktree_and_requires_confirmation() {
+    let mut c = Case::new();
+    let (a, path) = c.add("a");
+    let (b, other) = c.add("b");
+    c.ws.dispatch(Action::Select(a));
+    c.wait(|w| w.selected == Some(a) && !w.daily.branches_loading);
+    let before = git(&other, &["rev-parse", "HEAD"]);
+    let new = git(&c.remote, &["rev-parse", "refs/heads/upstream"]);
+    git(&c.remote, &["update-ref", "refs/heads/base", &new, &before]);
+    let request = c.ws.sidebar_pull(b).unwrap();
+    c.action(DailyAction::PrepareSidebarPull(Box::new(request.clone())));
+    assert!(c.ws.daily.review.is_none() && !c.ws.daily.preparing);
+    assert!(c.ws.daily.error.is_some());
+    c.ws.dispatch(Action::Select(b));
+    c.action(DailyAction::PrepareSidebarPull(Box::new(request.clone())));
+    c.wait(|w| !w.daily.preparing);
+    let ReviewKind::Remote(preview) = &c.ws.daily.review.as_ref().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(preview.worktree(), request.target());
+    assert_eq!(preview.kind(), RemoteOperation::Pull);
+    assert!(preview.is_current_branch());
+    assert_eq!(git(&other, &["rev-parse", "HEAD"]), before);
+    assert_eq!(
+        git(&other, &["rev-parse", "refs/remotes/origin/base"]),
+        before
+    );
+    c.action(DailyAction::CancelReview);
+    assert!(c.ws.daily.review.is_none());
+    c.action(DailyAction::PrepareSidebarPull(Box::new(request)));
+    c.wait(|w| !w.daily.preparing);
+    let review = c.ws.daily.review.as_ref().unwrap().id;
+    c.action(DailyAction::Confirm(review));
+    c.wait(|w| !w.writing(b) && w.repo(b).unwrap().last_fetch.is_some());
+    assert_eq!(git(&other, &["rev-parse", "HEAD"]), new);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), before);
+}
+
+#[test]
+fn sidebar_pull_rejects_changed_branch_or_upstream_and_late_previews() {
+    let mut c = Case::new();
+    let (a, path) = c.add("a");
+    let (b, _) = c.add("b");
+    c.ws.dispatch(Action::Select(a));
+    c.wait(|w| w.selected == Some(a) && !w.daily.branches_loading);
+    let request = c.ws.sidebar_pull(a).unwrap();
+    let original = git(&path, &["rev-parse", "HEAD"]);
+    git(
+        &path,
+        &["switch", "-q", "-c", "other", "--track", "origin/base"],
+    );
+    c.action(DailyAction::PrepareSidebarPull(Box::new(request.clone())));
+    c.wait(|w| !w.daily.preparing);
+    assert!(c.ws.daily.review.is_none() && c.ws.daily.error.is_some());
+    git(&path, &["switch", "-q", "base"]);
+    git(
+        &path,
+        &["config", "branch.base.merge", "refs/heads/upstream"],
+    );
+    c.action(DailyAction::PrepareSidebarPull(Box::new(request.clone())));
+    c.wait(|w| !w.daily.preparing);
+    assert!(c.ws.daily.review.is_none() && c.ws.daily.error.is_some());
+    git(&path, &["config", "branch.base.merge", "refs/heads/base"]);
+    c.action(DailyAction::PrepareSidebarPull(Box::new(request)));
+    assert!(c.ws.daily.preparing);
+    c.ws.dispatch(Action::Select(b));
+    c.wait(|w| w.selected == Some(b) && !w.daily.branches_loading && !w.daily.changes_loading);
+    assert!(c.ws.daily.review.is_none() && !c.ws.daily.preparing);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), original);
+}
+
+#[test]
 fn preview_and_execute_use_separate_pull_and_push_destinations() {
     let mut c = Case::new();
     let (id, path) = c.add("A");
@@ -636,4 +708,233 @@ fn warm_branch_menu_refreshes_after_an_external_ref_change() {
             .iter()
             .any(|f| f.path == Path::new("tracked-by-focus.txt"))
     );
+}
+
+#[test]
+fn repository_totals_include_other_branches_and_confirm_only_the_chosen_one() {
+    let mut c = Case::new();
+    let (id, path) = c.add("totals");
+    c.ws.dispatch(Action::Select(id));
+    c.wait(|w| w.selected == Some(id) && !w.daily.branches_loading);
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    let tip = git(&c.remote, &["rev-parse", "upstream"]);
+    for name in ["develop", "release/2.4", "remote-only"] {
+        git(
+            &c.remote,
+            &["update-ref", &format!("refs/heads/{name}"), &tip],
+        );
+        if name != "remote-only" {
+            git(&path, &["branch", "--no-track", name, "HEAD"]);
+            git(
+                &path,
+                &["config", &format!("branch.{name}.remote"), "origin"],
+            );
+            git(
+                &path,
+                &[
+                    "config",
+                    &format!("branch.{name}.merge"),
+                    &format!("refs/heads/{name}"),
+                ],
+            );
+        }
+    }
+    c.ws.dispatch(Action::FetchAllRepositories);
+    c.wait(|w| {
+        w.repo(id)
+            .unwrap()
+            .branch_summary
+            .as_ref()
+            .is_some_and(|s| s.totals.behind == 2)
+    });
+    let row = c.ws.repo(id).unwrap();
+    assert_eq!(row.counts.unwrap().behind, 0);
+    assert_eq!(row.repository_counts().unwrap().behind, 2);
+    let summary = row.branch_summary.clone().unwrap();
+    assert_eq!(summary.branches.len(), 3);
+    assert_eq!(summary.totals.ahead, 0);
+    assert!(!summary.incomplete);
+    assert_eq!(git(&path, &["rev-parse", "origin/remote-only"]), tip);
+    let &[first, second] = summary.candidates(RemoteOperation::Pull) else {
+        panic!()
+    };
+    let preview = |index| DailyAction::PrepareBranchSync {
+        summary: summary.clone(),
+        index,
+        kind: RemoteOperation::Pull,
+    };
+    c.action(preview(first));
+    c.action(DailyAction::CancelReview);
+    c.action(preview(second));
+    c.wait(|w| !w.daily.preparing);
+    let review = c.ws.daily.review.as_ref().unwrap();
+    let ReviewKind::Remote(p) = &review.kind else {
+        panic!()
+    };
+    assert!(!p.is_current_branch());
+    assert_eq!(p.branch_ref(), "refs/heads/release/2.4");
+    assert_eq!(git(&path, &["rev-parse", "release/2.4"]), head);
+    c.action(DailyAction::Confirm(review.id));
+    c.wait(|w| {
+        !w.writing(id)
+            && w.repo(id)
+                .unwrap()
+                .repository_counts()
+                .is_some_and(|s| s.behind == 1)
+    });
+    assert_eq!(git(&path, &["rev-parse", "release/2.4"]), tip);
+    assert_eq!(git(&path, &["rev-parse", "develop"]), head);
+    assert_eq!(git(&path, &["symbolic-ref", "HEAD"]), "refs/heads/base");
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+    assert!(!c.ws.summary_is_current(&summary));
+    c.action(preview(first));
+    assert!(c.ws.daily.review.is_none() && !c.ws.daily.preparing);
+}
+
+#[test]
+fn repository_totals_use_the_push_remote_and_reject_stale_tracking_refs() {
+    let mut c = Case::new();
+    let (id, path) = c.add("triangular");
+    c.ws.dispatch(Action::Select(id));
+    c.wait(|w| w.selected == Some(id) && !w.daily.branches_loading);
+    git(
+        &path,
+        &["remote", "add", "fork", c.remote.to_str().unwrap()],
+    );
+    git(&path, &["config", "branch.base.pushRemote", "fork"]);
+    git(&path, &["config", "push.default", "simple"]);
+    git(&path, &["update-ref", "refs/remotes/fork/base", "HEAD~1"]);
+    c.ws.dispatch(Action::Reload);
+    c.wait(|w| {
+        w.repo(id)
+            .unwrap()
+            .repository_counts()
+            .is_some_and(|s| s.ahead == 1)
+    });
+    let row = c.ws.repo(id).unwrap();
+    let summary = row.branch_summary.clone().unwrap();
+    let &[index] = summary.candidates(RemoteOperation::Push) else {
+        panic!()
+    };
+    let entry = &summary.branches[index];
+    assert_eq!(entry.pull.as_ref().unwrap().label, "origin/base");
+    assert_eq!(entry.push.as_ref().unwrap().label, "fork/base");
+    assert_eq!(summary.totals.behind, 0);
+    let preview = || DailyAction::PrepareBranchSync {
+        summary: summary.clone(),
+        index,
+        kind: RemoteOperation::Push,
+    };
+    c.action(preview());
+    c.wait(|w| !w.daily.preparing);
+    let ReviewKind::Remote(p) = &c.ws.daily.review.as_ref().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(p.remote(), "fork");
+    assert!(entry.matches(p));
+    c.action(DailyAction::CancelReview);
+    git(&path, &["update-ref", "refs/remotes/fork/base", "HEAD"]);
+    c.action(preview());
+    c.wait(|w| !w.daily.preparing);
+    assert!(c.ws.daily.error.is_some() && c.ws.daily.review.is_none());
+}
+
+#[test]
+fn repository_totals_keep_occupied_branches_visible_and_omit_gone_targets() {
+    let mut c = Case::new();
+    let (id, path) = c.add("work");
+    c.ws.dispatch(Action::Select(id));
+    c.wait(|w| w.selected == Some(id) && !w.daily.branches_loading);
+    git(&path, &["branch", "--no-track", "upstream", "base"]);
+    git(
+        &path,
+        &["branch", "--set-upstream-to=origin/upstream", "upstream"],
+    );
+    git(&path, &["worktree", "add", "-q", "../other", "upstream"]);
+    git(&path, &["branch", "--no-track", "gone", "base"]);
+    git(&path, &["config", "branch.gone.remote", "origin"]);
+    git(
+        &path,
+        &["config", "branch.gone.merge", "refs/heads/deleted"],
+    );
+    git(&path, &["switch", "-q", "--detach"]);
+    c.ws.dispatch(Action::RefreshGroup(None));
+    c.wait(|w| {
+        w.repo(id)
+            .unwrap()
+            .branch_summary
+            .as_ref()
+            .is_some_and(|s| s.totals.behind == 1 && s.current().is_none())
+    });
+    let summary = c.ws.repo(id).unwrap().branch_summary.clone().unwrap();
+    let &[index] = summary.candidates(RemoteOperation::Pull) else {
+        panic!()
+    };
+    assert!(summary.incomplete);
+    assert!(summary.branches[index].occupied);
+    assert_eq!(summary.branches[index].name, "upstream");
+    assert!(
+        summary
+            .branches
+            .iter()
+            .find(|b| b.name == "gone")
+            .unwrap()
+            .pull
+            .is_none()
+    );
+    c.action(DailyAction::PrepareBranchSync {
+        summary,
+        index,
+        kind: RemoteOperation::Pull,
+    });
+    assert!(c.ws.daily.error.is_some() && c.ws.daily.review.is_none() && !c.ws.daily.preparing);
+    assert_eq!(
+        git(&path, &["rev-parse", "upstream"]),
+        git(&path, &["rev-parse", "base"])
+    );
+}
+
+#[test]
+fn switching_remote_previews_revokes_confirmation_and_only_publishes_the_last_selection() {
+    let mut c = Case::new();
+    let (id, path) = c.add("quick-select");
+    c.ws.dispatch(Action::Select(id));
+    c.wait(|w| w.selected == Some(id) && !w.daily.branches_loading);
+    git(&path, &["branch", "--track", "upstream", "origin/upstream"]);
+    git(&path, &["branch", "--no-track", "untracked", "base"]);
+    let original = git(&path, &["rev-parse", "HEAD"]);
+    let target = c.ws.repo(id).unwrap().target.clone();
+    let select = |branch: &str| DailyAction::PrepareRemote {
+        target: target.clone(),
+        kind: RemoteOperation::Pull,
+        branch_ref: Some(format!("refs/heads/{branch}").into()),
+    };
+    let first = c.remote_review(id, RemoteOperation::Pull);
+    c.action(select("upstream"));
+    assert!(c.ws.daily.preparing && c.ws.daily.review.is_none());
+    c.action(DailyAction::Confirm(first));
+    assert!(!c.ws.writing(id));
+    c.action(select("untracked"));
+    c.action(select("upstream"));
+    c.wait(|w| !w.daily.preparing);
+    let review = c.ws.daily.review.as_ref().unwrap();
+    assert_ne!(review.id, first);
+    let ReviewKind::Remote(preview) = &review.kind else {
+        panic!()
+    };
+    assert_eq!(preview.branch_ref(), "refs/heads/upstream");
+    assert!(c.ws.daily.error.is_none());
+    c.action(select("untracked"));
+    c.wait(|w| !w.daily.preparing);
+    assert!(c.ws.daily.review.is_none() && c.ws.daily.error.is_some());
+    let last = c.remote_review(id, RemoteOperation::Pull);
+    c.action(DailyAction::Confirm(first));
+    assert!(c.ws.daily.error.is_none() && !c.ws.writing(id));
+    assert_eq!(c.ws.daily.review.as_ref().unwrap().id, last);
+    c.action(select("upstream"));
+    c.action(DailyAction::CancelReview);
+    c.action(DailyAction::LoadBranches);
+    c.wait(|w| !w.daily.branches_loading);
+    assert!(c.ws.daily.review.is_none() && !c.ws.daily.preparing);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), original);
 }

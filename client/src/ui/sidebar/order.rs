@@ -168,6 +168,9 @@ fn confirmed_clean(repo: &RepoRow) -> bool {
         || repo.fetching
         || repo.stale
         || repo.historical
+        || repo.summary_pending()
+        || repo.summary_failed
+        || super::repo_is_diverged(repo)
         || repo.is_dirty_loading()
         || repo.is_dirty_unscanned()
         || !repo

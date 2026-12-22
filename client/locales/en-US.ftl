@@ -1510,6 +1510,7 @@ menu-diagnostics = GitHalo v{ $version }{ "\u000A" }Engine: Rust 2024 + GPUI (GP
 menu-diff-layout = Diff Layout
 menu-engine = Engine
 menu-fast-open-source-native-desktop-git-client = A fast, open-source native desktop Git client built with Rust and GPUI — combining a multi-repo sync cockpit, full Git workflows, integrated code editor, and syntax-highlighted diffs.
+menu-fetch-all-repositories = Fetch All Repositories
 menu-fetch = Fetch
 menu-file = File
 menu-find-action-action = Find an Action…
@@ -2615,11 +2616,14 @@ sidebar-dismiss-nested-repos = Dismiss nested repos
 sidebar-diverged = { $nested-diverged } diverged
 sidebar-failed = { $failed } failed
 sidebar-failed-load-repositories = Failed to load repositories
-sidebar-fetch-group = Fetch group
+sidebar-fetching-all = Fetching all
+sidebar-fetch-all-hint = Fetch configured remote branches in all repositories, including nested repositories, without merging.
+sidebar-fetch-all-busy = Wait for the current batch to finish before fetching all repositories.
+sidebar-fetch-group = Fetch Repositories in This Group
 sidebar-fetched = Fetched
 sidebar-fetching = Fetching “{ $label }”
-sidebar-fetching-completed = Fetching “{ $label }”: { $completed }/{ $total } completed
-sidebar-fetching-done-detached-no-upstream-repos-skipped = Fetching “{ $label }”: { $completed }/{ $total } done ({ $skipped } detached/no-upstream repos skipped)
+sidebar-batch-skipped = Skipped { $skipped } busy or shared repositories
+sidebar-cancel-fetch = Cancel batch fetch
 sidebar-file-changed =
     { $files ->
         [1] · { $files } file changed
@@ -2748,7 +2752,7 @@ sidebar-sub-repo-sync =
        *[other] · { $filtered-child-matches } sub-repos to sync
     }
 sidebar-sub-repos = { $nested-total } sub-repos · { $value }
-sidebar-sub-repos-synced = { $nested-total } sub-repos · synced
+sidebar-sub-repos-total = Nested repositories · { $nested-total }
 sidebar-sub-repos-total-diverged-first-click-show-more = { $total-children } sub-repos total (diverged first); click to show more
 sidebar-sync = { $diverged-repos } to sync
 sidebar-sync-sidebar = Sync
@@ -2964,6 +2968,8 @@ sync-fetched-remote-already-up-date =
     }
 sync-fetched-remotes = Fetched remotes: { $summary }
 sync-linked-worktree-fetching-remote-references-please-wait = A linked worktree is fetching remote references. Please wait
+sync-all-repositories = All repositories
+sync-no-repositories-to-fetch = No repositories are available to fetch.
 sync-multiple-groups = Multiple Groups
 sync-new-branch =
     { $new-branches ->
@@ -2972,9 +2978,7 @@ sync-new-branch =
     }
 sync-no-remotes-configured-repository = No remotes configured for this repository
 sync-partial-failures = { " " }(partial failures: { $warning })
-sync-previous-batch-fetch-still-cancelling-wait-settle = Previous batch fetch is still cancelling; wait for it to settle
 sync-pruned = { $pruned-branches } pruned
-sync-refresh-again-when-write-operation-finishes = Refresh again when the write operation finishes
 sync-tag =
     { $updated-tags ->
         [1] { $updated-tags } tag
@@ -3203,7 +3207,7 @@ window-drop-local-repository-folder-here-or-choose = Drop a local repository or 
 window-error-details = Error Details
 window-failed-save-file = Failed to Save File
 window-fetch = Fetch
-window-fetch-remote-updates-t = Fetch Remote Updates ({ -primary-shift }T)
+window-fetch-remote-updates-t = Fetch Current Repository ({ -primary-shift }T)
 window-file-has-unsaved-changes-reloading-disk-will = This file has unsaved changes. Reloading from disk will overwrite your edits.
 window-file-has-unsaved-changes-save-before-closing-tab = This file has unsaved changes. Save before closing the tab?
 window-filter-repositories-action = Filter repositories…
@@ -3733,3 +3737,32 @@ files-pin = Keep open
 files-pin-hint = Double-click the file or its tab to keep it open.
 files-previous-preview = Loading… Still showing { $name }
 files-read-only-preview = Keep the file open for editing before saving changes.
+
+## Repository branch totals and review
+sidebar-branch-pull-total = Review incoming commits · Total { $commits } · Local branches { $count }
+sidebar-branch-push-total = Review outgoing commits · Total { $commits } · Local branches { $count }
+sync-repository-details = Branch totals · { $behind } incoming, { $ahead } outgoing
+sync-counts-unavailable = Branch status unavailable
+sync-picker-stale = Branch status changed. Close and reopen this preview.
+sync-counts-stale = Branch status could not be verified. Fetch again to retry.
+sync-counts-partial = Only local branches with available comparison targets are counted.
+sync-picker-filter = Search local or remote branches…
+sync-picker-empty = No matching branches
+sync-picker-choose = Select a branch to review
+sync-picker-hint = Totals count each branch separately. A commit can appear on more than one branch. Only the selected branch will change.
+sync-picker-total = Branches { $count } · Commits { $commits }
+sync-picker-matched = Branches { $count } of { $total } · Commits { $commits }
+sync-picker-upstream = Upstream
+sync-picker-destination = Push target
+sync-picker-pull = Incoming
+sync-picker-push = Outgoing
+sync-picker-taken = In use
+sync-picker-occupied = This branch is checked out in another worktree. Open that worktree to continue.
+sync-picker-push-diverged = The branch and its push target have diverged. Review the remote changes before pushing.
+sync-picker-ff = Fast-forward { $name } without switching branches or changing your working files.
+sync-picker-push-note = Push to { $destination } · Outgoing commits { $count }
+sync-picker-current = Review the strategy before updating the current branch and working tree.
+sync-picker-branch-diverged = This branch has diverged. Check it out first, then choose merge or rebase.
+sync-picker-selection = { $name } · Commits { $count }
+sync-picker-local = Local snapshot
+sync-picker-row = { $name } · { $destination } · { $direction } { $count }

@@ -920,6 +920,8 @@ impl DesktopView {
                 && self.active_worktree() == Some(&pending_target)
             {
                 self.overlay = Some(Overlay::Dialog(Dialog::GitReview {
+                    picker: None,
+                    remote: Some(super::operations::RemoteReviewState::new(cx)),
                     kind: ReviewDialog::Push {
                         force_with_lease: false,
                         up_to: None,
@@ -951,8 +953,9 @@ impl DesktopView {
             {
                 self.pending_pull_after_switch = None;
                 if self.overlay.is_none() && snap.branch_ref() == Some(expected_ref.as_os_str()) {
-                    self.remote_details_expanded = false;
                     self.overlay = Some(Overlay::Dialog(Dialog::GitReview {
+                        picker: None,
+                        remote: Some(super::operations::RemoteReviewState::new(cx)),
                         kind: ReviewDialog::Pull {
                             strategy: self.default_pull_strategy,
                             branch_ref: None,

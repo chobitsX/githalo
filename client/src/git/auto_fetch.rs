@@ -1,5 +1,5 @@
 //! A single budget covers preflight, all remotes and the final ref lookup.
-//! Only the synchronous automatic worker opts in. Interactive operations on
+//! Automatic fetch, local summaries and remote previews opt in. Git writes on
 //! other threads keep their own credentials, output and timeout policies.
 use super::read_process::ReadProcess;
 use std::cell::RefCell;
@@ -21,6 +21,10 @@ thread_local! {
 }
 
 pub(crate) fn with_budget<T>(owner: Weak<()>, worker: impl FnOnce() -> T) -> T {
+    with_timeout(owner, JOB_TIMEOUT, worker)
+}
+
+pub(crate) fn with_timeout<T>(owner: Weak<()>, timeout: Duration, worker: impl FnOnce() -> T) -> T {
     struct Restore(Option<Budget>);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -28,7 +32,7 @@ pub(crate) fn with_budget<T>(owner: Weak<()>, worker: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(CURRENT.replace(Some(Budget {
-        deadline: Instant::now() + JOB_TIMEOUT,
+        deadline: Instant::now() + timeout,
         owner,
     })));
     worker()

@@ -1,4 +1,5 @@
 use super::*;
+use crate::branch_ops::sync::{BranchSummary, read_summary};
 use crate::i18n::AutoFetchScope;
 use crate::registry::HistoricalCounts;
 use crate::tr;
@@ -103,9 +104,10 @@ pub(super) struct AutoFetchFlight {
     owner: Option<Arc<()>>,
 }
 
-/// Snapshot of an in-flight group or parent+nested batch fetch operation.
+/// Snapshot of an in-flight manual batch fetch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BatchFetchProgress {
+    pub all_repositories: bool,
     pub label: String,
     pub total: usize,
     pub completed: usize,
@@ -114,8 +116,15 @@ pub struct BatchFetchProgress {
     pub cancelling: bool,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum BatchScope {
+    All,
+    Named(String),
+    Multiple,
+}
+
 pub(super) struct BatchFetchTracker {
-    pub(super) label: String,
+    scope: BatchScope,
     pub(super) cancel: Arc<AtomicBool>,
     pub(super) pending: BTreeSet<WorktreeId>,
     pub(super) total: usize,
@@ -129,7 +138,12 @@ pub(super) struct BatchFetchTracker {
 impl BatchFetchTracker {
     pub(super) fn snapshot(&self) -> BatchFetchProgress {
         BatchFetchProgress {
-            label: self.label.clone(),
+            all_repositories: self.scope == BatchScope::All,
+            label: match &self.scope {
+                BatchScope::All => tr!(SYNC_ALL_REPOSITORIES).to_owned(),
+                BatchScope::Named(label) => label.clone(),
+                BatchScope::Multiple => tr!(SYNC_MULTIPLE_GROUPS).to_owned(),
+            },
             total: self.total,
             completed: self.completed,
             failed: self.failed,
@@ -149,6 +163,12 @@ pub struct RepoRow {
     pub upstream: Option<String>,
     pub upstream_is_local: bool,
     pub counts: Option<SyncCounts>,
+    /// Current branch counts remain separate from the repository-wide summary.
+    pub branch_summary: Option<Arc<BranchSummary>>,
+    pub summary_failed: bool,
+    summary_request: u64,
+    summary_owner: Option<Arc<()>>,
+    summary_checked: Option<Instant>,
     /// 工作区本地未提交改动数（由后台轻量 `dirty` 池或当前选中仓的 `staging::changes` 异步更新）。
     pub local_changes: Option<git::LocalChangesCount>,
     /// 该仓库关联的额外 linked worktree 数量（由状态读出的 `<common_dir>/worktrees` 零子进程维护）。
@@ -291,6 +311,29 @@ fn parse_sync_status(snapshot: &SyncSnapshot) -> ParsedSyncStatus {
     }
 }
 
+/// The exact branch and upstream the user saw when requesting a Pull review.
+/// Display labels and cached ahead/behind counts cannot identify a Git ref.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SidebarPull {
+    target: WorktreeTarget,
+    branch: OsString,
+    upstream: UpstreamConfig,
+}
+
+impl SidebarPull {
+    pub fn target(&self) -> &WorktreeTarget {
+        &self.target
+    }
+
+    pub(super) fn matches_preview(&self, preview: &crate::branch_ops::RemotePreview) -> bool {
+        preview.worktree() == &self.target
+            && preview.is_current_branch()
+            && preview.branch_ref() == self.branch
+            && preview.remote() == self.upstream.remote
+            && preview.remote_ref() == self.upstream.merge_ref
+    }
+}
+
 /// Why the worktree has no reliable live ahead/behind counts. A status
 /// still being read is not a failure and has no issue yet.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -306,9 +349,27 @@ pub enum ComparisonIssue {
 }
 
 impl RepoRow {
+    pub fn repository_counts(&self) -> Option<SyncCounts> {
+        self.branch_summary
+            .as_ref()
+            .map(|s| s.totals)
+            .or_else(|| (self.summary_request == 0).then_some(self.counts).flatten())
+    }
+
+    pub fn branch_counts_stale(&self) -> bool {
+        self.summary_failed || self.historical || self.failure.is_some()
+    }
+
+    pub fn summary_pending(&self) -> bool {
+        self.summary_owner.is_some()
+    }
+
     pub fn comparison_issue(&self) -> Option<ComparisonIssue> {
         if self.historical || self.failure.is_some() {
             return Some(ComparisonIssue::FetchFailed);
+        }
+        if self.summary_failed && self.issue.is_none() {
+            return Some(ComparisonIssue::ReadFailed);
         }
         if self.issue.is_none() && (self.counts.is_some() || !self.has_status()) {
             return None;
@@ -381,6 +442,11 @@ impl RepoRow {
             upstream: None,
             upstream_is_local: false,
             counts: None,
+            branch_summary: None,
+            summary_failed: false,
+            summary_request: 0,
+            summary_owner: None,
+            summary_checked: None,
             local_changes: None,
             linked_worktree_count: 0,
             issue: None,
@@ -419,7 +485,9 @@ impl RepoRow {
         self.branch = parsed.branch;
         self.issue = parsed.issue;
         if let Some((previous, message)) = &self.failure {
-            if source(previous).is_some() && source(previous) == source(&snapshot.status) {
+            if *previous == snapshot.status
+                || (source(previous).is_some() && source(previous) == source(&snapshot.status))
+            {
                 self.issue = Some(tr_format!(SyncFetchFailed, message));
                 self.counts = self.confirmed.as_ref().map(|c| c.counts);
                 self.historical_at = self.confirmed.as_ref().map(|c| c.at);
@@ -706,6 +774,71 @@ impl Workspace {
         });
     }
 
+    pub(super) fn load_branch_counts(&mut self, id: WorktreeId) {
+        let request = self.next_id();
+        let Some(row) = self.repo_mut(id) else { return };
+        if row.fetching {
+            return;
+        }
+        let target = row.target.clone();
+        let previous = row.branch_summary.clone();
+        let owner = Arc::new(());
+        let weak = Arc::downgrade(&owner);
+        row.summary_request = request;
+        row.summary_owner = Some(owner);
+        self.runtime.branch_counts.run(move || {
+            if weak.strong_count() == 0 {
+                return Event::Noop;
+            }
+            let summary =
+                git::auto_fetch::with_timeout(weak.clone(), Duration::from_secs(5), || {
+                    read_summary(&target, previous.as_deref())
+                });
+            if weak.strong_count() == 0 {
+                return Event::Noop;
+            }
+            let summary = summary.map(|next| match previous {
+                Some(old) if *old == next => old,
+                _ => Arc::new(next),
+            });
+            Event::BranchCounts {
+                target,
+                request,
+                summary,
+            }
+        });
+    }
+
+    pub(super) fn apply_branch_counts(
+        &mut self,
+        target: WorktreeTarget,
+        request: u64,
+        summary: Option<Arc<BranchSummary>>,
+    ) {
+        let Some(row) = self
+            .repo_mut(target.id)
+            .filter(|r| r.target == target && r.summary_request == request)
+        else {
+            return;
+        };
+        row.summary_owner = None;
+        row.summary_checked = Some(Instant::now());
+        let was_failed = row.summary_failed;
+        row.summary_failed = summary.is_none();
+        if let Some(next) = summary {
+            if !was_failed
+                && row
+                    .branch_summary
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, &next))
+            {
+                return;
+            }
+            row.branch_summary = Some(next);
+        }
+        self.bump_board_version();
+    }
+
     pub(super) fn apply_status_unchanged(&mut self, target: WorktreeTarget) {
         let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target) else {
             return;
@@ -714,6 +847,12 @@ impl Workspace {
         row.stale = false;
         if std::mem::take(&mut row.read_again) {
             self.start_status(target.id);
+        } else if !row.summary_pending()
+            && row
+                .summary_checked
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(15))
+        {
+            self.load_branch_counts(target.id);
         }
     }
 
@@ -725,9 +864,16 @@ impl Workspace {
         linked_worktree_count: usize,
     ) {
         let target = snapshot.worktree.clone();
-        let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target) else {
+        let Some(index) = self.repo_index(target.id) else {
             return;
         };
+        let row = &mut self.repos[index];
+        if row.target != target {
+            return;
+        }
+        if row.common != common {
+            self.worktrees_by_common.take();
+        }
         row.loading = false;
         row.stale = false;
         row.linked_worktree_count = linked_worktree_count;
@@ -781,6 +927,7 @@ impl Workspace {
             self.auto_fetch_records.remove(&target.id);
         }
         self.bump_board_version();
+        self.load_branch_counts(target.id);
         match lookup {
             Some(key) => {
                 let needs_db = verified.is_some()
@@ -876,73 +1023,70 @@ impl Workspace {
         }
     }
 
-    /// Current group/nested batch fetch progress, if any batch fetch is running.
+    pub fn can_review_summary(&self, summary: &Arc<BranchSummary>) -> bool {
+        self.active_target() == Some(&summary.target) && self.summary_is_current(summary)
+    }
+
+    pub fn summary_is_current(&self, summary: &Arc<BranchSummary>) -> bool {
+        self.repo(summary.target.id).is_some_and(|row| {
+            row.target == summary.target
+                && !row.fetching
+                && !row.branch_counts_stale()
+                && !self.writing(row.target.id)
+                && row
+                    .branch_summary
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, summary))
+        })
+    }
+
+    pub fn sidebar_pull(&self, id: WorktreeId) -> Option<SidebarPull> {
+        let row = self.repo(id)?;
+        if row.fetching || self.writing(id) || (self.selected == Some(id) && self.daily.preparing) {
+            return None;
+        }
+        let (branch, upstream, _) = source(&row.snapshot.as_ref()?.status)?;
+        Some(SidebarPull {
+            target: row.target.clone(),
+            branch: branch.to_owned(),
+            upstream: upstream.clone(),
+        })
+    }
+
     pub fn batch_fetch_progress(&self) -> Option<BatchFetchProgress> {
         self.batch_fetch.as_ref().map(BatchFetchTracker::snapshot)
     }
 
-    /// Starts a tracked batch fetch for `ids` (group or parent + nested sub-repos), skipping
-    /// repositories known to be detached or without an upstream and supporting one-click cancel.
-    pub(super) fn start_batch_fetch(&mut self, label: String, ids: Vec<WorktreeId>) {
-        if ids.is_empty() {
+    pub fn can_fetch_all_repositories(&self) -> bool {
+        self.ready && !self.repos.is_empty() && self.batch_fetch.is_none()
+    }
+
+    pub fn can_extend_batch_fetch(&self) -> bool {
+        self.batch_fetch
+            .as_ref()
+            .is_none_or(|batch| !batch.cancelling && batch.scope != BatchScope::All)
+    }
+
+    pub(super) fn start_batch_fetch(&mut self, scope: BatchScope, ids: Vec<WorktreeId>) {
+        if ids.is_empty() || !self.can_extend_batch_fetch() {
             return;
         }
-        // Deduplicate while preserving order.
-        let mut unique = Vec::with_capacity(ids.len());
-        let mut seen = BTreeSet::new();
-        for id in ids {
-            if seen.insert(id) {
-                unique.push(id);
-            }
-        }
-
-        if let Some(tracker) = self.batch_fetch.as_ref()
-            && tracker.cancelling
-        {
-            self.message =
-                Some(tr!(SYNC_PREVIOUS_BATCH_FETCH_STILL_CANCELLING_WAIT_SETTLE).to_owned());
-            return;
-        }
-
-        let reuse_active = self.batch_fetch.is_some();
-        let cancel = if reuse_active {
-            self.batch_fetch.as_ref().unwrap().cancel.clone()
-        } else {
-            Arc::new(AtomicBool::new(false))
-        };
-
-        let mut queued = Vec::new();
-        let mut skipped = 0usize;
-        for id in unique {
-            let skip_fetch = self
-                .repo(id)
-                .and_then(|row| row.snapshot.as_ref())
-                .is_some_and(|snap| {
-                    matches!(
-                        snap.status,
-                        SyncStatus::DetachedHead { .. }
-                            | SyncStatus::Branch {
-                                upstream: UpstreamStatus::NotConfigured,
-                                ..
-                            }
-                            | SyncStatus::UnbornBranch { upstream: None, .. }
-                    )
-                });
-            if skip_fetch {
-                skipped += 1;
-                self.start_status_if_changed(id);
-            } else if self.start_fetch_inner(id, Some(cancel.clone())) {
-                queued.push(id);
-            }
-        }
-
+        let cancel = self
+            .batch_fetch
+            .as_ref()
+            .map(|batch| batch.cancel.clone())
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let (queued, skipped) = self.enqueue_fetches(ids, Some(cancel.clone()));
         if queued.is_empty() {
+            if scope == BatchScope::All {
+                self.message = Some(tr!(SYNC_NO_REPOSITORIES_TO_FETCH).to_owned());
+            }
             return;
         }
 
-        if let Some(tracker) = self.batch_fetch.as_mut().filter(|t| !t.cancelling) {
-            if tracker.label != label {
-                tracker.label = tr!(SYNC_MULTIPLE_GROUPS).to_owned();
+        if let Some(tracker) = self.batch_fetch.as_mut() {
+            if tracker.scope != scope {
+                tracker.scope = BatchScope::Multiple;
             }
             for id in queued {
                 if tracker.pending.insert(id) {
@@ -951,12 +1095,11 @@ impl Workspace {
             }
             tracker.skipped += skipped;
         } else {
-            let total = queued.len();
             self.batch_fetch = Some(BatchFetchTracker {
-                label,
+                scope,
                 cancel,
+                total: queued.len(),
                 pending: queued.into_iter().collect(),
-                total,
                 completed: 0,
                 failed: 0,
                 skipped,
@@ -964,7 +1107,6 @@ impl Workspace {
                 cancelling: false,
             });
         }
-        self.bump_board_version();
     }
 
     pub(super) fn cancel_batch_fetch(&mut self) {
@@ -1025,7 +1167,7 @@ impl Workspace {
     }
 
     pub(super) fn start_fetch(&mut self, id: WorktreeId) {
-        let _ = self.start_fetch_inner(id, None);
+        self.enqueue_fetches([id], None);
     }
 
     /// 对单个仓库执行全量远端获取（拉取所有远端分支与标签，并清理远端已删除分支）。
@@ -1094,103 +1236,144 @@ impl Workspace {
         });
     }
 
-    fn start_fetch_inner(&mut self, id: WorktreeId, cancel: Option<Arc<AtomicBool>>) -> bool {
-        let common = self.repo(id).and_then(|row| row.common.as_ref()).cloned();
-        let target_tracking = self
-            .repo(id)
-            .and_then(|row| row.snapshot.as_ref())
-            .and_then(|s| tracking(&s.status))
-            .map(|(c, r)| (c.clone(), r.to_owned()));
-        if self.writes.iter().any(|(other, write)| {
-            write.running()
-                && (*other == id
-                    || common.is_some()
-                        && self.repo(*other).and_then(|r| r.common.as_ref()) == common.as_ref())
-        }) {
-            if self.selected == Some(id) {
-                self.message = Some(tr!(SYNC_REFRESH_AGAIN_WHEN_WRITE_OPERATION_FINISHES).into());
+    /// A batch fetch writes all configured tracking refs. Reserve each common
+    /// directory once, even for worktrees tracking different branches.
+    fn enqueue_fetches(
+        &mut self,
+        ids: impl IntoIterator<Item = WorktreeId>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> (Vec<WorktreeId>, usize) {
+        let writing: BTreeSet<_> = self
+            .writes
+            .iter()
+            .filter(|(_, write)| write.running())
+            .filter_map(|(&id, _)| self.repo(id)?.common.as_deref())
+            .collect();
+        let mut reserved: BTreeSet<&Path> = self
+            .repos
+            .iter()
+            .filter(|row| row.fetching)
+            .filter_map(|row| row.common.as_deref())
+            .collect();
+        let mut seen = BTreeSet::new();
+        let mut queued = Vec::new();
+        let mut skipped = 0;
+        let mut selected_busy = false;
+        for id in ids {
+            if !seen.insert(id) {
+                continue;
             }
-            return false;
+            let Some(row) = self.repo(id) else {
+                continue;
+            };
+            if self.writing(id)
+                || row
+                    .common
+                    .as_deref()
+                    .is_some_and(|dir| writing.contains(dir))
+            {
+                selected_busy |= self.selected == Some(id);
+                skipped += 1;
+                continue;
+            }
+            if row.fetching
+                || row
+                    .common
+                    .as_deref()
+                    .is_some_and(|dir| !reserved.insert(dir))
+            {
+                skipped += 1;
+                continue;
+            }
+            queued.push(id);
         }
-        // Avoid concurrent fetches writing the exact same remote-tracking ref in a shared common_dir.
-        if let Some(ref common_dir) = common
-            && self.repos.iter().any(|r| {
-                r.target.id != id
-                    && r.fetching
-                    && r.common.as_ref() == Some(common_dir)
-                    && (target_tracking.is_none()
-                        || r.snapshot
-                            .as_ref()
-                            .and_then(|s| tracking(&s.status))
-                            .map(|(c, rf)| (c.clone(), rf.to_owned()))
-                            == target_tracking)
-            })
-        {
-            return false;
+
+        if selected_busy {
+            self.message = Some(tr!(SYNC_FETCH_AGAIN_WHEN_WRITE_OPERATION_FINISHES).into());
         }
-        let Some(row) = self.repo(id) else {
-            return false;
-        };
-        if row.fetching {
-            return false;
-        }
-        let target = row.target.clone();
-        self.cancel_queued_auto_fetch_for(id, common.as_deref());
-        let auto_fetch_barriers = self.in_flight_auto_fetch_barriers(id, common.as_deref());
-        if let Some(row) = self.repo_mut(id) {
+        for &id in &queued {
+            let row = self.repo_mut(id).expect("registered worktree");
             row.fetching = true;
-        }
-        self.bump_board_version();
-        let fetch = self.runtime.fetch.clone();
-        let events = self.runtime.events_sender();
-        self.runtime.status.execute(move || {
-            if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-                let _ = events.send_blocking(Update(Event::FetchCancelled { target }));
-                return;
-            }
-            let result = git::read_sync_with_common(&target);
-            let mut before = result.snapshot;
-            let mut common = result.common;
-            fetch.run(move || {
-                if !auto_fetch_barriers.is_empty() {
-                    for barrier in &auto_fetch_barriers {
-                        barrier.wait();
-                    }
-                    if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-                        return Event::FetchCancelled {
-                            target: before.worktree,
-                        };
-                    }
-                    let refreshed = git::read_sync_with_common(&target);
-                    before = refreshed.snapshot;
-                    common = refreshed.common;
-                } else if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
-                    return Event::FetchCancelled {
-                        target: before.worktree,
+            let target = row.target.clone();
+            let common = row.common.clone();
+            self.cancel_queued_auto_fetch_for(id, common.as_deref());
+            let barriers = self.in_flight_auto_fetch_barriers(id, common.as_deref());
+            let cancel = cancel.clone();
+            // Keep a large batch out of the local status pool. Read the branch
+            // only once a fetch worker is available, after any automatic job exits.
+            self.runtime.fetch.run(move || {
+                let cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+                if cancelled() {
+                    return Event::FetchCancelled { target };
+                }
+                for barrier in barriers {
+                    barrier.wait();
+                }
+                if cancelled() {
+                    return Event::FetchCancelled { target };
+                }
+                let read = git::read_sync_with_common(&target);
+                if cancelled() {
+                    return Event::FetchCancelled { target };
+                }
+                if cancel.is_some() {
+                    // Match single-repository Fetch, preserving FETCH_HEAD in batches.
+                    let result = git::fetch_all_remotes_silent(&read.snapshot);
+                    return Event::FetchedAll {
+                        before: read.snapshot,
+                        common: read.common,
+                        result,
+                        at: SystemTime::now(),
+                        silent: false,
                     };
                 }
-                let result = git::fetch_upstream(&before);
+                let result = git::fetch_upstream(&read.snapshot);
                 Event::Fetched {
-                    before,
-                    common,
+                    before: read.snapshot,
+                    common: read.common,
                     result,
                     at: SystemTime::now(),
                     silent: false,
                 }
             });
-        });
-        true
+        }
+        if !queued.is_empty() {
+            self.bump_board_version();
+        }
+        (queued, skipped)
+    }
+
+    // A batch may deliver many results in the same frame. Only visit the
+    // linked worktrees of each result, not the entire board for each one.
+    fn common_members(&self, common: &Path) -> &[WorktreeId] {
+        self.worktrees_by_common
+            .get_or_init(|| {
+                let mut members = BTreeMap::<PathBuf, Vec<WorktreeId>>::new();
+                for row in &self.repos {
+                    if let Some(dir) = &row.common {
+                        members.entry(dir.clone()).or_default().push(row.target.id);
+                    }
+                }
+                members
+            })
+            .get(common)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub(super) fn related_worktrees(&self, target: &WorktreeTarget) -> Vec<WorktreeId> {
-        let common = self.repo(target.id).and_then(|row| row.common.as_ref());
-        self.repos
-            .iter()
-            .filter(|row| {
-                row.target == *target || (common.is_some() && row.common.as_ref() == common)
-            })
-            .map(|row| row.target.id)
-            .collect()
+        // An active linked checkout shares its registered owner's ID but
+        // has its own root and path revision. Include that owner's Git locks.
+        let Some(row) = self.repo(target.id) else {
+            return Vec::new();
+        };
+        match row.common.as_deref() {
+            Some(common) => self.common_members(common).to_vec(),
+            None if row.target == *target || self.active_target() == Some(target) => {
+                vec![target.id]
+            }
+            None => Vec::new(),
+        }
     }
 
     // A command reporting "up to date" can still follow an external fetch
@@ -1332,7 +1515,15 @@ impl Workspace {
             return;
         }
 
+        let batch = self
+            .batch_fetch
+            .as_ref()
+            .is_some_and(|b| b.pending.contains(&target.id));
+        let failed = !result
+            .as_ref()
+            .is_ok_and(|outcome| outcome.warnings.is_empty());
         let Some(row) = self.repo_mut(target.id).filter(|r| r.target == target) else {
+            self.record_batch_fetch_settlement(target.id, failed, false);
             self.pump_auto_fetch();
             return;
         };
@@ -1341,18 +1532,29 @@ impl Workspace {
         let mut affected = vec![target.id];
         match result {
             Err(err) => {
-                self.message = Some(tr_format!(SyncFetchFailedErr, err));
+                if !batch {
+                    self.message = Some(tr_format!(SyncFetchFailedErr, err));
+                }
                 if let Some(row) = self.repo_mut(target.id) {
                     row.failure = Some((before.status, err));
                     row.publish();
                 }
             }
             Ok(outcome) => {
-                let summary = format_fetch_all_summary(&outcome);
+                if !batch {
+                    self.message = Some(format_fetch_all_summary(&outcome));
+                }
+                let warnings = outcome.warnings.join(tr!(WARNING_SEPARATOR));
                 affected = self.record_full_fetch(&target, common.as_deref(), outcome, at, false);
-                self.message = Some(summary);
+                if !warnings.is_empty()
+                    && let Some(row) = self.repo_mut(target.id)
+                {
+                    row.failure = Some((before.status, warnings));
+                    row.publish();
+                }
             }
         }
+        self.record_batch_fetch_settlement(target.id, failed, false);
         self.refresh_fetch_results(affected);
         self.pump_auto_fetch();
     }
@@ -1413,12 +1615,12 @@ impl Workspace {
             .iter()
             .any(|s| reftext.starts_with(s));
         let mut save = vec![target.clone()];
-        if shared && common.is_some() {
-            for sibling in &self.repos {
-                if sibling.target == *target || sibling.common.as_deref() != common {
+        if shared && let Some(common) = common {
+            for &id in self.common_members(common) {
+                let Some(sibling) = self.repo(id).filter(|r| r.target != *target) else {
                     continue;
-                }
-                affected.push(sibling.target.id);
+                };
+                affected.push(id);
                 if sibling.snapshot.as_ref().and_then(|s| tracking(&s.status))
                     == Some((&config, tracking_ref.as_os_str()))
                 {
@@ -1696,14 +1898,18 @@ impl Workspace {
         if self.auto_fetch_queue.is_empty() {
             return;
         }
-        let matching: BTreeSet<WorktreeId> = self
-            .repos
-            .iter()
-            .filter(|r| r.target.id == id || (common.is_some() && r.common.as_deref() == common))
-            .map(|r| r.target.id)
-            .collect();
-        self.auto_fetch_queue
-            .retain(|job| job.id != id && !matching.contains(&job.id));
+        // The automatic queue is bounded. Look up its entries instead of
+        // scanning all registered worktrees for every manual fetch.
+        let repos = &self.repos;
+        self.auto_fetch_queue.retain(|job| {
+            job.id != id
+                && common.is_none_or(|dir| {
+                    repos
+                        .binary_search_by_key(&job.id, |r| r.target.id)
+                        .ok()
+                        .is_none_or(|index| repos[index].common.as_deref() != Some(dir))
+                })
+        });
     }
 
     // Revoke ownership first. Manual operations still wait on the worker's

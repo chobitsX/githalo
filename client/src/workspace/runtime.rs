@@ -20,10 +20,15 @@ pub(super) struct LatestRead(Option<std::sync::Arc<()>>);
 
 impl LatestRead {
     pub fn start(&mut self) -> impl Fn() -> bool + Send + Sync + use<> {
+        let weak = self.start_token();
+        move || weak.strong_count() != 0
+    }
+
+    pub(super) fn start_token(&mut self) -> std::sync::Weak<()> {
         let token = std::sync::Arc::new(());
         let weak = std::sync::Arc::downgrade(&token);
         self.0 = Some(token);
-        move || weak.strong_count() != 0
+        weak
     }
 
     pub fn cancel(&mut self) {
@@ -102,6 +107,7 @@ pub(super) struct Runtime {
     /// 彻底避免预取队列对切仓首屏 History/Changes/Diff 产生队头阻塞。
     pub(super) prefetch: Pool,
     pub(super) fetch: Pool,
+    pub(super) branch_counts: Pool,
     /// 低并发独立线程池：专用于后台静默自动 Fetch，避免队头阻塞手动 Fetch / 本地状态池，
     /// 并确保 write -> auto_fetch 与 fetch -> auto_fetch 单向等待无环永不死锁。
     pub(super) auto_fetch: Pool,
@@ -211,6 +217,7 @@ impl Runtime {
                 detail: Pool::new("details", detail_threads, events.clone()),
                 prefetch: Pool::new("prefetch", 2, events.clone()),
                 fetch: Pool::new("fetch", fetch_threads, events.clone()),
+                branch_counts: Pool::new("branch-counts", 2, events.clone()),
                 auto_fetch: Pool::new("auto-fetch", 2, events.clone()),
                 // Allow concurrent writes across distinct repositories (e.g. pulling one sub-repo
                 // while committing or pushing another); same-worktree & shared-common-dir

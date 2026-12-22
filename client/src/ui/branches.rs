@@ -3530,6 +3530,15 @@ fn render_branch_row(
             };
             let menu_snap = snapshot.cloned();
             let occupied = occupied_path.is_some();
+            let delta = snapshot
+                .and_then(|s| {
+                    view.workspace
+                        .repo(s.worktree().id)
+                        .filter(|r| !r.summary_failed && &r.target == s.worktree())
+                })
+                .and_then(|r| r.branch_summary.as_ref())
+                .and_then(|s| s.branch(&reference, &oid));
+            let ahead = delta.map_or(ahead, |b| b.counts.ahead as usize);
             let has_counts = !occupied && (behind > 0 || ahead > 0);
             let upstream_hint = upstream
                 .clone()
@@ -3573,7 +3582,11 @@ fn render_branch_row(
                     ));
                 }
                 if ahead > 0 {
-                    let up_desc = upstream.as_deref().unwrap_or("");
+                    let up_desc = delta
+                        .and_then(|b| b.push.as_ref())
+                        .map(|d| d.label.as_str())
+                        .or(upstream.as_deref())
+                        .unwrap_or("");
                     let tip = match (is_current, up_desc.is_empty()) {
                         (true, false) => tr_format!(BranchMenuPushAhead, full_name, up_desc, ahead),
                         (true, true) => {

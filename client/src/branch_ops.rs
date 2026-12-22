@@ -15,6 +15,7 @@ use crate::git::{
 use crate::worktree::WorktreeTarget;
 
 mod remote;
+pub mod sync;
 pub mod tag_locations;
 
 pub use remote::{

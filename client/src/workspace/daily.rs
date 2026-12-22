@@ -79,6 +79,12 @@ pub enum DailyAction {
         name: String,
         checkout: bool,
     },
+    PrepareSidebarPull(Box<super::SidebarPull>),
+    PrepareBranchSync {
+        summary: Arc<branch_ops::sync::BranchSummary>,
+        index: usize,
+        kind: RemoteOperation,
+    },
     PrepareRemote {
         target: WorktreeTarget,
         kind: RemoteOperation,
@@ -156,6 +162,7 @@ pub struct DailyState {
     branch_stamp: Option<super::refresh::RefStamp>,
     branch_checked: Option<std::time::Instant>,
     review_request: u64,
+    review_read: LatestRead,
 }
 
 impl DailyState {
@@ -355,6 +362,7 @@ impl Workspace {
     }
 
     pub(super) fn cancel_review(&mut self) {
+        self.daily.review_read.cancel();
         self.daily.review_request = self.next_id();
         self.daily.preparing = false;
         self.daily.review = None;
@@ -525,15 +533,37 @@ impl Workspace {
         true
     }
 
-    fn prepare_review(&mut self, f: impl FnOnce() -> Result<ReviewKind, String> + Send + 'static) {
+    // A remote preview is local and read-only. Replacing its token stops
+    // obsolete Git processes as well as queued work. Writes use a separate path.
+    fn prepare_remote_review(
+        &mut self,
+        f: impl FnOnce() -> Result<ReviewKind, String> + Send + 'static,
+    ) {
+        self.prepare_review(move |owner| {
+            crate::git::auto_fetch::with_timeout(owner, std::time::Duration::from_secs(10), f)
+        });
+    }
+
+    fn prepare_review(
+        &mut self,
+        f: impl FnOnce(std::sync::Weak<()>) -> Result<ReviewKind, String> + Send + 'static,
+    ) {
         self.cancel_review();
         self.daily.preparing = true;
         self.daily.error = None;
         self.message = None;
         let serial = self.daily.review_request;
-        self.runtime
-            .detail
-            .run(move || event(DailyEvent::Prepared(serial, f())));
+        let owner = self.daily.review_read.start_token();
+        self.runtime.detail.run(move || {
+            if owner.strong_count() == 0 {
+                return Event::Noop;
+            }
+            let result = f(owner.clone());
+            if owner.strong_count() == 0 {
+                return Event::Noop;
+            }
+            event(DailyEvent::Prepared(serial, result))
+        });
     }
 
     pub(super) fn write(
@@ -813,7 +843,7 @@ impl Workspace {
                     self.daily_error(tr!(WORKING_SELECT_HUNKS_SPECIFIC_FILE));
                     return;
                 }
-                self.prepare_review(move || {
+                self.prepare_review(move |_| {
                     let (scope, label) = match diff {
                         None => (
                             CommitScope::AllStaged,
@@ -876,7 +906,7 @@ impl Workspace {
                     self.daily_error(tr!(WORKING_SELECT_FILES_COMMIT));
                     return;
                 }
-                self.prepare_review(move || {
+                self.prepare_review(move |_| {
                     let total = include_full.len() + include_staged_only.len();
                     let label = if include_staged_only.is_empty() {
                         tr_format!(WorkingSelectedFiles, total)
@@ -899,6 +929,60 @@ impl Workspace {
                     })
                 });
             }
+            DailyAction::PrepareBranchSync {
+                summary,
+                index,
+                kind,
+            } => {
+                let Some(branch) = summary.branches.get(index) else {
+                    return;
+                };
+                if !self.can_review_summary(&summary)
+                    || branch.count(kind) == 0
+                    || branch.occupied
+                    || (kind == RemoteOperation::Push && branch.push_diverged)
+                {
+                    self.daily_error(tr!(COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE));
+                    return;
+                }
+                self.prepare_remote_review(move || {
+                    let branch = &summary.branches[index];
+                    let target = &summary.target;
+                    let preview = match (kind, branch.current) {
+                        (RemoteOperation::Pull, true) => branch_ops::preview_pull(target),
+                        (RemoteOperation::Push, true) => branch_ops::preview_push(target),
+                        (RemoteOperation::Pull, false) => {
+                            branch_ops::preview_pull_branch(target, &branch.reference)
+                        }
+                        (RemoteOperation::Push, false) => {
+                            branch_ops::preview_push_branch(target, &branch.reference)
+                        }
+                    }?;
+                    if !branch.matches(&preview) {
+                        return Err(tr!(COMMON_PREVIEW_CHANGED_SELECT_BRANCH_AGAIN).to_owned());
+                    }
+                    Ok(ReviewKind::Remote(Arc::new(preview)))
+                });
+            }
+            DailyAction::PrepareSidebarPull(request) => {
+                if self.active_target() != Some(request.target())
+                    || self.sidebar_pull(request.target().id).as_ref() != Some(request.as_ref())
+                {
+                    self.daily_error(tr!(COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE));
+                    return;
+                }
+                self.prepare_remote_review(move || {
+                    // Read HEAD and its upstream on the worker. Never fall back to
+                    // another branch if either changed during the tab switch.
+                    let preview = branch_ops::preview_pull(request.target())?;
+                    if !request.matches_preview(&preview) {
+                        return Err(
+                            tr!(COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE).to_owned()
+                        );
+                    }
+                    Ok(ReviewKind::Remote(Arc::new(preview)))
+                });
+            }
             DailyAction::PrepareRemote {
                 target,
                 kind,
@@ -907,7 +991,7 @@ impl Workspace {
                 if !self.valid_target(&target) {
                     return;
                 }
-                self.prepare_review(move || {
+                self.prepare_remote_review(move || {
                     let preview = match (kind, branch_ref.as_deref()) {
                         (RemoteOperation::Pull, None) => branch_ops::preview_pull(&target),
                         (RemoteOperation::Pull, Some(branch_ref)) => {

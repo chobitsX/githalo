@@ -5,6 +5,7 @@ pub(super) use panel_highlight::PanelHighlight;
 
 use order::{Edge, apply_group_repo_order, ordered_groups, sort_nested_children};
 
+use githalo::branch_ops::RemoteOperation;
 use githalo::i18n::is_zh;
 use githalo::tr;
 use githalo::tr_format;
@@ -15,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use githalo::workspace::{
-    Action, ComparisonIssue, DailyAction, FileGitStatus, GroupId, GroupView, Panel, RepoRow,
-    format_fetch_time,
+    Action, BatchFetchProgress, ComparisonIssue, DailyAction, FileGitStatus, GroupId, GroupView,
+    Panel, RepoRow, format_fetch_time,
 };
 use githalo::worktree::WorktreeId;
 use gpui::{
@@ -283,12 +284,12 @@ impl RepoFilter {
 }
 
 fn repo_is_diverged(repo: &RepoRow) -> bool {
-    repo.counts
+    repo.repository_counts()
         .is_some_and(|counts| counts.behind > 0 || counts.ahead > 0)
 }
 
 fn repo_is_live_diverged(repo: &RepoRow) -> bool {
-    !repo.historical && repo_is_diverged(repo)
+    !repo.branch_counts_stale() && repo_is_diverged(repo)
 }
 
 fn repo_is_dirty(repo: &RepoRow) -> bool {
@@ -426,6 +427,34 @@ fn format_badge_count(count: usize) -> String {
         "99+".to_owned()
     } else {
         count.to_string()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BatchHeaderLayout {
+    Full,
+    Compact,
+    Counter,
+}
+
+fn batch_header_layout(
+    width: Pixels,
+    scale: f32,
+    drawer_button: bool,
+    total: usize,
+) -> BatchHeaderLayout {
+    // Budget the toolbar padding, button gaps and 1.5 rem actions first.
+    // Use the total for both halves of the counter so 9 → 10 cannot move Cancel.
+    let buttons = if drawer_button { 5. } else { 4. };
+    let available = (f32::from(width) - 16. - buttons * 3.) / scale - buttons * 24.;
+    let digits = total.max(1).ilog10() + 1;
+    let remaining = available - (16. * digits as f32 + 6.);
+    if remaining >= 160. {
+        BatchHeaderLayout::Full
+    } else if remaining >= 94. {
+        BatchHeaderLayout::Compact
+    } else {
+        BatchHeaderLayout::Counter
     }
 }
 
@@ -643,7 +672,6 @@ impl DesktopView {
             if group.id.is_none() && group.members.is_empty() {
                 continue;
             }
-            let total_member_count = group.members.len();
             let mut visible_members: Vec<WorktreeId> = if !filtering {
                 group.members.clone()
             } else {
@@ -673,13 +701,43 @@ impl DesktopView {
             }
             visible_group_count += 1;
 
-            // Use the same direct group members for counts and navigation.
+            // Count each matching worktree once, including collapsed children.
             let mut summary = GroupSummary::default();
+            let mut counted = std::collections::HashSet::new();
             for &id in &visible_members {
-                if let Some(repo) = self.workspace.repo(id) {
-                    summary.add(repo);
+                let children = self
+                    .workspace
+                    .nested
+                    .get(&id)
+                    .into_iter()
+                    .flat_map(|n| &n.children);
+                for &target in std::iter::once(&id).chain(children) {
+                    if (!filtering || repo_matches(target))
+                        && counted.insert(target)
+                        && let Some(repo) = self.workspace.repo(target)
+                    {
+                        summary.add(repo);
+                    }
                 }
             }
+            let total_member_count = if filtering {
+                group
+                    .members
+                    .iter()
+                    .flat_map(|id| {
+                        let children = self
+                            .workspace
+                            .nested
+                            .get(id)
+                            .into_iter()
+                            .flat_map(|n| &n.children);
+                        std::iter::once(id).chain(children)
+                    })
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+            } else {
+                counted.len()
+            };
             let inspection = next_key
                 .inspection
                 .filter(|request| request.group == group.id)
@@ -688,7 +746,7 @@ impl DesktopView {
             rows.push(SidebarRow::GroupHeader {
                 group_id: group.id,
                 group_index,
-                visible_member_count: visible_members.len(),
+                visible_member_count: counted.len(),
                 total_member_count,
                 filtering,
                 summary,
@@ -716,11 +774,7 @@ impl DesktopView {
                             let mut dirty = 0usize;
                             for &child_id in &n.children {
                                 if let Some(child) = self.workspace.repo(child_id) {
-                                    if child
-                                        .counts
-                                        .filter(|_| child.issue.is_none() && !child.historical)
-                                        .is_some_and(|c| c.behind > 0 || c.ahead > 0)
-                                    {
+                                    if repo_is_live_diverged(child) {
                                         diverged += 1;
                                     }
                                     if repo_is_dirty(child) {
@@ -751,8 +805,11 @@ impl DesktopView {
                     Vec::new()
                 };
                 let show_filtered_children = filtering && !matched_children.is_empty();
-                let should_show_children =
-                    nested.is_some() && (show_filtered_children || nested_expanded_raw);
+                let inspected_child = inspection
+                    .map(|d| d.inspection.target)
+                    .filter(|target| nested.is_some_and(|n| n.children.contains(target)));
+                let should_show_children = nested.is_some()
+                    && (show_filtered_children || nested_expanded_raw || inspected_child.is_some());
                 let matched_self = repo_matches(member_id);
                 let filtered_child_matches = matched_children.len();
 
@@ -826,7 +883,7 @@ impl DesktopView {
                     let visible_children = select_visible_nested_children(
                         &sorted_children,
                         current_limit,
-                        self.workspace.selected,
+                        inspected_child.or(self.workspace.selected),
                     );
                     let remaining = total_children.saturating_sub(visible_children.len());
                     let is_expanded_beyond_default =
@@ -836,8 +893,12 @@ impl DesktopView {
                         let child_id = child.target.id;
                         let child_selected = self.workspace.selected == Some(child_id)
                             && visible_group == Some(group.id);
+                        let detail = inspection.filter(|d| d.inspection.target == child_id);
+                        if detail.is_some() {
+                            inspected_row = Some(rows.len());
+                        }
                         rows.push(SidebarRow::Repo {
-                            detail: None,
+                            detail,
                             id: child_id,
                             group: group.id,
                             nested_parent: Some(member_id),
@@ -1336,6 +1397,117 @@ impl DesktopView {
         }
     }
 
+    fn batch_fetch_controls(
+        progress: &BatchFetchProgress,
+        layout: BatchHeaderLayout,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = theme();
+        let stopping = progress.cancelling;
+        let full = layout == BatchHeaderLayout::Full;
+        let title = if stopping {
+            tr_format!(SidebarCancellingAction, label = progress.label)
+        } else if progress.all_repositories {
+            tr!(SIDEBAR_FETCHING_ALL).to_owned()
+        } else {
+            tr_format!(SidebarFetching, label = progress.label)
+        };
+        let counter = format!("{}/{}", progress.completed, progress.total);
+        let mut tip = format!("{title} · {counter}");
+        if progress.skipped > 0 {
+            tip.push('\n');
+            tip.push_str(&tr_format!(SidebarBatchSkipped, skipped = progress.skipped));
+        }
+        let failed =
+            (progress.failed > 0).then(|| tr_format!(SidebarFailed, failed = progress.failed));
+        if let Some(failed) = &failed {
+            tip.push('\n');
+            tip.push_str(failed);
+        }
+        let accent = if stopping { t.warning } else { t.brand_text };
+        let cancel_hint = if stopping {
+            tr!(SIDEBAR_STOPPING)
+        } else {
+            tr!(SIDEBAR_CANCEL_FETCH)
+        };
+        let cancel = if full {
+            let label = if stopping {
+                tr!(SIDEBAR_STOPPING)
+            } else {
+                tr!(COMMON_CANCEL)
+            };
+            command_button("cancel-batch-fetch", label, false, !stopping)
+                .h(rems(1.3))
+                .px(px(4.))
+                .w(rems(if is_zh() { 2.9 } else { 3.9 }))
+                .text_size(rems(0.68))
+                .aria_label(cancel_hint)
+                .tooltip(tooltip(cancel_hint.to_owned()))
+        } else if stopping {
+            div()
+                .id("cancel-batch-fetch")
+                .role(Role::Status)
+                .aria_label(cancel_hint)
+                .tooltip(tooltip(cancel_hint.to_owned()))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .size(rems(1.5))
+                .child(icon(Icon::HistoryClock, t.muted))
+        } else {
+            icon_button("cancel-batch-fetch", Icon::Close, cancel_hint).size(rems(1.5))
+        };
+        let cancel = cancel.when(!stopping, |b| {
+            b.cursor_pointer()
+                .on_click(cx.listener(|view, _, _, cx| view.dispatch(Action::CancelBatchFetch, cx)))
+        });
+
+        let status = div()
+            .id("batch-fetch-progress")
+            .role(Role::Status)
+            .aria_label(tip.clone())
+            .tooltip(tooltip(tip))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(5.))
+            .text_size(rems(0.70))
+            .text_color(rgb(accent))
+            .when(layout == BatchHeaderLayout::Counter, |row| {
+                row.justify_center()
+            })
+            .when(layout != BatchHeaderLayout::Counter, |row| {
+                let label = if full && !stopping {
+                    title
+                } else {
+                    progress.label.clone()
+                };
+                row.child(elide(label).flex_1().text_ellipsis_middle())
+            })
+            .when_some(failed.filter(|_| full), |row, label| {
+                row.child(div().flex_shrink_0().text_color(rgb(t.error)).child(label))
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(!full && progress.failed > 0, |count| {
+                        count.text_color(rgb(t.error))
+                    })
+                    .child(counter),
+            );
+        div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .items_center()
+            .gap(px(4.))
+            .child(status)
+            .child(cancel)
+    }
+
     fn repositories(&self, width: Pixels, viewport_height: Pixels, cx: &mut Context<Self>) -> Div {
         let cache = &self.sidebar_board_cache;
         let total_repos = cache.total_repos;
@@ -1350,7 +1522,9 @@ impl DesktopView {
         let filter_mode = self.repo_filter_mode;
         let filtering = has_query || filter_mode != RepoFilterMode::All;
 
-        let summary_label: Option<AnyElement> = (total_repos > 0).then(|| {
+        let scale = self.ui_scale as f32 / 100.;
+        let batch = self.workspace.batch_fetch_progress();
+        let summary_label: Option<AnyElement> = (batch.is_none() && total_repos > 0).then(|| {
             let actionable = cache.actionable_repos;
             let label = match filtering {
                 true => tr_format!(SidebarMatched, matched_repo_count, total_repos),
@@ -1394,31 +1568,95 @@ impl DesktopView {
         let inspecting = cache.inspection.is_some();
         let short_search =
             (has_query || inspecting) && viewport_height < px(400. * self.ui_scale as f32 / 100.);
+        let fetch_all = if self.workspace.can_fetch_all_repositories() {
+            icon_button(
+                "fetch-all-repositories",
+                Icon::Fetch,
+                tr!(MENU_FETCH_ALL_REPOSITORIES),
+            )
+            .aria_description(tr!(SIDEBAR_FETCH_ALL_HINT))
+            .cursor_pointer()
+            .on_click(cx.listener(|view, _, _, cx| {
+                view.dispatch(Action::FetchAllRepositories, cx);
+            }))
+        } else {
+            let hint = if batch.is_some() {
+                tr!(SIDEBAR_FETCH_ALL_BUSY)
+            } else {
+                tr!(SYNC_NO_REPOSITORIES_TO_FETCH)
+            };
+            div()
+                .id("fetch-all-repositories")
+                .role(Role::Button)
+                .aria_label(tr!(MENU_FETCH_ALL_REPOSITORIES))
+                .aria_description(hint)
+                .tooltip(tooltip(hint.to_owned()))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .child(icon(Icon::Fetch, theme().subtle))
+                .opacity(0.48)
+        };
+        let show_drawer_button = !drawer_shown && !self.show_branches_panel;
+        let batch_controls = batch.as_ref().map(|progress| {
+            let layout = batch_header_layout(width, scale, show_drawer_button, progress.total);
+            (progress, layout)
+        });
+        // Leave room for three-digit counts and Cancel at the minimum width.
+        // Keep the same spacing before, during and after a batch.
+        let tight_toolbar = width < px(250. * scale);
         let toolbar = div()
+            .relative()
             .h(rems(2.44))
-            .px(px(8.))
+            .px(px(if tight_toolbar { 4. } else { 8. }))
             .flex()
             .flex_shrink_0()
             .items_center()
             .border_b_1()
             .border_color(rgb(theme().border))
-            .gap(px(3.))
-            .child(
-                elide(tr!(SIDEBAR_REPOS))
-                    .id("library-title")
-                    .tooltip(tooltip(status_tip))
-                    .flex_shrink_0()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(rems(0.94)),
+            .gap(px(if tight_toolbar { 1. } else { 3. }))
+            .when(
+                !matches!(batch_controls, Some((_, BatchHeaderLayout::Counter))),
+                |bar| {
+                    bar.child(
+                        elide(tr!(SIDEBAR_REPOS))
+                            .id("library-title")
+                            .tooltip(tooltip(status_tip))
+                            .flex_shrink_0()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(rems(0.94)),
+                    )
+                },
             )
             .children(summary_label)
-            .child(div().flex_1())
+            .when(batch.is_none(), |bar| bar.child(div().flex_1()))
+            .when_some(batch_controls, |bar, (progress, layout)| {
+                // Anchor the progress line to the bottom edge. Fetching must never
+                // change the list viewport, its scroll offset or the drawer height.
+                let ratio = progress.completed as f32 / progress.total.max(1) as f32;
+                bar.child(Self::batch_fetch_controls(progress, layout, cx))
+                    .child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .bottom_0()
+                            .h(px(2.))
+                            .w(gpui::relative(ratio.min(1.)))
+                            .bg(rgb(if progress.cancelling {
+                                theme().warning
+                            } else {
+                                theme().brand
+                            })),
+                    )
+            })
             .child(
                 icon_button(
                     "add",
                     Icon::Add,
                     tr!(SIDEBAR_ADD_LOCAL_REPO_CLONE_INIT_NEW_GROUP),
                 )
+                .cursor_pointer()
                 .size(rems(1.5))
                 .on_click(cx.listener(
                     |view, event: &gpui::ClickEvent, window, cx| {
@@ -1426,18 +1664,21 @@ impl DesktopView {
                     },
                 )),
             )
+            .child(fetch_all.size(rems(1.5)))
             .child(
                 icon_button("reload", Icon::Reload, tr!(SIDEBAR_RELOAD_LOCAL_STATUS))
+                    .cursor_pointer()
                     .size(rems(1.5))
                     .on_click(cx.listener(|view, _, _, cx| view.dispatch(Action::Reload, cx))),
             )
-            .when(!drawer_shown && !self.show_branches_panel, |bar| {
+            .when(show_drawer_button, |bar| {
                 bar.child(
                     icon_button(
                         "reopen-branches-drawer",
                         Icon::Branch,
                         tr!(SIDEBAR_SHOW_BRANCHES_TAGS_DRAWER),
                     )
+                    .cursor_pointer()
                     .size(rems(1.5))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.show_branches_drawer = true;
@@ -1449,6 +1690,7 @@ impl DesktopView {
             })
             .child(
                 icon_button("collapse-library", Icon::PanelLeft, tr!(NAV_SIDE))
+                    .cursor_pointer()
                     .size(rems(1.5))
                     .on_click(cx.listener(|view, _, _, cx| view.toggle_library(cx))),
             );
@@ -1473,7 +1715,6 @@ impl DesktopView {
                     .child(self.repo_filter.clone())
             });
 
-        let scale = self.ui_scale as f32 / 100.;
         let show_filter_dots = f32::from(width) >= 240. * scale;
         let filter_bar = (total_repos > 0).then(|| {
             let dirty_tip = if dirty_repos > 0 {
@@ -1767,157 +2008,6 @@ impl DesktopView {
                 },
             );
 
-        let batch_fetch_banner = self.workspace.batch_fetch_progress().map(|progress| {
-            let ratio = if progress.total == 0 {
-                0.0
-            } else {
-                (progress.completed as f32 / progress.total as f32).clamp(0.0, 1.0)
-            };
-            let title = if progress.cancelling {
-                tr_format!(SidebarCancellingAction, label = progress.label)
-            } else {
-                tr_format!(SidebarFetching, label = progress.label)
-            };
-            let counter = format!("{}/{}", progress.completed, progress.total);
-            let fail_badge =
-                (progress.failed > 0).then(|| tr_format!(SidebarFailed, failed = progress.failed));
-            let tip = if progress.skipped > 0 {
-                tr_format!(
-                    SidebarFetchingDoneDetachedNoUpstreamReposSkipped,
-                    label = progress.label,
-                    completed = progress.completed,
-                    total = progress.total,
-                    skipped = progress.skipped
-                )
-            } else {
-                tr_format!(
-                    SidebarFetchingCompleted,
-                    label = progress.label,
-                    completed = progress.completed,
-                    total = progress.total
-                )
-            };
-            let (bg, border, accent) = if progress.cancelling {
-                (theme().warn_bg, theme().warn_border, theme().warning)
-            } else {
-                (theme().brand_bg, theme().brand_border, theme().brand_text)
-            };
-            let cancel_disabled = progress.cancelling;
-
-            div()
-                .id("batch-fetch-banner")
-                .mx(px(6.))
-                .mt(px(3.))
-                .mb(px(2.))
-                .px(px(8.))
-                .py(px(5.))
-                .flex_shrink_0()
-                .rounded(px(6.))
-                .bg(rgb(bg))
-                .border_1()
-                .border_color(rgb(border))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                    view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .size(px(5.5))
-                                .flex_shrink_0()
-                                .rounded(px(999.))
-                                .bg(rgb(accent)),
-                        )
-                        .child(
-                            elide(title)
-                                .flex_1()
-                                .text_size(rems(0.71))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(accent)),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(rems(0.68))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(accent))
-                                .child(counter),
-                        )
-                        .when_some(fail_badge, |row, text| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(rems(0.66))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(theme().error))
-                                    .child(text),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("cancel-batch-fetch")
-                                .role(Role::Button)
-                                .tab_index(0)
-                                .flex_shrink_0()
-                                .px(px(6.))
-                                .h(px(18.))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(rgb(border))
-                                .bg(rgb(theme().card))
-                                .flex()
-                                .items_center()
-                                .text_size(rems(0.64))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(if cancel_disabled {
-                                    theme().subtle
-                                } else {
-                                    theme().text
-                                }))
-                                .when(!cancel_disabled, |btn| {
-                                    btn.hover(|s| {
-                                        s.bg(rgb(theme().danger_bg))
-                                            .border_color(rgb(theme().error))
-                                            .text_color(rgb(theme().error))
-                                    })
-                                    .on_click(cx.listener(
-                                        |view, _, _, cx| {
-                                            view.dispatch(Action::CancelBatchFetch, cx);
-                                        },
-                                    ))
-                                })
-                                .child(if cancel_disabled {
-                                    tr!(SIDEBAR_STOPPING)
-                                } else {
-                                    tr!(COMMON_CANCEL)
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(3.))
-                        .rounded(px(999.))
-                        .bg(rgb(theme().card))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded(px(999.))
-                                .bg(rgb(accent))
-                                .w(gpui::relative(ratio.max(0.06))),
-                        ),
-                )
-        });
-
-        let banner_visible = batch_fetch_banner.is_some();
         div()
             .flex()
             .flex_col()
@@ -1926,17 +2016,10 @@ impl DesktopView {
             .child(toolbar)
             .children(search_bar)
             .children(filter_bar)
-            .children(batch_fetch_banner)
             .child(board)
             .when(drawer_shown && !short_search, |col| {
-                let banner_height = if banner_visible { px(45.) } else { px(0.) };
                 let detail_space = if inspecting { px(54. * scale) } else { px(0.) };
-                col.child(
-                    self.sidebar_branches_drawer(
-                        viewport_height - banner_height - detail_space,
-                        cx,
-                    ),
-                )
+                col.child(self.sidebar_branches_drawer(viewport_height - detail_space, cx))
             })
             .children(
                 selected
@@ -2174,10 +2257,19 @@ impl DesktopView {
         } else {
             summary
         };
-        let toggle = div()
-            .id(("toggle-group", group_key))
+        // Only the name and the free space beside it start a group drag.
+        // The disclosure and the action buttons have independent hit targets.
+        let group_body = div()
+            .id(("group-body", group_key))
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .items_center()
+            .gap(px(5.))
             .when_some(id, |row, id| {
-                row.cursor(gpui::CursorStyle::OpenHand).on_drag(
+                // GPUI takes the drag cursor from the base style, before hover.
+                row.cursor_grabbing().hover(|s| s.cursor_grab()).on_drag(
                     DraggedGroup {
                         id,
                         name: group_title.clone(),
@@ -2185,24 +2277,6 @@ impl DesktopView {
                     |group, offset, _, cx| cx.new(|_| DragRepoBadge(group.name.clone(), offset)),
                 )
             })
-            .role(Role::Button)
-            .aria_label(group_title.clone())
-            .aria_description(summary.clone())
-            .tooltip(tooltip(summary))
-            .aria_expanded(expanded)
-            .tab_index(0)
-            .flex()
-            .items_center()
-            .flex_1()
-            .min_w_0()
-            .h(rems(1.625))
-            .px(px(4.))
-            .pr(rems(if !has_members { 1.7 } else { 4.95 }))
-            .gap(px(5.))
-            .rounded(px(5.))
-            .hover(|s| s.bg(rgb(theme().hover)))
-            .focus_visible(|s| s.bg(rgb(theme().hover)))
-            .child(icon(disclosure, theme().subtle))
             .child(
                 elide(group_title.clone())
                     .text_size(rems(0.75))
@@ -2228,7 +2302,28 @@ impl DesktopView {
                 compact_issue,
                 entity,
                 window,
-            ))
+            ));
+        let toggle = div()
+            .id(("toggle-group", group_key))
+            .role(Role::Button)
+            .aria_label(group_title.clone())
+            .aria_description(summary.clone())
+            .tooltip(tooltip(summary))
+            .aria_expanded(expanded)
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .flex_1()
+            .min_w_0()
+            .h(rems(1.625))
+            .px(px(4.))
+            .gap(px(5.))
+            .rounded(px(5.))
+            .cursor_pointer()
+            .group_hover("repo-group-header", |s| s.bg(rgb(theme().hover)))
+            .focus_visible(|s| s.bg(rgb(theme().hover)))
+            .child(icon(disclosure, theme().subtle))
+            .child(group_body)
             .on_click(
                 window.listener_for(entity, move |view, event: &gpui::ClickEvent, _, cx| {
                     if event.click_count() == 1 {
@@ -2249,8 +2344,10 @@ impl DesktopView {
 
         // Keep the action slots in the layout. Mouse focus can survive closing
         // the search dialog, so reveal on keyboard focus, not general focus.
+        let can_fetch_group = self.workspace.can_extend_batch_fetch();
         let group_action = |name: &'static str, icon, label: &'static str| {
             icon_button((name, group_key), icon, label)
+                .cursor_pointer()
                 .size(rems(1.5))
                 .opacity(if window.last_input_was_touch() {
                     1.
@@ -2264,7 +2361,6 @@ impl DesktopView {
                         .border_1()
                         .border_color(rgb(theme().brand))
                 })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         };
 
         div()
@@ -2273,7 +2369,6 @@ impl DesktopView {
             .w_full()
             .role(Role::Group)
             .aria_label(group_title)
-            .relative()
             .flex()
             .items_center()
             .min_w_0()
@@ -2335,10 +2430,8 @@ impl DesktopView {
             .child(toggle)
             .child(
                 div()
-                    .absolute()
-                    .right_0()
-                    .top(px(5.))
                     .flex()
+                    .flex_shrink_0()
                     .items_center()
                     .gap(px(1.))
                     .when(has_members, |actions| {
@@ -2353,20 +2446,33 @@ impl DesktopView {
                                         },
                                     )),
                             )
-                            .child(
-                                group_action(
-                                    "refresh-group",
-                                    Icon::Refresh,
-                                    tr!(SIDEBAR_FETCH_GROUP),
+                            .when(can_fetch_group, |actions| {
+                                actions.child(
+                                    group_action(
+                                        "refresh-group",
+                                        Icon::Fetch,
+                                        tr!(SIDEBAR_FETCH_GROUP),
+                                    )
+                                    .on_click(
+                                        window.listener_for(entity, move |view, _, _, cx| {
+                                            cx.stop_propagation();
+                                            view.dispatch(Action::RefreshGroup(id), cx);
+                                        }),
+                                    ),
                                 )
-                                .on_click(window.listener_for(
-                                    entity,
-                                    move |view, _, _, cx| {
-                                        cx.stop_propagation();
-                                        view.dispatch(Action::RefreshGroup(id), cx);
-                                    },
-                                )),
-                            )
+                            })
+                            .when(!can_fetch_group, |actions| {
+                                actions.child(
+                                    div()
+                                        .size(rems(1.5))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(0.)
+                                        .group_hover("repo-group-header", |s| s.opacity(0.4))
+                                        .child(icon(Icon::Fetch, theme().muted)),
+                                )
+                            })
                     })
                     .child(
                         icon_button(
@@ -2374,6 +2480,7 @@ impl DesktopView {
                             Icon::More,
                             tr!(SIDEBAR_GROUP_ACTIONS),
                         )
+                        .cursor_pointer()
                         .size(rems(1.5))
                         .on_click(window.listener_for(
                             entity,
@@ -2860,11 +2967,13 @@ impl DesktopView {
             None
         } else if repo.loading && !repo.has_status() {
             Some(tr!(SIDEBAR_LOADING_STATUS_ACTION).to_owned())
+        } else if repo.summary_failed && repo.issue.is_none() {
+            Some(tr!(SYNC_COUNTS_UNAVAILABLE).to_owned())
         } else {
             repo.issue.clone()
         };
         let is_transient_status = repo.fetching || (repo.loading && !repo.has_status());
-        let count_is_historical = repo.historical;
+        let count_is_historical = repo.branch_counts_stale();
 
         let wt_count = repo.linked_worktree_count;
         let wt_badge = (wt_count > 0).then(|| {
@@ -2953,37 +3062,113 @@ impl DesktopView {
                 .child(badge_text)
         });
 
-        // Keep the down/up lanes aligned even when only one is non-zero.
+        // Both lanes describe this worktree's local branches. The title bar
+        // continues to show the current branch only. Keep empty lanes aligned.
         let sync_badges = repo
-            .counts
+            .repository_counts()
             .filter(|c| c.behind > 0 || c.ahead > 0)
             .map(|counts| {
-                let lane = |label: Option<String>, color| {
-                    div()
+                let lane = |op: RemoteOperation, n: u64| {
+                    let pull = op == RemoteOperation::Pull;
+                    let color = if count_is_historical {
+                        theme().warning
+                    } else if pull {
+                        theme().link
+                    } else {
+                        theme().success
+                    };
+                    let mut slot = div()
                         .min_w(rems(1.45))
                         .text_right()
                         .text_size(rems(0.70))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(if count_is_historical {
-                            theme().warning
-                        } else {
-                            color
-                        }))
-                        .children(label)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(color));
+                    if n == 0 {
+                        return slot.into_any_element();
+                    }
+                    slot = slot.child(if pull {
+                        format!("↓{n}")
+                    } else {
+                        format!("↑{n}")
+                    });
+                    let Some(summary) = repo.branch_summary.as_ref() else {
+                        return slot.into_any_element();
+                    };
+                    let label = if pull {
+                        tr_format!(
+                            SidebarBranchPullTotal,
+                            count = summary.candidates(op).len(),
+                            commits = n
+                        )
+                    } else {
+                        tr_format!(
+                            SidebarBranchPushTotal,
+                            count = summary.candidates(op).len(),
+                            commits = n
+                        )
+                    };
+                    let available = !count_is_historical
+                        && !repo.fetching
+                        && !self.workspace.writing(id)
+                        && !(self.workspace.selected == Some(id) && self.workspace.daily.preparing);
+                    let slot = slot
+                        .id((
+                            if pull {
+                                "sidebar-review-pull"
+                            } else {
+                                "sidebar-review-push"
+                            },
+                            row_key,
+                        ))
+                        .line_height(rems(1.25))
+                        .rounded(px(4.));
+                    if !available {
+                        return slot
+                            .tooltip(tooltip(if count_is_historical {
+                                tr!(SYNC_COUNTS_STALE).to_owned()
+                            } else {
+                                tr!(WINDOW_BUSY).to_owned()
+                            }))
+                            .into_any_element();
+                    }
+                    let summary = summary.clone();
+                    let bg = if pull {
+                        theme().accent_bg
+                    } else {
+                        theme().success_bg
+                    };
+                    slot.role(Role::Button)
+                        .aria_label(label.clone())
+                        .tooltip(tooltip(label))
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(bg)).underline())
+                        .focus_visible(move |s| s.bg(rgb(bg)).underline())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(window.listener_for(
+                            entity,
+                            move |view, event: &gpui::ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                if event.click_count() == 1 || event.is_keyboard() {
+                                    view.request_branch_sync(
+                                        summary.clone(),
+                                        op,
+                                        group,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        ))
+                        .into_any_element()
                 };
                 div()
                     .flex()
                     .items_center()
                     .flex_shrink_0()
                     .gap(px(2.))
-                    .child(lane(
-                        (counts.behind > 0).then(|| format!("↓{}", counts.behind)),
-                        theme().link,
-                    ))
-                    .child(lane(
-                        (counts.ahead > 0).then(|| format!("↑{}", counts.ahead)),
-                        theme().success,
-                    ))
+                    .child(lane(RemoteOperation::Pull, counts.behind))
+                    .child(lane(RemoteOperation::Push, counts.ahead))
             });
 
         let nested_counts = match (nested_diverged > 0, nested_dirty > 0) {
@@ -3019,6 +3204,8 @@ impl DesktopView {
             tr!(SIDEBAR_REPOSITORY_ACTIONS),
         )
         .size(rems(1.25))
+        .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .opacity(if selected { 1. } else { 0. })
         .group_hover("repo-row", |s| s.opacity(1.))
         .on_click(window.listener_for(
@@ -3436,7 +3623,7 @@ impl DesktopView {
                                                 .push(tr_format!(SidebarModified, nested_dirty));
                                         }
                                         if segments.is_empty() {
-                                            tr_format!(SidebarSubReposSynced, nested_total)
+                                            tr_format!(SidebarSubReposTotal, nested_total)
                                         } else {
                                             tr_format!(
                                                 SidebarSubRepos,
@@ -3505,7 +3692,7 @@ impl DesktopView {
             && filter_mode == RepoFilterMode::Diverged
             && repo_is_live_diverged(repo)
         {
-            repo.counts.map(|c| {
+            repo.repository_counts().map(|c| {
                 let text = match (c.behind > 0, c.ahead > 0) {
                     (true, true) => {
                         tr_format!(SidebarPullPush, behind = c.behind, ahead = c.ahead)
@@ -3647,7 +3834,7 @@ impl DesktopView {
         let time = repo.last_fetch.map(format_fetch_time).unwrap_or_else(|| {
             if repo.upstream_is_local {
                 tr!(COMMON_LOCAL).into()
-            } else if repo.counts.is_some() {
+            } else if repo.repository_counts().is_some() {
                 tr!(SIDEBAR_UNKNOWN).into()
             } else {
                 "—".into()
@@ -4269,10 +4456,15 @@ fn repo_hover_summary(repo: &RepoRow, fetch_failed: bool) -> String {
             tr_format!(SidebarLocalChange, files = changes.files)
         });
     }
-    if let Some(counts) = repo.counts
+    if let Some(counts) = repo.repository_counts()
         && (counts.behind > 0 || counts.ahead > 0)
     {
         parts.push(format!("↓{} ↑{}", counts.behind, counts.ahead));
+    }
+    if repo.summary_failed {
+        parts.push(tr!(SYNC_COUNTS_STALE).to_owned());
+    } else if repo.branch_summary.as_ref().is_some_and(|s| s.incomplete) {
+        parts.push(tr!(SYNC_COUNTS_PARTIAL).to_owned());
     }
     if fetch_failed {
         parts.push(tr!(SIDEBAR_AUTO_FETCH_FAILED).to_owned());
@@ -4743,6 +4935,23 @@ mod tests {
             &SidebarRow::BackgroundDirtyScanning
         ));
         assert!(!sidebar_row_same_slot(&top_dirty, &bg_scanning));
+    }
+
+    #[test]
+    fn fetch_header_reserves_the_counter_and_cancel_at_each_scale() {
+        for scale in [0.8, 1., 1.25, 1.3] {
+            let layout = |width: f32, extra, total| {
+                batch_header_layout(px(width * scale), scale, extra, total)
+            };
+            assert_eq!(layout(385., false, 82), BatchHeaderLayout::Full);
+            assert_eq!(
+                layout(DEFAULT_SIDEBAR_MIN_WIDTH, false, 82),
+                BatchHeaderLayout::Full
+            );
+            assert_eq!(layout(300., true, 82), BatchHeaderLayout::Compact);
+            assert_eq!(layout(216., true, 500), BatchHeaderLayout::Counter);
+            assert_eq!(layout(216., false, 7), BatchHeaderLayout::Counter);
+        }
     }
 
     #[test]

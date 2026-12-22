@@ -612,7 +612,7 @@ pub fn fetch_all_remotes(snapshot: &SyncSnapshot) -> Result<FetchAllOutcome, Str
     fetch_all_remotes_inner(snapshot, true)
 }
 
-/// 后台静默自动获取全量远端更新（不写入 `FETCH_HEAD`，避免影响手动 `git merge FETCH_HEAD` 等本地状态）。
+/// 批量及后台自动获取全量远端更新（不写入 `FETCH_HEAD`，避免影响手动 `git merge FETCH_HEAD` 等本地状态）。
 pub fn fetch_all_remotes_silent(snapshot: &SyncSnapshot) -> Result<FetchAllOutcome, String> {
     fetch_all_remotes_inner(snapshot, false)
 }

@@ -49,7 +49,7 @@ fn branch_matches_preview(expected: Option<&OsStr>, preview: &RemotePreview) -> 
 }
 
 impl ReviewDialog {
-    fn blocked_fast_forward(&self, review: &DailyReview) -> bool {
+    pub(super) fn blocked_fast_forward(&self, review: &DailyReview) -> bool {
         matches!(
             self,
             Self::Pull {
@@ -77,7 +77,7 @@ impl ReviewDialog {
         }
     }
 
-    fn confirm_label(&self) -> &'static str {
+    pub(super) fn confirm_label(&self) -> &'static str {
         match self {
             Self::Commit { push_after: true } => tr!(REVIEW_COMMIT_OPEN_PUSH),
             Self::Commit { push_after: false } => tr!(REVIEW_COMMIT),
@@ -94,7 +94,7 @@ impl ReviewDialog {
         }
     }
 
-    fn matches(&self, target: &WorktreeTarget, review: &DailyReview) -> bool {
+    pub(super) fn matches(&self, target: &WorktreeTarget, review: &DailyReview) -> bool {
         match (self, &review.kind) {
             (Self::Commit { .. }, ReviewKind::Commit { preview, .. }) => {
                 &preview.worktree == target
@@ -110,6 +110,94 @@ impl ReviewDialog {
                     && branch_matches_preview(branch_ref.as_deref(), preview)
             }
             _ => false,
+        }
+    }
+}
+
+/// The switcher lives as long as its dialog. Only the four visible choices
+/// are retained, in their original order, regardless of which one is active.
+#[derive(Default)]
+pub(super) struct RemoteReviewState {
+    choices: std::cell::OnceCell<Vec<RemoteChoice>>,
+    expanded: bool,
+    scroll: gpui::ScrollHandle,
+    show_progress: bool,
+    progress_timer: Option<gpui::Task<()>>,
+}
+
+struct RemoteChoice {
+    branch: LocalBranch,
+    current: bool,
+    count: usize,
+    destination: Option<String>,
+    // For display during revalidation only. Confirm always reads DailyReview.
+    last: Option<Arc<RemotePreview>>,
+}
+
+impl RemoteChoice {
+    fn diverged(&self) -> bool {
+        self.last.as_deref().map_or_else(
+            || self.branch.ahead > 0 && self.branch.behind > 0,
+            RemotePreview::is_known_diverged,
+        )
+    }
+
+    fn matches(&self, requested: Option<&OsStr>) -> bool {
+        requested.map_or(self.current, |r| r == self.branch.reference)
+    }
+}
+
+impl RemoteReviewState {
+    pub(super) fn new(cx: &mut Context<DesktopView>) -> Box<Self> {
+        let mut state = Box::<Self>::default();
+        state.start_validation(cx);
+        state
+    }
+
+    fn start_validation(&mut self, cx: &mut Context<DesktopView>) {
+        self.show_progress = false;
+        // Replacing the task cancels the old delay, including on dismissal.
+        self.progress_timer = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(160))
+                .await;
+            let _ = view.update(cx, |v, cx| {
+                if v.workspace.daily.preparing
+                    && let Some(Overlay::Dialog(Dialog::GitReview {
+                        remote: Some(state),
+                        ..
+                    })) = &mut v.overlay
+                {
+                    state.show_progress = true;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn active(&self, kind: &ReviewDialog) -> Option<&RemoteChoice> {
+        self.choices
+            .get()?
+            .iter()
+            .find(|row| row.matches(kind.branch()))
+    }
+
+    fn accepts(&self, kind: &ReviewDialog, review: &DailyReview) -> bool {
+        let ReviewKind::Remote(preview) = &review.kind else {
+            return false;
+        };
+        self.active(kind).is_none_or(|row| {
+            preview.branch_ref() == row.branch.reference
+                && preview.is_current_branch() == row.current
+        })
+    }
+}
+
+impl ReviewDialog {
+    fn branch(&self) -> Option<&OsStr> {
+        match self {
+            Self::Pull { branch_ref, .. } | Self::Push { branch_ref, .. } => branch_ref.as_deref(),
+            Self::Commit { .. } => None,
         }
     }
 }
@@ -878,53 +966,74 @@ impl DesktopView {
         }
     }
 
-    pub(super) fn switch_remote_review_branch(
-        &mut self,
-        branch_ref: Option<OsString>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(Overlay::Dialog(Dialog::GitReview { kind, target })) = self.overlay.as_ref()
+    fn switch_remote_review_branch(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::GitReview {
+            kind,
+            target,
+            remote: Some(state),
+            ..
+        })) = self.overlay.as_mut()
         else {
             return;
         };
-        let target = target.clone();
-        if !self.daily_can_write() || self.active_worktree() != Some(&target) {
+        if self.workspace.active_target() != Some(target)
+            || self.workspace.writing(target.id)
+            || self
+                .workspace
+                .repo(target.id)
+                .is_none_or(|row| row.fetching)
+        {
             return;
         }
-        let (op, next_kind) = match kind {
-            ReviewDialog::Pull { strategy, .. } => (
-                RemoteOperation::Pull,
-                ReviewDialog::Pull {
-                    strategy: *strategy,
-                    branch_ref: branch_ref.clone(),
-                },
-            ),
+        let Some(rows) = state.choices.get_mut() else {
+            return;
+        };
+        let Some(next) = rows.get(index) else { return };
+        if next.matches(kind.branch()) {
+            return;
+        }
+        let branch_ref = (!next.current).then(|| next.branch.reference.clone());
+        if let Some(review) = self.workspace.daily.review.as_ref()
+            && kind.matches(target, review)
+            && let ReviewKind::Remote(preview) = &review.kind
+            && let Some(row) = rows
+                .iter_mut()
+                .find(|r| r.branch.reference == preview.branch_ref())
+        {
+            row.last = Some(preview.clone());
+        }
+        let operation = match kind {
+            ReviewDialog::Pull {
+                branch_ref: selected,
+                ..
+            } => {
+                *selected = branch_ref.clone();
+                RemoteOperation::Pull
+            }
             ReviewDialog::Push {
+                branch_ref: selected,
                 force_with_lease,
                 up_to: None,
-                ..
-            } => (
-                RemoteOperation::Push,
-                ReviewDialog::Push {
-                    force_with_lease: *force_with_lease,
-                    up_to: None,
-                    branch_ref: branch_ref.clone(),
-                },
-            ),
+            } => {
+                *selected = branch_ref.clone();
+                // Consent to overwrite history is specific to one destination.
+                *force_with_lease = false;
+                RemoteOperation::Push
+            }
             _ => return,
         };
-        self.open_git_review(
-            next_kind,
-            target.clone(),
+        state.scroll.set_offset(gpui::Point::default());
+        state.start_validation(cx);
+        // Replace the read in place. This invalidates the old confirmation
+        // immediately without reopening the dialog or resyncing other panels.
+        self.workspace.dispatch(githalo::workspace::Action::Daily(
             DailyAction::PrepareRemote {
-                target,
-                kind: op,
+                target: target.clone(),
+                kind: operation,
                 branch_ref,
             },
-            window,
-            cx,
-        );
+        ));
+        cx.notify();
     }
 
     fn checkout_and_pull_review_branch(
@@ -939,6 +1048,13 @@ impl DesktopView {
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };
+        if !matches!(self.workspace.daily.review.as_ref().map(|review| &review.kind),
+            Some(ReviewKind::Remote(p)) if p.worktree() == &target
+                && p.kind() == RemoteOperation::Pull && !p.is_current_branch()
+                && p.branch_ref() == branch_ref && p.is_known_diverged())
+        {
+            return;
+        }
         let Some(snapshot) = self
             .active_branch_snapshot()
             .filter(|s| s.worktree() == &target)
@@ -992,16 +1108,36 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.remote_details_expanded = false;
-        self.open_confirmation(Dialog::GitReview { kind, target }, window, cx);
+        let remote =
+            (!matches!(kind, ReviewDialog::Commit { .. })).then(|| RemoteReviewState::new(cx));
+        self.open_confirmation(
+            Dialog::GitReview {
+                kind,
+                target,
+                picker: None,
+                remote,
+            },
+            window,
+            cx,
+        );
         self.dispatch_daily(action, cx);
     }
 
-    fn confirm_git_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Overlay::Dialog(Dialog::GitReview { kind, target })) = self.overlay.as_ref()
+    pub(super) fn confirm_git_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::GitReview {
+            kind,
+            target,
+            picker,
+            remote,
+        })) = self.overlay.as_ref()
         else {
             return;
         };
+        if let Some(picker) = picker
+            && !picker.can_confirm(self, kind)
+        {
+            return;
+        }
         let kind = kind.clone();
         let target = target.clone();
         if !self.daily_can_write() || self.active_worktree() != Some(&target) {
@@ -1016,7 +1152,12 @@ impl DesktopView {
         else {
             return;
         };
-        if self.daily_ui.review_loader.pending() || kind.blocked_fast_forward(review_ref) {
+        if remote
+            .as_ref()
+            .is_some_and(|r| !r.accepts(&kind, review_ref))
+            || self.daily_ui.review_loader.pending()
+            || kind.blocked_fast_forward(review_ref)
+        {
             return;
         }
         let review_id = review_ref.id;
@@ -1080,7 +1221,7 @@ impl DesktopView {
     // Follow the target bound to the failed preview, including a non-HEAD
     // branch. Opening the existing form never submits it.
     fn inspect_review_branch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(Overlay::Dialog(Dialog::GitReview { kind, target })) = &self.overlay else {
+        let Some(Overlay::Dialog(Dialog::GitReview { kind, target, .. })) = &self.overlay else {
             return;
         };
         let Some(snapshot) = self
@@ -1117,130 +1258,146 @@ impl DesktopView {
         &self,
         kind: &ReviewDialog,
         target: &WorktreeTarget,
+        remote: Option<&RemoteReviewState>,
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
         let daily = &self.workspace.daily;
+        if let Some(state) = remote {
+            self.populate_remote_choices(state, kind, target);
+        }
         let current = self.active_worktree() == Some(target);
-        let review = daily
-            .review
-            .as_ref()
-            .filter(|review| current && kind.matches(target, review));
+        let review = daily.review.as_ref().filter(|review| {
+            current
+                && kind.matches(target, review)
+                && remote.is_none_or(|state| state.accepts(kind, review))
+        });
         let ready = review.is_some_and(|r| !kind.blocked_fast_forward(r))
             && self.daily_can_write()
             && !self.daily_ui.review_loader.pending();
         let path = githalo::platform::display_path(&target.root)
             .display()
             .to_string();
-        let content = match review {
-            Some(review) => match &review.kind {
-                ReviewKind::Commit {
-                    preview,
-                    message,
-                    scope,
-                } => {
-                    let push_after = matches!(kind, ReviewDialog::Commit { push_after: true });
-                    let files = preview
-                        .files
-                        .iter()
-                        .map(path_label)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .child(review_detail(
-                            tr!(REVIEW_LOCAL_BRANCH),
-                            branch_label(
-                                preview.head.branch_ref.as_deref(),
-                                preview.head.oid.as_deref(),
-                            ),
-                        ))
-                        .child(review_detail(tr!(REVIEW_COMMIT_SCOPE), scope.clone()))
-                        .child(review_detail(tr!(COMMON_COMMIT_MESSAGE), message.clone()))
-                        .when(self.commit_no_verify, |pane| {
-                            pane.child(super::daily::skipped_checks_notice())
-                        })
-                        .child(review_detail(tr!(COMMON_CHANGED_FILES), files))
-                        .child(
+        let content = match (review, remote) {
+            (
+                Some(DailyReview {
+                    id: review_id,
+                    kind:
+                        ReviewKind::Commit {
+                            preview,
+                            message,
+                            scope,
+                        },
+                }),
+                None,
+            ) => {
+                let push_after = matches!(kind, ReviewDialog::Commit { push_after: true });
+                let files = preview
+                    .files
+                    .iter()
+                    .map(path_label)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(review_detail(
+                        tr!(REVIEW_LOCAL_BRANCH),
+                        branch_label(
+                            preview.head.branch_ref.as_deref(),
+                            preview.head.oid.as_deref(),
+                        ),
+                    ))
+                    .child(review_detail(tr!(REVIEW_COMMIT_SCOPE), scope.clone()))
+                    .child(review_detail(tr!(COMMON_COMMIT_MESSAGE), message.clone()))
+                    .when(self.commit_no_verify, |pane| {
+                        pane.child(super::daily::skipped_checks_notice())
+                    })
+                    .child(review_detail(tr!(COMMON_CHANGED_FILES), files))
+                    .child(
+                        div()
+                            .id("commit-push-after-toggle")
+                            .role(Role::CheckBox)
+                            .aria_label(tr!(REVIEW_OPEN_PUSH_CONFIRMATION_AFTER_COMMITTING))
+                            .aria_toggled(if push_after {
+                                Toggled::True
+                            } else {
+                                Toggled::False
+                            })
+                            .tab_index(0)
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .rounded(px(4.))
+                            .px(px(6.))
+                            .py(px(4.))
+                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .child(check_indicator(push_after))
+                            .child(tr!(REVIEW_PREVIEW_PUSH_AFTER_COMMITTING_COMMIT_PUSH))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                if let Some(Overlay::Dialog(Dialog::GitReview {
+                                    kind: ReviewDialog::Commit { push_after },
+                                    ..
+                                })) = &mut view.overlay
+                                {
+                                    *push_after = !*push_after;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .when(self.daily_ui.review_loader.pending(), |body| {
+                        body.child(
                             div()
-                                .id("commit-push-after-toggle")
-                                .role(Role::CheckBox)
-                                .aria_label(tr!(REVIEW_OPEN_PUSH_CONFIRMATION_AFTER_COMMITTING))
-                                .aria_toggled(if push_after {
-                                    Toggled::True
-                                } else {
-                                    Toggled::False
+                                .h((viewport_height * 0.35).clamp(px(100.), px(270.)))
+                                .child(empty(tr!(LOG_LOADING_DIFF_ACTION))),
+                        )
+                    })
+                    .children(
+                        self.daily_ui
+                            .review_patch
+                            .as_ref()
+                            .filter(|(id, _)| id == review_id)
+                            .map(|(_, patch)| {
+                                let patch = patch.clone();
+                                let count = patch.lines.len();
+                                let longest = patch.longest;
+                                uniform_list("commit-preview-lines", count, move |range, _, _| {
+                                    let syntax_guard = patch.borrow_syntax();
+                                    range
+                                        .filter_map(|index| {
+                                            let line = patch.lines.get(index)?;
+                                            let spans = syntax_guard
+                                                .as_ref()
+                                                .map_or(&[][..], |s| s.unified_at(index));
+                                            Some(line.row(spans))
+                                        })
+                                        .collect::<Vec<_>>()
                                 })
-                                .tab_index(0)
-                                .flex()
-                                .items_center()
-                                .gap(px(7.))
+                                .with_width_from_item(longest)
+                                .with_horizontal_sizing_behavior(
+                                    ListHorizontalSizingBehavior::Unconstrained,
+                                )
+                                .h((viewport_height * 0.35).clamp(px(100.), px(270.)))
+                                .bg(rgb(theme().panel))
                                 .rounded(px(4.))
-                                .px(px(6.))
-                                .py(px(4.))
-                                .hover(|s| s.bg(rgb(theme().hover)))
-                                .child(check_indicator(push_after))
-                                .child(tr!(REVIEW_PREVIEW_PUSH_AFTER_COMMITTING_COMMIT_PUSH))
-                                .on_click(cx.listener(|view, _, _, cx| {
-                                    if let Some(Overlay::Dialog(Dialog::GitReview {
-                                        kind: ReviewDialog::Commit { push_after },
-                                        ..
-                                    })) = &mut view.overlay
-                                    {
-                                        *push_after = !*push_after;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .when(self.daily_ui.review_loader.pending(), |body| {
-                            body.child(
-                                div()
-                                    .h((viewport_height * 0.35).clamp(px(100.), px(270.)))
-                                    .child(empty(tr!(LOG_LOADING_DIFF_ACTION))),
-                            )
-                        })
-                        .children(
-                            self.daily_ui
-                                .review_patch
-                                .as_ref()
-                                .filter(|(id, _)| *id == review.id)
-                                .map(|(_, patch)| {
-                                    let patch = patch.clone();
-                                    let count = patch.lines.len();
-                                    let longest = patch.longest;
-                                    uniform_list(
-                                        "commit-preview-lines",
-                                        count,
-                                        move |range, _, _| {
-                                            let syntax_guard = patch.borrow_syntax();
-                                            range
-                                                .filter_map(|index| {
-                                                    let line = patch.lines.get(index)?;
-                                                    let spans = syntax_guard
-                                                        .as_ref()
-                                                        .map_or(&[][..], |s| s.unified_at(index));
-                                                    Some(line.row(spans))
-                                                })
-                                                .collect::<Vec<_>>()
-                                        },
-                                    )
-                                    .with_width_from_item(longest)
-                                    .with_horizontal_sizing_behavior(
-                                        ListHorizontalSizingBehavior::Unconstrained,
-                                    )
-                                    .h((viewport_height * 0.35).clamp(px(100.), px(270.)))
-                                    .bg(rgb(theme().panel))
-                                    .rounded(px(4.))
-                                    .border_1()
-                                    .border_color(rgb(theme().border))
-                                }),
-                        )
-                }
-                ReviewKind::Remote(preview) => self.remote_review(preview, kind, cx),
-            },
-            None => {
+                                .border_1()
+                                .border_color(rgb(theme().border))
+                            }),
+                    )
+            }
+            (
+                Some(DailyReview {
+                    kind: ReviewKind::Remote(preview),
+                    ..
+                }),
+                Some(state),
+            ) => self.remote_review(Some(preview), kind, state, cx),
+            (None, Some(state)) if current && daily.preparing => {
+                let cached = state.active(kind).and_then(|choice| choice.last.as_deref());
+                self.remote_review(cached, kind, state, cx)
+            }
+            _ => {
                 let (message, color) = if !current {
                     (
                         tr!(REVIEW_SELECTED_REPOSITORY_CHANGED_SELECT_OPERATION_AGAIN),
@@ -1321,6 +1478,17 @@ impl DesktopView {
             }
             _ => None,
         });
+        let checking = remote.is_some() && current && daily.preparing;
+        let show_progress = checking && remote.is_some_and(|state| state.show_progress);
+        let known_blocked = matches!(
+            kind,
+            ReviewDialog::Pull {
+                strategy: PullStrategy::FastForwardOnly,
+                branch_ref: None
+            }
+        ) && remote
+            .and_then(|s| s.active(kind))
+            .is_some_and(RemoteChoice::diverged);
         let confirm_button = if is_force_push {
             danger_button("confirm-git-review", kind.confirm_label(), ready).when(ready, |button| {
                 button.on_click(
@@ -1337,14 +1505,20 @@ impl DesktopView {
                 },
             )
         } else {
-            command_button("confirm-git-review", kind.confirm_label(), true, ready).when(
-                ready,
-                |button| {
-                    button.on_click(
-                        cx.listener(|view, _, window, cx| view.confirm_git_review(window, cx)),
-                    )
-                },
+            command_button(
+                "confirm-git-review",
+                kind.confirm_label(),
+                true,
+                ButtonAvailability::for_refresh(
+                    ready,
+                    checking && !show_progress && !known_blocked,
+                ),
             )
+            .when(ready, |button| {
+                button.on_click(
+                    cx.listener(|view, _, window, cx| view.confirm_git_review(window, cx)),
+                )
+            })
         };
         let checkout_and_pull_btn = diverged_switch_ref.map(|switch_ref| {
             command_button(
@@ -1359,13 +1533,60 @@ impl DesktopView {
                 }))
             })
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .min_h_0()
-            .child(dialog_heading(kind.title()))
+        let body = div().flex().flex_col().gap(px(10.)).min_h_0();
+        let body = if let Some(state) = remote {
+            let pull = matches!(kind, ReviewDialog::Pull { .. });
+            let title = if pull {
+                tr!(REVIEW_PULL_PREVIEW)
+            } else {
+                kind.title()
+            };
+            let switcher = self.remote_branch_quick_switcher(state, kind, cx);
+            let available = viewport_height - px(if switcher.is_some() { 185. } else { 147. });
+            // Only the details may scroll; changing targets cannot move the
+            // header, the switcher, or the action bar.
+            let base_height = if pull { 215. } else { 277. };
+            let height = px(base_height + if state.expanded { 185. } else { 0. })
+                .min(available.max(px(116.)));
+            body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .flex_shrink_0()
+                    .child(dialog_heading(title))
+                    .child(
+                        div()
+                            .id("remote-review-path")
+                            .min_w_0()
+                            .flex_1()
+                            .tooltip(tooltip(path.clone()))
+                            .child(
+                                elide(path)
+                                    .text_ellipsis_middle()
+                                    .text_color(rgb(theme().muted))
+                                    .text_size(px(11.5)),
+                            ),
+                    )
+                    .child(
+                        icon_button("close-remote-review", Icon::Close, tr!(COMMON_CLOSE))
+                            .size(px(24.))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, w, cx| view.close_overlay(w, cx))),
+                    ),
+            )
+            .children(switcher)
             .child(
+                div()
+                    .id("remote-review-content")
+                    .h(height)
+                    .flex_shrink_0()
+                    .track_scroll(&state.scroll)
+                    .overflow_y_scroll()
+                    .child(content.flex_shrink_0()),
+            )
+        } else {
+            body.child(dialog_heading(kind.title())).child(
                 div()
                     .id("review-content")
                     .min_h_0()
@@ -1377,92 +1598,73 @@ impl DesktopView {
                     .child(review_detail(tr!(COMMON_REPOSITORY), path))
                     .child(content),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .justify_end()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        text_button("cancel-git-dialog", tr!(COMMON_CANCEL), false).on_click(
-                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                        ),
+        };
+        body.child(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .justify_end()
+                .items_center()
+                .gap(px(8.))
+                .when(show_progress, |row| {
+                    row.child(
+                        elide(tr!(REVIEW_LOADING_OPERATION_PREVIEW_ACTION))
+                            .flex_1()
+                            .text_color(rgb(theme().subtle))
+                            .text_size(px(11.5)),
                     )
-                    .child(confirm_button)
-                    .children(checkout_and_pull_btn),
-            )
+                })
+                .child(
+                    text_button("cancel-git-dialog", tr!(COMMON_CANCEL), false).on_click(
+                        cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
+                    ),
+                )
+                .child(confirm_button.when(remote.is_some(), |b| b.min_w(px(98.)).justify_center()))
+                .children(checkout_and_pull_btn),
+        )
     }
 
     fn remote_review(
         &self,
-        preview: &RemotePreview,
+        preview: Option<&RemotePreview>,
         dialog_kind: &ReviewDialog,
+        state: &RemoteReviewState,
         cx: &mut Context<Self>,
     ) -> Div {
-        let pull = preview.kind() == RemoteOperation::Pull;
-        let is_current = preview.is_current_branch();
-        let remote = if preview.remote() == "." {
-            tr!(REVIEW_LOCAL_REPOSITORY).into()
-        } else {
-            preview.remote().to_string_lossy().into_owned()
-        };
-        let local_name = preview.branch_ref().to_string_lossy();
-        let local_name = local_name
-            .strip_prefix("refs/heads/")
-            .unwrap_or(&local_name)
-            .to_owned();
-        let remote_short = preview.remote_ref().to_string_lossy();
-        let remote_name = format!(
-            "{remote}/{}",
-            remote_short
-                .strip_prefix("refs/heads/")
-                .unwrap_or(&remote_short)
+        let pull = matches!(dialog_kind, ReviewDialog::Pull { .. });
+        let selected = state.active(dialog_kind);
+        let is_current = preview.map_or_else(
+            || selected.map_or(dialog_kind.branch().is_none(), |row| row.current),
+            RemotePreview::is_current_branch,
         );
-        let upstream = if is_current {
-            self.workspace
-                .repo(preview.worktree().id)
-                .and_then(|repo| repo.upstream.as_deref())
-                .unwrap_or(tr!(COMMON_NO_UPSTREAM))
-                .to_owned()
-        } else {
-            remote_name.clone()
-        };
-        let technical = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(review_detail(
-                tr!(REVIEW_BRANCH),
-                preview.branch_ref().to_string_lossy().into_owned(),
-            ))
-            .child(review_detail(
-                tr!(REVIEW_TIP),
-                preview.head_oid().to_owned(),
-            ))
-            .when(!pull, |body| {
-                body.child(review_detail(tr!(REVIEW_UPSTREAM), upstream.clone()))
+        let local_ref = preview
+            .map(RemotePreview::branch_ref)
+            .or_else(|| selected.map(|r| r.branch.reference.as_os_str()))
+            .or_else(|| dialog_kind.branch());
+        let local_name = local_ref
+            .map(|r| {
+                r.to_string_lossy()
+                    .trim_start_matches("refs/heads/")
+                    .to_owned()
             })
-            .child(review_detail(
-                if pull {
-                    tr!(REVIEW_REMOTE)
-                } else {
-                    tr!(REVIEW_PUSH_REMOTE)
-                },
-                remote.clone(),
-            ))
-            .child(review_detail(
-                if pull {
-                    tr!(REVIEW_SOURCE_REF)
-                } else {
-                    tr!(REVIEW_TARGET_REF)
-                },
-                preview.remote_ref().to_string_lossy().into_owned(),
-            ))
-            .children(preview.remote_url().map(|url| {
-                review_detail(tr!(COMMON_REMOTE_URL), url.to_string_lossy().into_owned())
-            }));
-
+            .unwrap_or_else(|| self.workspace.active_branch().unwrap_or("—").to_owned());
+        let remote_name = if let Some(p) = preview {
+            let remote = if p.remote() == "." {
+                tr!(REVIEW_LOCAL_REPOSITORY).into()
+            } else {
+                p.remote().to_string_lossy()
+            };
+            format!(
+                "{remote}/{}",
+                p.remote_ref()
+                    .to_string_lossy()
+                    .trim_start_matches("refs/heads/")
+            )
+        } else {
+            selected
+                .and_then(|r| r.destination.clone())
+                .unwrap_or_else(|| "—".into())
+        };
         let endpoint = |label: &'static str, name: &str, destination: bool| {
             div()
                 .min_w_0()
@@ -1503,143 +1705,133 @@ impl DesktopView {
         let local = endpoint(local_label, &local_name, pull);
         let dest = endpoint(tr!(COMMON_REMOTE_BRANCH), &remote_name, !pull);
         let (from, to) = if pull { (dest, local) } else { (local, dest) };
-        let quick_switcher = (!matches!(dialog_kind, ReviewDialog::Push { up_to: Some(_), .. }))
-            .then(|| self.remote_branch_quick_switcher(preview, cx))
-            .flatten();
-        let mut body = div()
+        let mut body = div().flex().flex_col().gap(px(9.)).flex_shrink_0().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(from)
+                .child("→")
+                .child(to),
+        );
+        let technical_button = div()
+            .id("sync-technical")
+            .role(Role::Button)
+            .aria_expanded(state.expanded)
+            .aria_label(tr!(REVIEW_TECHNICAL_DETAILS))
+            .tab_index(0)
             .flex()
-            .flex_col()
-            .gap(px(9.))
-            .children(quick_switcher)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .child(from)
-                    .child("→")
-                    .child(to),
-            );
-        if matches!(dialog_kind, ReviewDialog::Push { up_to: None, .. }) {
-            if let Some(rows) = preview.outgoing() {
-                let summary = match rows.len() {
-                    0 => tr!(REVIEW_NO_NEW_COMMITS_COMPARED_LOCAL_TRACKING_REF).to_owned(),
-                    7 => tr!(REVIEW_FIRST_6_OUTGOING_COMMITS_LOCAL_TRACKING_REF).to_owned(),
-                    n => tr_format!(ReviewOutgoingComparedLocalTrackingRef, n),
-                };
-                body = body
-                    .child(div().font_weight(FontWeight::MEDIUM).child(summary))
-                    .children(rows.iter().take(6).map(|(oid, title)| {
-                        div()
-                            .flex()
-                            .gap(px(9.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .font_family(super::history::mono_font())
-                                    .text_color(rgb(theme().link))
-                                    .child(oid.get(..8).unwrap_or(oid).to_owned()),
-                            )
-                            .child(elide(title.clone()))
-                    }));
+            .items_center()
+            .gap(px(5.))
+            .py(px(4.))
+            .cursor_pointer()
+            .text_color(rgb(theme().muted))
+            .text_size(px(12.))
+            .hover(|s| s.text_color(rgb(theme().brand_text)))
+            .child(icon(
+                if state.expanded {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                theme().muted,
+            ))
+            .child(tr!(REVIEW_TECHNICAL_DETAILS))
+            .on_click(cx.listener(|v, _, _, cx| {
+                if let Some(Overlay::Dialog(Dialog::GitReview {
+                    remote: Some(state),
+                    ..
+                })) = &mut v.overlay
+                {
+                    state.expanded = !state.expanded;
+                    state.scroll.set_offset(gpui::Point::default());
+                    cx.notify();
+                }
+            }));
+        let technical = state.expanded.then(|| {
+            let Some(preview) = preview else {
+                return div().child(tr!(REVIEW_LOADING_OPERATION_PREVIEW_ACTION));
+            };
+            let upstream = if is_current {
+                self.workspace
+                    .repo(preview.worktree().id)
+                    .and_then(|repo| repo.upstream.as_deref())
+                    .unwrap_or(tr!(COMMON_NO_UPSTREAM))
+                    .to_owned()
             } else {
-                body = body.child(
-                    div()
-                        .text_color(rgb(theme().muted))
-                        .child(tr!(REVIEW_DESTINATION_HAS_NO_LOCAL_TRACKING_REFERENCE)),
-                );
-            }
-        }
-        body = body
-            .child(
-                div()
-                    .id("sync-technical")
-                    .role(Role::Button)
-                    .aria_expanded(self.remote_details_expanded)
-                    .aria_label(tr!(REVIEW_TECHNICAL_DETAILS))
-                    .tab_index(0)
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .py(px(4.))
-                    .child(icon(
-                        if self.remote_details_expanded {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        theme().muted,
-                    ))
-                    .child(tr!(REVIEW_TECHNICAL_DETAILS))
-                    .on_click(cx.listener(|v, _, _, cx| {
-                        v.remote_details_expanded = !v.remote_details_expanded;
-                        cx.notify();
-                    })),
-            )
-            .when(self.remote_details_expanded, |d| d.child(technical));
+                selected
+                    .and_then(|row| upstream_label(&row.branch))
+                    .unwrap_or_else(|| tr!(COMMON_NO_UPSTREAM).to_owned())
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(review_detail(
+                    tr!(REVIEW_BRANCH),
+                    preview.branch_ref().to_string_lossy().into_owned(),
+                ))
+                .child(review_detail(
+                    tr!(REVIEW_TIP),
+                    preview.head_oid().to_owned(),
+                ))
+                .when(!pull, |body| {
+                    body.child(review_detail(tr!(REVIEW_UPSTREAM), upstream.clone()))
+                })
+                .child(review_detail(
+                    if pull {
+                        tr!(REVIEW_REMOTE)
+                    } else {
+                        tr!(REVIEW_PUSH_REMOTE)
+                    },
+                    preview.remote().to_string_lossy().into_owned(),
+                ))
+                .child(review_detail(
+                    if pull {
+                        tr!(REVIEW_SOURCE_REF)
+                    } else {
+                        tr!(REVIEW_TARGET_REF)
+                    },
+                    preview.remote_ref().to_string_lossy().into_owned(),
+                ))
+                .children(preview.remote_url().map(|url| {
+                    review_detail(tr!(COMMON_REMOTE_URL), url.to_string_lossy().into_owned())
+                }))
+        });
         match dialog_kind {
             ReviewDialog::Pull { strategy, .. } => {
-                if !is_current {
-                    let banner = if preview.is_known_diverged() {
-                        div()
-                            .mt(px(2.))
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(theme().warn_border))
-                            .bg(rgb(theme().warn_bg))
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme().warning))
-                            .child(tr_format!(
-                                ReviewLocalBranchHasDivergedUpstreamCannotFast,
-                                local_name
-                            ))
-                    } else {
-                        div()
-                            .mt(px(2.))
-                            .px(px(10.))
-                            .py(px(8.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(theme().border))
-                            .bg(rgb(theme().sidebar_bg))
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme().muted))
-                            .child(tr_format!(
-                                ReviewWorktreeFreeFastForwardFfOnlyUpdates,
-                                local_name
-                            ))
-                    };
-                    body = body.child(banner);
+                let current = if is_current {
+                    *strategy
                 } else {
-                    let current = *strategy;
-                    if preview.is_known_diverged() {
-                        body = body.child(
-                            div()
-                                .rounded(px(7.))
-                                .px(px(12.))
-                                .py(px(9.))
-                                .bg(rgb(theme().warn_bg))
-                                .text_color(rgb(theme().warning))
-                                .child(if current == PullStrategy::FastForwardOnly {
-                                    tr!(REVIEW_FF_DIVERGED)
-                                } else {
-                                    tr!(REVIEW_DIVERGED)
-                                }),
-                        );
+                    PullStrategy::FastForwardOnly
+                };
+                let diverged = preview.map_or_else(
+                    || selected.is_some_and(RemoteChoice::diverged),
+                    RemotePreview::is_known_diverged,
+                );
+                let note = match (is_current, diverged) {
+                    (false, true) => {
+                        tr_format!(ReviewLocalBranchHasDivergedUpstreamCannotFast, local_name)
                     }
-                    let strategies = [
-                        PullStrategy::FastForwardOnly,
-                        PullStrategy::Merge,
-                        PullStrategy::Rebase,
-                    ];
-                    body = body.child(
+                    (false, false) => {
+                        tr_format!(ReviewWorktreeFreeFastForwardFfOnlyUpdates, local_name)
+                    }
+                    (true, true) if current == PullStrategy::FastForwardOnly => {
+                        tr!(REVIEW_FF_DIVERGED).to_owned()
+                    }
+                    (true, true) => tr!(REVIEW_DIVERGED).to_owned(),
+                    (true, false) => current.description().to_owned(),
+                };
+                let strategies = [
+                    PullStrategy::FastForwardOnly,
+                    PullStrategy::Merge,
+                    PullStrategy::Rebase,
+                ];
+                body = body
+                    .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .mt(px(4.))
+                            .items_center()
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -1647,49 +1839,49 @@ impl DesktopView {
                                     .text_color(rgb(theme().muted))
                                     .child(tr!(REVIEW_PULL_STRATEGY)),
                             )
-                            .child(div().flex().gap(px(6.)).children(
-                                strategies.into_iter().enumerate().map(|(idx, item)| {
-                                    let selected = current == item;
-                                    div()
-                                        .id(("pull-strategy", idx))
-                                        .role(Role::Button)
-                                        .aria_label(item.label())
-                                        .aria_selected(selected)
-                                        .tab_index(0)
-                                        .flex_1()
-                                        .px(px(10.))
-                                        .py(px(6.))
-                                        .rounded(px(5.))
-                                        .border_1()
-                                        .border_color(rgb(if selected {
-                                            theme().active_border
-                                        } else {
-                                            theme().border
-                                        }))
-                                        .bg(rgb(if selected {
-                                            theme().active
-                                        } else {
-                                            theme().card
-                                        }))
-                                        .text_color(rgb(if selected {
-                                            theme().brand_text
-                                        } else {
-                                            theme().text
-                                        }))
-                                        .text_size(px(12.))
-                                        .font_weight(if selected {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .hover(|s| {
-                                            s.bg(rgb(if selected {
-                                                theme().active
-                                            } else {
-                                                theme().hover
-                                            }))
-                                        })
-                                        .child(item.label())
+                            .child(div().flex_1())
+                            .child(technical_button),
+                    )
+                    .child(div().flex().gap(px(6.)).children(
+                        strategies.into_iter().enumerate().map(|(idx, item)| {
+                            let selected = current == item;
+                            let enabled = is_current && !selected;
+                            div()
+                                .id(("pull-strategy", idx))
+                                .role(Role::Button)
+                                .aria_label(item.label())
+                                .aria_selected(selected)
+                                .flex_1()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(5.))
+                                .border_1()
+                                .border_color(rgb(if selected {
+                                    theme().active_border
+                                } else {
+                                    theme().border
+                                }))
+                                .bg(rgb(if selected {
+                                    theme().active
+                                } else {
+                                    theme().card
+                                }))
+                                .text_color(rgb(if selected {
+                                    theme().brand_text
+                                } else if is_current {
+                                    theme().text
+                                } else {
+                                    theme().subtle
+                                }))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .when(is_current, |el| {
+                                    el.tooltip(tooltip(item.description().to_owned()))
+                                })
+                                .when(enabled, |el| {
+                                    el.tab_index(0)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(rgb(theme().hover)))
                                         .on_click(cx.listener(move |view, _, _, cx| {
                                             if let Some(Overlay::Dialog(Dialog::GitReview {
                                                 kind: ReviewDialog::Pull { strategy, .. },
@@ -1700,39 +1892,34 @@ impl DesktopView {
                                                 cx.notify();
                                             }
                                         }))
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme().subtle))
-                                    .child(current.description()),
-                            ),
+                                })
+                                .child(item.label())
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(6.))
+                            .bg(rgb(if diverged {
+                                theme().warn_bg
+                            } else {
+                                theme().sidebar_bg
+                            }))
+                            .text_size(px(11.5))
+                            .text_color(rgb(if diverged {
+                                theme().warning
+                            } else {
+                                theme().muted
+                            }))
+                            .child(note),
                     );
-                }
             }
             ReviewDialog::Push {
                 force_with_lease,
                 up_to,
                 ..
             } => {
-                if !is_current {
-                    body = body.child(
-                        div()
-                            .px(px(10.))
-                            .py(px(7.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(theme().border))
-                            .bg(rgb(theme().sidebar_bg))
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme().muted))
-                            .child(tr_format!(
-                                ReviewPushingNonCurrentBranchDirectlyWithoutSwitching,
-                                local_name
-                            )),
-                    );
-                }
                 let force = *force_with_lease;
                 if let Some((oid, subject)) = up_to {
                     body = body.child(
@@ -1760,37 +1947,44 @@ impl DesktopView {
                             ),
                     );
                 }
+                let force_toggle = div()
+                    .id("push-force-with-lease")
+                    .cursor_pointer()
+                    .role(Role::CheckBox)
+                    .aria_label(tr!(REVIEW_FORCE_PUSH_LEASE_FORCE_LEASE))
+                    .aria_toggled(if force { Toggled::True } else { Toggled::False })
+                    .tab_index(0)
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .rounded(px(4.))
+                    .px(px(6.))
+                    .py(px(4.))
+                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .child(check_indicator(force))
+                    .child(tr!(REVIEW_FORCE_PUSH_LEASE_FORCE_LEASE))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        if let Some(Overlay::Dialog(Dialog::GitReview {
+                            kind:
+                                ReviewDialog::Push {
+                                    force_with_lease, ..
+                                },
+                            ..
+                        })) = &mut view.overlay
+                        {
+                            *force_with_lease = !*force_with_lease;
+                            cx.notify();
+                        }
+                    }));
                 body = body
                     .child(
                         div()
-                            .id("push-force-with-lease")
-                            .role(Role::CheckBox)
-                            .aria_label(tr!(REVIEW_FORCE_PUSH_LEASE_FORCE_LEASE))
-                            .aria_toggled(if force { Toggled::True } else { Toggled::False })
-                            .tab_index(0)
-                            .mt(px(4.))
                             .flex()
                             .items_center()
-                            .gap(px(7.))
-                            .rounded(px(4.))
-                            .px(px(6.))
-                            .py(px(4.))
-                            .hover(|s| s.bg(rgb(theme().hover)))
-                            .child(check_indicator(force))
-                            .child(tr!(REVIEW_FORCE_PUSH_LEASE_FORCE_LEASE))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                if let Some(Overlay::Dialog(Dialog::GitReview {
-                                    kind:
-                                        ReviewDialog::Push {
-                                            force_with_lease, ..
-                                        },
-                                    ..
-                                })) = &mut view.overlay
-                                {
-                                    *force_with_lease = !*force_with_lease;
-                                    cx.notify();
-                                }
-                            })),
+                            .child(force_toggle)
+                            .child(div().flex_1())
+                            .child(technical_button),
                     )
                     .when(force, |body| {
                         body.child(
@@ -1808,53 +2002,152 @@ impl DesktopView {
                                 )),
                         )
                     });
+                if !is_current {
+                    body = body.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme().border))
+                            .bg(rgb(theme().sidebar_bg))
+                            .text_size(px(11.5))
+                            .text_color(rgb(theme().muted))
+                            .child(tr_format!(
+                                ReviewPushingNonCurrentBranchDirectlyWithoutSwitching,
+                                local_name
+                            )),
+                    );
+                }
             }
             ReviewDialog::Commit { .. } => {}
         }
-        body
+        if matches!(dialog_kind, ReviewDialog::Push { up_to: None, .. }) {
+            if let Some(rows) = preview.and_then(RemotePreview::outgoing) {
+                let summary = match rows.len() {
+                    0 => tr!(REVIEW_NO_NEW_COMMITS_COMPARED_LOCAL_TRACKING_REF).to_owned(),
+                    7 => tr!(REVIEW_FIRST_6_OUTGOING_COMMITS_LOCAL_TRACKING_REF).to_owned(),
+                    n => tr_format!(ReviewOutgoingComparedLocalTrackingRef, n),
+                };
+                body = body
+                    .child(div().font_weight(FontWeight::MEDIUM).child(summary))
+                    .children(rows.iter().take(6).map(|(oid, title)| {
+                        div()
+                            .flex()
+                            .gap(px(9.))
+                            .items_center()
+                            .child(
+                                div()
+                                    .font_family(super::history::mono_font())
+                                    .text_color(rgb(theme().link))
+                                    .child(oid.get(..8).unwrap_or(oid).to_owned()),
+                            )
+                            .child(elide(title.clone()))
+                    }));
+            } else if preview.is_some() {
+                body = body.child(
+                    div()
+                        .text_color(rgb(theme().muted))
+                        .child(tr!(REVIEW_DESTINATION_HAS_NO_LOCAL_TRACKING_REFERENCE)),
+                );
+            }
+        }
+        body.children(technical)
     }
 
-    fn remote_branch_quick_switcher(
+    fn populate_remote_choices(
         &self,
-        preview: &RemotePreview,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        let snapshot = self
+        state: &RemoteReviewState,
+        kind: &ReviewDialog,
+        target: &WorktreeTarget,
+    ) {
+        if state.choices.get().is_some()
+            || matches!(kind, ReviewDialog::Push { up_to: Some(_), .. })
+        {
+            return;
+        }
+        let Some(snapshot) = self
             .active_branch_snapshot()
-            .filter(|snap| snap.worktree() == preview.worktree())?;
-        let is_pull = preview.kind() == RemoteOperation::Pull;
-        let current_head = snapshot.branch_ref();
-        let active_preview_ref = preview.branch_ref();
-        let selected_tree_ref = self
+            .filter(|s| s.worktree() == target)
+        else {
+            return;
+        };
+        let Some(anchor) = kind.branch().or(snapshot.branch_ref()) else {
+            return;
+        };
+        let pull = matches!(kind, ReviewDialog::Pull { .. });
+        let selected = self
             .branches_ui
             .selected_key
             .as_deref()
             .and_then(|k| k.strip_prefix("ref:"));
-        let filtered_ref = self.workspace.branch_filter.as_deref();
-        let candidates =
-            snapshot.quick_branches(is_pull, active_preview_ref, selected_tree_ref, filtered_ref);
+        let summary = self
+            .workspace
+            .repo(target.id)
+            .filter(|r| !r.branch_counts_stale() && &r.target == target)
+            .and_then(|r| r.branch_summary.as_deref());
+        state.choices.get_or_init(|| {
+            snapshot
+                .quick_branches(
+                    pull,
+                    anchor,
+                    selected,
+                    self.workspace.branch_filter.as_deref(),
+                )
+                .into_iter()
+                .map(|branch| {
+                    let delta = summary.and_then(|s| s.branch(&branch.reference, &branch.oid));
+                    let (count, destination) = if pull {
+                        (branch.behind, upstream_label(branch))
+                    } else {
+                        (
+                            delta.map_or(branch.ahead, |d| d.counts.ahead as usize),
+                            delta.and_then(|d| d.push.as_ref()).map(|d| d.label.clone()),
+                        )
+                    };
+                    RemoteChoice {
+                        branch: branch.clone(),
+                        current: snapshot.branch_ref() == Some(branch.reference.as_os_str()),
+                        count,
+                        destination,
+                        last: None,
+                    }
+                })
+                .collect()
+        });
+    }
+
+    fn remote_branch_quick_switcher(
+        &self,
+        state: &RemoteReviewState,
+        kind: &ReviewDialog,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let candidates = state.choices.get()?;
         if candidates.len() < 2 {
             return None;
         }
+        let is_pull = matches!(kind, ReviewDialog::Pull { .. });
         Some(
             div()
                 .flex()
-                .flex_wrap()
+                .min_w_0()
+                .flex_shrink_0()
                 .items_center()
                 .gap(px(5.))
                 .child(
                     div()
+                        .flex_shrink_0()
                         .text_size(px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme().muted))
                         .child(tr!(REVIEW_TARGET_BRANCH)),
                 )
-                .children(candidates.into_iter().enumerate().map(|(idx, branch)| {
-                    let is_head = current_head == Some(branch.reference.as_os_str());
-                    let is_selected = branch.reference.as_os_str() == active_preview_ref;
-                    let short = branch.name.to_string_lossy().into_owned();
-                    let count = if is_pull { branch.behind } else { branch.ahead };
-                    let suffix = match (is_head, count > 0, is_pull) {
+                .children(candidates.iter().enumerate().map(|(idx, row)| {
+                    let is_selected = row.matches(kind.branch());
+                    let short = row.branch.name.to_string_lossy().into_owned();
+                    let count = row.count;
+                    let suffix = match (row.current, count > 0, is_pull) {
                         (true, true, true) => {
                             format!(" ({} · ↓{count})", tr!(COMMON_CURRENT_REVIEW))
                         }
@@ -1866,14 +2159,18 @@ impl DesktopView {
                         (false, true, false) => format!(" ↑{count}"),
                         (false, false, _) => String::new(),
                     };
-                    let next_ref = (!is_head).then(|| branch.reference.clone());
+                    let label = format!("{short}{suffix}");
                     div()
                         .id(("remote-branch-pill", idx))
                         .role(Role::Button)
+                        .aria_label(label.clone())
                         .aria_selected(is_selected)
                         .tab_index(0)
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .h(px(28.))
                         .px(px(8.))
-                        .py(px(3.))
                         .rounded(px(5.))
                         .border_1()
                         .border_color(rgb(if is_selected {
@@ -1887,24 +2184,25 @@ impl DesktopView {
                             theme().sidebar_bg
                         }))
                         .text_size(px(11.5))
-                        .font_weight(if is_selected {
-                            FontWeight::MEDIUM
-                        } else {
-                            FontWeight::NORMAL
-                        })
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(if is_selected {
                             theme().link
                         } else {
                             theme().text
                         }))
+                        .focus_visible(|s| s.border_color(rgb(theme().brand)))
+                        .when(short.len() > 14, |el| el.tooltip(tooltip(label)))
                         .when(!is_selected, |el| {
                             el.cursor_pointer()
                                 .hover(|s| s.bg(rgb(theme().hover)))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.switch_remote_review_branch(next_ref.clone(), window, cx);
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.switch_remote_review_branch(idx, cx);
                                 }))
                         })
-                        .child(format!("{short}{suffix}"))
+                        .child(elide(short).text_ellipsis_middle())
+                        .when(!suffix.is_empty(), |el| {
+                            el.child(div().flex_shrink_0().child(suffix))
+                        })
                 })),
         )
     }
