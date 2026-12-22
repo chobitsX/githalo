@@ -396,15 +396,25 @@ pub struct ProjectFileSave {
     pub content: String,
 }
 
+// On Unix an inherited descriptor can keep the open file description alive
+// past close(). Release our lock explicitly on every exit from the save.
+#[cfg(unix)]
+struct SaveLock<'a>(&'a fs::File);
+
+#[cfg(unix)]
+impl Drop for SaveLock<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl ProjectFileSave {
     /// Verify and write on the same handle. Never create or truncate a file
     /// before the comparison, even when the user saves on close.
     pub(crate) fn write(&self, root: &Path) -> Result<FileVersion, String> {
         let relative = &self.path;
-        let conflict = || tr_format!(FileSaveConflict, relative = relative.display());
-        let failed =
-            |e: std::io::Error| tr_format!(FileFailedSaveFile, relative = relative.display(), e);
-        let full = resolve_existing(root, relative).map_err(|_| conflict())?;
+        let full = resolve_existing(root, relative)
+            .map_err(|_| tr_format!(FileSaveConflict, relative = relative.display()))?;
         let mut options = fs::OpenOptions::new();
         options.read(true).write(true);
         #[cfg(windows)]
@@ -412,9 +422,23 @@ impl ProjectFileSave {
             use std::os::windows::fs::OpenOptionsExt;
             options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
         }
-        let mut file = options.open(full).map_err(failed)?;
+        let file = options
+            .open(full)
+            .map_err(|e| tr_format!(FileFailedSaveFile, relative = relative.display(), e))?;
+        self.write_open(file)
+    }
+
+    fn write_open(&self, file: fs::File) -> Result<FileVersion, String> {
+        let relative = &self.path;
+        let conflict = || tr_format!(FileSaveConflict, relative = relative.display());
+        let failed =
+            |e: std::io::Error| tr_format!(FileFailedSaveFile, relative = relative.display(), e);
         #[cfg(unix)]
-        file.try_lock().map_err(|err| failed(err.into()))?;
+        let _lock = {
+            file.try_lock().map_err(|err| failed(err.into()))?;
+            SaveLock(&file)
+        };
+        let mut file = &file;
         let meta = file.metadata().map_err(failed)?;
         let next = FileVersion::of(self.content.as_bytes());
         if !meta.is_file() || (meta.len() != self.expected.len && meta.len() != next.len) {
@@ -917,6 +941,68 @@ mod tests {
         save.content.clear();
         save.write(dir.path()).unwrap();
         assert!(fs::read(&file).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_retry_does_not_wait_for_a_duplicate_file_descriptor_to_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.txt");
+        fs::write(&path, b"old").unwrap();
+        let save = ProjectFileSave {
+            path: "draft.txt".into(),
+            expected: FileVersion::of(b"old"),
+            content: "new".into(),
+        };
+        let open = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        // A duplicate holds the same open file description as a child between
+        // fork and exec, without relying on a race with an actual subprocess.
+        let file = open();
+        let inherited = file.try_clone().unwrap();
+        let first = save.write_open(file).unwrap();
+        assert_eq!(save.write(dir.path()).unwrap(), first);
+        drop(inherited);
+
+        // Early returns on identical content and stale versions also release the lock.
+        for contents in [b"new", b"zzz"] {
+            fs::write(&path, contents).unwrap();
+            let file = open();
+            let inherited = file.try_clone().unwrap();
+            assert_eq!(save.write_open(file).is_ok(), contents == b"new");
+            open().try_lock().unwrap();
+            assert_eq!(fs::read(&path).unwrap(), contents);
+            drop(inherited);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn editor_does_not_replace_a_file_locked_by_another_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("draft.txt");
+        fs::write(&path, b"old").unwrap();
+        let save = ProjectFileSave {
+            path: "draft.txt".into(),
+            expected: FileVersion::of(b"old"),
+            content: "new".into(),
+        };
+        let other = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        other.try_lock().unwrap();
+        assert!(save.write(dir.path()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        other.unlock().unwrap();
+        save.write(dir.path()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
     }
 
     #[test]
