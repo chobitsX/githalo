@@ -7112,16 +7112,18 @@ fn settings_choice_row(
 fn settings_toggle_row(
     id: &'static str,
     title: &'static str,
-    description: &'static str,
+    description: impl Into<SharedString>,
     shortcut: Option<&'static str>,
     checked: bool,
     with_top_divider: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
+    let description = description.into();
     div()
         .id(id)
         .role(Role::CheckBox)
         .aria_label(title)
+        .aria_description(description.clone())
         .aria_toggled(if checked {
             Toggled::True
         } else {

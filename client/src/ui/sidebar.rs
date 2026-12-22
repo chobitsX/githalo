@@ -1051,6 +1051,29 @@ impl DesktopView {
         self.sidebar_board_cache.has_query = has_query;
     }
 
+    /// Read the already laid-out viewport once per return, never from render.
+    pub(super) fn visible_sidebar_repositories(&self) -> Vec<WorktreeId> {
+        let mut ids = Vec::new();
+        if !self.sidebar_visible && !self.repo_tabs.drawer {
+            return ids;
+        }
+        let list = &self.sidebar_list_state;
+        let viewport = list.viewport_bounds();
+        let start = list.logical_scroll_top().item_ix;
+        for (ix, row) in self.sidebar_board_cache.rows.iter().enumerate().skip(start) {
+            let Some(bounds) = list.bounds_for_item(ix) else {
+                break;
+            };
+            if bounds.top() >= viewport.bottom() {
+                break;
+            }
+            if let SidebarRow::Repo { id, .. } = row {
+                ids.push(*id);
+            }
+        }
+        ids
+    }
+
     pub(super) fn sidebar_badge_counts(&self) -> SidebarBadgeCounts {
         let diverged_repos = self.sidebar_board_cache.diverged_repos;
         let dirty_repos = self.sidebar_board_cache.dirty_repos;

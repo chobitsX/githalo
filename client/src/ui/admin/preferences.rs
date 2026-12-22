@@ -170,6 +170,7 @@ impl SettingsSection {
                 tr!(SETTINGS_AUTOMATIC_FETCH),
                 tr!(SETTINGS_FETCH_INTERVAL),
                 tr!(SETTINGS_FETCH_BACKGROUND),
+                tr!(SETTINGS_FETCH_ON_FOCUS),
                 tr!(SETTINGS_FETCH_SCOPE),
                 tr!(PREFERENCE_ACTIVE_REPOSITORY_ONLY),
                 tr!(PREFERENCE_ACTIVE_EXPANDED_TOP_LEVEL_REPOSITORIES),
@@ -403,6 +404,7 @@ impl DesktopView {
             .when(!enabled, |r| r.opacity(0.5))
             .when(enabled, |r| {
                 r.tab_index(0)
+                    .cursor_pointer()
                     .hover(|s| s.bg(rgb(t.hover)))
                     .focus_visible(|s| s.bg(rgb(t.hover)))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -432,6 +434,17 @@ impl DesktopView {
                     ),
             )
             .child(toggle_switch(self.auto_fetch_background));
+        let on_focus = settings_toggle_row(
+            "settings-fetch-on-focus",
+            tr!(SETTINGS_FETCH_ON_FOCUS),
+            tr_format!(SettingsFetchOnFocusDesc, count = self.workspace.repos.len()),
+            None,
+            self.auto_fetch_on_focus,
+            true,
+            cx.listener(|view, _, _, cx| view.toggle_focus_fetch(cx)),
+        )
+        .cursor_pointer()
+        .focus_visible(|s| s.bg(rgb(t.active)));
         div()
             .flex()
             .flex_col()
@@ -441,7 +454,8 @@ impl DesktopView {
                 settings_card()
                     .child(interval)
                     .child(scopes)
-                    .child(background),
+                    .child(background)
+                    .child(on_focus),
             )
     }
 

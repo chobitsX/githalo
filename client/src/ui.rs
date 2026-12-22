@@ -481,6 +481,9 @@ pub struct DesktopView {
     pub(super) auto_fetch_interval: AutoFetchInterval,
     pub(super) auto_fetch_scope: AutoFetchScope,
     auto_fetch_background: bool,
+    auto_fetch_on_focus: bool,
+    focus_return: FocusReturn,
+    focus_fetch_delay: Option<gpui::Task<()>>,
     window_active: bool,
     auto_fetch_generation: u64,
     pub(super) git_path: String,
@@ -532,6 +535,26 @@ fn window_close_action(
         WindowCloseAction::QuitApp
     } else {
         WindowCloseAction::CloseWindow
+    }
+}
+
+/// Pair a real departure with its return. Initial activation, duplicate
+/// notifications and window transfers inside GitHalo do not count.
+#[derive(Default)]
+struct FocusReturn {
+    left_app: bool,
+}
+
+impl FocusReturn {
+    fn changed(&mut self, was_active: bool, active: bool, internal: bool) -> bool {
+        if active == was_active {
+            return false;
+        }
+        if !active {
+            self.left_app = !internal;
+            return false;
+        }
+        std::mem::take(&mut self.left_app) && !internal
     }
 }
 
@@ -694,9 +717,14 @@ impl DesktopView {
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             let active = window.is_window_active();
-            view.window_active = active;
-            view.workspace
-                .set_auto_fetch_activity(active, view.auto_fetch_background);
+            let internal = view.path_prompt_open
+                || view.popup_menu_visible
+                || (view.auto_fetch_on_focus
+                    && !active
+                    && cx
+                        .active_window()
+                        .is_some_and(|w| w != window.window_handle()));
+            view.update_fetch_activity(active, internal, cx);
             if active {
                 let now = Instant::now();
                 let should_reload = should_reload_on_window_activation(
@@ -901,6 +929,9 @@ impl DesktopView {
             auto_fetch_interval: prefs.auto_fetch_interval,
             auto_fetch_scope: prefs.auto_fetch_scope,
             auto_fetch_background: prefs.auto_fetch_background,
+            auto_fetch_on_focus: prefs.auto_fetch_on_focus,
+            focus_return: FocusReturn::default(),
+            focus_fetch_delay: None,
             window_active: window.is_window_active(),
             auto_fetch_generation: 0,
             git_path: prefs.git_path,
@@ -948,6 +979,8 @@ impl DesktopView {
     }
 
     pub(super) fn suppress_activation_reload(&mut self, duration: Duration) {
+        // Native pickers may close before their activation callback is delivered.
+        self.focus_return.left_app = false;
         let until = Instant::now() + duration;
         self.suppress_activation_reload_until = Some(
             self.suppress_activation_reload_until
@@ -1050,6 +1083,7 @@ impl DesktopView {
             auto_fetch_interval: self.auto_fetch_interval,
             auto_fetch_scope: self.auto_fetch_scope,
             auto_fetch_background: self.auto_fetch_background,
+            auto_fetch_on_focus: self.auto_fetch_on_focus,
             last_update_check_epoch: self.last_update_check_epoch,
             skipped_update_version: self.skipped_update_version.clone(),
             recent_repos: self.recent_repos.clone(),
@@ -1090,6 +1124,44 @@ impl DesktopView {
             self.refresh_app_menus(cx);
             cx.notify();
         }
+    }
+
+    fn update_fetch_activity(&mut self, active: bool, internal: bool, cx: &mut Context<Self>) {
+        let returned = self
+            .focus_return
+            .changed(self.window_active, active, internal);
+        self.window_active = active;
+        self.workspace
+            .set_auto_fetch_activity(active, self.auto_fetch_background);
+        if !active {
+            self.focus_fetch_delay = None;
+        }
+        if !returned || !self.auto_fetch_on_focus || !self.workspace.reserve_focus_fetch() {
+            return;
+        }
+        // Reserve before the periodic resume. A second activation cannot
+        // extend a running batch, and losing focus drops this timer.
+        self.focus_fetch_delay = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(600))
+                .await;
+            let _ = view.update(cx, |view, _| {
+                if view.auto_fetch_on_focus && view.window_active {
+                    let visible = view.visible_sidebar_repositories();
+                    view.workspace.start_focus_fetch(&visible);
+                }
+            });
+        }));
+    }
+
+    fn toggle_focus_fetch(&mut self, cx: &mut Context<Self>) {
+        self.auto_fetch_on_focus = !self.auto_fetch_on_focus;
+        if !self.auto_fetch_on_focus {
+            self.focus_fetch_delay = None;
+            self.workspace.cancel_focus_fetch();
+        }
+        self.save_preferences();
+        cx.notify();
     }
 
     pub(super) fn restart_auto_fetch_loop(&mut self, cx: &mut Context<Self>) {
@@ -4210,6 +4282,22 @@ mod tests {
         assert_eq!(format_sync_badge_count(1).as_deref(), Some("1"));
         assert_eq!(format_sync_badge_count(999).as_deref(), Some("999"));
         assert_eq!(format_sync_badge_count(1000).as_deref(), Some("999+"));
+    }
+
+    #[test]
+    fn focus_fetch_requires_a_departure_and_excludes_in_app_focus_changes() {
+        let mut focus = super::FocusReturn::default();
+        assert!(!focus.changed(false, true, false)); // Startup.
+        assert!(!focus.changed(true, true, false));
+        assert!(!focus.changed(true, false, true)); // Picker or popup.
+        assert!(!focus.changed(false, true, false));
+        assert!(!focus.changed(true, false, false));
+        assert!(!focus.changed(false, true, true)); // Internal return.
+        for _ in 0..2 {
+            assert!(!focus.changed(true, false, false));
+            assert!(focus.changed(false, true, false));
+            assert!(!focus.changed(true, true, false));
+        }
     }
 
     #[test]

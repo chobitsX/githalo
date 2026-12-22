@@ -3899,9 +3899,18 @@ impl DesktopView {
         };
         let dir = dialog.target.root.clone();
         let suggested = dialog.default_filename.clone();
+        if self.path_prompt_open {
+            return;
+        }
+        self.path_prompt_open = true;
         let prompt = cx.prompt_for_new_path(&dir, Some(&suggested));
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(dest))) = prompt.await else {
+            let result = prompt.await;
+            let _ = this.update(cx, |view, _| {
+                view.path_prompt_open = false;
+                view.suppress_activation_reload(std::time::Duration::from_millis(1500));
+            });
+            let Ok(Ok(Some(dest))) = result else {
                 return;
             };
             let dest_write = dest.clone();

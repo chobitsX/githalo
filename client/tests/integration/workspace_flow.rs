@@ -1895,6 +1895,139 @@ fn expand_project_dir_opens_nested_folders_along_relative_path() {
 }
 
 #[test]
+fn focus_fetch_with_interval_off_is_silent_full_and_repeatable() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let db_path = root.join("workspace.sqlite3");
+    let parent = clone_worktree(&root, &remote, "parent", "base");
+    let child = clone_worktree(&parent, &remote, "child", "base");
+    let loose = clone_worktree(&root, &remote, "loose", "base");
+    let hidden = clone_worktree(&root, &remote, "hidden", "base");
+    for worktree in [&parent, &child, &loose, &hidden] {
+        git(worktree, &["remote", "set-branches", "origin", "*"]);
+        fs::write(worktree.join(".git/FETCH_HEAD"), b"preserve").unwrap();
+    }
+    git(&child, &["branch", "--no-track", "next", "base"]);
+    git(&child, &["config", "branch.next.remote", "origin"]);
+    git(&child, &["config", "branch.next.merge", "refs/heads/next"]);
+    git(&hidden, &["switch", "-q", "--detach"]);
+    git(&loose, &["branch", "--unset-upstream"]);
+    let mut db = Registry::open(&db_path).unwrap();
+    let group = db.create_group("hidden").unwrap();
+    let parent_id = db.register(&parent, Some(group)).unwrap();
+    let child_id = db
+        .attach_nested_repos(parent_id, std::slice::from_ref(&child))
+        .unwrap()[0];
+    let hidden_id = db.register(&hidden, Some(group)).unwrap();
+    db.register(&loose, None).unwrap();
+    db.set_nested_expanded(parent_id, false).unwrap();
+    db.set_group_expanded(Some(group), false).unwrap();
+    drop(db);
+    let mut h = Harness::open(&db_path);
+    h.workspace.dispatch(Action::Select(parent_id));
+    h.workspace
+        .dispatch(Action::ConfigureAutoFetch(AutoFetchConfig {
+            interval: AutoFetchInterval::Off,
+            scope: AutoFetchScope::ActiveRepo,
+        }));
+    h.wait("initial status", |ws| {
+        settled(ws)
+            && ws
+                .repos
+                .iter()
+                .all(|r| r.has_status() && r.branch_summary.is_some())
+    });
+    let original = h.workspace.selected_commit.clone();
+    for (tip, behind) in [(UPSTREAM, 1), (LOCAL, 2)] {
+        git(&remote, &["update-ref", "refs/heads/next", tip]);
+        assert!(h.workspace.reserve_focus_fetch());
+        assert!(!h.workspace.reserve_focus_fetch());
+        h.workspace.start_focus_fetch(&[hidden_id]);
+        assert!(h.workspace.repo(parent_id).unwrap().is_auto_fetching());
+        assert!(h.workspace.repo(hidden_id).unwrap().is_auto_fetching());
+        assert!(!h.workspace.reserve_focus_fetch());
+        h.workspace.check_due_auto_fetches();
+        h.wait("apply all silent remote updates", |ws| {
+            assert!(ws.batch_fetch_progress().is_none() && ws.message.is_none());
+            assert!(ws.repos.iter().all(|r| !r.fetching));
+            assert!(ws.repos.iter().filter(|r| r.is_auto_fetching()).count() <= 2);
+            settled(ws)
+                && !ws.focus_fetch_active()
+                && ws
+                    .repo(child_id)
+                    .unwrap()
+                    .repository_counts()
+                    .is_some_and(|c| c.behind == behind)
+        });
+        assert_eq!(h.workspace.selected_commit, original);
+        assert_eq!(h.workspace.selected, Some(parent_id));
+        assert!(!h.group(Some(group)).expanded);
+        assert!(!h.workspace.nested[&parent_id].expanded);
+        assert_eq!(
+            h.workspace.repo(child_id).unwrap().counts.unwrap().behind,
+            0
+        );
+        for worktree in [&parent, &child, &loose, &hidden] {
+            assert_eq!(
+                git(worktree, &["rev-parse", "refs/remotes/origin/next"]).trim(),
+                tip
+            );
+            assert_eq!(git(worktree, &["rev-parse", "HEAD"]).trim(), BASE);
+            assert_eq!(
+                fs::read(worktree.join(".git/FETCH_HEAD")).unwrap(),
+                b"preserve"
+            );
+        }
+    }
+}
+
+#[test]
+fn focus_fetch_yields_to_manual_batches_and_honors_cancellation() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    let repos =
+        ["first", "second", "third"].map(|name| clone_worktree(&root, &remote, name, "base"));
+    for path in &repos {
+        h.add_repo(path, None);
+    }
+    h.wait("read initial status", settled);
+    assert!(h.workspace.reserve_focus_fetch());
+    h.workspace.dispatch(Action::FetchAllRepositories);
+    assert!(!h.workspace.reserve_focus_fetch());
+    h.workspace.dispatch(Action::CancelBatchFetch);
+    assert!(!h.workspace.reserve_focus_fetch());
+    h.wait("cancel manual batch", |ws| {
+        settled(ws) && ws.batch_fetch_progress().is_none()
+    });
+    h.workspace.start_focus_fetch(&[]);
+    assert!(!h.workspace.focus_fetch_active());
+    assert!(h.workspace.reserve_focus_fetch());
+    h.workspace.start_focus_fetch(&[]);
+    assert_eq!(
+        h.workspace
+            .repos
+            .iter()
+            .filter(|r| r.is_auto_fetching())
+            .count(),
+        2
+    );
+    h.workspace.cancel_focus_fetch();
+    assert!(!h.workspace.reserve_focus_fetch());
+    h.wait("let cancelled foreground workers exit", |ws| {
+        !ws.focus_fetch_active()
+    });
+    assert!(
+        h.workspace
+            .repos
+            .iter()
+            .all(|r| !h.workspace.auto_fetch_failed(r.target.id) && !r.is_auto_fetching())
+    );
+}
+
+#[test]
 fn auto_fetch_active_repo_silently_updates_refs_without_toast_or_spinner() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();

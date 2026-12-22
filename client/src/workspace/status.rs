@@ -102,6 +102,34 @@ pub(super) struct AutoFetchFlight {
     pub(super) common: Option<PathBuf>,
     pub(super) barrier: AutoFetchBarrier,
     owner: Option<Arc<()>>,
+    on_focus: bool,
+}
+
+/// A focus event reserves a single round during the foreground delay.
+/// Its waiting list is independent of periodic eligibility, but both use the
+/// same two slots, cancellation barriers, failure backoff and silent results.
+#[derive(Default)]
+pub(super) struct FocusFetch {
+    queue: Option<VecDeque<AutoFetchJob>>,
+    excluded: BTreeSet<WorktreeId>,
+    excluded_dirs: BTreeSet<PathBuf>,
+}
+
+impl FocusFetch {
+    fn exclude(&mut self, id: WorktreeId, common: Option<&Path>) {
+        self.excluded.insert(id);
+        if let Some(dir) = common {
+            self.excluded_dirs.insert(dir.to_owned());
+        }
+    }
+
+    fn excludes(&self, row: &RepoRow) -> bool {
+        self.excluded.contains(&row.target.id)
+            || row
+                .common
+                .as_ref()
+                .is_some_and(|d| self.excluded_dirs.contains(d))
+    }
 }
 
 /// Snapshot of an in-flight manual batch fetch.
@@ -1071,6 +1099,8 @@ impl Workspace {
         if ids.is_empty() || !self.can_extend_batch_fetch() {
             return;
         }
+        // A manual batch supersedes any delayed or queued foreground work.
+        self.cancel_focus_fetch();
         let cancel = self
             .batch_fetch
             .as_ref()
@@ -1571,11 +1601,7 @@ impl Workspace {
         // credit for the upstream we actually verified, even on partial success.
         if matches!(outcome.upstream, FetchOutcome::Fetched { .. }) {
             self.record_fetch_outcome(target, common, outcome.upstream, at);
-        } else if !outcome.warnings.is_empty() {
-            if silent {
-                self.record_auto_fetch_failure(target.id);
-            }
-        } else if outcome.remote_count > 0 {
+        } else if outcome.remote_count > 0 && outcome.warnings.is_empty() {
             // A detached HEAD or a pruned upstream still needs a cooldown.
             self.record_auto_fetch_success(target.id, at);
             if let Some(row) = self.repo_mut(target.id)
@@ -1589,6 +1615,11 @@ impl Workspace {
                 row.last_fetch = Some(at);
                 self.bump_board_version();
             }
+        }
+        // A healthy upstream must not cause another configured remote
+        // with a credential or network failure to be retried on every return.
+        if silent && !outcome.warnings.is_empty() {
+            self.record_auto_fetch_failure(target.id);
         }
         self.related_worktrees(target)
     }
@@ -1669,13 +1700,131 @@ impl Workspace {
     /// Existing work retains its barrier until the worker has actually stopped.
     pub fn set_auto_fetch_activity(&mut self, active: bool, background: bool) {
         self.auto_fetch_paused = !active && !background;
+        if !active && self.focus_fetch.as_ref().is_some_and(|r| r.queue.is_none()) {
+            self.focus_fetch = None;
+        }
         if self.auto_fetch_paused {
+            self.focus_fetch = None;
             self.auto_fetch_queue.clear();
         }
     }
 
+    /// Called on the activation edge, before any periodic resume. Never queue
+    /// another round behind an existing batch, even while cancellation drains.
+    pub fn reserve_focus_fetch(&mut self) -> bool {
+        if !self.can_fetch_all_repositories() || self.auto_fetch_paused || self.focus_fetch_active()
+        {
+            return false;
+        }
+        let mut round = FocusFetch::default();
+        for (&id, flight) in &self.auto_fetch_in_flight {
+            round.exclude(id, flight.common.as_deref());
+        }
+        for row in self
+            .repos
+            .iter()
+            .filter(|row| row.fetching || self.writing(row.target.id))
+        {
+            round.exclude(row.target.id, row.common.as_deref());
+        }
+        self.focus_fetch = Some(round);
+        true
+    }
+
+    pub fn focus_fetch_active(&self) -> bool {
+        self.focus_fetch.is_some()
+            || self
+                .auto_fetch_in_flight
+                .values()
+                .any(|flight| flight.on_focus)
+    }
+
+    pub fn cancel_focus_fetch(&mut self) {
+        self.focus_fetch = None;
+        for flight in self
+            .auto_fetch_in_flight
+            .values_mut()
+            .filter(|f| f.on_focus)
+        {
+            flight.owner.take();
+        }
+    }
+
+    /// After the foreground delay, prioritize the selection and the actual
+    /// visible sidebar rows, then cover the rest of the registry once.
+    pub fn start_focus_fetch(&mut self, visible: &[WorktreeId]) {
+        if !self
+            .focus_fetch
+            .as_ref()
+            .is_some_and(|round| round.queue.is_none())
+        {
+            return;
+        }
+        let Some(mut round) = self.focus_fetch.take() else {
+            return;
+        };
+        if !self.can_fetch_all_repositories() || self.auto_fetch_paused {
+            return;
+        }
+        round.queue = Some(self.plan_focus_fetch(visible, &round, Instant::now()));
+        self.auto_fetch_queue.clear();
+        self.focus_fetch = Some(round);
+        self.pump_auto_fetch();
+    }
+
+    fn plan_focus_fetch(
+        &self,
+        visible: &[WorktreeId],
+        round: &FocusFetch,
+        now: Instant,
+    ) -> VecDeque<AutoFetchJob> {
+        let mut queue = VecDeque::new();
+        let mut seen = BTreeSet::new();
+        let mut dirs = BTreeSet::new();
+        let priority = self
+            .selected
+            .iter()
+            .chain(visible)
+            .filter_map(|&id| self.repo(id));
+        for row in priority.chain(&self.repos) {
+            let id = row.target.id;
+            if !seen.insert(id)
+                || round.excludes(row)
+                || row.common.as_deref().is_some_and(|dir| !dirs.insert(dir))
+                || !self.eligible_on_focus(row, now)
+            {
+                continue;
+            }
+            queue.push_back(AutoFetchJob {
+                id,
+                revision: row.target.path_revision,
+                full: true,
+            });
+        }
+        queue
+    }
+
+    fn eligible_on_focus(&self, row: &RepoRow, now: Instant) -> bool {
+        // Bypass only the success cooldown, never the failure circuit breaker.
+        !row.fetching
+            && !row.auto_fetching
+            && self.auto_fetch_outage.allow_extra(now)
+            && !matches!(
+                row.snapshot.as_ref().map(|s| &s.status),
+                Some(SyncStatus::WorktreeUnavailable { .. } | SyncStatus::ReadFailed { .. })
+            )
+            && self
+                .auto_fetch_records
+                .get(&row.target.id)
+                .is_none_or(|rec| {
+                    !rec.has_no_remotes
+                        && (rec.consecutive_failures == 0 || now >= rec.next_allowed_at)
+                })
+            && !self.has_repo_conflict_for_auto_fetch(row.target.id, row.common.as_deref())
+    }
+
     fn auto_fetch_interval(&self) -> Option<Duration> {
-        if !self.ready || self.auto_fetch_paused {
+        if !self.ready || self.auto_fetch_paused || self.focus_fetch_active() {
             return None;
         }
         self.auto_fetch.interval.duration()
@@ -1895,6 +2044,11 @@ impl Workspace {
     }
 
     pub(super) fn cancel_queued_auto_fetch_for(&mut self, id: WorktreeId, common: Option<&Path>) {
+        if let Some(round) = &mut self.focus_fetch {
+            // O(log n) tombstones avoid rescanning a large foreground queue
+            // for every explicit operation or linked worktree.
+            round.exclude(id, common);
+        }
         if self.auto_fetch_queue.is_empty() {
             return;
         }
@@ -2001,17 +2155,9 @@ impl Workspace {
         if self.batch_fetch.is_some() && Some(id) != self.selected {
             return true;
         }
-        if self.writes.iter().any(|(other, write)| {
-            write.running()
-                && (*other == id
-                    || (common.is_some()
-                        && self.repo(*other).and_then(|r| r.common.as_deref()) == common))
-        }) {
-            return true;
-        }
-        if self.repos.iter().any(|r| {
-            r.fetching && (r.target.id == id || (common.is_some() && r.common.as_deref() == common))
-        }) {
+        let busy = |id| self.writing(id) || self.repo(id).is_some_and(|row| row.fetching);
+        if busy(id) || common.is_some_and(|dir| self.common_members(dir).iter().copied().any(busy))
+        {
             return true;
         }
         self.auto_fetch_in_flight.iter().any(|(&other, flight)| {
@@ -2020,40 +2166,71 @@ impl Workspace {
     }
 
     fn pump_auto_fetch(&mut self) {
-        let Some(interval) = self.auto_fetch_interval() else {
+        if self.auto_fetch_paused {
             return;
-        };
+        }
         while self.auto_fetch_in_flight.len() < AUTO_FETCH_MAX_IN_FLIGHT {
-            let Some(job) = self.auto_fetch_queue.pop_front() else {
-                break;
+            let on_focus = self.focus_fetch.is_some();
+            let job = if let Some(round) = self.focus_fetch.as_mut() {
+                let Some(queue) = round.queue.as_mut() else {
+                    return;
+                };
+                let Some(job) = queue.pop_front() else {
+                    self.focus_fetch = None;
+                    return;
+                };
+                job
+            } else {
+                let Some(job) = self.auto_fetch_queue.pop_front() else {
+                    break;
+                };
+                job
             };
             let Some(row) = self.repo(job.id) else {
                 continue;
             };
+            if job.revision != row.target.path_revision {
+                continue;
+            }
             let now = Instant::now();
-            let full = Some(job.id) == self.selected;
-            if job.revision != row.target.path_revision
-                || (!full
+            let full = on_focus || Some(job.id) == self.selected;
+            if on_focus {
+                if self
+                    .focus_fetch
+                    .as_ref()
+                    .is_some_and(|round| round.excludes(row))
+                    || !self.eligible_on_focus(row, now)
+                {
+                    continue;
+                }
+            } else {
+                let Some(interval) = self.auto_fetch_interval() else {
+                    return;
+                };
+                if (!full
                     && (job.full
                         || !self.auto_fetch_top_level.contains(&job.id)
                         || !self.auto_fetch_outage.allow_extra(now)))
-                || !row_eligible_for_auto_fetch(row, full)
-                || !is_auto_fetch_due(
-                    interval,
-                    now,
-                    SystemTime::now(),
-                    row.last_fetch,
-                    self.auto_fetch_records.get(&job.id),
-                )
-            {
-                continue;
+                    || !row_eligible_for_auto_fetch(row, full)
+                    || !is_auto_fetch_due(
+                        interval,
+                        now,
+                        SystemTime::now(),
+                        row.last_fetch,
+                        self.auto_fetch_records.get(&job.id),
+                    )
+                    || self.has_repo_conflict_for_auto_fetch(job.id, row.common.as_deref())
+                {
+                    continue;
+                }
             }
             let common = row.common.clone();
-            if self.has_repo_conflict_for_auto_fetch(job.id, common.as_deref()) {
-                continue;
-            }
             let target = row.target.clone();
-            if !full && self.auto_fetch_outage.next_probe.is_some() {
+            if let Some(round) = &mut self.focus_fetch {
+                // A cold worktree can discover its shared directory after planning.
+                round.exclude(job.id, common.as_deref());
+            }
+            if (on_focus || !full) && self.auto_fetch_outage.next_probe.is_some() {
                 self.auto_fetch_outage.next_probe = Some(now + Duration::from_secs(60));
             }
             let rec = self
@@ -2078,6 +2255,7 @@ impl Workspace {
             self.auto_fetch_in_flight.insert(
                 job.id,
                 AutoFetchFlight {
+                    on_focus,
                     owner: Some(owner),
                     common,
                     barrier: barrier.clone(),
@@ -2294,6 +2472,88 @@ mod auto_fetch_tests {
     }
 
     #[test]
+    fn focus_fetch_prioritizes_visible_rows_and_deduplicates_before_scheduling() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(dir.path().join("workspace.sqlite3"));
+        populate(&mut ws, 500);
+        ws.configure_auto_fetch(AutoFetchConfig {
+            interval: AutoFetchInterval::Off,
+            scope: AutoFetchScope::ActiveRepo,
+        });
+        ws.repo_mut(id(13)).unwrap().common = ws.known_common_dir(id(8));
+        ws.repo_mut(id(10)).unwrap().fetching = true;
+        ws.record_auto_fetch_success(id(42), SystemTime::now());
+        ws.record_auto_fetch_failure(id(17));
+        ws.record_auto_fetch_no_remotes(id(19));
+        assert!(ws.reserve_focus_fetch());
+        assert!(!ws.reserve_focus_fetch());
+        ws.repo_mut(id(10)).unwrap().fetching = false;
+        let plan = ws.plan_focus_fetch(
+            &[id(42), id(500), id(13), id(42)],
+            ws.focus_fetch.as_ref().unwrap(),
+            Instant::now(),
+        );
+        let ids: Vec<_> = plan.iter().map(|job| job.id).collect();
+        assert_eq!(ids.len(), 496);
+        assert_eq!(ids[..4], [id(500), id(42), id(13), id(1)]);
+        for skipped in [8, 10, 17, 19] {
+            assert!(!ids.contains(&id(skipped)));
+        }
+        assert!(plan.iter().all(|job| job.full));
+        ws.set_auto_fetch_activity(false, true);
+        assert!(!ws.focus_fetch_active());
+        ws.start_focus_fetch(&[]);
+        assert!(ws.auto_fetch_in_flight.is_empty());
+    }
+
+    #[test]
+    fn focus_fetch_shares_automatic_slots_and_drops_obsolete_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(dir.path().join("workspace.sqlite3"));
+        populate(&mut ws, 5);
+        for n in 1..=2 {
+            ws.auto_fetch_in_flight.insert(
+                id(n),
+                AutoFetchFlight {
+                    common: ws.known_common_dir(id(n)),
+                    barrier: AutoFetchBarrier::new(),
+                    owner: Some(Arc::new(())),
+                    on_focus: false,
+                },
+            );
+        }
+        assert!(ws.reserve_focus_fetch());
+        ws.start_focus_fetch(&[id(3)]);
+        ws.check_due_auto_fetches();
+        ws.maybe_auto_fetch_selected();
+        assert!(ws.auto_fetch_queue.is_empty());
+        assert_eq!(
+            ws.focus_fetch
+                .as_ref()
+                .unwrap()
+                .queue
+                .as_ref()
+                .unwrap()
+                .len(),
+            3
+        );
+        ws.repo_mut(id(3)).unwrap().target.path_revision += 1;
+        let dir = ws.known_common_dir(id(4));
+        ws.cancel_queued_auto_fetch_for(id(4), dir.as_deref());
+        ws.repo_mut(id(5)).unwrap().fetching = true;
+        ws.auto_fetch_in_flight.clear();
+        ws.pump_auto_fetch();
+        assert!(!ws.focus_fetch_active());
+        assert!(ws.auto_fetch_in_flight.is_empty());
+        for n in 1..=4 {
+            ws.record_auto_fetch_failure(id(n));
+        }
+        assert!(ws.reserve_focus_fetch());
+        ws.start_focus_fetch(&[]);
+        assert!(!ws.focus_fetch_active());
+    }
+
+    #[test]
     fn auto_fetch_fair_bounded_rounds_cover_large_collapsed_groups() {
         let dir = tempfile::tempdir().unwrap();
         let (mut ws, _updates) = Workspace::new(dir.path().join("workspace.sqlite3"));
@@ -2346,6 +2606,7 @@ mod auto_fetch_tests {
             ws.auto_fetch_in_flight.insert(
                 id(n),
                 AutoFetchFlight {
+                    on_focus: false,
                     common: ws.known_common_dir(id(n)),
                     barrier: AutoFetchBarrier::new(),
                     owner: Some(Arc::new(())),
