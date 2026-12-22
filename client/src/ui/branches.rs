@@ -42,6 +42,15 @@ impl std::ops::Deref for TreeRows {
     }
 }
 impl TreeRows {
+    fn shows_tags(&self, range: &std::ops::Range<usize>) -> bool {
+        // Tags are the last section. Its heading can be above the viewport.
+        self.positions.get("section:tags").is_some_and(|&i| {
+            i < range.end
+                && !range.is_empty()
+                && matches!(self.items[i], BranchTreeRow::Section { expanded: true, .. })
+        })
+    }
+
     fn build(
         snap: &BranchSnapshot,
         opts: &TreeBuildOptions<'_>,
@@ -915,6 +924,11 @@ impl DesktopView {
         }
     }
 
+    fn branch_tree_pending(&self) -> bool {
+        self.tag_locations.rebuilding_remote_only()
+            || self.branches_ui.tree_cache.borrow().pending.is_some()
+    }
+
     fn cached_branch_tree_rows(
         &self,
         snapshot: Option<&Arc<BranchSnapshot>>,
@@ -923,6 +937,11 @@ impl DesktopView {
     ) -> Arc<TreeRows> {
         let locale = Some(githalo::i18n::current_locale());
         let mut cache = self.branches_ui.tree_cache.borrow_mut();
+        // A fetched tag may still be in the previous remote-only list. Hold
+        // the complete, read-only tree until the new local projection is ready.
+        if self.tag_locations.rebuilding_remote_only() {
+            return cache.rows.clone();
+        }
         let extra = self
             .tag_locations
             .extra
@@ -1112,7 +1131,7 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.branches_ui.tree_cache.borrow().pending.is_some() {
+        if self.branch_tree_pending() {
             return;
         }
         self.branches_ui.focus.focus(window, cx);
@@ -1208,7 +1227,7 @@ impl DesktopView {
         let snapshot = self.active_branch_snapshot();
         let query_text = self.branches_ui.search.read(cx).text().to_owned();
         let rows = self.cached_branch_tree_rows(snapshot.as_ref(), &query_text, cx);
-        let snapshot = snapshot.filter(|_| self.branches_ui.tree_cache.borrow().pending.is_none());
+        let snapshot = snapshot.filter(|_| !self.branch_tree_pending());
 
         let title = self
             .workspace
@@ -1264,7 +1283,7 @@ impl DesktopView {
         let snapshot = self.active_branch_snapshot();
         let query_text = self.branches_ui.search.read(cx).text().to_owned();
         let rows = self.cached_branch_tree_rows(snapshot.as_ref(), &query_text, cx);
-        let snapshot = snapshot.filter(|_| self.branches_ui.tree_cache.borrow().pending.is_none());
+        let snapshot = snapshot.filter(|_| !self.branch_tree_pending());
 
         let header = self.branches_header_bar(
             "col",
@@ -1335,7 +1354,7 @@ impl DesktopView {
         // Only a fresh snapshot can supply action targets. The saved tree
         // knows whether the buttons were available, even when HEAD was filtered out.
         let checking_head = snapshot.is_none()
-            && self.workspace.daily.branches_loading
+            && (self.workspace.daily.branches_loading || self.branch_tree_pending())
             && self.branches_ui.tree_cache.borrow().has_head;
         let create = ButtonAvailability::for_refresh(
             writable && head_oid.is_some(),
@@ -1657,8 +1676,7 @@ impl DesktopView {
             empty(tr!(BRANCH_MENU_SELECT_REPOSITORY)).into_any_element()
         } else if rows.is_empty()
             && snapshot.is_none()
-            && (self.workspace.daily.branches_loading
-                || self.branches_ui.tree_cache.borrow().pending.is_some())
+            && (self.workspace.daily.branches_loading || self.branch_tree_pending())
         {
             empty(tr!(BRANCH_MENU_LOADING_BRANCHES_ACTION)).into_any_element()
         } else if rows.is_empty() {
@@ -1680,6 +1698,9 @@ impl DesktopView {
                 list_id,
                 count,
                 cx.processor(move |view, range: std::ops::Range<usize>, window, cx| {
+                    if snap_arc.is_some() && rows.shows_tags(&range) {
+                        view.observe_visible_tags(cx);
+                    }
                     let entity = cx.entity();
                     range
                         .filter_map(|index| {
@@ -1741,7 +1762,7 @@ impl DesktopView {
     }
 
     fn trigger_rename_selected_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() || !self.daily_can_write() {
+        if self.overlay.is_some() || self.branch_tree_pending() || !self.daily_can_write() {
             return;
         }
         let Some(snapshot) = self.active_branch_snapshot() else {
@@ -1765,7 +1786,7 @@ impl DesktopView {
     }
 
     fn trigger_delete_selected_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() || !self.daily_can_write() {
+        if self.overlay.is_some() || self.branch_tree_pending() || !self.daily_can_write() {
             return;
         }
         let Some(snapshot) = self.active_branch_snapshot() else {
@@ -3914,7 +3935,7 @@ fn local_branch_sync_pill(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use githalo::branch_ops::read_branches;
     use githalo::worktree::WorktreeId;
@@ -3942,7 +3963,7 @@ mod tests {
         assert!(output.status.success(), "git {:?} failed", args);
     }
 
-    fn make_tree_repo() -> (tempfile::TempDir, BranchSnapshot) {
+    pub(in crate::ui) fn make_tree_repo() -> (tempfile::TempDir, BranchSnapshot) {
         let dir = tempfile::tempdir().unwrap();
         let bare = dir.path().join("origin.git");
         let local = dir.path().join("repo");
@@ -3979,6 +4000,34 @@ mod tests {
         };
         let snap = read_branches(&target).expect("read_branches");
         (dir, snap)
+    }
+
+    #[test]
+    fn tag_checks_require_an_expanded_section_in_the_viewport() {
+        let (_dir, snap) = make_tree_repo();
+        let build = |show_tags, collapsed| {
+            TreeRows::build(
+                &snap,
+                &TreeBuildOptions {
+                    query: "",
+                    group_by_dir: true,
+                    show_tags,
+                    only_favorites: false,
+                    favorites: &BTreeSet::new(),
+                    collapsed,
+                },
+                None,
+            )
+        };
+        let open = HashSet::new();
+        let closed = HashSet::from(["section:tags".to_owned()]);
+        let rows = build(true, &open);
+        let heading = rows.positions["section:tags"];
+        assert!(!rows.shows_tags(&(0..heading)));
+        assert!(rows.shows_tags(&(heading..heading + 1)));
+        assert!(rows.shows_tags(&(heading + 1..rows.len())));
+        assert!(!build(true, &closed).shows_tags(&(0..rows.len())));
+        assert!(!build(false, &open).shows_tags(&(0..rows.len())));
     }
 
     #[test]

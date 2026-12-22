@@ -686,6 +686,7 @@ fn fetch_all_checks_unique_registrations_across_hidden_groups_and_nested_worktre
     });
     assert_eq!(h.workspace.selected, Some(parent_id));
     assert_eq!(h.workspace.selected_commit, selected);
+    assert!(h.workspace.daily.recheck_tags_after_fetch);
     assert!(!h.group(Some(second)).expanded);
     assert!(!h.group(None).expanded);
     assert!(!h.workspace.nested[&parent_id].expanded);
@@ -1829,6 +1830,7 @@ fn fetch_repo_discovers_colleague_branch_and_updates_branches_panel() {
 
     let row = harness.workspace.repo(id).unwrap();
     assert!(row.last_fetch.is_some());
+    assert!(harness.workspace.daily.recheck_tags_after_fetch);
     assert!(
         harness
             .workspace
@@ -1836,6 +1838,30 @@ fn fetch_repo_discovers_colleague_branch_and_updates_branches_panel() {
             .as_deref()
             .is_some_and(|m| m.contains("新增 1 个分支") || m.contains("1 new branch"))
     );
+}
+
+#[test]
+fn fetch_does_not_request_tag_checks_for_failed_or_inactive_worktrees() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let a = clone_worktree(&root, &remote, "a", "base");
+    let b = clone_worktree(&root, &remote, "b", "base");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    let first = h.add_repo(&a, None);
+    let second = h.add_repo(&b, None);
+    h.workspace.dispatch(Action::Select(first));
+    h.wait("load active checkout", settled);
+    h.workspace.dispatch(Action::FetchRepo(first));
+    h.workspace.dispatch(Action::Select(second));
+    h.wait("complete the previous checkout's fetch", settled);
+    assert!(h.workspace.repo(first).unwrap().last_fetch.is_some());
+    assert!(!h.workspace.daily.recheck_tags_after_fetch);
+    git(&b, &["remote", "set-url", "origin", "./missing.git"]);
+    h.workspace.dispatch(Action::FetchRepo(second));
+    h.wait("fail the active checkout's fetch", settled);
+    assert!(h.workspace.repo(second).unwrap().issue.is_some());
+    assert!(!h.workspace.daily.recheck_tags_after_fetch);
 }
 
 #[test]
@@ -1962,6 +1988,7 @@ fn focus_fetch_with_interval_off_is_silent_full_and_repeatable() {
         });
         assert_eq!(h.workspace.selected_commit, original);
         assert_eq!(h.workspace.selected, Some(parent_id));
+        assert!(!h.workspace.daily.recheck_tags_after_fetch);
         assert!(!h.group(Some(group)).expanded);
         assert!(!h.workspace.nested[&parent_id].expanded);
         assert_eq!(

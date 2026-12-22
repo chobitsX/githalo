@@ -1574,8 +1574,14 @@ impl Workspace {
                 if !batch {
                     self.message = Some(format_fetch_all_summary(&outcome));
                 }
+                let fetched = outcome.remote_count > 0 && outcome.warnings.is_empty();
                 let warnings = outcome.warnings.join(tr!(WARNING_SEPARATOR));
                 affected = self.record_full_fetch(&target, common.as_deref(), outcome, at, false);
+                // A manual batch shares one tag comparison with the active checkout.
+                // Silent fetches and unrelated repositories never request one.
+                if fetched && self.selected.is_some_and(|id| affected.contains(&id)) {
+                    self.daily.recheck_tags_after_fetch = true;
+                }
                 if !warnings.is_empty()
                     && let Some(row) = self.repo_mut(target.id)
                 {

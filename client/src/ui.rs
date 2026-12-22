@@ -3910,6 +3910,7 @@ impl Render for DesktopView {
         #[cfg(target_os = "linux")]
         self.linux_window.update(window, cx);
         self.images.begin_frame(window, cx);
+        self.tag_locations.begin_frame();
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);

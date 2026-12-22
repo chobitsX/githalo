@@ -152,6 +152,8 @@ pub struct DailyState {
     pub changes_loading: bool,
     pub diff_loading: bool,
     pub branches_loading: bool,
+    /// Consumed after the branch reload. Switching worktrees resets this with DailyState.
+    pub recheck_tags_after_fetch: bool,
     pub preparing: bool,
     pub review: Option<DailyReview>,
     pub error: Option<String>,

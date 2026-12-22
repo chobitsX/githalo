@@ -1,5 +1,5 @@
 //! Tag presence is display data. Only the current local branch snapshot can
-//! authorize ref operations. Merely displaying a row never starts a Git job.
+//! authorize ref operations. Visible tag lists share a single deferred read.
 use super::{
     DesktopView,
     components::*,
@@ -18,12 +18,14 @@ use gpui::{
     AnyElement, Context, Div, MouseButton, Role, ScrollStrategy, div, prelude::*, px, rems, rgb,
 };
 use std::{
+    cell::{Cell, RefCell},
     collections::VecDeque,
     sync::Arc,
     time::{Duration, Instant},
 };
 
 const MAX_AGE: Duration = Duration::from_secs(300);
+const VISIBLE_DELAY: Duration = Duration::from_millis(250);
 const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -37,10 +39,10 @@ struct Checked {
 struct Saved {
     source: TagSource,
     remote: String,
-    checked: Checked,
+    checked: Option<Checked>,
     local_version: [u8; 32],
     extra: Option<Arc<RemoteOnly>>,
-    failed: Option<TagReadError>,
+    failed: Option<(TagReadError, Instant)>,
 }
 
 #[derive(Default)]
@@ -51,7 +53,9 @@ pub(super) struct TagLocations {
     recent: VecDeque<Saved>,
     checked: Option<Checked>,
     pub(super) extra: Option<Arc<RemoteOnly>>,
-    failed: Option<TagReadError>,
+    failed: Option<(TagReadError, Instant)>,
+    visible: Cell<bool>,
+    wake: RefCell<Option<gpui::Task<()>>>,
     request: Option<Arc<()>>,
     projecting: Option<Arc<()>>,
     progress: bool,
@@ -74,18 +78,26 @@ fn default_remote(names: &[String], previous: Option<&str>) -> String {
 }
 
 impl TagLocations {
+    pub(super) fn begin_frame(&self) {
+        self.visible.set(false);
+    }
+
     fn leave(&mut self, cx: &mut Context<DesktopView>) {
+        self.wake.take();
+        self.visible.set(false);
         self.request = None;
         let projection_ready = self.projecting.take().is_none();
         self.progress = false;
         let mut old = self.extra.take();
-        if let (Some(snap), Some(checked)) = (&self.snapshot, self.checked.take()) {
+        if let Some(snap) = &self.snapshot
+            && (self.checked.is_some() || self.failed.is_some())
+        {
             self.recent.push_front(Saved {
                 source: snap.tag_source(),
                 local_version: snap.tag_version(),
                 extra: if projection_ready { old.take() } else { None },
                 remote: self.remote.clone(),
-                checked,
+                checked: self.checked.take(),
                 failed: self.failed,
             });
         }
@@ -96,7 +108,8 @@ impl TagLocations {
             .iter()
             .take(8)
             .take_while(|e| {
-                bytes += e.checked.tags.weight + e.extra.as_ref().map_or(0, |x| x.weight);
+                bytes += e.checked.as_ref().map_or(0, |c| c.tags.weight)
+                    + e.extra.as_ref().map_or(0, |x| x.weight);
                 bytes <= MAX_SAVED_BYTES
             })
             .count();
@@ -118,10 +131,30 @@ impl TagLocations {
                 .is_some_and(|c| c.at.elapsed() >= MAX_AGE)
     }
 
+    fn auto_delay(&self) -> Option<Duration> {
+        if self.remote.is_empty() || self.request.is_some() {
+            return None;
+        }
+        // Failed checks, including those without a previous result, must not
+        // turn repaints or rapid revisits into retries. Manual checks bypass this.
+        let last = self.failed.map(|(_, at)| at).or_else(|| {
+            self.checked
+                .as_ref()
+                .filter(|c| c.invalidated.is_empty())
+                .map(|c| c.at)
+        });
+        let remaining = last.map_or(Duration::ZERO, |at| MAX_AGE.saturating_sub(at.elapsed()));
+        Some(remaining.max(VISIBLE_DELAY))
+    }
+
     pub(super) fn has_remote(&self) -> bool {
         self.snapshot
             .as_ref()
             .is_some_and(|s| !s.tag_remotes().is_empty())
+    }
+
+    pub(super) fn rebuilding_remote_only(&self) -> bool {
+        self.projecting.is_some() && self.extra.as_ref().is_some_and(|e| !e.names.is_empty())
     }
 
     pub(super) fn marker(&self, name: &str) -> Option<TagMarker> {
@@ -132,22 +165,21 @@ impl TagLocations {
         let remote = &self.remote;
         if remote.is_empty() {
             return Some(TagMarker {
-                icon: Icon::TagUnknown,
+                icon: Some(Icon::TagUnknown),
                 hint: tr!(TAG_CHOOSE).into(),
             });
         }
         let Some(checked) = &self.checked else {
-            let hint = if self.progress {
-                tr_format!(TagChecking, remote)
-            } else if let Some(error) = self.failed {
-                failure(error, remote)
+            // One progress indicator in the heading is enough. Reserve the
+            // column and keep the accessible description while the list loads.
+            let (icon, hint) = if self.progress {
+                (None, tr_format!(TagChecking, remote))
+            } else if let Some((error, _)) = self.failed {
+                (Some(Icon::TagUnknown), failure(error, remote))
             } else {
-                tr_format!(TagUnknown, remote)
+                (None, tr_format!(TagUnknown, remote))
             };
-            return Some(TagMarker {
-                icon: Icon::TagUnknown,
-                hint,
-            });
+            return Some(TagMarker { icon, hint });
         };
         let local = snapshot.local_tag(name);
         let other = checked.tags.get(name);
@@ -194,13 +226,19 @@ impl TagLocations {
         } else {
             tr_format!(TagChecked, status, oid, time)
         };
-        Some(if self.stale() || checked.invalidated.contains(name) {
-            TagMarker {
-                icon: Icon::HistoryClock,
-                hint: tr_format!(TagStale, status),
-            }
+        let invalidated = checked.invalidated.contains(name);
+        let hint = if self.stale() || invalidated {
+            tr_format!(TagStale, status)
         } else {
-            TagMarker { icon, hint: status }
+            status
+        };
+        Some(TagMarker {
+            icon: Some(if invalidated {
+                Icon::HistoryClock
+            } else {
+                icon
+            }),
+            hint,
         })
     }
 }
@@ -215,7 +253,7 @@ fn failure(error: TagReadError, remote: &str) -> String {
 }
 
 pub(super) struct TagMarker {
-    icon: Icon,
+    icon: Option<Icon>,
     hint: String,
 }
 
@@ -226,7 +264,7 @@ impl TagMarker {
 
     pub(super) fn render(self, index: usize, pill: bool) -> impl IntoElement {
         let t = theme();
-        let color = if matches!(self.icon, Icon::TagDifferent) || pill {
+        let color = if matches!(self.icon, Some(Icon::TagDifferent)) || pill {
             t.warning
         } else {
             t.subtle
@@ -247,20 +285,58 @@ impl TagMarker {
             .w(px(if pill { 18. } else { 24. }))
             .h(if pill { rems(0.95) } else { rems(1.5) })
             .rounded(px(3.))
-            .hover(|s| s.bg(rgb(t.hover)))
-            .tooltip(tooltip(self.hint))
-            .tooltip_show_delay(Duration::from_millis(300))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(icon_sized(self.icon, color, if pill { 14. } else { 15. }))
+            .when_some(self.icon, |slot, icon| {
+                slot.hover(|s| s.bg(rgb(t.hover)))
+                    .tooltip(tooltip(self.hint))
+                    .tooltip_show_delay(Duration::from_millis(300))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(icon_sized(icon, color, if pill { 14. } else { 15. }))
+            })
     }
 }
 
 impl DesktopView {
+    // The tree and commit details may both be on screen. Arm at most one
+    // timer and recheck visibility after scrolling, collapsing or switching tabs.
+    pub(super) fn observe_visible_tags(&self, cx: &mut Context<Self>) {
+        let ui = &self.tag_locations;
+        if ui.visible.replace(true)
+            || !self.window_active
+            || ui.snapshot.is_none()
+            || ui.wake.borrow().is_some()
+        {
+            return;
+        }
+        let Some(delay) = ui.auto_delay() else {
+            return;
+        };
+        ui.wake.replace(Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = weak.update(cx, |view, cx| {
+                view.tag_locations.wake.take();
+                if view.window_active
+                    && view.tag_locations.visible.get()
+                    && !view.workspace.daily.branches_loading
+                    && !view
+                        .workspace
+                        .selected
+                        .and_then(|id| view.workspace.repo(id))
+                        .is_some_and(|r| r.fetching)
+                {
+                    view.check_remote_tags(cx);
+                }
+            });
+        })));
+    }
+
     pub(super) fn sync_tag_locations(&mut self, cx: &mut Context<Self>) {
+        let fetched = !self.workspace.daily.branches_loading
+            && std::mem::take(&mut self.workspace.daily.recheck_tags_after_fetch);
         let active = self.active_worktree();
         let current = self.active_branch_snapshot();
-        if self.workspace.last_tag_push.is_none()
+        if !fetched
+            && self.workspace.last_tag_push.is_none()
             && self.tag_locations.pushed.is_none()
             && current
                 .as_ref()
@@ -333,6 +409,12 @@ impl DesktopView {
             if changed {
                 self.project_remote_tags(cx);
             }
+            if fetched {
+                // An in-flight advertisement may predate the fetch.
+                self.tag_locations.request = None;
+                self.tag_locations.progress = false;
+                self.check_remote_tags(cx);
+            }
             return;
         }
         let remembered = ui
@@ -341,7 +423,7 @@ impl DesktopView {
             .find(|(t, _)| t == snapshot.worktree())
             .map(|(_, r)| r.as_str());
         let remote = default_remote(snapshot.tag_remotes(), remembered);
-        self.set_tag_remote(snapshot, remote, false, cx);
+        self.set_tag_remote(snapshot, remote, fetched, cx);
     }
 
     fn set_tag_remote(
@@ -366,7 +448,7 @@ impl DesktopView {
             .position(|e| e.source == source && e.remote == ui.remote)
             && let Some(saved) = ui.recent.remove(i)
         {
-            ui.checked = Some(saved.checked);
+            ui.checked = saved.checked;
             ui.failed = saved.failed;
             if ui
                 .snapshot
@@ -441,6 +523,7 @@ impl DesktopView {
         {
             return;
         }
+        ui.wake.take();
         let token = Arc::new(());
         let progress = Arc::downgrade(&token);
         let live = progress.clone();
@@ -517,14 +600,8 @@ impl DesktopView {
                         {
                             view.project_remote_tags(cx);
                         }
-                        let expiry = cx.background_executor().timer(MAX_AGE);
-                        cx.spawn(async move |weak, cx| {
-                            expiry.await;
-                            let _ = weak.update(cx, |_, cx| cx.notify());
-                        })
-                        .detach();
                     }
-                    Err(error) => ui.failed = Some(error),
+                    Err(error) => ui.failed = Some((error, Instant::now())),
                 }
                 cx.notify();
             });
@@ -640,7 +717,7 @@ impl DesktopView {
         {
             let (icon, tip) = if ui.progress {
                 (Icon::HistoryClock, tr_format!(TagChecking, remote))
-            } else if let Some(error) = ui.failed {
+            } else if let Some((error, _)) = ui.failed {
                 (Icon::TagDifferent, failure(error, remote))
             } else if let Some(saved) = &ui.checked
                 && ui.stale()
@@ -767,6 +844,55 @@ pub(super) fn keyboard_hint(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_reads_reserve_space_and_expired_reads_keep_the_last_location() {
+        let (_dir, snap) = crate::ui::branches::tests::make_tree_repo();
+        let tags = snap.read_remote_tags("origin", || true).unwrap();
+        let mut ui = TagLocations {
+            snapshot: Some(Arc::new(snap)),
+            remote: "origin".into(),
+            ..Default::default()
+        };
+        let icon = |ui: &TagLocations| ui.marker("v1.0.0").unwrap().icon;
+        assert!(icon(&ui).is_none());
+        ui.failed = Some((TagReadError::Unavailable, Instant::now()));
+        assert!(matches!(icon(&ui), Some(Icon::TagUnknown)));
+        ui.failed = None;
+        ui.checked = Some(Checked {
+            tags: Arc::new(tags),
+            at: Instant::now(),
+            invalidated: Default::default(),
+            time: "12:00".into(),
+        });
+        assert!(ui.auto_delay().unwrap() > MAX_AGE / 2);
+        assert!(matches!(icon(&ui), Some(Icon::TagLocal)));
+        ui.checked.as_mut().unwrap().at -= MAX_AGE;
+        assert!(ui.stale());
+        assert_eq!(ui.auto_delay(), Some(VISIBLE_DELAY));
+        ui.request = Some(Arc::new(()));
+        assert!(matches!(icon(&ui), Some(Icon::TagLocal)));
+        ui.request = None;
+        ui.failed = Some((TagReadError::Timeout, Instant::now()));
+        assert!(matches!(icon(&ui), Some(Icon::TagLocal)));
+        assert!(ui.auto_delay().unwrap() > MAX_AGE / 2);
+    }
+
+    #[test]
+    fn automatic_checks_debounce_cold_reads_and_back_off_after_failure() {
+        let mut ui = TagLocations::default();
+        assert_eq!(ui.auto_delay(), None);
+        ui.remote = "origin".into();
+        assert_eq!(ui.auto_delay(), Some(VISIBLE_DELAY));
+        ui.request = Some(Arc::new(()));
+        assert_eq!(ui.auto_delay(), None);
+        ui.request = None;
+        ui.failed = Some((TagReadError::Timeout, Instant::now()));
+        assert!(ui.auto_delay().unwrap() > MAX_AGE / 2);
+        ui.failed = Some((TagReadError::Timeout, Instant::now() - MAX_AGE));
+        assert_eq!(ui.auto_delay(), Some(VISIBLE_DELAY));
+    }
+
     #[test]
     fn tag_locations_do_not_guess_between_remotes() {
         let mut names = vec!["team".into()];

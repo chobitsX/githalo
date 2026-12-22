@@ -2674,6 +2674,9 @@ impl DesktopView {
             containing_refs_summary(branch_count, tag_count, githalo::i18n::current_locale());
 
         let expanded = self.commit_refs_expanded;
+        if expanded && tag_count > 0 && !self.history_details.holding {
+            self.observe_visible_tags(cx);
+        }
         Some(
             div()
                 .flex()
