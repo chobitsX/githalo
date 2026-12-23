@@ -418,6 +418,7 @@ pub struct DesktopView {
     task_workspace_active: bool,
     compact_history_details: bool,
     remember_sidebar_width: bool,
+    show_repository_notes: bool,
     sidebar_width: Option<u16>,
     sidebar_drag: Option<navigation::ColumnDrag>,
     preferred_group: Option<Option<GroupId>>,
@@ -878,6 +879,7 @@ impl DesktopView {
             task_workspace_active: false,
             compact_history_details: false,
             remember_sidebar_width: prefs.remember_sidebar_width,
+            show_repository_notes: prefs.show_repository_notes,
             sidebar_width: prefs.sidebar_width,
             sidebar_drag: None,
             preferred_group: None,
@@ -1162,6 +1164,7 @@ impl DesktopView {
             recent_repos: self.recent_repos.clone(),
             open_tabs: self.repo_tabs.pinned(),
             remember_sidebar_width: self.remember_sidebar_width,
+            show_repository_notes: self.show_repository_notes,
             sidebar_width: self.sidebar_width,
             branch_pane_width: self
                 .branches_ui

@@ -581,6 +581,7 @@ pub struct AppPreferences {
     /// Only retained registrations, in visual order. Never persist draft contents here.
     pub open_tabs: Vec<i64>,
     pub remember_sidebar_width: bool,
+    pub show_repository_notes: bool,
     /// Last manually chosen repository sidebar width in logical pixels.
     pub sidebar_width: Option<u16>,
     pub branch_pane_width: u16,
@@ -685,6 +686,7 @@ impl Default for AppPreferences {
             recent_repos: Vec::new(),
             open_tabs: Vec::new(),
             remember_sidebar_width: true,
+            show_repository_notes: true,
             sidebar_width: None,
             branch_pane_width: 260,
             branch_pane_height: 302,
@@ -884,6 +886,7 @@ impl AppPreferences {
                 "auto_fetch_background" => prefs.auto_fetch_background = parse_bool(value),
                 "auto_fetch_on_focus" => prefs.auto_fetch_on_focus = parse_bool(value),
                 "open_tabs" => prefs.open_tabs = parse_id_list(value),
+                "show_repository_notes" => prefs.show_repository_notes = parse_bool(value),
                 "remember_sidebar_width" => prefs.remember_sidebar_width = parse_bool(value),
                 "sidebar_width" => prefs.sidebar_width = parse_pane_width(value),
                 "branch_pane_width" => {
@@ -1085,6 +1088,7 @@ impl AppPreferences {
         );
         let display = self.history_display;
         for (key, value) in [
+            ("show_repository_notes", self.show_repository_notes),
             ("commit_diff_in_history", self.commit_diff_in_history),
             ("history_show_hash", display.hash),
             ("history_show_author", display.author),
@@ -1440,6 +1444,7 @@ mod tests {
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
             open_tabs: vec![8, 12],
+            show_repository_notes: false,
             remember_sidebar_width: true,
             sidebar_width: Some(640),
             branch_pane_width: 262,
@@ -1480,6 +1485,7 @@ mod tests {
         fs::write(&path, "branch_pane_width=242\n").unwrap();
         let mut legacy = AppPreferences::load(&path);
         assert!(legacy.remember_sidebar_width);
+        assert!(fresh.show_repository_notes && legacy.show_repository_notes);
         assert_eq!(legacy.sidebar_width, None);
         assert_eq!(legacy.branch_pane_width, 242);
         legacy.sidebar_width = Some(630);

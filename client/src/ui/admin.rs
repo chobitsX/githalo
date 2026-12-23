@@ -6754,6 +6754,19 @@ impl DesktopView {
                                 }),
                             ))
                             .child(settings_toggle_row(
+                                "settings-show-repository-notes",
+                                tr!(SETTINGS_SHOW_REPOSITORY_NOTES),
+                                tr!(SETTINGS_SHOW_REPOSITORY_NOTES_DESC),
+                                None,
+                                self.show_repository_notes,
+                                true,
+                                cx.listener(|view, _, _, cx| {
+                                    view.show_repository_notes = !view.show_repository_notes;
+                                    view.save_preferences();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(settings_toggle_row(
                                 "settings-prioritize-changed-children",
                                 tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN),
                                 tr!(SETTINGS_PRIORITIZE_CHANGED_CHILDREN_DESC),

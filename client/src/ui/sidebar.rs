@@ -57,8 +57,27 @@ struct SidebarTreeMetrics {
     nested_row_pl: f32,
 }
 
-/// 根据当前根字号计算侧栏仓库树的像素级对齐基准，确保主仓、子仓与分支行严格对齐。
-fn sidebar_tree_metrics(rem_px: f32) -> SidebarTreeMetrics {
+// Change row geometry only on resize or scale changes. New status counts
+// must never cause the virtual list to switch between one and two lines.
+fn stacked_repo_rows(width: Pixels, rem: Pixels) -> bool {
+    width < rem * 19.
+}
+
+fn sidebar_tree_metrics(rem_px: f32, stacked: bool) -> SidebarTreeMetrics {
+    if stacked {
+        // Without the stack icon the child guide follows the disclosure.
+        let guide = SIDEBAR_PARENT_PL + (SIDEBAR_TOGGLE_BTN_W - 1.) * 0.5;
+        let indent = SIDEBAR_TOGGLE_BTN_W + SIDEBAR_ICON_GAP;
+        return SidebarTreeMetrics {
+            top_icon_x: SIDEBAR_PARENT_PL,
+            top_text_x: SIDEBAR_PARENT_PL + indent,
+            parent_branch_indent: indent,
+            leaf_branch_indent: rem_px + SIDEBAR_ICON_GAP,
+            nested_guide_x: guide.floor(),
+            nested_row_pl: 12.,
+        };
+    }
+
     let icon_w = rem_px.max(10.0);
     let top_icon_x = SIDEBAR_TOP_ICON_X;
     let top_text_x = top_icon_x + icon_w + SIDEBAR_ICON_GAP;
@@ -2046,6 +2065,14 @@ impl DesktopView {
             )
     }
 
+    fn repo_tree_metrics(&self, window: &Window) -> SidebarTreeMetrics {
+        let width = self.sidebar_width_for(window.viewport_size().width);
+        sidebar_tree_metrics(
+            f32::from(window.rem_size()),
+            stacked_repo_rows(width, window.rem_size()),
+        )
+    }
+
     fn render_sidebar_row(
         &self,
         ix: usize,
@@ -2130,7 +2157,7 @@ impl DesktopView {
                 }
             }
             SidebarRow::ScanningNested { parent_id, group } => {
-                let metrics = sidebar_tree_metrics(f32::from(window.rem_size()));
+                let metrics = self.repo_tree_metrics(window);
                 nested_tree_row_shell(
                     metrics,
                     px(0.),
@@ -2529,7 +2556,7 @@ impl DesktopView {
     ) -> AnyElement {
         let banner_label = tr_format!(SidebarNestedReposFound, count);
         let parent_key = scoped_repo_element_key(group, parent_id, false);
-        let metrics = sidebar_tree_metrics(f32::from(window.rem_size()));
+        let metrics = self.repo_tree_metrics(window);
         let banner_card = div()
             .id(("nested-banner", parent_key))
             .w_full()
@@ -2670,7 +2697,7 @@ impl DesktopView {
         window: &mut Window,
     ) -> AnyElement {
         let parent_key = scoped_repo_element_key(group, parent_id, false);
-        let metrics = sidebar_tree_metrics(f32::from(window.rem_size()));
+        let metrics = self.repo_tree_metrics(window);
         let step_target = current_limit
             .saturating_add(NESTED_EXPAND_STEP)
             .min(total_children);
@@ -2946,7 +2973,9 @@ impl DesktopView {
     ) -> AnyElement {
         let id = repo.target.id;
         let row_key = scoped_repo_element_key(group, id, nested_parent.is_some());
-        let metrics = sidebar_tree_metrics(f32::from(window.rem_size()));
+        let sidebar_width = self.sidebar_width_for(window.viewport_size().width);
+        let stacked = stacked_repo_rows(sidebar_width, window.rem_size());
+        let metrics = sidebar_tree_metrics(f32::from(window.rem_size()), stacked);
         let active_write = self.workspace.active_write(id);
         // Activity must not compete with repository or branch text for width.
         // Reuse the selection rail, including for an operation in another row.
@@ -3221,14 +3250,16 @@ impl DesktopView {
         let drag_name = repo.name.clone();
         let drag_path = repo.target.root.clone();
         let is_container_only = filtering && !matched_self && filtered_child_matches > 0;
-        let single_line = !sidebar_repo_uses_two_lines(
-            nested_parent,
-            nested_total,
-            filtering,
-            filter_mode,
-            matched_self,
-            filtered_child_matches,
-        ) && !repo.historical;
+        let single_line = !stacked
+            && !sidebar_repo_uses_two_lines(
+                nested_parent,
+                nested_total,
+                filtering,
+                filter_mode,
+                matched_self,
+                filtered_child_matches,
+            )
+            && !repo.historical;
 
         // An expanded status explanation shares the list slot, but only the
         // repository row itself is a drop target. Measure just that one row.
@@ -3236,13 +3267,21 @@ impl DesktopView {
         let preview_midpoint = midpoint.clone();
         let drop_midpoint = midpoint.clone();
         let list = self.sidebar_list_state.clone();
+        let label = gpui::SharedString::from(repo.name.clone());
+        let note = self.workspace.repository_note(id);
+        let inline_note =
+            note.filter(|_| self.show_repository_notes && sidebar_width >= window.rem_size() * 17.);
         let base_row = div()
             .id(("repository", row_key))
-            .when_some(self.workspace.repository_note(id), |row, note| {
-                let note = gpui::SharedString::from(note);
+            .when(stacked || note.is_some(), |row| {
+                let title = stacked.then(|| label.clone());
+                let note = note.map(gpui::SharedString::from);
                 row.tooltip(move |_, cx| {
-                    cx.new(|_| super::repository_note::NoteTooltip(note.clone()))
-                        .into()
+                    cx.new(|_| super::repository_note::NoteTooltip {
+                        title: title.clone(),
+                        note: note.clone(),
+                    })
+                    .into()
                 })
             })
             .group("repo-row")
@@ -3257,7 +3296,7 @@ impl DesktopView {
                 )
             })
             .role(Role::TreeItem)
-            .aria_label(repo.name.clone())
+            .aria_label(label.clone())
             .aria_description(match (active_write, &repo.issue) {
                 (Some(write), _) => format!("{} · {branch_label} · {}", repo.name, write.label),
                 (_, Some(issue)) => format!("{} · {branch_label} · {issue}", repo.name),
@@ -3420,21 +3459,24 @@ impl DesktopView {
                 .child(tr!(SIDEBAR_COMMITTING_ACTION))
         };
 
+        let status_dot = || {
+            div()
+                .size(px(5.5))
+                .flex_shrink_0()
+                .rounded(px(999.))
+                .bg(rgb(if is_transient_status {
+                    theme().brand
+                } else {
+                    theme().warning
+                }))
+        };
+
         if single_line {
             let pl = px(if nested_parent.is_some() {
                 metrics.nested_row_pl
             } else {
                 metrics.top_icon_x
             });
-            // On very narrow, badge-heavy rows, keep the repository
-            // identifiable. The full branch and path remain in the hover hint.
-            let narrow =
-                self.sidebar_width_for(window.viewport_size().width) < window.rem_size() * 17.;
-            let crowded = narrow
-                && (sync_badges.is_some()
-                    || committing
-                    || wt_badge.is_some()
-                    || local_changes_badge.is_some());
             let mut row_el = base_row
                 .h(rems(if nested_parent.is_some() { 1.625 } else { 1.75 }))
                 .pl(pl)
@@ -3442,22 +3484,19 @@ impl DesktopView {
                 .flex()
                 .items_center()
                 .gap(px(SIDEBAR_ICON_GAP))
-                .when(!narrow, |row| {
-                    row.child(icon(
-                        Icon::RepoBook,
-                        if selected {
-                            theme().brand_text
-                        } else if nested_parent.is_some() {
-                            theme().subtle
-                        } else {
-                            theme().muted
-                        },
-                    ))
-                })
+                .child(icon(
+                    Icon::RepoBook,
+                    if selected {
+                        theme().brand_text
+                    } else if nested_parent.is_some() {
+                        theme().subtle
+                    } else {
+                        theme().muted
+                    },
+                ))
                 .child(
-                    elide(repo.name.clone())
+                    elide(label)
                         .text_ellipsis_middle()
-                        .when(crowded, |s| s.flex_1())
                         .text_size(rems(if nested_parent.is_some() {
                             0.78
                         } else {
@@ -3472,33 +3511,23 @@ impl DesktopView {
                         })
                         .text_color(rgb(theme().text)),
                 )
-                .when(!crowded, |row| {
-                    row.child(
+                .child(
+                    super::repository_note::with_inline_note(
                         elide(branch_label)
-                            .flex_1()
-                            .min_w(rems(2.5))
                             .text_size(rems(0.71))
                             .text_color(rgb(if selected {
                                 theme().muted
                             } else {
                                 theme().subtle
                             })),
+                        inline_note,
+                        sidebar_width,
                     )
-                })
+                    .flex_1()
+                    .min_w(rems(2.5)),
+                )
                 .when(committing, |row| row.child(commit_pill()))
-                .when_some(status_label, |r, _| {
-                    r.child(
-                        div()
-                            .size(px(5.5))
-                            .flex_shrink_0()
-                            .rounded(px(999.))
-                            .bg(rgb(if is_transient_status {
-                                theme().brand
-                            } else {
-                                theme().warning
-                            })),
-                    )
-                })
+                .when(status_label.is_some(), |r| r.child(status_dot()))
                 .children(wt_badge)
                 .children(local_changes_badge)
                 .children(sync_badges)
@@ -3517,14 +3546,18 @@ impl DesktopView {
         }
 
         // 含子仓库胶囊、历史缓存状态或筛选命中说明的仓库行
-        let mut name = div().flex().min_w_0().flex_1().gap(px(4.)).items_center();
+        let mut header = div()
+            .flex()
+            .min_w_0()
+            .gap(px(SIDEBAR_ICON_GAP))
+            .items_center();
         if let Some((expanded, _, _, _)) = &nested_summary {
             let arrow = if *expanded {
                 Icon::ChevronDown
             } else {
                 Icon::ChevronRight
             };
-            name = name.child(
+            header = header.child(
                 div()
                     .id(("toggle-nested", row_key))
                     .role(Role::Button)
@@ -3544,167 +3577,125 @@ impl DesktopView {
                     })),
             );
         }
-        name = name
-            .child(icon(
-                if nested_summary.is_some() {
-                    Icon::Stack
-                } else {
-                    Icon::RepoBook
+        let header = header
+            .when(
+                !stacked || (nested_summary.is_none() && nested_parent.is_none()),
+                |row| {
+                    row.child(icon(
+                        if nested_summary.is_some() {
+                            Icon::Stack
+                        } else {
+                            Icon::RepoBook
+                        },
+                        if selected {
+                            theme().brand_text
+                        } else if is_container_only {
+                            theme().subtle
+                        } else {
+                            theme().muted
+                        },
+                    ))
                 },
-                if selected {
-                    theme().brand_text
-                } else if is_container_only {
-                    theme().subtle
-                } else {
-                    theme().muted
-                },
-            ))
+            )
             .child(
-                elide(repo.name.clone())
-                    .text_ellipsis_middle()
-                    .text_size(rems(0.8125))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(rgb(if is_container_only && !selected {
-                        theme().muted
-                    } else {
-                        theme().text
-                    })),
+                super::repository_note::with_inline_note(
+                    elide(label)
+                        .text_ellipsis_middle()
+                        .text_size(rems(if nested_parent.is_some() && stacked {
+                            0.78
+                        } else {
+                            0.8125
+                        }))
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(if is_container_only && !selected {
+                            theme().muted
+                        } else {
+                            theme().text
+                        })),
+                    inline_note,
+                    sidebar_width,
+                )
+                .flex_1(),
             );
 
-        let first = div()
-            .flex()
-            .min_w_0()
-            .items_center()
-            .gap(px(4.))
-            .child(name)
-            .children(
-                nested_summary
-                    .as_ref()
-                    .map(|(_, has_alert, dirty_only, badge_text)| {
-                        let (bg, border, fg) = if *dirty_only {
-                            (theme().accent_bg, theme().accent_border, theme().link)
-                        } else if *has_alert {
-                            (theme().warn_bg, theme().warn_border, theme().warning)
-                        } else {
-                            (theme().card, theme().border_strong, theme().muted)
-                        };
-                        div()
-                            .id(("nested-pill", row_key))
-                            .flex_shrink_0()
-                            .px(px(5.5))
-                            .py(px(0.5))
-                            .rounded(px(4.))
-                            .bg(rgb(bg))
-                            .border_1()
-                            .border_color(rgb(border))
-                            .text_size(rems(0.66))
-                            .line_height(rems(0.92))
-                            .text_color(rgb(fg))
-                            .on_hover(window.listener_for(
-                                entity,
-                                move |view, hovered: &bool, _, cx| {
-                                    let tip = hovered.then(|| {
-                                        let mut segments = Vec::new();
-                                        if nested_diverged > 0 {
-                                            segments
-                                                .push(tr_format!(SidebarDiverged, nested_diverged));
-                                        }
-                                        if nested_dirty > 0 {
-                                            segments
-                                                .push(tr_format!(SidebarModified, nested_dirty));
-                                        }
-                                        if segments.is_empty() {
-                                            tr_format!(SidebarSubReposTotal, nested_total)
-                                        } else {
-                                            tr_format!(
-                                                SidebarSubRepos,
-                                                nested_total,
-                                                value = segments.join(" · ")
-                                            )
-                                        }
-                                    });
-                                    view.set_hovered_hint(tip, cx);
-                                },
-                            ))
-                            .hover(|s| s.border_color(rgb(theme().brand)))
-                            .child(badge_text.clone())
-                            .on_click(window.listener_for(entity, move |view, _, _, cx| {
-                                cx.stop_propagation();
-                                view.dispatch(Action::ToggleNested(id), cx);
-                            }))
-                    }),
-            )
-            .when(committing, |row| row.child(commit_pill()))
-            .children(wt_badge)
-            .children(local_changes_badge)
-            .children(sync_badges)
-            .child(more_btn);
+        let nested_pill = nested_summary
+            .as_ref()
+            .map(|(_, has_alert, dirty_only, badge_text)| {
+                let (bg, border, fg) = if *dirty_only {
+                    (theme().accent_bg, theme().accent_border, theme().link)
+                } else if *has_alert {
+                    (theme().warn_bg, theme().warn_border, theme().warning)
+                } else {
+                    (theme().card, theme().border_strong, theme().muted)
+                };
+                div()
+                    .id(("nested-pill", row_key))
+                    .flex_shrink_0()
+                    .px(px(5.5))
+                    .py(px(0.5))
+                    .rounded(px(4.))
+                    .bg(rgb(bg))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .text_size(rems(0.66))
+                    .line_height(rems(0.92))
+                    .text_color(rgb(fg))
+                    .on_hover(
+                        window.listener_for(entity, move |view, hovered: &bool, _, cx| {
+                            let tip = hovered.then(|| {
+                                let mut segments = Vec::new();
+                                if nested_diverged > 0 {
+                                    segments.push(tr_format!(SidebarDiverged, nested_diverged));
+                                }
+                                if nested_dirty > 0 {
+                                    segments.push(tr_format!(SidebarModified, nested_dirty));
+                                }
+                                if segments.is_empty() {
+                                    tr_format!(SidebarSubReposTotal, nested_total)
+                                } else {
+                                    tr_format!(
+                                        SidebarSubRepos,
+                                        nested_total,
+                                        value = segments.join(" · ")
+                                    )
+                                }
+                            });
+                            view.set_hovered_hint(tip, cx);
+                        }),
+                    )
+                    .hover(|s| s.border_color(rgb(theme().brand)))
+                    .child(badge_text.clone())
+                    .on_click(window.listener_for(entity, move |view, _, _, cx| {
+                        cx.stop_propagation();
+                        view.dispatch(Action::ToggleNested(id), cx);
+                    }))
+            });
 
         let branch_indent = if nested_summary.is_some() {
             px(metrics.parent_branch_indent)
+        } else if stacked && nested_parent.is_some() {
+            px(0.)
         } else {
             px(metrics.leaf_branch_indent)
         };
-        let filter_reason: Option<(String, u32, bool)> = if is_container_only {
-            let text = match filter_mode {
-                RepoFilterMode::Dirty => {
-                    tr_format!(SidebarModifiedSubRepo, filtered_child_matches)
-                }
-                RepoFilterMode::Diverged => {
-                    tr_format!(SidebarSubRepoSync, filtered_child_matches)
-                }
-                RepoFilterMode::All => {
-                    tr_format!(SidebarMatchingSubRepo, filtered_child_matches)
-                }
-            };
-            let fg = if filter_mode == RepoFilterMode::Dirty {
-                theme().link
-            } else {
-                theme().brand_text
-            };
-            Some((text, fg, false))
-        } else if filtering && filter_mode == RepoFilterMode::Dirty {
-            repo.local_changes.filter(|c| c.files > 0).map(|changes| {
-                let text = if changes.has_conflicts {
-                    tr_format!(SidebarFileChangedConflicts, files = changes.files)
-                } else {
-                    tr_format!(SidebarFileChanged, files = changes.files)
-                };
-                let fg = if changes.has_conflicts {
-                    theme().error
-                } else {
-                    theme().link
-                };
-                (text, fg, true)
-            })
-        } else if filtering
-            && filter_mode == RepoFilterMode::Diverged
-            && repo_is_live_diverged(repo)
-        {
-            repo.repository_counts().map(|c| {
-                let text = match (c.behind > 0, c.ahead > 0) {
-                    (true, true) => {
-                        tr_format!(SidebarPullPush, behind = c.behind, ahead = c.ahead)
-                    }
-                    (true, false) => {
-                        tr_format!(SidebarPull, behind = c.behind)
-                    }
-                    (false, true) => {
-                        tr_format!(SidebarPush, ahead = c.ahead)
-                    }
-                    (false, false) => String::new(),
-                };
-                (text, theme().brand_text, false)
-            })
-        } else {
-            None
+        let badges = |row: Div| {
+            row.when(committing, |row| row.child(commit_pill()))
+                .children(wt_badge)
+                .children(local_changes_badge)
+                .children(sync_badges)
         };
-        let show_counts = filter_reason.is_none() && status_label.is_none();
-        let second =
+        let branch = elide(branch_label)
+            .text_size(rems(0.72))
+            .text_color(rgb(if selected {
+                theme().muted
+            } else {
+                theme().subtle
+            }));
+        let info = || {
             div()
                 .flex()
                 .ml(branch_indent)
@@ -3712,15 +3703,96 @@ impl DesktopView {
                 .min_w_0()
                 .overflow_hidden()
                 .gap(px(5.))
-                .child(
-                    elide(branch_label)
-                        .text_size(rems(0.72))
-                        .text_color(rgb(if selected {
-                            theme().muted
-                        } else {
-                            theme().subtle
-                        })),
-                )
+        };
+        let (first, branch_line, detail) = if stacked {
+            // The title owns its line. Reuse the same interactive badges and
+            // keep their right edge aligned, including for indented children.
+            let first = header
+                .h(rems(1.25))
+                .when(nested_summary.is_none() && status_label.is_some(), |row| {
+                    row.child(status_dot())
+                })
+                .child(more_btn);
+            let line = badges(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .ml(branch_indent)
+                    .min_w_0()
+                    .h(rems(1.25))
+                    .child(branch.flex_1().text_ellipsis_middle()),
+            );
+            let detail = nested_pill.map(|pill| info().h(rems(1.25)).child(pill));
+            (first, Some(line), detail)
+        } else {
+            (
+                badges(header.children(nested_pill)).child(more_btn),
+                None,
+                Some(info().child(branch)),
+            )
+        };
+        let detail = detail.map(|detail| {
+            // A stacked row already shows its own counts beside the branch.
+            // Keep the summary for the children, including child-only matches.
+            let filter_reason: Option<(String, u32, bool)> = if is_container_only {
+                let text = match filter_mode {
+                    RepoFilterMode::Dirty => {
+                        tr_format!(SidebarModifiedSubRepo, filtered_child_matches)
+                    }
+                    RepoFilterMode::Diverged => {
+                        tr_format!(SidebarSubRepoSync, filtered_child_matches)
+                    }
+                    RepoFilterMode::All => {
+                        tr_format!(SidebarMatchingSubRepo, filtered_child_matches)
+                    }
+                };
+                let fg = if filter_mode == RepoFilterMode::Dirty {
+                    theme().link
+                } else {
+                    theme().brand_text
+                };
+                Some((text, fg, false))
+            } else if stacked {
+                None
+            } else if filtering && filter_mode == RepoFilterMode::Dirty {
+                repo.local_changes.filter(|c| c.files > 0).map(|changes| {
+                    let text = if changes.has_conflicts {
+                        tr_format!(SidebarFileChangedConflicts, files = changes.files)
+                    } else {
+                        tr_format!(SidebarFileChanged, files = changes.files)
+                    };
+                    let fg = if changes.has_conflicts {
+                        theme().error
+                    } else {
+                        theme().link
+                    };
+                    (text, fg, true)
+                })
+            } else if filtering
+                && filter_mode == RepoFilterMode::Diverged
+                && repo_is_live_diverged(repo)
+            {
+                repo.repository_counts().map(|c| {
+                    let text = match (c.behind > 0, c.ahead > 0) {
+                        (true, true) => {
+                            tr_format!(SidebarPullPush, behind = c.behind, ahead = c.ahead)
+                        }
+                        (true, false) => {
+                            tr_format!(SidebarPull, behind = c.behind)
+                        }
+                        (false, true) => {
+                            tr_format!(SidebarPush, ahead = c.ahead)
+                        }
+                        (false, false) => String::new(),
+                    };
+                    (text, theme().brand_text, false)
+                })
+            } else {
+                None
+            };
+            let show_counts = filter_reason.is_none() && status_label.is_none();
+            detail
                 .when_some(nested_counts.filter(|_| show_counts), |row, label| {
                     row.child(div().flex_1()).child(
                         elide(label)
@@ -3776,7 +3848,8 @@ impl DesktopView {
                                 }))
                                 .child(status),
                         )
-                }));
+                }))
+        });
 
         let row_pl = if nested_summary.is_some() {
             px(SIDEBAR_PARENT_PL)
@@ -3786,13 +3859,20 @@ impl DesktopView {
             px(metrics.top_icon_x)
         };
         let row_el = base_row
+            // Both lines have a fixed height. Give the list a definite size
+            // without an intrinsic height pass for each visible repository.
+            .when(stacked && !repo.historical, |row| {
+                let lines = if nested_summary.is_some() { 3. } else { 2. };
+                row.h(window.rem_size() * (1.25 * lines) + px(4.))
+            })
             .pl(row_pl)
             .pr(px(4.))
-            .py(px(4.))
+            .py(px(if stacked { 2. } else { 4. }))
             .text_size(rems(0.8125))
             .line_height(rems(1.15))
             .child(first)
-            .child(second)
+            .children(branch_line)
+            .children(detail)
             .children(repo.historical_at.filter(|_| repo.historical).map(|time| {
                 elide(format!(
                     "{} · {}",
@@ -4377,6 +4457,8 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
                     == db.map(|d| d.inspection.extra_height())
                 && ga == gb
                 && pa == pb
+                // In the narrow layout only parents have the child summary line.
+                && (*ta > 0) == (*tb > 0)
                 && sidebar_repo_uses_two_lines(*pa, *ta, *fa, *ma, *msa, *fca)
                     == sidebar_repo_uses_two_lines(*pb, *tb, *fb, *mb, *msb, *fcb)
         }
@@ -4887,6 +4969,22 @@ mod tests {
             filtering: true,
         };
         assert!(!sidebar_row_same_slot(&top_all, &top_dirty));
+        let mut parent = top_dirty.clone();
+        if let SidebarRow::Repo { nested_total, .. } = &mut parent {
+            *nested_total = 5;
+        }
+        assert!(!sidebar_row_same_slot(&top_dirty, &parent));
+        let mut updated = parent.clone();
+        if let SidebarRow::Repo {
+            nested_dirty,
+            nested_diverged,
+            ..
+        } = &mut updated
+        {
+            *nested_dirty = 1;
+            *nested_diverged = 3;
+        }
+        assert!(sidebar_row_same_slot(&parent, &updated));
 
         let child_all = SidebarRow::Repo {
             detail: None,
@@ -4981,9 +5079,29 @@ mod tests {
     }
 
     #[test]
+    fn narrow_rows_use_a_scale_aware_breakpoint_and_compact_child_indent() {
+        for scale in [0.9, 1., 1.1, 1.2, 1.3] {
+            let rem = px(16. * scale);
+            assert!(stacked_repo_rows(px(216. * scale), rem));
+            assert!(stacked_repo_rows(rem * 19. - px(1.), rem));
+            assert!(!stacked_repo_rows(rem * 19., rem));
+            assert!(!stacked_repo_rows(
+                px(DEFAULT_SIDEBAR_MIN_WIDTH * scale),
+                rem
+            ));
+            let m = sidebar_tree_metrics(f32::from(rem), true);
+            let center = SIDEBAR_PARENT_PL + SIDEBAR_TOGGLE_BTN_W * 0.5;
+            assert!((m.nested_guide_x + 0.5 - center).abs() <= 0.5);
+            let child = m.nested_guide_x + 1. + SIDEBAR_NESTED_GUIDE_GAP + m.nested_row_pl;
+            assert!(child > m.top_text_x && child < m.top_text_x + f32::from(rem));
+            assert_eq!(m.top_text_x, SIDEBAR_PARENT_PL + m.parent_branch_indent);
+        }
+    }
+
+    #[test]
     fn sidebar_tree_metrics_aligns_nested_children_under_parent_title() {
         for rem_px in [13.6_f32, 16.0, 20.0] {
-            let m = sidebar_tree_metrics(rem_px);
+            let m = sidebar_tree_metrics(rem_px, false);
             assert_eq!(m.top_icon_x, 30.0);
             assert!(
                 (m.parent_branch_indent + SIDEBAR_PARENT_PL - m.top_text_x).abs() < 0.01,
@@ -5010,7 +5128,7 @@ mod tests {
             assert!(m.nested_row_pl >= 4.0);
         }
 
-        let default = sidebar_tree_metrics(16.0);
+        let default = sidebar_tree_metrics(16.0, false);
         assert_eq!(default.nested_guide_x, 37.0);
         assert_eq!(default.top_text_x, 50.0);
         assert_eq!(default.nested_row_pl, 6.0);
