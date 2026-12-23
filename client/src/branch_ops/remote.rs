@@ -789,9 +789,114 @@ pub fn run_remote_with_progress(
 ) -> Result<RemoteOutcome, Box<RemoteFailure>> {
     verify_preview(preview)?;
     match preview.kind {
-        RemoteOperation::Pull => run_pull(preview, pull, on_progress),
+        RemoteOperation::Pull => run_pull(preview, pull, false, on_progress),
         RemoteOperation::Push => {
             run_push(preview, push, on_progress).map_err(Box::<RemoteFailure>::from)
+        }
+    }
+}
+
+// A direct action is always bound to a single tracked branch. The sidebar
+// snapshot is a constraint, never an authorization to skip a fresh preview.
+pub(crate) fn check_direct(
+    preview: &RemotePreview,
+    branch: &super::sync::BranchDelta,
+) -> Result<(), String> {
+    if !branch.matches(preview) || branch.occupied {
+        return Err(tr!(COMMON_PREVIEW_CHANGED_SELECT_BRANCH_AGAIN).into());
+    }
+    if preview.endpoint.is_none() || preview.expected_tracking_oid.is_none() {
+        return Err(tr!(DIRECT_SYNC_CHECK_TARGET).into());
+    }
+    match preview.kind {
+        RemoteOperation::Pull => {
+            if preview.known_diverged {
+                return Err(tr!(DIRECT_SYNC_DIVERGED).into());
+            }
+            check_direct_checkout(preview)?;
+        }
+        RemoteOperation::Push => {
+            // Triangular workflows, pushURL overrides, new branches and
+            // non-fast-forward pushes all need an explicit review.
+            if branch.push != branch.pull || preview.remote_ref != preview.branch_ref {
+                return Err(tr!(DIRECT_SYNC_CHECK_TARGET).into());
+            }
+            let base = preview
+                .tracking_oid()
+                .ok_or(tr!(DIRECT_SYNC_CHECK_TARGET))?;
+            if base != preview.head_oid() && !is_ancestor(&preview.state, base, preview.head_oid())?
+            {
+                return Err(tr!(DIRECT_SYNC_DIVERGED).into());
+            }
+            check_direct_operation(preview)?;
+            check_direct_push_destination(preview)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_direct_push_destination(preview: &RemotePreview) -> Result<(), String> {
+    let name = branch_name(preview.branch_ref())?;
+    let root = &preview.worktree().root;
+    let merge = config_values(root, &branch_key(&name, ".merge"))?;
+    if merge.as_slice() != std::slice::from_ref(&preview.remote_ref)
+        || fetch_remote(root, &name)? != preview.remote
+        || remote_endpoint(&preview.state, &preview.remote, RemoteOperation::Pull)?.url
+            != preview
+                .endpoint
+                .as_ref()
+                .ok_or(tr!(DIRECT_SYNC_CHECK_TARGET))?
+                .url
+    {
+        return Err(tr!(DIRECT_SYNC_CHECK_TARGET).into());
+    }
+    Ok(())
+}
+
+fn check_direct_operation(preview: &RemotePreview) -> Result<(), String> {
+    if !preview.is_current_branch {
+        return Ok(());
+    }
+    let dir = &preview.state.identity.git_dir;
+    for marker in [
+        "MERGE_HEAD",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "rebase-apply",
+        "rebase-merge",
+        "sequencer",
+        "BISECT_LOG",
+    ] {
+        if dir.join(marker).try_exists().unwrap_or(true) {
+            return Err(tr!(DIRECT_SYNC_BUSY).into());
+        }
+    }
+    Ok(())
+}
+
+fn check_direct_checkout(preview: &RemotePreview) -> Result<(), String> {
+    check_direct_operation(preview)?;
+    if preview.is_current_branch
+        && crate::git::read_local_changes_count(&preview.worktree().root)?.files != 0
+    {
+        return Err(tr!(DIRECT_SYNC_DIRTY).into());
+    }
+    Ok(())
+}
+
+pub(crate) fn run_direct(
+    preview: &RemotePreview,
+    on_progress: &mut dyn FnMut(RemoteProgress),
+) -> Result<RemoteOutcome, Box<RemoteFailure>> {
+    verify_preview(preview)?;
+    match preview.kind {
+        RemoteOperation::Pull => {
+            run_pull(preview, PullStrategy::FastForwardOnly, true, on_progress)
+        }
+        RemoteOperation::Push => {
+            check_direct_operation(preview)?;
+            check_direct_push_destination(preview)?;
+            run_push(preview, &PushOptions::default(), on_progress).map_err(Into::into)
         }
     }
 }
@@ -978,6 +1083,7 @@ fn integrate_pull_rebase(preview: &RemotePreview, oid: &str) -> Result<PullInteg
 fn run_pull(
     preview: &RemotePreview,
     strategy: PullStrategy,
+    direct: bool,
     on_progress: &mut dyn FnMut(RemoteProgress),
 ) -> Result<RemoteOutcome, Box<RemoteFailure>> {
     if preview.endpoint.is_none() {
@@ -1032,6 +1138,9 @@ fn run_pull(
             percent: None,
             detail: integrate_stage_label(strategy).to_owned(),
         });
+        if direct {
+            check_direct_checkout(preview)?;
+        }
         integrate_pull(preview, &oid, strategy)
     });
     let cleanup = checked(
@@ -1265,14 +1374,26 @@ fn run_push(
             .filter(|line| line.starts_with(b"!\t"))
             .find_map(|line| line.split(|&byte| byte == b'\t').nth(2))
         {
-            return Err(redact_error(
+            let error = redact_error(
                 &tr_format!(
                     RemoteValueReasonValueReason,
                     value = String::from_utf8_lossy(detail),
                     reason
                 ),
                 endpoint,
-            ));
+            );
+            // Use Git's C-locale porcelain rejection code for presentation
+            // only. Keep the original diagnostic and never trigger a retry.
+            return Err(
+                if matches!(
+                    detail,
+                    b"[rejected] (non-fast-forward)" | b"[rejected] (fetch first)"
+                ) {
+                    format!("{}\n{error}", tr!(DIRECT_SYNC_REMOTE_ADVANCED))
+                } else {
+                    error
+                },
+            );
         }
         return Err(redact_error(&reason, endpoint));
     }

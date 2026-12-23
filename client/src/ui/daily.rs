@@ -860,6 +860,7 @@ impl DesktopView {
     }
 
     pub(super) fn sync_daily_view(&mut self, cx: &mut Context<Self>) {
+        self.sync_direct_action(cx);
         if self.workspace.daily.display_changes().is_none() {
             *self.daily_ui.tree_cache.get_mut() = CommitTreeCache::default();
         }
@@ -1149,15 +1150,7 @@ impl DesktopView {
             return None;
         }
         let scroll = std::mem::take(&mut self.daily_ui.patch_scroll);
-        let top = {
-            let state = scroll.0.borrow();
-            let row_h = state
-                .last_item_size
-                .map(|s| f32::from(s.item.height))
-                .unwrap_or_else(githalo::code_style::row_height_px)
-                .max(1.);
-            (-f32::from(state.base_handle.offset().y) / row_h).max(0.) as usize
-        };
+        let top = super::history::first_visible_diff_row(&scroll);
         self.daily_ui.before_fullscreen = Some(WorkingViewport {
             worktree: current.diff.worktree.clone(),
             side: current.diff.side,

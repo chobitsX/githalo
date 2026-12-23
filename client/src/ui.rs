@@ -75,7 +75,7 @@ use githalo::code_style::{
 };
 use githalo::i18n::{
     self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode,
-    CommitDetailsPosition, CommitTimeFormat, LanguagePreference, MarkdownViewMode,
+    CommitDetailsPosition, CommitTimeFormat, DiffLayout, LanguagePreference, MarkdownViewMode,
     normalize_commit_details_bottom_height, normalize_ui_scale,
 };
 use githalo::project_files;
@@ -468,10 +468,13 @@ pub struct DesktopView {
     relative_time_ticker: Option<gpui::Task<()>>,
     pub(super) show_commit_details: bool,
     pub(super) commit_details_position: CommitDetailsPosition,
+    pub(super) commit_diff_in_history: bool,
     pub(super) commit_details_bottom_height: Pixels,
     pub(super) commit_details_bottom_drag: Option<(Pixels, Pixels)>,
     commit_details_right_split: Option<u16>,
     commit_details_right_drag: Option<CommitDetailsSplitDrag>,
+    pub(super) diff_layout: DiffLayout,
+    // Current effective layout for task diffs. Never persisted.
     pub(super) diff_side_by_side: bool,
     pub(super) show_branches_panel: bool,
     pub(super) show_branches_drawer: bool,
@@ -505,6 +508,7 @@ pub struct DesktopView {
     pub(super) multi_commit_details_expanded: bool,
     pub(super) multi_commit_details_height: Pixels,
     pub(super) multi_commit_details_drag: Option<(Pixels, Pixels)>,
+    direct_sync: Option<operations::direct::DirectSync>,
     pub(super) pending_push_commit: Option<WorktreeTarget>,
     pub(super) pending_pull_after_switch: Option<(WorktreeTarget, OsString)>,
     hovered_hint_bar: Entity<HoveredHintBar>,
@@ -704,6 +708,9 @@ impl DesktopView {
                             return;
                         }
                         if decorations_only {
+                            // A remote preview normally just repaints its dialog. A
+                            // direct request must consume it even in a quiet workspace.
+                            view.sync_direct_action(cx);
                             cx.notify();
                             return;
                         }
@@ -747,6 +754,15 @@ impl DesktopView {
         cx.on_app_quit(|view, cx| {
             let finish = view.workspace.stop_auto_fetch();
             cx.background_executor().spawn(async move { finish() })
+        })
+        .detach();
+        cx.observe_window_visibility(window, |view, visibility, _, cx| {
+            // Occluded and minimized windows may not get another draw.
+            if !visibility.is_visible() {
+                view.sync_hover.pause();
+            } else if view.sync_hover.busy() {
+                cx.notify();
+            }
         })
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
@@ -915,13 +931,15 @@ impl DesktopView {
             relative_time_ticker: None,
             show_commit_details: prefs.show_commit_details,
             commit_details_position: prefs.commit_details_position,
+            commit_diff_in_history: prefs.commit_diff_in_history,
             commit_details_bottom_height: px(f32::from(normalize_commit_details_bottom_height(
                 prefs.commit_details_bottom_height,
             ))),
             commit_details_bottom_drag: None,
             commit_details_right_split: prefs.commit_details_right_split,
             commit_details_right_drag: None,
-            diff_side_by_side: prefs.diff_side_by_side,
+            diff_layout: prefs.diff_layout,
+            diff_side_by_side: prefs.diff_layout != DiffLayout::Unified,
             show_branches_panel: prefs.show_branches_panel,
             show_branches_drawer: prefs.show_branches_drawer,
             branches_drawer_height: px(prefs.branch_pane_height as f32),
@@ -954,6 +972,7 @@ impl DesktopView {
             multi_commit_details_expanded: false,
             multi_commit_details_height: px(220.),
             multi_commit_details_drag: None,
+            direct_sync: None,
             pending_push_commit: None,
             pending_pull_after_switch: None,
             hovered_hint_bar,
@@ -1106,13 +1125,14 @@ impl DesktopView {
             show_commit_details: self.show_commit_details,
             commit_refs_expanded: self.commit_refs_expanded,
             commit_details_position: self.commit_details_position,
+            commit_diff_in_history: self.commit_diff_in_history,
             commit_details_bottom_height: normalize_commit_details_bottom_height(
                 f32::from(self.commit_details_bottom_height).round() as u16,
             ),
             commit_details_right_split: self.commit_details_right_split,
             commit_details_width: self.history_dock.details_width,
             commit_preview_width: self.history_dock.preview_width,
-            diff_side_by_side: self.diff_side_by_side,
+            diff_layout: self.diff_layout,
             show_branches_panel: self.show_branches_panel,
             show_branches_drawer: self.show_branches_drawer,
             branches_group_by_dir: self.branches_group_by_dir,
@@ -1353,8 +1373,25 @@ impl DesktopView {
     }
 
     pub(super) fn set_diff_side_by_side(&mut self, side_by_side: bool, cx: &mut Context<Self>) {
-        if self.diff_side_by_side != side_by_side {
-            self.diff_side_by_side = side_by_side;
+        self.set_diff_layout(
+            if side_by_side {
+                DiffLayout::Split
+            } else {
+                DiffLayout::Unified
+            },
+            cx,
+        );
+    }
+
+    fn split_for_width(&self, width: Pixels) -> bool {
+        self.diff_layout
+            .split_for(f32::from(width), self.ui_scale, self.code_font_size)
+    }
+
+    fn set_diff_layout(&mut self, mode: DiffLayout, cx: &mut Context<Self>) {
+        if self.diff_layout != mode {
+            self.diff_layout = mode;
+            self.diff_side_by_side = mode != DiffLayout::Unified;
             self.save_preferences();
             self.refresh_app_menus(cx);
             cx.notify();
@@ -1640,7 +1677,17 @@ impl DesktopView {
     }
 
     pub(super) fn diff_mode_toggle(&self, id: &'static str, cx: &mut Context<Self>) -> Div {
-        let split = self.diff_side_by_side;
+        self.diff_mode_toggle_for(id, self.diff_side_by_side, false, cx)
+    }
+
+    fn diff_mode_toggle_for(
+        &self,
+        id: &'static str,
+        split: bool,
+        show_auto: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let manual = !show_auto || self.diff_layout != DiffLayout::Auto;
         div()
             .flex()
             .flex_shrink_0()
@@ -1650,11 +1697,45 @@ impl DesktopView {
             .border_color(rgb(theme().border))
             .bg(rgb(theme().chrome))
             .p(px(1.5))
+            .when(show_auto, |d| {
+                let auto = self.diff_layout == DiffLayout::Auto;
+                d.child(
+                    div()
+                        .id((id, 2usize))
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .aria_label(tr!(DIFF_AUTO_WIDTH))
+                        .aria_selected(auto)
+                        .tooltip(tooltip(
+                            tr!(SETTINGS_COMPARE_OLD_NEW_SIDE_SIDE_INLINE_WORD_HIGHLIGHTS)
+                                .to_owned(),
+                        ))
+                        .h(rems(1.375))
+                        .px(px(7.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .text_size(rems(0.75))
+                        .text_color(rgb(if auto {
+                            theme().brand_text
+                        } else {
+                            theme().subtle
+                        }))
+                        .when(auto, |b| {
+                            b.bg(rgb(theme().active)).font_weight(FontWeight::MEDIUM)
+                        })
+                        .hover(|s| s.text_color(rgb(theme().brand_text)))
+                        .child(tr!(DIFF_AUTO))
+                        .on_click(
+                            cx.listener(|v, _, _, cx| v.set_diff_layout(DiffLayout::Auto, cx)),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id((id, 0usize))
                     .role(Role::Button)
-                    .aria_selected(split)
+                    .aria_selected(manual && split)
                     .aria_label(tr!(WINDOW_SIDE_SIDE))
                     .tab_index(0)
                     .h(rems(1.375))
@@ -1663,13 +1744,13 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .text_size(rems(0.75))
-                    .bg(rgb(if split {
+                    .bg(rgb(if manual && split {
                         theme().select_soft
                     } else {
                         theme().chrome
                     }))
                     .text_color(rgb(if split { theme().text } else { theme().subtle }))
-                    .when(split, |s| s.font_weight(FontWeight::MEDIUM))
+                    .when(manual && split, |s| s.font_weight(FontWeight::MEDIUM))
                     .hover(|s| s.text_color(rgb(theme().text)))
                     .child(tr!(WINDOW_SPLIT))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1680,7 +1761,7 @@ impl DesktopView {
                 div()
                     .id((id, 1usize))
                     .role(Role::Button)
-                    .aria_selected(!split)
+                    .aria_selected(manual && !split)
                     .aria_label(tr!(WINDOW_UNIFIED_DIFF))
                     .tab_index(0)
                     .h(rems(1.375))
@@ -1689,13 +1770,13 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .text_size(rems(0.75))
-                    .bg(rgb(if !split {
+                    .bg(rgb(if manual && !split {
                         theme().select_soft
                     } else {
                         theme().chrome
                     }))
                     .text_color(rgb(if !split { theme().text } else { theme().subtle }))
-                    .when(!split, |s| s.font_weight(FontWeight::MEDIUM))
+                    .when(manual && !split, |s| s.font_weight(FontWeight::MEDIUM))
                     .hover(|s| s.text_color(rgb(theme().text)))
                     .child(tr!(COMMON_UNIFIED))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -3137,6 +3218,10 @@ impl DesktopView {
         if selected.is_none() {
             self.sync_hover = Default::default();
         }
+        let pull_action = self.sync_button(RemoteOperation::Pull, None);
+        let push_action = self.sync_button(RemoteOperation::Push, None);
+        let checking_pull = self.checking_remote(RemoteOperation::Pull);
+        let checking_push = self.checking_remote(RemoteOperation::Push);
         let action_group: Option<AnyElement> = selected.map(|repo| {
             let repo_id = repo.target.id;
             let fetching = repo.fetching;
@@ -3187,22 +3272,10 @@ impl DesktopView {
             let pushing =
                 active_write.is_some_and(|w| w.kind == githalo::workspace::WriteKind::Push);
 
-            let pull_label: String = if pulling {
-                match active_write.and_then(|w| w.percent) {
-                    Some(p) => tr_format!(CommonPullP, p),
-                    None => tr!(COMMON_PULLING_ACTION).to_owned(),
-                }
-            } else {
-                tr!(COMMON_PULL).to_owned()
-            };
-            let push_label: String = if pushing {
-                match active_write.and_then(|w| w.percent) {
-                    Some(p) => tr_format!(CommonPushP, p),
-                    None => tr!(COMMON_PUSHING_ACTION).to_owned(),
-                }
-            } else {
-                tr!(COMMON_PUSH).to_owned()
-            };
+            // Checking and writing share one uninterrupted activity indicator.
+            let pull_busy = pulling || checking_pull;
+            let push_busy = pushing || checking_push;
+            let percent = active_write.and_then(|w| w.percent);
 
             let pull_tip = format_remote_action_tip(
                 RemoteOperation::Pull,
@@ -3222,7 +3295,21 @@ impl DesktopView {
                 historical,
             );
 
-            let pull_icon_tint = if pulling {
+            let pull_tip = if checking_pull {
+                tr!(DIRECT_SYNC_CHECKING).to_owned()
+            } else if writable {
+                pull_action.toolbar_tip().unwrap_or(pull_tip)
+            } else {
+                pull_tip
+            };
+            let push_tip = if checking_push {
+                tr!(DIRECT_SYNC_CHECKING).to_owned()
+            } else if writable {
+                push_action.toolbar_tip().unwrap_or(push_tip)
+            } else {
+                push_tip
+            };
+            let pull_icon_tint = if pull_busy {
                 Some(theme().link)
             } else if behind > 0 {
                 Some(if historical {
@@ -3233,7 +3320,7 @@ impl DesktopView {
             } else {
                 None
             };
-            let push_icon_tint = if pushing {
+            let push_icon_tint = if push_busy {
                 Some(theme().success)
             } else if ahead > 0 {
                 Some(if historical {
@@ -3245,66 +3332,63 @@ impl DesktopView {
                 None
             };
 
-            let animate = !self.repo_tabs.reduce_motion
+            let animate = window.is_visible()
+                && !self.repo_tabs.reduce_motion
                 && !self.repo_tabs.system_reduce_motion
                 && !cx.reduce_motion();
             let enabled = [!fetching, writable, writable];
-            let opacity = self.sync_hover.frame(enabled, animate, window);
+            let (opacity, motion) = self.sync_hover.frame(
+                repo_id,
+                enabled,
+                [fetching, pull_busy, push_busy],
+                animate,
+                window,
+                cx,
+            );
             let seg = |action: toolbar::SyncAction,
-                       ico: Icon,
-                       label: String,
+                       label: &'static str,
                        tip: String,
                        active_bg: Option<u32>,
                        text_tint: Option<u32>,
                        icon_tint: Option<u32>,
                        badge: Option<(String, u32, u32, u32)>| {
                 let enabled = enabled[action as usize];
+                let ink = text_tint.unwrap_or(if enabled {
+                    theme().text
+                } else {
+                    theme().subtle
+                });
+                let icon_color = icon_tint.or(text_tint).unwrap_or(if enabled {
+                    theme().muted
+                } else {
+                    theme().subtle
+                });
+                let activity = motion[action as usize];
                 div()
                     .id(action.id())
                     .role(Role::Button)
                     .aria_label(tip.clone())
                     .tooltip(tooltip(tip))
-                    .h(rems(1.75))
-                    .px(px(10.))
+                    .relative()
+                    .h_full()
+                    .flex_shrink_0()
+                    .rounded_t(px(6.))
+                    .pr(rems(0.75))
                     .flex()
                     .items_center()
-                    .gap(px(5.))
-                    .when_some(active_bg, |b, bg| b.bg(rgb(bg)))
+                    .when_some(active_bg, |b, bg| b.bg(rgb(bg).opacity(activity.opacity)))
                     .text_size(rems(0.76))
-                    .when(active_bg.is_some(), |b| b.font_weight(FontWeight::MEDIUM))
-                    .text_color(rgb(if let Some(c) = text_tint {
-                        c
-                    } else if !enabled {
-                        theme().subtle
-                    } else {
-                        theme().text
-                    }))
-                    .child(icon(
-                        ico,
-                        if let Some(c) = icon_tint.or(text_tint) {
-                            c
-                        } else if !enabled {
-                            theme().subtle
-                        } else {
-                            theme().muted
-                        },
-                    ))
+                    .text_color(rgb(ink))
+                    .child(action.glyph(icon_color, badge, activity))
                     .child(label)
-                    .children(badge.map(|(text, bg, border, fg)| {
-                        div()
-                            .flex_shrink_0()
-                            .px(px(5.))
-                            .py(px(0.5))
-                            .rounded(px(999.))
-                            .bg(rgb(bg))
-                            .border_1()
-                            .border_color(rgb(border))
-                            .text_size(rems(0.66))
-                            .line_height(rems(0.92))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(fg))
-                            .child(text)
-                    }))
+                    .when_some(
+                        percent.filter(|_| {
+                            active_bg.is_some() && action != toolbar::SyncAction::Fetch
+                        }),
+                        |button, progress| {
+                            button.child(toolbar::SyncAction::indicator(ink, progress))
+                        },
+                    )
                     .map(|button| action.style(button, opacity[action as usize], enabled, cx))
             };
             div()
@@ -3317,13 +3401,13 @@ impl DesktopView {
                 .child(
                     seg(
                         toolbar::SyncAction::Fetch,
-                        Icon::Fetch,
+                        tr!(WINDOW_FETCH),
                         if fetching {
-                            tr!(COMMON_FETCHING_ACTION).to_owned()
+                            tr!(COMMON_FETCHING_ACTION)
                         } else {
-                            tr!(WINDOW_FETCH).to_owned()
-                        },
-                        tr!(WINDOW_FETCH_REMOTE_UPDATES_T).to_owned(),
+                            tr!(WINDOW_FETCH_REMOTE_UPDATES_T)
+                        }
+                        .to_owned(),
                         fetching.then_some(theme().brand_bg),
                         fetching.then_some(theme().brand_text),
                         (opacity[toolbar::SyncAction::Fetch as usize] > 0.)
@@ -3340,36 +3424,50 @@ impl DesktopView {
                 .child(
                     seg(
                         toolbar::SyncAction::Pull,
-                        Icon::Download,
-                        pull_label,
+                        tr!(COMMON_PULL),
                         pull_tip,
-                        pulling.then_some(theme().accent_bg),
-                        pulling.then_some(theme().link),
+                        pull_busy.then_some(theme().accent_bg),
+                        pull_busy.then_some(theme().link),
                         pull_icon_tint,
-                        if pulling { None } else { pull_badge },
+                        pull_badge,
                     )
                     .when(writable, |b| {
-                        b.on_click(cx.listener(|view, _, window, cx| {
-                            view.prepare_remote(RemoteOperation::Pull, window, cx);
+                        b.on_click(cx.listener(move |view, e: &gpui::ClickEvent, window, cx| {
+                            pull_action.invoke(view, e.modifiers().shift, window, cx);
                         }))
+                        .on_aux_click(cx.listener(
+                            |view, e: &gpui::ClickEvent, window, cx| {
+                                if e.is_right_click() {
+                                    cx.stop_propagation();
+                                    view.prepare_remote(RemoteOperation::Pull, window, cx);
+                                }
+                            },
+                        ))
                     }),
                 )
                 .child(vertical_rule())
                 .child(
                     seg(
                         toolbar::SyncAction::Push,
-                        Icon::Upload,
-                        push_label,
+                        tr!(COMMON_PUSH),
                         push_tip,
-                        pushing.then_some(theme().success_bg),
-                        pushing.then_some(theme().success),
+                        push_busy.then_some(theme().success_bg),
+                        push_busy.then_some(theme().success),
                         push_icon_tint,
-                        if pushing { None } else { push_badge },
+                        push_badge,
                     )
                     .when(writable, |b| {
-                        b.on_click(cx.listener(|view, _, window, cx| {
-                            view.prepare_remote(RemoteOperation::Push, window, cx);
+                        b.on_click(cx.listener(move |view, e: &gpui::ClickEvent, window, cx| {
+                            push_action.invoke(view, e.modifiers().shift, window, cx);
                         }))
+                        .on_aux_click(cx.listener(
+                            |view, e: &gpui::ClickEvent, window, cx| {
+                                if e.is_right_click() {
+                                    cx.stop_propagation();
+                                    view.prepare_remote(RemoteOperation::Push, window, cx);
+                                }
+                            },
+                        ))
                     }),
                 )
                 .into_any_element()
@@ -3687,138 +3785,53 @@ impl DesktopView {
         )
     }
 
-    fn remote_progress_banner(&self) -> Option<gpui::AnyElement> {
-        let id = self.workspace.selected?;
-        let active = self.workspace.active_write(id)?;
-        if !matches!(
-            active.kind,
-            githalo::workspace::WriteKind::Pull | githalo::workspace::WriteKind::Push
-        ) {
-            return None;
-        }
-        let is_pull = active.kind == githalo::workspace::WriteKind::Pull;
-        let (bg, border, accent, track_bg, ico) = if is_pull {
-            (
-                theme().accent_bg,
-                theme().accent_border,
-                theme().link,
-                theme().card,
-                Icon::Download,
-            )
-        } else {
-            (
-                theme().success_bg,
-                theme().success_border,
-                theme().success,
-                theme().card,
-                Icon::Upload,
-            )
-        };
-        let detail = active.progress.as_deref().unwrap_or_else(|| {
-            if is_pull {
-                tr!(COMMON_CONNECTING_REMOTE_ACTION)
-            } else {
-                tr!(COMMON_CONNECTING_REMOTE_ACTION_REMOTE)
-            }
-        });
-        let pct = active.percent;
-
-        Some(
-            div()
-                .id("remote-progress-banner")
-                .h(rems(1.75))
-                .flex_shrink_0()
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .bg(rgb(bg))
-                .border_t_1()
-                .border_color(rgb(border))
-                .text_size(rems(0.74))
-                .child(div().size(px(6.5)).rounded(px(999.)).bg(rgb(accent)))
-                .child(icon(ico, accent))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(accent))
-                        .child(active.label.clone()),
-                )
-                .child(
-                    div()
-                        .text_color(rgb(theme().muted))
-                        .min_w_0()
-                        .flex_1()
-                        .child(elide(detail.to_owned())),
-                )
-                .child(if let Some(p) = pct {
-                    let fill_w = (f32::from(p.min(100)) / 100.0) * 132.0;
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.))
-                        .child(
-                            div()
-                                .w(px(132.))
-                                .h(px(5.))
-                                .rounded(px(999.))
-                                .bg(rgb(track_bg))
-                                .border_1()
-                                .border_color(rgb(border))
-                                .overflow_hidden()
-                                .child(
-                                    div()
-                                        .w(px(fill_w.max(4.)))
-                                        .h_full()
-                                        .rounded(px(999.))
-                                        .bg(rgb(accent)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(32.))
-                                .text_align(gpui::TextAlign::Right)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(accent))
-                                .child(format!("{p}%")),
-                        )
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex_shrink_0()
-                        .px(px(7.))
-                        .py(px(1.))
-                        .rounded(px(999.))
-                        .bg(rgb(track_bg))
-                        .border_1()
-                        .border_color(rgb(border))
-                        .text_size(rems(0.68))
-                        .text_color(rgb(accent))
-                        .child(tr!(WINDOW_PROGRESS_ACTION))
-                        .into_any_element()
-                })
-                .into_any_element(),
-        )
-    }
-
     fn status_bar(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.workspace.daily;
         let active_write = self
             .workspace
             .selected
             .and_then(|id| self.workspace.active_write(id));
-        let running = active_write.is_some();
+        let checking_pull = self.checking_remote(RemoteOperation::Pull);
+        let checking_push = self.checking_remote(RemoteOperation::Push);
+        let checking = checking_pull || checking_push;
+        let fetching = self
+            .workspace
+            .selected
+            .and_then(|id| self.workspace.repo(id))
+            .is_some_and(|r| r.fetching);
+        let running = active_write.is_some() || checking || fetching;
         let active_msg = active_write.map(|active| match active.progress.as_deref() {
             Some(detail) => format!("{} · {detail}", active.label),
             None => active.label.clone(),
         });
-        let active_color = active_write.map_or(theme().brand_text, |active| match active.kind {
+        let idle_color = if checking_pull {
+            theme().link
+        } else if checking_push {
+            theme().success
+        } else {
+            theme().brand_text
+        };
+        let active_color = active_write.map_or(idle_color, |active| match active.kind {
             githalo::workspace::WriteKind::Pull => theme().link,
             githalo::workspace::WriteKind::Push => theme().success,
             _ => theme().brand_text,
         });
+        let label: gpui::SharedString = if let Some(active) = active_write {
+            match (active.kind, active.percent) {
+                (githalo::workspace::WriteKind::Pull, Some(p)) => tr_format!(CommonPullP, p).into(),
+                (githalo::workspace::WriteKind::Push, Some(p)) => tr_format!(CommonPushP, p).into(),
+                (githalo::workspace::WriteKind::Pull, _) => tr!(WINDOW_PULLING).into(),
+                (githalo::workspace::WriteKind::Push, _) => tr!(WINDOW_PUSHING).into(),
+                (githalo::workspace::WriteKind::Commit, _) => tr!(WINDOW_COMMITTING).into(),
+                _ => tr!(WINDOW_BUSY).into(),
+            }
+        } else if checking {
+            tr!(DIRECT_SYNC_CHECKING).into()
+        } else if fetching {
+            tr!(COMMON_FETCHING_ACTION).into()
+        } else {
+            tr!(WINDOW_READY).into()
+        };
         let message: Option<(String, u32, bool, bool)> = if let Some(text) = active_msg {
             Some((text, active_color, false, false))
         } else if let Some(error) = &state.error {
@@ -3857,16 +3870,8 @@ impl DesktopView {
                     } else {
                         theme().brand
                     })))
-                    .child(if let Some(active) = active_write {
-                        match active.kind {
-                            githalo::workspace::WriteKind::Pull => tr!(WINDOW_PULLING),
-                            githalo::workspace::WriteKind::Push => tr!(WINDOW_PUSHING),
-                            githalo::workspace::WriteKind::Commit => tr!(WINDOW_COMMITTING),
-                            githalo::workspace::WriteKind::Other => tr!(WINDOW_BUSY),
-                        }
-                    } else {
-                        tr!(WINDOW_READY)
-                    }),
+                    .w(rems(4.875))
+                    .child(elide(label)),
             )
             .child(self.hovered_hint_bar.clone())
             .children(message.map(|(message, color, dismissible, is_error)| {
@@ -3967,6 +3972,7 @@ impl Render for DesktopView {
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);
+        self.show_direct_issue(window, cx);
         if let Some(Overlay::CommitRefs(popup)) = &self.overlay
             && !popup.is_current(&self.workspace.commits)
         {
@@ -3983,6 +3989,12 @@ impl Render for DesktopView {
         });
         let viewport = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
+        let diff_width = if self.fullscreen_diff.is_some() {
+            viewport
+        } else {
+            self.task_layout(self.main_content_width(viewport)).1
+        };
+        self.diff_side_by_side = self.split_for_width(diff_width);
         let sidebar_counts = self.sidebar_badge_counts();
         let root = div()
             .id("main-window")
@@ -4214,7 +4226,6 @@ impl Render for DesktopView {
             root.child(self.render_fullscreen_diff(source, viewport, cx))
         } else {
             root.child(self.titlebar(window, cx))
-                .children(self.remote_progress_banner())
                 .child(if self.workspace.ready && self.workspace.repos.is_empty() {
                     self.first_workspace(cx).into_any_element()
                 } else {

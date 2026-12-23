@@ -135,18 +135,24 @@ impl DesktopView {
             px(0.)
         };
         let log_and_details_width = (available - branches_occupied).max(px(280.));
-        let details_bottom = self.commit_details_position == CommitDetailsPosition::Bottom
-            || (show_branch_column && log_and_details_width < px(804. * scale));
-        let compact_history =
-            !details_bottom && log_and_details_width < px(SIDE_BY_SIDE_MIN_WIDTH * scale);
+        let place = DiffPlace::docked(
+            self.commit_details_position,
+            log_and_details_width,
+            scale,
+            show_branch_column,
+            self.commit_diff_in_history && has_commit_file,
+        );
+        let details_bottom = place == DiffPlace::Bottom;
+        let compact_history = place == DiffPlace::Compact;
         // A requested file preview may temporarily reveal a hidden dock.
         // Do not change the user's saved layout preference.
         let details_visible = (has_commit_file && self.history_details.preview.located)
             || if compact_history {
-                self.compact_history_details
+                self.compact_history_details || (has_commit_file && self.show_commit_details)
             } else {
                 self.show_commit_details
             };
+        let reviewing = log_active && details_visible && place == DiffPlace::Review;
         self.history_details
             .right_preview_visible
             .set(log_active && details_visible && !details_bottom && has_commit_file);
@@ -215,19 +221,30 @@ impl DesktopView {
                             .gap(px(4.))
                             .child(
                                 self.main_tabs.tab(
-                                    log_active.then_some(Tab::History),
-                                    workspace_tab("log-tab", log_tab_title, log_active)
-                                        .child(icon(
-                                            Icon::Branch,
-                                            if log_active {
-                                                theme().brand_text
-                                            } else {
-                                                theme().muted
-                                            },
-                                        ))
-                                        .child(elide(log_tab_title).max_w(px(240.)))
-                                        .when(!log_active, |tab| {
-                                            tab.on_click(cx.listener(|view, _, _, cx| {
+                                    (log_active && !reviewing).then_some(Tab::History),
+                                    workspace_tab(
+                                        "log-tab",
+                                        log_tab_title,
+                                        log_active && !reviewing,
+                                    )
+                                    .child(icon(
+                                        Icon::Branch,
+                                        if log_active && !reviewing {
+                                            theme().brand_text
+                                        } else {
+                                            theme().muted
+                                        },
+                                    ))
+                                    .child(elide(log_tab_title).max_w(px(240.)))
+                                    .when(
+                                        !log_active || reviewing,
+                                        |tab| {
+                                            tab.on_click(cx.listener(move |view, _, window, cx| {
+                                                if reviewing {
+                                                    view.close_diff(cx);
+                                                    view.log_focus.focus(window, cx);
+                                                    return;
+                                                }
                                                 view.commit_diff_expanded = false;
                                                 view.custom_tabs.active_id = None;
                                                 if view.workspace.active_project_file.is_some() {
@@ -246,7 +263,8 @@ impl DesktopView {
                                                     cx.notify();
                                                 }
                                             }))
-                                        }),
+                                        },
+                                    ),
                                 ),
                             )
                             .when(show_files, |tabs| {
@@ -261,7 +279,7 @@ impl DesktopView {
                                     .unwrap_or_else(|| tr!(LOG_COMMIT_DIFF).to_owned());
                                 tabs.child(
                                     self.main_tabs.tab(
-                                        commit_diff.then_some(Tab::CommitDiff),
+                                        (commit_diff || reviewing).then_some(Tab::CommitDiff),
                                         div()
                                             .flex()
                                             .items_center()
@@ -271,11 +289,11 @@ impl DesktopView {
                                                 workspace_tab(
                                                     "commit-diff-tab",
                                                     tr!(LOG_COMMIT_DIFF),
-                                                    commit_diff,
+                                                    commit_diff || reviewing,
                                                 )
                                                 .child(icon(
                                                     Icon::File,
-                                                    if commit_diff {
+                                                    if commit_diff || reviewing {
                                                         theme().brand_text
                                                     } else {
                                                         theme().muted
@@ -286,7 +304,7 @@ impl DesktopView {
                                                         .text_ellipsis_middle()
                                                         .max_w(px(180.)),
                                                 )
-                                                .when(!commit_diff, |tab| {
+                                                .when(!commit_diff && !reviewing, |tab| {
                                                     tab.on_click(cx.listener(
                                                         |view, _, window, cx| {
                                                             if view.stash_patch_open() {
@@ -353,7 +371,7 @@ impl DesktopView {
                             )
                             .children(self.render_custom_main_tab_strip(custom_tab_active, cx));
                         row.child(self.main_tabs.viewport(strip))
-                            .when(log_active, |row| row.child(self.log_meta(cx)))
+                            .when(log_active && !reviewing, |row| row.child(self.log_meta(cx)))
                     })
                     .when(log_active, |tabs| {
                         let details_shown = details_visible;
@@ -387,6 +405,10 @@ impl DesktopView {
                                             view.history_details.preview.located = false;
                                             if compact_history {
                                                 view.compact_history_details = !details_shown;
+                                                if details_shown && has_commit_file {
+                                                    view.close_diff(cx);
+                                                    return;
+                                                }
                                             } else {
                                                 view.show_commit_details = !details_shown;
                                                 view.save_preferences();
@@ -490,7 +512,7 @@ impl DesktopView {
             } else if let Some(tab) = custom_tab {
                 self.render_active_custom_tab(tab, cx)
             } else if commit_diff && let Some(path) = self.workspace.selected_file.as_deref() {
-                self.expanded_commit_patch(path, available, cx)
+                self.main_commit_patch(path, available, DiffPlace::Expanded, cx)
             } else if let Some(open) = active_project_file {
                 self.project_file_viewer(open, available, cx)
             } else {
@@ -499,7 +521,7 @@ impl DesktopView {
                     row = row.child(self.branches_panel(branches_panel_width, cx));
                 }
                 if compact_history && details_visible {
-                    row.child(self.details(log_and_details_width, viewport_height, cx))
+                    row.child(self.details(log_and_details_width, viewport_height, place, cx))
                 } else if details_visible && details_bottom {
                     let max_bottom_h =
                         (viewport_height - px(268. * scale)).clamp(px(134.), px(640.));
@@ -543,12 +565,23 @@ impl DesktopView {
                             .child(self.details_bottom(log_and_details_width, bottom_h, cx)),
                     )
                 } else if details_visible {
-                    let dock =
-                        self.history_dock
-                            .layout(has_commit_file, log_and_details_width, scale);
+                    // In review mode keep the same summary, tree and splitter mounted.
+                    // The main pane owns either the log or the diff, never both.
+                    let dock = self.history_dock.layout(
+                        has_commit_file && !reviewing,
+                        log_and_details_width,
+                        scale,
+                    );
+                    let width = log_and_details_width - dock.width;
+                    let main = match self.workspace.selected_file.as_deref() {
+                        Some(path) if reviewing => {
+                            self.main_commit_patch(path, width, DiffPlace::Review, cx)
+                        }
+                        _ => self.log(width, cx),
+                    };
                     row.relative()
-                        .child(self.log(log_and_details_width - dock.width, cx))
-                        .child(self.details(dock.width, viewport_height, cx))
+                        .child(main)
+                        .child(self.details(dock.width, viewport_height, place, cx))
                         .child(self.history_dock_sash(dock, cx))
                 } else {
                     row.child(self.log(log_and_details_width, cx))
@@ -1348,7 +1381,13 @@ impl DesktopView {
             )
     }
 
-    fn details(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
+    fn details(
+        &self,
+        width: Pixels,
+        height: Pixels,
+        place: DiffPlace,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let panel = div()
             .w(width)
             .h_full()
@@ -1359,8 +1398,10 @@ impl DesktopView {
             .flex_col()
             .border_l_1()
             .border_color(rgb(theme().border));
-        if let Some(path) = self.workspace.selected_file.as_deref() {
-            return panel.child(self.right_diff_preview(path, width - px(1.), height, cx));
+        if place != DiffPlace::Review
+            && let Some(path) = self.workspace.selected_file.as_deref()
+        {
+            return panel.child(self.right_diff_preview(path, width - px(1.), height, place, cx));
         }
         let selected_commits = self.resolve_selected_commits();
         if selected_commits.is_empty() && self.workspace.history_loading {
@@ -1517,7 +1558,7 @@ impl DesktopView {
                     .flex()
                     .flex_col()
                     .bg(rgb(theme().panel))
-                    .child(self.patch(path, false, width, cx));
+                    .child(self.main_commit_patch(path, width, DiffPlace::Bottom, cx));
             }
             let file_count = self.history_details.frame.files.len();
             let changes_header =
@@ -1627,7 +1668,7 @@ impl DesktopView {
             .border_color(rgb(theme().border))
             .child(
                 if let Some(path) = self.workspace.selected_file.as_deref() {
-                    self.patch(path, false, width - left_w - px(1.), cx)
+                    self.main_commit_patch(path, width - left_w - px(1.), DiffPlace::Bottom, cx)
                         .into_any_element()
                 } else if selected_commits.len() == 1 {
                     self.commit_summary(
@@ -3063,7 +3104,7 @@ impl DesktopView {
         let Some(patch) = self.history_details.patch.as_ref() else {
             return;
         };
-        let count = if self.diff_side_by_side {
+        let count = if self.history_details.rendered_split.get() {
             patch.diff_blocks.len()
         } else {
             patch.unified_block_rows.len()
@@ -3081,7 +3122,7 @@ impl DesktopView {
             (self.commit_diff_block_idx + 1) % count
         };
         self.commit_diff_block_idx = next;
-        let visible_row = if self.diff_side_by_side {
+        let visible_row = if self.history_details.rendered_split.get() {
             patch
                 .visible_diff_blocks
                 .get(next)
@@ -3131,15 +3172,37 @@ impl DesktopView {
         {
             patch.with_file_summary(cx, |cx| {
                 let list_id = match place {
-                    DiffPlace::Inline => "patch-lines",
+                    DiffPlace::Right | DiffPlace::Compact | DiffPlace::Bottom => "patch-lines",
+                    DiffPlace::Review => "review-patch-lines",
                     DiffPlace::Expanded => "expanded-patch-lines",
                     DiffPlace::Fullscreen => "fullscreen-commit-patch-lines",
                 };
-                let scroll = if place == DiffPlace::Inline && !side_by_side {
+                let scroll = if place.inline() && !side_by_side {
                     &self.history_details.inline_scroll
                 } else {
                     &self.diff_scroll
                 };
+                // Preserve the first readable source line across automatic or
+                // manual layout changes. Reuse the patch index, never reparse.
+                if let Some((previous, split)) = self
+                    .history_details
+                    .last_diff_layout
+                    .replace(Some((place, side_by_side)))
+                    && (split != side_by_side || previous != place)
+                    && previous != DiffPlace::Fullscreen
+                    && place != DiffPlace::Fullscreen
+                    && !self.workspace.diff_loading
+                {
+                    let previous_scroll = if previous.inline() && !split {
+                        &self.history_details.inline_scroll
+                    } else {
+                        &self.diff_scroll
+                    };
+                    let top = first_visible_diff_row(previous_scroll);
+                    if let Some(row) = patch.map_layout_row(top, split, side_by_side) {
+                        scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
+                    }
+                }
                 let on_expand_omitted: Option<ExpandOmittedFn> =
                     (!self.workspace.diff_full_context).then(|| {
                         let weak = cx.entity().downgrade();
@@ -3160,9 +3223,7 @@ impl DesktopView {
                         ) as ExpandOmittedFn
                     });
                 if !side_by_side {
-                    let gutter = if place == DiffPlace::Inline
-                        && self.commit_details_position == CommitDetailsPosition::Right
-                    {
+                    let gutter = if matches!(place, DiffPlace::Right | DiffPlace::Compact) {
                         UnifiedGutter::Compact
                     } else {
                         UnifiedGutter::Both
@@ -3261,7 +3322,7 @@ impl DesktopView {
             .bg(rgb(theme().panel))
             .child(self.commit_diff_toolbar(&path, width, DiffPlace::Fullscreen, cx))
             .child(self.render_commit_patch_body(
-                self.diff_side_by_side,
+                self.split_for_width(width),
                 DiffPlace::Fullscreen,
                 width,
                 &path,
@@ -3269,41 +3330,23 @@ impl DesktopView {
             ))
     }
 
-    fn expanded_commit_patch(&self, path: &Path, width: Pixels, cx: &mut Context<Self>) -> Div {
+    fn main_commit_patch(
+        &self,
+        path: &Path,
+        width: Pixels,
+        place: DiffPlace,
+        cx: &mut Context<Self>,
+    ) -> Div {
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .min_w_0()
-            .child(self.commit_diff_toolbar(path, width, DiffPlace::Expanded, cx))
+            .child(self.commit_diff_toolbar(path, width, place, cx))
             .child(self.render_commit_patch_body(
-                self.diff_side_by_side,
-                DiffPlace::Expanded,
-                width,
-                path,
-                cx,
-            ))
-    }
-
-    fn patch(&self, path: &Path, top_border: bool, width: Pixels, cx: &mut Context<Self>) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .when(top_border, |d| {
-                d.border_t_1().border_color(rgb(theme().border))
-            })
-            .child(self.commit_diff_toolbar(path, width, DiffPlace::Inline, cx))
-            .child(self.render_commit_patch_body(
-                if self.uses_preview_layout(width) {
-                    self.history_details.narrow_preview_split
-                } else {
-                    self.diff_side_by_side
-                },
-                DiffPlace::Inline,
+                self.split_for_width(width),
+                place,
                 width,
                 path,
                 cx,
@@ -3367,9 +3410,11 @@ impl DesktopView {
         let picture = self.workspace.image_diff.is_some()
             || (!self.workspace.changes_contiguous && githalo::image_diff::supported(path));
         let layout = CommitTools::for_width(place, width, self.ui_scale as f32 / 100.);
-        let inline = place == DiffPlace::Inline;
-        let narrow = inline && self.uses_preview_layout(width);
-        let compact_tools = inline && width < px(280.);
+        let inline = place.inline();
+        let split = self.split_for_width(width);
+        let narrow = inline && narrow_preview(width);
+        let review = place == DiffPlace::Review;
+        let compact_tools = inline && width < px(300.);
         let fullscreen = place == DiffPlace::Fullscreen;
         let (order, files) = self.commit_file_order();
         let pos = order.positions.get(path).copied();
@@ -3381,7 +3426,7 @@ impl DesktopView {
             multi <= 1 || self.workspace.changes_contiguous
         };
         let diff_count = self.history_details.patch.as_ref().map_or(0, |p| {
-            if self.diff_side_by_side {
+            if split {
                 p.diff_blocks.len()
             } else {
                 p.unified_block_rows.len()
@@ -3400,7 +3445,20 @@ impl DesktopView {
                 .border_b_1()
                 .border_color(rgb(theme().border))
         };
-        if !inline && !picture {
+        if review {
+            bar = bar.child(
+                command_button("return-to-history", tr!(LOG_BACK_HISTORY), false, true)
+                    .h(px(23.))
+                    .px(px(6.))
+                    .text_size(px(11.))
+                    .tooltip(tooltip(tr!(LOG_BACK_COMMIT_DETAILS_ESC).to_owned()))
+                    .on_click(cx.listener(|view, _, w, cx| {
+                        view.close_diff(cx);
+                        view.log_focus.focus(w, cx);
+                    })),
+            );
+        }
+        if !inline && !picture && (!review || width >= px(530.)) {
             for (id, glyph, label, delta) in [
                 ("prev-commit-diff", "↑", tr!(COMMON_PREVIOUS_DIFFERENCE), -1),
                 ("next-commit-diff", "↓", tr!(COMMON_NEXT_DIFFERENCE), 1),
@@ -3421,7 +3479,7 @@ impl DesktopView {
             }
             bar = bar.child(vertical_rule());
         }
-        if !inline {
+        if !inline && (!review || width >= px(450.)) {
             for (id, glyph, label, next) in [
                 (
                     "prev-commit-file",
@@ -3497,11 +3555,12 @@ impl DesktopView {
                     })
                 })
                 .child(
-                    elide(if inline {
+                    elide(if inline || (review && !details) {
                         file_name(path)
                     } else {
                         path_label.clone()
                     })
+                    .when(review, |label| label.text_ellipsis_middle())
                     .id("commit-diff-path")
                     .tooltip(tooltip(path_label))
                     .flex_1()
@@ -3561,13 +3620,8 @@ impl DesktopView {
                 ));
             }
             if layout.two_modes && !narrow {
-                bar = bar.child(self.diff_mode_toggle("commit-diff-mode", cx));
+                bar = bar.child(self.diff_mode_toggle_for("commit-diff-mode", split, true, cx));
             } else {
-                let split = if narrow {
-                    self.history_details.narrow_preview_split
-                } else {
-                    self.diff_side_by_side
-                };
                 let (label, tip) = if split {
                     (tr!(COMMON_SPLIT), tr!(COMMON_SWITCH_UNIFIED_DIFF))
                 } else {
@@ -3589,12 +3643,7 @@ impl DesktopView {
                         .text_size(px(11.))
                 };
                 bar = bar.child(layout_button.on_click(cx.listener(move |view, _, _, cx| {
-                    if narrow {
-                        view.history_details.narrow_preview_split = !split;
-                        cx.notify();
-                    } else {
-                        view.set_diff_side_by_side(!split, cx);
-                    }
+                    view.set_diff_side_by_side(!split, cx);
                 })));
             }
         }
@@ -3644,6 +3693,27 @@ impl DesktopView {
                 )),
             );
         }
+        if place.can_move() {
+            let in_history = place == DiffPlace::Right;
+            let (icon, tip) = if in_history {
+                (Icon::MovePanelLeft, tr!(LOG_DOCK_DIFF_LEFT))
+            } else {
+                (Icon::MovePanelRight, tr!(LOG_DOCK_DIFF_RIGHT))
+            };
+            bar = bar.child(
+                icon_button("move-commit-diff", icon, tip)
+                    .size(px(22.))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        // Change only where the current patch is drawn. Keep the
+                        // selection, parsed data and independent dock widths.
+                        view.commit_diff_in_history = in_history;
+                        view.main_tabs.reveal();
+                        view.focus.focus(window, cx);
+                        view.save_preferences();
+                        cx.notify();
+                    })),
+            );
+        }
         if place == DiffPlace::Expanded {
             bar = bar.child(
                 command_button("collapse-commit-diff", tr!(LOG_DOCK), false, true)
@@ -3681,7 +3751,7 @@ impl DesktopView {
                     icon_button(
                         "close-commit-diff",
                         Icon::Close,
-                        if inline && self.commit_details_position == CommitDetailsPosition::Right {
+                        if matches!(place, DiffPlace::Right | DiffPlace::Compact) {
                             tr!(LOG_BACK_CHANGED_FILES_ESC)
                         } else {
                             tr!(LOG_CLOSE_DIFF)
@@ -3728,6 +3798,20 @@ impl DesktopView {
         if self.workspace.image_diff.is_some() {
             return items;
         }
+        items.push(menu_rule());
+        items.push(menu_item(
+            "diff-auto-width",
+            super::checked_option(
+                self.diff_layout == super::DiffLayout::Auto,
+                tr!(DIFF_AUTO_WIDTH),
+            ),
+            None,
+            cx,
+            |view, _, window, cx| {
+                view.close_overlay(window, cx);
+                view.set_diff_layout(super::DiffLayout::Auto, cx);
+            },
+        ));
         if !tools.whitespace {
             items.push(menu_rule());
             items.extend(self.whitespace_options(cx));
@@ -3753,11 +3837,44 @@ impl DesktopView {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DiffPlace {
-    Inline,
+    Right,
+    Bottom,
+    Compact,
+    Review,
     Expanded,
     Fullscreen,
+}
+
+impl DiffPlace {
+    // Use the actual dock, including responsive fallbacks. Moving the diff
+    // only makes sense when the log and the file tree fit side by side.
+    fn docked(
+        position: CommitDetailsPosition,
+        width: Pixels,
+        scale: f32,
+        branches: bool,
+        in_history: bool,
+    ) -> Self {
+        if position == CommitDetailsPosition::Bottom || (branches && width < px(804. * scale)) {
+            Self::Bottom
+        } else if width < px(SIDE_BY_SIDE_MIN_WIDTH * scale) {
+            Self::Compact
+        } else if in_history {
+            Self::Review
+        } else {
+            Self::Right
+        }
+    }
+
+    fn inline(self) -> bool {
+        matches!(self, Self::Right | Self::Bottom | Self::Compact)
+    }
+
+    fn can_move(self) -> bool {
+        matches!(self, Self::Right | Self::Review)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3773,7 +3890,9 @@ impl CommitTools {
     fn for_width(place: DiffPlace, width: Pixels, scale: f32) -> Self {
         // Reserve the navigation cluster, window controls and exit buttons first.
         let reserved = match place {
-            DiffPlace::Inline => 156.,
+            DiffPlace::Bottom | DiffPlace::Compact => 156.,
+            DiffPlace::Right => 183.,
+            DiffPlace::Review => 371.,
             DiffPlace::Expanded => 322.,
             DiffPlace::Fullscreen => 430.,
         };
@@ -4457,11 +4576,11 @@ pub(super) struct HistoryDetails {
     pub(super) right_preview_visible: Cell<bool>,
     file_click: Option<Point<Pixels>>,
     body_expanded: bool,
-    // A narrow preview has its own temporary layout, independent of the
-    // full-width preference. Keep selection commands tied to the visible side.
-    narrow_preview_split: bool,
+    // Inline unified previews have their own scroll handle. Track the
+    // rendered layout so moving the same patch can restore its source line.
     inline_scroll: gpui::UniformListScrollHandle,
     pub(super) rendered_split: Cell<bool>,
+    last_diff_layout: Cell<Option<(DiffPlace, bool)>>,
     changes: ChangeTree,
     tree_task: Option<(u64, gpui::Task<()>)>,
     prepared_tree: Option<ChangeTree>,
@@ -4898,6 +5017,7 @@ impl HistoryDetails {
             };
             if file {
                 self.inline_scroll = gpui::UniformListScrollHandle::new();
+                self.last_diff_layout.set(None);
             }
             self.patch = diff.filter(|diff| !diff.is_empty()).map(|diff| {
                 let (patch, job) = if let Some(data) = self.prepared_patch.take() {
@@ -6270,7 +6390,27 @@ fn unified_number(line: &DiffLine) -> Option<usize> {
     line.new.or(line.old)
 }
 
+pub(super) fn first_visible_diff_row(scroll: &gpui::UniformListScrollHandle) -> usize {
+    // GPUI's last_item_size.item is the viewport, not one row. Both diff
+    // renderers use the same fixed code row height, independent of the dock.
+    let y = -f32::from(scroll.0.borrow().base_handle.offset().y);
+    (y.max(0.) / code_style::row_height_px()) as usize
+}
+
 impl ParsedPatch {
+    fn map_layout_row(&self, top: usize, from_split: bool, to_split: bool) -> Option<usize> {
+        if top == 0 || from_split == to_split {
+            return Some(top);
+        }
+        let line = if from_split {
+            let raw = *self.visible_split_rows.get(top)?;
+            split_number(self.split_rows.get(raw)?).or_else(|| self.change_line_at(raw, true))
+        } else {
+            unified_number(self.lines.get(top)?).or_else(|| self.change_line_at(top, false))
+        }?;
+        self.row_for_new_line(line, to_split, true)
+    }
+
     pub(super) fn row_for_new_line(
         &self,
         target_line: usize,
@@ -9534,9 +9674,38 @@ mod tests {
     }
 
     #[test]
+    fn moving_a_diff_requires_a_real_side_dock() {
+        use CommitDetailsPosition::{Bottom, Right};
+        for in_history in [false, true] {
+            for (pos, width, scale, branches, expected) in [
+                (Bottom, 1440., 1., false, DiffPlace::Bottom),
+                (Right, 790., 1., true, DiffPlace::Bottom),
+                (Right, 850., 1.2, true, DiffPlace::Bottom),
+                (Right, 670., 1., false, DiffPlace::Compact),
+                (Right, 710., 1.1, false, DiffPlace::Compact),
+            ] {
+                let place = DiffPlace::docked(pos, px(width), scale, branches, in_history);
+                assert_eq!(place, expected);
+                assert!(!place.can_move());
+            }
+            for branches in [false, true] {
+                let place = DiffPlace::docked(Right, px(920.), 1., branches, in_history);
+                assert!(place.can_move());
+                assert_eq!(place == DiffPlace::Review, in_history);
+                assert_eq!(place.inline(), !in_history);
+            }
+        }
+        assert!(!DiffPlace::Expanded.can_move());
+        assert!(!DiffPlace::Fullscreen.can_move());
+    }
+
+    #[test]
     fn toolbar_keeps_an_overflow_entry_until_every_tool_fits() {
         for place in [
-            DiffPlace::Inline,
+            DiffPlace::Right,
+            DiffPlace::Bottom,
+            DiffPlace::Compact,
+            DiffPlace::Review,
             DiffPlace::Expanded,
             DiffPlace::Fullscreen,
         ] {
@@ -9554,7 +9723,7 @@ mod tests {
         }
         assert!(narrow_preview(px(311.)));
         assert!(!narrow_preview(px(560.)));
-        assert!(!CommitTools::for_width(DiffPlace::Inline, px(311.), 1.).two_modes);
+        assert!(!CommitTools::for_width(DiffPlace::Right, px(311.), 1.).two_modes);
         assert!(!CommitTools::for_width(DiffPlace::Expanded, px(942.), 1.).file_tools);
         assert!(CommitTools::for_width(DiffPlace::Expanded, px(1180.), 1.).file_tools);
     }
@@ -10006,6 +10175,41 @@ mod tests {
             assert_eq!(*u_idx, idx);
             assert_eq!(*u_kind, patch.diff_blocks[idx].kind);
         }
+    }
+
+    #[test]
+    fn diff_scroll_uses_code_rows_not_viewport_heights() {
+        let scroll = gpui::UniformListScrollHandle::new();
+        let row = code_style::row_height_px();
+        scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.), px(-65.5 * row)));
+        for height in [240., 780.] {
+            scroll
+                .0
+                .borrow_mut()
+                .last_item_size
+                .get_or_insert_default()
+                .item
+                .height = px(height);
+            assert_eq!(first_visible_diff_row(&scroll), 65);
+        }
+    }
+
+    #[test]
+    fn layout_switch_preserves_source_line_and_top_of_diff() {
+        let (patch, _) = PatchData::parse(
+            "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -51,4 +51,4 @@\n one\n-old\n+new\n three\n four\n",
+            None, 4
+        ).finish();
+        let unified = patch.row_for_new_line(53, false, false).unwrap();
+        let split = patch.row_for_new_line(53, true, true).unwrap();
+        assert_eq!(patch.map_layout_row(unified, false, true), Some(split));
+        assert_eq!(patch.map_layout_row(split, true, false), Some(unified));
+        assert_eq!(patch.map_layout_row(0, true, false), Some(0));
+        assert_eq!(patch.map_layout_row(usize::MAX, false, true), None);
     }
 
     #[test]

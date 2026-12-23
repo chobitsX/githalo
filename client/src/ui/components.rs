@@ -452,6 +452,8 @@ pub(super) enum Icon {
     Merge,
     Minus,
     More,
+    MovePanelLeft,
+    MovePanelRight,
     PanelBottom,
     PanelLeft,
     PanelRight,
@@ -716,6 +718,27 @@ fn icon_canvas(kind: Icon, color: Option<u32>, base_stroke: f32) -> gpui::Canvas
                 Icon::WindowRestore => {
                     draw(&[(3., 5.5), (10.5, 5.5), (10.5, 13.), (3., 13.), (3., 5.)]);
                     draw(&[(5.5, 4.), (5.5, 3.), (13., 3.), (13., 10.5), (12., 10.5)]);
+                    &[]
+                }
+                Icon::MovePanelLeft | Icon::MovePanelRight => {
+                    // Mirror the arrow and the pane edge together.
+                    let x = |v: f32| {
+                        if matches!(kind, Icon::MovePanelLeft) {
+                            v
+                        } else {
+                            16. - v
+                        }
+                    };
+                    draw(&[
+                        (x(2.), 3.),
+                        (x(14.), 3.),
+                        (x(14.), 13.),
+                        (x(2.), 13.),
+                        (x(2.), 3.),
+                    ]);
+                    draw(&[(x(10.8), 3.), (x(10.8), 13.)]);
+                    draw(&[(x(6.8), 5.8), (x(4.6), 8.), (x(6.8), 10.2)]);
+                    draw(&[(x(4.6), 8.), (x(9.), 8.)]);
                     &[]
                 }
                 Icon::PanelBottom => {
@@ -1045,7 +1068,10 @@ pub(super) fn elide(text: impl Into<SharedString>) -> Div {
 
 pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> Stateful<Div> {
     let t = theme();
-    let fetch = matches!(kind, Icon::Fetch);
+    let accent_hover = matches!(
+        kind,
+        Icon::Fetch | Icon::MovePanelLeft | Icon::MovePanelRight
+    );
     div()
         .id(id)
         .role(Role::Button)
@@ -1059,15 +1085,15 @@ pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> 
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .when(fetch, |button| button.text_color(rgb(t.muted)))
+        .when(accent_hover, |button| button.text_color(rgb(t.muted)))
         .hover(move |s| {
-            if fetch {
+            if accent_hover {
                 s.bg(rgb(t.brand_bg)).text_color(rgb(t.brand_text))
             } else {
                 s.bg(rgb(t.hover))
             }
         })
-        .child(icon_canvas(kind, (!fetch).then_some(t.muted), 1.25).size(rems(1.0)))
+        .child(icon_canvas(kind, (!accent_hover).then_some(t.muted), 1.25).size(rems(1.0)))
 }
 
 pub(super) fn text_button(

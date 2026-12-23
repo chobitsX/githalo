@@ -422,7 +422,35 @@ impl Default for HistoryDisplay {
     }
 }
 
-/// 提交历史视图中「提交详情与变更文件」面板的停靠位置。
+/// Persist the user's intent, never the result of measuring a particular pane.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum DiffLayout {
+    #[default]
+    Auto,
+    Split,
+    Unified,
+}
+
+impl DiffLayout {
+    fn as_key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Split => "split",
+            Self::Unified => "unified",
+        }
+    }
+
+    pub fn split_for(self, width: f32, scale: u16, font_size: u16) -> bool {
+        match self {
+            Self::Split => true,
+            Self::Unified => false,
+            // Leave room for line numbers and about 36 monospace columns per side.
+            Self::Auto => width >= (108. + 44. * f32::from(font_size)) * f32::from(scale) / 100.,
+        }
+    }
+}
+
+/// Position of the details dock relative to the commit log.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CommitDetailsPosition {
     #[default]
@@ -498,8 +526,10 @@ pub struct AppPreferences {
     pub history_display: HistoryDisplay,
     pub show_commit_details: bool,
     pub commit_refs_expanded: bool,
-    /// 提交详情面板停靠位置（右侧或底部，默认右侧）。
+    /// 提交详情的位置，默认在右侧。
     pub commit_details_position: CommitDetailsPosition,
+    /// Show the diff in place of the log when the details dock is on the right.
+    pub commit_diff_in_history: bool,
     /// 提交详情停靠在底部时的高度（像素，范围 180..=640）。
     pub commit_details_bottom_height: u16,
     /// 右侧摘要高度占面板高度的千分比，空值时按内容决定高度。
@@ -507,7 +537,7 @@ pub struct AppPreferences {
     /// Independent right dock widths in logical pixels. None uses automatic sizing.
     pub commit_details_width: Option<u16>,
     pub commit_preview_width: Option<u16>,
-    pub diff_side_by_side: bool,
+    pub diff_layout: DiffLayout,
     pub show_branches_panel: bool,
     pub show_branches_drawer: bool,
     pub branches_group_by_dir: bool,
@@ -620,11 +650,12 @@ impl Default for AppPreferences {
             show_commit_details: true,
             commit_refs_expanded: true,
             commit_details_position: CommitDetailsPosition::Right,
+            commit_diff_in_history: false,
             commit_details_bottom_height: DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT,
             commit_details_right_split: None,
             commit_details_width: None,
             commit_preview_width: None,
-            diff_side_by_side: true,
+            diff_layout: DiffLayout::Auto,
             show_branches_panel: false,
             show_branches_drawer: true,
             branches_group_by_dir: true,
@@ -703,6 +734,8 @@ impl AppPreferences {
         };
         let mut prefs = Self::default();
         let mut has_branches_drawer_key = false;
+        let mut legacy_unified = false;
+        let mut layout = None;
         for line in content.lines() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -763,7 +796,12 @@ impl AppPreferences {
                 "commit_refs_expanded" => prefs.commit_refs_expanded = parse_bool(value),
                 "commit_details_position" => {
                     prefs.commit_details_position = CommitDetailsPosition::from_key(value);
+                    // The earlier preview stored this as a third dock position.
+                    if value.trim().eq_ignore_ascii_case("left") {
+                        prefs.commit_diff_in_history = true;
+                    }
                 }
+                "commit_diff_in_history" => prefs.commit_diff_in_history = parse_bool(value),
                 "commit_details_bottom_height" => {
                     if let Ok(parsed) = value.trim().parse::<u16>() {
                         prefs.commit_details_bottom_height =
@@ -777,7 +815,15 @@ impl AppPreferences {
                         .ok()
                         .filter(|split| (1..COMMIT_DETAILS_SPLIT_SCALE).contains(split));
                 }
-                "diff_side_by_side" => prefs.diff_side_by_side = parse_bool(value),
+                // Older releases always saved true, including when no choice was made.
+                "diff_side_by_side" => legacy_unified = !parse_bool(value),
+                "diff_layout" => {
+                    layout = Some(match value.trim() {
+                        "split" => DiffLayout::Split,
+                        "unified" => DiffLayout::Unified,
+                        _ => DiffLayout::Auto,
+                    })
+                }
                 "show_branches_panel" => prefs.show_branches_panel = parse_bool(value),
                 "show_branches_drawer" => {
                     has_branches_drawer_key = true;
@@ -958,6 +1004,11 @@ impl AppPreferences {
         if !prefs.remember_sidebar_width {
             prefs.sidebar_width = None;
         }
+        prefs.diff_layout = layout.unwrap_or(if legacy_unified {
+            DiffLayout::Unified
+        } else {
+            DiffLayout::Auto
+        });
         if !has_branches_drawer_key {
             prefs.show_branches_drawer = true;
             prefs.show_branches_panel = false;
@@ -983,7 +1034,7 @@ impl AppPreferences {
             .collect::<Vec<_>>()
             .join(",");
         let mut content = format!(
-            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_side_by_side={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
+            "language={}\ntheme={}\nui_scale={}\ncode_font_size={}\ncode_line_height={}\ncode_font_family={}\ncode_tab_size={}\ndiff_ignore_whitespace={}\ndiff_show_whitespace={}\neditor_soft_wrap={}\neditor_show_line_numbers={}\neditor_show_git_markers={}\neditor_show_inline_blame={}\npull_strategy={}\ncommit_time_format={}\nshow_commit_details={}\ncommit_refs_expanded={}\ncommit_details_position={}\ncommit_details_bottom_height={}\ndiff_layout={}\nshow_branches_panel={}\nshow_branches_drawer={}\nbranches_group_by_dir={}\nbranches_show_tags={}\nbranches_only_favorites={}\nbranches_click_mode={}\nfavorite_branches={}\ncommit_group_by_dir={}\ncommit_staging_view={}\ncommit_review_before={}\ncommit_sign_off={}\ncommit_no_verify={}\ncommit_show_conventional={}\nshow_changes_to_parents={}\nmarkdown_view_mode={}\nmarkdown_show_toc={}\nauto_check_updates={}\nauto_fetch_interval={}\nauto_fetch_scope={}\nlast_update_check_epoch={}\nskipped_update_version={}\ngit_path={}\nproxy_mode={}\nproxy_url={}\nproxy_no_proxy={}\nproxy_apply_to_updates={}\ndefault_clone_dir={}\n",
             self.language.as_key(),
             self.theme.as_key(),
             normalize_ui_scale(self.ui_scale),
@@ -1003,7 +1054,7 @@ impl AppPreferences {
             self.commit_refs_expanded,
             self.commit_details_position.as_key(),
             normalize_commit_details_bottom_height(self.commit_details_bottom_height),
-            self.diff_side_by_side,
+            self.diff_layout.as_key(),
             self.show_branches_panel,
             self.show_branches_drawer,
             self.branches_group_by_dir,
@@ -1034,6 +1085,7 @@ impl AppPreferences {
         );
         let display = self.history_display;
         for (key, value) in [
+            ("commit_diff_in_history", self.commit_diff_in_history),
             ("history_show_hash", display.hash),
             ("history_show_author", display.author),
             ("history_show_time", display.time),
@@ -1351,11 +1403,12 @@ mod tests {
             show_commit_details: false,
             commit_refs_expanded: false,
             commit_details_position: CommitDetailsPosition::Bottom,
+            commit_diff_in_history: true,
             commit_details_bottom_height: 412,
             commit_details_right_split: Some(580),
             commit_details_width: Some(350),
             commit_preview_width: Some(570),
-            diff_side_by_side: false,
+            diff_layout: DiffLayout::Unified,
             show_branches_panel: true,
             show_branches_drawer: false,
             branches_group_by_dir: false,
@@ -1708,6 +1761,59 @@ mod tests {
             prefs.save(&path).unwrap();
             assert_eq!(AppPreferences::load(&path).commit_time_format, format);
         }
+    }
+
+    #[test]
+    fn diff_layout_is_width_aware_until_explicitly_chosen_and_survives_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        for (key, expected) in [
+            ("", DiffLayout::Auto),
+            ("diff_side_by_side=true", DiffLayout::Auto),
+            ("diff_side_by_side=false", DiffLayout::Unified),
+            (
+                "diff_layout=split\ndiff_side_by_side=false",
+                DiffLayout::Split,
+            ),
+        ] {
+            fs::write(&path, key).unwrap();
+            assert_eq!(AppPreferences::load(&path).diff_layout, expected);
+        }
+        for layout in [DiffLayout::Auto, DiffLayout::Split, DiffLayout::Unified] {
+            let prefs = AppPreferences {
+                diff_layout: layout,
+                ..Default::default()
+            };
+            prefs.save(&path).unwrap();
+            let loaded = AppPreferences::load(&path);
+            assert_eq!(loaded.diff_layout, layout);
+            assert_eq!(layout.split_for(360., 100, 13), layout == DiffLayout::Split);
+            assert_eq!(
+                layout.split_for(960., 100, 13),
+                layout != DiffLayout::Unified
+            );
+        }
+        assert!(!DiffLayout::Auto.split_for(700., 120, 13));
+        assert!(!DiffLayout::Auto.split_for(700., 100, 18));
+    }
+
+    #[test]
+    fn diff_placement_is_independent_of_the_details_dock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        assert!(!AppPreferences::default().commit_diff_in_history);
+        fs::write(&path, "commit_details_position=left").unwrap();
+        let mut prefs = AppPreferences::load(&path);
+        assert_eq!(prefs.commit_details_position, CommitDetailsPosition::Right);
+        assert!(prefs.commit_diff_in_history);
+        prefs.commit_details_position = CommitDetailsPosition::Bottom;
+        prefs.save(&path).unwrap();
+        let loaded = AppPreferences::load(&path);
+        assert_eq!(
+            loaded.commit_details_position,
+            CommitDetailsPosition::Bottom
+        );
+        assert!(loaded.commit_diff_in_history);
     }
 
     #[test]

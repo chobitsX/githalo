@@ -205,7 +205,12 @@ impl DesktopView {
                 self.set_commit_details_position(next, cx);
             }
             ToolbarAction::ToggleDiffMode => {
-                self.set_diff_side_by_side(!self.diff_side_by_side, cx);
+                let split = if self.history_details.right_preview_visible.get() {
+                    self.history_details.rendered_split.get()
+                } else {
+                    self.diff_side_by_side
+                };
+                self.set_diff_side_by_side(!split, cx);
             }
             ToolbarAction::ToggleDiffIgnoreWhitespace => {
                 self.set_diff_ignore_whitespace(!self.diff_ignore_whitespace, cx);

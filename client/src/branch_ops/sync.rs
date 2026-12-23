@@ -78,12 +78,23 @@ impl BranchSummary {
 
     // for-each-ref sorts raw ref names. Look up only the visible branch rows.
     pub fn branch(&self, name: &OsStr, oid: &str) -> Option<&BranchDelta> {
-        let i = self
+        self.for_action(Some(name)).filter(|b| b.oid == oid)
+    }
+
+    /// None identifies the current branch. An explicit ref must always match exactly.
+    pub fn for_action(&self, reference: Option<&OsStr>) -> Option<&BranchDelta> {
+        let Some(reference) = reference else {
+            return self.current();
+        };
+        let index = self
             .branches
-            .binary_search_by(|b| b.reference.as_encoded_bytes().cmp(name.as_encoded_bytes()))
+            .binary_search_by(|b| {
+                b.reference
+                    .as_encoded_bytes()
+                    .cmp(reference.as_encoded_bytes())
+            })
             .ok()?;
-        let entry = &self.branches[i];
-        (entry.oid == oid).then_some(entry)
+        self.branches.get(index)
     }
 
     pub fn candidates(&self, op: RemoteOperation) -> &[usize] {

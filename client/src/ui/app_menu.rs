@@ -3,7 +3,7 @@ use githalo::tr_format;
 use std::path::PathBuf;
 
 use githalo::code_style::DEFAULT_CODE_FONT_SIZE;
-use githalo::i18n::{CommitDetailsPosition, LanguagePreference};
+use githalo::i18n::{CommitDetailsPosition, DiffLayout, LanguagePreference};
 use githalo::theme::ThemePreference;
 use githalo::workspace::{Action, DailyAction, Panel};
 use gpui::{
@@ -63,6 +63,7 @@ actions!(
         ShowPanelCommit,
         ShowPanelWorktrees,
         ShowPanelStash,
+        SetDiffAuto,
         SetDiffSideBySide,
         SetDiffUnified,
         SetThemeSystem,
@@ -120,7 +121,7 @@ pub(super) struct AppMenuState {
     pub(super) show_branches_panel: bool,
     pub(super) show_commit_details: bool,
     pub(super) commit_details_position: CommitDetailsPosition,
-    pub(super) diff_side_by_side: bool,
+    pub(super) diff_layout: DiffLayout,
     pub(super) theme_pref: ThemePreference,
     pub(super) language_pref: LanguagePreference,
     pub(super) ui_scale: u16,
@@ -137,7 +138,7 @@ impl Default for AppMenuState {
             show_branches_panel: false,
             show_commit_details: true,
             commit_details_position: CommitDetailsPosition::Right,
-            diff_side_by_side: true,
+            diff_layout: DiffLayout::Auto,
             theme_pref: ThemePreference::System,
             language_pref: LanguagePreference::System,
             ui_scale: 100,
@@ -322,10 +323,12 @@ pub(super) fn set_menus(cx: &mut App, state: AppMenuState) {
         ),
         MenuItem::submenu(
             Menu::new(tr!(MENU_DIFF_LAYOUT)).items([
+                MenuItem::action(tr!(DIFF_AUTO_WIDTH), SetDiffAuto)
+                    .checked(state.diff_layout == DiffLayout::Auto),
                 MenuItem::action(tr!(MENU_SIDE_SIDE), SetDiffSideBySide)
-                    .checked(state.diff_side_by_side),
+                    .checked(state.diff_layout == DiffLayout::Split),
                 MenuItem::action(tr!(COMMON_UNIFIED), SetDiffUnified)
-                    .checked(!state.diff_side_by_side),
+                    .checked(state.diff_layout == DiffLayout::Unified),
                 MenuItem::separator(),
                 MenuItem::action(
                     tr!(COMMON_IGNORE_WHITESPACE_CHANGES),
@@ -442,7 +445,7 @@ impl DesktopView {
             show_branches_panel: self.show_branches_panel,
             show_commit_details: self.show_commit_details,
             commit_details_position: self.commit_details_position,
-            diff_side_by_side: self.diff_side_by_side,
+            diff_layout: self.diff_layout,
             theme_pref: self.theme_pref,
             language_pref: self.language_pref,
             ui_scale: self.ui_scale,
@@ -701,6 +704,10 @@ impl DesktopView {
             if view.overlay.is_none() {
                 view.open_stash_panel(None, cx);
             }
+        }))
+        .on_action(cx.listener(|view, _: &SetDiffAuto, _, cx| {
+            view.set_diff_layout(DiffLayout::Auto, cx);
+            view.refresh_app_menus(cx);
         }))
         .on_action(cx.listener(|view, _: &SetDiffSideBySide, _, cx| {
             view.set_diff_side_by_side(true, cx);
@@ -1138,7 +1145,7 @@ mod tests {
         assert!(!state.show_branches_panel);
         assert!(state.show_commit_details);
         assert_eq!(state.commit_details_position, CommitDetailsPosition::Right);
-        assert!(state.diff_side_by_side);
+        assert_eq!(state.diff_layout, DiffLayout::Auto);
         assert_eq!(state.code_font_size, DEFAULT_CODE_FONT_SIZE);
         assert!(!state.diff_ignore_whitespace);
         assert!(!state.diff_show_whitespace);

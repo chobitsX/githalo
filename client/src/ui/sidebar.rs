@@ -2948,54 +2948,24 @@ impl DesktopView {
         let row_key = scoped_repo_element_key(group, id, nested_parent.is_some());
         let metrics = sidebar_tree_metrics(f32::from(window.rem_size()));
         let active_write = self.workspace.active_write(id);
-        let active_remote_pill: Option<(String, u32, u32, u32)> = if let Some(active) = active_write
-        {
-            match active.kind {
-                githalo::workspace::WriteKind::Pull => {
-                    let text = match active.percent {
-                        Some(p) => tr_format!(CommonPullP, p),
-                        None => tr!(COMMON_PULLING_ACTION).to_owned(),
-                    };
-                    Some((text, theme().accent_bg, theme().accent_border, theme().link))
-                }
-                githalo::workspace::WriteKind::Push => {
-                    let text = match active.percent {
-                        Some(p) => tr_format!(CommonPushP, p),
-                        None => tr!(COMMON_PUSHING_ACTION).to_owned(),
-                    };
-                    Some((
-                        text,
-                        theme().success_bg,
-                        theme().success_border,
-                        theme().success,
-                    ))
-                }
-                githalo::workspace::WriteKind::Commit => Some((
-                    tr!(SIDEBAR_COMMITTING_ACTION).to_owned(),
-                    theme().brand_bg,
-                    theme().brand_border,
-                    theme().brand_text,
-                )),
-                githalo::workspace::WriteKind::Other => None,
-            }
-        } else if repo.fetching {
-            Some((
-                tr!(COMMON_FETCHING_ACTION).to_owned(),
-                theme().brand_bg,
-                theme().brand_border,
-                theme().brand_text,
-            ))
-        } else {
-            None
+        // Activity must not compete with repository or branch text for width.
+        // Reuse the selection rail, including for an operation in another row.
+        let activity = match active_write.map(|active| active.kind) {
+            Some(githalo::workspace::WriteKind::Pull) => Some(theme().link),
+            Some(githalo::workspace::WriteKind::Push) => Some(theme().success),
+            _ if repo.fetching => Some(theme().brand),
+            _ => None,
         };
-        let status_label = if active_remote_pill.is_some() {
+        let committing =
+            active_write.is_some_and(|active| active.kind == githalo::workspace::WriteKind::Commit);
+        let is_transient_status = repo.loading && !repo.has_status();
+        let status_label = if committing {
             None
-        } else if repo.loading && !repo.has_status() {
+        } else if is_transient_status {
             Some(tr!(SIDEBAR_LOADING_STATUS_ACTION).to_owned())
         } else {
             group_status::warning_label(repo)
         };
-        let is_transient_status = repo.fetching || (repo.loading && !repo.has_status());
         let count_is_historical = repo.branch_counts_stale();
 
         let wt_count = repo.linked_worktree_count;
@@ -3288,9 +3258,10 @@ impl DesktopView {
             })
             .role(Role::TreeItem)
             .aria_label(repo.name.clone())
-            .aria_description(match &repo.issue {
-                Some(issue) => format!("{} · {branch_label} · {issue}", repo.name),
-                None => format!("{} · {branch_label}", repo.name),
+            .aria_description(match (active_write, &repo.issue) {
+                (Some(write), _) => format!("{} · {branch_label} · {}", repo.name, write.label),
+                (_, Some(issue)) => format!("{} · {branch_label} · {issue}", repo.name),
+                _ => format!("{} · {branch_label}", repo.name),
             })
             .aria_selected(selected)
             .tab_index(0)
@@ -3396,8 +3367,9 @@ impl DesktopView {
             .external_drag_payload(|dragged: &DraggedRepo, _, _| {
                 outbound_repo_drag_payload(&dragged.path, dragged.verified_dir)
             })
-            .when(selected, |row| {
-                row.bg(rgb(theme().brand_bg)).child(selection_bar())
+            .when(selected, |row| row.bg(rgb(theme().brand_bg)))
+            .when(selected || activity.is_some(), |row| {
+                row.child(selection_bar().bg(rgb(activity.unwrap_or(theme().brand))))
             })
             .hover(move |s| {
                 s.bg(rgb(if selected {
@@ -3432,21 +3404,20 @@ impl DesktopView {
                 },
             ));
 
-        let render_active_pill = |pill: (String, u32, u32, u32)| {
-            let (text, bg, border, fg) = pill;
+        let commit_pill = || {
             div()
                 .flex_shrink_0()
                 .px(px(5.))
                 .py(px(0.5))
                 .rounded(px(4.))
-                .bg(rgb(bg))
+                .bg(rgb(theme().brand_bg))
                 .border_1()
-                .border_color(rgb(border))
+                .border_color(rgb(theme().brand_border))
                 .text_size(rems(0.64))
                 .line_height(rems(0.9))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(fg))
-                .child(text)
+                .text_color(rgb(theme().brand_text))
+                .child(tr!(SIDEBAR_COMMITTING_ACTION))
         };
 
         if single_line {
@@ -3461,7 +3432,7 @@ impl DesktopView {
                 self.sidebar_width_for(window.viewport_size().width) < window.rem_size() * 17.;
             let crowded = narrow
                 && (sync_badges.is_some()
-                    || active_remote_pill.is_some()
+                    || committing
                     || wt_badge.is_some()
                     || local_changes_badge.is_some());
             let mut row_el = base_row
@@ -3514,9 +3485,7 @@ impl DesktopView {
                             })),
                     )
                 })
-                .when_some(active_remote_pill, |r, pill| {
-                    r.child(render_active_pill(pill))
-                })
+                .when(committing, |row| row.child(commit_pill()))
                 .when_some(status_label, |r, _| {
                     r.child(
                         div()
@@ -3669,9 +3638,7 @@ impl DesktopView {
                             }))
                     }),
             )
-            .when_some(active_remote_pill, |row, pill| {
-                row.child(render_active_pill(pill))
-            })
+            .when(committing, |row| row.child(commit_pill()))
             .children(wt_badge)
             .children(local_changes_badge)
             .children(sync_badges)

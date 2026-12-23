@@ -1,3 +1,5 @@
+pub(super) mod direct;
+
 use githalo::i18n::is_zh;
 use githalo::i18n::msg;
 use githalo::tr;
@@ -118,6 +120,7 @@ impl ReviewDialog {
 /// are retained, in their original order, regardless of which one is active.
 #[derive(Default)]
 pub(super) struct RemoteReviewState {
+    reason: Option<String>,
     choices: std::cell::OnceCell<Vec<RemoteChoice>>,
     expanded: bool,
     scroll: gpui::ScrollHandle,
@@ -453,11 +456,6 @@ impl DesktopView {
             let upstream_gone = branch_meta.is_some_and(|b| b.upstream_gone);
             if !occupied && let Some(up) = current_upstream.as_deref() {
                 let pull_ref = (!is_current).then(|| up_ref.clone());
-                let pull_label = if is_current {
-                    tr!(COMMON_PULL_ACTION)
-                } else {
-                    tr!(COMMON_FAST_FORWARD_UPDATE_ACTION)
-                };
                 let pull_sub = if upstream_gone {
                     tr_format!(CommonUpstreamGone, up)
                 } else if is_current {
@@ -471,19 +469,17 @@ impl DesktopView {
                 } else {
                     tr_format!(CommonFastForwardWithoutCheckout, up)
                 };
+                let pull = self
+                    .sync_button(RemoteOperation::Pull, pull_ref)
+                    .bind(&up_ref, branch_meta.map_or("", |b| &b.oid));
                 items.push(menu_item(
                     "branch-action-pull",
-                    pull_label,
+                    pull.label(),
                     Some(pull_sub),
                     cx,
-                    move |view, _, window, cx| {
+                    move |view, event, window, cx| {
                         view.close_overlay(window, cx);
-                        view.prepare_remote_for_branch(
-                            RemoteOperation::Pull,
-                            pull_ref.clone(),
-                            window,
-                            cx,
-                        );
+                        pull.invoke(view, event.modifiers().shift, window, cx);
                     },
                 ));
             }
@@ -495,19 +491,17 @@ impl DesktopView {
             } else {
                 Some(tr_format!(CommonPushRemoteWithoutCheckout, name))
             };
+            let push = self
+                .sync_button(RemoteOperation::Push, push_ref)
+                .bind(&up_ref, branch_meta.map_or("", |b| &b.oid));
             items.push(menu_item(
                 "branch-action-push",
-                tr!(COMMON_PUSH_ACTION),
+                push.label(),
                 push_sub,
                 cx,
-                move |view, _, window, cx| {
+                move |view, event, window, cx| {
                     view.close_overlay(window, cx);
-                    view.prepare_remote_for_branch(
-                        RemoteOperation::Push,
-                        push_ref.clone(),
-                        window,
-                        cx,
-                    );
+                    push.invoke(view, event.modifiers().shift, window, cx);
                 },
             ));
             items.push(menu_rule());
@@ -1022,6 +1016,7 @@ impl DesktopView {
             }
             _ => return,
         };
+        state.reason = None;
         state.scroll.set_offset(gpui::Point::default());
         state.start_validation(cx);
         // Replace the read in place. This invalidates the old confirmation
@@ -1583,7 +1578,40 @@ impl DesktopView {
                     .flex_shrink_0()
                     .track_scroll(&state.scroll)
                     .overflow_y_scroll()
-                    .child(content.flex_shrink_0()),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .when_some(state.reason.as_ref(), |d, reason| {
+                                let short = reason.lines().next().unwrap_or(reason);
+                                d.child(
+                                    div()
+                                        .px(px(10.))
+                                        .py(px(7.))
+                                        .bg(rgb(theme().warn_bg))
+                                        .rounded(px(6.))
+                                        .text_color(rgb(theme().warning))
+                                        .text_size(px(12.))
+                                        .child(
+                                            div()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(tr!(DIRECT_SYNC_REVIEW)),
+                                        )
+                                        .child(
+                                            if state.expanded || review.is_none() && !checking {
+                                                div().child(reason.clone()).into_any_element()
+                                            } else {
+                                                elide(short.to_owned())
+                                                    .id("direct-sync-reason")
+                                                    .tooltip(tooltip(reason.clone()))
+                                                    .into_any_element()
+                                            },
+                                        ),
+                                )
+                            })
+                            .child(content.flex_shrink_0()),
+                    ),
             )
         } else {
             body.child(dialog_heading(kind.title())).child(

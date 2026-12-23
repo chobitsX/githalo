@@ -2617,10 +2617,7 @@ impl DesktopView {
                                 .h(px(23.))
                                 .on_click(cx.listener(
                                     |view, _, _, cx| {
-                                        view.diff_side_by_side = !view.diff_side_by_side;
-                                        view.save_preferences();
-                                        view.refresh_app_menus(cx);
-                                        cx.notify();
+                                        view.set_diff_side_by_side(!view.diff_side_by_side, cx);
                                     },
                                 )),
                             )

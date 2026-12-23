@@ -24,7 +24,7 @@ use githalo::git_env::{
 use githalo::history::ChangedFile;
 use githalo::i18n::{
     AUTO_FETCH_INTERVALS, AutoFetchInterval, AutoFetchScope, CommitDetailsPosition,
-    CommitTimeFormat, LanguagePreference,
+    CommitTimeFormat, DiffLayout, LanguagePreference,
 };
 use githalo::proxy::{
     EffectiveProxy, EffectiveProxyPolicy, EffectiveProxySource, GlobalProxyMode, ProxyProbeResult,
@@ -5803,16 +5803,16 @@ impl DesktopView {
                     .child(settings_section_label(tr!(SETTINGS_DIFF_VIEWER)))
                     .child(
                         settings_card()
-                            .child(settings_toggle_row(
-                                "settings-toggle-split-diff",
+                            .child(settings_choice_row(
                                 tr!(SETTINGS_SIDE_SIDE_DIFF_DEFAULT),
                                 tr!(SETTINGS_COMPARE_OLD_NEW_SIDE_SIDE_INLINE_WORD_HIGHLIGHTS),
-                                None,
-                                self.diff_side_by_side,
-                                false,
-                                cx.listener(|view, _, _, cx| {
-                                    view.set_diff_side_by_side(!view.diff_side_by_side, cx);
-                                }),
+                                [(DiffLayout::Auto, tr!(DIFF_AUTO)), (DiffLayout::Split, tr!(COMMON_SPLIT)), (DiffLayout::Unified, tr!(COMMON_UNIFIED_CHANGE))]
+                                  .into_iter().enumerate().map(|(i,(mode,label))| {
+                                      let active = self.diff_layout == mode;
+                                      text_button(("settings-diff-layout",i),label,active)
+                                         .aria_selected(active)
+                                         .on_click(cx.listener(move|view,_,_,cx| view.set_diff_layout(mode,cx)))
+                                  }),
                             ))
                             .child(settings_toggle_row(
                                 "settings-toggle-ignore-ws",

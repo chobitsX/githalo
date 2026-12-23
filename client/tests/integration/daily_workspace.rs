@@ -938,3 +938,168 @@ fn switching_remote_previews_revokes_confirmation_and_only_publishes_the_last_se
     assert!(c.ws.daily.review.is_none() && !c.ws.daily.preparing);
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), original);
 }
+fn prepare_direct(c: &mut Case, id: WorktreeId, kind: RemoteOperation) -> u64 {
+    c.ws.dispatch(Action::Select(id));
+    c.wait(|w| {
+        w.selected == Some(id)
+            && w.repo(id).is_some_and(|r| {
+                !r.loading
+                    && !r.summary_pending()
+                    && r.branch_summary
+                        .as_ref()
+                        .is_some_and(|s| w.can_review_summary(s))
+            })
+    });
+    let summary = c.ws.repo(id).unwrap().branch_summary.clone().unwrap();
+    c.action(DailyAction::PrepareDirect {
+        summary,
+        branch_ref: None,
+        kind,
+    });
+    let request = c.ws.daily.direct_request().expect("direct request");
+    c.wait(|w| !w.daily.preparing);
+    request
+}
+
+#[test]
+fn direct_pull_uses_the_verified_upstream_and_rechecks_cleanliness() {
+    let mut c = Case::new();
+    let (id, path) = c.add("direct");
+    let old = git(&path, &["rev-parse", "HEAD"]);
+    let tip = git(&c.remote, &["rev-parse", "upstream"]);
+    git(&c.remote, &["update-ref", "refs/heads/base", &tip, &old]);
+    let request = prepare_direct(&mut c, id, RemoteOperation::Pull);
+    assert_eq!(c.ws.daily.review.as_ref().unwrap().id, request);
+    fs::write(path.join("new.txt"), "local").unwrap();
+    c.action(DailyAction::Confirm(request));
+    c.wait(|w| !w.writing(id));
+    assert!(c.ws.daily.error.is_some());
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), old);
+    assert_eq!(fs::read_to_string(path.join("new.txt")).unwrap(), "local");
+    fs::remove_file(path.join("new.txt")).unwrap();
+    c.wait(|w| {
+        w.repo(id)
+            .unwrap()
+            .branch_summary
+            .as_ref()
+            .is_some_and(|s| s.current().unwrap().counts.behind == 1)
+    });
+    let request = prepare_direct(&mut c, id, RemoteOperation::Pull);
+    c.action(DailyAction::Confirm(request));
+    c.wait(|w| !w.writing(id));
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), tip);
+}
+
+#[test]
+fn direct_pull_stops_for_changes_divergence_and_superseded_requests() {
+    let mut c = Case::new();
+    let (id, path) = c.add("dirty");
+    let (other, _) = c.add("other");
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    fs::write(path.join("local.txt"), "local").unwrap();
+    prepare_direct(&mut c, id, RemoteOperation::Pull);
+    assert!(c.ws.daily.error.is_some() && c.ws.daily.review.is_none());
+    fs::remove_file(path.join("local.txt")).unwrap();
+    let stale = prepare_direct(&mut c, id, RemoteOperation::Pull);
+    assert!(c.ws.daily.review.is_some());
+    c.ws.dispatch(Action::Select(other));
+    c.action(DailyAction::Confirm(stale));
+    assert!(!c.ws.writing(id) && !c.ws.writing(other));
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+    git(&path, &["merge", "--ff-only", "origin/local"]);
+    git(
+        &path,
+        &["branch", "--set-upstream-to=origin/upstream", "base"],
+    );
+    c.ws.dispatch(Action::Select(id));
+    c.ws.dispatch(Action::RefreshActive);
+    c.wait(|w| {
+        w.repo(id)
+            .unwrap()
+            .branch_summary
+            .as_ref()
+            .is_some_and(|s| s.current().unwrap().counts.behind > 0)
+    });
+    prepare_direct(&mut c, id, RemoteOperation::Pull);
+    assert!(c.ws.daily.error.is_some() && c.ws.daily.review.is_none());
+}
+
+#[test]
+fn direct_push_never_accepts_force_options_or_a_different_push_url() {
+    use githalo::branch_ops::{PullStrategy, PushOptions};
+    let mut c = Case::new();
+    let (id, path) = c.add("push");
+    let base = git(&c.remote, &["rev-parse", "base"]);
+    let tip = git(&c.remote, &["rev-parse", "local"]);
+    git(&path, &["merge", "--ff-only", "origin/local"]);
+    c.ws.dispatch(Action::Select(id));
+    c.ws.dispatch(Action::RefreshActive);
+    c.wait(|w| {
+        w.repo(id)
+            .unwrap()
+            .branch_summary
+            .as_ref()
+            .is_some_and(|s| s.current().unwrap().counts.ahead > 0)
+    });
+    let request = prepare_direct(&mut c, id, RemoteOperation::Push);
+    assert_eq!(c.ws.daily.review.as_ref().unwrap().id, request);
+    c.action(DailyAction::ConfirmRemote {
+        id: request,
+        pull: PullStrategy::FastForwardOnly,
+        push: PushOptions {
+            force_with_lease: true,
+            up_to_oid: None,
+        },
+    });
+    assert!(!c.ws.writing(id) && c.ws.daily.error.is_some());
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), base);
+    git(
+        &path,
+        &["remote", "set-url", "--push", "origin", "../unrelated.git"],
+    );
+    prepare_direct(&mut c, id, RemoteOperation::Push);
+    assert!(c.ws.daily.review.is_none() && c.ws.daily.error.is_some());
+    git(&path, &["config", "--unset-all", "remote.origin.pushurl"]);
+    let request = prepare_direct(&mut c, id, RemoteOperation::Push);
+    c.action(DailyAction::Confirm(request));
+    c.wait(|w| !w.writing(id));
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), tip);
+}
+
+#[test]
+fn direct_update_only_moves_the_requested_unoccupied_branch() {
+    let mut c = Case::new();
+    let (id, path) = c.add("branch");
+    let old = git(&path, &["rev-parse", "HEAD"]);
+    let tip = git(&path, &["rev-parse", "origin/upstream"]);
+    git(&path, &["branch", "--no-track", "other", "HEAD"]);
+    git(
+        &path,
+        &["branch", "--set-upstream-to=origin/upstream", "other"],
+    );
+    c.ws.dispatch(Action::Select(id));
+    c.ws.dispatch(Action::RefreshActive);
+    c.wait(|w| {
+        w.repo(id)
+            .unwrap()
+            .branch_summary
+            .as_ref()
+            .is_some_and(|s| {
+                s.for_action(Some("refs/heads/other".as_ref()))
+                    .is_some_and(|b| b.counts.behind > 0)
+            })
+    });
+    let summary = c.ws.repo(id).unwrap().branch_summary.clone().unwrap();
+    c.action(DailyAction::PrepareDirect {
+        summary,
+        branch_ref: Some("refs/heads/other".into()),
+        kind: RemoteOperation::Pull,
+    });
+    c.wait(|w| !w.daily.preparing);
+    let id_review = c.ws.daily.review.as_ref().unwrap().id;
+    c.action(DailyAction::Confirm(id_review));
+    c.wait(|w| !w.writing(id));
+    assert_eq!(git(&path, &["rev-parse", "refs/heads/other"]), tip);
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), old);
+    assert_eq!(git(&path, &["status", "--porcelain"]), "");
+}

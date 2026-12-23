@@ -2286,23 +2286,24 @@ impl DesktopView {
                     && !*occupied
                     && let Some(up) = upstream.as_deref()
                 {
+                    let action = self
+                        .sync_button(
+                            RemoteOperation::Pull,
+                            (!*is_current).then(|| reference.clone()),
+                        )
+                        .bind(reference, oid);
                     if *is_current {
-                        items.push(menu_item_shortcut(
+                        items.push(menu_item(
                             "bt-pull",
-                            tr!(COMMON_PULL_ACTION),
-                            if cfg!(target_os = "macos") {
-                                "⌘T"
-                            } else {
-                                "Ctrl+T"
-                            },
+                            action.label(),
+                            action.tip(),
                             cx,
-                            |view, _, window, cx| {
+                            move |view, event, window, cx| {
                                 view.close_overlay(window, cx);
-                                view.prepare_remote(RemoteOperation::Pull, window, cx);
+                                action.invoke(view, event.modifiers().shift, window, cx);
                             },
                         ));
                     } else {
-                        let pull_ref = reference.clone();
                         let subtitle = if *upstream_gone {
                             tr_format!(CommonUpstreamGone, up)
                         } else if *behind > 0 {
@@ -2312,39 +2313,35 @@ impl DesktopView {
                         };
                         items.push(menu_item(
                             "bt-pull-ff",
-                            tr!(COMMON_FAST_FORWARD_UPDATE_ACTION),
+                            action.label(),
                             Some(subtitle),
                             cx,
-                            move |view, _, window, cx| {
+                            move |view, event, window, cx| {
                                 view.close_overlay(window, cx);
-                                view.prepare_remote_for_branch(
-                                    RemoteOperation::Pull,
-                                    Some(pull_ref.clone()),
-                                    window,
-                                    cx,
-                                );
+                                action.invoke(view, event.modifiers().shift, window, cx);
                             },
                         ));
                     }
                 }
                 if enabled {
+                    let action = self
+                        .sync_button(
+                            RemoteOperation::Push,
+                            (!*is_current).then(|| reference.clone()),
+                        )
+                        .bind(reference, oid);
                     if *is_current {
-                        items.push(menu_item_shortcut(
+                        items.push(menu_item(
                             "bt-push",
-                            tr!(COMMON_PUSH_ACTION),
-                            if cfg!(target_os = "macos") {
-                                "⇧⌘K"
-                            } else {
-                                "Ctrl+Shift+K"
-                            },
+                            action.label(),
+                            action.tip(),
                             cx,
-                            |view, _, window, cx| {
+                            move |view, event, window, cx| {
                                 view.close_overlay(window, cx);
-                                view.prepare_remote(RemoteOperation::Push, window, cx);
+                                action.invoke(view, event.modifiers().shift, window, cx);
                             },
                         ));
                     } else {
-                        let push_ref = reference.clone();
                         let subtitle = if *ahead > 0 {
                             tr_format!(CommonPushAheadNoCheckout, name, ahead)
                         } else {
@@ -2352,17 +2349,12 @@ impl DesktopView {
                         };
                         items.push(menu_item(
                             "bt-push-branch",
-                            tr!(COMMON_PUSH_ACTION),
+                            action.label(),
                             Some(subtitle),
                             cx,
-                            move |view, _, window, cx| {
+                            move |view, event, window, cx| {
                                 view.close_overlay(window, cx);
-                                view.prepare_remote_for_branch(
-                                    RemoteOperation::Push,
-                                    Some(push_ref.clone()),
-                                    window,
-                                    cx,
-                                );
+                                action.invoke(view, event.modifiers().shift, window, cx);
                             },
                         ));
                     }
@@ -3596,8 +3588,8 @@ fn render_branch_row(
                         (theme().accent_bg, theme().accent_border, theme().link),
                         theme().brand,
                         writable,
-                        target_branch_arg.clone(),
-                        RemoteOperation::Pull,
+                        view.sync_button(RemoteOperation::Pull, target_branch_arg.clone())
+                            .bind(&reference, &oid),
                         entity,
                         window,
                     ));
@@ -3632,8 +3624,8 @@ fn render_branch_row(
                         (theme().success_bg, theme().success_border, theme().success),
                         theme().success,
                         writable,
-                        target_branch_arg.clone(),
-                        RemoteOperation::Push,
+                        view.sync_button(RemoteOperation::Push, target_branch_arg.clone())
+                            .bind(&reference, &oid),
                         entity,
                         window,
                     ));
@@ -3896,11 +3888,11 @@ fn local_branch_sync_pill(
     colors: (u32, u32, u32),
     hover_border: u32,
     writable: bool,
-    branch_ref: Option<OsString>,
-    op: RemoteOperation,
+    action: super::operations::direct::SyncButton,
     entity: &Entity<DesktopView>,
     window: &mut Window,
 ) -> AnyElement {
+    let tip = action.tip().unwrap_or(tip);
     let (bg, border, fg) = if writable {
         colors
     } else {
@@ -3925,10 +3917,13 @@ fn local_branch_sync_pill(
         .when(writable, |el| {
             el.cursor_pointer()
                 .hover(move |s| s.border_color(rgb(hover_border)))
-                .on_click(window.listener_for(entity, move |view, _, window, cx| {
-                    cx.stop_propagation();
-                    view.prepare_remote_for_branch(op, branch_ref.clone(), window, cx);
-                }))
+                .on_click(window.listener_for(
+                    entity,
+                    move |view, e: &gpui::ClickEvent, window, cx| {
+                        cx.stop_propagation();
+                        action.invoke(view, e.modifiers().shift, window, cx);
+                    },
+                ))
         })
         .child(label)
         .into_any_element()

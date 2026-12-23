@@ -62,17 +62,12 @@ fn preview_tree_height(rows: usize, scale: f32) -> Pixels {
 }
 
 impl DesktopView {
-    pub(super) fn uses_preview_layout(&self, width: Pixels) -> bool {
-        // A drag across the narrow layout threshold must not switch the diff
-        // mode, scroll handle or the user's full-width layout preference.
-        self.commit_details_position == CommitDetailsPosition::Right || narrow_preview(width)
-    }
-
     pub(super) fn right_diff_preview(
         &self,
         path: &Path,
         width: Pixels,
         height: Pixels,
+        place: DiffPlace,
         cx: &mut Context<Self>,
     ) -> Div {
         let state = &self.history_details.preview;
@@ -108,6 +103,7 @@ impl DesktopView {
             .role(Role::Button)
             .aria_label(hint)
             .aria_expanded(expanded)
+            .h(rems(2.125))
             .tooltip(tooltip(if expanded {
                 hint.to_owned()
             } else {
@@ -163,13 +159,18 @@ impl DesktopView {
             .min_w_0()
             .overflow_hidden()
             .bg(rgb(theme().panel))
-            // Keep the animation identity stable across file and hunk changes.
-            // GPUI skips the transition when reduced motion is requested.
-            .child(header.with_animation(
-                "preview-summary-collapse",
-                Animation::new(Duration::from_millis(150)).with_easing(|p| 1. - (1. - p).powi(3)),
-                |bar, p| bar.h(rems(2.125 + (1. - p) * 2.5)),
-            ))
+            // Reopening the right preview must not move the file list or toolbar.
+            .child(if self.repo_tabs.reduce_motion {
+                header.into_any_element()
+            } else {
+                header
+                    .with_animation(
+                        "preview-summary-enter",
+                        Animation::new(Duration::from_millis(120)),
+                        |bar, p| bar.opacity(0.75 + 0.25 * p),
+                    )
+                    .into_any_element()
+            })
             .when(expanded, |pane| {
                 if multi {
                     let selected = self.resolve_selected_commits();
@@ -198,7 +199,12 @@ impl DesktopView {
                         .child(self.changed_files_with_scroll(&state.scroll, cx)),
                 )
             })
-            .child(self.patch(path, show_files, width, cx))
+            .child(
+                self.main_commit_patch(path, width, place, cx)
+                    .when(show_files, |pane| {
+                        pane.border_t_1().border_color(rgb(theme().border))
+                    }),
+            )
     }
 
     fn preview_files_header(&self, path: &Path, expanded: bool, cx: &mut Context<Self>) -> Div {
