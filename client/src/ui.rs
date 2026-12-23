@@ -352,6 +352,16 @@ pub fn bind_keys(cx: &mut App) {
             ToggleMarkdownPreview,
             Some("GitClient"),
         ),
+        KeyBinding::new(
+            &format!("{mod_key}-c"),
+            app_menu::MenuCopy,
+            Some("MarkdownPreview"),
+        ),
+        KeyBinding::new(
+            &format!("{mod_key}-a"),
+            app_menu::MenuSelectAll,
+            Some("MarkdownPreview"),
+        ),
         KeyBinding::new(&format!("{mod_key}-c"), DiffCopy, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}-a"), DiffSelectAll, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}-q"), Quit, None),
@@ -1599,7 +1609,7 @@ impl DesktopView {
             self.file_viewer_ui.find_bar_open = false;
             self.file_viewer_ui.replace_bar_open = false;
             self.file_viewer_ui.goto_bar_open = false;
-            self.focus.focus(window, cx);
+            self.focus_markdown_preview(window, cx);
         }
         self.save_preferences();
         cx.notify();

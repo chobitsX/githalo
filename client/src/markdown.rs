@@ -152,11 +152,99 @@ impl RichTextBuilder {
         self.link_stack.pop();
     }
 
-    fn finish(self) -> RichText {
+    fn finish(mut self) -> RichText {
+        // CommonMark emits bare URLs as ordinary text. Scan the completed
+        // text so that punctuation split across parser events stays intact.
+        if self.text.contains("://") {
+            let mut cursor = 0;
+            for span in std::mem::take(&mut self.spans) {
+                self.link_plain_urls(cursor..span.start);
+                self.spans.push(span);
+                cursor = span.end;
+            }
+            self.link_plain_urls(cursor..self.text.len());
+        }
         RichText {
             text: self.text,
             spans: self.spans,
             links: self.links,
+        }
+    }
+
+    fn link_plain_urls(&mut self, bytes: std::ops::Range<usize>) {
+        let mut pos = bytes.start;
+        let text = &self.text[..bytes.end];
+        while let Some(next) = text[pos..].find(['h', 'H']) {
+            let start = pos + next;
+            pos = start + 1;
+            let tail = &text[start..];
+            let Some(prefix) = ["https://", "http://"].into_iter().find(|p| {
+                tail.get(..p.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(p))
+            }) else {
+                continue;
+            };
+            if text[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            {
+                continue;
+            }
+            let mut depth = 0usize;
+            let len = tail
+                .find(|c: char| match c {
+                    '(' => {
+                        depth += 1;
+                        false
+                    }
+                    ')' if depth > 0 => {
+                        depth -= 1;
+                        false
+                    }
+                    _ => {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '<' | '>'
+                                    | '"'
+                                    | '\''
+                                    | '）'
+                                    | ')'
+                                    | '】'
+                                    | '。'
+                                    | '，'
+                                    | '！'
+                                    | '？'
+                                    | '；'
+                                    | '、'
+                                    | '：'
+                                    | '”'
+                                    | '’'
+                                    | '》'
+                                    | '\\'
+                            )
+                    }
+                })
+                .unwrap_or(tail.len());
+            pos = start + len;
+            let url = tail[..len].trim_end_matches(['.', ',', '!', ':', ';', '?']);
+            if url.len() <= prefix.len() || url.len() > 8192 {
+                continue;
+            }
+            let i = self.links.len();
+            self.links.push(MarkdownLink {
+                url: url.into(),
+                title: String::new(),
+            });
+            self.spans.push(InlineSpan {
+                start,
+                end: start + url.len(),
+                style: InlineStyle {
+                    link_idx: Some(i),
+                    ..Default::default()
+                },
+            });
         }
     }
 }
@@ -1383,6 +1471,31 @@ mod tests {
             }
             prev_end = span.end;
         }
+    }
+
+    #[test]
+    fn bare_web_links_skip_inline_code_explicit_links_and_trailing_punctuation() {
+        let doc = parse_markdown(
+            "详见：https://example.org/a_(b)?x=1#more。 (HTTP://example.com/foo), `https://code.test` [https://label.test](guide.md) fakehttps://host.test",
+            true,
+        );
+        let MarkdownBlock::Paragraph { text } = &doc.blocks[0] else {
+            panic!("expected paragraph")
+        };
+        assert_rich_text_valid(text);
+        let urls: Vec<_> = text
+            .spans
+            .iter()
+            .filter_map(|s| s.style.link_idx.map(|i| text.links[i].url.as_str()))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                "https://example.org/a_(b)?x=1#more",
+                "HTTP://example.com/foo",
+                "guide.md"
+            ]
+        );
     }
 
     #[test]

@@ -105,6 +105,7 @@ pub(super) struct FileViewerUi {
     previous_preview: Option<(PathBuf, Entity<CodeEditor>)>,
     markdown_previews: BTreeMap<PathBuf, Entity<MarkdownPreview>>,
     pending_markdown_anchors: BTreeMap<PathBuf, String>,
+    pending_markdown_link: Option<(PathBuf, gpui::Task<()>)>,
     worktree: Option<WorktreeTarget>,
 }
 
@@ -174,6 +175,7 @@ impl FileViewerUi {
             previous_preview: None,
             markdown_previews: BTreeMap::new(),
             pending_markdown_anchors: BTreeMap::new(),
+            pending_markdown_link: None,
             worktree: None,
         }
     }
@@ -425,6 +427,7 @@ impl DesktopView {
             self.file_viewer_ui.previous_preview = None;
             self.file_viewer_ui.markdown_previews.clear();
             self.file_viewer_ui.pending_markdown_anchors.clear();
+            self.file_viewer_ui.pending_markdown_link = None;
             self.file_viewer_ui.find_bar_open = false;
             self.file_viewer_ui.replace_bar_open = false;
             self.file_viewer_ui.goto_bar_open = false;
@@ -446,6 +449,17 @@ impl DesktopView {
 
         if let Some((from, to)) = self.workspace.project_file_redirect.take() {
             self.file_viewer_ui.redirect_open(&from, &to);
+        }
+        if self
+            .file_viewer_ui
+            .pending_markdown_link
+            .as_ref()
+            .is_some_and(|(from, _)| {
+                self.workspace.active_project_file.as_ref() != Some(from)
+                    || self.workspace.panel != Panel::ProjectFiles
+            })
+        {
+            self.file_viewer_ui.pending_markdown_link = None;
         }
         self.sync_file_search(cx);
         if !self
@@ -678,6 +692,7 @@ impl DesktopView {
                 }
             }
         }
+        let mut focus_preview = false;
         if let Some(path) = self.file_viewer_ui.pending_focus_path.clone()
             && self.workspace.active_project_file.as_ref() == Some(&path)
             && let Some(editor) = self.file_viewer_ui.editors.get(&path)
@@ -687,6 +702,8 @@ impl DesktopView {
                 || self.markdown_view_mode != MarkdownViewMode::Preview
             {
                 editor.focus_handle(cx).focus(window, cx);
+            } else {
+                focus_preview = true;
             }
         }
 
@@ -696,6 +713,19 @@ impl DesktopView {
             && self.file_viewer_ui.editors.contains_key(&active_path)
         {
             self.ensure_markdown_preview_for_path(&active_path, window, cx);
+            if focus_preview {
+                self.focus_markdown_preview(window, cx);
+            }
+        }
+    }
+
+    pub(super) fn focus_markdown_preview(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.workspace.active_project_file.as_ref()
+            && let Some(preview) = self.file_viewer_ui.markdown_previews.get(path)
+        {
+            preview.update(cx, |p, cx| p.focus_preview(window, cx));
+        } else {
+            self.focus.focus(window, cx);
         }
     }
 
@@ -733,7 +763,6 @@ impl DesktopView {
         let Some(ed) = self.file_viewer_ui.editors.get(path).cloned() else {
             return;
         };
-        let pending_anchor = self.file_viewer_ui.pending_markdown_anchors.remove(path);
 
         let (_, width) = self.task_layout(self.main_content_width(window.viewport_size().width));
         let layout = markdown_layout(
@@ -745,6 +774,7 @@ impl DesktopView {
         if layout.mode == MarkdownViewMode::Source {
             return;
         }
+        let pending_anchor = self.file_viewer_ui.pending_markdown_anchors.remove(path);
         let toc_visible = self.markdown_show_toc && layout.toc_fits;
         if let Some(existing) = self.file_viewer_ui.markdown_previews.get(path).cloned() {
             let version = ed.read(cx).text_version();
@@ -781,6 +811,12 @@ impl DesktopView {
                 MarkdownPreviewEvent::OpenLink { raw_url } => {
                     view.handle_markdown_link(&link_path, raw_url, window, cx);
                 }
+                MarkdownPreviewEvent::MissingAnchor(anchor) => {
+                    if view.workspace.active_project_file.as_ref() == Some(&link_path) {
+                        view.notice = Some(tr_format!(EditorHeadingAnchorNotFound, anchor));
+                        cx.notify();
+                    }
+                }
                 MarkdownPreviewEvent::HoverLink { hint } => {
                     view.set_hovered_hint(hint.clone(), cx);
                 }
@@ -803,29 +839,89 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let trimmed = raw_url.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("http://")
-            || lower.starts_with("https://")
-            || lower.starts_with("mailto:")
+        self.file_viewer_ui.pending_markdown_link = None;
+        if self.workspace.active_project_file.as_deref() != Some(current_path)
+            || self.workspace.panel != Panel::ProjectFiles
         {
-            cx.open_url(trimmed);
             return;
         }
-        let Some(root) = self.active_worktree().map(|t| t.root.clone()) else {
+        let trimmed = raw_url.trim();
+        if let Some(anchor) = trimmed.strip_prefix('#') {
+            self.follow_markdown_link(
+                current_path,
+                ResolvedLink::HeadingAnchor(anchor.into()),
+                window,
+                cx,
+            );
+            return;
+        }
+        let Some(target) = self.active_worktree().cloned() else {
             return;
         };
-        match markdown::resolve_link_target(&root, current_path, trimmed) {
-            ResolvedLink::ExternalUrl(url) => {
-                cx.open_url(&url);
+        let Some(editor) = self.active_editor() else {
+            return;
+        };
+        let version = editor.read(cx).text_version();
+        let path = current_path.to_path_buf();
+        let raw = trimmed.to_owned();
+        // Relative links require canonicalization and metadata checks. Only a
+        // still-active source document may navigate when those finish.
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            let root = target.root.clone();
+            let from = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { markdown::resolve_link_target(&root, &from, &raw) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let _ = weak.update(cx, |view, cx| {
+                    if view.active_worktree() == Some(&target)
+                        && view.workspace.panel == Panel::ProjectFiles
+                        && view.workspace.active_project_file.as_ref() == Some(&path)
+                        && view.markdown_view_mode != MarkdownViewMode::Source
+                        && view.active_editor().as_ref() == Some(&editor)
+                        && editor.read(cx).text_version() == version
+                    {
+                        view.follow_markdown_link(&path, result, window, cx);
+                    }
+                });
+            });
+        });
+        self.file_viewer_ui.pending_markdown_link = Some((current_path.to_owned(), task));
+    }
+
+    fn follow_markdown_link(
+        &mut self,
+        current_path: &Path,
+        result: ResolvedLink,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match result {
+            ResolvedLink::ExternalUrl(raw) => {
+                if raw
+                    .get(..7)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+                {
+                    cx.open_url(&raw);
+                    return;
+                }
+                let launch = cx.background_executor().spawn(async move {
+                    let url = url::Url::parse(&raw).map_err(|e| e.to_string())?;
+                    webbrowser::open(url.as_str()).map_err(|e| e.to_string())
+                });
+                cx.spawn(async move |weak, cx| {
+                    if let Err(error) = launch.await {
+                        let _ = weak.update(cx, |view, cx| {
+                            view.notice = Some(tr_format!(MarkdownPreviewBrowserFailed, error));
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
             ResolvedLink::HeadingAnchor(anchor) => {
-                if let Some(preview) = self
-                    .file_viewer_ui
-                    .markdown_previews
-                    .get(current_path)
-                    .cloned()
-                {
+                if let Some(preview) = self.file_viewer_ui.markdown_previews.get(current_path) {
                     let found = preview.update(cx, |p, cx| p.scroll_to_anchor(&anchor, cx));
                     if !found {
                         self.notice = Some(tr_format!(EditorHeadingAnchorNotFound, anchor));
@@ -850,7 +946,9 @@ impl DesktopView {
                             .insert(relative.clone(), anchor);
                     }
                 }
-                self.open_project_file_tab(relative, false, window, cx);
+                let focus = markdown::is_markdown_path(&relative)
+                    && self.markdown_view_mode == MarkdownViewMode::Preview;
+                self.open_project_file_tab(relative, focus, window, cx);
             }
             ResolvedLink::RepoDir(relative) => {
                 self.dispatch(Action::ShowPanel(Panel::ProjectFiles), cx);
@@ -917,7 +1015,11 @@ impl DesktopView {
         {
             self.focus.focus(window, cx);
         }
-        self.file_viewer_ui.pending_focus_path = None;
+        self.file_viewer_ui.pending_focus_path = (self.markdown_view_mode
+            == MarkdownViewMode::Preview
+            && markdown::is_markdown_path(&path)
+            && self.focus.is_focused(window))
+        .then(|| path.clone());
         self.file_viewer_ui.selected_tree_path = Some(path.clone());
         self.file_viewer_ui.goto_bar_open = false;
         self.file_viewer_ui.find_bar_open = false;
@@ -967,7 +1069,13 @@ impl DesktopView {
         }
         if focus_editor && let Some(editor) = self.file_viewer_ui.editors.get(&path).cloned() {
             self.file_viewer_ui.pending_focus_path = None;
-            editor.focus_handle(cx).focus(window, cx);
+            if self.markdown_view_mode == MarkdownViewMode::Preview
+                && markdown::is_markdown_path(&path)
+            {
+                self.focus_markdown_preview(window, cx);
+            } else {
+                editor.focus_handle(cx).focus(window, cx);
+            }
         }
     }
 

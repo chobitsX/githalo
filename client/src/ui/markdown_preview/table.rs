@@ -263,13 +263,8 @@ pub(super) fn render(
                     if range.is_empty() {
                         return cell;
                     }
-                    let key = (index - item.rows.start) * markdown::MAX_TABLE_COLS + col;
-                    cell.child(render_rich_slice(
-                        ("md-cell", key),
-                        text,
-                        range,
-                        rctx.weak.clone(),
-                    ))
+                    let part = index * alignments.len() + col;
+                    cell.child(render_rich_slice(block, part, text, range, rctx))
                 }))
         }));
     div()
