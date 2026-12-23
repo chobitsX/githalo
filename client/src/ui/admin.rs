@@ -3637,13 +3637,20 @@ impl DesktopView {
                                 info.version_line.clone()
                             }),
                     )
-                    .child(
-                        div()
+                    .child({
+                        let path = SharedString::from(
+                            githalo::platform::display_path(&info.executable)
+                                .to_string_lossy()
+                                .into_owned(),
+                        );
+                        elide(path.clone())
+                            .id("detected-git-path")
+                            .text_ellipsis_middle()
+                            .tooltip(shared_tooltip(path))
                             .font_family(mono_font())
                             .text_size(px(10.5))
                             .text_color(rgb(theme().muted))
-                            .child(info.executable.to_string_lossy().into_owned()),
-                    ),
+                    }),
                 Err(err) => div()
                     .px(px(10.))
                     .py(px(8.))

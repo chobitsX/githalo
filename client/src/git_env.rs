@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::{OnceLock, RwLock};
 
 use crate::i18n::AppPreferences;
@@ -371,8 +371,7 @@ pub fn probe_git_executable_for_repo(
         .stdin(Stdio::null())
         .arg("--version");
 
-    let output = cmd
-        .git_output()
+    let (output, detected) = probe_output(&mut cmd, is_system_default)
         .map_err(|err| tr_format!(GitPathFailedExecuteGit, err))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -397,14 +396,8 @@ pub fn probe_git_executable_for_repo(
         ));
     }
 
-    let executable = if is_system_default {
-        locate_system_git().unwrap_or(program)
-    } else {
-        program
-    };
-
     Ok(GitProbeResult {
-        executable,
+        executable: detected.unwrap_or(program),
         version_line,
         is_system_default,
     })
@@ -725,9 +718,61 @@ fn apply_git_path(cmd: &mut Command, prepend_dir: Option<&Path>) {
     }
 }
 
+// Called only by the background version probe, never by normal Git commands.
+fn probe_output(cmd: &mut Command, system: bool) -> std::io::Result<(Output, Option<PathBuf>)> {
+    if !system {
+        return cmd.git_output().map(|output| (output, None));
+    }
+
+    #[cfg(windows)]
+    {
+        // "where" writes bytes in a console code page and can find a different
+        // executable. Read the Unicode name of the process we actually started.
+        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .git_spawn()?;
+        let executable = process_image_path(&child);
+        child.wait_with_output().map(|output| (output, executable))
+    }
+
+    #[cfg(not(windows))]
+    {
+        let output = cmd.git_output()?;
+        let executable = output.status.success().then(locate_system_git).flatten();
+        Ok((output, executable))
+    }
+}
+
+#[cfg(windows)]
+fn process_image_path(child: &std::process::Child) -> Option<PathBuf> {
+    use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+    use windows_sys::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+
+    // Allow long paths. A failed lookup must not invalidate a successful probe.
+    let mut buffer = vec![0u16; 32_768];
+    let mut len = buffer.len() as u32;
+    // SAFETY: the borrowed child owns the handle throughout the call. The
+    // writable buffer holds len UTF-16 units, and success excludes the nul.
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            child.as_raw_handle(),
+            PROCESS_NAME_WIN32,
+            buffer.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(
+        buffer.get(..len as usize)?,
+    )))
+}
+
+#[cfg(not(windows))]
 fn locate_system_git() -> Option<PathBuf> {
-    let locator = if cfg!(windows) { "where" } else { "which" };
-    let mut cmd = crate::platform::background_command(locator);
+    let mut cmd = crate::platform::background_command("which");
     apply_git_path(&mut cmd, None);
     let output = cmd.arg("git").stdin(Stdio::null()).git_output().ok()?;
     if !output.status.success() {
@@ -837,6 +882,27 @@ mod tests {
 
         // 名前缀相似的兄弟目录 `suite2` 绝不能误命中 `suite`。
         assert!(find_matching_override(&entries, &normalize_match_key(&sibling_repo)).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn system_probe_reads_the_launched_executable_path_as_unicode() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("开发 工具-🚀").join("git.exe");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // Use the test harness as a standalone executable, without changing
+        // PATH for other tests or relying on a particular Git installation.
+        fs::copy(std::env::current_exe().unwrap(), &path).unwrap();
+        let mut cmd = crate::platform::background_command(&path);
+        cmd.arg("--list").stdin(Stdio::null());
+        let (output, detected) = probe_output(&mut cmd, true).unwrap();
+        assert!(output.status.success());
+        let detected = detected.unwrap();
+        assert_eq!(
+            detected.canonicalize().unwrap(),
+            path.canonicalize().unwrap()
+        );
+        assert!(detected.to_string_lossy().contains("开发 工具-🚀"));
     }
 
     #[test]
