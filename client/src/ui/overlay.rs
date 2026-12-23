@@ -1636,6 +1636,7 @@ impl DesktopView {
                             v.cross_from_group(group, w, cx);
                         },
                     ));
+                    self.append_group_status_menu(group, &mut items, cx);
                 }
                 if let Some(id) = group {
                     items.push(menu_item(

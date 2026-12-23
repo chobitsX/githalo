@@ -9,7 +9,7 @@ use githalo::branch_ops::RemoteOperation;
 use githalo::i18n::is_zh;
 use githalo::tr;
 use githalo::tr_format;
-use group_status::{BadgeKind, Detail, GroupSummary, Inspection};
+use group_status::{Detail, GroupSummary, Inspection, StatusKind, repo_has_blocking_issue};
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -117,7 +117,6 @@ enum SidebarRow {
         visible_member_count: usize,
         total_member_count: usize,
         filtering: bool,
-        summary: GroupSummary,
         expanded: bool,
         has_members: bool,
     },
@@ -180,6 +179,8 @@ struct ProjectTreeCache {
 pub(super) struct SidebarBoardCache {
     key: Option<SidebarCacheKey>,
     rows: Vec<SidebarRow>,
+    // Header and menu share the same filtered targets without growing every list row.
+    summaries: std::collections::HashMap<Option<GroupId>, GroupSummary>,
     inspection: Option<Inspection>,
     pub(super) total_repos: usize,
     pub(super) top_level_repos: usize,
@@ -299,14 +300,6 @@ fn repo_is_dirty(repo: &RepoRow) -> bool {
 /// 仓库是否存在需要用户关注的活跃状态（待推送/待拉取，或有未提交本地改动）。
 fn repo_is_actionable(repo: &RepoRow) -> bool {
     repo_is_diverged(repo) || repo_is_dirty(repo)
-}
-
-fn repo_has_blocking_issue(repo: &RepoRow) -> bool {
-    repo.issue.is_some()
-        && !matches!(
-            repo.comparison_issue(),
-            Some(ComparisonIssue::NoUpstream | ComparisonIssue::Detached | ComparisonIssue::Unborn)
-        )
 }
 
 fn repo_matches_tokens(repo: &RepoRow, tokens: &[String]) -> bool {
@@ -542,6 +535,23 @@ fn tab_badge(
 }
 
 impl DesktopView {
+    // A fast pointer move can enter the next row before leaving the old one.
+    // Only the row that supplied the current status may clear it.
+    fn hover_sidebar_row(
+        &self,
+        key: (&'static str, usize),
+        hint: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.hovered_hint_bar.update(cx, |bar, cx| {
+            if hint.is_some() || bar.sidebar_row == Some(key) {
+                bar.project_row = None;
+                bar.set_hint(hint, cx);
+                bar.sidebar_row = bar.hint.as_ref().map(|_| key);
+            }
+        });
+    }
+
     pub(super) fn sync_sidebar_board_cache(&mut self, cx: &Context<Self>) {
         let raw_query = self.repo_filter.read(cx).text().to_owned();
         let mut next_key = SidebarCacheKey {
@@ -666,7 +676,7 @@ impl DesktopView {
         });
 
         let mut rows = Vec::with_capacity(self.workspace.groups.len() * 4 + 16);
-        let mut visible_group_count = 0usize;
+        self.sidebar_board_cache.summaries.clear();
 
         for (group_index, group) in groups {
             if group.id.is_none() && group.members.is_empty() {
@@ -699,7 +709,6 @@ impl DesktopView {
             if filtering && visible_members.is_empty() {
                 continue;
             }
-            visible_group_count += 1;
 
             // Count each matching worktree once, including collapsed children.
             let mut summary = GroupSummary::default();
@@ -743,13 +752,13 @@ impl DesktopView {
                 .filter(|request| request.group == group.id)
                 .and_then(|request| summary.detail(request));
             let expanded = filtering || group.expanded || inspection.is_some();
+            self.sidebar_board_cache.summaries.insert(group.id, summary);
             rows.push(SidebarRow::GroupHeader {
                 group_id: group.id,
                 group_index,
                 visible_member_count: counted.len(),
                 total_member_count,
                 filtering,
-                summary,
                 expanded,
                 has_members: !group.members.is_empty(),
             });
@@ -930,7 +939,7 @@ impl DesktopView {
         }
 
         if next_key.filter_mode == RepoFilterMode::Dirty
-            && visible_group_count > 0
+            && !self.sidebar_board_cache.summaries.is_empty()
             && next_key.background_dirty_scanning
         {
             rows.push(SidebarRow::BackgroundDirtyScanning);
@@ -950,9 +959,11 @@ impl DesktopView {
                 return false;
             }
             let viewport = self.sidebar_list_state.viewport_bounds();
-            let message_height = px(64. * self.ui_scale as f32 / 100.);
+            let message_height = px(next_key.inspection.map_or(0., |i| i.extra_height() + 10.)
+                * self.ui_scale as f32
+                / 100.);
             let same_repo = matches!((old_rows.get(ix), next_key.inspection),
-                (Some(SidebarRow::Repo { id, group, nested_parent:None, .. }), Some(s))
+                (Some(SidebarRow::Repo { id, group, .. }), Some(s))
                     if *id == s.target && *group == s.group);
             !same_repo
                 || !self
@@ -1047,7 +1058,7 @@ impl DesktopView {
         self.sidebar_board_cache.unscanned_dirty_repos = unscanned_dirty_repos;
         self.sidebar_board_cache.matched_repo_count = matched_repo_count;
         self.sidebar_board_cache.filtered_empty =
-            filtering && visible_group_count == 0 && total_repos > 0;
+            filtering && self.sidebar_board_cache.summaries.is_empty() && total_repos > 0;
         self.sidebar_board_cache.has_query = has_query;
     }
 
@@ -2041,7 +2052,8 @@ impl DesktopView {
             .children(filter_bar)
             .child(board)
             .when(drawer_shown && !short_search, |col| {
-                let detail_space = if inspecting { px(54. * scale) } else { px(0.) };
+                let detail_space =
+                    px(cache.inspection.map_or(0., Inspection::extra_height) * scale);
                 col.child(self.sidebar_branches_drawer(viewport_height - detail_space, cx))
             })
             .children(
@@ -2068,11 +2080,13 @@ impl DesktopView {
                 visible_member_count,
                 total_member_count,
                 filtering,
-                ref summary,
                 expanded,
                 has_members,
             } => {
                 let Some(group) = self.workspace.groups.get(group_index) else {
+                    return div().into_any_element();
+                };
+                let Some(summary) = self.sidebar_board_cache.summaries.get(&group_id) else {
                     return div().into_any_element();
                 };
                 self.render_group_header_row(
@@ -2244,8 +2258,8 @@ impl DesktopView {
         } else {
             group.name.clone()
         };
-        let changed = badges.count(BadgeKind::Sync);
-        let uncertain = badges.count(BadgeKind::Issue);
+        let changed = badges.count(StatusKind::Sync);
+        let uncertain = badges.count(StatusKind::Issue);
         let mut summary = if filtering {
             tr_format!(
                 SidebarMatchedReposDiverged,
@@ -2256,10 +2270,7 @@ impl DesktopView {
         } else {
             tr_format!(SidebarReposDiverged, visible_member_count, changed)
         };
-        if uncertain > 0 {
-            summary.push_str(" · ");
-            summary.push_str(&badges.label(BadgeKind::Issue));
-        }
+        badges.append_status_summary(&mut summary);
         let temporarily_open = expanded && !filtering && !group.expanded;
         let disclosure = if expanded {
             Icon::ChevronDown
@@ -2274,9 +2285,9 @@ impl DesktopView {
         let width = self.sidebar_width_for(window.viewport_size().width);
         let both = changed > 0 && uncertain > 0;
         let tight = width < window.rem_size() * if both { 19. } else { 17. };
-        let compact_issue = both && width < window.rem_size() * if is_zh() { 15.5 } else { 18.5 };
+        let compact_issue = both && width < window.rem_size() * if is_zh() { 18.5 } else { 22. };
         let summary = if id.is_some() {
-            format!("{summary}\n{}", tr!(SIDEBAR_DRAG_GROUP))
+            format!("{summary} · {}", tr!(SIDEBAR_DRAG_GROUP))
         } else {
             summary
         };
@@ -2317,11 +2328,11 @@ impl DesktopView {
                     }))
                     .child(count_text),
             )
-            .children(self.status_badge(id, badges, BadgeKind::Sync, tight, entity, window))
+            .children(self.status_badge(id, badges, StatusKind::Sync, tight, entity, window))
             .children(self.status_badge(
                 id,
                 badges,
-                BadgeKind::Issue,
+                StatusKind::Issue,
                 compact_issue,
                 entity,
                 window,
@@ -2331,7 +2342,15 @@ impl DesktopView {
             .role(Role::Button)
             .aria_label(group_title.clone())
             .aria_description(summary.clone())
-            .tooltip(tooltip(summary))
+            .on_hover(
+                window.listener_for(entity, move |view, hovered: &bool, _, cx| {
+                    view.hover_sidebar_row(
+                        ("toggle-group", group_key),
+                        hovered.then(|| summary.clone()),
+                        cx,
+                    );
+                }),
+            )
             .aria_expanded(expanded)
             .tab_index(0)
             .flex()
@@ -2990,10 +3009,8 @@ impl DesktopView {
             None
         } else if repo.loading && !repo.has_status() {
             Some(tr!(SIDEBAR_LOADING_STATUS_ACTION).to_owned())
-        } else if repo.summary_failed && repo.issue.is_none() {
-            Some(tr!(SYNC_COUNTS_UNAVAILABLE).to_owned())
         } else {
-            repo.issue.clone()
+            group_status::warning_label(repo)
         };
         let is_transient_status = repo.fetching || (repo.loading && !repo.has_status());
         let count_is_historical = repo.branch_counts_stale();
@@ -3288,7 +3305,10 @@ impl DesktopView {
             })
             .role(Role::TreeItem)
             .aria_label(repo.name.clone())
-            .aria_description(format!("{} · {branch_label}", repo.name))
+            .aria_description(match &repo.issue {
+                Some(issue) => format!("{} · {branch_label} · {issue}", repo.name),
+                None => format!("{} · {branch_label}", repo.name),
+            })
             .aria_selected(selected)
             .tab_index(0)
             .relative()
@@ -3372,7 +3392,7 @@ impl DesktopView {
                             })
                         })
                         .flatten();
-                    view.set_hovered_hint(hint, cx);
+                    view.hover_sidebar_row(("repository", row_key), hint, cx);
                 }),
             )
             .on_drag(
@@ -3733,10 +3753,7 @@ impl DesktopView {
         } else {
             None
         };
-        let visible_status_label = status_label.filter(|_| {
-            filter_reason.is_none() || is_transient_status || repo_has_blocking_issue(repo)
-        });
-        let show_counts = filter_reason.is_none() && visible_status_label.is_none();
+        let show_counts = filter_reason.is_none() && status_label.is_none();
         let second =
             div()
                 .flex()
@@ -3786,7 +3803,7 @@ impl DesktopView {
                             .into_any_element()
                     }
                 }))
-                .children(visible_status_label.map(|status| {
+                .children(status_label.map(|status| {
                     div()
                         .flex_shrink_0()
                         .flex()
@@ -4406,7 +4423,8 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
             },
         ) => {
             ia == ib
-                && da.is_some() == db.is_some()
+                && da.map(|d| d.inspection.extra_height())
+                    == db.map(|d| d.inspection.extra_height())
                 && ga == gb
                 && pa == pb
                 && sidebar_repo_uses_two_lines(*pa, *ta, *fa, *ma, *msa, *fca)

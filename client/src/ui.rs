@@ -146,6 +146,7 @@ actions!(
 /// 独立状态栏悬停提示实体：鼠标滑过侧栏或工具按钮时仅局部重绘此提示条，不触发主窗口全量重绘。
 struct HoveredHintBar {
     project_row: Option<(usize, PathBuf)>,
+    sidebar_row: Option<(&'static str, usize)>,
     hint: Option<String>,
     fallback: Option<String>,
 }
@@ -154,12 +155,14 @@ impl HoveredHintBar {
     fn new() -> Self {
         Self {
             project_row: None,
+            sidebar_row: None,
             hint: None,
             fallback: None,
         }
     }
 
     fn set_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
+        self.sidebar_row = None;
         if self.hint != hint {
             self.hint = hint;
             cx.notify();
@@ -194,6 +197,7 @@ impl HoveredHintBar {
         if self.fallback != fallback {
             // The old row may have been unmounted without a mouse-leave event.
             self.project_row = None;
+            self.sidebar_row = None;
             self.hint = None;
             self.fallback = fallback;
             cx.notify();

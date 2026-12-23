@@ -1,21 +1,76 @@
 //! Group badges and a transient explanation attached to the affected worktree.
 //! The active repository and the saved group expansion state are independent.
 use super::*;
+use crate::ui::overlay::{menu_item, menu_rule};
 use githalo::tr;
 use githalo::tr_format;
 use githalo::workspace::ComparisonIssue;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum BadgeKind {
+pub(super) enum StatusKind {
     Sync,
     Issue,
+    Info(BranchInfo),
+}
+
+// These states describe the checkout. They do not imply a failed operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BranchInfo {
+    NoUpstream,
+    Detached,
+    Unborn,
+}
+
+impl BranchInfo {
+    const ALL: [Self; 3] = [Self::NoUpstream, Self::Detached, Self::Unborn];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::NoUpstream => tr!(GROUP_STATUS_NO_UPSTREAM),
+            Self::Detached => tr!(GROUP_STATUS_DETACHED),
+            Self::Unborn => tr!(GROUP_STATUS_EMPTY),
+        }
+    }
+
+    fn menu_label(self, count: usize) -> String {
+        match self {
+            Self::NoUpstream => tr_format!(GroupStatusFindNoUpstream, count),
+            Self::Detached => tr_format!(GroupStatusFindDetached, count),
+            Self::Unborn => tr_format!(GroupStatusFindEmpty, count),
+        }
+    }
+}
+
+// A branch-count read can fail independently of the current checkout.
+// Keep that failure visible even if HEAD is detached or has no upstream.
+fn comparison(repo: &RepoRow) -> Result<Option<BranchInfo>, ComparisonIssue> {
+    let info = match repo.comparison_issue() {
+        Some(ComparisonIssue::NoUpstream) => Some(BranchInfo::NoUpstream),
+        Some(ComparisonIssue::Detached) => Some(BranchInfo::Detached),
+        Some(ComparisonIssue::Unborn) => Some(BranchInfo::Unborn),
+        Some(issue) => return Err(issue),
+        None => None,
+    };
+    if repo.summary_failed {
+        return Err(ComparisonIssue::ReadFailed);
+    }
+    Ok(info)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct Inspection {
     pub group: Option<GroupId>,
-    pub kind: BadgeKind,
+    pub kind: StatusKind,
     pub target: WorktreeId,
+}
+
+impl Inspection {
+    pub(super) fn extra_height(self) -> f32 {
+        match self.kind {
+            StatusKind::Info(_) => 28.,
+            StatusKind::Issue | StatusKind::Sync => 54.,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -32,32 +87,38 @@ pub(super) struct GroupSummary {
     sync: Vec<WorktreeId>,
     issues: Vec<WorktreeId>,
     common_issue: Option<ComparisonIssue>,
+    info: [Vec<WorktreeId>; BranchInfo::ALL.len()],
 }
 
 impl GroupSummary {
     pub fn add(&mut self, repo: &RepoRow) {
-        let issue = repo.comparison_issue();
-        if issue.is_some() {
-            if self.issues.is_empty() {
-                self.common_issue = issue;
-            } else if self.common_issue != issue {
-                self.common_issue = None;
+        match comparison(repo) {
+            Err(issue) => {
+                if self.issues.is_empty() {
+                    self.common_issue = Some(issue);
+                } else if self.common_issue != Some(issue) {
+                    self.common_issue = None;
+                }
+                self.issues.push(repo.target.id);
             }
-            self.issues.push(repo.target.id);
+            Ok(Some(info)) => self.info[info as usize].push(repo.target.id),
+            Ok(None) => {}
         }
+        // Another tracked branch can still have incoming or outgoing commits.
         if repo_is_live_diverged(repo) {
             self.sync.push(repo.target.id);
         }
     }
 
-    fn targets(&self, kind: BadgeKind) -> &[WorktreeId] {
+    fn targets(&self, kind: StatusKind) -> &[WorktreeId] {
         match kind {
-            BadgeKind::Issue => &self.issues,
-            BadgeKind::Sync => &self.sync,
+            StatusKind::Issue => &self.issues,
+            StatusKind::Sync => &self.sync,
+            StatusKind::Info(info) => &self.info[info as usize],
         }
     }
 
-    pub fn count(&self, kind: BadgeKind) -> usize {
+    pub fn count(&self, kind: StatusKind) -> usize {
         self.targets(kind).len()
     }
 
@@ -74,13 +135,42 @@ impl GroupSummary {
         })
     }
 
-    pub fn label(&self, kind: BadgeKind) -> String {
+    pub fn label(&self, kind: StatusKind) -> String {
         let count = self.count(kind);
         let label = match kind {
-            BadgeKind::Sync => tr!(GROUP_STATUS_SYNC),
-            BadgeKind::Issue => issue_label(self.common_issue),
+            StatusKind::Sync => tr!(GROUP_STATUS_SYNC),
+            StatusKind::Issue => issue_label(self.common_issue),
+            StatusKind::Info(info) => return format!("{} {count}", info.label()),
         };
         format!("{count} {label}")
+    }
+
+    pub(super) fn append_status_summary(&self, summary: &mut String) {
+        if !self.issues.is_empty() {
+            summary.push_str(" · ");
+            summary.push_str(&self.label(StatusKind::Issue));
+        }
+        for info in BranchInfo::ALL {
+            let kind = StatusKind::Info(info);
+            if self.count(kind) > 0 {
+                summary.push_str(" · ");
+                summary.push_str(&self.label(kind));
+            }
+        }
+    }
+}
+
+pub(super) fn repo_has_blocking_issue(repo: &RepoRow) -> bool {
+    comparison(repo).is_err()
+}
+
+pub(super) fn warning_label(repo: &RepoRow) -> Option<String> {
+    match comparison(repo) {
+        Err(ComparisonIssue::ReadFailed) if repo.summary_failed => {
+            Some(tr!(SYNC_COUNTS_UNAVAILABLE).into())
+        }
+        Err(_) => repo.issue.clone(),
+        Ok(_) => None,
     }
 }
 
@@ -98,8 +188,8 @@ fn issue_label(issue: Option<ComparisonIssue>) -> &'static str {
     }
 }
 
-fn explanation(repo: &RepoRow, kind: BadgeKind) -> String {
-    if kind == BadgeKind::Sync
+fn explanation(repo: &RepoRow, kind: StatusKind) -> String {
+    if kind == StatusKind::Sync
         && let Some(counts) = repo.repository_counts()
     {
         return tr_format!(
@@ -107,6 +197,12 @@ fn explanation(repo: &RepoRow, kind: BadgeKind) -> String {
             behind = counts.behind,
             ahead = counts.ahead
         );
+    }
+    if kind == StatusKind::Issue
+        && matches!(comparison(repo), Err(ComparisonIssue::ReadFailed))
+        && repo.summary_failed
+    {
+        return tr!(SYNC_COUNTS_UNAVAILABLE).into();
     }
     match repo.comparison_issue() {
         Some(ComparisonIssue::NoUpstream) => {
@@ -151,6 +247,46 @@ fn explanation(repo: &RepoRow, kind: BadgeKind) -> String {
 }
 
 impl DesktopView {
+    pub(in crate::ui) fn append_group_status_menu(
+        &self,
+        group: Option<GroupId>,
+        items: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(summary) = self.sidebar_board_cache.summaries.get(&group) else {
+            return;
+        };
+        let start = items.len();
+        for info in BranchInfo::ALL {
+            let kind = StatusKind::Info(info);
+            let targets = summary.targets(kind);
+            let Some(&target) = targets.first() else {
+                continue;
+            };
+            if items.len() == start {
+                items.push(menu_rule());
+            }
+            items.push(menu_item(
+                ("group-branch-info", info as usize),
+                info.menu_label(targets.len()),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.inspect_group(
+                        Inspection {
+                            group,
+                            kind,
+                            target,
+                        },
+                        window,
+                        cx,
+                    );
+                },
+            ));
+        }
+    }
+
     pub(crate) fn dismiss_group_inspection(&mut self, cx: &mut Context<Self>) -> bool {
         if self.sidebar_board_cache.inspection.take().is_none() {
             return false;
@@ -171,7 +307,7 @@ impl DesktopView {
         &self,
         group: Option<GroupId>,
         summary: &GroupSummary,
-        kind: BadgeKind,
+        kind: StatusKind,
         tight: bool,
         entity: &gpui::Entity<Self>,
         window: &mut Window,
@@ -183,8 +319,9 @@ impl DesktopView {
             .is_some_and(|current| current.group == group && current.kind == kind);
         let t = theme();
         let (id, fg, bg, border, glyph) = match kind {
-            BadgeKind::Sync => ("group-sync", t.brand_text, t.brand_bg, t.brand_border, "↕"),
-            BadgeKind::Issue => ("group-issues", t.warning, t.warn_bg, t.warn_border, "!"),
+            StatusKind::Sync => ("group-sync", t.brand_text, t.brand_bg, t.brand_border, "↕"),
+            StatusKind::Issue => ("group-issues", t.warning, t.warn_bg, t.warn_border, "!"),
+            StatusKind::Info(_) => return None,
         };
         let label = summary.label(kind);
         let count = summary.count(kind);
@@ -263,14 +400,18 @@ impl DesktopView {
             kind,
             target,
         } = detail.inspection;
-        let (bg, border, fg) = if kind == BadgeKind::Issue {
-            (theme().warn_bg, theme().warn_border, theme().warning)
-        } else {
-            (theme().brand_bg, theme().brand_border, theme().brand_text)
+        let t = theme();
+        let (bg, border, fg) = match kind {
+            StatusKind::Issue => (t.warn_bg, t.warn_border, t.warning),
+            StatusKind::Sync => (t.brand_bg, t.brand_border, t.brand_text),
+            StatusKind::Info(_) => (t.card, t.border_strong, t.link),
         };
         let message = explanation(repo, kind);
         let key = scoped_repo_element_key(group, target, false);
         let mut controls = div().flex().items_center().gap(px(3.)).min_w_0();
+        if let StatusKind::Info(info) = kind {
+            controls = controls.child(elide(info.label()).text_color(rgb(t.muted)).mr(px(5.)));
+        }
         if self.active_worktree() != Some(&repo.target) {
             let label = tr!(GROUP_STATUS_OPEN_REPO);
             controls = controls.child(
@@ -378,12 +519,6 @@ impl DesktopView {
                 view.dismiss_group_inspection(cx);
             })),
         );
-        let tip = repo
-            .issue
-            .as_ref()
-            .filter(|_| repo_has_blocking_issue(repo))
-            .cloned()
-            .unwrap_or_else(|| message.clone());
         div()
             .w_full()
             .min_w_0()
@@ -397,7 +532,6 @@ impl DesktopView {
                     .id(("group-status-explanation", key))
                     .role(Role::Status)
                     .aria_label(format!("{} · {message}", repo.name))
-                    .tooltip(tooltip(tip))
                     .pt(px(2.))
                     .pl(px(12.))
                     .pr(px(6.))
@@ -405,7 +539,23 @@ impl DesktopView {
                     .text_size(rems(0.7))
                     .line_height(rems(1.04))
                     .text_color(rgb(theme().text))
-                    .child(div().line_clamp(2).text_ellipsis().child(message))
+                    .map(|r| match kind {
+                        StatusKind::Info(_) => r.on_hover(window.listener_for(
+                            entity,
+                            move |view, hovered: &bool, _, cx| {
+                                view.hover_sidebar_row(
+                                    ("group-status-explanation", key),
+                                    hovered.then(|| message.clone()),
+                                    cx,
+                                );
+                            },
+                        )),
+                        _ => r
+                            .tooltip(tooltip(
+                                warning_label(repo).unwrap_or_else(|| message.clone()),
+                            ))
+                            .child(div().line_clamp(2).text_ellipsis().child(message)),
+                    })
                     .child(controls),
             )
             .into_any_element()
@@ -415,7 +565,9 @@ impl DesktopView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use githalo::worktree::{SyncCounts, WorktreeTarget};
+    use githalo::worktree::{
+        SyncCounts, SyncStatus, UpstreamConfig, UpstreamStatus, WorktreeTarget,
+    };
 
     fn row(id: i64) -> RepoRow {
         RepoRow::test_stub(WorktreeTarget {
@@ -425,28 +577,153 @@ mod tests {
         })
     }
 
+    fn detached(id: i64) -> RepoRow {
+        RepoRow::test_with_status(
+            row(id).target,
+            SyncStatus::DetachedHead {
+                head_oid: "ab".repeat(20),
+            },
+        )
+    }
+
+    #[test]
+    fn routine_checkouts_are_browsable_without_group_or_row_warnings() {
+        let mut summary = GroupSummary::default();
+        for id in 1..=47 {
+            let repo = detached(id);
+            assert_eq!(warning_label(&repo), None);
+            assert!(repo_hover_summary(&repo, false).contains(tr!(COMMON_DETACHED_HEAD)));
+            summary.add(&repo);
+        }
+        let mut local = RepoRow::test_with_status(
+            row(48).target,
+            SyncStatus::Branch {
+                branch_ref: "refs/heads/topic".into(),
+                head_oid: "ab".repeat(20),
+                upstream: UpstreamStatus::NotConfigured,
+            },
+        );
+        // Other branches of this worktree can still need a pull or push.
+        local.counts = Some(SyncCounts::from_left_right(1, 0));
+        assert_eq!(warning_label(&local), None);
+        summary.add(&local);
+        assert_eq!(summary.count(StatusKind::Issue), 0);
+        assert_eq!(summary.targets(StatusKind::Sync), &[local.target.id]);
+        let request = Inspection {
+            group: None,
+            kind: StatusKind::Info(BranchInfo::NoUpstream),
+            target: local.target.id,
+        };
+        assert_eq!(summary.detail(request).unwrap().count, 1);
+        let pos = summary
+            .detail(Inspection {
+                kind: StatusKind::Info(BranchInfo::Detached),
+                target: WorktreeId::new(1).unwrap(),
+                ..request
+            })
+            .unwrap();
+        assert_eq!((pos.count, pos.previous.get(), pos.next.get()), (47, 47, 2));
+        let mut hint = String::new();
+        summary.append_status_summary(&mut hint);
+        assert!(hint.contains(tr!(GROUP_STATUS_DETACHED)));
+        assert!(hint.contains(tr!(GROUP_STATUS_NO_UPSTREAM)));
+        assert!(!hint.contains(tr!(GROUP_STATUS_UNAVAILABLE_GROUP_STATUS)));
+        let empty = RepoRow::test_with_status(
+            row(49).target,
+            SyncStatus::UnbornBranch {
+                branch_ref: "refs/heads/trunk".into(),
+                upstream: None,
+            },
+        );
+        assert_eq!(warning_label(&empty), None);
+        summary.add(&empty);
+        assert_eq!(summary.count(StatusKind::Info(BranchInfo::Unborn)), 1);
+        assert_eq!(summary.count(StatusKind::Issue), 0);
+    }
+
+    #[test]
+    fn failures_still_surface_and_never_page_through_normal_checkouts() {
+        let mut summary = GroupSummary::default();
+        summary.add(&detached(1));
+        let config = UpstreamConfig {
+            remote: "origin".into(),
+            merge_ref: "refs/heads/topic".into(),
+        };
+        for (id, upstream) in [
+            (
+                2,
+                UpstreamStatus::Unavailable {
+                    config: config.clone(),
+                    tracking_ref: None,
+                },
+            ),
+            (
+                3,
+                UpstreamStatus::Deleted {
+                    config,
+                    tracking_ref: None,
+                },
+            ),
+        ] {
+            let repo = RepoRow::test_with_status(
+                row(id).target,
+                SyncStatus::Branch {
+                    branch_ref: "refs/heads/topic".into(),
+                    head_oid: "ab".repeat(20),
+                    upstream,
+                },
+            );
+            assert!(warning_label(&repo).is_some());
+            summary.add(&repo);
+            if id == 2 {
+                assert_eq!(summary.common_issue, Some(ComparisonIssue::MissingUpstream));
+            }
+        }
+        let mut failed = detached(4);
+        failed.summary_failed = true;
+        assert_eq!(
+            warning_label(&failed).as_deref(),
+            Some(tr!(SYNC_COUNTS_UNAVAILABLE))
+        );
+        summary.add(&failed);
+        assert_eq!(summary.common_issue, None);
+        assert_eq!(summary.count(StatusKind::Info(BranchInfo::Detached)), 1);
+        assert_eq!(summary.count(StatusKind::Issue), 3);
+        let request = Inspection {
+            group: None,
+            kind: StatusKind::Issue,
+            target: failed.target.id,
+        };
+        assert_eq!(summary.detail(request).unwrap().next.get(), 2);
+        failed.summary_failed = false;
+        let mut refreshed = GroupSummary::default();
+        refreshed.add(&failed);
+        assert!(refreshed.detail(request).is_none());
+        assert!(!repo_has_blocking_issue(&failed));
+    }
+
     #[test]
     fn cached_counts_and_loading_do_not_create_live_sync_targets() {
         let mut summary = GroupSummary::default();
         let mut pending = row(1);
         pending.loading = true;
         summary.add(&pending);
-        assert_eq!(summary.count(BadgeKind::Issue), 0);
+        assert_eq!(summary.count(StatusKind::Issue), 0);
         let mut failed = row(2);
         failed.historical = true;
         failed.counts = Some(SyncCounts::from_left_right(3, 1));
         summary.add(&failed);
         assert_eq!(summary.common_issue, Some(ComparisonIssue::FetchFailed));
-        assert_eq!(summary.count(BadgeKind::Sync), 0);
+        assert_eq!(summary.count(StatusKind::Sync), 0);
         let mut unreadable = row(3);
         unreadable.issue = Some("invalid HEAD".into());
         summary.add(&unreadable);
         assert_eq!(summary.common_issue, None);
-        assert_eq!(summary.count(BadgeKind::Issue), 2);
+        assert_eq!(summary.count(StatusKind::Issue), 2);
         let mut current = row(4);
         current.counts = Some(SyncCounts::from_left_right(0, 0));
         summary.add(&current);
-        assert_eq!(summary.count(BadgeKind::Sync), 0);
+        assert_eq!(summary.count(StatusKind::Sync), 0);
     }
 
     #[test]
@@ -459,7 +736,7 @@ mod tests {
         }
         let first = Inspection {
             group: None,
-            kind: BadgeKind::Sync,
+            kind: StatusKind::Sync,
             target: WorktreeId::new(4).unwrap(),
         };
         let detail = summary.detail(first).unwrap();
@@ -470,7 +747,7 @@ mod tests {
         assert!(
             summary
                 .detail(Inspection {
-                    kind: BadgeKind::Issue,
+                    kind: StatusKind::Issue,
                     ..first
                 })
                 .is_none()
