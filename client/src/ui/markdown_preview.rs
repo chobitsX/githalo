@@ -7,6 +7,7 @@ use githalo::tr;
 use githalo::tr_format;
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +26,9 @@ use gpui::{
 use super::components::*;
 use super::history::mono_font;
 
+mod table;
+use table::PreviewRows;
+
 pub(super) enum MarkdownPreviewEvent {
     OpenLink { raw_url: String },
     HoverLink { hint: Option<String> },
@@ -37,6 +41,8 @@ pub(super) struct MarkdownPreview {
     editor: WeakEntity<super::code_editor::CodeEditor>,
     version: u64,
     doc: Arc<MarkdownDocument>,
+    layout: Arc<PreviewRows>,
+    table_scrolls: table::Scrolls,
     has_loaded_once: bool,
     parsing: bool,
     generation: u64,
@@ -76,6 +82,8 @@ impl MarkdownPreview {
             version: editor.read(cx).text_version(),
             editor: editor.downgrade(),
             doc: Arc::new(MarkdownDocument::default()),
+            layout: Arc::default(),
+            table_scrolls: Default::default(),
             has_loaded_once: false,
             parsing: true,
             generation: 0,
@@ -131,7 +139,7 @@ impl MarkdownPreview {
         let target = block_index.min(len - 1);
         self.active_toc_block = Some(target);
         self.list_state.scroll_to(ListOffset {
-            item_ix: target,
+            item_ix: self.layout.first(target),
             offset_in_item: px(0.),
         });
         cx.notify();
@@ -181,7 +189,7 @@ impl MarkdownPreview {
             let Some((text, original_len)) = payload else {
                 return;
             };
-            let parsed = executor
+            let (parsed, layout) = executor
                 .spawn(async move {
                     let mut doc = markdown::parse_markdown(&text, light);
                     if let Some(MarkdownBlock::TruncatedNotice { original_bytes }) =
@@ -189,17 +197,23 @@ impl MarkdownPreview {
                     {
                         *original_bytes = original_len;
                     }
-                    doc
+                    let layout = PreviewRows::new(&doc);
+                    (doc, layout)
                 })
                 .await;
             let _ = entity.update(cx, |this, cx| {
                 if this.generation != expected_gen {
                     return;
                 }
-                let prev_top = this.list_state.logical_scroll_top();
+                let prev_top = layout.restore(&this.layout, this.list_state.logical_scroll_top());
                 let was_loaded = this.has_loaded_once;
-                let new_len = parsed.blocks.len();
-                this.doc = Arc::new(parsed);
+                layout.retain_scrolls(&this.table_scrolls);
+                let new_len = layout.items.len();
+                let old_doc = std::mem::replace(&mut this.doc, Arc::new(parsed));
+                let old_layout = std::mem::replace(&mut this.layout, Arc::new(layout));
+                executor
+                    .spawn(async move { drop((old_doc, old_layout)) })
+                    .detach();
                 this.list_state.reset(new_len);
                 this.copied_block = None;
                 this.has_loaded_once = true;
@@ -209,16 +223,13 @@ impl MarkdownPreview {
                     if let Some(target_ix) = this.doc.find_anchor(&anchor) {
                         this.active_toc_block = Some(target_ix);
                         this.list_state.scroll_to(ListOffset {
-                            item_ix: target_ix,
+                            item_ix: this.layout.first(target_ix),
                             offset_in_item: px(0.),
                         });
                     }
                 } else if was_loaded && new_len > 0 {
-                    this.list_state.scroll_to(ListOffset {
-                        item_ix: prev_top.item_ix.min(new_len - 1),
-                        offset_in_item: prev_top.offset_in_item,
-                    });
-                    this.sync_active_toc_from_scroll(prev_top.item_ix.min(new_len - 1), cx);
+                    this.list_state.scroll_to(prev_top);
+                    this.sync_active_toc_from_scroll(prev_top.item_ix, cx);
                 } else {
                     this.active_toc_block = this.doc.toc.first().map(|e| e.block_index);
                 }
@@ -228,12 +239,15 @@ impl MarkdownPreview {
     }
 
     fn sync_active_toc_from_scroll(&mut self, visible_start: usize, cx: &mut Context<Self>) {
+        let block = self.layout.block(visible_start + 1);
+        let after = self
+            .doc
+            .toc
+            .partition_point(|entry| entry.block_index <= block);
         let next = self
             .doc
             .toc
-            .iter()
-            .rfind(|entry| entry.block_index <= visible_start + 1)
-            .or_else(|| self.doc.toc.first())
+            .get(after.saturating_sub(1))
             .map(|entry| entry.block_index);
         if self.active_toc_block != next {
             self.active_toc_block = next;
@@ -269,35 +283,59 @@ fn render_rich_text(
     id: impl Into<ElementId>,
     rich: &RichText,
     entity: gpui::WeakEntity<MarkdownPreview>,
-    base_color: u32,
+) -> AnyElement {
+    render_rich_slice(id, rich, 0..rich.text.len(), entity)
+}
+
+// Inline spans are sorted and disjoint. Skip earlier continuations in one
+// search, then rebase only the styles and links visible in this slice.
+fn slice_spans(
+    rich: &RichText,
+    bytes: Range<usize>,
+) -> impl Iterator<Item = (Range<usize>, markdown::InlineStyle)> + '_ {
+    let first = rich.spans.partition_point(|s| s.end <= bytes.start);
+    rich.spans[first..]
+        .iter()
+        .take_while(move |span| span.start < bytes.end)
+        .map(move |span| {
+            let range =
+                span.start.saturating_sub(bytes.start)..span.end.min(bytes.end) - bytes.start;
+            (range, span.style)
+        })
+}
+
+fn render_rich_slice(
+    id: impl Into<ElementId>,
+    rich: &RichText,
+    bytes: Range<usize>,
+    entity: gpui::WeakEntity<MarkdownPreview>,
 ) -> AnyElement {
     let t = theme();
     let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
     let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
-    let mut clickable_ranges: Vec<Range<usize>> = Vec::new();
-    let mut clickable_urls: Vec<String> = Vec::new();
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut urls: Vec<String> = Vec::new();
 
-    for span in &rich.spans {
-        let range = span.start..span.end;
+    for (range, inline) in slice_spans(rich, bytes.clone()) {
         let mut style = HighlightStyle::default();
-        if span.style.bold {
+        if inline.bold {
             style.font_weight = Some(FontWeight::BOLD);
         }
-        if span.style.italic {
+        if inline.italic {
             style.font_style = Some(FontStyle::Italic);
         }
-        if span.style.strikethrough {
+        if inline.strikethrough {
             style.strikethrough = Some(StrikethroughStyle {
                 thickness: px(1.),
                 color: Some(rgb(t.subtle).into()),
             });
         }
-        if span.style.code {
+        if inline.code {
             style.background_color = Some(rgb(t.md_code_inline_bg).into());
             style.color = Some(rgb(t.md_code_inline_fg).into());
             font_overrides.push((range.clone(), SharedString::from(mono_font())));
         }
-        if let Some(link_idx) = span.style.link_idx
+        if let Some(link_idx) = inline.link_idx
             && let Some(link) = rich.links.get(link_idx)
         {
             style.color = Some(rgb(t.link).into());
@@ -306,32 +344,23 @@ fn render_rich_text(
                 color: Some(rgb(t.link).into()),
                 wavy: false,
             });
-            clickable_ranges.push(range.clone());
-            clickable_urls.push(link.url.clone());
-        } else if !span.style.code && style.color.is_none() && span.style.strikethrough {
+            // A link may span several bold, plain or inline-code runs.
+            if let Some(prev) = ranges.last_mut()
+                && prev.end == range.start
+                && urls.last() == Some(&link.url)
+            {
+                prev.end = range.end;
+            } else {
+                ranges.push(range.clone());
+                urls.push(link.url.clone());
+            }
+        } else if !inline.code && style.color.is_none() && inline.strikethrough {
             style.color = Some(rgb(t.subtle).into());
-        } else if !span.style.code && style.color.is_none() {
-            let _ = base_color;
         }
         highlights.push((range, style));
     }
 
-    // 合并相邻且指向同一链接的 range，避免链接内包含粗体/行内代码时按下与抬起落入不同区间导致点击无效。
-    let mut merged_ranges: Vec<Range<usize>> = Vec::with_capacity(clickable_ranges.len());
-    let mut merged_urls: Vec<String> = Vec::with_capacity(clickable_urls.len());
-    for (range, url) in clickable_ranges.into_iter().zip(clickable_urls) {
-        if let (Some(prev_r), Some(prev_u)) = (merged_ranges.last_mut(), merged_urls.last())
-            && prev_r.end == range.start
-            && prev_u == &url
-        {
-            prev_r.end = range.end;
-        } else {
-            merged_ranges.push(range);
-            merged_urls.push(url);
-        }
-    }
-
-    let mut styled = StyledText::new(SharedString::from(rich.text.clone()));
+    let mut styled = StyledText::new(SharedString::from(rich.text[bytes].to_owned()));
     if !highlights.is_empty() {
         styled = styled.with_highlights(highlights);
     }
@@ -339,18 +368,19 @@ fn render_rich_text(
         styled = styled.with_font_family_overrides(font_overrides);
     }
 
-    if merged_ranges.is_empty() {
+    if ranges.is_empty() {
         return styled.into_any_element();
     }
 
-    let hover_ranges = merged_ranges.clone();
-    let hover_urls = merged_urls.clone();
+    let hover_ranges = ranges.clone();
+    let urls = Rc::new(urls);
+    let hover_urls = urls.clone();
     let click_entity = entity.clone();
     let hover_entity = entity;
 
     InteractiveText::new(id, styled)
-        .on_click(merged_ranges, move |ix, _, cx| {
-            if let Some(url) = merged_urls.get(ix).cloned() {
+        .on_click(ranges, move |ix, _, cx| {
+            if let Some(url) = urls.get(ix).cloned() {
                 let _ = click_entity.update(cx, |_, cx| {
                     cx.emit(MarkdownPreviewEvent::OpenLink { raw_url: url });
                 });
@@ -358,46 +388,17 @@ fn render_rich_text(
         })
         .on_hover(move |char_ix, _, _, cx| {
             let hint = char_ix.and_then(|pos| {
+                let ix = hover_ranges.partition_point(|r| r.end <= pos);
                 hover_ranges
-                    .iter()
-                    .position(|r| r.contains(&pos))
-                    .and_then(|idx| hover_urls.get(idx))
-                    .cloned()
+                    .get(ix)?
+                    .contains(&pos)
+                    .then(|| hover_urls[ix].clone())
             });
             let _ = hover_entity.update(cx, |this, cx| {
                 this.set_hover_hint(hint, cx);
             });
         })
         .into_any_element()
-}
-
-fn cjk_display_width(text: &str) -> usize {
-    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
-}
-
-fn compute_table_column_widths(
-    headers: &[RichText],
-    rows: &[Vec<RichText>],
-    cols: usize,
-) -> Vec<f32> {
-    if cols == 0 {
-        return Vec::new();
-    }
-    let mut widths = vec![88.0_f32; cols];
-    for (c, cell) in headers.iter().enumerate().take(cols) {
-        let chars = cjk_display_width(&cell.plain_text()).clamp(6, 30) as f32;
-        widths[c] = widths[c].max(chars * 8.4 + 24.0);
-    }
-    for row in rows {
-        for (c, cell) in row.iter().enumerate().take(cols) {
-            let chars = cjk_display_width(&cell.plain_text()).clamp(6, 32) as f32;
-            widths[c] = widths[c].max(chars * 8.0 + 22.0);
-        }
-    }
-    for w in &mut widths {
-        *w = w.clamp(88.0, 280.0);
-    }
-    widths
 }
 
 fn callout_palette(kind: CalloutKind) -> (&'static str, u32, u32, u32) {
@@ -437,22 +438,20 @@ fn callout_palette(kind: CalloutKind) -> (&'static str, u32, u32, u32) {
 }
 
 struct BlockRenderContext {
+    layout: Arc<PreviewRows>,
+    table_scrolls: table::Scrolls,
     path: PathBuf,
     worktree_root: Option<PathBuf>,
     copied_block: Option<usize>,
     weak: WeakEntity<MarkdownPreview>,
 }
 
-fn render_block(
-    block_idx: usize,
-    block: &MarkdownBlock,
-    total_blocks: usize,
-    rctx: &BlockRenderContext,
-) -> AnyElement {
+fn render_block(ix: usize, block: &MarkdownBlock, rctx: &BlockRenderContext) -> AnyElement {
+    let block_idx = rctx.layout.items[ix].block;
     let t = theme();
     let weak = rctx.weak.clone();
-    let is_first = block_idx == 0;
-    let is_last = block_idx + 1 == total_blocks;
+    let is_first = ix == 0;
+    let is_last = ix + 1 == rctx.layout.items.len();
 
     let inner: AnyElement = match block {
         MarkdownBlock::Heading { level, text, .. } => {
@@ -476,12 +475,7 @@ fn render_block(
                 .font_weight(weight)
                 .line_height(rems(font_rems * 1.32))
                 .text_color(rgb(heading_color))
-                .child(render_rich_text(
-                    ("md-heading", block_idx),
-                    text,
-                    weak,
-                    heading_color,
-                ))
+                .child(render_rich_text(("md-heading", block_idx), text, weak))
                 .into_any_element()
         }
 
@@ -491,7 +485,7 @@ fn render_block(
             .text_size(rems(0.92))
             .line_height(rems(1.65))
             .text_color(rgb(t.text))
-            .child(render_rich_text(("md-para", block_idx), text, weak, t.text))
+            .child(render_rich_text(("md-para", block_idx), text, weak))
             .into_any_element(),
 
         MarkdownBlock::CodeBlock {
@@ -542,7 +536,6 @@ fn render_block(
                                 ("md-callout-p", block_idx * 1000 + pi),
                                 p,
                                 weak.clone(),
-                                t.text,
                             ))
                     }))
                     .into_any_element()
@@ -568,7 +561,6 @@ fn render_block(
                                 ("md-quote-p", block_idx * 1000 + pi),
                                 p,
                                 weak.clone(),
-                                t.muted,
                             ))
                     }))
                     .into_any_element()
@@ -658,7 +650,6 @@ fn render_block(
                                         ("md-li", block_idx),
                                         text,
                                         weak.clone(),
-                                        text_color,
                                     )),
                             )
                         })
@@ -671,7 +662,6 @@ fn render_block(
                                     ("md-li-extra", block_idx * 1000 + pi),
                                     extra,
                                     weak.clone(),
-                                    t.muted,
                                 ))
                         })),
                 )
@@ -683,7 +673,7 @@ fn render_block(
             headers,
             rows,
             truncated_rows,
-        } => render_table(block_idx, alignments, headers, rows, *truncated_rows, weak),
+        } => table::render(ix, alignments, headers, rows, *truncated_rows, rctx),
 
         MarkdownBlock::Image {
             alt,
@@ -743,10 +733,11 @@ fn render_code_block(
     weak: WeakEntity<MarkdownPreview>,
 ) -> AnyElement {
     let t = theme();
-    let lang_badge = if language.trim().is_empty() {
+    let language = language.trim();
+    let lang_badge = if language.is_empty() {
         "TEXT".to_owned()
     } else {
-        language.trim().to_ascii_uppercase()
+        language[..language.floor_char_boundary(256)].to_ascii_uppercase()
     };
     let copy_payload = raw_code.to_owned();
 
@@ -769,16 +760,18 @@ fn render_code_block(
                 .border_b_1()
                 .border_color(rgb(t.border))
                 .child(
-                    div()
+                    elide(lang_badge)
+                        .flex_1()
+                        .mr(px(8.))
                         .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .font_family(mono_font())
-                        .text_color(rgb(t.subtle))
-                        .child(lang_badge),
+                        .text_color(rgb(t.subtle)),
                 )
                 .child(
                     div()
                         .id(("md-copy-code", block_idx))
+                        .flex_shrink_0()
                         .h(px(21.))
                         .px(px(8.))
                         .rounded(px(4.))
@@ -815,6 +808,7 @@ fn render_code_block(
                 .id(("md-code-scroll", block_idx))
                 .w_full()
                 .overflow_x_scroll()
+                .restrict_scroll_to_axis()
                 .px(px(14.))
                 .py(px(10.))
                 .child(
@@ -856,153 +850,6 @@ fn render_code_block(
                                     .into_any_element()
                             }
                         })),
-                ),
-        )
-        .into_any_element()
-}
-
-fn align_cell_style(div: Div, align: TableAlign) -> Div {
-    match align {
-        TableAlign::Left => div.justify_start().text_align(TextAlign::Left),
-        TableAlign::Center => div.justify_center().text_align(TextAlign::Center),
-        TableAlign::Right => div.justify_end().text_align(TextAlign::Right),
-    }
-}
-
-fn render_table(
-    block_idx: usize,
-    alignments: &[TableAlign],
-    headers: &[RichText],
-    rows: &[Vec<RichText>],
-    truncated_rows: usize,
-    weak: gpui::WeakEntity<MarkdownPreview>,
-) -> AnyElement {
-    let t = theme();
-    let cols = alignments
-        .len()
-        .max(headers.len())
-        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
-    if cols == 0 {
-        return div().into_any_element();
-    }
-    let col_widths = compute_table_column_widths(headers, rows, cols);
-    let total_width: f32 = col_widths.iter().sum();
-
-    div()
-        .w_full()
-        .mb(px(14.))
-        .rounded(px(8.))
-        .border_1()
-        .border_color(rgb(t.border))
-        .bg(rgb(t.panel))
-        .overflow_hidden()
-        .child(
-            div()
-                .id(("md-table-scroll", block_idx))
-                .w_full()
-                .overflow_x_scroll()
-                .child(
-                    div()
-                        .w_full()
-                        .min_w(px(total_width))
-                        .flex()
-                        .flex_col()
-                        .when(!headers.is_empty(), |tbl| {
-                            tbl.child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .bg(rgb(t.md_table_header_bg))
-                                    .border_b_1()
-                                    .border_color(rgb(t.border_strong))
-                                    .children((0..cols).map(|col_ix| {
-                                        let align = alignments
-                                            .get(col_ix)
-                                            .copied()
-                                            .unwrap_or(TableAlign::Left);
-                                        let cell = headers.get(col_ix);
-                                        let base = div()
-                                            .flex_grow(1.0)
-                                            .flex_shrink_0()
-                                            .w(px(col_widths[col_ix]))
-                                            .px(px(12.))
-                                            .py(px(8.))
-                                            .when(col_ix > 0, |c| {
-                                                c.border_l_1().border_color(rgb(t.border))
-                                            })
-                                            .flex()
-                                            .items_center()
-                                            .text_size(rems(0.84))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(t.text));
-                                        align_cell_style(base, align).when_some(cell, |c, rt| {
-                                            c.child(render_rich_text(
-                                                ("md-th", block_idx * 1000 + col_ix),
-                                                rt,
-                                                weak.clone(),
-                                                t.text,
-                                            ))
-                                        })
-                                    })),
-                            )
-                        })
-                        .children(rows.iter().enumerate().map(|(row_ix, row)| {
-                            let row_bg = if row_ix % 2 == 1 {
-                                t.md_table_stripe_bg
-                            } else {
-                                t.panel
-                            };
-                            div()
-                                .w_full()
-                                .flex()
-                                .bg(rgb(row_bg))
-                                .when(row_ix > 0 || !headers.is_empty(), |r| {
-                                    r.border_t_1().border_color(rgb(t.border))
-                                })
-                                .children((0..cols).map(|col_ix| {
-                                    let align =
-                                        alignments.get(col_ix).copied().unwrap_or(TableAlign::Left);
-                                    let cell = row.get(col_ix);
-                                    let base = div()
-                                        .flex_grow(1.0)
-                                        .flex_shrink_0()
-                                        .w(px(col_widths[col_ix]))
-                                        .px(px(12.))
-                                        .py(px(7.))
-                                        .when(col_ix > 0, |c| {
-                                            c.border_l_1().border_color(rgb(t.border))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .text_size(rems(0.85))
-                                        .line_height(rems(1.48))
-                                        .text_color(rgb(t.text));
-                                    align_cell_style(base, align).when_some(cell, |c, rt| {
-                                        c.child(render_rich_text(
-                                            ("md-td", block_idx * 100_000 + row_ix * 64 + col_ix),
-                                            rt,
-                                            weak.clone(),
-                                            t.text,
-                                        ))
-                                    })
-                                }))
-                        }))
-                        .when(truncated_rows > 0, |tbl| {
-                            tbl.child(
-                                div()
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .border_t_1()
-                                    .border_color(rgb(t.border))
-                                    .bg(rgb(t.md_table_header_bg))
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(t.subtle))
-                                    .child(tr_format!(
-                                        MarkdownPreviewMoreRowsOmittedSwitchSourceInspect,
-                                        truncated_rows
-                                    )),
-                            )
-                        }),
                 ),
         )
         .into_any_element()
@@ -1264,23 +1111,31 @@ fn render_toc_panel(
         )
 }
 
-fn render_list_scrollbar(list_state: ListState) -> AnyElement {
+fn render_list_scrollbar(list_state: ListState, height_hint: Option<gpui::Pixels>) -> AnyElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let max_offset = list_state.max_offset_for_scrollbar();
-            if max_offset.y <= px(1.) || bounds.size.height <= px(8.) {
+            let viewport_h = list_state.viewport_bounds().size.height.max(px(1.));
+            let mut max_y = list_state.max_offset_for_scrollbar().y;
+            let mut cur_y = -list_state.scroll_px_offset_for_scrollbar().y;
+            // GPUI discards unmeasured heights on first layout and width changes.
+            // Use the prepared row estimate until actual measurements take over.
+            if let Some(height) = height_hint
+                && height * list_state.item_count() as f32 > viewport_h + max_y
+                && list_state.is_scrolled_to_end().is_none()
+            {
+                let top = list_state.logical_scroll_top();
+                max_y = height * list_state.item_count() as f32 - viewport_h;
+                cur_y = height * top.item_ix as f32 + top.offset_in_item;
+            }
+            if max_y <= px(1.) || bounds.size.height <= px(8.) {
                 return;
             }
-            let viewport_h = list_state.viewport_bounds().size.height.max(px(1.));
-            let total_h = viewport_h + max_offset.y;
             let track_h = bounds.size.height;
-            let thumb_h = ((viewport_h / total_h) * track_h).clamp(px(24.), track_h);
-            let cur_y = list_state
-                .scroll_px_offset_for_scrollbar()
-                .y
-                .clamp(px(0.), max_offset.y);
-            let ratio = cur_y / max_offset.y;
+            let thumb_h = ((viewport_h / (viewport_h + max_y)) * track_h)
+                .max(px(24.))
+                .min(track_h);
+            let ratio = (cur_y / max_y).clamp(0., 1.);
             let top = bounds.origin.y + (track_h - thumb_h) * ratio;
             let rect = Bounds::new(point(bounds.origin.x + px(2.), top), size(px(5.), thumb_h));
             window.paint_quad(fill(rect, rgba(theme().scrollbar_thumb_rgba)));
@@ -1310,6 +1165,8 @@ impl Render for MarkdownPreview {
             let list_state = self.list_state.clone();
             let list_doc = doc.clone();
             let rctx = BlockRenderContext {
+                layout: self.layout.clone(),
+                table_scrolls: self.table_scrolls.clone(),
                 path: self.path.clone(),
                 worktree_root: self.worktree_root.clone(),
                 copied_block: self.copied_block,
@@ -1322,14 +1179,14 @@ impl Render for MarkdownPreview {
                 .min_h_0()
                 .child(
                     list(list_state.clone(), move |ix, _, _| {
-                        let Some(block) = list_doc.blocks.get(ix) else {
+                        let Some(item) = rctx.layout.items.get(ix) else {
                             return div().into_any_element();
                         };
-                        render_block(ix, block, list_doc.blocks.len(), &rctx)
+                        render_block(ix, &list_doc.blocks[item.block], &rctx)
                     })
                     .size_full(),
                 )
-                .child(render_list_scrollbar(list_state))
+                .child(render_list_scrollbar(list_state, self.layout.height_hint))
                 .into_any_element()
         };
 
