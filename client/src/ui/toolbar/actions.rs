@@ -205,7 +205,7 @@ impl DesktopView {
                 self.set_commit_details_position(next, cx);
             }
             ToolbarAction::ToggleDiffMode => {
-                let split = if self.history_details.right_preview_visible() {
+                let split = if self.history_details.diff_visible() {
                     self.history_details.rendered_split.get()
                 } else {
                     self.diff_side_by_side

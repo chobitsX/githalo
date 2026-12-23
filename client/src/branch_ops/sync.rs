@@ -9,7 +9,9 @@ use std::path::Path;
 const MAX_REFS: usize = 32_768;
 const MAX_BRANCHES: usize = 4096;
 const MAX_ARG_BYTES: usize = 12_000;
-const MAX_PUSH_RULES: usize = 128;
+const MAX_REFSPEC_RULES: usize = 128;
+// Each extra comparison base adds one output column for every row in a batch.
+const MAX_EXTRA_BASES: usize = 16;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Destination {
@@ -30,6 +32,7 @@ pub struct BranchDelta {
     pub push: Option<Destination>,
     pub counts: SyncCounts,
     pub push_diverged: bool,
+    compare_push_by_oid: bool,
     oid: String,
 }
 
@@ -109,6 +112,7 @@ impl BranchSummary {
 struct Policy {
     mode: Vec<u8>,
     rules: HashMap<OsString, Vec<OsString>>,
+    fetch: HashMap<OsString, Vec<OsString>>,
     mirrors: HashSet<OsString>,
 }
 
@@ -118,7 +122,7 @@ impl Policy {
             "config",
             "--null",
             "--get-regexp",
-            r"^(push\.default|remote\..*\.(push|mirror))$",
+            r"^(push\.default|remote\..*\.(push|fetch|mirror))$",
         ]))
         .ok()?;
         if !out.status.success() && out.status.code() != Some(1) {
@@ -135,6 +139,12 @@ impl Policy {
             if let Some(remote) = key.strip_suffix(b".push") {
                 policy
                     .rules
+                    .entry(os_string(remote).ok()?)
+                    .or_default()
+                    .push(os_string(value).ok()?);
+            } else if let Some(remote) = key.strip_suffix(b".fetch") {
+                policy
+                    .fetch
                     .entry(os_string(remote).ok()?)
                     .or_default()
                     .push(os_string(value).ok()?);
@@ -177,7 +187,7 @@ impl Policy {
         if let Some(rules) = self.rules.get(remote) {
             let short = os_string(reference.as_encoded_bytes().strip_prefix(HEADS)?).ok()?;
             // Avoid rescanning unbounded user configuration for every local branch.
-            if rules.len() > MAX_PUSH_RULES {
+            if rules.len() > MAX_REFSPEC_RULES {
                 return None;
             }
             return super::remote::configured_push_ref(reference, &short, rules, current)
@@ -290,6 +300,7 @@ fn read_refs(target: &WorktreeTarget, policy: &Policy) -> Option<(Vec<BranchDelt
     }
     let mut incomplete = false;
     let mut branches = Vec::with_capacity(locals.len());
+    let mut default_remote = None;
     for (
         reference,
         name,
@@ -300,13 +311,39 @@ fn read_refs(target: &WorktreeTarget, policy: &Policy) -> Option<(Vec<BranchDelt
         upstream,
         merge,
         push_ref,
-        push_remote,
+        mut push_remote,
     ) in locals
     {
         let pull = destination(&upstream, &merge, &tracking, &refs);
+        // Without a configured upstream Git can omit the remote name too.
+        // Resolve the preview's default once for all explicit push rules.
+        if push_remote.is_empty() && !policy.rules.is_empty() {
+            push_remote = default_remote
+                .get_or_insert_with(|| {
+                    super::remote::default_remote(&target.root).unwrap_or_default()
+                })
+                .clone();
+        }
+        // Git may leave %(push) empty for HEAD or shorthand refspecs. Use the
+        // same fetch mapping as the preview, never assume refs/remotes/<name>.
+        let compare_push_by_oid = push_ref.is_empty() && policy.rules.contains_key(&push_remote);
         let push = policy
             .push_ref(&reference, &push_remote, &upstream, &merge, current)
-            .and_then(|r| destination(&push_remote, &r, &push_ref, &refs));
+            .and_then(|r| {
+                if !compare_push_by_oid {
+                    return destination(&push_remote, &r, &push_ref, &refs);
+                }
+                let rules = policy.fetch.get(&push_remote)?;
+                if rules.len() > MAX_REFSPEC_RULES {
+                    return None;
+                }
+                let mapped =
+                    super::remote::mapped_tracking_ref(r.as_encoded_bytes(), rules).ok()??;
+                if !mapped.as_encoded_bytes().starts_with(b"refs/remotes/") {
+                    return None;
+                }
+                destination(&push_remote, &r, &mapped, &refs)
+            });
         incomplete |= pull.is_none() || push.is_none();
         branches.push(BranchDelta {
             reference,
@@ -317,6 +354,7 @@ fn read_refs(target: &WorktreeTarget, policy: &Policy) -> Option<(Vec<BranchDelt
             push,
             counts: SyncCounts::from_left_right(0, 0),
             push_diverged: false,
+            compare_push_by_oid,
             oid,
         });
     }
@@ -328,15 +366,21 @@ fn compare_batch(
     policy: &Policy,
     branches: &mut [BranchDelta],
     changed: &[usize],
+    extra_bases: &[String],
 ) -> Option<()> {
     const FORMAT: &str = concat!(
         "--format=%(refname)%00%(objectname)%00",
         "%(upstream:track,nobracket)%00%(push:track,nobracket)%00",
     );
+    let mut format = FORMAT.to_owned();
+    for oid in extra_bases {
+        format.push_str(&format!("%(ahead-behind:{oid})%00"));
+    }
     let output = checked(
         policy
             .command(root)
-            .args([FORMAT, "--"])
+            .arg(format)
+            .arg("--")
             .args(changed.iter().map(|&i| &branches[i].reference)),
         crate::tr!(BRANCH_FAILED_READ_BRANCHES_TAGS),
     )
@@ -349,7 +393,7 @@ fn compare_batch(
             return None;
         }
         let (pull_ahead, behind, gone) = super::parse_upstream_track(parts.next()?);
-        let (ahead, push_behind, push_gone) = super::parse_upstream_track(parts.next()?);
+        let push_track = parts.next()?;
         // Missing/changed comparisons must not be cached as synchronized.
         if let Some(dest) = &b.pull {
             if gone || (dest.oid == b.oid) != (pull_ahead == 0 && behind == 0) {
@@ -358,6 +402,14 @@ fn compare_batch(
             b.counts.behind = behind as u64;
         }
         if let Some(dest) = &b.push {
+            let (ahead, push_behind, push_gone) = if b.compare_push_by_oid && dest.oid != b.oid {
+                let column = extra_bases.iter().position(|oid| *oid == dest.oid)?;
+                let counts = std::str::from_utf8(parts.nth(column)?).ok()?;
+                let (ahead, behind) = counts.split_once(' ')?;
+                (ahead.parse().ok()?, behind.parse().ok()?, false)
+            } else {
+                super::parse_upstream_track(push_track)
+            };
             if push_gone || (dest.oid == b.oid) != (ahead == 0 && push_behind == 0) {
                 return None;
             }
@@ -397,17 +449,38 @@ pub(crate) fn read_summary(
     let mut pending = changed.as_slice();
     while !pending.is_empty() {
         let mut bytes = 0;
+        let mut extra_bases = Vec::new();
         let len = pending
             .iter()
             .take_while(|&&i| {
-                bytes += branches[i].reference.len() + 3;
-                bytes <= MAX_ARG_BYTES
+                let branch = &branches[i];
+                bytes += branch.reference.len() + 3;
+                if bytes > MAX_ARG_BYTES {
+                    return false;
+                }
+                if branch.compare_push_by_oid
+                    && let Some(dest) = &branch.push
+                    && dest.oid != branch.oid
+                    && !extra_bases.contains(&dest.oid)
+                {
+                    if extra_bases.len() == MAX_EXTRA_BASES {
+                        return false;
+                    }
+                    extra_bases.push(dest.oid.clone());
+                }
+                true
             })
             .count();
         if len == 0 {
             return None;
         }
-        compare_batch(&target.root, &policy, &mut branches, &pending[..len])?;
+        compare_batch(
+            &target.root,
+            &policy,
+            &mut branches,
+            &pending[..len],
+            &extra_bases,
+        )?;
         pending = &pending[len..];
     }
     let mut totals = SyncCounts::from_left_right(0, 0);

@@ -244,7 +244,11 @@ impl DesktopView {
         &mut self,
         update: Update,
         order_changed: &mut bool,
+        cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(change) = update.project_file_mutation(self.workspace.active_target()) {
+            self.file_viewer_ui.apply_file_mutation(change, cx);
+        }
         let target = if self.nested_order_holds.is_empty() {
             None
         } else {

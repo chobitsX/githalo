@@ -1,5 +1,5 @@
 //! Per-view spreadsheet state. Keep only the current workbook and a small
-//! bounded set of recent sheets. Selection state survives data eviction.
+//! bounded set of recent sheets. Inactive pinned tabs keep navigation only.
 mod grid;
 
 use super::components::*;
@@ -11,13 +11,49 @@ use gpui::{
 };
 use grid::{Address, Drag, Layout, Position};
 use std::{
-    collections::{BTreeMap, VecDeque},
-    path::PathBuf,
+    collections::{BTreeMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 
 const CACHE_LIMIT: usize = 16 * 1024 * 1024;
+const PINNED_LOCATIONS: usize = 16;
+
+// Only the active workbook owns parsed cells, worker tickets or UI handles.
+// The parser bounds each location to 128 worksheets, the grid to 64 widths each.
+#[derive(Default)]
+pub(super) struct Location {
+    names: Vec<String>,
+    index: usize,
+    positions: BTreeMap<String, Position>,
+    position: Position,
+}
+
+#[derive(Default)]
+pub(super) struct PinnedLocations(VecDeque<(PathBuf, u64, Location)>);
+
+impl PinnedLocations {
+    pub(super) fn retain_open(&mut self, paths: &HashSet<&PathBuf>) {
+        self.0.retain(|(path, _, _)| paths.contains(path));
+    }
+
+    fn remember(&mut self, path: PathBuf, revision: u64, location: Location) {
+        self.0.retain(|(p, _, _)| *p != path);
+        self.0.push_front((path, revision, location));
+        self.0.truncate(PINNED_LOCATIONS);
+    }
+
+    pub(super) fn take(&mut self, path: &Path, revision: u64) -> Location {
+        self.0
+            .iter()
+            .position(|(p, _, _)| p == path)
+            .and_then(|i| self.0.remove(i))
+            .filter(|(_, saved, _)| *saved == revision)
+            .map(|(_, _, location)| location)
+            .unwrap_or_default()
+    }
+}
 
 pub(super) struct Workbook {
     pub(super) path: PathBuf,
@@ -47,6 +83,7 @@ impl Workbook {
         path: PathBuf,
         revision: u64,
         scale: f32,
+        location: Location,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self {
@@ -57,12 +94,12 @@ impl Workbook {
             focus: cx.focus_handle(),
             ticket: None,
             error: None,
-            names: vec![],
-            index: 0,
+            names: location.names,
+            index: location.index,
             sheet: None,
             recent: VecDeque::new(),
-            positions: BTreeMap::new(),
-            position: Position::default(),
+            positions: location.positions,
+            position: location.position,
             layout: Layout::default(),
             drag: None,
             resizing: false,
@@ -70,8 +107,27 @@ impl Workbook {
             feedback: None,
             tabs: ScrollHandle::new(),
         };
-        view.load(0, cx);
+        if view.index != 0 {
+            view.tabs.scroll_to_item(view.index);
+        }
+        view.load(view.index, cx);
         view
+    }
+
+    pub(super) fn suspend(&mut self, saved: &mut PinnedLocations) {
+        self.ticket = None;
+        if !self.names.is_empty() {
+            saved.remember(
+                self.path.clone(),
+                self.revision,
+                Location {
+                    names: std::mem::take(&mut self.names),
+                    index: self.index,
+                    positions: std::mem::take(&mut self.positions),
+                    position: std::mem::take(&mut self.position),
+                },
+            );
+        }
     }
 
     pub(super) fn refresh(&mut self, revision: u64, cx: &mut Context<Self>) {
@@ -187,13 +243,26 @@ impl Workbook {
                     self.positions.clear();
                     self.recent.clear();
                     self.position = Position::default();
+                    let replaced = !self.names.is_empty();
                     self.names = sheet.names.clone();
+                    if replaced && sheet.index != 0 {
+                        // The old sheet number can now point at unrelated data.
+                        self.index = 0;
+                        self.sheet = None;
+                        self.tabs.scroll_to_item(0);
+                        self.load(0, cx);
+                        cx.notify();
+                        return;
+                    }
+                }
+                // An early frame contains only the first few hundred cells. Painting
+                // it would clamp a restored scroll offset to the partial dimensions.
+                if !sheet.complete && !self.position.can_preview(&sheet) {
+                    return;
                 }
                 if sheet.complete {
                     self.ticket = None;
-                    let Address(r, c) = self.position.active;
-                    let Address(a, b) = self.position.anchor;
-                    if r.max(a) >= sheet.rows || c.max(b) >= sheet.cols {
+                    if !self.position.fits(&sheet) {
                         self.position = Position::default();
                     }
                 }

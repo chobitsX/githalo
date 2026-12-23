@@ -326,6 +326,21 @@ impl Action {
 pub struct Update(Event);
 
 impl Update {
+    /// Let the desktop move live editors in the same order as successful disk
+    /// operations, even when several replies share a single repaint.
+    pub fn project_file_mutation(
+        &self,
+        active: Option<&WorktreeTarget>,
+    ) -> Option<&ProjectFileMutation> {
+        match &self.0 {
+            Event::ProjectFileMutated {
+                target,
+                result: Ok(change),
+            } if Some(target) == active => Some(change),
+            _ => None,
+        }
+    }
+
     /// These display-only updates need a repaint without an editor or catalog sync.
     pub fn is_decoration(&self) -> bool {
         // A validated remote preview is consumed directly by the open dialog.
@@ -466,7 +481,7 @@ enum Event {
     },
 }
 
-enum ProjectFileMutation {
+pub enum ProjectFileMutation {
     CreatedFile(PathBuf),
     CreatedDir(PathBuf),
     Renamed { from: PathBuf, to: PathBuf },

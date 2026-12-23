@@ -9,10 +9,13 @@ use std::process::{Command, Stdio};
 
 use githalo::i18n::MarkdownViewMode;
 use githalo::markdown::{self, ResolvedLink};
-use githalo::project_files::{FileVersion, GutterDiffHunk, GutterDiffKind, ProjectFileSave};
+use githalo::project_files::{
+    FileVersion, GutterDiffHunk, GutterDiffKind, ProjectFileSave, renamed_path,
+};
 use githalo::syntax;
 use githalo::workspace::{
     Action, ChangedFile, FileGitStatus, OpenProjectFile, Panel, ProjectFileContent,
+    ProjectFileMutation,
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -100,6 +103,7 @@ pub(super) struct FileViewerUi {
     pub(super) markdown_editor_width: Option<Pixels>,
     pub(super) markdown_split_drag: Option<(Pixels, Pixels)>,
     workbook: std::cell::RefCell<Option<Entity<super::spreadsheet::Workbook>>>,
+    workbook_locations: std::cell::RefCell<super::spreadsheet::PinnedLocations>,
     editors: BTreeMap<PathBuf, Entity<CodeEditor>>,
     // A single, inert previous preview while the next text read is pending.
     previous_preview: Option<(PathBuf, Entity<CodeEditor>)>,
@@ -171,6 +175,7 @@ impl FileViewerUi {
             markdown_editor_width: None,
             markdown_split_drag: None,
             workbook: Default::default(),
+            workbook_locations: Default::default(),
             editors: BTreeMap::new(),
             previous_preview: None,
             markdown_previews: BTreeMap::new(),
@@ -282,6 +287,71 @@ impl FileViewerUi {
             self.pending_markdown_anchors.insert(to.to_owned(), anchor);
         }
     }
+
+    pub(super) fn apply_file_mutation(
+        &mut self,
+        change: &ProjectFileMutation,
+        cx: &mut Context<DesktopView>,
+    ) {
+        match change {
+            ProjectFileMutation::CreatedFile(path) => {
+                // A new file must not inherit the previous document's undo stack,
+                // saved version or preview, even if the tab was still open.
+                if !self.is_dirty(path, cx) {
+                    self.editors.remove(path);
+                    self.markdown_previews.remove(path);
+                }
+                let workbook = self.workbook.get_mut();
+                if workbook.as_ref().is_some_and(|e| e.read(cx).path == *path) {
+                    workbook.take();
+                }
+                self.previous_preview = None;
+                self.force_reload_paths.remove(path);
+                self.pending_inline_blame.remove(path);
+                self.pending_markdown_anchors.remove(path);
+                self.selected_tree_path = Some(path.clone());
+                self.pending_focus_path = (!is_media_preview(path)).then(|| path.clone());
+            }
+            ProjectFileMutation::Renamed { from, to } => {
+                for path in [&mut self.selected_tree_path, &mut self.pending_focus_path]
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(new) = renamed_path(path, from, to) {
+                        *path = new;
+                    }
+                }
+                self.previous_preview = None;
+                self.pending_markdown_anchors
+                    .retain(|p, _| !p.starts_with(from));
+                self.force_reload_paths.retain(|p| !p.starts_with(from));
+                self.pending_inline_blame = std::mem::take(&mut self.pending_inline_blame)
+                    .into_iter()
+                    .map(|p| renamed_path(&p, from, to).unwrap_or(p))
+                    .collect();
+                let moves: Vec<_> = self
+                    .editors
+                    .keys()
+                    .filter_map(|p| renamed_path(p, from, to).map(|new| (p.clone(), new)))
+                    .collect();
+                for (old, new) in moves {
+                    self.markdown_previews.remove(&old);
+                    if let Some(editor) = self.editors.remove(&old)
+                        && (!is_media_preview(&new) || editor.read(cx).is_dirty())
+                    {
+                        editor.update(cx, |ed, cx| ed.rename(new.clone(), cx));
+                        self.editors.insert(new, editor);
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.pending_markdown_link = None;
+    }
+}
+
+fn is_media_preview(path: &Path) -> bool {
+    githalo::image_diff::supported(path) || githalo::spreadsheet::supported(path)
 }
 
 #[derive(Clone)]
@@ -464,6 +534,7 @@ impl DesktopView {
             self.file_viewer_ui.force_reload_paths.clear();
             self.file_viewer_ui.markdown_split_drag = None;
             self.file_viewer_ui.workbook.get_mut().take();
+            self.file_viewer_ui.workbook_locations = Default::default();
             self.file_viewer_ui.editors.clear();
             self.file_viewer_ui.previous_preview = None;
             self.file_viewer_ui.markdown_previews.clear();
@@ -495,10 +566,7 @@ impl DesktopView {
             .file_viewer_ui
             .pending_markdown_link
             .as_ref()
-            .is_some_and(|(from, _)| {
-                self.workspace.active_project_file.as_ref() != Some(from)
-                    || self.workspace.panel != Panel::ProjectFiles
-            })
+            .is_some_and(|(from, _)| !self.markdown_link_visible(from, None))
         {
             self.file_viewer_ui.pending_markdown_link = None;
         }
@@ -509,28 +577,35 @@ impl DesktopView {
         {
             self.file_viewer_ui.previous_preview = None;
         }
-        let workbook = self.file_viewer_ui.workbook.get_mut();
-        if workbook.as_ref().is_some_and(|entity| {
-            let path = &entity.read(cx).path;
-            self.workspace
-                .active_project_file
-                .as_ref()
-                .is_some_and(|current| current != path)
-                || !self
-                    .workspace
-                    .open_project_files
-                    .iter()
-                    .any(|open| &open.path == path)
-        }) {
-            workbook.take();
-        }
-
         let open_paths: HashSet<&PathBuf> = self
             .workspace
             .open_project_files
             .iter()
             .map(|f| &f.path)
             .collect();
+        let locations = self.file_viewer_ui.workbook_locations.get_mut();
+        locations.retain_open(&open_paths);
+        let workbook = self.file_viewer_ui.workbook.get_mut();
+        if let Some(entity) = workbook {
+            let book = entity.read(cx);
+            let open = self.workspace.open_project_files.iter().find(|open| {
+                open.path == book.path
+                    && matches!(open.content, Some(ProjectFileContent::Spreadsheet))
+            });
+            if open.is_none() {
+                workbook.take();
+            } else if self
+                .workspace
+                .active_project_file
+                .as_ref()
+                .is_some_and(|current| current != &book.path)
+            {
+                if open.is_some_and(|file| !file.preview && file.revision == book.revision) {
+                    entity.update(cx, |v, _| v.suspend(locations));
+                }
+                workbook.take();
+            }
+        }
         self.file_viewer_ui
             .pending_inline_blame
             .retain(|p| open_paths.contains(p));
@@ -654,15 +729,16 @@ impl DesktopView {
                 }
                 ed
             });
-            let event_path = path.clone();
             cx.subscribe_in(
                 &editor,
                 window,
-                move |view, _, event: &EditorEvent, window, cx| match event {
+                |view, sender, event: &EditorEvent, window, cx| match event {
                     EditorEvent::Changed => {
                         // Discard only the edits the user saw when confirming
                         // reload. New typing while the read is pending wins.
-                        view.file_viewer_ui.force_reload_paths.remove(&event_path);
+                        view.file_viewer_ui
+                            .force_reload_paths
+                            .remove(sender.read(cx).path());
                         view.retain_active_tab();
                         cx.notify();
                     }
@@ -672,7 +748,7 @@ impl DesktopView {
                     EditorEvent::GutterContextMenu { line_idx, position } => {
                         view.open_menu(
                             MenuKind::EditorGutter {
-                                path: event_path.clone(),
+                                path: sender.read(cx).path().to_owned(),
                                 line_idx: *line_idx,
                             },
                             *position,
@@ -681,7 +757,12 @@ impl DesktopView {
                         );
                     }
                     EditorEvent::GutterHunkClick { line_idx } => {
-                        view.open_gutter_hunk_dialog(event_path.clone(), *line_idx, window, cx);
+                        view.open_gutter_hunk_dialog(
+                            sender.read(cx).path().to_owned(),
+                            *line_idx,
+                            window,
+                            cx,
+                        );
                     }
                     EditorEvent::BlameLineClick {
                         commit_oid,
@@ -695,7 +776,7 @@ impl DesktopView {
                             MenuKind::EditorBlameCommit {
                                 target,
                                 oid: commit_oid.clone(),
-                                path: event_path.clone(),
+                                path: sender.read(cx).path().to_owned(),
                                 line_idx: *line_idx,
                             },
                             *position,
@@ -873,6 +954,27 @@ impl DesktopView {
             .insert(path.to_path_buf(), preview);
     }
 
+    fn markdown_link_visible(&self, path: &Path, window: Option<&Window>) -> bool {
+        if self.overlay.is_some() || self.workspace.selected.is_none() {
+            return false;
+        }
+        let mut mode = self.markdown_view_mode;
+        if mode == MarkdownViewMode::Split
+            && let Some(window) = window
+        {
+            // A narrow split temporarily renders only the source editor.
+            let (_, width) =
+                self.task_layout(self.main_content_width(window.viewport_size().width));
+            mode = markdown_layout(mode, width, None, self.ui_scale as f32 / 100.).mode;
+        }
+        markdown_link_source(
+            self.main_pane(),
+            self.workspace.active_project_file.as_deref(),
+            path,
+            mode,
+        )
+    }
+
     fn handle_markdown_link(
         &mut self,
         current_path: &Path,
@@ -880,12 +982,10 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.file_viewer_ui.pending_markdown_link = None;
-        if self.workspace.active_project_file.as_deref() != Some(current_path)
-            || self.workspace.panel != Panel::ProjectFiles
-        {
+        if !self.markdown_link_visible(current_path, Some(window)) {
             return;
         }
+        self.file_viewer_ui.pending_markdown_link = None;
         let trimmed = raw_url.trim();
         if let Some(anchor) = trimmed.strip_prefix('#') {
             self.follow_markdown_link(
@@ -903,6 +1003,7 @@ impl DesktopView {
             return;
         };
         let version = editor.read(cx).text_version();
+        let panel = self.workspace.panel;
         let path = current_path.to_path_buf();
         let raw = trimmed.to_owned();
         // Relative links require canonicalization and metadata checks. Only a
@@ -917,9 +1018,8 @@ impl DesktopView {
             let _ = cx.update(|window, cx| {
                 let _ = weak.update(cx, |view, cx| {
                     if view.active_worktree() == Some(&target)
-                        && view.workspace.panel == Panel::ProjectFiles
-                        && view.workspace.active_project_file.as_ref() == Some(&path)
-                        && view.markdown_view_mode != MarkdownViewMode::Source
+                        && view.workspace.panel == panel
+                        && view.markdown_link_visible(&path, Some(window))
                         && view.active_editor().as_ref() == Some(&editor)
                         && editor.read(cx).text_version() == version
                     {
@@ -2110,12 +2210,18 @@ impl DesktopView {
                 }
                 entity.clone().into_any_element()
             } else {
+                let location = self
+                    .file_viewer_ui
+                    .workbook_locations
+                    .borrow_mut()
+                    .take(&path, open.revision);
                 let entity = cx.new(|cx| {
                     super::spreadsheet::Workbook::new(
                         target.root.clone(),
                         path.clone(),
                         open.revision,
                         scale,
+                        location,
                         cx,
                     )
                 });
@@ -3418,6 +3524,31 @@ impl DesktopView {
         } else {
             form.base_dir.join(&name)
         };
+        if (form.kind == ProjectEntryFormKind::NewFile
+            && self.file_viewer_ui.is_dirty(&target_path, cx))
+            || (form.kind == ProjectEntryFormKind::Rename
+                && is_media_preview(&target_path)
+                && form
+                    .original_path
+                    .as_ref()
+                    .is_some_and(|p| self.file_viewer_ui.is_dirty(p, cx)))
+        {
+            form.error = Some(tr!(EDITOR_SAVE_DRAFT_FIRST).into());
+            cx.notify();
+            return;
+        }
+        if form.kind == ProjectEntryFormKind::Rename
+            && form.original_path.as_ref() != Some(&target_path)
+            && self
+                .workspace
+                .open_project_files
+                .iter()
+                .any(|f| f.path.starts_with(&target_path))
+        {
+            form.error = Some(tr!(EDITOR_CLOSE_DESTINATION_FIRST).into());
+            cx.notify();
+            return;
+        }
         let action = match form.kind {
             ProjectEntryFormKind::NewFile => Action::CreateProjectFile(target_path),
             ProjectEntryFormKind::NewDir => Action::CreateProjectDir(target_path),
@@ -3500,9 +3631,46 @@ impl DesktopView {
     }
 }
 
+fn markdown_link_source(
+    pane: super::MainPane,
+    active: Option<&Path>,
+    from: &Path,
+    mode: MarkdownViewMode,
+) -> bool {
+    pane == super::MainPane::Files && active == Some(from) && mode != MarkdownViewMode::Source
+}
+
 #[cfg(test)]
 mod browser_tests {
     use super::*;
+
+    #[test]
+    fn markdown_links_follow_the_visible_file_across_panels_only() {
+        use super::super::{FullscreenDiffSource, MainPane, StashSubTab};
+        use MarkdownViewMode::{Preview, Source, Split};
+        let path = Path::new("07项目.md");
+        let other = Path::new("08notes.md");
+        for panel in [Panel::ProjectFiles, Panel::Commit, Panel::Stash] {
+            let pane = MainPane::resolve(panel, false, StashSubTab::Stash, None, false, true);
+            for mode in [Preview, Split] {
+                assert!(markdown_link_source(pane, Some(path), path, mode));
+                assert!(!markdown_link_source(pane, Some(other), path, mode));
+            }
+            assert!(!markdown_link_source(pane, Some(path), path, Source));
+            assert!(!markdown_link_source(pane, None, path, Preview));
+        }
+        for hidden in [
+            MainPane::History,
+            MainPane::Working,
+            MainPane::Stash,
+            MainPane::Shelf,
+            MainPane::Expanded,
+            MainPane::Custom(7),
+            MainPane::Fullscreen(FullscreenDiffSource::Commit),
+        ] {
+            assert!(!markdown_link_source(hidden, Some(path), path, Preview));
+        }
+    }
 
     #[test]
     fn html_uses_source_and_external_browser_only() {

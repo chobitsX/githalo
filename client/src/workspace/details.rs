@@ -1696,6 +1696,12 @@ impl Workspace {
                 ));
                 self.reload_tree();
                 self.load_working_changes();
+                // A successful create_new proves this is a different file,
+                // even if an old tab or a pending read still owns this path.
+                self.cancel_project_reads(&path);
+                if let Some(open) = self.open_project_files.iter_mut().find(|f| f.path == path) {
+                    *open = OpenProjectFile::placeholder(path.clone(), false);
+                }
                 self.open_project_file(path, OpenMode::Edit);
             }
             Ok(ProjectFileMutation::CreatedDir(path)) => {
@@ -1714,34 +1720,21 @@ impl Workspace {
                 self.load_working_changes();
             }
             Ok(ProjectFileMutation::Renamed { from, to }) => {
-                #[cfg(feature = "desktop")]
-                let changes_image_type = crate::image_diff::supported(&from)
-                    != crate::image_diff::supported(&to)
-                    && self.open_project_files.iter().any(|f| f.path == from);
-                for open in &mut self.open_project_files {
-                    if open.path == from {
-                        open.path = to.clone();
-                    } else if let Ok(suffix) = open.path.strip_prefix(&from) {
-                        open.path = to.join(suffix);
-                    }
-                }
+                self.rename_project_tabs(&target.root, &from, &to);
                 for active in self
                     .active_project_file
                     .iter_mut()
                     .chain(&mut self.suspended_project_file)
                     .chain(&mut self.last_pinned_file)
                 {
-                    if *active == from {
-                        *active = to.clone();
-                    } else if let Ok(suffix) = active.strip_prefix(&from) {
-                        *active = to.join(suffix);
+                    if let Some(path) = project_files::renamed_path(active, &from, &to) {
+                        *active = path;
                     }
                 }
-                #[cfg(feature = "desktop")]
-                if changes_image_type {
-                    self.project_file_requests.remove(&from);
-                    self.queue_project_file(target.root.clone(), to.clone(), true);
-                }
+                self.expanded_dirs = std::mem::take(&mut self.expanded_dirs)
+                    .into_iter()
+                    .map(|p| project_files::renamed_path(&p, &from, &to).unwrap_or(p))
+                    .collect();
                 self.message = Some(tr_format!(
                     WorkspaceDetailsRenamed,
                     from = from.display(),
@@ -1766,6 +1759,46 @@ impl Workspace {
             }
             Err(err) => {
                 self.message = Some(err);
+            }
+        }
+    }
+
+    fn rename_project_tabs(&mut self, root: &Path, from: &Path, to: &Path) {
+        for i in 0..self.open_project_files.len() {
+            let open = &self.open_project_files[i];
+            let Some(path) = project_files::renamed_path(&open.path, from, to) else {
+                continue;
+            };
+            let old = open.path.clone();
+            let reload = open.loading
+                || open.error.is_some()
+                || self.project_file_requests.contains_key(&old);
+            #[cfg(feature = "desktop")]
+            let reload = reload
+                || crate::image_diff::supported(&old)
+                || crate::image_diff::supported(&path)
+                || crate::spreadsheet::supported(&old)
+                || crate::spreadsheet::supported(&path);
+            self.cancel_project_reads(&old);
+            let open = &mut self.open_project_files[i];
+            let blame = open.inline_blame_loading || open.inline_blame.is_some();
+            if reload {
+                let revision = open.revision;
+                *open = OpenProjectFile::placeholder(path.clone(), open.preview);
+                open.revision = revision;
+                open.loading = true;
+                self.queue_project_file(root.to_owned(), path, true);
+            } else {
+                open.path = path.clone();
+                open.inline_blame = None;
+                open.inline_blame_loading = false;
+                open.gutter_diff = Arc::default();
+                if open.version.is_some() && !open.preview {
+                    self.refresh_project_file_gutter(path.clone());
+                }
+                if blame {
+                    self.load_project_file_blame(path);
+                }
             }
         }
     }

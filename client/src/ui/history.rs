@@ -31,7 +31,6 @@ use gpui::{
     fill, point, prelude::*, px, relative, rems, rgb, rgba, size, uniform_list,
 };
 
-use super::DesktopView;
 use super::branches::short_branch_display;
 use super::change_menu::{CommitChangeDirTarget, CommitChangeFileTarget};
 use super::components::*;
@@ -39,7 +38,9 @@ use super::file_icons::{file_type_icon, folder_type_icon};
 use super::graph;
 use super::overlay::MenuKind;
 use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
-use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
+use super::{
+    DesktopView, LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev, MainPane,
+};
 
 mod columns;
 mod dock;
@@ -113,23 +114,22 @@ impl DesktopView {
             self.history_details.visible_diff.set(None);
             return self.project_files_pane(available, cx);
         }
-        let working_diff = self.working_patch_open();
-        let stash_diff = self.stash_patch_open();
-        let shelf_diff = self.shelf_patch_open();
+        let pane = self.main_pane();
+        let working_diff = pane == MainPane::Working;
+        let stash_diff = pane == MainPane::Stash;
+        let shelf_diff = pane == MainPane::Shelf;
         let task_active = working_diff || stash_diff || shelf_diff;
         let custom_tab = self.custom_tabs.active();
-        let custom_tab_active = custom_tab.is_some() && !task_active;
+        let custom_tab_active = matches!(pane, MainPane::Custom(_));
         // Only a file opened from this commit's tree shares its navigation.
         // Independent comparisons and snapshots of other revisions stay standalone.
         let tree_tab =
-            custom_tab.filter(|tab| !task_active && self.current_snapshot_path(tab).is_some());
+            custom_tab.filter(|tab| custom_tab_active && self.current_snapshot_path(tab).is_some());
         let has_commit_file = self.workspace.selected_file.is_some();
-        let commit_diff =
-            self.commit_diff_expanded && has_commit_file && !custom_tab_active && !task_active;
+        let commit_diff = pane == MainPane::Expanded;
         let active_project_file = self.active_open_project_file();
-        let project_file_active =
-            active_project_file.is_some() && !custom_tab_active && !task_active && !commit_diff;
-        let log_active = !custom_tab_active && !task_active && !commit_diff && !project_file_active;
+        let project_file_active = pane == MainPane::Files;
+        let log_active = pane == MainPane::History;
         let branches_panel_width = self.branches_ui.panel_width(available);
         let scale = self.ui_scale as f32 / 100.;
         let show_branch_column = self.branch_column_visible() && available >= px(490. * scale);
@@ -4679,11 +4679,16 @@ impl HistoryDetails {
         self.patch.as_deref()
     }
 
-    pub(super) fn right_preview_visible(&self) -> bool {
-        matches!(
-            self.visible_diff.get(),
-            Some(DiffPlace::Right | DiffPlace::Compact | DiffPlace::Review)
-        )
+    // Escape follows the displayed layout, including responsive fallbacks.
+    // A left-side review uses the same dismissal as a right-side preview.
+    pub(super) fn preview_position(&self) -> Option<CommitDetailsPosition> {
+        match self.visible_diff.get()? {
+            DiffPlace::Review | DiffPlace::Right | DiffPlace::Compact => {
+                Some(CommitDetailsPosition::Right)
+            }
+            DiffPlace::Bottom => Some(CommitDetailsPosition::Bottom),
+            DiffPlace::Expanded | DiffPlace::Fullscreen => None,
+        }
     }
 
     pub(super) fn review_visible(&self) -> bool {
@@ -9715,16 +9720,31 @@ mod tests {
             .visible_diff
             .set(DiffPlace::Review.visible_unless_parked(true));
         assert!(!details.diff_visible());
-        assert!(!details.right_preview_visible());
+        assert_eq!(details.preview_position(), None);
         details
             .visible_diff
             .set(DiffPlace::Review.visible_unless_parked(false));
         assert!(details.review_visible());
+        assert_eq!(
+            details.preview_position(),
+            Some(CommitDetailsPosition::Right)
+        );
+        for place in [DiffPlace::Expanded, DiffPlace::Fullscreen] {
+            details.visible_diff.set(Some(place));
+            assert_eq!(details.preview_position(), None);
+        }
         for place in [DiffPlace::Right, DiffPlace::Bottom, DiffPlace::Compact] {
             details.visible_diff.set(place.visible_unless_parked(true));
             assert!(details.diff_visible());
             assert!(!details.review_visible());
-            assert_eq!(details.right_preview_visible(), place != DiffPlace::Bottom);
+            assert_eq!(
+                details.preview_position(),
+                Some(if place == DiffPlace::Bottom {
+                    CommitDetailsPosition::Bottom
+                } else {
+                    CommitDetailsPosition::Right
+                })
+            );
         }
     }
 
