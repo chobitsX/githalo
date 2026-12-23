@@ -1619,6 +1619,11 @@ impl Workspace {
                 && row.last_fetch.is_none_or(|time| time < at)
             {
                 row.last_fetch = Some(at);
+                // With no tracking ref there is no FetchTime event, and an
+                // unchanged silent fetch won't trigger a new status read.
+                if row.failure.take().is_some() {
+                    row.publish();
+                }
                 self.bump_board_version();
             }
         }

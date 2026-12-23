@@ -105,7 +105,7 @@ fn wait_for(
     }
 }
 
-fn rename_fixture_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn rename_fixture_dir(from: &Path, to: &Path) -> std::io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         match fs::rename(from, to) {

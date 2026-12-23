@@ -379,6 +379,68 @@ pub(super) enum FullscreenDiffSource {
     CustomTab(u64),
 }
 
+// A task panel can also show the history, a pinned file or another tab.
+// Use the same precedence for rendering, navigation and keyboard commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainPane {
+    History,
+    Files,
+    Working,
+    Stash,
+    Shelf,
+    Expanded,
+    Custom(u64),
+    Fullscreen(FullscreenDiffSource),
+}
+
+impl MainPane {
+    fn resolve(
+        panel: Panel,
+        task_active: bool,
+        stash: StashSubTab,
+        custom: Option<u64>,
+        expanded: bool,
+        has_file: bool,
+    ) -> Self {
+        match (panel, task_active, custom) {
+            (Panel::ProjectFiles, _, _) => Self::Files,
+            (Panel::Commit, true, _) => Self::Working,
+            (Panel::Stash, true, _) => match stash {
+                StashSubTab::Stash => Self::Stash,
+                StashSubTab::Shelf => Self::Shelf,
+            },
+            (_, _, Some(id)) => Self::Custom(id),
+            _ if expanded => Self::Expanded,
+            _ if has_file => Self::Files,
+            _ => Self::History,
+        }
+    }
+
+    fn diff_source(self) -> Option<FullscreenDiffSource> {
+        match self {
+            Self::Files => None,
+            Self::History | Self::Expanded => Some(FullscreenDiffSource::Commit),
+            Self::Working => Some(FullscreenDiffSource::Working),
+            Self::Stash => Some(FullscreenDiffSource::Stash),
+            Self::Shelf => Some(FullscreenDiffSource::Shelf),
+            Self::Custom(id) => Some(FullscreenDiffSource::CustomTab(id)),
+            Self::Fullscreen(source) => Some(source),
+        }
+    }
+
+    fn visible_diff(self, rendered: Option<FullscreenDiffSource>) -> Option<FullscreenDiffSource> {
+        self.diff_source()
+            .filter(|source| Some(*source) == rendered)
+    }
+
+    fn inline_preview(
+        self,
+        position: Option<CommitDetailsPosition>,
+    ) -> Option<CommitDetailsPosition> {
+        position.filter(|_| self == Self::History)
+    }
+}
+
 pub struct DesktopView {
     #[cfg(target_os = "linux")]
     linux_window: linux_window::WindowFrame,
@@ -501,6 +563,7 @@ pub struct DesktopView {
     pub(super) fullscreen_restore_full_context: Option<bool>,
     pub(super) fullscreen_pending_line: Option<usize>,
     active_diff_patch: Option<Weak<history::ParsedPatch>>,
+    rendered_diff: std::cell::Cell<Option<FullscreenDiffSource>>,
     pub(super) commit_refs_expanded: bool,
     pub(super) multi_commit_details_expanded: bool,
     pub(super) multi_commit_details_height: Pixels,
@@ -686,7 +749,7 @@ impl DesktopView {
                         let mut order_changed = false;
                         let branches_pending = view.workspace.daily.branches_loading;
                         let mut decorations_only = first.is_decoration();
-                        let mut visible = view.apply_sidebar_update(first, &mut order_changed);
+                        let mut visible = view.apply_sidebar_update(first, &mut order_changed, cx);
                         // Drain already-queued updates in one batch so bursty background status
                         // completions coalesce into a single UI sync + repaint frame.
                         let mut drained = 1usize;
@@ -694,7 +757,8 @@ impl DesktopView {
                             match updates.try_recv() {
                                 Ok(next) => {
                                     decorations_only &= next.is_decoration();
-                                    visible |= view.apply_sidebar_update(next, &mut order_changed);
+                                    visible |=
+                                        view.apply_sidebar_update(next, &mut order_changed, cx);
                                     drained += 1;
                                 }
                                 Err(_) => break,
@@ -950,6 +1014,7 @@ impl DesktopView {
             fullscreen_restore_full_context: None,
             fullscreen_pending_line: None,
             active_diff_patch: None,
+            rendered_diff: Default::default(),
             commit_refs_expanded: prefs.commit_refs_expanded,
             multi_commit_details_expanded: false,
             multi_commit_details_height: px(220.),
@@ -2172,7 +2237,24 @@ impl DesktopView {
         }
     }
 
+    fn main_pane(&self) -> MainPane {
+        if let Some(source) = self.fullscreen_diff {
+            return MainPane::Fullscreen(source);
+        }
+        MainPane::resolve(
+            self.workspace.panel,
+            self.task_workspace_active,
+            self.stash_sub_tab,
+            self.custom_tabs.active_id,
+            self.commit_diff_expanded && self.workspace.selected_file.is_some(),
+            self.workspace.active_project_file.is_some(),
+        )
+    }
+
     fn diff_selection_host(&self, cx: &mut Context<Self>) -> history::DiffSelectionHost {
+        // Only an interactive text diff can receive selection commands. A hidden
+        // details dock, an image or a compact composer may keep a cached patch.
+        self.rendered_diff.set(self.main_pane().diff_source());
         let activate_view = cx.entity().downgrade();
         let menu_view = cx.entity().downgrade();
         history::DiffSelectionHost {
@@ -2216,39 +2298,13 @@ impl DesktopView {
     }
 
     fn resolve_active_diff_patch(&self) -> Option<Rc<history::ParsedPatch>> {
-        if let Some(source) = self.fullscreen_diff {
-            return match source {
-                FullscreenDiffSource::Commit => self.history_details.patch_rc(),
-                FullscreenDiffSource::Working => self.daily_ui.working_patch_rc(),
-                FullscreenDiffSource::Stash => self.stash_ui.patch_rc(),
-                FullscreenDiffSource::Shelf => self.shelf_ui.patch_rc(),
-                FullscreenDiffSource::CustomTab(tab_id) => self.custom_diff_patch_by_id(tab_id),
-            };
-        }
-        if let Some(active_id) = self.custom_tabs.active_id {
-            return self.custom_diff_patch_by_id(active_id);
-        }
-        let candidates = [
-            self.history_details.patch_rc(),
-            self.daily_ui.working_patch_rc(),
-            self.stash_ui.patch_rc(),
-            self.shelf_ui.patch_rc(),
-        ];
-        if let Some(active) = self.active_diff_patch.as_ref().and_then(Weak::upgrade)
-            && candidates
-                .iter()
-                .flatten()
-                .any(|cand| Rc::ptr_eq(cand, &active))
-        {
-            return Some(active);
-        }
-        match self.workspace.panel {
-            Panel::Commit => self.daily_ui.working_patch_rc(),
-            Panel::Stash => match self.stash_sub_tab {
-                StashSubTab::Stash => self.stash_ui.patch_rc(),
-                StashSubTab::Shelf => self.shelf_ui.patch_rc(),
-            },
-            _ => self.history_details.patch_rc(),
+        let source = self.main_pane().visible_diff(self.rendered_diff.get())?;
+        match source {
+            FullscreenDiffSource::Commit => self.history_details.patch_rc(),
+            FullscreenDiffSource::Working => self.daily_ui.working_patch_rc(),
+            FullscreenDiffSource::Stash => self.stash_ui.patch_rc(),
+            FullscreenDiffSource::Shelf => self.shelf_ui.patch_rc(),
+            FullscreenDiffSource::CustomTab(tab_id) => self.custom_diff_patch_by_id(tab_id),
         }
     }
 
@@ -3963,6 +4019,7 @@ impl Render for DesktopView {
         #[cfg(target_os = "linux")]
         self.linux_window.update(window, cx);
         self.images.begin_frame(window, cx);
+        self.rendered_diff.set(None);
         self.tag_locations.begin_frame();
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
@@ -4001,6 +4058,8 @@ impl Render for DesktopView {
                 if view.dismiss_cross_flyout(window, cx) {
                     return;
                 }
+                let pane = view.main_pane();
+                let inline = pane.inline_preview(view.history_details.inline_preview.get());
                 if view.popup_menu_visible {
                     view.close_popup_menu(cx);
                     view.focus.focus(window, cx);
@@ -4028,47 +4087,46 @@ impl Render for DesktopView {
                     view.dismiss_search(&view.search, window, cx);
                 } else if view.dismiss_group_inspection(cx) {
                     view.focus.focus(window, cx);
-                } else if view.history_details.right_preview_visible.get()
+                } else if pane == MainPane::Files {
+                    // A file preview can leave focus at the root. Escape must
+                    // not dismiss a diff, search or multi-selection behind it.
+                    view.dismiss_editor_bars(window, cx);
+                } else if inline == Some(CommitDetailsPosition::Right)
                     && view.workspace.selected_file.is_some()
                 {
                     view.close_diff(cx);
                     view.log_focus.focus(window, cx);
-                } else if view.compact_history_details
-                    && !view.task_workspace_active
-                    && view.workspace.active_project_file.is_none()
-                    && !view.commit_diff_expanded
-                    && view.custom_tabs.active_id.is_none()
+                } else if pane == MainPane::History
+                    && view.compact_history_details
                     && view.main_content_width(window.viewport_size().width)
                         < px(680. * view.ui_scale as f32 / 100.)
                 {
                     view.compact_history_details = false;
                     cx.notify();
-                } else if view.dismiss_editor_bars(window, cx) {
-                    // Closed find/replace or go-to-line bar inside the active code editor.
-                } else if let Some(active_id) = view.custom_tabs.active_id {
+                } else if let MainPane::Custom(active_id) = pane {
                     view.custom_tabs.close(active_id);
                     cx.notify();
-                } else if view.working_patch_open()
+                } else if pane == MainPane::Working
                     && view.daily_ui.compact_composer_open
                     && window.viewport_size().height < px(600. * view.ui_scale as f32 / 100.)
                 {
                     view.daily_ui.compact_composer_open = false;
                     view.focus.focus(window, cx);
                     cx.notify();
-                } else if view.working_patch_open() {
+                } else if pane == MainPane::Working {
                     view.task_workspace_active = false;
                     view.dispatch_daily(DailyAction::CloseChange, cx);
-                } else if view.stash_patch_open() {
+                } else if pane == MainPane::Stash {
                     view.close_stash_patch(cx);
-                } else if view.shelf_patch_open() {
+                } else if pane == MainPane::Shelf {
                     view.close_shelf_patch(cx);
-                } else if view.commit_diff_expanded && view.workspace.selected_file.is_some() {
+                } else if pane == MainPane::Expanded {
                     view.commit_diff_expanded = false;
                     cx.notify();
                 } else if !view.search.read(cx).text().is_empty() {
                     view.search
                         .update(cx, |search, cx| search.clear(window, cx));
-                } else if view.workspace.selected_file.is_some() {
+                } else if inline.is_some() && view.workspace.selected_file.is_some() {
                     view.close_diff(cx);
                 } else if view.workspace.selected_commits.len() > 1
                     && let Some(primary) = view
@@ -4301,9 +4359,66 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
+        CommitDetailsPosition, FullscreenDiffSource as Diff, MainPane, Panel, StashSubTab,
         WindowCloseAction, format_sync_badge_count, should_reload_on_window_activation,
         window_close_action,
     };
+
+    #[test]
+    fn file_previews_cannot_select_copy_or_dismiss_background_diffs() {
+        for panel in [Panel::ProjectFiles, Panel::Commit, Panel::Stash] {
+            let pane = MainPane::resolve(panel, false, StashSubTab::Stash, None, false, true);
+            assert_eq!(pane, MainPane::Files);
+            for source in [Diff::Commit, Diff::Working, Diff::Stash, Diff::Shelf] {
+                assert_eq!(pane.visible_diff(Some(source)), None);
+            }
+            for side in [CommitDetailsPosition::Right, CommitDetailsPosition::Bottom] {
+                assert_eq!(pane.inline_preview(Some(side)), None);
+                assert_eq!(MainPane::History.inline_preview(Some(side)), Some(side));
+            }
+        }
+        assert_eq!(MainPane::History.inline_preview(None), None);
+        assert_eq!(MainPane::History.visible_diff(None), None);
+    }
+
+    #[test]
+    fn diff_shortcuts_follow_the_visible_tab_including_fullscreen() {
+        use StashSubTab::{Shelf, Stash};
+        let pane = MainPane::resolve;
+        for (current, source) in [
+            (
+                pane(Panel::Commit, false, Stash, None, false, false),
+                Diff::Commit,
+            ),
+            (
+                pane(Panel::Commit, true, Stash, Some(7), true, true),
+                Diff::Working,
+            ),
+            (
+                pane(Panel::Stash, true, Stash, None, false, true),
+                Diff::Stash,
+            ),
+            (
+                pane(Panel::Stash, true, Shelf, None, false, true),
+                Diff::Shelf,
+            ),
+            (
+                pane(Panel::Commit, false, Stash, None, true, true),
+                Diff::Commit,
+            ),
+            (
+                pane(Panel::Commit, false, Stash, Some(7), true, true),
+                Diff::CustomTab(7),
+            ),
+        ] {
+            assert_eq!(current.visible_diff(Some(source)), Some(source));
+            assert_eq!(current.visible_diff(Some(Diff::CustomTab(8))), None);
+            assert_eq!(
+                MainPane::Fullscreen(source).visible_diff(Some(source)),
+                Some(source)
+            );
+        }
+    }
 
     #[test]
     fn close_exits_fullscreen_diff_before_asking_about_edits() {

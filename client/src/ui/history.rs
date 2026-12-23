@@ -31,7 +31,6 @@ use gpui::{
     fill, point, prelude::*, px, relative, rems, rgb, rgba, size, uniform_list,
 };
 
-use super::DesktopView;
 use super::branches::short_branch_display;
 use super::change_menu::{CommitChangeDirTarget, CommitChangeFileTarget};
 use super::components::*;
@@ -39,7 +38,9 @@ use super::file_icons::{file_type_icon, folder_type_icon};
 use super::graph;
 use super::overlay::MenuKind;
 use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
-use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
+use super::{
+    DesktopView, LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev, MainPane,
+};
 
 mod columns;
 mod dock;
@@ -109,23 +110,22 @@ impl DesktopView {
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
+        self.history_details.inline_preview.set(None);
         if self.workspace.panel == super::Panel::ProjectFiles {
-            self.history_details.right_preview_visible.set(false);
             return self.project_files_pane(available, cx);
         }
-        let working_diff = self.working_patch_open();
-        let stash_diff = self.stash_patch_open();
-        let shelf_diff = self.shelf_patch_open();
+        let pane = self.main_pane();
+        let working_diff = pane == MainPane::Working;
+        let stash_diff = pane == MainPane::Stash;
+        let shelf_diff = pane == MainPane::Shelf;
         let task_active = working_diff || stash_diff || shelf_diff;
         let custom_tab = self.custom_tabs.active();
-        let custom_tab_active = custom_tab.is_some() && !task_active;
+        let custom_tab_active = matches!(pane, MainPane::Custom(_));
         let has_commit_file = self.workspace.selected_file.is_some();
-        let commit_diff =
-            self.commit_diff_expanded && has_commit_file && !custom_tab_active && !task_active;
+        let commit_diff = pane == MainPane::Expanded;
         let active_project_file = self.active_open_project_file();
-        let project_file_active =
-            active_project_file.is_some() && !custom_tab_active && !task_active && !commit_diff;
-        let log_active = !custom_tab_active && !task_active && !commit_diff && !project_file_active;
+        let project_file_active = pane == MainPane::Files;
+        let log_active = pane == MainPane::History;
         let branches_panel_width = self.branches_ui.panel_width(available);
         let scale = self.ui_scale as f32 / 100.;
         let show_branch_column = self.branch_column_visible() && available >= px(490. * scale);
@@ -147,9 +147,6 @@ impl DesktopView {
             } else {
                 self.show_commit_details
             };
-        self.history_details
-            .right_preview_visible
-            .set(log_active && details_visible && !details_bottom && has_commit_file);
         let log_tab_title = tr!(LOG_HISTORY);
         // Other task panels may explicitly open a source file alongside a diff.
         // Switching back to History should not carry over the Files tab strip.
@@ -1360,6 +1357,9 @@ impl DesktopView {
             .border_l_1()
             .border_color(rgb(theme().border));
         if let Some(path) = self.workspace.selected_file.as_deref() {
+            self.history_details
+                .inline_preview
+                .set(Some(CommitDetailsPosition::Right));
             return panel.child(self.right_diff_preview(path, width - px(1.), height, cx));
         }
         let selected_commits = self.resolve_selected_commits();
@@ -1507,6 +1507,11 @@ impl DesktopView {
         }
 
         let scale = self.ui_scale as f32 / 100.;
+        if self.workspace.selected_file.is_some() {
+            self.history_details
+                .inline_preview
+                .set(Some(CommitDetailsPosition::Bottom));
+        }
         if width < px(560. * scale) {
             if let Some(path) = self.workspace.selected_file.as_deref() {
                 return div()
@@ -4454,7 +4459,7 @@ pub(super) struct HistoryDetails {
     delay: LoadingDelay,
     selection: DetailSelection,
     pub(super) preview: preview::PreviewState,
-    pub(super) right_preview_visible: Cell<bool>,
+    pub(super) inline_preview: Cell<Option<CommitDetailsPosition>>,
     file_click: Option<Point<Pixels>>,
     body_expanded: bool,
     // A narrow preview has its own temporary layout, independent of the

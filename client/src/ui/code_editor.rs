@@ -1,8 +1,6 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
-#[cfg(test)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -379,6 +377,16 @@ impl CodeEditor {
 
     pub(super) fn base_revision(&self) -> u64 {
         self.base_revision
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn rename(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.path = path;
+        self.invalidate_layout_for_style_change(cx);
+        self.rehighlight(cx);
     }
 
     pub(super) fn sync_saved_revision(

@@ -480,6 +480,10 @@ fn fetch_remote(root: &Path, name: &OsStr) -> Result<OsString, String> {
     if let Some(remote) = preferred_config(root, &branch_key(name, ".remote"))? {
         return Ok(remote);
     }
+    default_remote(root)
+}
+
+pub(super) fn default_remote(root: &Path) -> Result<OsString, String> {
     let output = checked(
         read_command(root).arg("remote"),
         tr!(REMOTE_FAILED_READ_GIT_REMOTES),
@@ -670,6 +674,33 @@ fn display_url(url: &[u8]) -> Result<OsString, String> {
     os_string(&[prefix, host, path].concat())
 }
 
+// Pure mapping shared with branch summaries. A preview must additionally
+// validate the resulting reference before any operation can use it.
+pub(super) fn mapped_tracking_ref(
+    source: &[u8],
+    rules: &[OsString],
+) -> Result<Option<OsString>, String> {
+    for rule in rules {
+        let rule = rule.as_encoded_bytes();
+        let rule = rule.strip_prefix(b"+").unwrap_or(rule);
+        let Some((from, to)) = split_at_byte(rule, b':') else {
+            continue;
+        };
+        let Some(capture) = refspec_match(from, source) else {
+            continue;
+        };
+        if to.is_empty() {
+            continue;
+        }
+        let name = match split_at_byte(to, b'*') {
+            Some((prefix, suffix)) => os_string(&[prefix, capture, suffix].concat())?,
+            None => os_string(to)?,
+        };
+        return Ok(Some(name));
+    }
+    Ok(None)
+}
+
 fn tracking_ref(
     state: &WorktreeState,
     remote: &OsStr,
@@ -688,22 +719,7 @@ fn tracking_ref(
     {
         return Err(tr!(REMOTE_FETCH_RULES_EXCLUDE_SELECTED_REFERENCE).into());
     }
-    for rule in rules {
-        let rule = rule.as_encoded_bytes();
-        let rule = rule.strip_prefix(b"+").unwrap_or(rule);
-        let Some((from, to)) = split_at_byte(rule, b':') else {
-            continue;
-        };
-        let Some(capture) = refspec_match(from, source) else {
-            continue;
-        };
-        if to.is_empty() {
-            continue;
-        }
-        let name = match split_at_byte(to, b'*') {
-            Some((prefix, suffix)) => os_string(&[prefix, capture, suffix].concat())?,
-            None => os_string(to)?,
-        };
+    if let Some(name) = mapped_tracking_ref(source, &rules)? {
         check_ref(root, &name)?;
         if [
             HEADS,

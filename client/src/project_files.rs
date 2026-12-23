@@ -69,6 +69,17 @@ pub enum ProjectFileContent {
     },
 }
 
+/// Map both the renamed entry and open descendants, without adding a trailing
+/// separator to a file or matching siblings with a common name prefix.
+pub fn renamed_path(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+    let tail = path.strip_prefix(from).ok()?;
+    Some(if tail.as_os_str().is_empty() {
+        to.to_owned()
+    } else {
+        to.join(tail)
+    })
+}
+
 fn validate_relative(relative: &Path, allow_empty: bool) -> Result<(), String> {
     let mut components = relative.components().peekable();
     if components.peek().is_none() {
@@ -338,12 +349,11 @@ fn read_resolved(real: &Path, relative: &Path) -> Result<ProjectFileContent, Str
         return Ok(ProjectFileContent::Directory);
     }
     let total_bytes = meta.len();
-    let mut file = fs::File::open(real)
+    let file = fs::File::open(real)
         .map_err(|e| tr_format!(FileFailedOpen, relative = relative.display(), e))?;
     let mut buf = Vec::new();
     let read_cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
-    Read::by_ref(&mut file)
-        .take(read_cap)
+    file.take(read_cap)
         .read_to_end(&mut buf)
         .map_err(|e| tr_format!(FileFailedReadRelativeE, relative = relative.display(), e))?;
     let truncated = buf.len() > MAX_PREVIEW_BYTES;
@@ -514,7 +524,35 @@ pub fn rename_entry(root: &Path, from: &Path, to: &Path) -> Result<(), String> {
             )
         })?;
     }
-    fs::rename(&src, &dst).map_err(|e| {
+    #[cfg(not(windows))]
+    let result = fs::rename(&src, &dst);
+    #[cfg(windows)]
+    let result = {
+        // Windows can deny a directory move while a preview still has a child
+        // open. This runs on the file I/O worker, never the window thread.
+        let mut result = move_without_replacing(&src, &dst);
+        for delay in [10, 20, 40, 80, 160] {
+            use windows_sys::Win32::Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+            };
+            let code = result.as_ref().err().and_then(|e| e.raw_os_error());
+            if !matches!(
+                code.map(|c| c as u32),
+                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            if resolve_existing_nofollow_leaf(root, from)? != src
+                || resolve_new_target(root, to)? != dst
+            {
+                break;
+            }
+            result = move_without_replacing(&src, &dst);
+        }
+        result
+    };
+    result.map_err(|e| {
         tr_format!(
             FileFailedRename,
             from = from.display(),
@@ -522,6 +560,28 @@ pub fn rename_entry(root: &Path, from: &Path, to: &Path) -> Result<(), String> {
             e
         )
     })
+}
+
+// Unlike fs::rename on Windows, a move with flags zero fails atomically if
+// another writer created the destination after our initial existence check.
+#[cfg(windows)]
+fn move_without_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    let wide = |path: &Path| {
+        let mut units: Vec<_> = path.as_os_str().encode_wide().collect();
+        if units.contains(&0) {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+        }
+        units.push(0);
+        Ok(units)
+    };
+    let (src, dst) = (wide(src)?, wide(dst)?);
+    // SAFETY: Both buffers are NUL-terminated and live for the duration of the call.
+    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 pub fn delete_entry(root: &Path, relative: &Path) -> Result<(), String> {
@@ -865,6 +925,37 @@ pub fn git_status_map(root: &Path) -> BTreeMap<PathBuf, FileGitStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_rename_waits_for_brief_read_and_never_replaces_a_new_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let src = root.join("draft.txt");
+        let dst = root.join("moved.txt");
+        fs::write(&src, b"draft").unwrap();
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&src)
+            .unwrap();
+        assert!(move_without_replacing(&src, &dst).is_err());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(40));
+                drop(reader);
+            });
+            rename_entry(&root, Path::new("draft.txt"), Path::new("moved.txt")).unwrap();
+        });
+        // Simulate a destination created between validation and the OS move.
+        fs::write(&src, b"new").unwrap();
+        assert!(move_without_replacing(&dst, &src).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"draft");
+    }
 
     #[test]
     fn file_crud_and_security_boundaries() {

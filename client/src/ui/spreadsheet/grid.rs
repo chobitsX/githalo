@@ -37,6 +37,15 @@ pub(super) struct Position {
 }
 
 impl Position {
+    pub(super) fn fits(&self, sheet: &Sheet) -> bool {
+        let (_, Address(row, col)) = self.corners();
+        row < sheet.rows && col < sheet.cols
+    }
+
+    pub(super) fn can_preview(&self, sheet: &Sheet) -> bool {
+        self.x == 0. && self.y == 0. && self.fits(sheet)
+    }
+
     fn corners(&self) -> (Address, Address) {
         (
             Address(
@@ -566,6 +575,81 @@ impl Workbook {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spreadsheet_pinned_tab_restores_sheet_range_offsets_and_widths_after_partial_load() {
+        let mut saved = PinnedLocations::default();
+        let path = PathBuf::from("财务/报表.xlsx");
+        let position = Position {
+            active: Address(900, 17),
+            anchor: Address(895, 15),
+            x: 1510.,
+            y: 25000.,
+            widths: BTreeMap::from([(15, 200.)]),
+        };
+        let other = Position {
+            active: Address(5, 8),
+            ..Default::default()
+        };
+        saved.remember(
+            path.clone(),
+            7,
+            Location {
+                names: vec!["总计".into(), "明细".into()],
+                index: 1,
+                positions: BTreeMap::from([("总计".into(), other)]),
+                position,
+            },
+        );
+        let mut restored = saved.take(&path, 7);
+        assert_eq!(restored.names[restored.index], "明细");
+        assert_eq!(restored.positions["总计"].active, Address(5, 8));
+        let mut sheet = Sheet::default();
+        sheet.rows = 400;
+        sheet.cols = 30;
+        assert!(!restored.position.can_preview(&sheet));
+        assert!(Position::default().can_preview(&sheet));
+        sheet.rows = 1200;
+        assert!(restored.position.fits(&sheet));
+        assert!(!restored.position.can_preview(&sheet));
+        let mut layout = Layout {
+            bounds: rect(0., 0., 850., 550.),
+            scale: 1.,
+            ..Default::default()
+        };
+        layout.visible(&mut restored.position, &sheet, false);
+        assert_eq!(restored.position.label(), "P896:R901");
+        assert_eq!((restored.position.x, restored.position.y), (1510., 25000.));
+        assert_eq!(restored.position.widths[&15], 200.);
+        sheet.cols = 16;
+        assert!(!restored.position.fits(&sheet));
+    }
+
+    #[test]
+    fn spreadsheet_pinned_locations_reject_closed_renamed_and_reloaded_tabs_and_evict_oldest() {
+        let mut saved = PinnedLocations::default();
+        let path = |i: usize| PathBuf::from(format!("tab-{i}.xlsx"));
+        let location = || Location {
+            names: vec!["first".into(), "second".into()],
+            index: 1,
+            ..Default::default()
+        };
+        for i in 0..=PINNED_LOCATIONS {
+            saved.remember(path(i), 1, location());
+        }
+        assert_eq!(saved.0.len(), PINNED_LOCATIONS);
+        assert_eq!(saved.take(&path(0), 1).index, 0);
+        assert_eq!(saved.take(&path(1), 2).index, 0);
+        assert_eq!(saved.take(&path(1), 1).index, 0);
+        let still_open = path(3);
+        let renamed = PathBuf::from("renamed.xlsx");
+        saved.retain_open(&HashSet::from([&still_open, &renamed]));
+        assert_eq!(saved.take(&path(2), 1).index, 0);
+        assert_eq!(saved.take(&renamed, 1).index, 0);
+        assert_eq!(saved.take(&still_open, 1).index, 1);
+        assert!(saved.0.is_empty());
+    }
+
     #[test]
     fn spreadsheet_column_names_and_ranges() {
         assert_eq!(column(25), "Z");

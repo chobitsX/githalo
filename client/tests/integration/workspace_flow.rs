@@ -248,6 +248,140 @@ fn behind(count: u64) -> Option<SyncCounts> {
 }
 
 #[test]
+fn project_file_recreate_replaces_stale_tab_and_saves_against_new_version() {
+    use githalo::project_files::ProjectFileContent;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "recreate", "base");
+    let path = PathBuf::from("old.txt");
+    fs::write(repo.join(&path), "ORIGINAL").unwrap();
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("initial history", settled);
+    h.workspace
+        .dispatch(Action::PreviewProjectFile(path.clone()));
+    h.wait("load previous file", |w| {
+        w.open_project_files[0].version.is_some()
+    });
+    let old = h.workspace.open_project_files[0].version;
+    h.workspace
+        .dispatch(Action::OpenProjectFile("README.md".into()));
+    fs::rename(repo.join(&path), root.join("backup.txt")).unwrap();
+    h.workspace
+        .dispatch(Action::CreateProjectFile(path.clone()));
+    h.wait("read new file", |w| {
+        w.active_project_file.as_ref() == Some(&path) && !w.open_project_files[0].loading
+    });
+    assert_eq!(h.workspace.open_project_files.len(), 2);
+    let open = &h.workspace.open_project_files[0];
+    assert!(!open.preview && open.version.is_some() && open.version != old);
+    assert!(
+        matches!(&open.content, Some(ProjectFileContent::Text { content, .. }) if content.is_empty())
+    );
+    h.workspace.dispatch(Action::SaveProjectFile {
+        path: path.clone(),
+        content: "new".into(),
+    });
+    h.wait("save new file", |w| w.open_project_files[0].from_save);
+    assert_eq!(fs::read(repo.join(path)).unwrap(), b"new");
+    assert_eq!(fs::read(root.join("backup.txt")).unwrap(), b"ORIGINAL");
+}
+
+#[test]
+fn project_file_directory_rename_keeps_tabs_and_retargets_pending_reads() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "move", "base");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("initial history", settled);
+    h.workspace
+        .dispatch(Action::OpenProjectFile(MAIN_FILE.into()));
+    h.wait("initial text", |w| {
+        w.open_project_files[0].version.is_some()
+    });
+    let expected = h.workspace.open_project_files[0].version;
+    fs::write(repo.join("src/other.txt"), "pending").unwrap();
+    h.workspace
+        .dispatch(Action::PreviewProjectFile("src/other.txt".into()));
+    h.workspace.dispatch(Action::RenameProjectEntry {
+        from: "src".into(),
+        to: "nested".into(),
+    });
+    h.wait("rename directory and finish reads", |w| {
+        w.active_project_file.as_deref() == Some(Path::new("nested/other.txt"))
+            && w.open_project_files
+                .iter()
+                .all(|f| !f.loading && f.version.is_some())
+    });
+    assert_eq!(
+        h.workspace.open_project_files[0].path,
+        Path::new("nested/main.rs")
+    );
+    assert_eq!(h.workspace.open_project_files[0].version, expected);
+    assert!(h.workspace.open_project_files[1].preview);
+    h.workspace
+        .dispatch(Action::CloseProjectFile("nested/other.txt".into()));
+    assert_eq!(
+        h.workspace.active_project_file.as_deref(),
+        Some(Path::new("nested/main.rs"))
+    );
+    h.workspace.dispatch(Action::SaveProjectFile {
+        path: "nested/main.rs".into(),
+        content: "moved".into(),
+    });
+    h.wait("save renamed file", |w| w.open_project_files[0].from_save);
+    assert!(!repo.join(MAIN_FILE).exists());
+    assert_eq!(fs::read(repo.join("nested/main.rs")).unwrap(), b"moved");
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn project_file_rename_reclassifies_spreadsheet_and_clears_stale_text_version() {
+    use githalo::project_files::ProjectFileContent;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "type", "base");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    h.wait("initial history", settled);
+    h.workspace
+        .dispatch(Action::OpenProjectFile(MAIN_FILE.into()));
+    h.wait("load original", |w| {
+        w.open_project_files[0].version.is_some()
+    });
+    let mut from = PathBuf::from(MAIN_FILE);
+    for (name, kind) in [
+        ("a.xlsx", ProjectFileContent::Spreadsheet),
+        ("b.png", ProjectFileContent::Image),
+        ("c.xlsx", ProjectFileContent::Spreadsheet),
+    ] {
+        let to = PathBuf::from(name);
+        h.workspace.dispatch(Action::RenameProjectEntry {
+            from,
+            to: to.clone(),
+        });
+        h.wait("rename", |w| w.active_project_file.as_ref() == Some(&to));
+        let open = &h.workspace.open_project_files[0];
+        assert_eq!(open.content.as_ref(), Some(&kind));
+        assert!(open.version.is_none() && open.prepared.is_none() && !open.loading);
+        from = to;
+    }
+    h.workspace.dispatch(Action::RenameProjectEntry {
+        from,
+        to: MAIN_FILE.into(),
+    });
+    h.wait("back to text", |w| {
+        w.active_project_file.as_deref() == Some(Path::new(MAIN_FILE))
+            && w.open_project_files[0].version.is_some()
+    });
+    assert!(matches!(
+        h.workspace.open_project_files[0].content,
+        Some(ProjectFileContent::Text { .. })
+    ));
+}
+
+#[test]
 fn selections_and_project_files_follow_the_worktree_and_groups_reopen() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -973,7 +1107,7 @@ fn group_fetch_isolates_authentication_failure_and_a_missing_worktree() {
     harness.workspace.dispatch(Action::Select(healthy_id));
     harness.wait("select the healthy worktree", settled);
     git(&remote, &["update-ref", "refs/heads/base", UPSTREAM]);
-    fs::rename(&missing, &repaired).unwrap();
+    super::sync_recovery::rename_fixture_dir(&missing, &repaired).unwrap();
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
     // This account is a test string. Explicit credentials keep curl from consulting netrc.
@@ -3890,4 +4024,169 @@ fn project_file_preview_pins_binary_views_without_reopening_them() {
         assert_eq!(file.version, None);
         assert_eq!(file.revision, revision);
     }
+}
+
+#[test]
+fn sync_focus_fetch_recovers_without_an_upstream_or_ref_changes() {
+    use githalo::workspace::ComparisonIssue;
+
+    for (args, expected) in [
+        (
+            &["branch", "--unset-upstream"][..],
+            ComparisonIssue::NoUpstream,
+        ),
+        (&["switch", "-q", "--detach"][..], ComparisonIssue::Detached),
+    ] {
+        let directory = tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let remote = bare_remote(&root);
+        let repo = clone_worktree(&root, &remote, "offline", "base");
+        git(&repo, args);
+        let mut h = Harness::open(&root.join("workspace.sqlite3"));
+        let id = h.add_repo(&repo, None);
+        h.wait("load untracked checkout", |w| {
+            settled(w) && w.repo(id).unwrap().branch_summary.is_some()
+        });
+        let row = h.workspace.repo(id).unwrap();
+        assert_eq!(row.comparison_issue(), Some(expected));
+        let original_issue = row.issue.clone();
+        let offline = root.join("offline.git");
+        fs::rename(&remote, &offline).unwrap();
+        h.workspace.dispatch(Action::FetchRepo(id));
+        h.wait("record manual fetch failure", |w| {
+            settled(w)
+                && w.repo(id).unwrap().comparison_issue() == Some(ComparisonIssue::FetchFailed)
+        });
+        assert!(h.workspace.repo(id).unwrap().branch_counts_stale());
+        fs::rename(&offline, &remote).unwrap();
+        assert!(h.workspace.reserve_focus_fetch());
+        h.workspace.start_focus_fetch(&[id]);
+        h.wait("recover on focus", |w| {
+            settled(w) && !w.focus_fetch_active()
+        });
+        let row = h.workspace.repo(id).unwrap();
+        assert!(row.last_fetch.is_some());
+        assert_eq!(row.comparison_issue(), Some(expected));
+        assert_eq!(row.issue, original_issue);
+        assert!(!row.branch_counts_stale());
+        assert!(
+            h.workspace
+                .summary_is_current(row.branch_summary.as_ref().unwrap())
+        );
+    }
+}
+
+#[test]
+fn sync_focus_fetch_preserves_failure_on_partial_recovery_without_upstream() {
+    use githalo::workspace::ComparisonIssue;
+
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let repo = clone_worktree(&root, &remote, "partial", "base");
+    git(&repo, &["branch", "--unset-upstream"]);
+    git(&repo, &["remote", "add", "offline", "../missing.git"]);
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    let id = h.add_repo(&repo, None);
+    h.workspace.dispatch(Action::FetchRepo(id));
+    h.wait("report unavailable second remote", |w| {
+        settled(w) && w.repo(id).unwrap().comparison_issue() == Some(ComparisonIssue::FetchFailed)
+    });
+    assert!(h.workspace.reserve_focus_fetch());
+    h.workspace.start_focus_fetch(&[id]);
+    h.wait("finish partial focus fetch", |w| !w.focus_fetch_active());
+    let row = h.workspace.repo(id).unwrap();
+    assert!(h.workspace.auto_fetch_failed(id));
+    assert!(row.last_fetch.is_none());
+    assert_eq!(row.comparison_issue(), Some(ComparisonIssue::FetchFailed));
+    assert!(row.branch_counts_stale());
+}
+
+#[test]
+fn sync_explicit_push_rules_match_the_direct_preview() {
+    use githalo::branch_ops::{RemoteOperation, preview_push};
+
+    for rule in [
+        "refs/heads/upstream:refs/heads/base",
+        "upstream:base",
+        "HEAD:refs/heads/base",
+        "refs/heads/upstream:base",
+    ] {
+        let directory = tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let remote = bare_remote(&root);
+        let repo = root.join("rules");
+        successful_git(
+            git_command(&root)
+                .args(["clone", "--quiet", "--no-local", "--branch", "upstream"])
+                .arg(githalo::platform::git_path(&remote))
+                .arg(githalo::platform::git_path(&repo)),
+        );
+        git(&repo, &["config", "push.default", "current"]);
+        git(&repo, &["config", "remote.origin.push", rule]);
+        let mut h = Harness::open(&root.join("workspace.sqlite3"));
+        let id = h.add_repo(&repo, None);
+        h.wait("read push counts", |w| {
+            settled(w) && w.repo(id).unwrap().branch_summary.is_some()
+        });
+        let row = h.workspace.repo(id).unwrap();
+        let preview = preview_push(&row.target).unwrap();
+        assert_eq!(
+            preview.remote_ref(),
+            std::ffi::OsStr::new("refs/heads/base")
+        );
+        let summary = row.branch_summary.as_ref().unwrap();
+        assert_eq!(summary.totals.ahead, 1, "{rule}");
+        assert_eq!(summary.candidates(RemoteOperation::Push).len(), 1, "{rule}");
+        assert!(summary.current().unwrap().matches(&preview), "{rule}");
+        assert!(!summary.incomplete, "{rule}");
+    }
+}
+
+#[test]
+fn sync_shorthand_pushes_use_distinct_custom_tracking_refs_in_one_batch() {
+    use githalo::branch_ops::{RemoteOperation, preview_push_branch};
+
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let repo = clone_worktree(&root, &remote, "custom", "upstream");
+    git(
+        &repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/cache/*",
+        ],
+    );
+    git(&repo, &["fetch", "--quiet", "origin"]);
+    git(&repo, &["branch", "--no-track", "other", "HEAD"]);
+    git(&repo, &["branch", "--no-track", "missing", "HEAD"]);
+    for rule in ["upstream:base", "other:local", "missing:absent"] {
+        git(&repo, &["config", "--add", "remote.origin.push", rule]);
+    }
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    let id = h.add_repo(&repo, None);
+    h.wait("compare separate mapped targets", |w| {
+        settled(w) && w.repo(id).unwrap().branch_summary.is_some()
+    });
+    let row = h.workspace.repo(id).unwrap();
+    let summary = row.branch_summary.as_ref().unwrap();
+    assert_eq!(summary.candidates(RemoteOperation::Push).len(), 2);
+    assert_eq!(summary.totals.ahead, 2);
+    for (name, diverged) in [("refs/heads/upstream", false), ("refs/heads/other", true)] {
+        let branch = summary.branch(name.as_ref(), UPSTREAM).unwrap();
+        assert_eq!(branch.push_diverged, diverged);
+        assert_eq!(branch.counts.ahead, 1);
+        let preview = preview_push_branch(&row.target, name.as_ref()).unwrap();
+        assert!(branch.matches(&preview));
+    }
+    assert!(summary.incomplete);
+    assert!(
+        summary
+            .branch("refs/heads/missing".as_ref(), UPSTREAM)
+            .unwrap()
+            .push
+            .is_none()
+    );
 }
