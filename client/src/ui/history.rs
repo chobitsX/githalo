@@ -110,7 +110,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         if self.workspace.panel == super::Panel::ProjectFiles {
-            self.history_details.right_preview_visible.set(false);
+            self.history_details.visible_diff.set(None);
             return self.project_files_pane(available, cx);
         }
         let working_diff = self.working_patch_open();
@@ -119,6 +119,10 @@ impl DesktopView {
         let task_active = working_diff || stash_diff || shelf_diff;
         let custom_tab = self.custom_tabs.active();
         let custom_tab_active = custom_tab.is_some() && !task_active;
+        // Only a file opened from this commit's tree shares its navigation.
+        // Independent comparisons and snapshots of other revisions stay standalone.
+        let tree_tab =
+            custom_tab.filter(|tab| !task_active && self.current_snapshot_path(tab).is_some());
         let has_commit_file = self.workspace.selected_file.is_some();
         let commit_diff =
             self.commit_diff_expanded && has_commit_file && !custom_tab_active && !task_active;
@@ -142,8 +146,9 @@ impl DesktopView {
             show_branch_column,
             self.commit_diff_in_history && has_commit_file,
         );
-        let details_bottom = place == DiffPlace::Bottom;
-        let compact_history = place == DiffPlace::Compact;
+        let details_bottom =
+            place == DiffPlace::Bottom || (place == DiffPlace::Compact && tree_tab.is_some());
+        let compact_history = place == DiffPlace::Compact && tree_tab.is_none();
         // A requested file preview may temporarily reveal a hidden dock.
         // Do not change the user's saved layout preference.
         let details_visible = (has_commit_file && self.history_details.preview.located)
@@ -152,10 +157,21 @@ impl DesktopView {
             } else {
                 self.show_commit_details
             };
-        let reviewing = log_active && details_visible && place == DiffPlace::Review;
-        self.history_details
-            .right_preview_visible
-            .set(log_active && details_visible && !details_bottom && has_commit_file);
+        let visible_diff = if commit_diff {
+            Some(DiffPlace::Expanded)
+        } else if log_active && details_visible && has_commit_file {
+            place.visible_unless_parked(self.history_details.diff_parked)
+        } else {
+            None
+        };
+        self.history_details.visible_diff.set(visible_diff);
+        let reviewing = visible_diff == Some(DiffPlace::Review);
+        let log_selected = log_active && !reviewing;
+        let inline_path = self
+            .workspace
+            .selected_file
+            .as_deref()
+            .filter(|_| visible_diff.is_some_and(DiffPlace::inline));
         let log_tab_title = tr!(LOG_HISTORY);
         // Other task panels may explicitly open a source file alongside a diff.
         // Switching back to History should not carry over the Files tab strip.
@@ -221,118 +237,80 @@ impl DesktopView {
                             .gap(px(4.))
                             .child(
                                 self.main_tabs.tab(
-                                    (log_active && !reviewing).then_some(Tab::History),
-                                    workspace_tab(
-                                        "log-tab",
-                                        log_tab_title,
-                                        log_active && !reviewing,
-                                    )
-                                    .child(icon(
-                                        Icon::Branch,
-                                        if log_active && !reviewing {
-                                            theme().brand_text
-                                        } else {
-                                            theme().muted
-                                        },
-                                    ))
-                                    .child(elide(log_tab_title).max_w(px(240.)))
-                                    .when(
-                                        !log_active || reviewing,
-                                        |tab| {
-                                            tab.on_click(cx.listener(move |view, _, window, cx| {
-                                                if reviewing {
-                                                    view.close_diff(cx);
-                                                    view.log_focus.focus(window, cx);
-                                                    return;
-                                                }
-                                                view.commit_diff_expanded = false;
-                                                view.custom_tabs.active_id = None;
-                                                if view.workspace.active_project_file.is_some() {
-                                                    view.dispatch(
-                                                        Action::ActivateProjectFile(None),
-                                                        cx,
-                                                    );
-                                                }
-                                                if view.stash_patch_open() {
-                                                    view.show_stash_patch(false, cx);
-                                                } else if view.shelf_patch_open() {
-                                                    view.show_shelf_patch(false, cx);
-                                                } else if view.working_patch_open() {
-                                                    view.show_working_patch(false, cx);
-                                                } else {
-                                                    cx.notify();
-                                                }
+                                    log_selected.then_some(Tab::History),
+                                    workspace_tab("log-tab", log_tab_title, log_selected)
+                                        .child(icon(
+                                            Icon::Branch,
+                                            if log_selected {
+                                                theme().brand_text
+                                            } else {
+                                                theme().muted
+                                            },
+                                        ))
+                                        .child(elide(log_tab_title).max_w(px(240.)))
+                                        .when(!log_selected, |tab| {
+                                            tab.on_click(cx.listener(|view, _, window, cx| {
+                                                view.activate_history_tab(window, cx);
                                             }))
-                                        },
-                                    ),
+                                        }),
                                 ),
                             )
                             .when(show_files, |tabs| {
                                 tabs.children(self.project_document_tabs(project_file_active, cx))
                             })
-                            .when(has_commit_file, |tabs| {
-                                let tab_label = self
-                                    .workspace
-                                    .selected_file
-                                    .as_deref()
-                                    .map(file_name)
-                                    .unwrap_or_else(|| tr!(LOG_COMMIT_DIFF).to_owned());
-                                tabs.child(
-                                    self.main_tabs.tab(
-                                        (commit_diff || reviewing).then_some(Tab::CommitDiff),
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .flex_shrink_0()
-                                            .gap(px(4.))
-                                            .child(
-                                                workspace_tab(
-                                                    "commit-diff-tab",
-                                                    tr!(LOG_COMMIT_DIFF),
-                                                    commit_diff || reviewing,
-                                                )
-                                                .child(icon(
-                                                    Icon::File,
-                                                    if commit_diff || reviewing {
-                                                        theme().brand_text
-                                                    } else {
-                                                        theme().muted
-                                                    },
-                                                ))
-                                                .child(
-                                                    elide(tab_label)
-                                                        .text_ellipsis_middle()
-                                                        .max_w(px(180.)),
-                                                )
-                                                .when(!commit_diff && !reviewing, |tab| {
-                                                    tab.on_click(cx.listener(
-                                                        |view, _, window, cx| {
-                                                            if view.stash_patch_open() {
-                                                                view.show_stash_patch(false, cx);
-                                                            }
-                                                            if view.shelf_patch_open() {
-                                                                view.show_shelf_patch(false, cx);
-                                                            }
-                                                            if view.working_patch_open() {
-                                                                view.show_working_patch(false, cx);
-                                                            }
-                                                            view.expand_commit_diff(window, cx);
-                                                        },
-                                                    ))
-                                                }),
+                            .when_some(self.workspace.selected_file.as_deref(), |tabs, path| {
+                                let active = commit_diff || reviewing;
+                                let return_to_dock =
+                                    place == DiffPlace::Review || tree_tab.is_some();
+                                let tab =
+                                    workspace_tab("commit-diff-tab", tr!(LOG_COMMIT_DIFF), active)
+                                        .pr(px(3.))
+                                        .tooltip(tooltip(path.display().to_string()))
+                                        .child(icon(
+                                            Icon::Compare,
+                                            if active {
+                                                theme().brand_text
+                                            } else {
+                                                theme().muted
+                                            },
+                                        ))
+                                        .child(
+                                            elide(file_name(path))
+                                                .text_ellipsis_middle()
+                                                .max_w(px(180.)),
+                                        )
+                                        .child(
+                                            workspace_tab_close(
+                                                "close-commit-diff-tab",
+                                                tr!(LOG_CLOSE_COMMIT_DIFF),
                                             )
-                                            .child(
-                                                icon_button(
-                                                    "close-commit-diff-tab",
-                                                    Icon::Close,
-                                                    tr!(LOG_CLOSE_COMMIT_DIFF),
-                                                )
-                                                .size(px(22.))
-                                                .on_click(cx.listener(|view, _, _, cx| {
-                                                    view.close_diff(cx)
-                                                })),
+                                            .on_click(
+                                                cx.listener(|view, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    view.close_diff(cx);
+                                                    view.focus.focus(window, cx);
+                                                }),
                                             ),
-                                    ),
+                                        )
+                                        .when(!active, |tab| {
+                                            tab.on_click(cx.listener(move |view, _, window, cx| {
+                                                view.deactivate_other_main_panes(cx);
+                                                view.custom_tabs.active_id = None;
+                                                view.history_details.diff_parked = false;
+                                                view.toggle_snapshot(false, cx);
+                                                if return_to_dock
+                                                    && (view.show_commit_details
+                                                        || view.history_details.preview.located)
+                                                {
+                                                    view.focus.focus(window, cx);
+                                                    cx.notify();
+                                                } else {
+                                                    view.expand_commit_diff(window, cx);
+                                                }
+                                            }))
+                                        });
+                                tabs.child(
+                                    self.main_tabs.tab(active.then_some(Tab::CommitDiff), tab),
                                 )
                             })
                             .when_some(
@@ -371,9 +349,11 @@ impl DesktopView {
                             )
                             .children(self.render_custom_main_tab_strip(custom_tab_active, cx));
                         row.child(self.main_tabs.viewport(strip))
-                            .when(log_active && !reviewing, |row| row.child(self.log_meta(cx)))
+                            .when(log_selected, |row| {
+                                row.child(self.log_meta(cx).max_w(rems(16.)))
+                            })
                     })
-                    .when(log_active, |tabs| {
+                    .when(log_active || tree_tab.is_some(), |tabs| {
                         let details_shown = details_visible;
                         tabs.when(!compact_history || !details_shown, |tabs| {
                             tabs.child(self.history_display_button(cx))
@@ -418,7 +398,7 @@ impl DesktopView {
                                         },
                                     )),
                                 )
-                                .when(!compact_history && details_shown, |bar| {
+                                .when(place != DiffPlace::Compact && details_shown, |bar| {
                                     let t = theme();
                                     bar.child(
                                         div()
@@ -509,19 +489,37 @@ impl DesktopView {
                 self.stash_patch(available, cx)
             } else if shelf_diff {
                 self.shelf_patch(available, cx)
-            } else if let Some(tab) = custom_tab {
+            } else if let Some(tab) = custom_tab.filter(|_| tree_tab.is_none()) {
                 self.render_active_custom_tab(tab, cx)
             } else if commit_diff && let Some(path) = self.workspace.selected_file.as_deref() {
                 self.main_commit_patch(path, available, DiffPlace::Expanded, cx)
-            } else if let Some(open) = active_project_file {
+            } else if let Some(open) = active_project_file.filter(|_| project_file_active) {
                 self.project_file_viewer(open, available, cx)
             } else {
                 let mut row = div().flex().flex_1().min_h_0().min_w_0();
                 if show_branch_column {
                     row = row.child(self.branches_panel(branches_panel_width, cx));
                 }
+                // Build exactly one main document. The file tree retains its
+                // own scroll handle and never depends on the rendered document.
+                let main = |width, cx: &mut Context<Self>| {
+                    if let Some(tab) = tree_tab {
+                        self.render_active_custom_tab(tab, cx)
+                    } else if reviewing && let Some(path) = self.workspace.selected_file.as_deref()
+                    {
+                        self.main_commit_patch(path, width, DiffPlace::Review, cx)
+                    } else {
+                        self.log(width, cx)
+                    }
+                };
                 if compact_history && details_visible {
-                    row.child(self.details(log_and_details_width, viewport_height, place, cx))
+                    row.child(self.details(
+                        log_and_details_width,
+                        viewport_height,
+                        place,
+                        inline_path,
+                        cx,
+                    ))
                 } else if details_visible && details_bottom {
                     let max_bottom_h =
                         (viewport_height - px(268. * scale)).clamp(px(134.), px(640.));
@@ -560,31 +558,27 @@ impl DesktopView {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .child(self.log(log_and_details_width, cx))
+                            .child(main(log_and_details_width, cx))
                             .child(resize_handle)
-                            .child(self.details_bottom(log_and_details_width, bottom_h, cx)),
+                            .child(self.details_bottom(
+                                log_and_details_width,
+                                bottom_h,
+                                inline_path,
+                                cx,
+                            )),
                     )
                 } else if details_visible {
-                    // In review mode keep the same summary, tree and splitter mounted.
-                    // The main pane owns either the log or the diff, never both.
                     let dock = self.history_dock.layout(
-                        has_commit_file && !reviewing,
+                        inline_path.is_some(),
                         log_and_details_width,
                         scale,
                     );
-                    let width = log_and_details_width - dock.width;
-                    let main = match self.workspace.selected_file.as_deref() {
-                        Some(path) if reviewing => {
-                            self.main_commit_patch(path, width, DiffPlace::Review, cx)
-                        }
-                        _ => self.log(width, cx),
-                    };
                     row.relative()
-                        .child(main)
-                        .child(self.details(dock.width, viewport_height, place, cx))
+                        .child(main(log_and_details_width - dock.width, cx))
+                        .child(self.details(dock.width, viewport_height, place, inline_path, cx))
                         .child(self.history_dock_sash(dock, cx))
                 } else {
-                    row.child(self.log(log_and_details_width, cx))
+                    row.child(main(log_and_details_width, cx))
                 }
             })
     }
@@ -1332,7 +1326,7 @@ impl DesktopView {
         patch_open: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        if !multi_commit && !patch_open {
+        if !multi_commit {
             return self.file_scope_header(width, file_count, cx);
         }
         let file_count_label = (!self.history_details.selection.changes_loading
@@ -1352,11 +1346,7 @@ impl DesktopView {
                     .text_size(rems(0.74))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().muted))
-                    .child(if multi_commit {
-                        tr!(LOG_COMBINED_CHANGES)
-                    } else {
-                        tr!(LOG_CHANGED_FILES)
-                    }),
+                    .child(tr!(LOG_COMBINED_CHANGES)),
             )
             .children(file_count_label.map(|lbl| {
                 div()
@@ -1386,6 +1376,7 @@ impl DesktopView {
         width: Pixels,
         height: Pixels,
         place: DiffPlace,
+        inline_path: Option<&Path>,
         cx: &mut Context<Self>,
     ) -> Div {
         let panel = div()
@@ -1398,9 +1389,7 @@ impl DesktopView {
             .flex_col()
             .border_l_1()
             .border_color(rgb(theme().border));
-        if place != DiffPlace::Review
-            && let Some(path) = self.workspace.selected_file.as_deref()
-        {
+        if let Some(path) = inline_path {
             return panel.child(self.right_diff_preview(path, width - px(1.), height, place, cx));
         }
         let selected_commits = self.resolve_selected_commits();
@@ -1527,7 +1516,13 @@ impl DesktopView {
     }
 
     /// 底部停靠模式下的提交详情：宽屏左侧展示完整虚拟化变更文件树、右侧平铺元信息/多选列表或全幅内联 Diff，窄屏自动退回单栏。
-    fn details_bottom(&self, width: Pixels, height: Pixels, cx: &mut Context<Self>) -> Div {
+    fn details_bottom(
+        &self,
+        width: Pixels,
+        height: Pixels,
+        inline_path: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let selected_commits = self.resolve_selected_commits();
         if selected_commits.is_empty() && self.workspace.history_loading {
             return div()
@@ -1549,7 +1544,7 @@ impl DesktopView {
 
         let scale = self.ui_scale as f32 / 100.;
         if width < px(560. * scale) {
-            if let Some(path) = self.workspace.selected_file.as_deref() {
+            if let Some(path) = inline_path {
                 return div()
                     .w(width)
                     .h(height)
@@ -1590,7 +1585,7 @@ impl DesktopView {
         }
 
         let left_w = (width * 0.34).clamp(px(250.), px(420.));
-        let patch_open = self.workspace.selected_file.is_some();
+        let patch_open = inline_path.is_some();
         let file_count = self.history_details.frame.files.len();
         let changes_header = self.build_changes_header(
             left_w,
@@ -1666,33 +1661,31 @@ impl DesktopView {
             .flex_col()
             .border_l_1()
             .border_color(rgb(theme().border))
-            .child(
-                if let Some(path) = self.workspace.selected_file.as_deref() {
-                    self.main_commit_patch(path, width - left_w - px(1.), DiffPlace::Bottom, cx)
-                        .into_any_element()
-                } else if selected_commits.len() == 1 {
-                    self.commit_summary(
-                        selected_commits[0],
-                        SummaryMode::Fill,
-                        width - left_w - px(1.),
-                        cx,
-                    )
+            .child(if let Some(path) = inline_path {
+                self.main_commit_patch(path, width - left_w - px(1.), DiffPlace::Bottom, cx)
                     .into_any_element()
-                } else {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .child(self.multi_commit_header(&selected_commits, cx))
-                        .child(self.multi_commit_scroll_list(
-                            "bottom-multi-commit-scroll",
-                            &selected_commits,
-                            cx,
-                        ))
-                        .into_any_element()
-                },
-            );
+            } else if selected_commits.len() == 1 {
+                self.commit_summary(
+                    selected_commits[0],
+                    SummaryMode::Fill,
+                    width - left_w - px(1.),
+                    cx,
+                )
+                .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.multi_commit_header(&selected_commits, cx))
+                    .child(self.multi_commit_scroll_list(
+                        "bottom-multi-commit-scroll",
+                        &selected_commits,
+                        cx,
+                    ))
+                    .into_any_element()
+            });
 
         div()
             .w(width)
@@ -2384,6 +2377,15 @@ impl DesktopView {
                             view.change_scroll
                                 .scroll_to_item(visible_index, ScrollStrategy::Nearest);
                         }
+                        // Re-selecting the same row from a snapshot must reveal
+                        // the existing diff without issuing another patch read.
+                        if view.custom_tabs.active_id.take().is_some()
+                            || view.history_details.diff_parked
+                        {
+                            view.history_details.diff_parked = false;
+                            view.main_tabs.reveal();
+                            cx.notify();
+                        }
                         if event.click_count() >= 2 && !file_changed {
                             view.expand_commit_diff(window, cx);
                         } else {
@@ -2702,7 +2704,19 @@ impl DesktopView {
             })
     }
 
+    fn activate_history_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.deactivate_other_main_panes(cx);
+        self.custom_tabs.active_id = None;
+        self.compact_history_details = false;
+        // Switching tabs is reversible. Only closing a tab discards its patch.
+        self.history_details.diff_parked =
+            self.commit_diff_in_history && self.workspace.selected_file.is_some();
+        self.log_focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn expand_commit_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_details.diff_parked = false;
         self.history_details.file_click = None;
         self.set_hovered_hint(None, cx);
         self.custom_tabs.active_id = None;
@@ -3451,10 +3465,8 @@ impl DesktopView {
                     .h(px(23.))
                     .px(px(6.))
                     .text_size(px(11.))
-                    .tooltip(tooltip(tr!(LOG_BACK_COMMIT_DETAILS_ESC).to_owned()))
-                    .on_click(cx.listener(|view, _, w, cx| {
-                        view.close_diff(cx);
-                        view.log_focus.focus(w, cx);
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.activate_history_tab(window, cx);
                     })),
             );
         }
@@ -3706,6 +3718,7 @@ impl DesktopView {
                     .on_click(cx.listener(move |view, _, window, cx| {
                         // Change only where the current patch is drawn. Keep the
                         // selection, parsed data and independent dock widths.
+                        view.history_details.diff_parked = false;
                         view.commit_diff_in_history = in_history;
                         view.main_tabs.reveal();
                         view.focus.focus(window, cx);
@@ -3866,6 +3879,10 @@ impl DiffPlace {
         } else {
             Self::Right
         }
+    }
+
+    fn visible_unless_parked(self, parked: bool) -> Option<Self> {
+        (self != Self::Review || !parked).then_some(self)
     }
 
     fn inline(self) -> bool {
@@ -4573,7 +4590,9 @@ pub(super) struct HistoryDetails {
     delay: LoadingDelay,
     selection: DetailSelection,
     pub(super) preview: preview::PreviewState,
-    pub(super) right_preview_visible: Cell<bool>,
+    visible_diff: Cell<Option<DiffPlace>>,
+    // History can be selected while a docked diff is still open in another tab.
+    diff_parked: bool,
     file_click: Option<Point<Pixels>>,
     body_expanded: bool,
     // Inline unified previews have their own scroll handle. Track the
@@ -4658,6 +4677,21 @@ impl HistoryDetails {
 
     pub(super) fn patch_ref(&self) -> Option<&ParsedPatch> {
         self.patch.as_deref()
+    }
+
+    pub(super) fn right_preview_visible(&self) -> bool {
+        matches!(
+            self.visible_diff.get(),
+            Some(DiffPlace::Right | DiffPlace::Compact | DiffPlace::Review)
+        )
+    }
+
+    pub(super) fn review_visible(&self) -> bool {
+        self.visible_diff.get() == Some(DiffPlace::Review)
+    }
+
+    pub(super) fn diff_visible(&self) -> bool {
+        self.visible_diff.get().is_some()
     }
 
     pub(super) fn patch_rc(&self) -> Option<Rc<ParsedPatch>> {
@@ -5016,6 +5050,7 @@ impl HistoryDetails {
                 selection.tab_size
             };
             if file {
+                self.diff_parked = false;
                 self.inline_scroll = gpui::UniformListScrollHandle::new();
                 self.last_diff_layout.set(None);
             }
@@ -9671,6 +9706,26 @@ mod tests {
         event.button = MouseButton::Left;
         event.click_count = 1;
         assert!(!is_file_double_click(first, &event));
+    }
+
+    #[test]
+    fn history_selection_hides_the_left_diff_but_keeps_inline_previews() {
+        let details = HistoryDetails::default();
+        details
+            .visible_diff
+            .set(DiffPlace::Review.visible_unless_parked(true));
+        assert!(!details.diff_visible());
+        assert!(!details.right_preview_visible());
+        details
+            .visible_diff
+            .set(DiffPlace::Review.visible_unless_parked(false));
+        assert!(details.review_visible());
+        for place in [DiffPlace::Right, DiffPlace::Bottom, DiffPlace::Compact] {
+            details.visible_diff.set(place.visible_unless_parked(true));
+            assert!(details.diff_visible());
+            assert!(!details.review_visible());
+            assert_eq!(details.right_preview_visible(), place != DiffPlace::Bottom);
+        }
     }
 
     #[test]

@@ -393,6 +393,47 @@ pub(super) fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// A pending read may show a labelled, non-interactive previous document.
+pub(super) fn previous_file_preview(source: &Path, previous: &Entity<CodeEditor>) -> AnyElement {
+    div()
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .opacity(0.55)
+                .child(previous.clone()),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_start()
+                .justify_center()
+                .pt(px(12.))
+                .child(pill(
+                    tr_format!(
+                        FilesPreviousPreview,
+                        name = source.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    theme().card,
+                    theme().border,
+                    theme().muted,
+                )),
+        )
+        .into_any_element()
+}
+
 impl DesktopView {
     // Opening the saved file is always explicit. Browser discovery and launch
     // can involve OS services, so keep both off the rendering thread.
@@ -2045,43 +2086,7 @@ impl DesktopView {
 
         let body: AnyElement = if open.loading && open.content.is_none() {
             if let Some((source, previous)) = &self.file_viewer_ui.previous_preview {
-                div()
-                    .relative()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .opacity(0.55)
-                            .child(previous.clone()),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .occlude()
-                            .flex()
-                            .items_start()
-                            .justify_center()
-                            .pt(px(12.))
-                            .child(pill(
-                                tr_format!(
-                                    FilesPreviousPreview,
-                                    name = source.file_name().unwrap_or_default().to_string_lossy()
-                                ),
-                                theme().card,
-                                theme().border,
-                                theme().muted,
-                            )),
-                    )
-                    .into_any_element()
+                previous_file_preview(source, previous)
             } else {
                 empty(tr!(EDITOR_LOADING_FILE_CONTENTS_ACTION)).into_any_element()
             }

@@ -1333,7 +1333,7 @@ pub(super) fn pill(text: impl Into<SharedString>, bg: u32, border: u32, fg: u32)
 }
 
 pub(super) fn workspace_tab(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
 ) -> Stateful<Div> {
@@ -1365,6 +1365,26 @@ pub(super) fn workspace_tab(
                 .text_color(rgb(t.text))
         })
         .focus_visible(move |tab| tab.border_color(rgb(t.brand)))
+}
+
+pub(super) fn workspace_tab_close(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+    let t = theme();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .tooltip(tooltip(label.to_owned()))
+        .tab_index(0)
+        .size(rems(1.1875))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .text_color(rgb(t.muted))
+        .hover(move |s| s.bg(rgb(t.active)).text_color(rgb(t.brand_text)))
+        .focus_visible(move |s| s.bg(rgb(t.active)).border_1().border_color(rgb(t.brand)))
+        .child(icon_canvas(Icon::Close, None, 1.5).size(rems(0.875)))
 }
 
 pub(super) fn app_mark(size: f32) -> impl IntoElement {

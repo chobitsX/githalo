@@ -2309,6 +2309,11 @@ impl DesktopView {
         if let Some(active_id) = self.custom_tabs.active_id {
             return self.custom_diff_patch_by_id(active_id);
         }
+        // A parked history diff can still own a selection, but hidden
+        // text must not receive copy/select-all from the active document.
+        if self.workspace.panel == Panel::Repositories && !self.history_details.diff_visible() {
+            return None;
+        }
         let candidates = [
             self.history_details.patch_rc(),
             self.daily_ui.working_patch_rc(),
@@ -4040,7 +4045,7 @@ impl Render for DesktopView {
                     view.dismiss_search(&view.search, window, cx);
                 } else if view.dismiss_group_inspection(cx) {
                     view.focus.focus(window, cx);
-                } else if view.history_details.right_preview_visible.get()
+                } else if view.history_details.right_preview_visible()
                     && view.workspace.selected_file.is_some()
                 {
                     view.close_diff(cx);
@@ -4058,8 +4063,7 @@ impl Render for DesktopView {
                 } else if view.dismiss_editor_bars(window, cx) {
                     // Closed find/replace or go-to-line bar inside the active code editor.
                 } else if let Some(active_id) = view.custom_tabs.active_id {
-                    view.custom_tabs.close(active_id);
-                    cx.notify();
+                    view.close_custom_tab(active_id, window, cx);
                 } else if view.working_patch_open()
                     && view.daily_ui.compact_composer_open
                     && window.viewport_size().height < px(600. * view.ui_scale as f32 / 100.)

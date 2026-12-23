@@ -188,7 +188,7 @@ impl DesktopView {
             && state.target.as_ref() == self.active_worktree()
     }
 
-    fn toggle_snapshot(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub(super) fn toggle_snapshot(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.snapshot.enabled == enabled
             || (enabled && self.workspace.selected_commits.len() != 1)
         {
@@ -402,10 +402,39 @@ impl DesktopView {
 }
 
 impl DesktopView {
+    pub(in crate::ui) fn current_snapshot_path<'a>(
+        &self,
+        tab: &'a crate::ui::change_menu::CustomMainTab,
+    ) -> Option<&'a Path> {
+        if self.workspace.selected_commits.len() != 1 {
+            return None;
+        }
+        tab.snapshot_path(
+            self.active_worktree()?,
+            self.workspace.selected_commit.as_deref()?,
+        )
+    }
+
+    pub(in crate::ui) fn restore_snapshot_tab(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .custom_tabs
+            .active()
+            .and_then(|tab| self.current_snapshot_path(tab))
+            .map(Path::to_owned)
+        else {
+            return;
+        };
+        self.toggle_snapshot(true, cx);
+        if self.snapshot.ready()
+            && let Some(frame) = self.snapshot.frames.front_mut()
+        {
+            frame.selected = Some(path);
+        }
+    }
+
     pub(super) fn show_snapshot(&self) -> bool {
-        self.snapshot.enabled
-            && self.workspace.selected_file.is_none()
-            && self.workspace.selected_commits.len() == 1
+        // The left-hand diff may stay selected while browsing the entire tree.
+        self.snapshot.enabled && self.workspace.selected_commits.len() == 1
     }
 
     pub(super) fn file_scope_header(
@@ -697,11 +726,14 @@ impl DesktopView {
             .when(clickable, |s| {
                 s.hover(|s| s.bg(rgb(theme().hover)))
                     .focus_visible(|s| s.bg(rgb(theme().hover)))
-                    .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-                        if event.click_count() <= 1 {
-                            view.snapshot_entry(&oid, &parent, local, cx);
-                        }
-                    }))
+                    .on_click(
+                        cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                            if event.click_count() <= 1 {
+                                view.focus.focus(window, cx);
+                                view.snapshot_entry(&oid, &parent, local, cx);
+                            }
+                        }),
+                    )
             });
         Some(row.into_any_element())
     }

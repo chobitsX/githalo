@@ -555,14 +555,18 @@ impl DesktopView {
             } else if view.overlay.is_some() {
                 view.close_overlay(window, cx);
             } else if let Some(active_id) = view.custom_tabs.active_id {
-                view.custom_tabs.close(active_id);
-                cx.notify();
+                view.close_custom_tab(active_id, window, cx);
             } else if view.working_patch_open() {
                 view.dispatch_daily(DailyAction::CloseChange, cx);
             } else if view.stash_patch_open() {
                 view.close_stash_patch(cx);
             } else if view.shelf_patch_open() {
                 view.close_shelf_patch(cx);
+            } else if view.history_details.review_visible()
+                && view.workspace.selected_file.is_some()
+            {
+                view.close_diff(cx);
+                view.log_focus.focus(window, cx);
             } else if view.commit_diff_expanded && view.workspace.selected_file.is_some() {
                 view.commit_diff_expanded = false;
                 cx.notify();

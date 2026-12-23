@@ -13,7 +13,7 @@ use githalo::workspace::{Action, Panel, ProjectFileContent, RepoOpAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, ClipboardItem, Context, Div, Entity, Focusable, FontWeight, Pixels, Role,
-    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rems, rgb,
+    ScrollStrategy, SharedString, UniformListScrollHandle, Window, div, prelude::*, px, rgb,
 };
 
 use super::code_editor::{CodeEditor, PreparedDocument};
@@ -139,17 +139,72 @@ pub(super) struct CustomMainTab {
     pub(super) kind: CustomMainTabKind,
 }
 
+impl CustomMainTab {
+    pub(super) fn snapshot_path(&self, worktree: &WorktreeTarget, commit: &str) -> Option<&Path> {
+        match &self.kind {
+            CustomMainTabKind::RepoVersion {
+                snapshot: Some(_),
+                target,
+                oid,
+                path,
+                ..
+            } if target == worktree && oid == commit => Some(path),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CustomTabsUi {
     pub(super) tabs: Vec<CustomMainTab>,
     pub(super) active_id: Option<u64>,
     next_id: u64,
+    // An ID, not a retained document. Closing/evicting a tab releases its editor.
+    previous_snapshot: Option<u64>,
 }
 
 impl CustomTabsUi {
     pub(super) fn clear(&mut self) {
         self.tabs.clear();
         self.active_id = None;
+        self.previous_snapshot = None;
+    }
+
+    fn activate_document(&mut self, id: u64) {
+        if self.active_id == Some(id) {
+            return;
+        }
+        self.previous_snapshot = match self.active().map(|tab| &tab.kind) {
+            Some(CustomMainTabKind::RepoVersion {
+                snapshot: Some(_),
+                editor: Some(_),
+                ..
+            }) => self.active_id,
+            Some(CustomMainTabKind::RepoVersion {
+                snapshot: Some(_),
+                loading: true,
+                ..
+            }) => self.previous_snapshot,
+            _ => None,
+        };
+        self.active_id = Some(id);
+    }
+
+    fn previous_snapshot_editor(
+        &self,
+        target: &WorktreeTarget,
+        oid: &str,
+    ) -> Option<(&Path, &Entity<CodeEditor>)> {
+        let id = self.previous_snapshot?;
+        let tab = self.tabs.iter().find(|tab| tab.id == id)?;
+        let path = tab.snapshot_path(target, oid)?;
+        match &tab.kind {
+            CustomMainTabKind::RepoVersion {
+                editor: Some(editor),
+                ..
+            } => Some((path, editor)),
+            _ => None,
+        }
     }
 
     pub(super) fn alloc_id(&mut self) -> u64 {
@@ -2195,7 +2250,7 @@ impl DesktopView {
         }) {
             let id = existing.id;
             self.deactivate_other_main_panes(cx);
-            self.custom_tabs.active_id = Some(id);
+            self.custom_tabs.activate_document(id);
             cx.notify();
             return;
         }
@@ -2225,7 +2280,7 @@ impl DesktopView {
         };
         self.custom_tabs.push_tab(tab);
         self.deactivate_other_main_panes(cx);
-        self.custom_tabs.active_id = Some(id);
+        self.custom_tabs.activate_document(id);
         cx.notify();
         if image {
             return;
@@ -2288,6 +2343,24 @@ impl DesktopView {
     // Rendering custom main tabs in the workspace tab bar & content pane
     // -------------------------------------------------------------------------
 
+    pub(super) fn close_custom_tab(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.custom_tabs.active_id == Some(id);
+        self.custom_tabs.close(id);
+        // A clicked close control disappears on the next frame. Keep keyboard
+        // shortcuts attached to the remaining document or history view.
+        self.focus.focus(window, cx);
+        if active {
+            self.main_tabs.reveal();
+            self.restore_snapshot_tab(cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn render_custom_main_tab_strip(
         &self,
         active: bool,
@@ -2299,81 +2372,40 @@ impl DesktopView {
             .map(|tab| {
                 let is_active = active && self.custom_tabs.active_id == Some(tab.id);
                 let tab_id = tab.id;
-                let close_id = tab.id;
-                let leading = match &tab.kind {
-                    CustomMainTabKind::Diff { path, .. } => file_type_icon(path),
-                    CustomMainTabKind::RepoVersion { path, .. } => file_type_icon(path),
+                let path = match &tab.kind {
+                    CustomMainTabKind::Diff { path, .. }
+                    | CustomMainTabKind::RepoVersion { path, .. } => path,
                 };
-                let element = div()
-                    .id(("custom-main-tab", tab_id as usize))
-                    .role(Role::Tab)
-                    .aria_label(tab.tooltip.clone())
-                    .aria_selected(is_active)
-                    .tab_index(0)
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(5.))
-                    .h(rems(1.5625))
-                    .pl(px(8.))
-                    .pr(px(4.))
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(rgb(if is_active {
-                        theme().border_strong
-                    } else {
-                        theme().sidebar_bg
-                    }))
-                    .bg(rgb(if is_active {
-                        theme().panel
-                    } else {
-                        theme().sidebar_bg
-                    }))
-                    .hover(move |t| {
-                        t.bg(rgb(if is_active {
-                            theme().panel
-                        } else {
-                            theme().hover
-                        }))
-                    })
-                    .child(leading)
-                    .child(
-                        elide(tab.title.clone())
-                            .text_ellipsis_middle()
-                            .max_w(px(190.))
-                            .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
-                            .text_color(rgb(if is_active {
-                                theme().text
-                            } else {
-                                theme().muted
-                            })),
+                let element = workspace_tab(
+                    ("custom-main-tab", tab_id as usize),
+                    tab.tooltip.clone(),
+                    is_active,
+                )
+                .pr(px(3.))
+                .tooltip(tooltip(tab.tooltip.clone()))
+                .child(file_type_icon(path))
+                .child(
+                    elide(tab.title.clone())
+                        .text_ellipsis_middle()
+                        .max_w(px(190.)),
+                )
+                .child(
+                    workspace_tab_close(
+                        ("close-custom-tab", tab_id as usize),
+                        tr!(CHANGE_CLOSE_TAB),
                     )
-                    .child(
-                        div()
-                            .id(("close-custom-tab", close_id as usize))
-                            .role(Role::Button)
-                            .aria_label(tr!(CHANGE_CLOSE_TAB))
-                            .size(px(16.))
-                            .rounded(px(3.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.))
-                            .text_color(rgb(theme().subtle))
-                            .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
-                            .child("×")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                cx.stop_propagation();
-                                view.custom_tabs.close(close_id);
-                                cx.notify();
-                            })),
-                    )
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.deactivate_other_main_panes(cx);
-                        view.custom_tabs.active_id = Some(tab_id);
-                        cx.notify();
-                    }))
-                    .into_any_element();
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.close_custom_tab(tab_id, window, cx);
+                    })),
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.deactivate_other_main_panes(cx);
+                    view.focus.focus(window, cx);
+                    view.custom_tabs.activate_document(tab_id);
+                    view.restore_snapshot_tab(cx);
+                    cx.notify();
+                }));
                 self.main_tabs.tab(
                     is_active.then_some(super::history::Tab::Custom(tab_id)),
                     element,
@@ -2644,9 +2676,8 @@ impl DesktopView {
                     .child(
                         icon_button("custom-diff-close-btn", Icon::Close, tr!(CHANGE_CLOSE_TAB))
                             .size(px(23.))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.custom_tabs.close(tab_id);
-                                cx.notify();
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.close_custom_tab(tab_id, window, cx);
                             })),
                     );
 
@@ -2811,14 +2842,20 @@ impl DesktopView {
                     .child(
                         icon_button("repo-ver-close", Icon::Close, tr!(CHANGE_CLOSE_TAB))
                             .size(px(23.))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.custom_tabs.close(tab_id);
-                                cx.notify();
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.close_custom_tab(tab_id, window, cx);
                             })),
                     );
 
                 let body: AnyElement = if *loading {
-                    empty(tr!(CHANGE_LOADING_REPOSITORY_VERSION_ACTION)).into_any_element()
+                    if snapshot.is_some()
+                        && let Some((source, editor)) =
+                            self.custom_tabs.previous_snapshot_editor(target, oid)
+                    {
+                        super::file_viewer::previous_file_preview(source, editor)
+                    } else {
+                        empty(tr!(CHANGE_LOADING_REPOSITORY_VERSION_ACTION)).into_any_element()
+                    }
                 } else if let Some(err) = error {
                     empty(err.clone()).into_any_element()
                 } else if let Some(ed) = editor {
@@ -4007,4 +4044,80 @@ impl DesktopView {
 #[inline]
 fn tab_id_of(id: u64) -> u64 {
     id
+}
+
+#[cfg(test)]
+mod snapshot_tab_tests {
+    use super::*;
+    use githalo::worktree::WorktreeId;
+
+    fn tab(id: u64, target: &WorktreeTarget) -> CustomMainTab {
+        CustomMainTab {
+            id,
+            key: format!("rev:{id}"),
+            title: "README.md".into(),
+            tooltip: String::new(),
+            kind: CustomMainTabKind::RepoVersion {
+                snapshot: Some(std::sync::Arc::new(())),
+                target: target.clone(),
+                path: "README.md".into(),
+                oid: "123456789a".into(),
+                short_oid: "12345678".into(),
+                loading: true,
+                error: None,
+                content: None,
+                editor: None,
+            },
+        }
+    }
+
+    fn worktree() -> WorktreeTarget {
+        WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: "repo".into(),
+            path_revision: 1,
+        }
+    }
+
+    #[test]
+    fn only_tree_files_from_the_exact_worktree_and_commit_share_navigation() {
+        let mut target = worktree();
+        let mut file = tab(1, &target);
+        let commit = "123456789a";
+        assert_eq!(
+            file.snapshot_path(&target, commit),
+            Some(Path::new("README.md"))
+        );
+        assert!(file.snapshot_path(&target, "123456789b").is_none());
+        target.path_revision += 1;
+        assert!(file.snapshot_path(&target, commit).is_none());
+        if let CustomMainTabKind::RepoVersion { snapshot, .. } = &mut file.kind {
+            *snapshot = None;
+        }
+        assert!(file.snapshot_path(&worktree(), commit).is_none());
+    }
+
+    #[test]
+    fn closing_background_snapshot_does_not_switch_tabs_and_cancels_its_read() {
+        let mut tabs = CustomTabsUi::default();
+        for id in 1..=3 {
+            tabs.push_tab(tab(id, &worktree()));
+        }
+        tabs.activate_document(2);
+        let CustomMainTabKind::RepoVersion {
+            snapshot: Some(token),
+            ..
+        } = &tabs.tabs[0].kind
+        else {
+            unreachable!()
+        };
+        let read = std::sync::Arc::downgrade(token);
+        tabs.close(1);
+        assert!(read.upgrade().is_none());
+        assert_eq!(tabs.active_id, Some(2));
+        tabs.close(2);
+        assert_eq!(tabs.active_id, Some(3));
+        tabs.close(3);
+        assert!(tabs.active().is_none());
+    }
 }
