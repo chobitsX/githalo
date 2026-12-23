@@ -134,6 +134,8 @@ actions!(
         LogExtendPrev,
         LogExtendNext,
         LogSelectAll,
+        LogCopyHashes,
+        LogCopyShortHashes,
         ShowSelectedDiff,
         EditSelectedSource,
         ToggleMarkdownPreview,
@@ -146,23 +148,25 @@ actions!(
 /// 独立状态栏悬停提示实体：鼠标滑过侧栏或工具按钮时仅局部重绘此提示条，不触发主窗口全量重绘。
 struct HoveredHintBar {
     project_row: Option<(usize, PathBuf)>,
-    sidebar_row: Option<(&'static str, usize)>,
+    row_owner: Option<(&'static str, usize)>,
     hint: Option<String>,
     fallback: Option<String>,
+    feedback: Option<(String, gpui::Task<()>)>,
 }
 
 impl HoveredHintBar {
     fn new() -> Self {
         Self {
             project_row: None,
-            sidebar_row: None,
+            row_owner: None,
             hint: None,
             fallback: None,
+            feedback: None,
         }
     }
 
     fn set_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
-        self.sidebar_row = None;
+        self.row_owner = None;
         if self.hint != hint {
             self.hint = hint;
             cx.notify();
@@ -197,7 +201,8 @@ impl HoveredHintBar {
         if self.fallback != fallback {
             // The old row may have been unmounted without a mouse-leave event.
             self.project_row = None;
-            self.sidebar_row = None;
+            self.row_owner = None;
+            self.feedback = None;
             self.hint = None;
             self.fallback = fallback;
             cx.notify();
@@ -207,7 +212,15 @@ impl HoveredHintBar {
 
 impl Render for HoveredHintBar {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(hint) = &self.hint {
+        if let Some((text, _)) = &self.feedback {
+            elide(text.clone())
+                .id("status-copy-feedback")
+                .role(Role::Status)
+                .aria_label(text.clone())
+                .flex_1()
+                .text_color(rgb(theme().brand_text))
+                .into_any_element()
+        } else if let Some(hint) = &self.hint {
             div()
                 .id("status-hovered-hint")
                 .min_w_0()
@@ -322,6 +335,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-up", LogExtendPrev, Some("CommitLog")),
         KeyBinding::new("shift-down", LogExtendNext, Some("CommitLog")),
         KeyBinding::new(&format!("{mod_key}-a"), LogSelectAll, Some("CommitLog")),
+        KeyBinding::new(&format!("{mod_key}-c"), LogCopyHashes, Some("CommitLog")),
+        KeyBinding::new(
+            &format!("{mod_key}-shift-c"),
+            LogCopyShortHashes,
+            Some("CommitLog"),
+        ),
         KeyBinding::new(&format!("{mod_key}-d"), ShowSelectedDiff, Some("GitClient")),
         KeyBinding::new(
             &format!("{mod_key}-down"),
@@ -435,6 +454,7 @@ pub struct DesktopView {
     fonts_loading: bool,
     pub(super) default_pull_strategy: PullStrategy,
     commit_time_format: CommitTimeFormat,
+    history_display: i18n::HistoryDisplay,
     relative_time_ticker: Option<gpui::Task<()>>,
     pub(super) show_commit_details: bool,
     pub(super) commit_details_position: CommitDetailsPosition,
@@ -881,6 +901,7 @@ impl DesktopView {
             fonts_loading: false,
             default_pull_strategy: prefs.pull_strategy,
             commit_time_format: prefs.commit_time_format,
+            history_display: prefs.history_display,
             relative_time_ticker: None,
             show_commit_details: prefs.show_commit_details,
             commit_details_position: prefs.commit_details_position,
@@ -992,6 +1013,23 @@ impl DesktopView {
         );
     }
 
+    // A fast pointer move can enter the next row before leaving the old one.
+    // Only the row that supplied the current status may clear it.
+    fn hover_status_row(
+        &self,
+        key: (&'static str, usize),
+        hint: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.hovered_hint_bar.update(cx, |bar, cx| {
+            if hint.is_some() || bar.row_owner == Some(key) {
+                bar.project_row = None;
+                bar.set_hint(hint, cx);
+                bar.row_owner = bar.hint.as_ref().map(|_| key);
+            }
+        });
+    }
+
     pub(super) fn set_hovered_hint(&mut self, hint: Option<String>, cx: &mut Context<Self>) {
         self.hovered_hint_bar.update(cx, |bar, cx| {
             // A mouse-leave from the previous control can arrive just after
@@ -1054,6 +1092,7 @@ impl DesktopView {
             editor_show_inline_blame: self.editor_show_inline_blame,
             pull_strategy: self.default_pull_strategy,
             commit_time_format: self.commit_time_format,
+            history_display: self.history_display,
             show_commit_details: self.show_commit_details,
             commit_refs_expanded: self.commit_refs_expanded,
             commit_details_position: self.commit_details_position,

@@ -601,6 +601,8 @@ impl DesktopView {
         .on_action(cx.listener(|view, _: &MenuCopy, window, cx| {
             if view.code_editor_is_focused(window, cx) {
                 window.dispatch_action(Box::new(code_editor::Copy), cx);
+            } else if view.overlay.is_none() && view.log_focus.contains_focused(window, cx) {
+                window.dispatch_action(Box::new(super::LogCopyHashes), cx);
             } else if view.focus.is_focused(window) && view.try_copy_diff_selection(cx) {
             } else {
                 window.dispatch_action(Box::new(text_field::Copy), cx);

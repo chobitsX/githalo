@@ -543,7 +543,7 @@ impl DesktopView {
                         StatusKind::Info(_) => r.on_hover(window.listener_for(
                             entity,
                             move |view, hovered: &bool, _, cx| {
-                                view.hover_sidebar_row(
+                                view.hover_status_row(
                                     ("group-status-explanation", key),
                                     hovered.then(|| message.clone()),
                                     cx,

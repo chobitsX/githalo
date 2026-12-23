@@ -535,23 +535,6 @@ fn tab_badge(
 }
 
 impl DesktopView {
-    // A fast pointer move can enter the next row before leaving the old one.
-    // Only the row that supplied the current status may clear it.
-    fn hover_sidebar_row(
-        &self,
-        key: (&'static str, usize),
-        hint: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        self.hovered_hint_bar.update(cx, |bar, cx| {
-            if hint.is_some() || bar.sidebar_row == Some(key) {
-                bar.project_row = None;
-                bar.set_hint(hint, cx);
-                bar.sidebar_row = bar.hint.as_ref().map(|_| key);
-            }
-        });
-    }
-
     pub(super) fn sync_sidebar_board_cache(&mut self, cx: &Context<Self>) {
         let raw_query = self.repo_filter.read(cx).text().to_owned();
         let mut next_key = SidebarCacheKey {
@@ -2344,7 +2327,7 @@ impl DesktopView {
             .aria_description(summary.clone())
             .on_hover(
                 window.listener_for(entity, move |view, hovered: &bool, _, cx| {
-                    view.hover_sidebar_row(
+                    view.hover_status_row(
                         ("toggle-group", group_key),
                         hovered.then(|| summary.clone()),
                         cx,
@@ -3392,7 +3375,7 @@ impl DesktopView {
                             })
                         })
                         .flatten();
-                    view.hover_sidebar_row(("repository", row_key), hint, cx);
+                    view.hover_status_row(("repository", row_key), hint, cx);
                 }),
             )
             .on_drag(

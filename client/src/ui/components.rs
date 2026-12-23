@@ -449,6 +449,7 @@ pub(super) enum Icon {
     HistoryClock,
     ListTree,
     Maximize,
+    Merge,
     Minus,
     More,
     PanelBottom,
@@ -518,6 +519,11 @@ fn icon_canvas(kind: Icon, color: Option<u32>, base_stroke: f32) -> gpui::Canvas
                     draw(&[(4.5, 5.), (4.5, 11.)]);
                     draw(&[(11.5, 5.), (11.5, 7.), (4.5, 10.)]);
                     &[(4.5, 4.), (4.5, 12.), (11.5, 4.)]
+                }
+                Icon::Merge => {
+                    draw(&[(4., 4.), (4., 12.)]);
+                    draw(&[(12., 11.), (12., 9.), (4., 5.)]);
+                    &[(4., 3.), (4., 13.), (12., 12.)]
                 }
                 Icon::Calendar => {
                     draw(&[

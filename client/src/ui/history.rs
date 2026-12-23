@@ -41,6 +41,7 @@ use super::overlay::MenuKind;
 use super::scrollbar::{ListScrollbar, read_vscroll_metrics};
 use super::{LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev};
 
+mod columns;
 mod dock;
 mod file_change;
 mod file_tabs;
@@ -48,6 +49,7 @@ mod preview;
 mod ref_overflow;
 mod snapshot;
 mod tabs;
+pub(super) use columns::HashTarget;
 pub(super) use dock::HistoryDock;
 pub(super) use ref_overflow::RefPopup;
 pub(super) use snapshot::Snapshot;
@@ -94,9 +96,6 @@ impl CommitDetailsSplitDrag {
 }
 
 pub(super) const SIDE_BY_SIDE_MIN_WIDTH: f32 = 680.;
-const LOG_SHOW_DATE_MIN_WIDTH: f32 = 440.;
-const LOG_SHOW_AUTHOR_MIN_WIDTH: f32 = 620.;
-const LOG_DATE_COL_REMS: f32 = 7.25;
 const MAX_WRAPPED_COMMIT_REFS: usize = 8;
 const COMMIT_SUMMARY_INSET: Pixels = px(13.);
 const COMMIT_REF_GAP: Pixels = px(4.);
@@ -358,7 +357,10 @@ impl DesktopView {
                     })
                     .when(log_active, |tabs| {
                         let details_shown = details_visible;
-                        tabs.child(
+                        tabs.when(!compact_history || !details_shown, |tabs| {
+                            tabs.child(self.history_display_button(cx))
+                        })
+                        .child(
                             div()
                                 .flex()
                                 .flex_shrink_0()
@@ -996,10 +998,27 @@ impl DesktopView {
             .then(|| self.cached_commit_graph())
             .flatten();
         let natural_width = graph.as_ref().map_or(18., |g| g.width);
-        let graph_width = natural_width.min(f32::from(width) / 3.2).max(38.);
+        let columns =
+            columns::Layout::new(width, natural_width, self.ui_scale, self.history_display);
+        self.history_details.columns.set(columns);
+        // Filtering can unmount the hovered cell without sending a mouse-leave.
+        if let Some(key @ ("log-hash", source)) = self.hovered_hint_bar.read(cx).row_owner
+            && (columns.hash.is_none() || visible.binary_search(&source).is_err())
+        {
+            self.hover_status_row(key, None, cx);
+        }
+        let graph_width = columns.graph;
 
         let header_row = (count > 0).then(|| {
             div()
+                .id("history-columns")
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|view, ev: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        view.open_history_display(ev.position, window, cx);
+                    }),
+                )
                 .h(px(25.))
                 .px(px(10.))
                 .gap(px(8.))
@@ -1017,15 +1036,15 @@ impl DesktopView {
                         .whitespace_nowrap()
                         .child(tr!(LOG_GRAPH)),
                 )
-                .child(div().flex_1().min_w_0().child(tr!(LOG_SUBJECT)))
-                .when(width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH), |r| {
-                    r.child(div().w(px(118.)).flex_shrink_0().child(tr!(COMMON_AUTHOR)))
+                .child(elide(tr!(LOG_SUBJECT)).flex_1())
+                .when_some(columns.author, |r, width| {
+                    r.child(div().w(width).flex_shrink_0().child(tr!(COMMON_AUTHOR)))
                 })
-                .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |r| {
+                .when_some(columns.time, |r, width| {
                     let (symbol, label, next) = commit_time_toggle(self.commit_time_format);
                     r.child(
                         div()
-                            .w(rems(LOG_DATE_COL_REMS))
+                            .w(width)
                             .flex_shrink_0()
                             .flex()
                             .items_center()
@@ -1041,6 +1060,16 @@ impl DesktopView {
                                     })),
                             )
                             .child(tr!(LOG_WHEN)),
+                    )
+                })
+                .when_some(columns.hash, |row, width| {
+                    row.child(
+                        div()
+                            .w(width)
+                            .flex_shrink_0()
+                            .text_right()
+                            .pr(px(3.))
+                            .child(tr!(LOG_HASH)),
                     )
                 })
         });
@@ -1092,11 +1121,12 @@ impl DesktopView {
                     .filter_map(|index| {
                         let source = visible[index];
                         let commit = view.workspace.commits.get(source)?;
-                        let selected = if !view.workspace.selected_commits.is_empty() {
-                            view.workspace
-                                .selected_commits
-                                .iter()
-                                .any(|oid| oid == &commit.oid)
+                        let selected = if view.workspace.selected_commits.len() > 1 {
+                            view.history_details
+                                .log_cache
+                                .borrow()
+                                .multi_rows
+                                .contains(&source)
                         } else {
                             view.workspace.selected_commit.as_deref() == Some(commit.oid.as_str())
                         };
@@ -1114,6 +1144,7 @@ impl DesktopView {
                                     exact_time
                                 ))
                                 .aria_selected(selected)
+                                .aria_description(commit.oid.clone())
                                 .tab_index(0)
                                 .relative()
                                 .when(selected, |row| {
@@ -1131,7 +1162,7 @@ impl DesktopView {
                                 .child(commit_columns(
                                     commit,
                                     source,
-                                    width,
+                                    columns,
                                     &now,
                                     view.commit_time_format,
                                     exact_time,
@@ -1145,6 +1176,15 @@ impl DesktopView {
                                         )
                                     },
                                 ))
+                                .when_some(columns.hash, |row, width| {
+                                    row.child(columns::hash_cell(
+                                        &view.workspace.commits,
+                                        source,
+                                        width,
+                                        &entity,
+                                        window,
+                                    ))
+                                })
                                 .on_click(window.listener_for(
                                     &entity,
                                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -1219,6 +1259,12 @@ impl DesktopView {
             }))
             .on_action(cx.listener(|view, _: &LogSelectAll, _, cx| {
                 view.select_all_visible_commits(cx);
+            }))
+            .on_action(cx.listener(|view, _: &super::LogCopyHashes, _, cx| {
+                view.copy_log_selection(false, cx);
+            }))
+            .on_action(cx.listener(|view, _: &super::LogCopyShortHashes, _, cx| {
+                view.copy_log_selection(true, cx);
             }))
             .flex()
             .flex_col()
@@ -3803,13 +3849,12 @@ fn commit_time_toggle(current: CommitTimeFormat) -> (Icon, &'static str, CommitT
 fn commit_columns(
     commit: &Commit,
     row_id: usize,
-    width: Pixels,
+    columns: columns::Layout,
     now: &chrono::DateTime<chrono::Local>,
     time_format: CommitTimeFormat,
     exact_time: String,
     overflow: impl FnOnce(usize) -> AnyElement,
 ) -> impl IntoElement {
-    let max_refs = usize::from(width >= px(445.));
     let subj_view = render_styled_subject(subject(commit));
 
     div()
@@ -3825,8 +3870,17 @@ fn commit_columns(
                 .items_center()
                 .min_w_0()
                 .gap(px(5.))
+                .when(columns.mark_merges && commit.parents.len() > 1, |row| {
+                    row.child(
+                        div()
+                            .id(("log-merge", row_id))
+                            .flex_shrink_0()
+                            .tooltip(tooltip(tr!(LOG_MERGE_COMMIT).into()))
+                            .child(icon(Icon::Merge, theme().remote_text)),
+                    )
+                })
                 .child(subj_view)
-                .when(!commit.refs.is_empty() && width >= px(315.), |row| {
+                .when_some(columns.ref_limit(commit.refs.len()), |row, max_refs| {
                     row.children(
                         commit
                             .refs
@@ -3839,16 +3893,18 @@ fn commit_columns(
                     })
                 }),
         )
-        .when(width >= px(LOG_SHOW_AUTHOR_MIN_WIDTH), |row| {
+        .when_some(columns.author, |row, width| {
             row.child(
                 div()
-                    .w(px(118.))
+                    .w(width)
                     .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .min_w_0()
-                    .child(author_avatar(&commit.author, 17.))
+                    .when(columns.avatars, |r| {
+                        r.child(author_avatar(&commit.author, 17.))
+                    })
                     .child(
                         elide(commit.author.clone())
                             .flex_1()
@@ -3857,11 +3913,11 @@ fn commit_columns(
                     ),
             )
         })
-        .when(width >= px(LOG_SHOW_DATE_MIN_WIDTH), |row| {
+        .when_some(columns.time, |row, width| {
             row.child(
                 div()
                     .id(("commit-time", row_id))
-                    .w(rems(LOG_DATE_COL_REMS))
+                    .w(width)
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .text_align(TextAlign::Right)
@@ -4215,6 +4271,7 @@ fn file_row(depth: usize) -> Div {
 #[derive(Default)]
 struct LogViewCache {
     page: Weak<Vec<Commit>>,
+    multi_rows: HashSet<usize>,
     query: String,
     visible_indices: Option<Rc<Vec<usize>>>,
     graph: Option<Rc<graph::Graph>>,
@@ -4391,6 +4448,7 @@ struct ChangeLocation {
 
 #[derive(Default)]
 pub(super) struct HistoryDetails {
+    columns: Cell<columns::Layout>,
     frame: DetailFrame,
     pub(super) holding: bool,
     delay: LoadingDelay,
@@ -4759,6 +4817,19 @@ impl HistoryDetails {
             diff,
             true,
         );
+        // Reindex only on a selection or page change, never once per painted row.
+        let selected = &mut self.log_cache.get_mut().multi_rows;
+        if result.0.commit || (selected.is_empty() && workspace.selected_commits.len() > 1) {
+            selected.clear();
+            if workspace.selected_commits.len() > 1 {
+                selected.extend(
+                    workspace
+                        .selected_commits
+                        .iter()
+                        .filter_map(|oid| workspace.commit_position(oid)),
+                );
+            }
+        }
         if result.0.file && self.selection.file.is_some() {
             self.preview.select(workspace, &self.changes);
         }

@@ -398,6 +398,30 @@ impl CommitTimeFormat {
     }
 }
 
+/// Saved choices for the history list. Temporary width constraints are never saved.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HistoryDisplay {
+    pub hash: bool,
+    pub author: bool,
+    pub time: bool,
+    pub avatars: bool,
+    pub compact_refs: bool,
+    pub mark_merges: bool,
+}
+
+impl Default for HistoryDisplay {
+    fn default() -> Self {
+        Self {
+            hash: false,
+            author: true,
+            time: true,
+            avatars: true,
+            compact_refs: false,
+            mark_merges: false,
+        }
+    }
+}
+
 /// 提交历史视图中「提交详情与变更文件」面板的停靠位置。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum CommitDetailsPosition {
@@ -471,6 +495,7 @@ pub struct AppPreferences {
     pub editor_show_inline_blame: bool,
     pub pull_strategy: PullStrategy,
     pub commit_time_format: CommitTimeFormat,
+    pub history_display: HistoryDisplay,
     pub show_commit_details: bool,
     pub commit_refs_expanded: bool,
     /// 提交详情面板停靠位置（右侧或底部，默认右侧）。
@@ -591,6 +616,7 @@ impl Default for AppPreferences {
             editor_show_inline_blame: false,
             pull_strategy: PullStrategy::FastForwardOnly,
             commit_time_format: CommitTimeFormat::default(),
+            history_display: HistoryDisplay::default(),
             show_commit_details: true,
             commit_refs_expanded: true,
             commit_details_position: CommitDetailsPosition::Right,
@@ -727,6 +753,12 @@ impl AppPreferences {
                 "commit_time_format" => {
                     prefs.commit_time_format = CommitTimeFormat::from_key(value)
                 }
+                "history_show_hash" => prefs.history_display.hash = parse_bool(value),
+                "history_show_author" => prefs.history_display.author = parse_bool(value),
+                "history_show_time" => prefs.history_display.time = parse_bool(value),
+                "history_show_avatars" => prefs.history_display.avatars = parse_bool(value),
+                "history_compact_refs" => prefs.history_display.compact_refs = parse_bool(value),
+                "history_mark_merges" => prefs.history_display.mark_merges = parse_bool(value),
                 "show_commit_details" => prefs.show_commit_details = parse_bool(value),
                 "commit_refs_expanded" => prefs.commit_refs_expanded = parse_bool(value),
                 "commit_details_position" => {
@@ -1000,6 +1032,17 @@ impl AppPreferences {
             self.proxy_apply_to_updates,
             encode_pref_value(&self.default_clone_dir),
         );
+        let display = self.history_display;
+        for (key, value) in [
+            ("history_show_hash", display.hash),
+            ("history_show_author", display.author),
+            ("history_show_time", display.time),
+            ("history_show_avatars", display.avatars),
+            ("history_compact_refs", display.compact_refs),
+            ("history_mark_merges", display.mark_merges),
+        ] {
+            content.push_str(&format!("{key}={value}\n"));
+        }
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
@@ -1297,6 +1340,14 @@ mod tests {
             editor_show_inline_blame: true,
             pull_strategy: PullStrategy::Rebase,
             commit_time_format: CommitTimeFormat::Absolute,
+            history_display: HistoryDisplay {
+                hash: true,
+                author: false,
+                time: false,
+                avatars: false,
+                compact_refs: true,
+                mark_merges: true,
+            },
             show_commit_details: false,
             commit_refs_expanded: false,
             commit_details_position: CommitDetailsPosition::Bottom,
@@ -1591,6 +1642,7 @@ mod tests {
         assert_eq!(loaded.auto_fetch_interval, AutoFetchInterval::Minutes10);
         assert_eq!(loaded.auto_fetch_scope, AutoFetchScope::ActiveRepo);
         assert_eq!(loaded.commit_time_format, CommitTimeFormat::Relative);
+        assert_eq!(loaded.history_display, HistoryDisplay::default());
         assert_eq!(loaded.commit_details_position, CommitDetailsPosition::Right);
         assert_eq!(loaded.commit_details_right_split, None);
         assert_eq!(loaded.commit_details_width, None);
@@ -1618,6 +1670,29 @@ mod tests {
         assert!(loaded.editor_show_git_markers);
         assert!(!loaded.editor_show_inline_blame);
         assert!(loaded.branches_show_tags);
+    }
+
+    #[test]
+    fn history_hash_is_opt_in_and_reset_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        assert!(!AppPreferences::load(&path).history_display.hash);
+        fs::write(&path, "theme=dark\nhistory_show_author=false\n").unwrap();
+        let mut prefs = AppPreferences::load(&path);
+        assert!(!prefs.history_display.hash);
+        assert!(!prefs.history_display.author);
+
+        prefs.history_display.hash = true;
+        prefs.save(&path).unwrap();
+        let mut reopened = AppPreferences::load(&path);
+        assert_eq!(reopened.history_display, prefs.history_display);
+
+        reopened.history_display = HistoryDisplay::default();
+        reopened.save(&path).unwrap();
+        let reset = AppPreferences::load(&path);
+        assert!(!reset.history_display.hash);
+        assert!(reset.history_display.author);
+        assert_eq!(reset.theme, prefs.theme);
     }
 
     #[test]

@@ -64,6 +64,7 @@ pub(super) enum MenuKind {
     BranchPlacement,
     EditorTools,
     HistoryScope,
+    HistoryHash(super::history::HashTarget),
     WorkingDiffActions,
     WorkingDiffView,
     CommitDiffOptions(super::history::CommitTools),
@@ -142,6 +143,7 @@ pub(super) enum PendingDirtyAction {
 }
 
 pub(super) enum Overlay {
+    HistoryDisplay(Point<Pixels>),
     CommitRefs(super::history::RefPopup),
     Menu {
         kind: MenuKind,
@@ -1460,6 +1462,12 @@ impl DesktopView {
                 }),
             );
         let overlay = match self.overlay.as_ref()? {
+            Overlay::HistoryDisplay(anchor) => div()
+                .absolute()
+                .inset_0()
+                .child(backdrop)
+                .child(self.history_display_panel(*anchor, window, cx))
+                .into_any_element(),
             Overlay::CommitRefs(popup) => div()
                 .absolute()
                 .inset_0()
@@ -1583,6 +1591,7 @@ impl DesktopView {
             MenuKind::CommitViewOptions => self.commit_view_options_menu(cx),
             MenuKind::CommitHistory => self.commit_history_menu(cx),
             MenuKind::CommitOptions => self.commit_options_menu(cx),
+            MenuKind::HistoryHash(target) => target.menu(cx),
             MenuKind::Commit(oid) => self.commit_menu_items(oid, cx),
             MenuKind::Commits(oids) => self.multi_commit_menu_items(oids, cx),
             MenuKind::CommitChangedFile(target) => self.commit_changed_file_menu_items(target, cx),
