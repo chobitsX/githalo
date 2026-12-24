@@ -915,6 +915,14 @@ impl DesktopView {
         } else {
             middle_truncate_branch(&scope, if compact { 12 } else { 20 })
         };
+        let scope_origin = self.history_details.scope_origin.clone();
+        let open = matches!(
+            self.overlay,
+            Some(super::Overlay::Menu {
+                kind: MenuKind::HistoryScope,
+                ..
+            })
+        );
         let go = if compact {
             icon_button("cross-history", Icon::Search, tr!(CROSS_TITLE))
                 .on_click(cx.listener(|v, _, w, cx| v.open_cross(None, w, cx)))
@@ -932,12 +940,33 @@ impl DesktopView {
             .min_w_0()
             .flex_1()
             .justify_end()
+            .on_children_prepainted(move |children, _, _| {
+                scope_origin.set(children.first().map(|button| button.bottom_left()));
+            })
             .child(
                 text_button("history-scope", scope, false)
                     .aria_description(tr!(LOG_FILTER_HISTORY))
-                    .child(icon(Icon::ChevronDown, t.subtle))
+                    .aria_expanded(open)
+                    .when(open, |b| {
+                        b.bg(rgb(t.brand_bg))
+                            .border_color(rgb(t.brand_border))
+                            .text_color(rgb(t.brand_text))
+                    })
+                    .child(icon(
+                        if open {
+                            Icon::ChevronUp
+                        } else {
+                            Icon::ChevronDown
+                        },
+                        if open { t.brand_text } else { t.subtle },
+                    ))
                     .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
-                        view.open_menu(MenuKind::HistoryScope, event.position(), window, cx)
+                        let origin = view
+                            .history_details
+                            .scope_origin
+                            .get()
+                            .unwrap_or_else(|| event.position());
+                        view.open_menu(MenuKind::HistoryScope, origin, window, cx)
                     })),
             )
             .child(
@@ -4738,6 +4767,7 @@ struct ChangeLocation {
 
 #[derive(Default)]
 pub(super) struct HistoryDetails {
+    scope_origin: Rc<Cell<Option<Point<Pixels>>>>,
     columns: Cell<columns::Layout>,
     frame: DetailFrame,
     pub(super) holding: bool,

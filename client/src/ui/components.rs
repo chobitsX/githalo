@@ -425,6 +425,8 @@ pub(super) enum Icon {
     Branch,
     Calendar,
     CherryPick,
+    Check,
+    FirstParent,
     ChevronDown,
     ChevronLeft,
     ChevronRight,
@@ -556,6 +558,18 @@ fn icon_canvas(kind: Icon, color: Option<u32>, base_stroke: f32) -> gpui::Canvas
                     stroke.move_to(at(13.2, 11.4));
                     stroke.arc_to(rad(2.0), px(0.), false, true, at(9.2, 11.4));
                     stroke.arc_to(rad(2.0), px(0.), false, true, at(13.2, 11.4));
+                    &[]
+                }
+                Icon::Check => {
+                    draw(&[(2.6, 8.2), (6.3, 11.8), (13.6, 4.2)]);
+                    &[]
+                }
+                Icon::FirstParent => {
+                    draw(&[(8., 1.5), (8., 4.8)]);
+                    draw(&[(8., 11.2), (8., 14.5)]);
+                    stroke.move_to(at(11.2, 8.));
+                    stroke.arc_to(rad(3.2), px(0.), false, true, at(4.8, 8.));
+                    stroke.arc_to(rad(3.2), px(0.), false, true, at(11.2, 8.));
                     &[]
                 }
                 Icon::ChevronDown => {
@@ -1052,6 +1066,30 @@ pub(super) fn selection_bar() -> Div {
         .w(px(2.5))
         .rounded(px(2.))
         .bg(rgb(theme().brand))
+}
+
+pub(super) fn toggle_switch(checked: bool) -> Div {
+    let t = theme();
+    div()
+        .w(px(34.))
+        .h(px(19.))
+        .flex_shrink_0()
+        .rounded(px(999.))
+        .p(px(2.))
+        .bg(rgb(if checked {
+            t.primary_bg
+        } else {
+            t.border_strong
+        }))
+        .flex()
+        .items_center()
+        .when(checked, |s| s.justify_end())
+        .when(!checked, |s| s.justify_start())
+        .child(div().size(px(15.)).rounded(px(999.)).bg(rgb(if checked {
+            t.primary_text
+        } else {
+            t.panel
+        })))
 }
 
 pub(super) fn vertical_rule() -> Div {

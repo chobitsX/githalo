@@ -7559,30 +7559,6 @@ fn radio_dot(selected: bool) -> Div {
         })
 }
 
-fn toggle_switch(checked: bool) -> Div {
-    let t = theme();
-    div()
-        .w(px(34.))
-        .h(px(19.))
-        .flex_shrink_0()
-        .rounded(px(999.))
-        .p(px(2.))
-        .bg(rgb(if checked {
-            t.primary_bg
-        } else {
-            t.border_strong
-        }))
-        .flex()
-        .items_center()
-        .when(checked, |s| s.justify_end())
-        .when(!checked, |s| s.justify_start())
-        .child(div().size(px(15.)).rounded(px(999.)).bg(rgb(if checked {
-            t.primary_text
-        } else {
-            t.panel
-        })))
-}
-
 fn keycap(label: &'static str) -> Div {
     div()
         .min_w(px(21.))

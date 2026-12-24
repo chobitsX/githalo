@@ -145,6 +145,8 @@ pub(super) enum PendingDirtyAction {
     RestartUpdate,
 }
 
+const FIRST_PARENT_HINT: (&str, usize) = ("history-first-parent", 0);
+
 pub(super) enum Overlay {
     HistoryDisplay {
         anchor: Point<Pixels>,
@@ -255,7 +257,7 @@ pub(super) fn record_menu_height(height: f32) {
 
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
-        MenuKind::HistoryScope => 272.,
+        MenuKind::HistoryScope => 222.,
         MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(target) => branch_tree_menu_width_px(target),
         MenuKind::BranchTreeSettings | MenuKind::TagRemotes => 272.,
@@ -975,6 +977,20 @@ impl DesktopView {
             cx.notify();
         }
 
+        // This toolbar dropdown belongs to its button, not the pointer. Its
+        // in-window anchor is clamped by the overlay even at narrow widths.
+        if matches!(kind, MenuKind::HistoryScope) {
+            if self.popup_menu_visible {
+                self.close_popup_menu(cx);
+            }
+            self.overlay = Some(Overlay::Menu {
+                kind,
+                anchor: anchor + point(px(0.), px(4.)),
+            });
+            self.overlay_focus.focus(window, cx);
+            cx.notify();
+            return;
+        }
         self.check_menu_paths(&kind, cx);
         let menu_size = self.measure_menu_size(&kind, cx);
         let parent_bounds = window.bounds();
@@ -1231,6 +1247,15 @@ impl DesktopView {
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
+        if matches!(
+            previous,
+            Some(Overlay::Menu {
+                kind: MenuKind::HistoryScope,
+                ..
+            })
+        ) {
+            self.hover_status_row(FIRST_PARENT_HINT, None, cx);
+        }
         self.mirror_probe = None;
         if matches!(previous, Some(Overlay::Dialog(Dialog::CrossHistory))) {
             self.cross.dismiss()
@@ -1612,55 +1637,94 @@ impl DesktopView {
         Some(gpui::deferred(overlay).with_priority(2).into_any_element())
     }
 
+    fn history_scope_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let t = theme();
+        let row = |id: &'static str, glyph, label: &'static str, selected| {
+            let color = if selected { t.brand_text } else { t.muted };
+            div()
+                .id(id)
+                .tab_index(0)
+                .aria_label(label)
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(rems(0.55))
+                .px(rems(0.6))
+                .h(rems(2.0))
+                .rounded(px(5.))
+                .focus_visible(|s| s.bg(rgb(t.active)))
+                .hover(|s| s.bg(rgb(t.hover)))
+                .child(icon(glyph, color))
+                .child(elide(label).flex_1().text_size(rems(0.8)))
+        };
+        let scope = |head: bool, id, glyph, label| {
+            let reference = head.then_some("HEAD");
+            let selected = self.workspace.branch_filter.as_deref() == reference;
+            row(id, glyph, label, selected)
+                .role(Role::MenuItemRadio)
+                .aria_toggled(if selected {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .when(selected, |r| {
+                    r.bg(rgb(t.brand_bg))
+                        .text_color(rgb(t.brand_text))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(icon(Icon::Check, t.brand_text))
+                })
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    cx.stop_propagation();
+                    view.close_overlay(window, cx);
+                    view.branches_ui.selected_key =
+                        Some(if head { "head" } else { "all" }.to_owned());
+                    view.dispatch(Action::SetBranchFilter(reference.map(str::to_owned)), cx);
+                }))
+                .into_any_element()
+        };
+        let first = self.workspace.first_parent;
+        let toggle = row(
+            "history-first-parent",
+            Icon::FirstParent,
+            tr!(LOG_FIRST_PARENT),
+            first,
+        )
+        .role(Role::MenuItemCheckBox)
+        .aria_toggled(if first {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .aria_description(tr!(LOG_FIRST_PARENT_HINT))
+        .on_hover(cx.listener(|view, over: &bool, _, cx| {
+            let hint = over.then(|| tr!(LOG_FIRST_PARENT_HINT).to_owned());
+            view.hover_status_row(FIRST_PARENT_HINT, hint, cx);
+        }))
+        .child(toggle_switch(first))
+        .on_click(cx.listener(|view, _, window, cx| {
+            cx.stop_propagation();
+            view.close_overlay(window, cx);
+            view.toggle_first_parent(cx);
+        }));
+        vec![
+            scope(
+                true,
+                "history-head",
+                Icon::Branch,
+                tr!(COMMON_CURRENT_BRANCH),
+            ),
+            scope(false, "history-all", Icon::Stack, tr!(COMMON_ALL_BRANCHES)),
+            menu_rule(),
+            toggle.into_any_element(),
+        ]
+    }
+
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match kind {
             MenuKind::RepoTab(id) => self.repo_tab_menu(*id, cx),
             MenuKind::BranchPlacement => self.placement_menu(cx),
             MenuKind::EditorTools => self.editor_tools(cx),
-            MenuKind::HistoryScope => {
-                let mut items: Vec<_> = [
-                    (true, tr!(COMMON_CURRENT_BRANCH)),
-                    (false, tr!(COMMON_ALL_BRANCHES)),
-                ]
-                .into_iter()
-                .map(|(head, label)| {
-                    menu_item(
-                        if head { "history-head" } else { "history-all" },
-                        super::checked_option(
-                            if head {
-                                self.workspace.branch_filter.as_deref() == Some("HEAD")
-                            } else {
-                                self.workspace.branch_filter.is_none()
-                            },
-                            label,
-                        ),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.branches_ui.selected_key =
-                                Some(if head { "head" } else { "all" }.to_owned());
-                            view.dispatch(
-                                Action::SetBranchFilter(head.then(|| "HEAD".to_owned())),
-                                cx,
-                            );
-                        },
-                    )
-                })
-                .collect();
-                items.push(menu_rule());
-                items.push(menu_item(
-                    "history-first-parent",
-                    super::checked_option(self.workspace.first_parent, tr!(LOG_FIRST_PARENT)),
-                    Some(tr!(LOG_FIRST_PARENT_HINT).into()),
-                    cx,
-                    |view, _, window, cx| {
-                        view.close_overlay(window, cx);
-                        view.toggle_first_parent(cx);
-                    },
-                ));
-                items
-            }
+            MenuKind::HistoryScope => self.history_scope_items(cx),
             MenuKind::CommitDiffOptions(tools) => self.commit_diff_options(*tools, cx),
             MenuKind::WorkingDiffView => self.working_view_options(cx),
             MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),
