@@ -834,6 +834,31 @@ mod snapshot_actions {
         assert!(file.review_restore(|| true).is_err());
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_restore_respects_an_existing_writer_and_releases_its_own_handle() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let dir = tempdir().unwrap();
+        let root = clone_fixture(&dir, "base");
+        let old = run_git(&root, &["rev-parse", "HEAD~1"]);
+        let file = version(&root, &old, "src/main.rs");
+        let path = root.join(&file.path);
+        let before = fs::read(&path).unwrap();
+        let review = file.review_restore(|| true).unwrap();
+        let writer = fs::File::options()
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        assert!(review.restore().is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        drop(writer);
+        review.restore().unwrap();
+        assert_eq!(run_git(&root, &["hash-object", "src/main.rs"]), file.blob);
+    }
+
     #[cfg(unix)]
     #[test]
     fn respects_editor_lock_and_restores_executable_bit_for_literal_name() {

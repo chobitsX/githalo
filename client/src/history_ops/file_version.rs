@@ -450,8 +450,8 @@ fn publish(
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
-            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            options.share_mode(FILE_SHARE_READ);
         }
         handle = options.open(dest).map_err(|e| io_error(dest, e))?;
         #[cfg(unix)]
@@ -463,6 +463,11 @@ fn publish(
         if fingerprint_open(dest, &handle, &|| Instant::now() < deadline)? != *expected {
             return Err(changed());
         }
+        // MoveFileExW can reject replacement while the destination is open,
+        // even with FILE_SHARE_DELETE. Keep the file protected through the
+        // comparison, then release our handle immediately before persist.
+        #[cfg(windows)]
+        drop(handle);
     }
     #[cfg(unix)]
     {

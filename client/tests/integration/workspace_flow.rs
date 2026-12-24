@@ -4232,6 +4232,7 @@ fn snapshot_restore_updates_the_open_file_without_replacing_history_or_another_w
     h.wait("restore and refresh only the working file", |w| {
         !w.writing(first) && w.open_project_files[0].revision > rev && settled(w)
     });
+    assert_eq!(h.workspace.daily.error, None);
     assert!(Arc::ptr_eq(&h.workspace.commits, &history));
     assert_eq!(git(&a, &["hash-object", MAIN_FILE]).trim(), file.blob);
     assert!(matches!(&h.workspace.open_project_files[0].content,
