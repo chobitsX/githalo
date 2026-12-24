@@ -389,6 +389,7 @@ mod tests {
             parents: vec![],
             subject: String::new(),
             author: String::new(),
+            author_email: String::new(),
             date: String::new(),
             timestamp: None,
             refs,

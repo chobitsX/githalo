@@ -1918,6 +1918,7 @@ mod tests {
             parents: Vec::new(),
             subject: String::new(),
             author: String::new(),
+            author_email: String::new(),
             date: String::new(),
             timestamp: None,
             refs: Vec::new(),

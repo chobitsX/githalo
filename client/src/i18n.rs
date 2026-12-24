@@ -405,6 +405,8 @@ pub struct HistoryDisplay {
     pub author: bool,
     pub time: bool,
     pub avatars: bool,
+    /// Explicit global opt-in, independent of the list column visibility.
+    pub online_avatars: bool,
     pub compact_refs: bool,
     pub mark_merges: bool,
 }
@@ -416,6 +418,7 @@ impl Default for HistoryDisplay {
             author: true,
             time: true,
             avatars: true,
+            online_avatars: false,
             compact_refs: false,
             mark_merges: false,
         }
@@ -550,6 +553,7 @@ pub struct AppPreferences {
     pub pull_strategy: PullStrategy,
     pub commit_time_format: CommitTimeFormat,
     pub history_display: HistoryDisplay,
+    pub local_avatar_repos: std::collections::BTreeSet<i64>,
     pub show_commit_details: bool,
     pub commit_refs_expanded: bool,
     /// 提交详情的位置，默认在右侧。
@@ -678,6 +682,7 @@ impl Default for AppPreferences {
             pull_strategy: PullStrategy::FastForwardOnly,
             commit_time_format: CommitTimeFormat::default(),
             history_display: HistoryDisplay::default(),
+            local_avatar_repos: Default::default(),
             show_commit_details: true,
             commit_refs_expanded: true,
             commit_details_position: CommitDetailsPosition::Right,
@@ -823,7 +828,14 @@ impl AppPreferences {
                 "history_show_hash" => prefs.history_display.hash = parse_bool(value),
                 "history_show_author" => prefs.history_display.author = parse_bool(value),
                 "history_show_time" => prefs.history_display.time = parse_bool(value),
+                "local_avatar_repos" => {
+                    prefs.local_avatar_repos = parse_id_list(value).into_iter().collect()
+                }
                 "history_show_avatars" => prefs.history_display.avatars = parse_bool(value),
+                // The permissive parser for display-only flags treats unknown values as true.
+                "history_online_avatars" => {
+                    prefs.history_display.online_avatars = value.trim().eq_ignore_ascii_case("true")
+                }
                 "history_compact_refs" => prefs.history_display.compact_refs = parse_bool(value),
                 "history_mark_merges" => prefs.history_display.mark_merges = parse_bool(value),
                 "show_commit_details" => prefs.show_commit_details = parse_bool(value),
@@ -1142,6 +1154,7 @@ impl AppPreferences {
             ("history_show_author", display.author),
             ("history_show_time", display.time),
             ("history_show_avatars", display.avatars),
+            ("history_online_avatars", display.online_avatars),
             ("history_compact_refs", display.compact_refs),
             ("history_mark_merges", display.mark_merges),
         ] {
@@ -1192,6 +1205,15 @@ impl AppPreferences {
             "open_tabs={tabs}\nbranch_pane_width={}\nbranch_pane_height={}\nreduce_motion={}\n",
             self.branch_pane_width, self.branch_pane_height, self.reduce_motion
         ));
+        if !self.local_avatar_repos.is_empty() {
+            let ids = self
+                .local_avatar_repos
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            content.push_str(&format!("local_avatar_repos={ids}\n"));
+        }
         if !self.recent_repos.is_empty() {
             let ids = self
                 .recent_repos
@@ -1400,9 +1422,17 @@ mod tests {
         fs::write(&path, "show_commit_details=false\n").unwrap();
         let legacy = AppPreferences::load(&path);
         assert!(!legacy.show_commit_details);
+        assert!(legacy.history_display.avatars);
+        assert!(!legacy.history_display.online_avatars);
         assert!(legacy.commit_refs_expanded);
         assert!(legacy.prioritize_changed_children);
         assert!(legacy.sidebar_group_order.is_empty());
+        fs::write(
+            &path,
+            "history_show_avatars=true\nhistory_online_avatars=invalid\n",
+        )
+        .unwrap();
+        assert!(!AppPreferences::load(&path).history_display.online_avatars);
 
         let mut favorites = BTreeSet::new();
         favorites.insert("refs/heads/main".to_owned());
@@ -1455,6 +1485,7 @@ mod tests {
                 author: false,
                 time: false,
                 avatars: false,
+                online_avatars: true,
                 compact_refs: true,
                 mark_merges: true,
             },
@@ -1499,6 +1530,7 @@ mod tests {
             last_update_check_epoch: 1_795_740_000,
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
+            local_avatar_repos: [3, 8].into_iter().collect(),
             open_tabs: vec![8, 12],
             show_repository_notes: false,
             remember_sidebar_width: true,

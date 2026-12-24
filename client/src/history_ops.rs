@@ -918,33 +918,7 @@ impl Checkout {
             ]),
             tr!(COMMON_FAILED_READ_SELECTED_COMMIT_DETAILS),
         )?;
-        let stripped = data.strip_suffix(b"\0").unwrap_or(&data);
-        let mut parts = stripped.split(|&b| b == 0);
-        let resolved_oid = object_id(
-            parts
-                .next()
-                .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS).to_owned())?,
-        )?;
-        let mut next = || {
-            parts
-                .next()
-                .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS).to_owned())
-        };
-        let parents = next()?.split_whitespace().map(String::from).collect();
-        let author = next()?;
-        let date = next()?;
-        let timestamp = next()?.trim().parse::<i64>().ok();
-        let subject = next()?;
-        Ok(Commit {
-            oid: resolved_oid,
-            parents,
-            subject,
-            author,
-            date,
-            timestamp,
-            refs: Vec::new(),
-        })
+        Commit::from_log_record(&data)
     }
 }
 

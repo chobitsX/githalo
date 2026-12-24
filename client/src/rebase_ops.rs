@@ -805,28 +805,7 @@ impl Checkout {
             ]),
             tr!(REBASE_FAILED_READ_COMMIT_DETAILS),
         )?;
-        let stripped = data.strip_suffix(b"\0").unwrap_or(&data);
-        let mut parts = stripped.split(|&b| b == 0);
-        let resolved_oid = object_id(
-            parts
-                .next()
-                .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS).to_owned())?,
-        )?;
-        let mut next = || {
-            parts
-                .next()
-                .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS).to_owned())
-        };
-        Ok(Commit {
-            oid: resolved_oid,
-            parents: next()?.split_whitespace().map(String::from).collect(),
-            author: next()?,
-            date: next()?,
-            timestamp: next()?.trim().parse::<i64>().ok(),
-            subject: next()?,
-            refs: Vec::new(),
-        })
+        Commit::from_log_record(&data)
     }
 
     fn commits_between(
@@ -859,22 +838,10 @@ impl Checkout {
         let stripped = data.strip_suffix(b"\0").unwrap_or(&data);
         let mut iter = stripped.split(|&b| b == 0);
         let mut commits = Vec::new();
+        let incomplete = tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_LIST);
         while let Some(raw_oid) = iter.next() {
             let oid = object_id(raw_oid)?;
-            let mut next = || {
-                iter.next()
-                    .map(|v| String::from_utf8_lossy(v).into_owned())
-                    .ok_or_else(|| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_LIST).to_owned())
-            };
-            commits.push(Commit {
-                oid,
-                parents: next()?.split_whitespace().map(String::from).collect(),
-                author: next()?,
-                date: next()?,
-                timestamp: next()?.trim().parse::<i64>().ok(),
-                subject: next()?,
-                refs: Vec::new(),
-            });
+            commits.push(Commit::from_log_fields(oid, &mut iter, incomplete)?);
         }
         Ok(commits)
     }
