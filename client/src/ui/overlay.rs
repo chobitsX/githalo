@@ -750,6 +750,7 @@ impl DesktopView {
     pub(super) fn close_popup_menu(&mut self, cx: &mut Context<Self>) {
         if self.popup_menu_visible {
             self.suppress_activation_reload(Duration::from_millis(1500));
+            cx.notify();
         }
         self.popup_menu_seq = self.popup_menu_seq.wrapping_add(1);
         self.popup_menu_visible = false;
@@ -960,6 +961,8 @@ impl DesktopView {
         let seq = self.popup_menu_seq.wrapping_add(1);
         self.popup_menu_seq = seq;
         self.popup_menu_visible = true;
+        // The reused native panel does not redraw the parent on its own.
+        cx.notify();
         let parent_entity = cx.entity().clone();
         let parent_weak = parent_entity.downgrade();
         let ui_scale = self.ui_scale;

@@ -5,8 +5,8 @@ use githalo::registry::{REPOSITORY_NOTE_LIMIT, RegistryError};
 use githalo::tr;
 use githalo::worktree::{WorktreeId, WorktreeTarget};
 use gpui::{
-    App, Bounds, ContentMask, Context, Div, Entity, Focusable, Font, FontWeight, Pixels, Render,
-    Role, ShapedLine, SharedString, TextAlign, TruncateFrom, Window, canvas, div, fill, point,
+    App, Bounds, ContentMask, Context, Div, Entity, Focusable, Font, FontWeight, Pixels, Role,
+    ShapedLine, SharedString, TextAlign, TruncateFrom, Window, canvas, div, fill, point,
     prelude::*, px, rems, rgb, size,
 };
 
@@ -429,13 +429,11 @@ fn note_column(
 }
 
 /// Only hovering lays out the full name and original multiline note.
-pub(super) struct NoteTooltip {
-    pub(super) title: Option<SharedString>,
-    pub(super) note: Option<SharedString>,
-}
-
-impl Render for NoteTooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+pub(super) fn note_tooltip(
+    title: Option<SharedString>,
+    note: Option<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    rich_tooltip(move |_| {
         let t = theme();
         div()
             .bg(rgb(t.popup))
@@ -448,10 +446,10 @@ impl Render for NoteTooltip {
             .text_size(rems(0.76))
             .line_height(rems(1.12))
             .text_color(rgb(t.text))
-            .when_some(self.title.clone(), |tip, title| {
+            .when_some(title.clone(), |tip, title| {
                 tip.child(div().font_weight(FontWeight::SEMIBOLD).child(title))
             })
-            .when_some(self.note.clone(), |tip, note| {
+            .when_some(note.clone(), |tip, note| {
                 tip.child(
                     div()
                         .line_clamp(8)
@@ -460,7 +458,7 @@ impl Render for NoteTooltip {
                         .child(note),
                 )
             })
-    }
+    })
 }
 
 #[cfg(test)]

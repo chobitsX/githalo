@@ -466,6 +466,7 @@ pub struct DesktopView {
     cross: cross_search::CrossSearch,
     adopt_nested_scroll: UniformListScrollHandle,
     overlay: Option<Overlay>,
+    tooltip_scope: TooltipScope,
     main_window: Option<gpui::AnyWindowHandle>,
     installed_menu: std::cell::Cell<Option<app_menu::AppMenuState>>,
     popup_menu: Option<gpui::WindowHandle<overlay::PopupMenuWindow>>,
@@ -929,6 +930,7 @@ impl DesktopView {
             cross: cross_search::CrossSearch::new(cx),
             adopt_nested_scroll: UniformListScrollHandle::new(),
             overlay: None,
+            tooltip_scope: TooltipScope::default(),
             main_window: Some(window.window_handle()),
             installed_menu: Default::default(),
             popup_menu: None,
@@ -4048,6 +4050,8 @@ impl Render for DesktopView {
         {
             self.close_overlay(window, cx);
         }
+        self.tooltip_scope
+            .sync(self.overlay.as_ref(), self.popup_menu_visible);
         self.ensure_project_file_editors(window, cx);
         self.ensure_branches_loaded_if_visible(cx);
         let fallback_path = self
@@ -4068,6 +4072,14 @@ impl Render for DesktopView {
         let sidebar_counts = self.sidebar_badge_counts();
         let root = div()
             .id("main-window")
+            // Also cover local menus (for example Markdown) that never set
+            // DesktopView::overlay and consume the right click themselves.
+            .capture_any_mouse_down(cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                if event.button == MouseButton::Right {
+                    view.tooltip_scope.invalidate();
+                    cx.notify();
+                }
+            }))
             .key_context("GitClient")
             .track_focus(&self.focus)
             .relative()
