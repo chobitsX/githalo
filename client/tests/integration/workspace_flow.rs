@@ -2573,10 +2573,31 @@ fn auto_fetch_shared_worktrees_only_credit_the_checked_upstream() {
 }
 
 #[cfg(unix)]
+fn prepare_git_wrapper(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    // A parallel fork can briefly inherit the writer before exec closes it.
+    // Wait only for the fixture to become executable, never retry Git operations.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Command::new(path).arg("--version").output() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                let output = result.expect("execute test Git wrapper");
+                assert!(output.status.success(), "{output:?}");
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn auto_fetch_pauses_queue_and_yields_to_manual_fetch_during_slow_network() {
     use githalo::git_env::{probe_git_executable, set_test_repo_override};
-    use std::os::unix::fs::PermissionsExt;
 
     struct Restore(PathBuf);
     impl Drop for Restore {
@@ -2620,7 +2641,7 @@ exec '{}' "$@"
         ),
     )
     .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    prepare_git_wrapper(&wrapper);
     let _guard = Restore(repos[0].clone());
     set_test_repo_override(&repos[0], Some(&wrapper));
     harness
@@ -2679,7 +2700,6 @@ fn per_repo_git_path_override_isolates_and_inherits_across_subrepos() {
         set_test_repo_override,
     };
     use githalo::worktree::{SyncStatus, WorktreeTarget};
-    use std::os::unix::fs::PermissionsExt;
 
     struct OverrideGuard(PathBuf);
     impl Drop for OverrideGuard {
@@ -2706,9 +2726,8 @@ fn per_repo_git_path_override_isolates_and_inherits_across_subrepos() {
         real_git.display(),
     );
     fs::write(&wrapper, script).unwrap();
-    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&wrapper, perms).unwrap();
+    prepare_git_wrapper(&wrapper);
+    fs::remove_file(&marker_a).unwrap(); // Discard the --version probe.
 
     // 目录自动探测（传安装根目录而非具体二进制）也能解析到 custom-git/bin/git。
     let resolved = resolve_git_executable(root.join("custom-git").to_str().unwrap())
