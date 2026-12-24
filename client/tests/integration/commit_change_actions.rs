@@ -147,6 +147,7 @@ fn compare_with_local_before_and_after_plus_repo_version_and_history_up_to_here(
             content: "const v = 1;\n".into(),
             total_bytes: 13,
             truncated: false,
+            encoding: githalo::project_files::TextEncoding::Utf8,
         }
     );
 

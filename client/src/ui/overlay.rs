@@ -2847,7 +2847,7 @@ impl DesktopView {
             Dialog::CompareRevisions(dialog) => {
                 container = container
                     .aria_label(tr!(DIALOG_COMPARE_REVISIONS))
-                    .w((viewport_width - px(48.)).min(px(860.)))
+                    .w((viewport_width - px(48.)).min(px(1080.)))
                     .child(self.compare_revisions_dialog(dialog, viewport_height, cx));
             }
             Dialog::Tags(dialog) => {

@@ -2699,6 +2699,7 @@ impl DesktopView {
                                 Some(
                                     div()
                                         .id(("compare-file", idx))
+                                        .tooltip(tooltip(file.path.display().to_string()))
                                         .h(px(26.))
                                         .px(px(6.))
                                         .rounded(px(4.))
@@ -2721,7 +2722,11 @@ impl DesktopView {
                                                 .text_color(rgb(color))
                                                 .child(file.status.clone()),
                                         )
-                                        .child(elide(file.path.display().to_string()).flex_1())
+                                        .child(
+                                            elide(file.path.display().to_string())
+                                                .text_ellipsis_middle()
+                                                .flex_1(),
+                                        )
                                         .on_click(window.listener_for(
                                             &entity,
                                             move |view, _, _, cx| {
@@ -2758,7 +2763,7 @@ impl DesktopView {
                 };
 
                 let left = div()
-                    .w(px(240.))
+                    .w(self.comparison_file_column_width.max(px(160.)))
                     .h(body_h)
                     .flex_shrink_0()
                     .rounded(px(6.))
@@ -2880,11 +2885,25 @@ impl DesktopView {
                     .line_height(px(githalo::code_style::row_height_px()))
                     .child(right_content);
 
+                let sash = vertical_splitter(
+                    "compare-files-sash",
+                    px(8.),
+                    tr!(COMMIT_RESIZE_FILES),
+                    self.comparison_file_column_drag.is_some(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                        view.start_comparison_file_resize(event, cx);
+                        cx.stop_propagation();
+                    }),
+                );
+
                 div()
                     .flex()
-                    .gap(px(8.))
                     .min_w_0()
                     .child(left)
+                    .child(sash)
                     .child(right)
                     .into_any_element()
             }
@@ -2904,11 +2923,14 @@ impl DesktopView {
         let fs_to = dialog.to_oid.clone();
         let fs_from_label = from_short.clone();
         let fs_to_label = to_short.clone();
+        let comparison_files = data.map(|d| Arc::from(d.files.clone().into_boxed_slice()));
+        let comparison_files_scroll = dialog.files_scroll.clone();
 
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
+            .on_mouse_move(cx.listener(Self::move_column_resize))
             .child(
                 div()
                     .flex()
@@ -2944,6 +2966,18 @@ impl DesktopView {
                             .h(px(23.))
                             .on_click(cx.listener(
                                 move |view, _, window, cx| {
+                                    view.comparison_sidebar = Some(super::ComparisonSidebar {
+                                        target: fs_target.clone(),
+                                        from_oid: fs_from.clone(),
+                                        to_oid: fs_to.clone(),
+                                        from_label: fs_from_label.clone(),
+                                        to_label: fs_to_label.clone(),
+                                        to_working_tree: to_wt,
+                                        files: comparison_files.clone().unwrap_or_default(),
+                                        files_scroll: comparison_files_scroll.clone(),
+                                        selected_file: Some(cmp_file.clone()),
+                                        tab_id: 0,
+                                    });
                                     view.close_overlay(window, cx);
                                     if to_wt {
                                         view.open_local_compare_tab(
@@ -2955,6 +2989,9 @@ impl DesktopView {
                                             cx,
                                         );
                                         if let Some(tab_id) = view.custom_tabs.active_id {
+                                            if let Some(sidebar) = &mut view.comparison_sidebar {
+                                                sidebar.tab_id = tab_id;
+                                            }
                                             view.enter_fullscreen_diff(
                                                 super::FullscreenDiffSource::CustomTab(tab_id),
                                                 true,
@@ -2974,6 +3011,11 @@ impl DesktopView {
                                             window,
                                             cx,
                                         );
+                                        if let Some(tab_id) = view.custom_tabs.active_id
+                                            && let Some(sidebar) = &mut view.comparison_sidebar
+                                        {
+                                            sidebar.tab_id = tab_id;
+                                        }
                                     }
                                 },
                             )),
@@ -3407,6 +3449,206 @@ impl DesktopView {
                 tr!(SETTINGS_REMOVED_REPOSITORY_GIT_OVERRIDE_USING_DEFAULT_GIT).to_owned(),
                 cx,
             );
+        }
+    }
+
+    pub(super) fn render_comparison_sidebar(
+        &self,
+        tab_id: u64,
+        viewport_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(sidebar) = self
+            .comparison_sidebar
+            .as_ref()
+            .filter(|sidebar| sidebar.tab_id == tab_id)
+        else {
+            return div().into_any_element();
+        };
+        let files = sidebar.files.clone();
+        let list_files = files.clone();
+        let target = sidebar.target.clone();
+        let from_oid = sidebar.from_oid.clone();
+        let to_oid = sidebar.to_oid.clone();
+        let to_working_tree = sidebar.to_working_tree;
+        let width = self
+            .comparison_file_column_width
+            .max(px(160.))
+            .min((viewport_width - px(360.)).max(px(160.)));
+        let weak_view = cx.weak_entity();
+        let list = uniform_list(
+            ("fullscreen-compare-files", tab_id),
+            list_files.len(),
+            move |range, window, cx| {
+                let Some(entity) = weak_view.upgrade() else {
+                    return Vec::new();
+                };
+                let view = entity.read(cx);
+                let Some(current) = view
+                    .comparison_sidebar
+                    .as_ref()
+                    .filter(|sidebar| sidebar.tab_id == tab_id)
+                else {
+                    return Vec::new();
+                };
+                range
+                    .filter_map(|idx| {
+                        let file = list_files.get(idx)?;
+                        let selected = current.selected_file.as_ref() == Some(file);
+                        let color = match file.status.as_bytes().first() {
+                            Some(b'A') => theme().success,
+                            Some(b'D') => theme().error,
+                            Some(b'R' | b'C') => theme().warning,
+                            _ => theme().link,
+                        };
+                        let click_file = file.clone();
+                        let click_target = target.clone();
+                        let click_from_oid = from_oid.clone();
+                        let click_to_oid = to_oid.clone();
+                        Some(
+                            div()
+                                .id(("fullscreen-compare-file", idx))
+                                .tooltip(tooltip(file.path.display().to_string()))
+                                .h(px(26.))
+                                .px(px(6.))
+                                .rounded(px(4.))
+                                .when(selected, |row| row.bg(rgb(theme().active)))
+                                .hover(move |row| {
+                                    row.bg(rgb(if selected {
+                                        theme().active
+                                    } else {
+                                        theme().hover
+                                    }))
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .w(px(18.))
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(color))
+                                        .child(file.status.clone()),
+                                )
+                                .child(
+                                    elide(file.path.display().to_string())
+                                        .text_ellipsis_middle()
+                                        .flex_1(),
+                                )
+                                .on_click(window.listener_for(
+                                    &entity,
+                                    move |view, _, window, cx| {
+                                        view.select_fullscreen_comparison_file(
+                                            click_target.clone(),
+                                            click_from_oid.clone(),
+                                            click_to_oid.clone(),
+                                            to_working_tree,
+                                            click_file.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .into_any_element(),
+                        )
+                    })
+                    .collect()
+            },
+        )
+        .track_scroll(&sidebar.files_scroll)
+        .size_full();
+        let list_panel = div()
+            .w(width)
+            .h_full()
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .bg(rgb(theme().panel))
+            .border_1()
+            .border_color(rgb(theme().border))
+            .p(px(5.))
+            .child(if files.is_empty() {
+                empty(if to_working_tree {
+                    tr!(SETTINGS_NO_DIFFERENCES_WORKING_TREE)
+                } else {
+                    tr!(SETTINGS_NO_FILE_DIFFERENCES_BETWEEN_REVISIONS)
+                })
+                .into_any_element()
+            } else {
+                list.into_any_element()
+            });
+        let sash = vertical_splitter(
+            "fullscreen-compare-files-sash",
+            px(8.),
+            tr!(COMMIT_RESIZE_FILES),
+            self.comparison_file_column_drag.is_some(),
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                view.start_comparison_file_resize(event, cx);
+                cx.stop_propagation();
+            }),
+        );
+        div()
+            .h_full()
+            .flex()
+            .flex_shrink_0()
+            .child(list_panel)
+            .child(sash)
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_fullscreen_comparison_file(
+        &mut self,
+        target: WorktreeTarget,
+        from_oid: String,
+        to_oid: String,
+        to_working_tree: bool,
+        file: ChangedFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(sidebar) = &mut self.comparison_sidebar {
+            sidebar.selected_file = Some(file.clone());
+        }
+        if to_working_tree {
+            self.open_local_compare_tab(target, vec![from_oid], file, false, None, cx);
+            if let Some(tab_id) = self.custom_tabs.active_id {
+                if let Some(sidebar) = &mut self.comparison_sidebar {
+                    sidebar.tab_id = tab_id;
+                }
+                self.enter_fullscreen_diff(
+                    super::FullscreenDiffSource::CustomTab(tab_id),
+                    true,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        } else {
+            self.open_compare_revisions_fullscreen_tab(
+                target,
+                from_oid,
+                to_oid,
+                self.comparison_sidebar
+                    .as_ref()
+                    .map(|sidebar| sidebar.from_label.clone())
+                    .unwrap_or_default(),
+                self.comparison_sidebar
+                    .as_ref()
+                    .map(|sidebar| sidebar.to_label.clone())
+                    .unwrap_or_default(),
+                file,
+                window,
+                cx,
+            );
+            if let Some(tab_id) = self.custom_tabs.active_id
+                && let Some(sidebar) = &mut self.comparison_sidebar
+            {
+                sidebar.tab_id = tab_id;
+            }
         }
     }
 

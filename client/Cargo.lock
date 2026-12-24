@@ -1939,6 +1939,7 @@ dependencies = [
  "calamine",
  "chrono",
  "dirs",
+ "encoding_rs",
  "fluent-syntax",
  "gpui",
  "gpui_platform",

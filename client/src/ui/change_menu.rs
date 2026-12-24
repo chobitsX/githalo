@@ -2556,6 +2556,7 @@ impl DesktopView {
                     ))
                     .child(
                         elide(path.display().to_string())
+                            .text_ellipsis_middle()
                             .flex_1()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM),
@@ -3125,7 +3126,12 @@ impl DesktopView {
         }
     }
 
-    pub(super) fn render_fullscreen_custom_diff(&self, tab_id: u64, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_fullscreen_custom_diff(
+        &self,
+        tab_id: u64,
+        viewport_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let Some(tab) = self.custom_tabs.tabs.iter().find(|t| t.id == tab_id) else {
             return div()
                 .flex()
@@ -3383,11 +3389,28 @@ impl DesktopView {
             )
         };
 
+        let body = if self
+            .comparison_sidebar
+            .as_ref()
+            .is_some_and(|sidebar| sidebar.tab_id == tab_id)
+        {
+            div()
+                .flex()
+                .min_w_0()
+                .flex_1()
+                .child(self.render_comparison_sidebar(tab_id, viewport_width, cx))
+                .child(body)
+                .into_any_element()
+        } else {
+            body
+        };
+
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(rgb(theme().panel))
+            .on_mouse_move(cx.listener(Self::move_column_resize))
             .child(header)
             .child(body)
     }

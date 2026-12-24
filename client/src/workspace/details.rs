@@ -278,6 +278,7 @@ impl Workspace {
         self.dir_requests.clear();
         self.project_status_request = self.next_id();
         self.project_file_requests.clear();
+        self.project_file_encodings.clear();
         self.project_blame_requests.clear();
         self.project_gutter_requests.clear();
         self.dirs.clear();
@@ -1298,6 +1299,7 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
+        let encoding = self.project_file_encodings.get(&path).copied();
         pool.run(move || {
             if !current() {
                 return Event::Noop;
@@ -1307,6 +1309,7 @@ impl Workspace {
                 &path,
                 #[cfg(windows)]
                 &open,
+                encoding,
             );
             if !current() {
                 return Event::Noop;
@@ -1385,6 +1388,7 @@ impl Workspace {
 
     pub(super) fn close_project_file(&mut self, path: &Path) {
         self.cancel_project_reads(path);
+        self.project_file_encodings.remove(path);
         if self.suspended_project_file.as_deref() == Some(path) {
             self.suspended_project_file = None;
         }
@@ -1649,6 +1653,7 @@ impl Workspace {
                         total_bytes: content.len() as u64,
                         content,
                         truncated: false,
+                        encoding: crate::project_files::TextEncoding::Utf8,
                     });
                     entry.error = None;
                     entry.loading = false;
@@ -1764,6 +1769,18 @@ impl Workspace {
     }
 
     fn rename_project_tabs(&mut self, root: &Path, from: &Path, to: &Path) {
+        let encoding_moves: Vec<_> = self
+            .project_file_encodings
+            .iter()
+            .filter_map(|(path, encoding)| {
+                project_files::renamed_path(path, from, to)
+                    .map(|next| (path.clone(), next, *encoding))
+            })
+            .collect();
+        for (old, next, encoding) in encoding_moves {
+            self.project_file_encodings.remove(&old);
+            self.project_file_encodings.insert(next, encoding);
+        }
         for i in 0..self.open_project_files.len() {
             let open = &self.open_project_files[i];
             let Some(path) = project_files::renamed_path(&open.path, from, to) else {

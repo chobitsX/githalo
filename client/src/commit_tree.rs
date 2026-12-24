@@ -164,6 +164,7 @@ fn preview(bytes: &[u8]) -> Result<ProjectFileContent, String> {
         content: String::from_utf8_lossy(bytes).into_owned(),
         total_bytes,
         truncated: false,
+        encoding: crate::project_files::TextEncoding::Utf8,
     })
 }
 

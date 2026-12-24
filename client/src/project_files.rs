@@ -18,8 +18,39 @@ use std::{
 };
 
 use crate::git::{os_string, read_command};
+use encoding_rs::{GB18030, GBK, UTF_8, UTF_16BE, UTF_16LE};
 
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+
+/// Text encodings supported by the project-file viewer. Non-UTF-8 documents
+/// are intentionally opened read-only because the editor currently stores its
+/// buffer as UTF-8 and must never silently transcode a source file on save.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TextEncoding {
+    Utf8,
+    Utf8Bom,
+    Gbk,
+    Gb18030,
+    Utf16Le,
+    Utf16Be,
+}
+
+impl TextEncoding {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Utf8 => "UTF-8",
+            Self::Utf8Bom => "UTF-8 BOM",
+            Self::Gbk => "GBK",
+            Self::Gb18030 => "GB18030",
+            Self::Utf16Le => "UTF-16 LE",
+            Self::Utf16Be => "UTF-16 BE",
+        }
+    }
+
+    pub const fn is_editable(self) -> bool {
+        matches!(self, Self::Utf8)
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectEntry {
@@ -63,6 +94,7 @@ pub enum ProjectFileContent {
         content: String,
         total_bytes: u64,
         truncated: bool,
+        encoding: TextEncoding,
     },
     Binary {
         total_bytes: u64,
@@ -282,7 +314,7 @@ pub fn children(root: &Path, relative: &Path) -> Result<Vec<ProjectEntry>, Strin
 
 pub fn read_file(root: &Path, relative: &Path) -> Result<ProjectFileContent, String> {
     let real = resolve_existing(root, relative)?;
-    read_resolved(&real, relative)
+    read_resolved(&real, relative, None).map(|(content, _)| content)
 }
 
 pub(crate) struct EditorFile {
@@ -297,6 +329,7 @@ pub(crate) fn read_for_editor(
     root: &Path,
     relative: &Path,
     #[cfg(windows)] open: &[PathBuf],
+    encoding_override: Option<TextEncoding>,
 ) -> Result<EditorFile, String> {
     let (base, real) = resolve_with_root(root, relative)?;
     #[cfg(windows)]
@@ -321,7 +354,7 @@ pub(crate) fn read_for_editor(
         let _ = base;
         relative.to_owned()
     };
-    let content = read_resolved(&real, relative)?;
+    let (content, _) = read_resolved(&real, relative, encoding_override)?;
     let version = FileVersion::for_editor(&content);
     Ok(EditorFile {
         #[cfg(feature = "desktop")]
@@ -337,7 +370,11 @@ pub(crate) fn read_for_editor(
     })
 }
 
-fn read_resolved(real: &Path, relative: &Path) -> Result<ProjectFileContent, String> {
+fn read_resolved(
+    real: &Path,
+    relative: &Path,
+    encoding_override: Option<TextEncoding>,
+) -> Result<(ProjectFileContent, Option<TextEncoding>), String> {
     let meta = fs::metadata(real).map_err(|e| {
         tr_format!(
             FileFailedReadFileInformation,
@@ -346,7 +383,7 @@ fn read_resolved(real: &Path, relative: &Path) -> Result<ProjectFileContent, Str
         )
     })?;
     if meta.is_dir() {
-        return Ok(ProjectFileContent::Directory);
+        return Ok((ProjectFileContent::Directory, None));
     }
     let total_bytes = meta.len();
     let file = fs::File::open(real)
@@ -360,16 +397,85 @@ fn read_resolved(real: &Path, relative: &Path) -> Result<ProjectFileContent, Str
     if truncated {
         buf.truncate(MAX_PREVIEW_BYTES);
     }
+    let encoding = encoding_override.or_else(|| detect_text_encoding(&buf));
+    let utf16 = matches!(
+        encoding,
+        Some(TextEncoding::Utf16Le | TextEncoding::Utf16Be)
+    );
     let probe_len = buf.len().min(8192);
-    if buf[..probe_len].contains(&0) {
-        return Ok(ProjectFileContent::Binary { total_bytes });
+    if !utf16 && buf[..probe_len].contains(&0) {
+        return Ok((ProjectFileContent::Binary { total_bytes }, None));
     }
-    let content = String::from_utf8_lossy(&buf).into_owned();
-    Ok(ProjectFileContent::Text {
-        content,
-        total_bytes,
-        truncated,
-    })
+    let Some(encoding) = encoding else {
+        return Ok((ProjectFileContent::Binary { total_bytes }, None));
+    };
+    let content = decode_text(&buf, encoding);
+    Ok((
+        ProjectFileContent::Text {
+            content,
+            total_bytes,
+            truncated,
+            encoding,
+        },
+        Some(encoding),
+    ))
+}
+
+fn detect_text_encoding(bytes: &[u8]) -> Option<TextEncoding> {
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return Some(TextEncoding::Utf8Bom);
+    }
+    if bytes.starts_with(&[0xff, 0xfe]) {
+        return Some(TextEncoding::Utf16Le);
+    }
+    if bytes.starts_with(&[0xfe, 0xff]) {
+        return Some(TextEncoding::Utf16Be);
+    }
+    if std::str::from_utf8(bytes).is_ok() {
+        return Some(TextEncoding::Utf8);
+    }
+    if likely_utf16_without_bom(bytes, true) {
+        return Some(TextEncoding::Utf16Le);
+    }
+    if likely_utf16_without_bom(bytes, false) {
+        return Some(TextEncoding::Utf16Be);
+    }
+    // GB18030 is a strict superset of GBK. It decodes ordinary GBK files
+    // identically while also accepting the four-byte sequences used by newer
+    // Windows tools, so it is the safest automatic choice for legacy Chinese
+    // source files. The manual selector still exposes both names.
+    Some(TextEncoding::Gb18030)
+}
+
+fn likely_utf16_without_bom(bytes: &[u8], little_endian: bool) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    let mut zeros = 0usize;
+    let mut samples = 0usize;
+    let (pairs, _) = bytes.as_chunks::<2>();
+    for pair in pairs.iter().take(4096) {
+        samples += 1;
+        let zero = if little_endian {
+            pair[1] == 0
+        } else {
+            pair[0] == 0
+        };
+        zeros += usize::from(zero);
+    }
+    samples >= 2 && zeros * 2 >= samples
+}
+
+fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
+    let (decoded, _) = match encoding {
+        TextEncoding::Utf8 => UTF_8.decode_without_bom_handling(bytes),
+        TextEncoding::Utf8Bom => UTF_8.decode_with_bom_removal(bytes),
+        TextEncoding::Gbk => GBK.decode_without_bom_handling(bytes),
+        TextEncoding::Gb18030 => GB18030.decode_without_bom_handling(bytes),
+        TextEncoding::Utf16Le => UTF_16LE.decode_with_bom_removal(bytes),
+        TextEncoding::Utf16Be => UTF_16BE.decode_with_bom_removal(bytes),
+    };
+    decoded.into_owned()
 }
 
 /// Fingerprint the UTF-8 text, including line endings, before editor normalization.
@@ -393,6 +499,7 @@ impl FileVersion {
             ProjectFileContent::Text {
                 content,
                 truncated: false,
+                encoding: TextEncoding::Utf8,
                 ..
             } => Some(Self::of(content.as_bytes())),
             _ => None,
@@ -985,6 +1092,7 @@ mod tests {
                 content: "fn main() {}\n".to_owned(),
                 total_bytes: 13,
                 truncated: false,
+                encoding: TextEncoding::Utf8,
             }
         );
 
@@ -1013,6 +1121,99 @@ mod tests {
         assert!(!root.join("src/nested/app.rs").exists());
         delete_entry(&root, Path::new("src")).unwrap();
         assert!(!root.join("src").exists());
+    }
+
+    #[test]
+    fn detects_and_decodes_common_windows_text_encodings_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let source = "中文注释\r\nstd::string value = \"测试\";\r\n";
+
+        let utf8 = root.join("utf8.cpp");
+        fs::write(&utf8, source.as_bytes()).unwrap();
+        let before = fs::read(&utf8).unwrap();
+        assert_eq!(
+            read_file(&root, Path::new("utf8.cpp")).unwrap(),
+            ProjectFileContent::Text {
+                content: source.to_owned(),
+                total_bytes: before.len() as u64,
+                truncated: false,
+                encoding: TextEncoding::Utf8,
+            }
+        );
+        assert_eq!(fs::read(&utf8).unwrap(), before);
+
+        let utf8_bom = root.join("utf8-bom.cpp");
+        let mut utf8_bom_bytes = vec![0xef, 0xbb, 0xbf];
+        utf8_bom_bytes.extend_from_slice(source.as_bytes());
+        fs::write(&utf8_bom, &utf8_bom_bytes).unwrap();
+        assert!(matches!(
+            read_file(&root, Path::new("utf8-bom.cpp")).unwrap(),
+            ProjectFileContent::Text {
+                ref content,
+                encoding: TextEncoding::Utf8Bom,
+                ..
+            } if content == source
+        ));
+
+        let gbk = root.join("gbk.cpp");
+        let (gbk_bytes, _, had_errors) = GBK.encode(source);
+        assert!(!had_errors);
+        fs::write(&gbk, gbk_bytes.as_ref()).unwrap();
+        let gbk_before = fs::read(&gbk).unwrap();
+        assert!(matches!(
+            read_file(&root, Path::new("gbk.cpp")).unwrap(),
+            ProjectFileContent::Text {
+                ref content,
+                encoding: TextEncoding::Gb18030,
+                ..
+            } if content == source
+        ));
+        let (manual, _) =
+            read_resolved(&gbk, Path::new("gbk.cpp"), Some(TextEncoding::Gbk)).unwrap();
+        assert!(matches!(
+            manual,
+            ProjectFileContent::Text {
+                ref content,
+                encoding: TextEncoding::Gbk,
+                ..
+            } if content == source
+        ));
+        assert_eq!(fs::read(&gbk).unwrap(), gbk_before);
+
+        let utf16 = root.join("utf16.cpp");
+        let utf16_body: Vec<u8> = source
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        let mut utf16_bytes = vec![0xff, 0xfe];
+        utf16_bytes.extend_from_slice(&utf16_body);
+        fs::write(&utf16, &utf16_bytes).unwrap();
+        assert!(matches!(
+            read_file(&root, Path::new("utf16.cpp")).unwrap(),
+            ProjectFileContent::Text {
+                ref content,
+                encoding: TextEncoding::Utf16Le,
+                ..
+            } if content == source
+        ));
+
+        let utf16_be = root.join("utf16-be.cpp");
+        let utf16_be_body: Vec<u8> = source
+            .encode_utf16()
+            .flat_map(|unit| unit.to_be_bytes())
+            .collect();
+        let mut utf16_be_bytes = vec![0xfe, 0xff];
+        utf16_be_bytes.extend_from_slice(&utf16_be_body);
+        fs::write(&utf16_be, &utf16_be_bytes).unwrap();
+        assert!(matches!(
+            read_file(&root, Path::new("utf16-be.cpp")).unwrap(),
+            ProjectFileContent::Text {
+                ref content,
+                encoding: TextEncoding::Utf16Be,
+                ..
+            } if content == source
+        ));
     }
 
     #[test]

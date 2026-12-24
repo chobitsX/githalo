@@ -65,7 +65,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use githalo::branch_ops::{PullStrategy, RemoteOperation};
@@ -73,6 +73,7 @@ use githalo::code_style::{
     self, CodeLineHeight, CodeStyleSnapshot, DEFAULT_CODE_FONT_SIZE, DEFAULT_TAB_SIZE,
     MAX_CODE_FONT_SIZE, MIN_CODE_FONT_SIZE, normalize_code_font_size, normalize_tab_size,
 };
+use githalo::history::ChangedFile;
 use githalo::i18n::{
     self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode,
     CommitDetailsPosition, CommitTimeFormat, DiffLayout, LanguagePreference, MarkdownViewMode,
@@ -107,6 +108,22 @@ pub(super) enum StashSubTab {
     #[default]
     Stash,
     Shelf,
+}
+
+/// The file navigator shared by a comparison dialog and its full-screen view.
+/// Keeping this state on the view lets the full-screen diff preserve the exact
+/// file set and selection that the user was browsing in the dialog.
+pub(super) struct ComparisonSidebar {
+    pub(super) target: WorktreeTarget,
+    pub(super) from_oid: String,
+    pub(super) to_oid: String,
+    pub(super) from_label: String,
+    pub(super) to_label: String,
+    pub(super) to_working_tree: bool,
+    pub(super) files: Arc<[ChangedFile]>,
+    pub(super) files_scroll: UniformListScrollHandle,
+    pub(super) selected_file: Option<ChangedFile>,
+    pub(super) tab_id: u64,
 }
 
 actions!(
@@ -497,6 +514,9 @@ pub struct DesktopView {
     history_dock: history::HistoryDock,
     images: image_diff::Images,
     custom_tabs: change_menu::CustomTabsUi,
+    comparison_sidebar: Option<ComparisonSidebar>,
+    comparison_file_column_width: Pixels,
+    comparison_file_column_drag: Option<navigation::ColumnDrag>,
     branches_ui: branches::BranchesPanelUi,
     tag_locations: tag_locations::TagLocations,
     file_viewer_ui: file_viewer::FileViewerUi,
@@ -989,6 +1009,9 @@ impl DesktopView {
             ),
             images: Default::default(),
             custom_tabs: change_menu::CustomTabsUi::default(),
+            comparison_sidebar: None,
+            comparison_file_column_width: px(240.),
+            comparison_file_column_drag: None,
             branches_ui,
             tag_locations: Default::default(),
             file_viewer_ui,
@@ -2305,6 +2328,14 @@ impl DesktopView {
         if let (Some(src), Some(false)) = (source, restore) {
             self.set_fullscreen_source_full_context(src, false, cx);
         }
+        if let Some(FullscreenDiffSource::CustomTab(tab_id)) = source
+            && self
+                .comparison_sidebar
+                .as_ref()
+                .is_some_and(|sidebar| sidebar.tab_id == tab_id)
+        {
+            self.comparison_sidebar = None;
+        }
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -2354,7 +2385,7 @@ impl DesktopView {
             FullscreenDiffSource::Stash => self.render_fullscreen_stash_diff(cx),
             FullscreenDiffSource::Shelf => self.render_fullscreen_shelf_diff(cx),
             FullscreenDiffSource::CustomTab(tab_id) => {
-                self.render_fullscreen_custom_diff(tab_id, cx)
+                self.render_fullscreen_custom_diff(tab_id, width, cx)
             }
         }
     }
@@ -3841,6 +3872,7 @@ impl DesktopView {
             cx.notify();
         }
         self.finish_file_column_drag(cx);
+        self.finish_comparison_file_resize(cx);
         self.branches_ui.drag = None;
         self.branches_drawer_drag = None;
         self.daily_ui.draft_drag = None;
@@ -3856,6 +3888,30 @@ impl DesktopView {
             cx.notify();
         }
         self.file_viewer_ui.markdown_split_drag = None;
+    }
+
+    pub(super) fn start_comparison_file_resize(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if event.click_count >= 2 {
+            self.comparison_file_column_width = px(240.);
+            self.comparison_file_column_drag = None;
+        } else {
+            self.comparison_file_column_drag = Some(navigation::ColumnDrag::new(
+                event.position.x,
+                self.comparison_file_column_width,
+            ));
+        }
+        cx.notify();
+    }
+
+    pub(super) fn finish_comparison_file_resize(&mut self, cx: &mut Context<Self>) {
+        if let Some(drag) = self.comparison_file_column_drag.take() {
+            self.comparison_file_column_width = drag.current;
+            cx.notify();
+        }
     }
 
     fn sash(&self, width: Pixels, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
@@ -4365,7 +4421,8 @@ impl Render for DesktopView {
         // active resize above that layer without lifting the preview's guard.
         let resizing = self.sidebar_drag.is_some()
             || self.file_column_drag.is_some()
-            || self.history_dock.dragging();
+            || self.history_dock.dragging()
+            || self.comparison_file_column_drag.is_some();
         let root = root.when(resizing, |root| {
             root.child(
                 div()

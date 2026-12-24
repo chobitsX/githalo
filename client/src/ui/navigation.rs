@@ -49,7 +49,7 @@ impl ColumnDrag {
         }
     }
 
-    fn requested(&self, x: Pixels) -> Pixels {
+    pub(super) fn requested(&self, x: Pixels) -> Pixels {
         (self.initial + (x - self.origin)).round()
     }
 
@@ -381,6 +381,23 @@ impl DesktopView {
         // A release outside the window can arrive only as an unpressed move.
         if event.pressed_button != Some(MouseButton::Left) {
             self.finish_panel_resize(cx);
+            return;
+        }
+        if self.comparison_file_column_drag.is_some() {
+            let max = (window.viewport_size().width - px(360.)).max(px(160.));
+            let next = self
+                .comparison_file_column_drag
+                .as_ref()
+                .map(|drag| drag.requested(event.position.x).clamp(px(160.), max));
+            if let Some(next) = next
+                && self.comparison_file_column_width != next
+            {
+                self.comparison_file_column_width = next;
+                if let Some(drag) = &mut self.comparison_file_column_drag {
+                    drag.current = next;
+                }
+                cx.notify();
+            }
             return;
         }
         if self.history_dock.dragging() {

@@ -37,6 +37,7 @@ pub use crate::nested::{
 };
 pub use crate::project_files::{
     FileGitStatus, GutterDiffHunk, GutterDiffKind, GutterDiffMap, ProjectEntry, ProjectFileContent,
+    TextEncoding,
 };
 pub use crate::registry::GroupId;
 use crate::registry::{Registry, RegistryBoard, RegistryError};
@@ -261,6 +262,10 @@ pub enum Action {
     PreviewProjectFile(PathBuf),
     OpenProjectFile(PathBuf),
     ReloadProjectFile(PathBuf),
+    SetProjectFileEncoding {
+        path: PathBuf,
+        encoding: TextEncoding,
+    },
     LoadProjectFileBlame(PathBuf),
     ActivateProjectFile(Option<PathBuf>),
     CloseProjectFile(PathBuf),
@@ -593,6 +598,7 @@ pub struct Workspace {
     project_status_request: u64,
     project_ignores: ignored::IgnoreCache,
     project_file_requests: BTreeMap<PathBuf, (u64, runtime::LatestRead)>,
+    project_file_encodings: BTreeMap<PathBuf, TextEncoding>,
     project_blame_requests: BTreeMap<PathBuf, u64>,
     project_gutter_requests: BTreeMap<PathBuf, (u64, runtime::LatestRead)>,
     dirs: BTreeMap<PathBuf, Vec<ProjectEntry>>,
@@ -724,6 +730,7 @@ impl Workspace {
                 project_status_request: 0,
                 project_ignores: Default::default(),
                 project_file_requests: BTreeMap::new(),
+                project_file_encodings: BTreeMap::new(),
                 project_blame_requests: BTreeMap::new(),
                 project_gutter_requests: BTreeMap::new(),
                 dirs: BTreeMap::new(),
@@ -1553,6 +1560,10 @@ impl Workspace {
             Action::OpenProjectFile(path) => self.open_project_file(path, details::OpenMode::Edit),
             Action::ReloadProjectFile(path) => {
                 self.open_project_file(path, details::OpenMode::Reload)
+            }
+            Action::SetProjectFileEncoding { path, encoding } => {
+                self.project_file_encodings.insert(path.clone(), encoding);
+                self.open_project_file(path, details::OpenMode::Reload);
             }
             Action::LoadProjectFileBlame(path) => self.load_project_file_blame(path),
             Action::ActivateProjectFile(path) => self.activate_project_file(path),
