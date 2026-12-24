@@ -4190,3 +4190,66 @@ fn sync_shorthand_pushes_use_distinct_custom_tracking_refs_in_one_batch() {
             .is_none()
     );
 }
+
+#[test]
+fn snapshot_restore_updates_the_open_file_without_replacing_history_or_another_worktree() {
+    use githalo::history_ops::FileVersion;
+    use githalo::workspace::{ProjectFileContent, RepoOpAction};
+    use std::sync::Arc;
+
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "first", "local");
+    let b = clone_worktree(&root, Path::new(BUNDLE), "second", "upstream");
+    // Exercise a CRLF checkout even when the host Git defaults to LF.
+    git(&a, &["config", "--local", "core.autocrlf", "true"]);
+    let db = root.join("workspace.sqlite3");
+    let mut registry = Registry::open(&db).unwrap();
+    let first = registry.register(&a, None).unwrap();
+    let second = registry.register(&b, None).unwrap();
+    drop(registry);
+    let mut h = Harness::open(&db);
+    h.wait("load first checkout", settled);
+    h.workspace
+        .dispatch(Action::OpenProjectFile(MAIN_FILE.into()));
+    h.wait("open the working version", |w| {
+        w.open_project_files[0].version.is_some()
+    });
+    let rev = h.workspace.open_project_files[0].revision;
+    let history = h.workspace.commits.clone();
+    let file = FileVersion {
+        target: h.workspace.active_target().unwrap().clone(),
+        commit: BASE.to_owned(),
+        path: MAIN_FILE.into(),
+        blob: git(&a, &["rev-parse", &format!("{BASE}:{MAIN_FILE}")])
+            .trim()
+            .to_owned(),
+        executable: false,
+    };
+    let review = Arc::new(file.review_restore(|| true).unwrap());
+    let action = || Action::RepoOp(Box::new(RepoOpAction::RestoreFile(review.clone())));
+    h.workspace.dispatch(action());
+    assert!(h.workspace.writing(first));
+    assert!(h.workspace.open_project_files[0].content.is_some());
+    h.wait("restore and refresh only the working file", |w| {
+        !w.writing(first) && w.open_project_files[0].revision > rev && settled(w)
+    });
+    assert_eq!(h.workspace.daily.error, None);
+    assert!(Arc::ptr_eq(&h.workspace.commits, &history));
+    assert_eq!(git(&a, &["hash-object", MAIN_FILE]).trim(), file.blob);
+    assert!(
+        fs::read_to_string(a.join(MAIN_FILE))
+            .unwrap()
+            .contains("\r\n")
+    );
+    assert!(matches!(&h.workspace.open_project_files[0].content,
+        Some(ProjectFileContent::Text { content, .. }) if *content == fs::read_to_string(a.join(MAIN_FILE)).unwrap()));
+
+    let second_before = fs::read(b.join(MAIN_FILE)).unwrap();
+    h.workspace.dispatch(Action::Select(second));
+    h.wait("switch worktrees", settled);
+    h.workspace.dispatch(action());
+    assert!(!h.workspace.writing(first) && !h.workspace.writing(second));
+    assert!(h.workspace.daily.error.is_some());
+    assert_eq!(fs::read(b.join(MAIN_FILE)).unwrap(), second_before);
+}

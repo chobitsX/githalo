@@ -232,6 +232,10 @@ impl WriteRecord {
 
 pub(super) enum Effect {
     IndexChanged(String),
+    FileRestored {
+        path: PathBuf,
+        message: String,
+    },
     Changed(String),
     TagPushed {
         message: String,
@@ -1383,7 +1387,11 @@ impl Workspace {
         else {
             return;
         };
-        let index_only = matches!(result, Ok(Effect::IndexChanged(_)));
+        let local_only = matches!(
+            result,
+            Ok(Effect::IndexChanged(_) | Effect::FileRestored { .. })
+        );
+        let mut restored = None;
         let mut conflicted = false;
         let mut pulled = None;
         let feedback = result.and_then(|effect| match effect {
@@ -1430,6 +1438,10 @@ impl Workspace {
                 Ok(message)
             }
             Effect::Changed(text) | Effect::IndexChanged(text) => Ok(text),
+            Effect::FileRestored { path, message } => {
+                restored = Some(path);
+                Ok(message)
+            }
             Effect::Committed { message, oid } => {
                 let text = tr_format!(WorkingCommitted, commit = short_oid(&oid));
                 self.last_commit = Some(CommitReceipt {
@@ -1445,7 +1457,7 @@ impl Workspace {
         self.bump_board_version();
         let current = self.current_target().as_ref() == Some(&target)
             || self.owner_target().as_ref() == Some(&target);
-        let affected = if index_only {
+        let affected = if local_only {
             Vec::new()
         } else if let Some((receipt, at)) = pulled {
             let common = self.known_common_dir(target.id);
@@ -1459,7 +1471,7 @@ impl Workspace {
                     self.repo_ops.conflict_attention_seq.wrapping_add(1);
                 self.repo_ops.conflict_attention_target = Some(target.clone());
             }
-            if !index_only {
+            if !local_only {
                 self.load_cherry_pick_state();
                 self.load_repo_op_states();
                 if self
@@ -1501,8 +1513,13 @@ impl Workspace {
                 self.load_stashes();
                 self.load_shelves();
             } else {
-                // Index-only operations (stage / unstage / mark resolved) never change stashes,
-                // shelves, remotes, tags, or branches; only refresh conflict states if active.
+                // A single-file restore also leaves history, refs and shelves intact.
+                if let Some(path) = restored
+                    && self.current_target().as_ref() == Some(&target)
+                    && self.open_project_files.iter().any(|f| f.path == path)
+                {
+                    self.queue_project_file(target.root.clone(), path, false);
+                }
                 if self.cherry_pick.status.is_some() {
                     self.load_cherry_pick_state();
                 }

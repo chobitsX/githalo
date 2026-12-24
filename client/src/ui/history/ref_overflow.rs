@@ -80,7 +80,7 @@ pub(super) fn button(
             }),
         )
         .tooltip_show_delay(Duration::from_millis(280))
-        .tooltip(move |_, cx| cx.new(|_| Preview(preview.clone())).into())
+        .tooltip(rich_tooltip(move |window| preview.preview(window)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(
             window.listener_for(entity, move |view, event: &gpui::ClickEvent, window, cx| {
@@ -157,14 +157,12 @@ fn card() -> Div {
         .shadow(popup_shadow())
 }
 
-struct Preview(Fold);
-
-impl gpui::Render for Preview {
-    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let Some(page) = self.0.page.upgrade() else {
+impl Fold {
+    fn preview(&self, window: &Window) -> Div {
+        let Some(page) = self.page.upgrade() else {
             return div();
         };
-        let Some(refs) = self.0.refs(&page) else {
+        let Some(refs) = self.refs(&page) else {
             return div();
         };
         let width = (window.rem_size() * 19.).min(window.viewport_size().width - px(20.));

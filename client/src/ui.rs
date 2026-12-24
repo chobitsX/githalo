@@ -466,6 +466,7 @@ pub struct DesktopView {
     cross: cross_search::CrossSearch,
     adopt_nested_scroll: UniformListScrollHandle,
     overlay: Option<Overlay>,
+    tooltip_scope: TooltipScope,
     main_window: Option<gpui::AnyWindowHandle>,
     installed_menu: std::cell::Cell<Option<app_menu::AppMenuState>>,
     popup_menu: Option<gpui::WindowHandle<overlay::PopupMenuWindow>>,
@@ -951,6 +952,7 @@ impl DesktopView {
             cross: cross_search::CrossSearch::new(cx),
             adopt_nested_scroll: UniformListScrollHandle::new(),
             overlay: None,
+            tooltip_scope: TooltipScope::default(),
             main_window: Some(window.window_handle()),
             installed_menu: Default::default(),
             popup_menu: None,
@@ -3887,7 +3889,8 @@ impl DesktopView {
             .selected
             .and_then(|id| self.workspace.repo(id))
             .is_some_and(|r| r.fetching);
-        let running = active_write.is_some() || checking || fetching;
+        let saving = self.snapshot.saving.as_ref();
+        let running = active_write.is_some() || checking || fetching || saving.is_some();
         let active_msg = active_write.map(|active| match active.progress.as_deref() {
             Some(detail) => format!("{} · {detail}", active.label),
             None => active.label.clone(),
@@ -3913,6 +3916,8 @@ impl DesktopView {
                 (githalo::workspace::WriteKind::Commit, _) => tr!(WINDOW_COMMITTING).into(),
                 _ => tr!(WINDOW_BUSY).into(),
             }
+        } else if saving.is_some() {
+            tr!(WINDOW_BUSY).into()
         } else if checking {
             tr!(DIRECT_SYNC_CHECKING).into()
         } else if fetching {
@@ -3922,6 +3927,13 @@ impl DesktopView {
         };
         let message: Option<(String, u32, bool, bool)> = if let Some(text) = active_msg {
             Some((text, active_color, false, false))
+        } else if let Some(file) = saving {
+            Some((
+                tr_format!(SnapshotSaveProgress, file = file.path.display()),
+                active_color,
+                false,
+                false,
+            ))
         } else if let Some(error) = &state.error {
             Some((error.clone(), theme().error, true, true))
         } else if let Some(notice) = &self.notice {
@@ -4067,6 +4079,8 @@ impl Render for DesktopView {
         {
             self.close_overlay(window, cx);
         }
+        self.tooltip_scope
+            .sync(self.overlay.as_ref(), self.popup_menu_visible);
         self.ensure_project_file_editors(window, cx);
         self.ensure_branches_loaded_if_visible(cx);
         let fallback_path = self
@@ -4087,6 +4101,14 @@ impl Render for DesktopView {
         let sidebar_counts = self.sidebar_badge_counts();
         let root = div()
             .id("main-window")
+            // Also cover local menus (for example Markdown) that never set
+            // DesktopView::overlay and consume the right click themselves.
+            .capture_any_mouse_down(cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {
+                if event.button == MouseButton::Right {
+                    view.tooltip_scope.invalidate();
+                    cx.notify();
+                }
+            }))
             .key_context("GitClient")
             .track_focus(&self.focus)
             .relative()

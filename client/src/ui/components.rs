@@ -1518,10 +1518,81 @@ pub(super) fn empty(text: impl Into<SharedString>) -> Div {
         .child(div().min_w_0().max_w_full().child(text.into()))
 }
 
-struct Tooltip(SharedString);
+// GPUI keeps the builder that was under the pointer when the hover delay
+// started. A later mouse-down hides visible tooltips, but does not cancel
+// that delay. Stamp the builder before it can be queued, not when it fires.
+// The UI thread supplies monotonically increasing stamps. Each window only
+// invalidates its own older builders, without maintaining a list of rows.
+thread_local! {
+    static TOOLTIP_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
-impl Render for Tooltip {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+#[derive(Default)]
+pub(super) struct TooltipScope {
+    first_valid: u64,
+    overlay: Option<std::mem::Discriminant<super::Overlay>>,
+    native_popup: bool,
+}
+
+impl TooltipScope {
+    pub(super) fn invalidate(&mut self) {
+        self.first_valid = TOOLTIP_GENERATION.get() + 1;
+        TOOLTIP_GENERATION.set(self.first_valid);
+    }
+
+    pub(super) fn sync(&mut self, overlay: Option<&super::Overlay>, native_popup: bool) {
+        let layer = overlay.map(std::mem::discriminant);
+        if self.overlay != layer || self.native_popup != native_popup {
+            self.overlay = layer;
+            self.native_popup = native_popup;
+            self.invalidate();
+        }
+    }
+
+    fn accepts(&self, generation: u64) -> bool {
+        !self.native_popup && generation >= self.first_valid
+    }
+}
+
+struct Tooltip<F> {
+    generation: u64,
+    content: F,
+}
+
+impl<F: Fn(&Window) -> Div + 'static> Render for Tooltip<F> {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Check at display time too: GPUI can keep an already visible view
+        // alive when the menu occludes its source without a pointer move.
+        if let Some(root) = window.root::<super::DesktopView>().flatten()
+            && !root.read(cx).tooltip_scope.accepts(self.generation)
+        {
+            return div();
+        }
+        (self.content)(window)
+    }
+}
+
+pub(super) fn rich_tooltip(
+    content: impl Fn(&Window) -> Div + Clone + 'static,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    let generation = TOOLTIP_GENERATION.get();
+    move |_, cx| {
+        cx.new(|_| Tooltip {
+            generation,
+            content: content.clone(),
+        })
+        .into()
+    }
+}
+
+pub(super) fn tooltip(content: String) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    shared_tooltip(content.into())
+}
+
+pub(super) fn shared_tooltip(
+    content: SharedString,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    rich_tooltip(move |_| {
         let t = theme();
         div()
             .bg(rgb(t.popup))
@@ -1534,18 +1605,8 @@ impl Render for Tooltip {
             .text_size(rems(0.72))
             .line_height(rems(1.05))
             .text_color(rgb(t.muted))
-            .child(self.0.clone())
-    }
-}
-
-pub(super) fn tooltip(content: String) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
-    shared_tooltip(content.into())
-}
-
-pub(super) fn shared_tooltip(
-    content: SharedString,
-) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
-    move |_, cx| cx.new(|_| Tooltip(content.clone())).into()
+            .child(content.clone())
+    })
 }
 
 pub(super) fn optional_icon(kind: Option<Icon>, color: u32) -> AnyElement {
@@ -1557,7 +1618,53 @@ pub(super) fn optional_icon(kind: Option<Icon>, color: u32) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
-    use super::ButtonAvailability;
+    use super::{ButtonAvailability, TOOLTIP_GENERATION, TooltipScope};
+    use crate::ui::{MenuKind, Overlay};
+
+    #[test]
+    fn menu_rejects_queued_hints_without_blocking_its_own_or_another_window() {
+        let mut main = TooltipScope::default();
+        let other = TooltipScope::default();
+        let pending = TOOLTIP_GENERATION.get();
+        let menu = Overlay::Menu {
+            kind: MenuKind::Add,
+            anchor: Default::default(),
+        };
+        main.sync(Some(&menu), false);
+        assert!(!main.accepts(pending));
+        assert!(other.accepts(pending));
+        let inside = TOOLTIP_GENERATION.get();
+        main.sync(Some(&menu), false);
+        assert!(main.accepts(inside));
+        main.sync(None, false);
+        assert!(!main.accepts(pending) && !main.accepts(inside));
+        assert!(main.accepts(TOOLTIP_GENERATION.get()));
+    }
+
+    #[test]
+    fn native_menu_blocks_the_parent_until_a_new_hover_after_dismissal() {
+        let mut main = TooltipScope::default();
+        let pending = TOOLTIP_GENERATION.get();
+        main.sync(None, true);
+        let during = TOOLTIP_GENERATION.get();
+        assert!(!main.accepts(pending) && !main.accepts(during));
+        main.sync(None, false);
+        assert!(!main.accepts(during));
+        assert!(main.accepts(TOOLTIP_GENERATION.get()));
+    }
+
+    #[test]
+    fn local_context_menu_and_dialog_transitions_expire_previous_hints() {
+        let mut main = TooltipScope::default();
+        let pending = TOOLTIP_GENERATION.get();
+        main.invalidate();
+        main.sync(None, false);
+        assert!(!main.accepts(pending));
+        let in_panel = TOOLTIP_GENERATION.get();
+        main.sync(Some(&Overlay::Dialog(crate::ui::Dialog::Settings)), false);
+        assert!(!main.accepts(in_panel));
+        assert!(main.accepts(TOOLTIP_GENERATION.get()));
+    }
 
     #[test]
     fn checking_preserves_the_tone_but_cannot_enable_an_action() {

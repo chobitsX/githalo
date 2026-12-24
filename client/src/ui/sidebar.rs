@@ -3276,13 +3276,7 @@ impl DesktopView {
             .when(stacked || note.is_some(), |row| {
                 let title = stacked.then(|| label.clone());
                 let note = note.map(gpui::SharedString::from);
-                row.tooltip(move |_, cx| {
-                    cx.new(|_| super::repository_note::NoteTooltip {
-                        title: title.clone(),
-                        note: note.clone(),
-                    })
-                    .into()
-                })
+                row.tooltip(super::repository_note::note_tooltip(title, note))
             })
             .group("repo-row")
             .when(cursor, |r| {

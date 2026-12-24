@@ -319,6 +319,7 @@ pub enum RepoOpAction {
         oid: String,
         files: Vec<ChangedFile>,
     },
+    RestoreFile(Arc<history_ops::RestoreReview>),
     ExtractSelectedChanges {
         target: WorktreeTarget,
         commit_oid: String,
@@ -2042,6 +2043,30 @@ impl Workspace {
                     )?;
                     Ok(Effect::IndexChanged(outcome.message))
                 });
+            }
+            RepoOpAction::RestoreFile(review) => {
+                let file = review.file();
+                if !self.check_prepare_target(&file.target) {
+                    return;
+                }
+                let label = tr_format!(SnapshotRestoreProgress, file = file.path.display());
+                self.write_with_progress(
+                    file.target.clone(),
+                    super::WriteKind::Other,
+                    label,
+                    move |_| {
+                        review.restore()?;
+                        let file = review.file();
+                        Ok(Effect::FileRestored {
+                            path: file.path.clone(),
+                            message: tr_format!(
+                                HistoryRestoredWorkingTree,
+                                short = short_oid(&file.commit),
+                                value = file.path.display()
+                            ),
+                        })
+                    },
+                );
             }
             RepoOpAction::GetFilesFromRevision { target, oid, files } => {
                 if !self.check_prepare_target(&target) {

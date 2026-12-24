@@ -409,7 +409,15 @@ pub struct ProjectFileSave {
 // On Unix an inherited descriptor can keep the open file description alive
 // past close(). Release our lock explicitly on every exit from the save.
 #[cfg(unix)]
-struct SaveLock<'a>(&'a fs::File);
+pub(crate) struct SaveLock<'a>(&'a fs::File);
+
+#[cfg(unix)]
+impl<'a> SaveLock<'a> {
+    pub(crate) fn acquire(file: &'a fs::File) -> std::io::Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
 
 #[cfg(unix)]
 impl Drop for SaveLock<'_> {
@@ -444,10 +452,7 @@ impl ProjectFileSave {
         let failed =
             |e: std::io::Error| tr_format!(FileFailedSaveFile, relative = relative.display(), e);
         #[cfg(unix)]
-        let _lock = {
-            file.try_lock().map_err(|err| failed(err.into()))?;
-            SaveLock(&file)
-        };
+        let _lock = SaveLock::acquire(&file).map_err(failed)?;
         let mut file = &file;
         let meta = file.metadata().map_err(failed)?;
         let next = FileVersion::of(self.content.as_bytes());
