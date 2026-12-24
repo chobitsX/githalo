@@ -1,3 +1,5 @@
+mod comparison;
+pub(super) use comparison::{Alignment, ComparePane};
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -239,6 +241,7 @@ struct EditorLayout {
     inline_blame_loading: bool,
     code_bounds: Bounds<Pixels>,
     visible_lines: Vec<RenderedLine>,
+    removed_rows: Vec<comparison::RemovedRow>,
     total_height: Pixels,
     max_line_width: Pixels,
     scroll_x: Pixels,
@@ -258,6 +261,7 @@ struct WrapHeightCache {
 }
 
 pub(super) struct CodeEditor {
+    comparison: Option<ComparePane>,
     focus: FocusHandle,
     path: PathBuf,
     read_only: bool,
@@ -323,6 +327,7 @@ impl CodeEditor {
             line_starts,
         } = prepared;
         let mut editor = Self {
+            comparison: None,
             focus: cx.focus_handle(),
             path,
             read_only,
@@ -1139,6 +1144,9 @@ impl CodeEditor {
     }
 
     fn line_top(&self, line_idx: usize) -> Pixels {
+        if let Some(y) = self.aligned_top(line_idx) {
+            return y;
+        }
         if self.soft_wrap
             && let Some(cache) = &self.wrap_cache
             && let Some(&top) = cache.line_tops.get(line_idx)
@@ -1539,10 +1547,19 @@ impl CodeEditor {
     }
 
     fn gutter_width_px(&self) -> Pixels {
-        if !self.show_line_numbers {
+        if !self.show_line_numbers && self.comparison.is_none() {
             return px(0.);
         }
         let digits = self.line_starts.len().max(1).to_string().len().max(3);
+        let digits = if self
+            .comparison
+            .as_ref()
+            .is_some_and(ComparePane::is_unified)
+        {
+            digits.max(4) + 1
+        } else {
+            digits
+        };
         px(code_style::editor_gutter_width_px(digits))
     }
 
@@ -1796,14 +1813,19 @@ impl CodeEditor {
         bounds: Bounds<Pixels>,
         focused: bool,
         window: &Window,
+        cx: &App,
     ) -> EditorLayout {
-        let blame_width = if self.show_inline_blame {
+        let wrap = self.soft_wrap && self.comparison.is_none();
+        if let Some(link) = &self.comparison {
+            self.scroll_y = link.scroll();
+        }
+        let blame_width = if self.show_inline_blame && self.comparison.is_none() {
             px(BLAME_COL_WIDTH)
         } else {
             px(0.)
         };
         let gutter_width = self.gutter_width_px();
-        let marker_width = if self.show_git_markers {
+        let marker_width = if self.show_git_markers && self.comparison.is_none() {
             px(MARKER_COL_WIDTH)
         } else {
             px(0.)
@@ -1817,7 +1839,7 @@ impl CodeEditor {
         let code_bounds = Bounds::new(code_origin, size(code_width, bounds.size.height));
         // Clip the existing layout while resizing. Reflow the document once
         // on release, instead of measuring every line on every pointer move.
-        let wrap_width = self.soft_wrap.then(|| {
+        let wrap_width = wrap.then(|| {
             if self.resizing_column
                 && let Some(cache) = &self.wrap_cache
             {
@@ -1832,8 +1854,10 @@ impl CodeEditor {
 
         let line_h_px = line_height_px();
         let line_h = px(line_h_px);
-        let total_height = if let Some(cache) = &self.wrap_cache
-            && self.soft_wrap
+        let total_height = if let Some(pane) = &self.comparison {
+            pane.height(self.line_starts.len())
+        } else if let Some(cache) = &self.wrap_cache
+            && wrap
         {
             cache.total_height
         } else {
@@ -1844,9 +1868,7 @@ impl CodeEditor {
         if self.follow_caret {
             let caret_line = self.line_index_at(self.caret);
             let caret_top = self.line_top(caret_line);
-            let caret_h = if self.soft_wrap
-                && let Some(cache) = &self.wrap_cache
-            {
+            let caret_h = if wrap && let Some(cache) = &self.wrap_cache {
                 cache
                     .line_heights
                     .get(caret_line)
@@ -1867,9 +1889,9 @@ impl CodeEditor {
         // Determine visible logical line range
         let view_top = (self.scroll_y - px(line_h_px * 2.0)).max(px(0.));
         let view_bottom = self.scroll_y + bounds.size.height + px(line_h_px * 2.0);
-        let (first_line, last_line) = if self.soft_wrap
-            && let Some(cache) = &self.wrap_cache
-        {
+        let (first_line, last_line) = if let Some(pane) = &self.comparison {
+            pane.visible(view_top, view_bottom, self.line_starts.len())
+        } else if wrap && let Some(cache) = &self.wrap_cache {
             let first = cache
                 .line_tops
                 .partition_point(|&t| t < view_top)
@@ -1897,7 +1919,14 @@ impl CodeEditor {
         let caret_line = self.line_index_at(self.caret);
         let mut prev_blame_oid: Option<&str> = None;
         let mut visible_lines = Vec::with_capacity(last_line.saturating_sub(first_line));
-        let mut max_line_width = px(0.);
+        let removed_rows = self
+            .comparison
+            .as_ref()
+            .map(|p| p.removed_rows(view_top, view_bottom, window, cx))
+            .unwrap_or_default();
+        let mut max_line_width = removed_rows
+            .iter()
+            .fold(px(0.), |w, r| w.max(r.code.width()));
         for line_idx in first_line..last_line {
             let range = self.line_byte_range(line_idx);
             let line_str = clamp_shaped_line(&self.text[range.clone()]);
@@ -1913,10 +1942,11 @@ impl CodeEditor {
             ) && let Some(shaped) = shaped_vec.pop()
             {
                 let h = shaped.size(line_h).height.max(line_h);
-                if !self.soft_wrap {
+                if !wrap {
                     max_line_width = max_line_width.max(shaped.width());
                 }
                 let (blame_bar_color, blame_label) = if self.show_inline_blame
+                    && self.comparison.is_none()
                     && let Some(blame_lines) = &self.inline_blame
                     && let Some(blame) = blame_lines.get(line_idx)
                 {
@@ -1944,7 +1974,11 @@ impl CodeEditor {
                     shaped,
                     is_current: line_idx == caret_line,
                     is_bookmarked: self.bookmarks.contains(&line_idx),
-                    git_marker: self.gutter_diff.line_kinds.get(&line_idx).copied(),
+                    git_marker: if self.comparison.is_none() {
+                        self.gutter_diff.line_kinds.get(&line_idx).copied()
+                    } else {
+                        None
+                    },
                     blame_bar_color,
                     blame_label,
                 });
@@ -1952,7 +1986,7 @@ impl CodeEditor {
         }
 
         // Follow horizontal caret position when not wrapping
-        if self.soft_wrap {
+        if wrap {
             self.scroll_x = px(0.);
         } else {
             let max_scroll_x =
@@ -1996,7 +2030,7 @@ impl CodeEditor {
 
         let max_scroll_x =
             (max_line_width + px(CODE_RIGHT_PADDING) - code_bounds.size.width).max(px(0.));
-        let h_thumb = if !self.soft_wrap && max_scroll_x > px(2.) {
+        let h_thumb = if !wrap && max_scroll_x > px(2.) {
             let content_w = max_line_width + px(CODE_RIGHT_PADDING);
             let track_w = (code_bounds.size.width - px(16.)).max(px(30.));
             let thumb_w = ((code_bounds.size.width / content_w) * track_w).clamp(px(30.), track_w);
@@ -2018,6 +2052,7 @@ impl CodeEditor {
             inline_blame_loading: self.inline_blame_loading,
             code_bounds,
             visible_lines,
+            removed_rows,
             total_height,
             max_line_width,
             scroll_x: self.scroll_x,
@@ -2077,10 +2112,22 @@ impl CodeEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let hit = self.hit_test_zone(event.position);
+        if !matches!(hit, HitZone::VScrollbar | HitZone::HScrollbar)
+            && let (Some(layout), Some(pane)) = (&self.layout, &self.comparison)
+            && pane.deletion_at(event.position.y - layout.bounds.top() + layout.scroll_y)
+        {
+            // Don't place a caret on the nearest editable line when the
+            // user clicks a historical row. Subsequent keys must not edit it.
+            self.dragging = false;
+            window.prevent_default();
+            window.blur(cx);
+            cx.stop_propagation();
+            return;
+        }
         self.focus.focus(window, cx);
         window.request_virtual_keyboard();
-
-        match self.hit_test_zone(event.position) {
+        match hit {
             HitZone::VScrollbar => {
                 self.scroll_drag = Some(ScrollDrag::Vertical {
                     start_y: event.position.y,
@@ -2142,6 +2189,11 @@ impl CodeEditor {
         cx: &mut Context<Self>,
     ) {
         self.focus.focus(window, cx);
+        // File-viewer gutter actions refer to the saved file and its HEAD
+        // markers, not this in-memory comparison against the index.
+        if self.comparison.is_some() {
+            return;
+        }
         let zone = self.hit_test_zone(event.position);
         match zone {
             HitZone::Gutter { line_idx }
@@ -2185,6 +2237,10 @@ impl CodeEditor {
                         let movable = (track_h - thumb_h).max(px(1.));
                         let delta = (event.position.y - start_y) / movable * max_scroll;
                         self.scroll_y = (start_scroll + delta).clamp(px(0.), max_scroll);
+                        if let Some(p) = &self.comparison {
+                            p.publish(self.scroll_y);
+                            window.refresh();
+                        }
                         self.follow_caret = false;
                         cx.notify();
                     }
@@ -2218,7 +2274,7 @@ impl CodeEditor {
     fn handle_scroll_wheel(
         &mut self,
         event: &ScrollWheelEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let delta = event.delta.pixel_delta(px(line_height_px()));
@@ -2227,7 +2283,11 @@ impl CodeEditor {
             (l.total_height - l.bounds.size.height).max(px(0.))
         });
         self.scroll_y = (self.scroll_y - delta.y).clamp(px(0.), max_y);
-        if !self.soft_wrap && delta.x != px(0.) {
+        if let Some(p) = &self.comparison {
+            p.publish(self.scroll_y);
+            window.refresh();
+        }
+        if (!self.soft_wrap || self.comparison.is_some()) && delta.x != px(0.) {
             let max_x = self.layout.as_ref().map_or(px(0.), |l| {
                 (l.max_line_width + px(CODE_RIGHT_PADDING) - l.code_bounds.size.width).max(px(0.))
             });
@@ -2287,6 +2347,9 @@ impl EditorLayout {
         {
             return last.line_idx;
         }
+        if let Some(next) = self.visible_lines.iter().find(|l| l.top > local_y) {
+            return next.line_idx;
+        }
         (((f32::from(local_y) - TOP_PADDING).max(0.0) / line_height_px()).floor() as usize)
             .min(total_lines.saturating_sub(1))
     }
@@ -2302,11 +2365,8 @@ impl EditorLayout {
             .iter()
             .find(|l| local_y >= l.top && local_y < l.top + l.height)
             .unwrap_or_else(|| {
-                if local_y < self.visible_lines[0].top {
-                    &self.visible_lines[0]
-                } else {
-                    self.visible_lines.last().unwrap()
-                }
+                let next = self.visible_lines.partition_point(|l| l.top < local_y);
+                &self.visible_lines[next.min(self.visible_lines.len() - 1)]
             });
         let y_in_line = (local_y - rl.top).clamp(px(0.), (rl.height - px(1.)).max(px(0.)));
         let idx = rl
@@ -2494,8 +2554,16 @@ impl Render for CodeEditor {
 
         let editor_canvas = canvas(
             move |bounds, window, cx| {
-                measure_entity.update(cx, |editor, _| {
-                    editor.compute_layout(bounds, focused, window)
+                measure_entity.update(cx, |editor, cx| {
+                    let layout = editor.compute_layout(bounds, focused, window, cx);
+                    if editor
+                        .comparison
+                        .as_ref()
+                        .is_some_and(|pane| pane.publish(layout.scroll_y))
+                    {
+                        window.request_animation_frame();
+                    }
+                    layout
                 })
             },
             move |bounds, layout, window, cx| {
@@ -2504,7 +2572,11 @@ impl Render for CodeEditor {
                     let caret_pos = (focused && editor.selection().is_empty())
                         .then(|| layout.position_for_byte(editor.caret))
                         .flatten();
-                    (editor.focus.clone(), caret_pos, editor.soft_wrap)
+                    (
+                        editor.focus.clone(),
+                        caret_pos,
+                        editor.soft_wrap && editor.comparison.is_none(),
+                    )
                 };
 
                 window.handle_input(
@@ -2552,15 +2624,31 @@ impl Render for CodeEditor {
                         ));
                     }
 
-                    // 2. Current line highlight across code area
-                    if let Some(rl) = layout.visible_lines.iter().find(|l| l.is_current) {
+                    let editing = paint_entity.read(cx).comparison.is_some();
+                    if let Some(pane) = &paint_entity.read(cx).comparison {
+                        pane.paint(&layout, window);
+                    }
+                    for row in &layout.removed_rows {
+                        row.paint(&layout, window, cx);
+                    }
+                    // 2. Keep the diff background visible underneath the caret.
+                    if (!editing || focused)
+                        && let Some(rl) = layout.visible_lines.iter().find(|l| l.is_current)
+                    {
                         let top = bounds.origin.y - layout.scroll_y + rl.top;
                         window.paint_quad(fill(
                             Bounds::new(
                                 point(bounds.origin.x + left_chrome_w, top),
-                                size(bounds.size.width - left_chrome_w, rl.height),
+                                size(
+                                    bounds.size.width - left_chrome_w,
+                                    if editing { px(1.) } else { rl.height },
+                                ),
                             ),
-                            rgb(t.editor_current_line_bg),
+                            rgb(if editing {
+                                t.brand_border
+                            } else {
+                                t.editor_current_line_bg
+                            }),
                         ));
                     }
 
@@ -2675,11 +2763,22 @@ impl Render for CodeEditor {
                                     rgb(t.editor_bookmark_color),
                                 ));
                             }
-                            let num_str = (rl.line_idx + 1).to_string();
+                            let added = paint_entity
+                                .read(cx)
+                                .comparison
+                                .as_ref()
+                                .is_some_and(|pane| pane.added_line(rl.line_idx));
+                            let num_str = if added {
+                                format!("+{}", rl.line_idx + 1)
+                            } else {
+                                (rl.line_idx + 1).to_string()
+                            };
                             let num_color = if is_bookmarked {
                                 t.editor_bookmark_color
                             } else if is_current {
                                 t.link
+                            } else if added {
+                                t.diff_added_fg
                             } else {
                                 t.editor_line_num
                             };
@@ -2864,6 +2963,17 @@ impl Render for CodeEditor {
             .cursor(CursorStyle::IBeam)
             .key_context("CodeEditor")
             .role(Role::TextInput)
+            .when(self.comparison.is_some(), |field| {
+                if self.read_only {
+                    field
+                        .aria_label(githalo::tr!(WORKING_EDIT_INDEX))
+                        .aria_description(githalo::tr!(WORKING_EDIT_SNAPSHOT))
+                } else {
+                    field
+                        .aria_label(githalo::tr!(WORKING_EDIT_LOCAL))
+                        .aria_description(self.path.display().to_string())
+                }
+            })
             .track_focus(&self.focus)
             .tab_index(0)
             .on_scroll_wheel(cx.listener(Self::handle_scroll_wheel))

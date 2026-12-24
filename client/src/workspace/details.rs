@@ -1366,6 +1366,54 @@ impl Workspace {
         self.project_gutter_requests.remove(path);
     }
 
+    /// Share a pinned buffer with the file viewer without navigating away
+    /// from Commit. A delayed request cannot activate a different selection.
+    #[cfg(feature = "desktop")]
+    pub fn install_working_edit(
+        &mut self,
+        source: crate::staging::WorkingEditSource,
+    ) -> Result<crate::project_files::document::PreparedDocument, String> {
+        let crate::staging::WorkingEditSource { shown, file, index } = source;
+        let target = &shown.worktree;
+        if self.active_target() != Some(target)
+            || !self
+                .daily
+                .diff
+                .as_ref()
+                .is_some_and(|d| Arc::ptr_eq(d, &shown))
+            || self.daily.diff_loading
+            || self.daily.changes_loading
+            || self.daily.awaiting_validation()
+            || self.writing(target.id)
+            || !matches!(&self.daily.selection,Some((crate::staging::DiffSide::Unstaged,path)) if path==&file.path)
+        {
+            return Err(tr!(STAGING_FILE_DIFF_CHANGED_REFRESH_SELECT_AGAIN).into());
+        }
+        let path = file.path.clone();
+        if self
+            .project_file_encodings
+            .get(&path)
+            .is_some_and(|e| !e.is_editable())
+        {
+            return Err(tr!(WORKING_EDIT_UNSUPPORTED).into());
+        }
+        if let Some(entry) = self.open_project_files.iter_mut().find(|f| f.path == path) {
+            if entry.loading || entry.error.is_some() {
+                return Err(tr!(STAGING_FILE_DIFF_CHANGED_REFRESH_SELECT_AGAIN).into());
+            }
+            entry.preview = false;
+        } else {
+            self.open_project_files
+                .push(OpenProjectFile::placeholder(path.clone(), false));
+        }
+        self.last_pinned_file = Some(path.clone());
+        self.active_project_file = Some(path.clone());
+        self.suspended_project_file = None;
+        self.project_file_redirect = None;
+        self.apply_project_file_loaded(path, Ok(file));
+        Ok(index)
+    }
+
     pub(super) fn queue_project_file(&mut self, root: PathBuf, path: PathBuf, foreground: bool) {
         let request = self.next_id();
         self.project_gutter_requests.remove(&path);
@@ -1543,6 +1591,23 @@ impl Workspace {
         &mut self,
         saves: Vec<ProjectFileSave>,
     ) -> Receiver<Result<(), String>> {
+        self.save_editor_buffers(saves, None)
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn save_working_edit(
+        &mut self,
+        source: Arc<crate::staging::ChangeDiff>,
+        save: ProjectFileSave,
+    ) -> Receiver<Result<(), String>> {
+        self.save_editor_buffers(vec![save], Some(source))
+    }
+
+    fn save_editor_buffers(
+        &mut self,
+        saves: Vec<ProjectFileSave>,
+        source: Option<Arc<crate::staging::ChangeDiff>>,
+    ) -> Receiver<Result<(), String>> {
         let (reply, receiver) = async_channel::bounded(1);
         let Some(target) = self.current_target() else {
             return receiver;
@@ -1560,6 +1625,28 @@ impl Workspace {
             return receiver;
         }
         self.runtime.file_io.run(move || {
+            if let Some(source) = source {
+                if source.worktree != target
+                    || saves.len() != 1
+                    || source.file.path != saves[0].path
+                {
+                    return Event::ProjectFilesSaved {
+                        target,
+                        saved: Vec::new(),
+                        result: Err(tr!(STAGING_FILE_DIFF_CHANGED_REFRESH_SELECT_AGAIN).into()),
+                        reply,
+                    };
+                }
+                #[cfg(feature = "desktop")]
+                if let Err(error) = source.verify_edit_target() {
+                    return Event::ProjectFilesSaved {
+                        target,
+                        saved: Vec::new(),
+                        result: Err(error),
+                        reply,
+                    };
+                }
+            }
             let mut saved = Vec::new();
             let result = saves.into_iter().try_for_each(|save| {
                 let version = save.write(&target.root)?;

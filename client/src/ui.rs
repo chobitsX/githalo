@@ -2631,6 +2631,7 @@ impl DesktopView {
         }
         app_theme::set_theme(mode);
         self.file_viewer_ui.rehighlight_all(cx);
+        self.rehighlight_edit_baseline(cx);
         self.rehighlight_custom_tabs(cx);
         if let Some((patch, job)) = self.history_details.rehighlight_patch() {
             self.schedule_patch_highlight(&patch, Some(job), cx);
@@ -3063,6 +3064,22 @@ impl DesktopView {
         self.save_editor_changes(saves, Some(action), window, cx);
     }
 
+    fn show_editor_save_error(&mut self, err: String, window: &mut Window, cx: &mut Context<Self>) {
+        // The dialog owns this error. A second copy in the status
+        // bar would keep claiming edits are pending after reload.
+        if self.workspace.message.as_ref() == Some(&err) {
+            self.workspace.message = None;
+        }
+        self.open_confirmation(
+            Dialog::ErrorDetail {
+                title: tr!(WINDOW_FAILED_SAVE_FILE).to_owned(),
+                content: err,
+            },
+            window,
+            cx,
+        );
+    }
+
     fn save_editor_changes(
         &mut self,
         saves: Vec<project_files::ProjectFileSave>,
@@ -3084,19 +3101,7 @@ impl DesktopView {
                         return;
                     }
                     if let Err(err) = result {
-                        // The dialog owns this error. A second copy in the status
-                        // bar would keep claiming edits are pending after reload.
-                        if view.workspace.message.as_ref() == Some(&err) {
-                            view.workspace.message = None;
-                        }
-                        view.open_confirmation(
-                            Dialog::ErrorDetail {
-                                title: tr!(WINDOW_FAILED_SAVE_FILE).to_owned(),
-                                content: err,
-                            },
-                            window,
-                            cx,
-                        );
+                        view.show_editor_save_error(err, window, cx);
                     } else if let Some(action) = action {
                         // Never close on edits made while the save was in flight.
                         let dirty = match &action {
@@ -4206,6 +4211,7 @@ impl Render for DesktopView {
             self.task_layout(self.main_content_width(viewport)).1
         };
         self.diff_side_by_side = self.split_for_width(diff_width);
+        self.sync_working_edit(cx);
         let sidebar_counts = self.sidebar_badge_counts();
         let root = div()
             .id("main-window")
@@ -4255,6 +4261,8 @@ impl Render for DesktopView {
                 } else if view.repo_tabs.drawer {
                     view.repo_tabs.drawer = false;
                     cx.notify();
+                } else if view.dismiss_working_edit(window, cx) {
+                    // Escape leaves the editor before exiting the containing diff.
                 } else if view.fullscreen_diff.is_some() {
                     view.exit_fullscreen_diff(window, cx);
                 } else if view.repo_filter.focus_handle(cx).is_focused(window) {
@@ -4376,7 +4384,7 @@ impl Render for DesktopView {
                 }
             }))
             .on_action(cx.listener(|view, _: &SaveFile, window, cx| {
-                if view.overlay.is_none() {
+                if view.overlay.is_none() && !view.save_diff_editor(window, cx) {
                     view.save_active_project_file(window, cx);
                 }
             }))

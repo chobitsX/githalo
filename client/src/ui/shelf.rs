@@ -214,6 +214,11 @@ impl DesktopView {
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };
+        if paths.iter().any(|p| self.file_viewer_ui.is_dirty(p, cx)) {
+            self.notice = Some(tr!(EDITOR_SAVE_DRAFT_FIRST).into());
+            cx.notify();
+            return;
+        }
         let default_name = if paths.len() == 1 {
             tr_format!(ShelfPanelShelve, value = paths[0].display())
         } else {

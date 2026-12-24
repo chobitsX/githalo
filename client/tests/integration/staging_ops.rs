@@ -1731,3 +1731,63 @@ fn amend_with_scope_merges_checked_files_or_updates_message_preserving_excluded_
     );
     assert_eq!(fixture.git(&["show", ":keep.txt"]), "k2-staged\n");
 }
+
+#[cfg(feature = "desktop")]
+mod working_edit {
+    use super::*;
+    use githalo::staging::WorkingEditSource;
+    use std::sync::Arc;
+
+    #[test]
+    fn reads_the_index_not_head_and_does_not_mutate_either_side() {
+        let f = Fixture::from_bundle();
+        let path = "src/main.rs";
+        f.write(path, "const VALUE: u32 = 1;\r\n");
+        f.git(&["add", "--", path]);
+        f.write(path, "const VALUE: u32 = 2;\r\n");
+        let index = f.git(&["rev-parse", ":src/main.rs"]);
+        let changes = f.changes();
+        let staged = Arc::new(lookup(&changes, DiffSide::Staged, path));
+        assert!(!staged.can_edit_worktree());
+        assert!(WorkingEditSource::prepare(staged).is_err());
+        let shown = Arc::new(lookup(&changes, DiffSide::Unstaged, path));
+        let edit = WorkingEditSource::prepare(shown.clone()).unwrap();
+        assert_eq!(
+            edit.texts(),
+            ("const VALUE: u32 = 1;\n", "const VALUE: u32 = 2;\n")
+        );
+        assert_eq!(f.git(&["rev-parse", ":src/main.rs"]), index);
+        assert_eq!(f.read(path), b"const VALUE: u32 = 2;\r\n");
+        f.write(path, "changed elsewhere\n");
+        assert!(WorkingEditSource::prepare(shown).is_err());
+    }
+
+    #[test]
+    fn untracked_utf8_uses_an_empty_base_and_unsafe_content_stays_read_only() {
+        let f = Fixture::from_bundle();
+        let path = "测试 [notes].txt";
+        f.write(path, "你好\n");
+        let edit =
+            WorkingEditSource::prepare(Arc::new(lookup(&f.changes(), DiffSide::Unstaged, path)))
+                .unwrap();
+        assert_eq!(edit.texts(), ("", "你好\n"));
+        for contents in [b"\0binary\0".as_slice(), b"\xff\xfe\0\0", b"one\r\ntwo\n"] {
+            f.write(path, contents);
+            let diff = lookup(&f.changes(), DiffSide::Unstaged, path);
+            assert!(WorkingEditSource::prepare(Arc::new(diff)).is_err());
+        }
+        let tracked = "src/main.rs";
+        fs::remove_file(f.target.root.join(tracked)).unwrap();
+        let shown = lookup(&f.changes(), DiffSide::Unstaged, tracked);
+        assert!(!shown.can_edit_worktree());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_inside_the_same_tree_cannot_edit_its_destination() {
+        let f = Fixture::from_bundle();
+        std::os::unix::fs::symlink("src/main.rs", f.target.root.join("alias.rs")).unwrap();
+        let shown = lookup(&f.changes(), DiffSide::Unstaged, "alias.rs");
+        assert!(WorkingEditSource::prepare(Arc::new(shown)).is_err());
+    }
+}

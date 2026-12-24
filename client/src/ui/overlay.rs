@@ -3263,6 +3263,20 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut items = Vec::new();
+        if let Some((source, line)) =
+            clicked_row.and_then(|row| self.working_edit_line(patch, side, row))
+        {
+            items.push(menu_item(
+                "edit-worktree-line",
+                tr!(WORKING_EDIT_AT_LINE),
+                None,
+                cx,
+                move |v, _, w, cx| {
+                    v.close_overlay(w, cx);
+                    v.start_working_edit(source.clone(), Some(line), w, cx);
+                },
+            ));
+        }
         let has_sel = patch.selection.has_selection();
         let copy_key = format!("{}C", primary_key!());
         let select_all_key = format!("{}A", primary_key!());

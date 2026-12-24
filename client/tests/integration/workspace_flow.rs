@@ -4679,3 +4679,125 @@ mod deep_discovery {
         assert!(h.workspace.groups.iter().all(|g| g.name != "unwanted"));
     }
 }
+
+#[cfg(feature = "desktop")]
+mod working_edit {
+    use super::*;
+    use githalo::{
+        project_files::ProjectFileSave,
+        staging::{ChangeDiff, DiffSide, WorkingEditSource},
+        workspace::DailyAction,
+    };
+    use std::sync::Arc;
+
+    fn review(dir: &Path) -> (Harness, Arc<ChangeDiff>, WorktreeId) {
+        let root = dir.canonicalize().unwrap();
+        let a = clone_worktree(&root, Path::new(BUNDLE), "edit", "base");
+        let b = clone_worktree(&root, Path::new(BUNDLE), "elsewhere", "upstream");
+        git(&a, &["config", "core.autocrlf", "false"]);
+        fs::write(a.join(MAIN_FILE), "staged\r\n").unwrap();
+        git(&a, &["add", "--", MAIN_FILE]);
+        fs::write(a.join(MAIN_FILE), "original\r\n").unwrap();
+        let database = root.join("catalog.sqlite3");
+        let mut r = Registry::open(&database).unwrap();
+        r.register(&a, None).unwrap();
+        let other = r.register(&b, None).unwrap();
+        drop(r);
+        let mut h = Harness::open(&database);
+        h.workspace.dispatch(Action::ShowPanel(Panel::Commit));
+        h.wait("editable changes", settled);
+        h.workspace.dispatch(Action::Daily(DailyAction::OpenChange {
+            snapshot: h.workspace.daily.changes.clone().unwrap(),
+            side: DiffSide::Unstaged,
+            path: MAIN_FILE.into(),
+        }));
+        h.wait("verified diff", settled);
+        let shown = h.workspace.daily.diff.clone().unwrap();
+        (h, shown, other)
+    }
+
+    fn save(h: &mut Harness, source: &Arc<ChangeDiff>, text: &str) -> Result<(), String> {
+        let expected = h
+            .workspace
+            .open_project_files
+            .iter()
+            .find(|f| f.path == Path::new(MAIN_FILE))
+            .unwrap()
+            .version
+            .unwrap();
+        let rx = h.workspace.save_working_edit(
+            source.clone(),
+            ProjectFileSave {
+                path: MAIN_FILE.into(),
+                expected,
+                content: text.to_owned(),
+            },
+        );
+        let deadline = Instant::now() + WAIT;
+        while rx.is_empty() {
+            let update = h.receive("save from diff", deadline);
+            h.workspace.apply(update);
+        }
+        rx.try_recv().unwrap()
+    }
+
+    #[test]
+    fn consecutive_saves_refresh_only_the_working_tree_and_refuse_external_edits() {
+        let dir = tempdir().unwrap();
+        let (mut h, shown, _) = review(dir.path());
+        let repo = &shown.worktree.root;
+        let hash = git(repo, &["rev-parse", ":src/main.rs"]);
+        let base = h
+            .workspace
+            .install_working_edit(WorkingEditSource::prepare(shown.clone()).unwrap())
+            .unwrap();
+        assert_eq!(base.text, "staged\n");
+        assert_eq!(h.workspace.panel, Panel::Commit);
+        assert_eq!(h.workspace.open_project_files.len(), 1);
+        assert!(!h.workspace.open_project_files[0].preview);
+        for contents in ["第一次\r\n", "第二次\r\n"] {
+            save(&mut h, &shown, contents).unwrap();
+            h.wait("diff after save", settled);
+            assert_eq!(fs::read(repo.join(MAIN_FILE)).unwrap(), contents.as_bytes());
+            assert!(
+                h.workspace
+                    .daily
+                    .diff
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .contains(contents.trim())
+            );
+            assert_eq!(git(repo, &["rev-parse", ":src/main.rs"]), hash);
+        }
+        fs::write(repo.join(MAIN_FILE), "external edit\n").unwrap();
+        assert!(save(&mut h, &shown, "must not overwrite").is_err());
+        assert_eq!(fs::read(repo.join(MAIN_FILE)).unwrap(), b"external edit\n");
+    }
+
+    #[test]
+    fn switching_repositories_discards_late_edit_preparation() {
+        let dir = tempdir().unwrap();
+        let (mut h, shown, other) = review(dir.path());
+        let prepared = WorkingEditSource::prepare(shown).unwrap();
+        h.workspace.dispatch(Action::Select(other));
+        assert!(h.workspace.install_working_edit(prepared).is_err());
+        assert!(h.workspace.open_project_files.is_empty());
+        assert_eq!(h.workspace.selected, Some(other));
+    }
+
+    #[test]
+    fn an_external_branch_switch_at_the_same_commit_invalidates_save() {
+        let dir = tempdir().unwrap();
+        let (mut h, shown, _) = review(dir.path());
+        h.workspace
+            .install_working_edit(WorkingEditSource::prepare(shown.clone()).unwrap())
+            .unwrap();
+        git(&shown.worktree.root, &["switch", "-c", "other"]);
+        assert!(save(&mut h, &shown, "wrong branch").is_err());
+        assert_eq!(
+            fs::read(shown.worktree.root.join(MAIN_FILE)).unwrap(),
+            b"original\r\n"
+        );
+    }
+}

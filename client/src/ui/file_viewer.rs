@@ -1896,6 +1896,393 @@ impl DesktopView {
                 ),
             );
 
+        let (find_bar, goto_bar) =
+            self.editor_search_bars(editor.clone(), show_editor, is_read_only, cx);
+
+        let body: AnyElement = if open.loading && open.content.is_none() {
+            if let Some((source, previous)) = &self.file_viewer_ui.previous_preview {
+                previous_file_preview(source, previous)
+            } else {
+                empty(tr!(EDITOR_LOADING_FILE_CONTENTS_ACTION)).into_any_element()
+            }
+        } else if let Some(err) = &open.error
+            && !is_dirty
+        {
+            empty(err.clone()).into_any_element()
+        } else if matches!(open.content, Some(ProjectFileContent::Spreadsheet))
+            && let Some(target) = &target
+        {
+            let scale = self.ui_scale as f32 / 100.;
+            let mut current = self.file_viewer_ui.workbook.borrow_mut();
+            if let Some(entity) = current.as_ref().filter(|e| e.read(cx).path == path) {
+                if entity.read(cx).revision != open.revision || entity.read(cx).scale != scale {
+                    entity.update(cx, |v, cx| {
+                        v.scale = scale;
+                        if v.revision != open.revision {
+                            v.refresh(open.revision, cx);
+                        }
+                    });
+                }
+                entity.clone().into_any_element()
+            } else {
+                let location = self
+                    .file_viewer_ui
+                    .workbook_locations
+                    .borrow_mut()
+                    .take(&path, open.revision);
+                let entity = cx.new(|cx| {
+                    super::spreadsheet::Workbook::new(
+                        target.root.clone(),
+                        path.clone(),
+                        open.revision,
+                        scale,
+                        location,
+                        cx,
+                    )
+                });
+                *current = Some(entity.clone());
+                entity.into_any_element()
+            }
+        } else if let Some(image) = image_body {
+            image
+        } else if let Some(editor) = editor.clone() {
+            if is_markdown && md_mode == MarkdownViewMode::Preview {
+                if let Some(preview_entity) = preview {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(preview_entity)
+                        .into_any_element()
+                } else {
+                    empty(tr!(COMMON_LOADING_ACTION)).into_any_element()
+                }
+            } else if is_markdown && md_mode == MarkdownViewMode::Split {
+                let left_pane = div()
+                    .min_h_0()
+                    .w(layout.editor_width)
+                    .min_w_0()
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .child(editor);
+
+                let splitter = div()
+                    .id("markdown-split-divider")
+                    .w(px(5.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(rgb(theme().border))
+                    .bg(rgb(theme().panel))
+                    .cursor(CursorStyle::ResizeLeftRight)
+                    .hover(|s| s.bg(rgb(theme().brand)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                            if event.click_count >= 2 {
+                                view.file_viewer_ui.markdown_editor_width = None;
+                                view.file_viewer_ui.markdown_split_drag = None;
+                                cx.notify();
+                                cx.stop_propagation();
+                                return;
+                            }
+                            view.file_viewer_ui.markdown_split_drag =
+                                Some((event.position.x, layout.editor_width));
+                            cx.stop_propagation();
+                        }),
+                    );
+
+                let right_pane: AnyElement = if let Some(preview_entity) = preview {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w(px(220.))
+                        .flex()
+                        .flex_col()
+                        .child(preview_entity)
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w(px(220.))
+                        .flex()
+                        .flex_col()
+                        .child(empty(tr!(COMMON_LOADING_ACTION)))
+                        .into_any_element()
+                };
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .child(left_pane)
+                    .child(splitter)
+                    .child(right_pane)
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(editor)
+                    .into_any_element()
+            }
+        } else {
+            match &open.content {
+                Some(ProjectFileContent::Directory) => workspace_empty(
+                    Icon::Folder,
+                    tr!(EDITOR_DIRECTORY_SELECTED),
+                    path.display().to_string(),
+                )
+                .when_some(abs_path.clone(), |d, full| {
+                    d.child(
+                        text_button(
+                            "reveal-project-directory",
+                            if cfg!(target_os = "macos") {
+                                tr!(COMMON_REVEAL_FINDER)
+                            } else {
+                                tr!(EDITOR_REVEAL_FILE_MANAGER)
+                            },
+                            false,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Err(e) = reveal_in_file_manager(&full, cx) {
+                                v.notice = Some(e);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                })
+                .into_any_element(),
+                Some(ProjectFileContent::Binary { total_bytes }) => {
+                    let abs_open_btn = abs_open.clone();
+                    let abs_reveal_btn = abs_path.clone();
+                    div()
+                        .flex_1()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(12.))
+                        .p(px(24.))
+                        .child(file_type_icon(&path))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme().text))
+                                .child(
+                                    path.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or(tr!(EDITOR_BINARY_FILE))
+                                        .to_owned(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(rgb(theme().subtle))
+                                .child(tr_format!(
+                                    EditorBinaryFileTextEditingUnavailable,
+                                    value = format_bytes(*total_bytes)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(8.))
+                                .when_some(abs_open_btn, |row, full| {
+                                    row.child(
+                                        text_button(
+                                            "open-binary-default",
+                                            tr!(EDITOR_OPEN_DEFAULT_APP),
+                                            true,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |view, _, _, cx| {
+                                                if let Err(err) = open_with_default_app(&full, cx) {
+                                                    view.notice = Some(err);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                })
+                                .when_some(abs_reveal_btn, |row, full| {
+                                    row.child(
+                                        text_button(
+                                            "reveal-binary-finder",
+                                            tr!(COMMON_REVEAL_FILE_MANAGER),
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |view, _, _, cx| {
+                                                if let Err(err) = reveal_in_file_manager(&full, cx)
+                                                {
+                                                    view.notice = Some(err);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                }),
+                        )
+                        .into_any_element()
+                }
+                _ => empty(tr!(EDITOR_INITIALIZING_EDITOR_ACTION)).into_any_element(),
+            }
+        };
+
+        // Bottom editor status bar
+        let status_bar: Option<Div> = show_editor.then_some(editor).flatten().map(|ed_entity| {
+            let ed = ed_entity.read(cx);
+            let (ln, col) = ed.cursor_line_col();
+            let sel_len = ed.selection_char_len();
+            let eol_label = if ed.uses_crlf() { "CRLF" } else { "LF" };
+            let indent_label = format!("{} spaces", ed.indent_spaces());
+            let wrap_on = ed.soft_wrap();
+            let bm_count = ed.bookmark_count();
+            let total_bytes = match &open.content {
+                Some(ProjectFileContent::Text { total_bytes, .. }) => Some(*total_bytes),
+                _ => None,
+            };
+            let rel_display = path.display().to_string();
+
+            div()
+                .h(px(24.))
+                .px(px(10.))
+                .gap(px(10.))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .bg(rgb(theme().editor_chrome_bg))
+                .border_t_1()
+                .border_color(rgb(theme().border))
+                .text_size(px(11.))
+                .text_color(rgb(theme().subtle))
+                .child(elide(rel_display).flex_1().min_w_0())
+                .when(bm_count > 0, |bar| {
+                    bar.child(
+                        div()
+                            .id("editor-status-bookmarks")
+                            .px(px(5.))
+                            .rounded(px(3.))
+                            .text_color(rgb(theme().editor_bookmark_color))
+                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .child(format!("★ {bm_count}"))
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                if let Some(ed) = view.active_editor() {
+                                    ed.update(cx, |e, cx| e.jump_next_bookmark(window, cx));
+                                }
+                            })),
+                    )
+                })
+                .when(sel_len > 0, |bar| {
+                    bar.child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(theme().muted))
+                            .child(tr_format!(EditorSelected, sel_len)),
+                    )
+                })
+                .child(
+                    div()
+                        .id("editor-status-ln-col")
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .rounded(px(3.))
+                        .text_color(rgb(theme().muted))
+                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .child(format!("Ln {ln}, Col {col}"))
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_editor_goto_bar(window, cx);
+                        })),
+                )
+                .child(div().flex_shrink_0().child(eol_label))
+                .child(
+                    div()
+                        .id("editor-status-encoding")
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .rounded(px(3.))
+                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .child(match &open.content {
+                            Some(ProjectFileContent::Text { encoding, .. }) => encoding.label(),
+                            _ => "",
+                        })
+                        .on_click(cx.listener(|view, e: &gpui::ClickEvent, w, cx| {
+                            view.open_menu(MenuKind::EditorTools, e.position(), w, cx)
+                        })),
+                )
+                .child(div().flex_shrink_0().child(indent_label))
+                .child(
+                    div()
+                        .id("editor-status-wrap")
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .rounded(px(3.))
+                        .text_color(rgb(if wrap_on {
+                            theme().link
+                        } else {
+                            theme().subtle
+                        }))
+                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .child(if wrap_on {
+                            tr!(EDITOR_WRAP)
+                        } else {
+                            tr!(EDITOR_WRAP_OFF)
+                        })
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if let Some(ed) = view.active_editor() {
+                                let next = !ed.read(cx).soft_wrap();
+                                ed.update(cx, |e, cx| {
+                                    e.set_soft_wrap(next, cx);
+                                });
+                                view.record_editor_default_soft_wrap(next);
+                                cx.notify();
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(rgb(theme().muted))
+                        .child(lang_label),
+                )
+                .when_some(total_bytes, |bar, bytes| {
+                    bar.child(div().flex_shrink_0().child(format_bytes(bytes)))
+                })
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .children(page_heading)
+            .child(header)
+            .children(find_bar)
+            .children(goto_bar)
+            .child(body)
+            .children(status_bar)
+    }
+
+    pub(super) fn editor_search_bars(
+        &self,
+        editor: Option<Entity<CodeEditor>>,
+        show_editor: bool,
+        is_read_only: bool,
+        cx: &mut Context<Self>,
+    ) -> (Option<Div>, Option<Div>) {
         // Collapsible Find / Replace bar
         let find_bar: Option<Div> =
             (self.file_viewer_ui.find_bar_open && editor.is_some() && show_editor).then(|| {
@@ -2212,381 +2599,7 @@ impl DesktopView {
                     )
             });
 
-        let body: AnyElement = if open.loading && open.content.is_none() {
-            if let Some((source, previous)) = &self.file_viewer_ui.previous_preview {
-                previous_file_preview(source, previous)
-            } else {
-                empty(tr!(EDITOR_LOADING_FILE_CONTENTS_ACTION)).into_any_element()
-            }
-        } else if let Some(err) = &open.error
-            && !is_dirty
-        {
-            empty(err.clone()).into_any_element()
-        } else if matches!(open.content, Some(ProjectFileContent::Spreadsheet))
-            && let Some(target) = &target
-        {
-            let scale = self.ui_scale as f32 / 100.;
-            let mut current = self.file_viewer_ui.workbook.borrow_mut();
-            if let Some(entity) = current.as_ref().filter(|e| e.read(cx).path == path) {
-                if entity.read(cx).revision != open.revision || entity.read(cx).scale != scale {
-                    entity.update(cx, |v, cx| {
-                        v.scale = scale;
-                        if v.revision != open.revision {
-                            v.refresh(open.revision, cx);
-                        }
-                    });
-                }
-                entity.clone().into_any_element()
-            } else {
-                let location = self
-                    .file_viewer_ui
-                    .workbook_locations
-                    .borrow_mut()
-                    .take(&path, open.revision);
-                let entity = cx.new(|cx| {
-                    super::spreadsheet::Workbook::new(
-                        target.root.clone(),
-                        path.clone(),
-                        open.revision,
-                        scale,
-                        location,
-                        cx,
-                    )
-                });
-                *current = Some(entity.clone());
-                entity.into_any_element()
-            }
-        } else if let Some(image) = image_body {
-            image
-        } else if let Some(editor) = editor.clone() {
-            if is_markdown && md_mode == MarkdownViewMode::Preview {
-                if let Some(preview_entity) = preview {
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(preview_entity)
-                        .into_any_element()
-                } else {
-                    empty(tr!(COMMON_LOADING_ACTION)).into_any_element()
-                }
-            } else if is_markdown && md_mode == MarkdownViewMode::Split {
-                let left_pane = div()
-                    .min_h_0()
-                    .w(layout.editor_width)
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .child(editor);
-
-                let splitter = div()
-                    .id("markdown-split-divider")
-                    .w(px(5.))
-                    .flex_shrink_0()
-                    .h_full()
-                    .border_l_1()
-                    .border_r_1()
-                    .border_color(rgb(theme().border))
-                    .bg(rgb(theme().panel))
-                    .cursor(CursorStyle::ResizeLeftRight)
-                    .hover(|s| s.bg(rgb(theme().brand)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                            if event.click_count >= 2 {
-                                view.file_viewer_ui.markdown_editor_width = None;
-                                view.file_viewer_ui.markdown_split_drag = None;
-                                cx.notify();
-                                cx.stop_propagation();
-                                return;
-                            }
-                            view.file_viewer_ui.markdown_split_drag =
-                                Some((event.position.x, layout.editor_width));
-                            cx.stop_propagation();
-                        }),
-                    );
-
-                let right_pane: AnyElement = if let Some(preview_entity) = preview {
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w(px(220.))
-                        .flex()
-                        .flex_col()
-                        .child(preview_entity)
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w(px(220.))
-                        .flex()
-                        .flex_col()
-                        .child(empty(tr!(COMMON_LOADING_ACTION)))
-                        .into_any_element()
-                };
-
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .child(left_pane)
-                    .child(splitter)
-                    .child(right_pane)
-                    .into_any_element()
-            } else {
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(editor)
-                    .into_any_element()
-            }
-        } else {
-            match &open.content {
-                Some(ProjectFileContent::Directory) => workspace_empty(
-                    Icon::Folder,
-                    tr!(EDITOR_DIRECTORY_SELECTED),
-                    path.display().to_string(),
-                )
-                .when_some(abs_path.clone(), |d, full| {
-                    d.child(
-                        text_button(
-                            "reveal-project-directory",
-                            if cfg!(target_os = "macos") {
-                                tr!(COMMON_REVEAL_FINDER)
-                            } else {
-                                tr!(EDITOR_REVEAL_FILE_MANAGER)
-                            },
-                            false,
-                        )
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            if let Err(e) = reveal_in_file_manager(&full, cx) {
-                                v.notice = Some(e);
-                                cx.notify();
-                            }
-                        })),
-                    )
-                })
-                .into_any_element(),
-                Some(ProjectFileContent::Binary { total_bytes }) => {
-                    let abs_open_btn = abs_open.clone();
-                    let abs_reveal_btn = abs_path.clone();
-                    div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(12.))
-                        .p(px(24.))
-                        .child(file_type_icon(&path))
-                        .child(
-                            div()
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme().text))
-                                .child(
-                                    path.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or(tr!(EDITOR_BINARY_FILE))
-                                        .to_owned(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgb(theme().subtle))
-                                .child(tr_format!(
-                                    EditorBinaryFileTextEditingUnavailable,
-                                    value = format_bytes(*total_bytes)
-                                )),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .when_some(abs_open_btn, |row, full| {
-                                    row.child(
-                                        text_button(
-                                            "open-binary-default",
-                                            tr!(EDITOR_OPEN_DEFAULT_APP),
-                                            true,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |view, _, _, cx| {
-                                                if let Err(err) = open_with_default_app(&full, cx) {
-                                                    view.notice = Some(err);
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .when_some(abs_reveal_btn, |row, full| {
-                                    row.child(
-                                        text_button(
-                                            "reveal-binary-finder",
-                                            tr!(COMMON_REVEAL_FILE_MANAGER),
-                                            false,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |view, _, _, cx| {
-                                                if let Err(err) = reveal_in_file_manager(&full, cx)
-                                                {
-                                                    view.notice = Some(err);
-                                                    cx.notify();
-                                                }
-                                            }),
-                                        ),
-                                    )
-                                }),
-                        )
-                        .into_any_element()
-                }
-                _ => empty(tr!(EDITOR_INITIALIZING_EDITOR_ACTION)).into_any_element(),
-            }
-        };
-
-        // Rebased-inspired bottom editor status bar
-        let status_bar: Option<Div> = show_editor.then_some(editor).flatten().map(|ed_entity| {
-            let ed = ed_entity.read(cx);
-            let (ln, col) = ed.cursor_line_col();
-            let sel_len = ed.selection_char_len();
-            let eol_label = if ed.uses_crlf() { "CRLF" } else { "LF" };
-            let indent_label = format!("{} spaces", ed.indent_spaces());
-            let wrap_on = ed.soft_wrap();
-            let bm_count = ed.bookmark_count();
-            let total_bytes = match &open.content {
-                Some(ProjectFileContent::Text { total_bytes, .. }) => Some(*total_bytes),
-                _ => None,
-            };
-            let rel_display = path.display().to_string();
-
-            div()
-                .h(px(24.))
-                .px(px(10.))
-                .gap(px(10.))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .bg(rgb(theme().editor_chrome_bg))
-                .border_t_1()
-                .border_color(rgb(theme().border))
-                .text_size(px(11.))
-                .text_color(rgb(theme().subtle))
-                .child(elide(rel_display).flex_1().min_w_0())
-                .when(bm_count > 0, |bar| {
-                    bar.child(
-                        div()
-                            .id("editor-status-bookmarks")
-                            .px(px(5.))
-                            .rounded(px(3.))
-                            .text_color(rgb(theme().editor_bookmark_color))
-                            .hover(|s| s.bg(rgb(theme().hover)))
-                            .child(format!("★ {bm_count}"))
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                if let Some(ed) = view.active_editor() {
-                                    ed.update(cx, |e, cx| e.jump_next_bookmark(window, cx));
-                                }
-                            })),
-                    )
-                })
-                .when(sel_len > 0, |bar| {
-                    bar.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(rgb(theme().muted))
-                            .child(tr_format!(EditorSelected, sel_len)),
-                    )
-                })
-                .child(
-                    div()
-                        .id("editor-status-ln-col")
-                        .flex_shrink_0()
-                        .px(px(5.))
-                        .rounded(px(3.))
-                        .text_color(rgb(theme().muted))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
-                        .child(format!("Ln {ln}, Col {col}"))
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_editor_goto_bar(window, cx);
-                        })),
-                )
-                .child(div().flex_shrink_0().child(eol_label))
-                .child(
-                    div()
-                        .id("editor-status-encoding")
-                        .flex_shrink_0()
-                        .px(px(5.))
-                        .rounded(px(3.))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
-                        .child(match &open.content {
-                            Some(ProjectFileContent::Text { encoding, .. }) => encoding.label(),
-                            _ => "",
-                        })
-                        .on_click(cx.listener(|view, e: &gpui::ClickEvent, w, cx| {
-                            view.open_menu(MenuKind::EditorTools, e.position(), w, cx)
-                        })),
-                )
-                .child(div().flex_shrink_0().child(indent_label))
-                .child(
-                    div()
-                        .id("editor-status-wrap")
-                        .flex_shrink_0()
-                        .px(px(5.))
-                        .rounded(px(3.))
-                        .text_color(rgb(if wrap_on {
-                            theme().link
-                        } else {
-                            theme().subtle
-                        }))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
-                        .child(if wrap_on {
-                            tr!(EDITOR_WRAP)
-                        } else {
-                            tr!(EDITOR_WRAP_OFF)
-                        })
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if let Some(ed) = view.active_editor() {
-                                let next = !ed.read(cx).soft_wrap();
-                                ed.update(cx, |e, cx| {
-                                    e.set_soft_wrap(next, cx);
-                                });
-                                view.record_editor_default_soft_wrap(next);
-                                cx.notify();
-                            }
-                        })),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_color(rgb(theme().muted))
-                        .child(lang_label),
-                )
-                .when_some(total_bytes, |bar, bytes| {
-                    bar.child(div().flex_shrink_0().child(format_bytes(bytes)))
-                })
-        });
-
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .children(page_heading)
-            .child(header)
-            .children(find_bar)
-            .children(goto_bar)
-            .child(body)
-            .children(status_bar)
+        (find_bar, goto_bar)
     }
 
     pub(super) fn editor_tools(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {

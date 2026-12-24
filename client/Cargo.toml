@@ -11,7 +11,7 @@ publish = false
 default = ["desktop"]
 desktop = [
     "dep:gpui", "dep:gpui_platform", "dep:image", "dep:webbrowser",
-    "dep:calamine", "dep:zip", "dep:bincode", "dep:serde",
+    "dep:similar", "dep:calamine", "dep:zip", "dep:bincode", "dep:serde",
 ]
 
 [dependencies]
@@ -29,6 +29,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 pulldown-cmark = { version = "0.13", default-features = false }
 rusqlite = { version = "0.39", features = ["bundled"] }
 sha2 = "0.10"
+similar = { version = "2.7", default-features = false, optional = true }
 syntect = { version = "5.2", default-features = false, features = ["default-fancy"] }
 tempfile = "3"
 gpui = { git = "https://github.com/zed-industries/zed", rev = "28d0a3547f16b9609b301b48ab363bfca649c864", default-features = false, optional = true }

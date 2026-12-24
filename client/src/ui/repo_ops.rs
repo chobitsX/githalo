@@ -2362,6 +2362,14 @@ impl DesktopView {
         if !self.daily_can_write() || files.is_empty() {
             return;
         }
+        if files
+            .iter()
+            .any(|(_, f)| self.file_viewer_ui.is_dirty(&f.path, cx))
+        {
+            self.notice = Some(tr!(EDITOR_SAVE_DRAFT_FIRST).into());
+            cx.notify();
+            return;
+        }
         let Some(target) = self.active_worktree().cloned() else {
             return;
         };
