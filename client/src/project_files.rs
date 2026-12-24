@@ -21,6 +21,7 @@ use crate::git::{os_string, read_command};
 use encoding_rs::{GB18030, GBK, UTF_8, UTF_16BE, UTF_16LE};
 
 pub const MAX_PREVIEW_BYTES: usize = 2 * 1024 * 1024;
+const ENCODING_PROBE_BYTES: usize = 8192;
 
 /// Text encodings supported by the project-file viewer. Non-UTF-8 documents
 /// are intentionally opened read-only because the editor currently stores its
@@ -397,16 +398,7 @@ fn read_resolved(
     if truncated {
         buf.truncate(MAX_PREVIEW_BYTES);
     }
-    let encoding = encoding_override.or_else(|| detect_text_encoding(&buf));
-    let utf16 = matches!(
-        encoding,
-        Some(TextEncoding::Utf16Le | TextEncoding::Utf16Be)
-    );
-    let probe_len = buf.len().min(8192);
-    if !utf16 && buf[..probe_len].contains(&0) {
-        return Ok((ProjectFileContent::Binary { total_bytes }, None));
-    }
-    let Some(encoding) = encoding else {
+    let Some(encoding) = detect_text_encoding(&buf, encoding_override) else {
         return Ok((ProjectFileContent::Binary { total_bytes }, None));
     };
     let content = decode_text(&buf, encoding);
@@ -421,24 +413,36 @@ fn read_resolved(
     ))
 }
 
-fn detect_text_encoding(bytes: &[u8]) -> Option<TextEncoding> {
-    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
-        return Some(TextEncoding::Utf8Bom);
+fn detect_text_encoding(
+    bytes: &[u8],
+    encoding_override: Option<TextEncoding>,
+) -> Option<TextEncoding> {
+    let probe = &bytes[..bytes.len().min(ENCODING_PROBE_BYTES)];
+    let explicit = encoding_override.or(match bytes {
+        [0xef, 0xbb, 0xbf, ..] => Some(TextEncoding::Utf8Bom),
+        [0xff, 0xfe, ..] => Some(TextEncoding::Utf16Le),
+        [0xfe, 0xff, ..] => Some(TextEncoding::Utf16Be),
+        _ => None,
+    });
+    if matches!(
+        explicit,
+        Some(TextEncoding::Utf16Le | TextEncoding::Utf16Be)
+    ) {
+        return explicit;
     }
-    if bytes.starts_with(&[0xff, 0xfe]) {
-        return Some(TextEncoding::Utf16Le);
+    // ASCII encoded as UTF-16 is also valid UTF-8 with interleaved NULs.
+    // Resolve this ambiguity before accepting UTF-8 or declaring a binary file.
+    if probe.contains(&0) {
+        if explicit.is_some() || !bytes.len().is_multiple_of(2) {
+            return None;
+        }
+        return bomless_utf16(probe);
     }
-    if bytes.starts_with(&[0xfe, 0xff]) {
-        return Some(TextEncoding::Utf16Be);
+    if explicit.is_some() {
+        return explicit;
     }
     if std::str::from_utf8(bytes).is_ok() {
         return Some(TextEncoding::Utf8);
-    }
-    if likely_utf16_without_bom(bytes, true) {
-        return Some(TextEncoding::Utf16Le);
-    }
-    if likely_utf16_without_bom(bytes, false) {
-        return Some(TextEncoding::Utf16Be);
     }
     // GB18030 is a strict superset of GBK. It decodes ordinary GBK files
     // identically while also accepting the four-byte sequences used by newer
@@ -447,23 +451,44 @@ fn detect_text_encoding(bytes: &[u8]) -> Option<TextEncoding> {
     Some(TextEncoding::Gb18030)
 }
 
-fn likely_utf16_without_bom(bytes: &[u8], little_endian: bool) -> bool {
-    if bytes.len() < 4 {
-        return false;
+fn bomless_utf16(probe: &[u8]) -> Option<TextEncoding> {
+    let (pairs, _) = probe.as_chunks::<2>();
+    let mut le = 0;
+    let mut be = 0;
+    for pair in pairs {
+        match pair {
+            [0, 0] => return None,
+            [_, 0] => le += 1,
+            [0, _] => be += 1,
+            _ => {}
+        }
     }
-    let mut zeros = 0usize;
-    let mut samples = 0usize;
-    let (pairs, _) = bytes.as_chunks::<2>();
-    for pair in pairs.iter().take(4096) {
-        samples += 1;
-        let zero = if little_endian {
-            pair[1] == 0
-        } else {
-            pair[0] == 0
-        };
-        zeros += usize::from(zero);
+    // Require a clear byte order, not just lots of zero bytes in binary data.
+    let evidence = le.max(be);
+    if le == be || evidence < 2 || evidence * 2 < pairs.len() {
+        return None;
     }
-    samples >= 2 && zeros * 2 >= samples
+    let little_endian = le > be;
+    let mut previous_zero = false;
+    let mut adjacent = false;
+    for &[a, b] in pairs {
+        let [lo, hi] = if little_endian { [a, b] } else { [b, a] };
+        if hi == 0 && lo.is_ascii_control() && !matches!(lo, b'\t' | b'\n' | b'\r') {
+            return None;
+        }
+        adjacent |= previous_zero && hi == 0;
+        previous_zero = hi == 0;
+    }
+    // A sequence of NUL-terminated ASCII strings can meet the density
+    // threshold without having two adjacent UTF-16 ASCII characters.
+    if !adjacent && probe.is_ascii() {
+        return None;
+    }
+    Some(if little_endian {
+        TextEncoding::Utf16Le
+    } else {
+        TextEncoding::Utf16Be
+    })
 }
 
 fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
@@ -1214,6 +1239,98 @@ mod tests {
                 ..
             } if content == source
         ));
+    }
+
+    #[test]
+    fn bomless_utf16_decodes_ascii_and_mixed_text_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = Path::new("sample.cpp");
+        for source in [
+            "int main() { return 42; }\r\n",
+            "ab",
+            "\t// 中文 😀\n",
+            "a中b文",
+        ] {
+            for encoding in [TextEncoding::Utf16Le, TextEncoding::Utf16Be] {
+                let bytes: Vec<_> = source
+                    .encode_utf16()
+                    .flat_map(|unit| match encoding {
+                        TextEncoding::Utf16Le => unit.to_le_bytes(),
+                        _ => unit.to_be_bytes(),
+                    })
+                    .collect();
+                fs::write(root.join(path), &bytes).unwrap();
+                let content = read_file(&root, path).unwrap();
+                assert_eq!(
+                    content,
+                    ProjectFileContent::Text {
+                        content: source.to_owned(),
+                        total_bytes: bytes.len() as u64,
+                        truncated: false,
+                        encoding,
+                    }
+                );
+                assert_eq!(FileVersion::for_editor(&content), None);
+                assert_eq!(fs::read(root.join(path)).unwrap(), bytes);
+            }
+        }
+    }
+
+    #[test]
+    fn bomless_utf16_does_not_claim_binary_data_or_plain_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = Path::new("sample.dat");
+        for bytes in [
+            &b"\0\0\0\0\0\0"[..],
+            b"\x01\0\x02\0\x03\0",
+            b"a\0b\0c",
+            b"a\0b\0\0\0",
+            b"a\0\0b",
+            b"one\0two\0",
+            b"hello\0world\0",
+            b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR",
+        ] {
+            fs::write(root.join(path), bytes).unwrap();
+            assert_eq!(
+                read_file(&root, path).unwrap(),
+                ProjectFileContent::Binary {
+                    total_bytes: bytes.len() as u64,
+                },
+                "{bytes:?}"
+            );
+        }
+        for text in ["", "ordinary text\r\n", "中文 😀"] {
+            assert_eq!(
+                detect_text_encoding(text.as_bytes(), None),
+                Some(TextEncoding::Utf8)
+            );
+        }
+    }
+
+    #[test]
+    fn bomless_utf16_respects_the_preview_limit_and_manual_encoding() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("long.txt");
+        let bytes = b"A\0".repeat(MAX_PREVIEW_BYTES / 2 + 1);
+        fs::write(&path, &bytes).unwrap();
+        let (preview, _) = read_resolved(&path, Path::new("long.txt"), None).unwrap();
+        assert!(matches!(
+            preview,
+            ProjectFileContent::Text {
+                ref content,
+                encoding: TextEncoding::Utf16Le,
+                truncated: true,
+                total_bytes,
+            } if content.len() == MAX_PREVIEW_BYTES / 2 && total_bytes == bytes.len() as u64
+        ));
+        assert_eq!(FileVersion::for_editor(&preview), None);
+        assert_eq!(
+            detect_text_encoding(&bytes, Some(TextEncoding::Utf16Be)),
+            Some(TextEncoding::Utf16Be)
+        );
+        assert_eq!(detect_text_encoding(&bytes, Some(TextEncoding::Utf8)), None);
     }
 
     #[test]

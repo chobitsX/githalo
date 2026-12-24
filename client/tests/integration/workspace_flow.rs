@@ -3829,6 +3829,45 @@ fn project_ignore_refresh_follows_a_return_to_already_cached_rows() {
 }
 
 #[test]
+fn project_file_bomless_utf16_opens_and_reloads_read_only() {
+    use githalo::project_files::{ProjectFileContent, TextEncoding};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "utf16", "base");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    let path = PathBuf::from("sample.cpp");
+    let source = "int main() { return 42; }\r\n";
+    let bytes: Vec<_> = source.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    fs::write(repo.join(&path), &bytes).unwrap();
+
+    for action in [
+        Action::PreviewProjectFile(path.clone()),
+        Action::OpenProjectFile(path.clone()),
+        Action::SetProjectFileEncoding {
+            path: path.clone(),
+            encoding: TextEncoding::Utf16Be,
+        },
+        Action::ReloadProjectFile(path.clone()),
+    ] {
+        h.workspace.dispatch(action);
+        h.wait("read UTF-16 source", |w| !w.open_project_files[0].loading);
+        let file = &h.workspace.open_project_files[0];
+        assert!(matches!(
+            &file.content,
+            Some(ProjectFileContent::Text {
+                content,
+                encoding: TextEncoding::Utf16Be,
+                ..
+            }) if content == source
+        ));
+        assert_eq!(file.version, None);
+    }
+    assert_eq!(fs::read(repo.join(path)).unwrap(), bytes);
+}
+
+#[test]
 fn project_file_preview_replaces_in_place_and_never_demotes_an_open_editor() {
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
