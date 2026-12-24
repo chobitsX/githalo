@@ -15,7 +15,7 @@ use std::sync::Arc;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// GitHub 仓库最新发布接口。
 pub const LATEST_RELEASE_API: &str =
@@ -178,6 +178,7 @@ pub struct DownloadProgress {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DownloadStage {
     Downloading,
+    Stalled,
     VerifyingChecksum,
     ExtractingApp,
     VerifyingSignature,
@@ -425,7 +426,14 @@ pub fn validate_update_mirror_url(raw: &str) -> Result<String, String> {
 pub fn resolve_mirror_asset_url(asset_url: &str, mirror_base: &str) -> Result<String, String> {
     let mirror = validate_update_mirror_url(mirror_base)?;
     let official = asset_url.trim();
-    let valid = official
+    if !is_release_asset(official) {
+        return Err(tr!(UPDATER_MIRROR_UNSUPPORTED_DOWNLOAD_URL).to_owned());
+    }
+    Ok(format!("{mirror}{official}"))
+}
+
+fn is_release_asset(official: &str) -> bool {
+    official
         .strip_prefix(GITHUB_RELEASE_DOWNLOAD_PREFIX)
         .and_then(|suffix| suffix.split_once('/'))
         .is_some_and(|(tag, file)| {
@@ -436,25 +444,40 @@ pub fn resolve_mirror_asset_url(asset_url: &str, mirror_base: &str) -> Result<St
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
             })
-        });
-    if !valid {
-        return Err(tr!(UPDATER_MIRROR_UNSUPPORTED_DOWNLOAD_URL).to_owned());
-    }
-    Ok(format!("{mirror}{official}"))
+        })
 }
 
-/// Only a failure specific to a mirror warrants offering an official retry.
+fn has_matching_checksum(asset: &str, checksum: Option<&str>) -> bool {
+    checksum.is_some_and(|sha| sha.strip_suffix(".sha256") == Some(asset))
+}
+
+impl ReleaseInfo {
+    pub fn supports_mirror(&self) -> bool {
+        self.asset_url.as_deref().is_some_and(|url| {
+            is_release_asset(url) && has_matching_checksum(url, self.sha256_url.as_deref())
+        })
+    }
+}
+
+/// Keep failures unrelated to package transport out of source-switch suggestions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadFailure {
+    Other,
+    Mirror,
+    Transport,
+}
+
 #[derive(Debug)]
 pub struct DownloadError {
     pub message: String,
-    pub retry_official: bool,
+    pub kind: DownloadFailure,
 }
 
 impl From<String> for DownloadError {
     fn from(message: String) -> Self {
         Self {
             message,
-            retry_official: false,
+            kind: DownloadFailure::Other,
         }
     }
 }
@@ -462,7 +485,7 @@ impl From<String> for DownloadError {
 fn mirror_error(message: String) -> DownloadError {
     DownloadError {
         message,
-        retry_official: true,
+        kind: DownloadFailure::Mirror,
     }
 }
 
@@ -482,7 +505,7 @@ fn mirror_package_url(
     mirror: &str,
 ) -> Result<String, DownloadError> {
     let url = resolve_mirror_asset_url(asset, mirror).map_err(mirror_error)?;
-    if !checksum.is_some_and(|sha| sha.strip_suffix(".sha256") == Some(asset)) {
+    if !has_matching_checksum(asset, checksum) {
         return Err(mirror_error(tr!(UPDATER_MIRROR_NEEDS_CHECKSUM).to_owned()));
     }
     Ok(url)
@@ -557,14 +580,17 @@ pub fn download_and_prepare_update(
         on_progress(DownloadProgress {
             downloaded: 0,
             total: release.asset_size,
-            percent: Some(0),
+            percent: release.asset_size.map(|_| 0),
             stage: DownloadStage::Downloading,
         });
-        let source_error = |message: String| {
+        let source_error = |error: DownloadError| {
             if mirror_url.is_some() && !cancel.load(AtomicOrdering::Relaxed) {
-                mirror_error(tr_format!(UpdaterMirrorDownloadFailed, value = message))
+                mirror_error(tr_format!(
+                    UpdaterMirrorDownloadFailed,
+                    value = error.message
+                ))
             } else {
-                message.into()
+                error
             }
         };
         download_file_with_progress(
@@ -585,7 +611,9 @@ pub fn download_and_prepare_update(
             });
             if !compute_file_sha256(&tmp)?.eq_ignore_ascii_case(&expected) {
                 return Err(source_error(
-                    tr!(UPDATER_SHA_256_CHECKSUM_DID_NOT_MATCH_PACKAGE).to_owned(),
+                    tr!(UPDATER_SHA_256_CHECKSUM_DID_NOT_MATCH_PACKAGE)
+                        .to_owned()
+                        .into(),
                 ));
             }
         }
@@ -1333,12 +1361,35 @@ enum DownloadAttemptError {
     },
 }
 
+/// Reuse the existing background curl poll. Report each stall only once, and
+/// measure from the last byte across automatic proxy retries, not from app launch.
+struct TransferActivity {
+    last_change: Instant,
+    stalled: bool,
+}
+
+impl TransferActivity {
+    fn observe(&mut self, now: Instant, advanced: bool) -> Option<DownloadStage> {
+        if advanced {
+            self.last_change = now;
+            self.stalled = false;
+            Some(DownloadStage::Downloading)
+        } else if !self.stalled && now.duration_since(self.last_change) >= Duration::from_secs(15) {
+            self.stalled = true;
+            Some(DownloadStage::Stalled)
+        } else {
+            None
+        }
+    }
+}
+
 fn download_file_once(
     url: &str,
     dest: &Path,
     expected_total: Option<u64>,
     attempt: &UpdaterProxyAttempt,
     cancel: &Arc<AtomicBool>,
+    activity: &mut TransferActivity,
     on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<(), DownloadAttemptError> {
     let limit = package_limit(expected_total).map_err(DownloadAttemptError::Startup)?;
@@ -1440,7 +1491,7 @@ fn download_file_once(
             }
             Ok(None) => {
                 let written = fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-                if written != last_reported {
+                if let Some(stage) = activity.observe(Instant::now(), written != last_reported) {
                     last_reported = written;
                     let percent = expected_total
                         .filter(|&t| t > 0)
@@ -1449,7 +1500,7 @@ fn download_file_once(
                         downloaded: written,
                         total: expected_total,
                         percent,
-                        stage: DownloadStage::Downloading,
+                        stage,
                     });
                 }
                 std::thread::sleep(Duration::from_millis(150));
@@ -1475,38 +1526,60 @@ fn download_file_with_progress(
     expected_total: Option<u64>,
     cancel: &Arc<AtomicBool>,
     on_progress: &mut impl FnMut(DownloadProgress),
-) -> Result<(), String> {
+) -> Result<(), DownloadError> {
     let attempts = resolve_updater_proxy_attempts(url, 3)?;
     let backoff = [Duration::from_millis(1000), Duration::from_millis(2000)];
 
+    let mut activity = TransferActivity {
+        last_change: Instant::now(),
+        stalled: false,
+    };
     for (idx, attempt) in attempts.iter().enumerate() {
         if cancel.load(AtomicOrdering::Relaxed) {
-            return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
+            return Err(tr!(UPDATER_DOWNLOAD_CANCELED).to_owned().into());
         }
 
-        match download_file_once(url, dest, expected_total, attempt, cancel, on_progress) {
+        match download_file_once(
+            url,
+            dest,
+            expected_total,
+            attempt,
+            cancel,
+            &mut activity,
+            on_progress,
+        ) {
             Ok(()) => return Ok(()),
             Err(DownloadAttemptError::Cancelled) => {
-                return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
+                return Err(tr!(UPDATER_DOWNLOAD_CANCELED).to_owned().into());
             }
-            Err(DownloadAttemptError::Startup(msg)) => return Err(msg),
+            Err(DownloadAttemptError::Startup(msg)) => return Err(msg.into()),
             Err(DownloadAttemptError::Failed { exit_code, stderr }) => {
                 let has_next = idx + 1 < attempts.len();
-                if has_next && is_retryable_curl_failure(exit_code, &stderr) {
+                let retryable = is_retryable_curl_failure(exit_code, &stderr);
+                if has_next && retryable {
                     if !sleep_with_cancel(backoff[idx], Some(cancel)) {
-                        return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
+                        return Err(tr!(UPDATER_DOWNLOAD_CANCELED).to_owned().into());
                     }
                     continue;
                 }
-                return Err(tr_format!(
-                    UpdaterPackageDownloadFailed,
-                    value = summarize_curl_error(exit_code, &stderr)
-                ));
+                return Err(DownloadError {
+                    kind: if retryable {
+                        DownloadFailure::Transport
+                    } else {
+                        DownloadFailure::Other
+                    },
+                    message: tr_format!(
+                        UpdaterPackageDownloadFailed,
+                        value = summarize_curl_error(exit_code, &stderr)
+                    ),
+                });
             }
         }
     }
 
-    Err(tr!(UPDATER_PACKAGE_DOWNLOAD_FAILED_UPDATER).into())
+    Err(tr!(UPDATER_PACKAGE_DOWNLOAD_FAILED_UPDATER)
+        .to_owned()
+        .into())
 }
 
 #[cfg(target_os = "macos")]
@@ -2743,6 +2816,24 @@ mod tests {
     }
 
     #[test]
+    fn stalled_transfer_notifies_once_per_gap_and_recovers_on_new_bytes() {
+        let start = Instant::now();
+        let mut activity = TransferActivity {
+            last_change: start,
+            stalled: false,
+        };
+        let mut at =
+            |seconds, advanced| activity.observe(start + Duration::from_secs(seconds), advanced);
+        assert_eq!(at(14, false), None);
+        assert_eq!(at(15, false), Some(DownloadStage::Stalled));
+        assert_eq!(at(22, false), None);
+        assert_eq!(at(23, true), Some(DownloadStage::Downloading));
+        assert_eq!(at(37, false), None);
+        assert_eq!(at(38, true), Some(DownloadStage::Downloading));
+        assert_eq!(at(53, false), Some(DownloadStage::Stalled));
+    }
+
+    #[test]
     fn mirror_requires_the_official_checksum_for_the_exact_asset() {
         let asset = "https://github.com/chobitsX/githalo/releases/download/v1/a.dmg";
         let correct = format!("{asset}.sha256");
@@ -2751,10 +2842,11 @@ mod tests {
             Some("https://mirror.invalid/a.dmg.sha256"),
             Some("https://github.com/chobitsX/githalo/releases/download/v1/b.dmg.sha256"),
         ] {
-            assert!(
+            assert_eq!(
                 mirror_package_url(asset, sha, "https://mirror.invalid/")
                     .unwrap_err()
-                    .retry_official
+                    .kind,
+                DownloadFailure::Mirror
             );
         }
         assert!(mirror_package_url(asset, Some(&correct), "https://mirror.invalid/").is_ok());

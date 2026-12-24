@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use githalo::i18n::UpdateDownloadSource;
 use githalo::updater::{
-    AUTO_CHECK_INTERVAL_SECS, CheckUpdateOutcome, DownloadProgress, DownloadStage, InstallAction,
-    PreparedUpdate, RELEASES_PAGE_URL, ReleaseInfo, apply_prepared_update_and_relaunch,
-    check_latest_release, download_and_prepare_update, format_bytes, now_epoch_secs,
-    should_auto_check,
+    AUTO_CHECK_INTERVAL_SECS, CheckUpdateOutcome, DownloadFailure, DownloadProgress, DownloadStage,
+    InstallAction, PreparedUpdate, RELEASES_PAGE_URL, ReleaseInfo,
+    apply_prepared_update_and_relaunch, check_latest_release, download_and_prepare_update,
+    format_bytes, now_epoch_secs, should_auto_check,
 };
 use gpui::{
     AnyElement, Context, Div, FontWeight, MouseButton, Role, Window, div, prelude::*, px, rgb,
@@ -50,7 +50,7 @@ pub(super) enum AppUpdateState {
     Error {
         message: String,
         release: Option<ReleaseInfo>,
-        used_mirror: bool,
+        recovery: UpdateRecovery,
     },
 }
 
@@ -58,21 +58,75 @@ fn owns_download(state: &AppUpdateState, token: &Arc<AtomicBool>) -> bool {
     matches!(state, AppUpdateState::Downloading { cancel, .. } if Arc::ptr_eq(cancel,token) && !cancel.load(Ordering::Relaxed))
 }
 
-fn transfer_summary(source: &str, bytes: u64, total: Option<u64>, elapsed: Duration) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UpdateRecovery {
+    Default,
+    RetryOfficial,
+    FirstTransferFailure,
+    SuggestMirror,
+}
+
+impl AppUpdateState {
+    fn retrying_official_transfer(&self, release: &ReleaseInfo) -> bool {
+        matches!(self, Self::Error {
+            recovery: UpdateRecovery::FirstTransferFailure | UpdateRecovery::SuggestMirror,
+            release: Some(previous), ..
+        } if previous.version == release.version && previous.asset_url == release.asset_url)
+    }
+
+    /// Only offer a mirror when it can serve this exact, verifiable package.
+    pub(super) fn mirror_retry(&self) -> Option<&ReleaseInfo> {
+        let release = match self {
+            Self::Downloading {
+                stage: DownloadStage::Stalled,
+                mirror: false,
+                release,
+                ..
+            }
+            | Self::Error {
+                release: Some(release),
+                recovery: UpdateRecovery::SuggestMirror,
+                ..
+            } => release,
+            _ => return None,
+        };
+        release.supports_mirror().then_some(release)
+    }
+}
+
+fn recovery_for(failure: DownloadFailure, repeated: bool) -> UpdateRecovery {
+    match failure {
+        DownloadFailure::Mirror => UpdateRecovery::RetryOfficial,
+        DownloadFailure::Transport if repeated => UpdateRecovery::SuggestMirror,
+        DownloadFailure::Transport => UpdateRecovery::FirstTransferFailure,
+        DownloadFailure::Other => UpdateRecovery::Default,
+    }
+}
+
+fn transfer_summary(
+    mirror: bool,
+    bytes: u64,
+    total: Option<u64>,
+    elapsed: Duration,
+) -> Option<String> {
     if bytes == 0 || elapsed < Duration::from_millis(450) {
-        return source.into();
+        return mirror.then(|| tr!(SETTINGS_UPDATE_SOURCE_CUSTOM).to_owned());
     }
     let rate = (bytes as f64 / elapsed.as_secs_f64()) as u64;
     let speed = format_bytes(rate);
-    match total.filter(|&n| n > bytes && rate > 0) {
+    let detail = match total.filter(|&n| n > bytes && rate > 0) {
         Some(n) => tr_format!(
             UpdateTransferEta,
-            source,
             speed,
             seconds = (n - bytes).div_ceil(rate)
         ),
-        None => tr_format!(UpdateTransferRate, source, speed),
-    }
+        None => tr_format!(UpdateTransferRate, speed),
+    };
+    Some(if mirror {
+        tr_format!(UpdateMirrorTransfer, detail)
+    } else {
+        detail
+    })
 }
 
 impl DesktopView {
@@ -210,7 +264,7 @@ impl DesktopView {
                             AppUpdateState::Error {
                                 message,
                                 release: None,
-                                used_mirror: false,
+                                recovery: UpdateRecovery::Default,
                             }
                         } else {
                             // 后台静默检查遇断网/离线时不打扰用户
@@ -234,6 +288,7 @@ impl DesktopView {
         if matches!(self.app_update, AppUpdateState::Downloading { .. }) {
             return;
         }
+        let repeated = self.app_update.retrying_official_transfer(&release);
         let mirror_base = (!force_redownload
             && self.update_download_source == UpdateDownloadSource::Custom)
             .then(|| self.update_mirror_url.clone());
@@ -242,7 +297,7 @@ impl DesktopView {
             release: release.clone(),
             downloaded: 0,
             total: release.asset_size,
-            percent: Some(0),
+            percent: release.asset_size.map(|_| 0),
             stage: DownloadStage::Downloading,
             cancel: cancel.clone(),
             since: None,
@@ -313,7 +368,7 @@ impl DesktopView {
                                         view.app_update = AppUpdateState::Error {
                                             message: err.message,
                                             release: Some(release.clone()),
-                                            used_mirror: err.retry_official,
+                                            recovery: recovery_for(err.kind, repeated),
                                         };
                                     }
                                 }
@@ -387,7 +442,7 @@ impl DesktopView {
                         view.app_update = AppUpdateState::Error {
                             message,
                             release: Some(release),
-                            used_mirror: false,
+                            recovery: UpdateRecovery::Default,
                         };
                     }
                 }
@@ -413,7 +468,7 @@ impl DesktopView {
                 format!("{} v{}…", tr!(UPDATE_AVAILABLE), release.version)
             }
             AppUpdateState::Downloading { percent, stage, .. } => match stage {
-                DownloadStage::Downloading => percent.map_or_else(
+                DownloadStage::Downloading | DownloadStage::Stalled => percent.map_or_else(
                     || tr!(UPDATE_DOWNLOADING_UPDATE_ACTION).to_owned(),
                     |p| format!("{} {p}%", tr!(UPDATE_DOWNLOADING_UPDATE)),
                 ),
@@ -433,6 +488,27 @@ impl DesktopView {
             }
             _ => return None,
         })
+    }
+
+    fn mirror_setup_link(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("update-configure-mirror")
+            .role(Role::Button)
+            .aria_label(tr!(UPDATE_CONFIGURE_MIRROR))
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .gap(px(3.))
+            .text_size(px(12.))
+            .text_color(rgb(theme().brand))
+            .hover(|s| s.underline())
+            .child(tr!(UPDATE_CONFIGURE_MIRROR))
+            .child(icon_sized(Icon::ChevronRight, theme().brand, 12.))
+            .on_click(cx.listener(|view, _, window, cx| {
+                if view.app_update.mirror_retry().is_some() {
+                    view.open_mirror_settings(window, cx);
+                }
+            }))
     }
 
     /// 内置「软件更新」模态对话框。
@@ -706,21 +782,25 @@ impl DesktopView {
                 mirror,
                 ..
             } => {
-                let pct = percent.unwrap_or(0);
+                let offer_mirror = self.app_update.mirror_retry().is_some();
+                let transferring =
+                    matches!(stage, DownloadStage::Downloading | DownloadStage::Stalled);
+                let summary = match stage {
+                    DownloadStage::Downloading => transfer_summary(
+                        *mirror,
+                        *downloaded,
+                        *total,
+                        since.map_or(Duration::ZERO, |start| start.elapsed()),
+                    ),
+                    DownloadStage::Stalled if *mirror => {
+                        Some(tr!(UPDATE_MIRROR_STALLED).to_owned())
+                    }
+                    DownloadStage::Stalled => Some(tr!(UPDATE_TRANSFER_STALLED).to_owned()),
+                    _ => None,
+                };
                 let stage_label = match stage {
-                    DownloadStage::Downloading => {
-                        let bytes_text = match total {
-                            Some(t) => {
-                                format!("{} / {}", format_bytes(*downloaded), format_bytes(*t))
-                            }
-                            None => format_bytes(*downloaded),
-                        };
-                        tr_format!(
-                            UpdateDownloadingGithaloV,
-                            version = release.version,
-                            bytes_text,
-                            pct
-                        )
+                    DownloadStage::Downloading | DownloadStage::Stalled => {
+                        tr_format!(UpdateDownloadingGithaloV, version = release.version)
                     }
                     DownloadStage::VerifyingChecksum => {
                         tr!(UPDATE_VERIFYING_PACKAGE_INTEGRITY_ACTION).to_owned()
@@ -749,32 +829,17 @@ impl DesktopView {
                             .gap(px(10.))
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme().text))
-                                    .child(stage_label),
-                            )
-                            .when(
-                                *stage == DownloadStage::Downloading && since.is_some(),
-                                |card| {
-                                    let source = if *mirror {
-                                        tr!(SETTINGS_UPDATE_SOURCE_CUSTOM)
-                                    } else {
-                                        tr!(SETTINGS_UPDATE_SOURCE_GITHUB)
-                                    };
-                                    let text = transfer_summary(
-                                        source,
-                                        *downloaded,
-                                        *total,
-                                        since.map_or(Duration::ZERO, |s| s.elapsed()),
-                                    );
-                                    card.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(theme().muted))
-                                            .child(text),
-                                    )
-                                },
+                                    .child(stage_label)
+                                    .when_some(percent.filter(|_| transferring), |row, pct| {
+                                        row.child(format!("{pct}%"))
+                                    }),
                             )
                             .child(
                                 div()
@@ -786,17 +851,41 @@ impl DesktopView {
                                     .child(
                                         div()
                                             .h_full()
-                                            .w(gpui::relative(pct as f32 / 100.0))
+                                            .w(gpui::relative(percent.unwrap_or(0) as f32 / 100.0))
                                             .rounded(px(999.))
                                             .bg(rgb(theme().brand)),
                                     ),
                             )
-                            .child(
+                            .when(transferring, |card| {
+                                let bytes = match total {
+                                    Some(t) => format!(
+                                        "{} / {}",
+                                        format_bytes(*downloaded),
+                                        format_bytes(*t)
+                                    ),
+                                    None => format_bytes(*downloaded),
+                                };
+                                card.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(5.))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(theme().muted))
+                                        .child(bytes)
+                                        .children(summary),
+                                )
+                            })
+                            .child(if offer_mirror {
+                                div().flex().child(self.mirror_setup_link(cx))
+                            } else {
                                 div()
                                     .text_size(px(11.))
                                     .text_color(rgb(theme().subtle))
-                                    .child(tr!(UPDATE_YOU_MAY_CLOSE_DIALOG_PROGRESS_STAYS_VISIBLE)),
-                            ),
+                                    .child(tr!(UPDATE_YOU_MAY_CLOSE_DIALOG_PROGRESS_STAYS_VISIBLE))
+                            }),
                     )
                     .child(
                         div()
@@ -895,8 +984,9 @@ impl DesktopView {
             AppUpdateState::Error {
                 message,
                 release,
-                used_mirror,
+                recovery,
             } => {
+                let used_mirror = *recovery == UpdateRecovery::RetryOfficial;
                 let retry_release = release.clone();
                 let switch_release = used_mirror.then(|| release.clone()).flatten();
                 let open_url = release
@@ -920,6 +1010,9 @@ impl DesktopView {
                             .text_color(rgb(theme().error))
                             .child(message.clone()),
                     )
+                    .when(self.app_update.mirror_retry().is_some(), |body| {
+                        body.child(div().flex().child(self.mirror_setup_link(cx)))
+                    })
                     .when_some(switch_release, |body, rel| {
                         body.child(
                             text_button(
@@ -971,7 +1064,7 @@ impl DesktopView {
                                         text_button(
                                             "update-retry",
                                             tr!(COMMON_RETRY),
-                                            !*used_mirror,
+                                            !used_mirror,
                                         )
                                         .on_click(
                                             cx.listener(move |view, _, _, cx| {
@@ -1150,7 +1243,9 @@ fn can_auto_check_in_state(state: &AppUpdateState) -> bool {
 
 fn download_stage_progress_ratio(stage: DownloadStage, percent: Option<u8>) -> f32 {
     match stage {
-        DownloadStage::Downloading => (percent.unwrap_or(0) as f32 / 100.0).clamp(0.0, 1.0),
+        DownloadStage::Downloading | DownloadStage::Stalled => {
+            (percent.unwrap_or(0) as f32 / 100.0).clamp(0.0, 1.0)
+        }
         DownloadStage::VerifyingChecksum => 0.94,
         DownloadStage::ExtractingApp => 0.97,
         DownloadStage::VerifyingSignature => 0.99,
@@ -1188,7 +1283,7 @@ fn status_bar_pill_summary(state: &AppUpdateState) -> Option<StatusBarUpdatePill
         } => {
             let ratio = download_stage_progress_ratio(*stage, *percent);
             let label = match stage {
-                DownloadStage::Downloading => {
+                DownloadStage::Downloading | DownloadStage::Stalled => {
                     percent.map_or_else(|| tr!(UPDATE_UPDATING).to_owned(), |p| format!("{p}%"))
                 }
                 DownloadStage::VerifyingChecksum => tr!(UPDATE_VERIFYING).to_owned(),
@@ -1258,6 +1353,86 @@ mod tests {
         }
     }
 
+    fn mirror_ready_release() -> ReleaseInfo {
+        let asset = "https://github.com/chobitsX/githalo/releases/download/v1.2.0/GitHalo.dmg";
+        ReleaseInfo {
+            asset_url: Some(asset.into()),
+            sha256_url: Some(format!("{asset}.sha256")),
+            ..sample_release("1.2.0")
+        }
+    }
+
+    #[test]
+    fn only_repeated_network_failures_for_the_same_package_suggest_mirrors() {
+        let release = mirror_ready_release();
+        let failed = |kind, repeated| AppUpdateState::Error {
+            message: String::new(),
+            release: Some(release.clone()),
+            recovery: recovery_for(kind, repeated),
+        };
+        let first = failed(DownloadFailure::Transport, false);
+        assert!(first.mirror_retry().is_none());
+        assert!(first.retrying_official_transfer(&release));
+        assert!(!first.retrying_official_transfer(&sample_release("1.2.0")));
+        assert!(!first.retrying_official_transfer(&sample_release("1.3.0")));
+        let second = failed(
+            DownloadFailure::Transport,
+            first.retrying_official_transfer(&release),
+        );
+        assert_eq!(second.mirror_retry(), Some(&release));
+        for kind in [DownloadFailure::Other, DownloadFailure::Mirror] {
+            let other = failed(kind, true);
+            assert!(other.mirror_retry().is_none());
+            assert!(!other.retrying_official_transfer(&release));
+        }
+        assert_eq!(
+            recovery_for(DownloadFailure::Mirror, true),
+            UpdateRecovery::RetryOfficial
+        );
+    }
+
+    #[test]
+    fn stalled_hint_requires_an_official_transfer_with_matching_checksum() {
+        let mut state = AppUpdateState::Downloading {
+            release: mirror_ready_release(),
+            downloaded: 42,
+            total: Some(100),
+            percent: Some(42),
+            stage: DownloadStage::Stalled,
+            cancel: Arc::new(AtomicBool::new(false)),
+            since: None,
+            mirror: false,
+        };
+        assert!(state.mirror_retry().is_some());
+        if let AppUpdateState::Downloading { mirror, .. } = &mut state {
+            *mirror = true;
+        }
+        assert!(state.mirror_retry().is_none());
+        if let AppUpdateState::Downloading { mirror, stage, .. } = &mut state {
+            *mirror = false;
+            *stage = DownloadStage::Downloading;
+        }
+        assert!(state.mirror_retry().is_none());
+        if let AppUpdateState::Downloading { stage, release, .. } = &mut state {
+            *stage = DownloadStage::Stalled;
+            release.sha256_url = None;
+        }
+        assert!(state.mirror_retry().is_none());
+    }
+
+    #[test]
+    fn progress_only_names_custom_mirrors() {
+        assert_eq!(transfer_summary(false, 0, Some(1024), Duration::ZERO), None);
+        let rate =
+            |mirror| transfer_summary(mirror, 1024, Some(4096), Duration::from_secs(1)).unwrap();
+        let plain = rate(false);
+        assert_eq!(
+            plain,
+            tr_format!(UpdateTransferEta, speed = format_bytes(1024), seconds = 3)
+        );
+        assert_eq!(rate(true), tr_format!(UpdateMirrorTransfer, detail = plain));
+    }
+
     #[test]
     fn cancelled_and_superseded_downloads_cannot_publish_progress_or_results() {
         let old = Arc::new(AtomicBool::new(false));
@@ -1288,7 +1463,7 @@ mod tests {
         assert!(can_auto_check_in_state(&AppUpdateState::Error {
             message: "offline".to_owned(),
             release: None,
-            used_mirror: false,
+            recovery: UpdateRecovery::Default,
         }));
 
         assert!(!can_auto_check_in_state(&AppUpdateState::Checking {
@@ -1321,7 +1496,7 @@ mod tests {
         assert!(!can_auto_check_in_state(&AppUpdateState::Error {
             message: "checksum mismatch".to_owned(),
             release: Some(rel),
-            used_mirror: false,
+            recovery: UpdateRecovery::Default,
         }));
     }
 
@@ -1340,7 +1515,7 @@ mod tests {
             status_bar_pill_summary(&AppUpdateState::Error {
                 message: "offline".to_owned(),
                 release: None,
-                used_mirror: false,
+                recovery: UpdateRecovery::Default,
             })
             .is_none()
         );
@@ -1407,7 +1582,7 @@ mod tests {
         let err_dl = status_bar_pill_summary(&AppUpdateState::Error {
             message: "checksum mismatch".to_owned(),
             release: Some(rel),
-            used_mirror: false,
+            recovery: UpdateRecovery::Default,
         })
         .unwrap();
         assert_eq!(err_dl.tone, UpdateTone::Error);

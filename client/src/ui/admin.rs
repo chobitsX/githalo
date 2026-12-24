@@ -3307,6 +3307,8 @@ impl DesktopView {
             SettingsSection::CodeAndDiff => self.ensure_monospace_fonts_cached(cx),
             _ => {}
         }
+        self.advanced_downloads_open = false;
+        self.mirror_probe = None;
         self.editing_mirror = self.update_download_source == UpdateDownloadSource::Custom;
         self.update_mirror_input.update(cx, |input, cx| {
             input.restore_text(self.update_mirror_url.clone(), cx)
@@ -4749,6 +4751,10 @@ impl DesktopView {
         let active_section = self.settings_section;
         let proxy_applying =
             active_section == SettingsSection::NetworkProxy && self.proxy_settings_applying;
+        let mirror_pending = active_section == SettingsSection::Updates
+            && self.editing_mirror
+            && (self.update_download_source != UpdateDownloadSource::Custom
+                || self.update_mirror_input.read(cx).text() != self.update_mirror_url);
         let nav_items = [
             (
                 SettingsSection::Appearance,
@@ -5050,7 +5056,7 @@ impl DesktopView {
                             .items_center()
                             .gap(px(7.))
                             .child(div().size(px(6.)).rounded(px(999.)).bg(rgb(
-                                if proxy_applying {
+                                if proxy_applying || mirror_pending {
                                     theme().warning
                                 } else {
                                     theme().brand
@@ -5062,17 +5068,27 @@ impl DesktopView {
                                     .text_color(rgb(theme().subtle))
                                     .child(if proxy_applying {
                                         tr!(SETTINGS_APPLYING_PROXY_SETTINGS_ACTION)
+                                    } else if mirror_pending {
+                                        tr!(SETTINGS_MIRROR_PENDING)
                                     } else {
                                         tr!(SETTINGS_CHANGES_SAVE_AUTOMATICALLY)
                                     }),
                             ),
                     )
                     .child(
-                        text_button("close-settings-dialog", tr!(COMMON_DONE), true)
-                            .min_w(px(72.))
-                            .on_click(
-                                cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                            ),
+                        text_button(
+                            "close-settings-dialog",
+                            if mirror_pending {
+                                tr!(COMMON_CLOSE)
+                            } else {
+                                tr!(COMMON_DONE)
+                            },
+                            !mirror_pending,
+                        )
+                        .min_w(px(72.))
+                        .on_click(
+                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
+                        ),
                     ),
             );
 
@@ -6680,256 +6696,305 @@ impl DesktopView {
         .detach();
     }
 
-    fn settings_updates_pane(&self, cx: &mut Context<Self>) -> Div {
-        let input = self.update_mirror_input.read(cx).text();
-        let validated = self
-            .editing_mirror
-            .then(|| validate_update_mirror_url(input));
+    pub(super) fn open_mirror_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_section = SettingsSection::Updates;
+        self.open_settings_dialog(window, cx);
+        self.advanced_downloads_open = true;
+        self.editing_mirror = true;
+        self.update_mirror_input.focus_handle(cx).focus(window, cx);
+    }
+
+    fn toggle_mirror_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_mirror = !self.editing_mirror;
+        self.mirror_probe = None;
+        if self.editing_mirror {
+            self.update_mirror_input.focus_handle(cx).focus(window, cx);
+        } else {
+            self.overlay_focus.focus(window, cx);
+            self.update_mirror_input.update(cx, |input, cx| {
+                input.restore_text(self.update_mirror_url.clone(), cx)
+            });
+            if self.update_download_source == UpdateDownloadSource::Custom {
+                self.update_download_source = UpdateDownloadSource::GitHub;
+                self.save_preferences();
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_download_mirror(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Ok(url) = validate_update_mirror_url(self.update_mirror_input.read(cx).text()) else {
+            return;
+        };
+        self.mirror_probe = None;
+        self.update_mirror_url = url;
+        self.update_download_source = UpdateDownloadSource::Custom;
+        self.update_mirror_input.update(cx, |input, cx| {
+            input.restore_text(self.update_mirror_url.clone(), cx)
+        });
+        self.save_preferences();
+
+        // Opening the editor leaves the original transfer running. If it has
+        // recovered in the meantime, never interrupt it or redownload the file.
+        if retry && let Some(release) = self.app_update.mirror_retry().cloned() {
+            self.cancel_update_download(cx);
+            self.start_update_download(release, false, cx);
+            self.open_confirmation(Dialog::AppUpdate, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn advanced_download_settings(&self, cx: &mut Context<Self>) -> Div {
+        let expanded = self.advanced_downloads_open;
         let active = self.update_download_source == UpdateDownloadSource::Custom;
-        let changed =
-            matches!(&validated, Some(Ok(url)) if !active || *url != self.update_mirror_url);
+        settings_card()
+            .child(
+                div()
+                    .id("settings-advanced-downloads")
+                    .role(Role::Button)
+                    .aria_label(tr!(SETTINGS_ADVANCED_DOWNLOADS))
+                    .aria_expanded(expanded)
+                    .tab_index(0)
+                    .px(px(14.))
+                    .py(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr!(SETTINGS_ADVANCED_DOWNLOADS)),
+                    )
+                    .when(active && !expanded, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().brand))
+                                .child(tr!(SETTINGS_UPDATE_SOURCE_CUSTOM)),
+                        )
+                    })
+                    .child(icon(
+                        if expanded {
+                            Icon::ChevronDown
+                        } else {
+                            Icon::ChevronRight
+                        },
+                        theme().muted,
+                    ))
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.advanced_downloads_open = !view.advanced_downloads_open;
+                        if !view.advanced_downloads_open {
+                            view.mirror_probe = None;
+                            if view.update_mirror_input.focus_handle(cx).is_focused(window) {
+                                view.overlay_focus.focus(window, cx);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(expanded, |card| {
+                card.child(settings_toggle_row(
+                    "settings-toggle-mirror",
+                    tr!(SETTINGS_USE_CUSTOM_MIRROR),
+                    tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE_DESC),
+                    None,
+                    self.editing_mirror,
+                    true,
+                    cx.listener(|view, _, window, cx| view.toggle_mirror_editor(window, cx)),
+                ))
+                .when(self.editing_mirror, |card| {
+                    card.child(self.mirror_editor(cx))
+                })
+            })
+    }
+
+    fn mirror_editor(&self, cx: &mut Context<Self>) -> Div {
+        let input = self.update_mirror_input.read(cx).text();
+        let validated = validate_update_mirror_url(input);
+        let active = self.update_download_source == UpdateDownloadSource::Custom;
+        let retry = self.app_update.mirror_retry().is_some();
+        let can_apply = validated.is_ok() && (retry || !active || input != self.update_mirror_url);
         let checking = self
             .mirror_probe
             .as_ref()
             .is_some_and(|p| p.result.is_none());
-        let testable = matches!(validated, Some(Ok(_))) && !checking;
-        let mirror_status = match &validated {
-            Some(Err(e)) if !input.trim().is_empty() => Some((e.clone(), theme().error)),
-            Some(_) => Some((
-                tr!(SETTINGS_UPDATE_MIRROR_URL_HINT).to_owned(),
-                theme().subtle,
-            )),
-            None => None,
+        let testable = validated.is_ok() && !checking;
+        let (message, color) = match self.mirror_probe.as_ref().and_then(|p| p.result.as_ref()) {
+            Some(Ok(())) => (tr!(UPDATER_MIRROR_TEST_OK).to_owned(), theme().success),
+            Some(Err(e)) => (e.clone(), theme().error),
+            None => match validated {
+                Err(e) if !input.trim().is_empty() => (e, theme().error),
+                _ => (
+                    tr!(SETTINGS_UPDATE_MIRROR_URL_HINT).to_owned(),
+                    theme().subtle,
+                ),
+            },
         };
-        let mirror_status = match self.mirror_probe.as_ref().and_then(|p| p.result.as_ref()) {
-            Some(Ok(())) => Some((tr!(UPDATER_MIRROR_TEST_OK).to_owned(), theme().success)),
-            Some(Err(e)) => Some((e.clone(), theme().error)),
-            None => mirror_status,
-        };
-        let download_source_card = settings_card()
-            .child(settings_choice_row(
-                tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE),
-                tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE_DESC),
-                [
-                    (
-                        UpdateDownloadSource::GitHub,
-                        tr!(SETTINGS_UPDATE_SOURCE_GITHUB),
-                    ),
-                    (
-                        UpdateDownloadSource::Custom,
-                        tr!(SETTINGS_UPDATE_SOURCE_CUSTOM),
-                    ),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (source, label))| {
-                    let active = self.editing_mirror == (source == UpdateDownloadSource::Custom);
-                    text_button(("settings-update-source", i), label, active)
-                        .aria_selected(active)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.mirror_probe = None;
-                            view.editing_mirror = source == UpdateDownloadSource::Custom;
-                            if view.editing_mirror {
-                                view.update_mirror_input.focus_handle(cx).focus(window, cx);
-                            } else {
-                                view.update_download_source = UpdateDownloadSource::GitHub;
-                                view.update_mirror_input.update(cx, |input, cx| {
-                                    input.restore_text(view.update_mirror_url.clone(), cx)
-                                });
-                                view.save_preferences();
-                            }
-                            cx.notify();
-                        }))
-                }),
-            ))
-            .when(self.editing_mirror, |card| {
-                card.child(
-                    div()
-                        .border_t_1()
-                        .border_color(rgb(theme().border))
-                        .px(px(14.))
-                        .py(px(11.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme().text))
-                                .child(tr!(SETTINGS_UPDATE_MIRROR_URL)),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .child(self.update_mirror_input.clone()),
-                                )
-                                .child(
-                                    command_button(
-                                        "probe-update-mirror",
-                                        if checking {
-                                            tr!(SETTINGS_TESTING_ACTION)
-                                        } else {
-                                            tr!(SETTINGS_TEST_MIRROR)
-                                        },
-                                        false,
-                                        testable,
-                                    )
-                                    .when(testable, |b| {
-                                        b.on_click(
-                                            cx.listener(|v, _, _, cx| v.test_update_mirror(cx)),
-                                        )
-                                    }),
-                                )
-                                .child(
-                                    command_button(
-                                        "apply-update-mirror",
-                                        tr!(SETTINGS_USE_MIRROR),
-                                        true,
-                                        changed,
-                                    )
-                                    .when(changed, |button| {
-                                        button.on_click(cx.listener(|view, _, _, cx| {
-                                            if let Ok(url) = validate_update_mirror_url(
-                                                view.update_mirror_input.read(cx).text(),
-                                            ) {
-                                                view.update_mirror_url = url;
-                                                view.update_download_source =
-                                                    UpdateDownloadSource::Custom;
-                                                view.update_mirror_input.update(cx, |input, cx| {
-                                                    input.restore_text(
-                                                        view.update_mirror_url.clone(),
-                                                        cx,
-                                                    )
-                                                });
-                                                view.save_preferences();
-                                                cx.notify();
-                                            }
-                                        }))
-                                    }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(theme().muted))
-                                .child(
-                                    elide(if active {
-                                        tr_format!(
-                                            SettingsActiveMirror,
-                                            url = self.update_mirror_url.clone()
-                                        )
-                                    } else {
-                                        tr!(SETTINGS_ACTIVE_GITHUB).to_owned()
-                                    })
-                                    .text_ellipsis_middle(),
-                                ),
-                        )
-                        .when_some(mirror_status, |col, (message, color)| {
-                            col.child(
-                                div()
-                                    .text_size(px(11.))
-                                    .line_height(px(15.5))
-                                    .text_color(rgb(color))
-                                    .child(message),
-                            )
-                        }),
-                )
-            });
-
         div()
+            .border_t_1()
+            .border_color(rgb(theme().border))
+            .px(px(14.))
+            .py(px(11.))
             .flex()
             .flex_col()
-            .gap(px(18.))
+            .gap(px(7.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(tr!(SETTINGS_UPDATE_MIRROR_URL)),
+            )
             .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .flex_wrap()
+                    .items_center()
                     .gap(px(8.))
-                    .child(settings_section_label(tr!(SETTINGS_SOFTWARE_UPDATE)))
                     .child(
-                        settings_card()
+                        div()
+                            .flex_grow(1.)
+                            .min_w(px(168.))
+                            .flex_basis(px(168.))
+                            .child(self.update_mirror_input.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
                             .child(
-                                settings_toggle_row(
-                                    "settings-toggle-auto-updates",
-                                    tr!(SETTINGS_AUTOMATICALLY_CHECK_UPDATES),
-                                    tr!(SETTINGS_SILENTLY_CHECK_UPDATES_LAUNCH_EVERY_HOUR_SHOW),
-                                    None,
-                                    self.auto_check_updates,
+                                command_button(
+                                    "probe-update-mirror",
+                                    if checking {
+                                        tr!(SETTINGS_TESTING_ACTION)
+                                    } else {
+                                        tr!(SETTINGS_TEST_MIRROR)
+                                    },
                                     false,
-                                    cx.listener(|view, _, _, cx| {
-                                        view.auto_check_updates = !view.auto_check_updates;
-                                        view.save_preferences();
-                                        view.restart_auto_update_loop(view.auto_check_updates, cx);
-                                        cx.notify();
-                                    }),
+                                    testable,
                                 )
-                                .rounded_t(px(7.)),
+                                .when(testable, |b| {
+                                    b.on_click(cx.listener(|v, _, _, cx| v.test_update_mirror(cx)))
+                                }),
                             )
                             .child(
-                                div()
-                                    .border_t_1()
-                                    .border_color(rgb(theme().border))
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(theme().text))
-                                                    .child(format!(
-                                                        "{} v{}",
-                                                        tr!(SETTINGS_CURRENT_VERSION),
-                                                        env!("CARGO_PKG_VERSION")
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(theme().subtle))
-                                                    .child(tr!(
-                                                        SETTINGS_DOWNLOAD_VERIFY_RESTART_UPDATE_APP
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        text_button(
-                                            "settings-check-updates-now",
-                                            tr!(SETTINGS_CHECK_NOW_ACTION),
-                                            false,
-                                        )
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.open_update_dialog(window, cx);
-                                            }),
-                                        ),
-                                    ),
+                                command_button(
+                                    "apply-update-mirror",
+                                    if retry {
+                                        tr!(SETTINGS_USE_MIRROR_RETRY)
+                                    } else {
+                                        tr!(SETTINGS_USE_MIRROR)
+                                    },
+                                    true,
+                                    can_apply,
+                                )
+                                .when(can_apply, |b| {
+                                    b.on_click(cx.listener(move |v, _, window, cx| {
+                                        v.apply_download_mirror(retry, window, cx);
+                                    }))
+                                }),
                             ),
                     ),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(settings_section_label(tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE)))
-                    .child(download_source_card),
+                    .text_size(px(11.))
+                    .line_height(px(15.5))
+                    .text_color(rgb(color))
+                    .child(message),
             )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(theme().muted))
+                    .child(
+                        elide(if active {
+                            tr_format!(SettingsActiveMirror, url = self.update_mirror_url.clone())
+                        } else {
+                            tr!(SETTINGS_ACTIVE_GITHUB).to_owned()
+                        })
+                        .text_ellipsis_middle(),
+                    ),
+            )
+    }
+
+    fn settings_updates_pane(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                settings_card()
+                    .child(
+                        settings_toggle_row(
+                            "settings-toggle-auto-updates",
+                            tr!(SETTINGS_AUTOMATICALLY_CHECK_UPDATES),
+                            tr!(SETTINGS_SILENTLY_CHECK_UPDATES_LAUNCH_EVERY_HOUR_SHOW),
+                            None,
+                            self.auto_check_updates,
+                            false,
+                            cx.listener(|view, _, _, cx| {
+                                view.auto_check_updates = !view.auto_check_updates;
+                                view.save_preferences();
+                                view.restart_auto_update_loop(view.auto_check_updates, cx);
+                                cx.notify();
+                            }),
+                        )
+                        .rounded_t(px(7.)),
+                    )
+                    .child(
+                        div()
+                            .border_t_1()
+                            .border_color(rgb(theme().border))
+                            .px(px(14.))
+                            .py(px(11.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme().text))
+                                            .child(format!(
+                                                "{} v{}",
+                                                tr!(SETTINGS_CURRENT_VERSION),
+                                                env!("CARGO_PKG_VERSION")
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme().subtle))
+                                            .child(tr!(
+                                                SETTINGS_DOWNLOAD_VERIFY_RESTART_UPDATE_APP
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                text_button(
+                                    "settings-check-updates-now",
+                                    tr!(SETTINGS_CHECK_NOW_ACTION),
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, window, cx| {
+                                        view.mirror_probe = None;
+                                        view.open_update_dialog(window, cx);
+                                    },
+                                )),
+                            ),
+                    ),
+            )
+            .child(self.advanced_download_settings(cx))
     }
 
     fn settings_workspace_pane(&self, cx: &mut Context<Self>) -> Div {

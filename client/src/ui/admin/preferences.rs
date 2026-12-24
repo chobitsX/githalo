@@ -196,10 +196,6 @@ impl SettingsSection {
             Self::Updates => &[
                 tr!(SETTINGS_CURRENT_VERSION),
                 tr!(SETTINGS_AUTOMATICALLY_CHECK_UPDATES),
-                tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE),
-                tr!(SETTINGS_UPDATE_MIRROR_URL),
-                tr!(SETTINGS_UPDATE_SOURCE_GITHUB),
-                tr!(SETTINGS_UPDATE_SOURCE_CUSTOM),
             ],
             Self::Shortcuts => &[
                 tr!(SETTINGS_KEYBOARD_SHORTCUTS),
@@ -207,6 +203,21 @@ impl SettingsSection {
             ],
         };
         fields.iter().any(|v| v.to_lowercase().contains(query))
+            || (self == Self::Updates && Self::matches_download_settings(query))
+    }
+
+    fn matches_download_settings(query: &str) -> bool {
+        !query.is_empty()
+            && [
+                tr!(SETTINGS_ADVANCED_DOWNLOADS),
+                tr!(SETTINGS_USE_CUSTOM_MIRROR),
+                tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE),
+                tr!(SETTINGS_UPDATE_MIRROR_URL),
+                tr!(SETTINGS_UPDATE_SOURCE_GITHUB),
+                tr!(SETTINGS_UPDATE_SOURCE_CUSTOM),
+            ]
+            .iter()
+            .any(|v| v.to_lowercase().contains(query))
     }
 }
 
@@ -217,6 +228,16 @@ impl DesktopView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if section == SettingsSection::Updates
+            && SettingsSection::matches_download_settings(
+                &self.settings_filter.read(cx).text().trim().to_lowercase(),
+            )
+        {
+            self.advanced_downloads_open = true;
+        }
+        if section != SettingsSection::Updates {
+            self.mirror_probe = None;
+        }
         self.settings_section = section;
         self.settings_filter.update(cx, |s, cx| s.clear(w, cx));
         if section == SettingsSection::CodeAndDiff {
@@ -601,5 +622,14 @@ mod tests {
         assert!(SettingsSection::CodeAndDiff.matches(label, &key));
         assert!(!SettingsSection::Appearance.matches(tr!(SETTINGS_APPEARANCE_LANGUAGE), &key));
         assert!(SettingsSection::Appearance.matches(tr!(SETTINGS_APPEARANCE_LANGUAGE), ""));
+        for field in [
+            tr!(SETTINGS_ADVANCED_DOWNLOADS),
+            tr!(SETTINGS_UPDATE_MIRROR_URL),
+        ] {
+            let query = field.to_lowercase();
+            assert!(SettingsSection::Updates.matches(tr!(SETTINGS_SOFTWARE_UPDATES), &query));
+            assert!(SettingsSection::matches_download_settings(&query));
+        }
+        assert!(!SettingsSection::matches_download_settings(""));
     }
 }
