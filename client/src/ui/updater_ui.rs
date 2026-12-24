@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use githalo::i18n::UpdateDownloadSource;
 use githalo::updater::{
     AUTO_CHECK_INTERVAL_SECS, CheckUpdateOutcome, DownloadProgress, DownloadStage, InstallAction,
     PreparedUpdate, RELEASES_PAGE_URL, ReleaseInfo, apply_prepared_update_and_relaunch,
@@ -47,6 +48,7 @@ pub(super) enum AppUpdateState {
     Error {
         message: String,
         release: Option<ReleaseInfo>,
+        used_mirror: bool,
     },
 }
 
@@ -185,6 +187,7 @@ impl DesktopView {
                             AppUpdateState::Error {
                                 message,
                                 release: None,
+                                used_mirror: false,
                             }
                         } else {
                             // 后台静默检查遇断网/离线时不打扰用户
@@ -199,7 +202,12 @@ impl DesktopView {
     }
 
     /// 开始后台下载并校验新版本安装包。
-    pub(super) fn start_update_download(&mut self, release: ReleaseInfo, cx: &mut Context<Self>) {
+    pub(super) fn start_update_download(
+        &mut self,
+        release: ReleaseInfo,
+        force_redownload: bool,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(self.app_update, AppUpdateState::Downloading { .. }) {
             return;
         }
@@ -219,6 +227,9 @@ impl DesktopView {
             Done(Box<Result<PreparedUpdate, String>>),
         }
 
+        let mirror_base = (self.update_download_source == UpdateDownloadSource::Custom)
+            .then(|| self.update_mirror_url.trim().to_owned());
+        let used_mirror = mirror_base.is_some();
         let (tx, rx) = async_channel::unbounded();
         let release_for_thread = release.clone();
         let cancel_for_thread = cancel.clone();
@@ -227,6 +238,8 @@ impl DesktopView {
             .spawn(move || {
                 let result = download_and_prepare_update(
                     &release_for_thread,
+                    mirror_base.as_deref(),
+                    force_redownload,
                     &cancel_for_thread,
                     |progress| {
                         let _ = tx.try_send(DownloadMsg::Progress(progress));
@@ -271,6 +284,7 @@ impl DesktopView {
                                         view.app_update = AppUpdateState::Error {
                                             message: err,
                                             release: Some(release.clone()),
+                                            used_mirror,
                                         };
                                     }
                                 }
@@ -344,6 +358,7 @@ impl DesktopView {
                         view.app_update = AppUpdateState::Error {
                             message,
                             release: Some(release),
+                            used_mirror: false,
                         };
                     }
                 }
@@ -642,6 +657,7 @@ impl DesktopView {
                                                 cx.listener(move |view, _, _, cx| {
                                                     view.start_update_download(
                                                         release_clone.clone(),
+                                                        false,
                                                         cx,
                                                     );
                                                 }),
@@ -823,8 +839,13 @@ impl DesktopView {
                             ),
                     )
             }
-            AppUpdateState::Error { message, release } => {
+            AppUpdateState::Error {
+                message,
+                release,
+                used_mirror,
+            } => {
                 let retry_release = release.clone();
+                let switch_release = used_mirror.then(|| release.clone()).flatten();
                 let open_url = release
                     .as_ref()
                     .map(|r| r.html_url.clone())
@@ -851,17 +872,46 @@ impl DesktopView {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
-                                text_button(
-                                    "update-open-releases-fallback",
-                                    tr!(UPDATE_DOWNLOAD_MANUALLY),
-                                    false,
-                                )
-                                .on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        cx.open_url(&open_url);
-                                    },
-                                )),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        text_button(
+                                            "update-open-releases-fallback",
+                                            tr!(UPDATE_DOWNLOAD_MANUALLY),
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |_, _, _, cx| {
+                                                cx.open_url(&open_url);
+                                            }),
+                                        ),
+                                    )
+                                    .when_some(switch_release, |row, rel| {
+                                        row.child(
+                                            text_button(
+                                                "update-switch-official-source",
+                                                tr!(UPDATE_SWITCH_TO_OFFICIAL_SOURCE_AND_RETRY),
+                                                false,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |view, _, _, cx| {
+                                                    view.update_download_source =
+                                                        UpdateDownloadSource::GitHub;
+                                                    view.save_preferences();
+                                                    view.start_update_download(
+                                                        rel.clone(),
+                                                        true,
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                    }),
                             )
                             .child(
                                 div()
@@ -878,7 +928,7 @@ impl DesktopView {
                                         text_button("update-retry", tr!(COMMON_RETRY), true)
                                             .on_click(cx.listener(move |view, _, _, cx| {
                                                 if let Some(rel) = retry_release.clone() {
-                                                    view.start_update_download(rel, cx);
+                                                    view.start_update_download(rel, false, cx);
                                                 } else {
                                                     view.start_update_check(true, cx);
                                                 }
@@ -1169,6 +1219,7 @@ mod tests {
         assert!(can_auto_check_in_state(&AppUpdateState::Error {
             message: "offline".to_owned(),
             release: None,
+            used_mirror: false,
         }));
 
         assert!(!can_auto_check_in_state(&AppUpdateState::Checking {
@@ -1199,6 +1250,7 @@ mod tests {
         assert!(!can_auto_check_in_state(&AppUpdateState::Error {
             message: "checksum mismatch".to_owned(),
             release: Some(rel),
+            used_mirror: false,
         }));
     }
 
@@ -1217,6 +1269,7 @@ mod tests {
             status_bar_pill_summary(&AppUpdateState::Error {
                 message: "offline".to_owned(),
                 release: None,
+                used_mirror: false,
             })
             .is_none()
         );
@@ -1279,6 +1332,7 @@ mod tests {
         let err_dl = status_bar_pill_summary(&AppUpdateState::Error {
             message: "checksum mismatch".to_owned(),
             release: Some(rel),
+            used_mirror: false,
         })
         .unwrap();
         assert_eq!(err_dl.tone, UpdateTone::Error);

@@ -76,7 +76,7 @@ use githalo::code_style::{
 use githalo::i18n::{
     self, AppPreferences, AutoFetchInterval, AutoFetchScope, BranchClickMode,
     CommitDetailsPosition, CommitTimeFormat, DiffLayout, LanguagePreference, MarkdownViewMode,
-    normalize_commit_details_bottom_height, normalize_ui_scale,
+    UpdateDownloadSource, normalize_commit_details_bottom_height, normalize_ui_scale,
 };
 use githalo::project_files;
 use githalo::theme::{self as app_theme, ThemeMode, ThemePreference};
@@ -580,6 +580,9 @@ pub struct DesktopView {
     pub(super) pending_open_new_branch: bool,
     pub(super) pending_open_stash_save: bool,
     pub(super) auto_check_updates: bool,
+    pub(super) update_download_source: UpdateDownloadSource,
+    pub(super) update_mirror_url: String,
+    update_mirror_input: Entity<TextField>,
     pub(super) auto_fetch_interval: AutoFetchInterval,
     pub(super) auto_fetch_scope: AutoFetchScope,
     auto_fetch_background: bool,
@@ -904,6 +907,23 @@ impl DesktopView {
             cx.subscribe(input, |_, _, _: &text_field::Changed, cx| cx.notify())
                 .detach();
         }
+        let update_mirror_input = cx.new(|cx| {
+            TextField::new(
+                msg::SETTINGS_UPDATE_MIRROR_URL_PLACEHOLDER,
+                prefs.update_mirror_url.clone(),
+                false,
+                cx,
+            )
+        });
+        cx.subscribe(
+            &update_mirror_input,
+            |view, field, _: &text_field::Changed, cx| {
+                view.update_mirror_url = field.read(cx).text().trim().to_owned();
+                view.save_preferences();
+                cx.notify();
+            },
+        )
+        .detach();
         let mut view = Self {
             #[cfg(target_os = "linux")]
             linux_window: linux_window::WindowFrame::default(),
@@ -1047,6 +1067,9 @@ impl DesktopView {
             pending_open_new_branch: false,
             pending_open_stash_save: false,
             auto_check_updates: prefs.auto_check_updates,
+            update_download_source: prefs.update_download_source,
+            update_mirror_url: prefs.update_mirror_url.clone(),
+            update_mirror_input,
             auto_fetch_interval: prefs.auto_fetch_interval,
             auto_fetch_scope: prefs.auto_fetch_scope,
             auto_fetch_background: prefs.auto_fetch_background,
@@ -1220,6 +1243,8 @@ impl DesktopView {
             markdown_view_mode: self.markdown_view_mode,
             markdown_show_toc: self.markdown_show_toc,
             auto_check_updates: self.auto_check_updates,
+            update_download_source: self.update_download_source,
+            update_mirror_url: self.update_mirror_url.clone(),
             auto_fetch_interval: self.auto_fetch_interval,
             auto_fetch_scope: self.auto_fetch_scope,
             auto_fetch_background: self.auto_fetch_background,

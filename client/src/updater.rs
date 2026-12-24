@@ -22,6 +22,9 @@ pub const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/chobitsX/githalo/releases/latest";
 /// GitHub Releases 页面（用于兜底或查看详情）。
 pub const RELEASES_PAGE_URL: &str = "https://github.com/chobitsX/githalo/releases";
+/// 官方 Release 安装包下载地址前缀；自定义镜像按 `<镜像前缀><官方地址>` 拼接。
+const GITHUB_RELEASE_DOWNLOAD_PREFIX: &str =
+    "https://github.com/chobitsX/githalo/releases/download/";
 /// 自动检查更新的默认冷却间隔（1 小时）。
 pub const AUTO_CHECK_INTERVAL_SECS: u64 = 60 * 60;
 /// 本项目 Apple Developer ID 团队标识，用于核验已签名更新包的来源一致性。
@@ -314,14 +317,113 @@ fn validate_single_path_segment(name: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 校验并规范化自定义更新镜像地址：仅接受 HTTPS 前缀，拒绝查询串、片段、内嵌凭据与空白字符。
+pub fn validate_update_mirror_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(tr!(UPDATER_MIRROR_URL_EMPTY).to_owned());
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || trimmed.contains('\\')
+    {
+        return Err(tr!(UPDATER_MIRROR_URL_INVALID).to_owned());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err(tr!(UPDATER_MIRROR_URL_MUST_USE_HTTPS).to_owned());
+    };
+    if !scheme.eq_ignore_ascii_case("https") {
+        return Err(tr!(UPDATER_MIRROR_URL_MUST_USE_HTTPS).to_owned());
+    }
+    if rest.contains(['?', '#']) {
+        return Err(tr!(UPDATER_MIRROR_URL_INVALID).to_owned());
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    if !is_valid_mirror_authority(authority) {
+        return Err(tr!(UPDATER_MIRROR_URL_INVALID).to_owned());
+    }
+    let rest = rest.trim_end_matches('/');
+    Ok(format!("https://{rest}/"))
+}
+
+fn is_valid_mirror_authority(authority: &str) -> bool {
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let Some((ipv6, suffix)) = after_bracket.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() {
+            return false;
+        }
+        match suffix {
+            "" => (ipv6, None),
+            _ => match suffix.strip_prefix(':') {
+                Some(port) => (ipv6, Some(port)),
+                None => return false,
+            },
+        }
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => {
+                if host.contains(':') {
+                    return false;
+                }
+                (host, Some(port))
+            }
+            None => (authority, None),
+        }
+    };
+    if host.is_empty()
+        || host.bytes().any(|b| {
+            b.is_ascii_control()
+                || b.is_ascii_whitespace()
+                || matches!(b, b'@' | b'[' | b']' | b'/' | b'\\' | b'?' | b'#')
+        })
+    {
+        return false;
+    }
+    if let Some(port) = port
+        && port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+    {
+        return false;
+    }
+    true
+}
+
+/// 将官方 Release 安装包地址转换为镜像地址：`<镜像前缀><官方地址>`。
+/// 仅接受本项目 GitHub Release 的安装包直链；其他地址直接报错，避免把任意 URL 交给镜像。
+pub fn resolve_mirror_asset_url(asset_url: &str, mirror_base: &str) -> Result<String, String> {
+    let mirror = validate_update_mirror_url(mirror_base)?;
+    let official = asset_url.trim();
+    if official
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || !official.starts_with(GITHUB_RELEASE_DOWNLOAD_PREFIX)
+        || official.len() == GITHUB_RELEASE_DOWNLOAD_PREFIX.len()
+    {
+        return Err(tr!(UPDATER_MIRROR_UNSUPPORTED_DOWNLOAD_URL).to_owned());
+    }
+    Ok(format!("{mirror}{official}"))
+}
+
 /// 后台下载新版本安装包并完成校验与准备。
 pub fn download_and_prepare_update(
     release: &ReleaseInfo,
+    mirror_base: Option<&str>,
+    force_redownload: bool,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(DownloadProgress),
 ) -> Result<PreparedUpdate, String> {
     let Some(asset_url) = release.asset_url.as_deref() else {
         return Err(tr!(UPDATER_NO_PACKAGE_AVAILABLE_PLATFORM_CHOOSE_MANUAL_DOWNLOAD).into());
+    };
+    // 镜像地址在创建缓存目录前校验，无效配置直接给出明确错误。
+    let mirror_download_url = match mirror_base {
+        Some(base) => Some(resolve_mirror_asset_url(asset_url, base)?),
+        None => None,
     };
     let asset_name = release
         .asset_name
@@ -352,8 +454,9 @@ pub fn download_and_prepare_update(
         None
     };
 
-    // 若缓存中已存在完整且通过 SHA-256 校验的安装包，直接复用跳过重复下载。
-    let already_cached = package_path.is_file()
+    // 切回官方源重试时跳过缓存，避免重新使用镜像下载失败的安装包。
+    let already_cached = !force_redownload
+        && package_path.is_file()
         && match expected_sha256.as_deref() {
             Some(expected) => compute_file_sha256(&package_path)
                 .ok()
@@ -370,13 +473,23 @@ pub fn download_and_prepare_update(
             percent: Some(0),
             stage: DownloadStage::Downloading,
         });
-        download_file_with_progress(
-            asset_url,
+        let download_url = mirror_download_url.as_deref().unwrap_or(asset_url);
+        if let Err(err) = download_file_with_progress(
+            download_url,
             &partial_path,
             release.asset_size,
             cancel,
             &mut on_progress,
-        )?;
+        ) {
+            if cancel.load(AtomicOrdering::Relaxed) {
+                let _ = fs::remove_file(&partial_path);
+                return Err(err);
+            }
+            return Err(match mirror_download_url {
+                Some(_) => tr_format!(UpdaterMirrorDownloadFailed, value = err),
+                None => err,
+            });
+        }
         if cancel.load(AtomicOrdering::Relaxed) {
             let _ = fs::remove_file(&partial_path);
             return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
@@ -2411,6 +2524,75 @@ mod tests {
                 UpdaterProxyAttempt::SystemDefault,
             ]
         );
+    }
+
+    #[test]
+    fn update_mirror_url_validation_accepts_https_and_normalizes_trailing_slash() {
+        assert_eq!(
+            validate_update_mirror_url("https://gh-proxy.com/").unwrap(),
+            "https://gh-proxy.com/"
+        );
+        assert_eq!(
+            validate_update_mirror_url("  https://gh-proxy.com  ").unwrap(),
+            "https://gh-proxy.com/"
+        );
+        assert_eq!(
+            validate_update_mirror_url("https://mirror.example.com/github").unwrap(),
+            "https://mirror.example.com/github/"
+        );
+        assert_eq!(
+            validate_update_mirror_url("https://mirror.example.com:8443/gh/").unwrap(),
+            "https://mirror.example.com:8443/gh/"
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            "http://gh-proxy.com/",
+            "ftp://mirror.example.com/",
+            "gh-proxy.com",
+            "https://",
+            "https:///path/",
+            "https://user:pass@mirror.example.com/",
+            "https://mirror.example.com/?token=1",
+            "https://mirror.example.com/#fragment",
+            "https://mirror example.com/",
+            "https://mirror\nexample.com/",
+            "https://mirror.example.com\\evil/",
+            "https://mirror.example.com:0/",
+            "https://mirror.example.com:abc/",
+            "https://[::1/",
+        ] {
+            assert!(
+                validate_update_mirror_url(invalid).is_err(),
+                "should reject {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mirror_asset_url_prefixes_only_github_release_download_urls() {
+        let asset = "https://github.com/chobitsX/githalo/releases/download/v0.10.10/GitHalo-0.10.10-macos-arm64.dmg";
+        assert_eq!(
+            resolve_mirror_asset_url(asset, "https://gh-proxy.com/").unwrap(),
+            format!("https://gh-proxy.com/{asset}")
+        );
+        assert_eq!(
+            resolve_mirror_asset_url(asset, "https://mirror.example.com/gh").unwrap(),
+            format!("https://mirror.example.com/gh/{asset}")
+        );
+        assert!(resolve_mirror_asset_url(asset, "http://gh-proxy.com/").is_err());
+        assert!(resolve_mirror_asset_url(asset, "").is_err());
+        for unsupported in [
+            "https://example.test/GitHalo.dmg",
+            "https://github.com/chobitsX/githalo/releases/download/",
+            "https://github.com/chobitsX/githalo/releases/download/v1/file with space.dmg",
+        ] {
+            assert!(
+                resolve_mirror_asset_url(unsupported, "https://gh-proxy.com/").is_err(),
+                "should reject {unsupported:?}"
+            );
+        }
     }
 
     #[test]

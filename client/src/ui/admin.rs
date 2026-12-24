@@ -24,7 +24,7 @@ use githalo::git_env::{
 use githalo::history::ChangedFile;
 use githalo::i18n::{
     AUTO_FETCH_INTERVALS, AutoFetchInterval, AutoFetchScope, CommitDetailsPosition,
-    CommitTimeFormat, DiffLayout, LanguagePreference,
+    CommitTimeFormat, DiffLayout, LanguagePreference, UpdateDownloadSource,
 };
 use githalo::proxy::{
     EffectiveProxy, EffectiveProxyPolicy, EffectiveProxySource, GlobalProxyMode, ProxyProbeResult,
@@ -36,6 +36,7 @@ use githalo::proxy::{
 };
 use githalo::syntax::{self, SyntaxSpan};
 use githalo::theme::{self as app_theme, ThemePreference};
+use githalo::updater::validate_update_mirror_url;
 use githalo::workspace::{Action, FileInspectData, GroupId, RepoOpAction, WorktreeId};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -6640,81 +6641,170 @@ impl DesktopView {
     }
 
     fn settings_updates_pane(&self, cx: &mut Context<Self>) -> Div {
-        div().flex().flex_col().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(settings_section_label(tr!(SETTINGS_SOFTWARE_UPDATE)))
-                .child(
-                    settings_card()
-                        .child(
-                            settings_toggle_row(
-                                "settings-toggle-auto-updates",
-                                tr!(SETTINGS_AUTOMATICALLY_CHECK_UPDATES),
-                                tr!(SETTINGS_SILENTLY_CHECK_UPDATES_LAUNCH_EVERY_HOUR_SHOW),
-                                None,
-                                self.auto_check_updates,
-                                false,
-                                cx.listener(|view, _, _, cx| {
-                                    view.auto_check_updates = !view.auto_check_updates;
-                                    view.save_preferences();
-                                    view.restart_auto_update_loop(view.auto_check_updates, cx);
-                                    cx.notify();
-                                }),
+        let mirror_validation = (self.update_download_source == UpdateDownloadSource::Custom)
+            .then(|| validate_update_mirror_url(&self.update_mirror_url));
+        let mirror_status = match &mirror_validation {
+            Some(Ok(_)) => Some((
+                tr!(SETTINGS_UPDATE_MIRROR_URL_HINT).to_owned(),
+                theme().subtle,
+            )),
+            Some(Err(_)) if self.update_mirror_url.trim().is_empty() => Some((
+                tr!(SETTINGS_UPDATE_MIRROR_URL_HINT).to_owned(),
+                theme().subtle,
+            )),
+            Some(Err(err)) => Some((err.clone(), theme().error)),
+            None => None,
+        };
+        let download_source_card = settings_card()
+            .child(settings_choice_row(
+                tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE),
+                tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE_DESC),
+                [
+                    (
+                        UpdateDownloadSource::GitHub,
+                        tr!(SETTINGS_UPDATE_SOURCE_GITHUB),
+                    ),
+                    (
+                        UpdateDownloadSource::Custom,
+                        tr!(SETTINGS_UPDATE_SOURCE_CUSTOM),
+                    ),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (source, label))| {
+                    let active = self.update_download_source == source;
+                    text_button(("settings-update-source", i), label, active)
+                        .aria_selected(active)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.update_download_source = source;
+                            view.save_preferences();
+                            if source == UpdateDownloadSource::Custom {
+                                view.update_mirror_input.focus_handle(cx).focus(window, cx);
+                            }
+                            cx.notify();
+                        }))
+                }),
+            ))
+            .when(
+                self.update_download_source == UpdateDownloadSource::Custom,
+                |card| {
+                    card.child(
+                        div()
+                            .border_t_1()
+                            .border_color(rgb(theme().border))
+                            .px(px(14.))
+                            .py(px(11.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme().text))
+                                    .child(tr!(SETTINGS_UPDATE_MIRROR_URL)),
                             )
-                            .rounded_t(px(7.)),
-                        )
-                        .child(
-                            div()
-                                .border_t_1()
-                                .border_color(rgb(theme().border))
-                                .px(px(14.))
-                                .py(px(11.))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(12.))
-                                .child(
+                            .child(self.update_mirror_input.clone())
+                            .when_some(mirror_status, |col, (message, color)| {
+                                col.child(
                                     div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .text_size(px(12.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(theme().text))
-                                                .child(format!(
-                                                    "{} v{}",
-                                                    tr!(SETTINGS_CURRENT_VERSION),
-                                                    env!("CARGO_PKG_VERSION")
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(rgb(theme().subtle))
-                                                .child(tr!(
-                                                    SETTINGS_DOWNLOAD_VERIFY_RESTART_UPDATE_APP
-                                                )),
-                                        ),
+                                        .text_size(px(11.))
+                                        .line_height(px(15.5))
+                                        .text_color(rgb(color))
+                                        .child(message),
                                 )
-                                .child(
-                                    text_button(
-                                        "settings-check-updates-now",
-                                        tr!(SETTINGS_CHECK_NOW_ACTION),
-                                        false,
+                            }),
+                    )
+                },
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(settings_section_label(tr!(SETTINGS_SOFTWARE_UPDATE)))
+                    .child(
+                        settings_card()
+                            .child(
+                                settings_toggle_row(
+                                    "settings-toggle-auto-updates",
+                                    tr!(SETTINGS_AUTOMATICALLY_CHECK_UPDATES),
+                                    tr!(SETTINGS_SILENTLY_CHECK_UPDATES_LAUNCH_EVERY_HOUR_SHOW),
+                                    None,
+                                    self.auto_check_updates,
+                                    false,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.auto_check_updates = !view.auto_check_updates;
+                                        view.save_preferences();
+                                        view.restart_auto_update_loop(view.auto_check_updates, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .rounded_t(px(7.)),
+                            )
+                            .child(
+                                div()
+                                    .border_t_1()
+                                    .border_color(rgb(theme().border))
+                                    .px(px(14.))
+                                    .py(px(11.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme().text))
+                                                    .child(format!(
+                                                        "{} v{}",
+                                                        tr!(SETTINGS_CURRENT_VERSION),
+                                                        env!("CARGO_PKG_VERSION")
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(theme().subtle))
+                                                    .child(tr!(
+                                                        SETTINGS_DOWNLOAD_VERIFY_RESTART_UPDATE_APP
+                                                    )),
+                                            ),
                                     )
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| {
-                                            view.open_update_dialog(window, cx);
-                                        },
-                                    )),
-                                ),
-                        ),
-                ),
-        )
+                                    .child(
+                                        text_button(
+                                            "settings-check-updates-now",
+                                            tr!(SETTINGS_CHECK_NOW_ACTION),
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.open_update_dialog(window, cx);
+                                            }),
+                                        ),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(settings_section_label(tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE)))
+                    .child(download_source_card),
+            )
     }
 
     fn settings_workspace_pane(&self, cx: &mut Context<Self>) -> Div {

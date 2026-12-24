@@ -481,6 +481,32 @@ impl CommitDetailsPosition {
     }
 }
 
+/// 应用内更新安装包的下载源。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UpdateDownloadSource {
+    /// GitHub 官方 Releases 直链（默认）。
+    #[default]
+    GitHub,
+    /// 用户配置的镜像前缀。
+    Custom,
+}
+
+impl UpdateDownloadSource {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "custom" => Self::Custom,
+            _ => Self::GitHub,
+        }
+    }
+}
+
 /// 提交详情置于底部时的默认高度（像素）。
 pub const DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT: u16 = 300;
 
@@ -564,6 +590,10 @@ pub struct AppPreferences {
     pub markdown_show_toc: bool,
     /// 启动后在后台静默检查 GitHub 新版本（默认开启）。
     pub auto_check_updates: bool,
+    /// 更新安装包下载源（默认 GitHub 官方源）。
+    pub update_download_source: UpdateDownloadSource,
+    /// 自定义更新镜像地址（仅当 `update_download_source` 为 `Custom` 时生效）。
+    pub update_mirror_url: String,
     /// 后台静默自动获取远端更新的间隔（默认每 10 分钟）。
     pub auto_fetch_interval: AutoFetchInterval,
     /// 后台静默自动获取远端更新的范围（默认仅当前选中仓库）。
@@ -677,6 +707,8 @@ impl Default for AppPreferences {
             markdown_view_mode: MarkdownViewMode::Split,
             markdown_show_toc: true,
             auto_check_updates: true,
+            update_download_source: UpdateDownloadSource::GitHub,
+            update_mirror_url: String::new(),
             auto_fetch_interval: AutoFetchInterval::Minutes10,
             auto_fetch_scope: AutoFetchScope::ActiveRepo,
             auto_fetch_background: true,
@@ -877,6 +909,12 @@ impl AppPreferences {
                 }
                 "markdown_show_toc" => prefs.markdown_show_toc = parse_bool(value),
                 "auto_check_updates" => prefs.auto_check_updates = parse_bool(value),
+                "update_download_source" => {
+                    prefs.update_download_source = UpdateDownloadSource::from_key(value);
+                }
+                "update_mirror_url" => {
+                    prefs.update_mirror_url = decode_pref_value(value.trim());
+                }
                 "auto_fetch_interval" => {
                     prefs.auto_fetch_interval = AutoFetchInterval::from_key(value);
                 }
@@ -1099,6 +1137,11 @@ impl AppPreferences {
         ] {
             content.push_str(&format!("{key}={value}\n"));
         }
+        content.push_str(&format!(
+            "update_download_source={}\nupdate_mirror_url={}\n",
+            self.update_download_source.as_key(),
+            encode_pref_value(self.update_mirror_url.trim()),
+        ));
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
@@ -1436,6 +1479,8 @@ mod tests {
             markdown_view_mode: MarkdownViewMode::Preview,
             markdown_show_toc: false,
             auto_check_updates: false,
+            update_download_source: UpdateDownloadSource::Custom,
+            update_mirror_url: "https://gh-proxy.com/".to_owned(),
             auto_fetch_interval: AutoFetchInterval::Minutes20,
             auto_fetch_scope: AutoFetchScope::ActiveAndVisibleTopLevel,
             auto_fetch_background: false,
@@ -1718,6 +1763,8 @@ mod tests {
         assert!(loaded.proxy_apply_to_updates);
         assert!(loaded.repo_proxies.is_empty());
         assert!(loaded.default_clone_dir.is_empty());
+        assert_eq!(loaded.update_download_source, UpdateDownloadSource::GitHub);
+        assert!(loaded.update_mirror_url.is_empty());
         assert_eq!(loaded.code_font_size, DEFAULT_CODE_FONT_SIZE);
         assert_eq!(loaded.code_line_height, CodeLineHeight::Default);
         assert!(loaded.code_font_family.is_empty());
@@ -1752,6 +1799,55 @@ mod tests {
         assert!(!reset.history_display.hash);
         assert!(reset.history_display.author);
         assert_eq!(reset.theme, prefs.theme);
+    }
+
+    #[test]
+    fn update_download_source_preferences_round_trip_and_default_to_github() {
+        assert_eq!(
+            UpdateDownloadSource::default(),
+            UpdateDownloadSource::GitHub
+        );
+        assert_eq!(
+            UpdateDownloadSource::from_key("custom"),
+            UpdateDownloadSource::Custom
+        );
+        assert_eq!(
+            UpdateDownloadSource::from_key(" CUSTOM "),
+            UpdateDownloadSource::Custom
+        );
+        assert_eq!(
+            UpdateDownloadSource::from_key("unknown"),
+            UpdateDownloadSource::GitHub
+        );
+        assert_eq!(UpdateDownloadSource::Custom.as_key(), "custom");
+        assert_eq!(UpdateDownloadSource::GitHub.as_key(), "github");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        fs::write(&path, "auto_check_updates=true\n").unwrap();
+        let legacy = AppPreferences::load(&path);
+        assert_eq!(legacy.update_download_source, UpdateDownloadSource::GitHub);
+        assert!(legacy.update_mirror_url.is_empty());
+
+        let mut prefs = legacy;
+        prefs.update_download_source = UpdateDownloadSource::Custom;
+        prefs.update_mirror_url = "https://mirror.example.com/github/".to_owned();
+        prefs.save(&path).unwrap();
+        let loaded = AppPreferences::load(&path);
+        assert_eq!(loaded.update_download_source, UpdateDownloadSource::Custom);
+        assert_eq!(
+            loaded.update_mirror_url,
+            "https://mirror.example.com/github/"
+        );
+
+        prefs.update_download_source = UpdateDownloadSource::GitHub;
+        prefs.save(&path).unwrap();
+        let loaded = AppPreferences::load(&path);
+        assert_eq!(loaded.update_download_source, UpdateDownloadSource::GitHub);
+        assert_eq!(
+            loaded.update_mirror_url,
+            "https://mirror.example.com/github/"
+        );
     }
 
     #[test]
