@@ -22,7 +22,7 @@ Clone, fetch, pull, and push operations use your local Git installation to commu
 
 Tag comparison uses a separate read-only Git request to the selected remote of the active repository. When the foreground window displays the expanded Tags list or tags in commit details, GitHalo can request tag names and object IDs even if automatic fetch is off. It reuses results for five minutes. Collapse both lists to stop these visibility-based checks. A manual fetch or tag push can also trigger a check.
 
-Online avatars are off by default. Enabling them in History applies to all repositories. For GitHub noreply addresses, GitHub receives the account ID or username. For other addresses, Gravatar receives a SHA-256 hash of the trimmed, lowercased author email. This hash can still identify a known email address. GitHalo caches downloaded pictures locally. Turning the setting off stops new requests and hides downloaded pictures.
+Online avatars are off by default. The History setting applies across repositories. Select **Local only for this repository** to exclude a repository and its linked worktrees. For GitHub noreply addresses, GitHub receives the account ID or username. For other addresses, Gravatar receives a SHA-256 hash of the trimmed, lowercased author email. This hash can still identify a known email address. GitHalo caches downloaded pictures locally. Turning the setting off cancels pending lookups and hides downloaded pictures. You can turn it off and clear downloaded pictures together. This keeps local overrides.
 
 Local PNG avatars are stored by author email across repositories. They take precedence over online lookups and can be removed from the avatar menu.
 
@@ -62,7 +62,7 @@ GitHalo 默认启用自动检查更新，通过 GitHub API 获取发布信息；
 
 标签核对会通过 Git 向当前仓库所选远端单独发起只读请求。即使关闭自动获取，前台窗口显示展开的标签列表或提交详情中的标签时，GitHalo 仍可能查询远端标签名和对象 ID，结果复用五分钟。收起这两处列表即可停止由显示标签触发的核对。手动获取或推送标签也可能触发核对。
 
-在线头像默认关闭。在历史列表中启用后，对所有仓库生效。对于 GitHub 隐私邮箱，GitHub 会收到账号 ID 或用户名。对于其他邮箱，GitHalo 去除首尾空白并转为小写后，将邮箱的 SHA-256 摘要发送给 Gravatar。已知邮箱仍可通过摘要匹配。下载的头像缓存在本地。关闭开关后，GitHalo 停止发起新请求并隐藏已下载的头像。
+在线头像默认关闭。在历史列表中启用后，可以勾选「此仓库仅使用本地头像」来排除某个仓库及其关联工作树。对于 GitHub 隐私邮箱，GitHub 会收到账号 ID 或用户名。对于其他邮箱，GitHalo 去除首尾空白并转为小写后，将邮箱的 SHA-256 摘要发送给 Gravatar。已知邮箱仍可通过摘要匹配。下载的头像缓存在本地。关闭开关后，GitHalo 会取消待处理的请求并隐藏已下载的头像。也可以在关闭时一并清理下载缓存，本地指定的头像会保留。
 
 本地 PNG 头像按作者邮箱跨仓库使用，优先于在线查询，可在头像菜单中移除。
 

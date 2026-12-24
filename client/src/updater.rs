@@ -1034,7 +1034,10 @@ fn run_curl_capture(
 /// Fetch a thumbnail from a fixed provider using the existing proxy policy.
 /// Accept only successful HTTPS responses up to `limit` bytes, without redirects.
 #[cfg(feature = "desktop")]
-pub(crate) fn fetch_avatar(url: &str, limit: usize) -> Option<Vec<u8>> {
+pub(crate) fn fetch_avatar(url: &str, limit: usize, cancel: &Arc<AtomicBool>) -> Option<Vec<u8>> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return None;
+    }
     let attempts = resolve_updater_proxy_attempts(url, 1).ok()?;
     let args = [
         "--disable",
@@ -1054,7 +1057,7 @@ pub(crate) fn fetch_avatar(url: &str, limit: usize) -> Option<Vec<u8>> {
         url,
     ];
     // Older curl versions only apply --max-filesize when Content-Length is known.
-    let output = run_curl_capture(&args, &[], attempts.first()?, None, limit + 1).ok()?;
+    let output = run_curl_capture(&args, &[], attempts.first()?, Some(cancel), limit + 1).ok()?;
     (output.exit_code == Some(0) && output.stderr.trim() == "200" && output.stdout.len() <= limit)
         .then_some(output.stdout)
 }

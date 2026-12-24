@@ -527,6 +527,7 @@ pub struct AppPreferences {
     pub pull_strategy: PullStrategy,
     pub commit_time_format: CommitTimeFormat,
     pub history_display: HistoryDisplay,
+    pub local_avatar_repos: std::collections::BTreeSet<i64>,
     pub show_commit_details: bool,
     pub commit_refs_expanded: bool,
     /// 提交详情的位置，默认在右侧。
@@ -651,6 +652,7 @@ impl Default for AppPreferences {
             pull_strategy: PullStrategy::FastForwardOnly,
             commit_time_format: CommitTimeFormat::default(),
             history_display: HistoryDisplay::default(),
+            local_avatar_repos: Default::default(),
             show_commit_details: true,
             commit_refs_expanded: true,
             commit_details_position: CommitDetailsPosition::Right,
@@ -794,6 +796,9 @@ impl AppPreferences {
                 "history_show_hash" => prefs.history_display.hash = parse_bool(value),
                 "history_show_author" => prefs.history_display.author = parse_bool(value),
                 "history_show_time" => prefs.history_display.time = parse_bool(value),
+                "local_avatar_repos" => {
+                    prefs.local_avatar_repos = parse_id_list(value).into_iter().collect()
+                }
                 "history_show_avatars" => prefs.history_display.avatars = parse_bool(value),
                 // The permissive parser for display-only flags treats unknown values as true.
                 "history_online_avatars" => {
@@ -1146,6 +1151,15 @@ impl AppPreferences {
             "open_tabs={tabs}\nbranch_pane_width={}\nbranch_pane_height={}\nreduce_motion={}\n",
             self.branch_pane_width, self.branch_pane_height, self.reduce_motion
         ));
+        if !self.local_avatar_repos.is_empty() {
+            let ids = self
+                .local_avatar_repos
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            content.push_str(&format!("local_avatar_repos={ids}\n"));
+        }
         if !self.recent_repos.is_empty() {
             let ids = self
                 .recent_repos
@@ -1460,6 +1474,7 @@ mod tests {
             last_update_check_epoch: 1_795_740_000,
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
+            local_avatar_repos: [3, 8].into_iter().collect(),
             open_tabs: vec![8, 12],
             show_repository_notes: false,
             remember_sidebar_width: true,

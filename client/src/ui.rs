@@ -529,6 +529,7 @@ pub struct DesktopView {
     pub(super) default_pull_strategy: PullStrategy,
     commit_time_format: CommitTimeFormat,
     history_display: i18n::HistoryDisplay,
+    local_avatar_repos: BTreeSet<i64>,
     portraits: history::Portraits,
     relative_time_ticker: Option<gpui::Task<()>>,
     pub(super) show_commit_details: bool,
@@ -997,6 +998,7 @@ impl DesktopView {
             default_pull_strategy: prefs.pull_strategy,
             commit_time_format: prefs.commit_time_format,
             history_display: prefs.history_display,
+            local_avatar_repos: prefs.local_avatar_repos,
             portraits: history::Portraits::new(cx),
             relative_time_ticker: None,
             show_commit_details: prefs.show_commit_details,
@@ -1193,6 +1195,7 @@ impl DesktopView {
             pull_strategy: self.default_pull_strategy,
             commit_time_format: self.commit_time_format,
             history_display: self.history_display,
+            local_avatar_repos: self.local_avatar_repos.clone(),
             show_commit_details: self.show_commit_details,
             commit_refs_expanded: self.commit_refs_expanded,
             commit_details_position: self.commit_details_position,
@@ -4040,6 +4043,14 @@ impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "linux")]
         self.linux_window.update(window, cx);
+        let owner = self.active_worktree().map(|w| w.id);
+        let online = self.history_display.online_avatars
+            && self
+                .workspace
+                .selected
+                .is_some_and(|id| !self.local_avatar_repos.contains(&id.get()));
+        let offset = self.log_scroll.0.borrow().base_handle.offset().y;
+        self.portraits.begin_frame(owner, online, offset, cx);
         self.images.begin_frame(window, cx);
         self.rendered_diff.set(None);
         self.tag_locations.begin_frame();
