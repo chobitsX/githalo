@@ -31,6 +31,7 @@ use super::admin::{
 };
 use super::branches::{
     BranchMenuTarget, CheckoutAndRebaseDialog, CheckoutRemoteForm, DeleteRemoteBranchDialog,
+    short_branch_display,
 };
 use super::change_menu::{
     CommitChangeDirTarget, CommitChangeFileTarget, CreatePatchDialog, DropChangesDialog,
@@ -282,23 +283,40 @@ const BRANCH_TREE_MENU_MAX_WIDTH: f32 = 720.;
 /// generated ref cannot create an unbounded popup. The popup bounds code still clamps the final
 /// window to the active display.
 fn branch_tree_menu_width_px(target: &BranchMenuTarget) -> f32 {
-    let name = match target {
-        BranchMenuTarget::Head { current_label, .. } => current_label,
-        BranchMenuTarget::Local { name, .. } => name,
-        BranchMenuTarget::Remote { full_name, .. } => full_name,
-        BranchMenuTarget::Tag { name, .. } => name,
-        BranchMenuTarget::RemoteRoot { remote_name, .. } => remote_name.as_deref().unwrap_or(""),
-    };
-    branch_tree_menu_width_for_name(name)
+    match target {
+        BranchMenuTarget::Head { current_label, .. } => {
+            branch_tree_menu_width_for_names(current_label, None)
+        }
+        BranchMenuTarget::Local { snapshot, name, .. }
+        | BranchMenuTarget::Remote {
+            snapshot,
+            full_name: name,
+            ..
+        } => {
+            let current_name = snapshot
+                .branch_ref()
+                .map(|reference| short_branch_display(&reference.to_string_lossy()).to_owned())
+                .unwrap_or_else(|| "HEAD".to_owned());
+            branch_tree_menu_width_for_names(name, Some(&current_name))
+        }
+        BranchMenuTarget::Tag { name, .. } => branch_tree_menu_width_for_names(name, None),
+        BranchMenuTarget::RemoteRoot { remote_name, .. } => {
+            branch_tree_menu_width_for_names(remote_name.as_deref().unwrap_or(""), None)
+        }
+    }
 }
 
-fn branch_tree_menu_width_for_name(name: &str) -> f32 {
-    // The longest labels contain the branch name twice (for example, "Merge A into B").
+fn branch_tree_menu_width_for_names(primary: &str, secondary: Option<&str>) -> f32 {
+    // The longest labels contain both the target and current branch (for example,
+    // "Merge A into B").
     // A conservative character estimate avoids measuring text in the render path and covers
     // proportional Latin text as well as wider CJK glyphs.
-    let text_width = name.chars().fold(0.0_f32, |width, ch| {
-        width + if ch.is_ascii() { 7.5 } else { 14. }
-    });
+    let character_width = |name: &str| {
+        name.chars().fold(0.0_f32, |width, ch| {
+            width + if ch.is_ascii() { 7.5 } else { 14. }
+        })
+    };
+    let text_width = character_width(primary) + secondary.map_or(0., character_width);
     (220.0_f32 + text_width * 1.35_f32)
         .clamp(BRANCH_TREE_MENU_MIN_WIDTH, BRANCH_TREE_MENU_MAX_WIDTH)
 }
@@ -3406,24 +3424,37 @@ mod tests {
 
     #[test]
     fn branch_tree_menu_width_grows_for_long_names_and_has_a_hard_limit() {
-        assert_eq!(branch_tree_menu_width_for_name("main"), 320.);
+        assert_eq!(branch_tree_menu_width_for_names("main", None), 320.);
 
         let long_name =
             "feature/windows/this-is-a-deliberately-long-branch-name-for-menu-regression";
-        let width = branch_tree_menu_width_for_name(long_name);
+        let width = branch_tree_menu_width_for_names(long_name, None);
         assert!(width > 320.);
         assert!(width <= 720.);
 
         let very_long_name = "分支/".repeat(500);
-        assert_eq!(branch_tree_menu_width_for_name(&very_long_name), 720.);
+        assert_eq!(
+            branch_tree_menu_width_for_names(&very_long_name, None),
+            720.
+        );
     }
 
     #[test]
     fn branch_tree_menu_width_keeps_cjk_names_from_using_the_ascii_estimate() {
-        let ascii = branch_tree_menu_width_for_name("feature/long-name");
-        let cjk = branch_tree_menu_width_for_name("功能/这是一个很长的中文分支名称");
+        let ascii = branch_tree_menu_width_for_names("feature/long-name", None);
+        let cjk = branch_tree_menu_width_for_names("功能/这是一个很长的中文分支名称", None);
         assert!(cjk > ascii);
         assert!(cjk <= 720.);
+    }
+
+    #[test]
+    fn branch_tree_menu_width_accounts_for_long_current_and_target_names() {
+        let target = "feature/windows/target-with-a-long-name";
+        let current = "release/windows/current-with-a-long-name";
+        let target_only = branch_tree_menu_width_for_names(target, None);
+        let both = branch_tree_menu_width_for_names(target, Some(current));
+        assert!(both > target_only);
+        assert!(both <= 720.);
     }
 
     #[test]
