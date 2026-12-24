@@ -255,7 +255,7 @@ pub(super) fn record_menu_height(height: f32) {
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
         MenuKind::Branches => 360.,
-        MenuKind::BranchTreeItem(_) => 320.,
+        MenuKind::BranchTreeItem(target) => branch_tree_menu_width_px(target),
         MenuKind::BranchTreeSettings | MenuKind::TagRemotes => 272.,
         MenuKind::ProjectEntry(_) => 264.,
         MenuKind::EditorGutter { .. } => 272.,
@@ -272,6 +272,35 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
         MenuKind::DiffText { .. } => 228.,
         _ => 242.,
     }
+}
+
+const BRANCH_TREE_MENU_MIN_WIDTH: f32 = 320.;
+const BRANCH_TREE_MENU_MAX_WIDTH: f32 = 720.;
+
+/// Long branch names are included in several branch actions, such as merge and rebase.
+/// Reserve enough width for those labels while keeping a hard upper bound so a malformed or
+/// generated ref cannot create an unbounded popup. The popup bounds code still clamps the final
+/// window to the active display.
+fn branch_tree_menu_width_px(target: &BranchMenuTarget) -> f32 {
+    let name = match target {
+        BranchMenuTarget::Head { current_label, .. } => current_label,
+        BranchMenuTarget::Local { name, .. } => name,
+        BranchMenuTarget::Remote { full_name, .. } => full_name,
+        BranchMenuTarget::Tag { name, .. } => name,
+        BranchMenuTarget::RemoteRoot { remote_name, .. } => remote_name.as_deref().unwrap_or(""),
+    };
+    branch_tree_menu_width_for_name(name)
+}
+
+fn branch_tree_menu_width_for_name(name: &str) -> f32 {
+    // The longest labels contain the branch name twice (for example, "Merge A into B").
+    // A conservative character estimate avoids measuring text in the render path and covers
+    // proportional Latin text as well as wider CJK glyphs.
+    let text_width = name.chars().fold(0.0_f32, |width, ch| {
+        width + if ch.is_ascii() { 7.5 } else { 14. }
+    });
+    (220.0_f32 + text_width * 1.35_f32)
+        .clamp(BRANCH_TREE_MENU_MIN_WIDTH, BRANCH_TREE_MENU_MAX_WIDTH)
 }
 
 /// Compute screen-space bounds for an independent floating popup menu window.
@@ -3373,6 +3402,28 @@ mod tests {
         );
         assert!(bottom_edge.origin.y >= px(33.));
         assert!(bottom_edge.origin.y + bottom_edge.size.height <= px(1072.));
+    }
+
+    #[test]
+    fn branch_tree_menu_width_grows_for_long_names_and_has_a_hard_limit() {
+        assert_eq!(branch_tree_menu_width_for_name("main"), 320.);
+
+        let long_name =
+            "feature/windows/this-is-a-deliberately-long-branch-name-for-menu-regression";
+        let width = branch_tree_menu_width_for_name(long_name);
+        assert!(width > 320.);
+        assert!(width <= 720.);
+
+        let very_long_name = "分支/".repeat(500);
+        assert_eq!(branch_tree_menu_width_for_name(&very_long_name), 720.);
+    }
+
+    #[test]
+    fn branch_tree_menu_width_keeps_cjk_names_from_using_the_ascii_estimate() {
+        let ascii = branch_tree_menu_width_for_name("feature/long-name");
+        let cjk = branch_tree_menu_width_for_name("功能/这是一个很长的中文分支名称");
+        assert!(cjk > ascii);
+        assert!(cjk <= 720.);
     }
 
     #[test]
