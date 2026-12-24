@@ -2003,7 +2003,7 @@ impl DesktopView {
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
-                            view.dispatch(Action::ScanNested(id), cx);
+                            view.open_nested_scan(id, nested_parent, window, cx);
                         },
                     ),
                     menu_item(
@@ -3036,9 +3036,32 @@ impl DesktopView {
             Dialog::AdoptNested(form) => {
                 container = container
                     .key_context("GroupNameDialog")
-                    .aria_label(tr!(DIALOG_ADOPT_NESTED_REPOSITORIES))
-                    .w(px(580.))
+                    .aria_label(if form.reviewing() {
+                        tr!(NESTED_REVIEW_TITLE)
+                    } else if form.scan().is_some() {
+                        tr!(NESTED_TITLE)
+                    } else {
+                        tr!(DIALOG_ADOPT_NESTED_REPOSITORIES)
+                    })
+                    .when(form.reviewing(), |d| {
+                        d.on_action(cx.listener(|v, _: &super::Dismiss, w, cx| {
+                            cx.stop_propagation();
+                            v.return_to_nested_matches(w, cx);
+                        }))
+                    })
+                    .w((viewport_width - px(36.)).min(px(if form.scan().is_some() {
+                        640.
+                    } else {
+                        580.
+                    })))
                     .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                        if let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &view.overlay
+                            && form
+                                .scan()
+                                .is_some_and(|s| s.filter.focus_handle(cx).is_focused(window))
+                        {
+                            return;
+                        }
                         view.submit_adopt_nested(window, cx);
                     }))
                     .child(self.adopt_nested_dialog(form, viewport_height, cx));

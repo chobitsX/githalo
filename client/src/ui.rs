@@ -4029,6 +4029,13 @@ impl DesktopView {
             ))
         } else if let Some(error) = &state.error {
             Some((error.clone(), theme().error, true, true))
+        } else if self.workspace.pending_nested_imports > 0 {
+            Some((
+                tr_format!(NestedAdding, count = self.workspace.pending_nested_imports),
+                theme().brand_text,
+                false,
+                false,
+            ))
         } else if let Some(notice) = &self.notice {
             Some((notice.clone(), theme().warning, true, false))
         } else if let Some(notice) = &state.notice {

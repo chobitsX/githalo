@@ -292,6 +292,10 @@ impl DesktopView {
         let key = scoped_repo_element_key(group, id, parent.is_some());
         let checked = self.batch_ui.picks.get(&id) == Some(&repo.target);
         let branch = repo.branch.clone();
+        let label = parent
+            .and_then(|p| self.workspace.nested_label(p, id))
+            .unwrap_or(&repo.name)
+            .to_owned();
         let tip = repo.target.root.display().to_string();
         let metrics = self.repo_tree_metrics(window);
         let stacked = stacked_repo_rows(
@@ -309,7 +313,7 @@ impl DesktopView {
         let row = div()
             .id(("batch-repo", key))
             .role(Role::CheckBox)
-            .aria_label(repo.name.clone())
+            .aria_label(label.clone())
             .aria_description(tip.clone())
             .aria_toggled(if checked {
                 Toggled::True
@@ -376,7 +380,7 @@ impl DesktopView {
                     .when(two_lines, |b| b.flex_col())
                     .when(!two_lines, |b| b.items_center().gap(px(7.)))
                     .child(
-                        elide(repo.name.clone())
+                        elide(label)
                             .text_ellipsis_middle()
                             .font_weight(FontWeight::MEDIUM)
                             .text_size(rems(0.79)),

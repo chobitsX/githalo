@@ -875,11 +875,11 @@ impl DesktopView {
             view.open_stash_panel(Some(StashSubTab::Shelf), cx);
             view.open_shelve_dialog(Vec::new(), window, cx);
         }))
-        .on_action(cx.listener(|view, _: &MenuScanNested, _, cx| {
+        .on_action(cx.listener(|view, _: &MenuScanNested, window, cx| {
             if view.overlay.is_none()
                 && let Some(id) = view.workspace.selected
             {
-                view.dispatch(Action::ScanNested(id), cx);
+                view.open_nested_scan(id, None, window, cx);
             }
         }))
         // Window menu actions

@@ -5,6 +5,7 @@ pub use batch::{BatchOperation, BatchPhase, BatchRow, BatchStatus, RepoBatch};
 mod cherry_pick;
 mod daily;
 mod details;
+mod discovery;
 mod file_search;
 mod ignored;
 mod indicators;
@@ -480,6 +481,10 @@ enum Event {
         result: Result<(), String>,
         reply: async_channel::Sender<Result<(), String>>,
     },
+    NestedImported {
+        count: usize,
+        result: Result<RegistryBoard, String>,
+    },
     NestedScan {
         target: WorktreeTarget,
         outcome: NestedScanOutcome,
@@ -522,6 +527,8 @@ pub struct Workspace {
     pub repos: Vec<RepoRow>,
     repository_notes: BTreeMap<WorktreeId, Arc<str>>,
     pub nested: BTreeMap<WorktreeId, NestedChildrenView>,
+    nested_index: discovery::NestedIndex,
+    pub pending_nested_imports: usize,
     dismissed_nested: BTreeMap<WorktreeId, BTreeSet<PathBuf>>,
     pub discovered_nested: BTreeMap<WorktreeId, Vec<DiscoveredNestedRepo>>,
     pub scanning_nested: BTreeSet<WorktreeId>,
@@ -658,6 +665,8 @@ impl Workspace {
                 repos: vec![],
                 repository_notes: BTreeMap::new(),
                 nested: BTreeMap::new(),
+                nested_index: Default::default(),
+                pending_nested_imports: 0,
                 dismissed_nested: BTreeMap::new(),
                 discovered_nested: BTreeMap::new(),
                 scanning_nested: BTreeSet::new(),
@@ -881,7 +890,12 @@ impl Workspace {
     ) {
         let mut children_by_parent: BTreeMap<WorktreeId, Vec<WorktreeId>> = BTreeMap::new();
         let mut parents_by_child: BTreeMap<WorktreeId, Vec<WorktreeId>> = BTreeMap::new();
-        for (&parent, entry) in &self.nested {
+        for (&parent, entry) in self
+            .nested_index
+            .registered
+            .as_ref()
+            .unwrap_or(&self.nested)
+        {
             let slot = children_by_parent.entry(parent).or_default();
             for &child in &entry.children {
                 slot.push(child);
@@ -1638,42 +1652,12 @@ impl Workspace {
                 paths,
                 mode,
             } => {
-                if paths.is_empty() {
-                    return;
-                }
-                self.discovered_nested.remove(&parent);
-                self.bump_board_version();
-                let store = self.runtime.store_handle();
-                self.runtime.status.execute(move || {
-                    let roots = discover_unique_roots(paths);
-                    if roots.is_empty() {
-                        store.run(|_| {
-                            Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_ADOPT).to_owned())
-                        });
-                        return;
+                if let Some(scope) = self.repo(parent).map(|r| r.target.clone()) {
+                    let owner = self.scan_owner(parent, None);
+                    if let Some(target) = self.repo(owner).map(|r| r.target.clone()) {
+                        self.adopt_scanned(target, scope, paths, mode);
                     }
-                    store.run(move |db| {
-                        match mode {
-                            NestedAdoptMode::UnderParent => {
-                                db.attach_nested_repos(parent, &roots)
-                                    .map_err(|e| e.to_string())?;
-                            }
-                            NestedAdoptMode::NewGroup(name) => {
-                                let group_id = db.create_group(&name).map_err(|e| e.to_string())?;
-                                db.register_batch(&roots, Some(group_id))
-                                    .map_err(|e| e.to_string())?;
-                                let _ = db.set_group_expanded(Some(group_id), true);
-                                // Remember these paths as handled for the parent so the banner won't re-appear.
-                                let _ = db.dismiss_nested_paths(parent, &roots);
-                            }
-                        }
-                        Ok(Event::Board {
-                            board: db.board().map_err(|e| e.to_string())?,
-                            reload: false,
-                            notice: None,
-                        })
-                    });
-                });
+                }
             }
             Action::DismissNested { parent, paths } => {
                 self.discovered_nested.remove(&parent);
@@ -1683,6 +1667,12 @@ impl Workspace {
                 }
             }
             Action::DetachNested { parent, child } => {
+                let parent = self
+                    .nested_index
+                    .source
+                    .get(&(parent, child))
+                    .copied()
+                    .unwrap_or(parent);
                 self.edit_catalog(move |db| db.detach_nested_repo(parent, child));
             }
             Action::RefreshWithNested(parent) => {
@@ -1707,7 +1697,7 @@ impl Workspace {
                 }
                 let store = self.runtime.store_handle();
                 self.runtime.status.execute(move || {
-                    let roots = discover_unique_roots(paths);
+                    let roots = discover_unique_roots(&paths);
                     if roots.is_empty() {
                         store.run(|_| {
                             Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_IMPORT).to_owned())
@@ -1952,6 +1942,13 @@ impl Workspace {
                 self.apply_project_files_saved(target, saved, &result);
                 let _ = reply.try_send(result);
             }
+            Event::NestedImported { count, result } => {
+                self.pending_nested_imports = self.pending_nested_imports.saturating_sub(count);
+                match result {
+                    Ok(board) => self.apply_board(board, false),
+                    Err(error) => self.message = Some(error),
+                }
+            }
             Event::NestedScan {
                 target,
                 outcome,
@@ -2040,6 +2037,12 @@ impl Workspace {
                 )
             })
             .collect();
+        self.nested_index = discovery::NestedIndex::build(
+            &mut self.nested,
+            &nested_children,
+            &assigned,
+            &self.repos,
+        );
         self.dismissed_nested = board
             .dismissed_nested
             .into_iter()
@@ -2297,12 +2300,12 @@ impl Workspace {
 
 /// Resolves and deduplicates repository roots, parallelizing across worker threads when importing
 /// large batches so discovery never blocks the single-threaded SQLite registry worker.
-fn discover_unique_roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+fn discover_unique_roots(paths: &[PathBuf]) -> Vec<PathBuf> {
     if paths.len() <= 8 {
         let mut roots = Vec::with_capacity(paths.len());
         let mut seen = BTreeSet::new();
         for path in paths {
-            if let Ok(root) = git::discover(&path)
+            if let Ok(root) = git::discover(path)
                 && seen.insert(root.clone())
             {
                 roots.push(root);

@@ -2638,6 +2638,7 @@ impl DesktopView {
                 div()
                     .id(("nested-adopt-btn", parent_key))
                     .role(Role::Button)
+                    .aria_label(tr!(SIDEBAR_ADOPT_ACTION))
                     .tab_index(0)
                     .flex_shrink_0()
                     .px(px(7.))
@@ -3300,14 +3301,15 @@ impl DesktopView {
         let preview_midpoint = midpoint.clone();
         let drop_midpoint = midpoint.clone();
         let list = self.sidebar_list_state.clone();
-        let label = gpui::SharedString::from(repo.name.clone());
+        let nested_label = nested_parent.and_then(|parent| self.workspace.nested_label(parent, id));
+        let label = gpui::SharedString::from(nested_label.unwrap_or(&repo.name).to_owned());
         let note = self.workspace.repository_note(id);
         let inline_note =
             note.filter(|_| self.show_repository_notes && sidebar_width >= window.rem_size() * 17.);
         let base_row = div()
             .id(("repository", row_key))
-            .when(stacked || note.is_some(), |row| {
-                let title = stacked.then(|| label.clone());
+            .when(stacked || note.is_some() || nested_label.is_some(), |row| {
+                let title = (stacked || nested_label.is_some()).then(|| label.clone());
                 let note = note.map(gpui::SharedString::from);
                 row.tooltip(super::repository_note::note_tooltip(title, note))
             })

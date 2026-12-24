@@ -147,7 +147,7 @@ impl DesktopView {
             }
             ToolbarAction::ScanNested => {
                 if let Some(id) = self.workspace.selected {
-                    self.dispatch(Action::ScanNested(id), cx);
+                    self.open_nested_scan(id, None, window, cx);
                 }
             }
             ToolbarAction::AddLocalRepo => {

@@ -153,6 +153,7 @@ pub enum RegistryError {
     EmptyGroupName,
     NoteTooLong,
     NoteTargetChanged,
+    ScanTargetChanged,
     UnknownGroup(GroupId),
     UnknownWorktree(WorktreeId),
     RelativeWorktreeRoot(PathBuf),
@@ -173,6 +174,7 @@ impl fmt::Display for RegistryError {
                 RepositoryNoteLimit,
                 limit = REPOSITORY_NOTE_LIMIT
             )),
+            Self::ScanTargetChanged => f.write_str(tr!(NESTED_RESCAN_CHANGED)),
             Self::NoteTargetChanged => f.write_str(tr!(REPOSITORY_NOTE_TARGET_CHANGED)),
             Self::UnknownGroup(group) => f.write_str(&tr_format!(
                 RegistryGroupHasBeenRemoved,
@@ -612,6 +614,52 @@ impl Registry {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let attached = Self::attach_roots(&transaction, parent, child_roots)?;
+        transaction.commit()?;
+        Ok(attached)
+    }
+
+    /// Revalidate both ends inside the same transaction as the import.
+    /// No empty group or partial import if a registration has changed.
+    pub(crate) fn import_nested(
+        &mut self,
+        parent: &WorktreeTarget,
+        scope: &WorktreeTarget,
+        roots: &[PathBuf],
+        new_group: Option<&str>,
+    ) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for target in [parent, scope] {
+            let current = tx
+                .query_row(
+                    "SELECT id, root, path_revision FROM worktrees WHERE id = ?1",
+                    [target.id.get()],
+                    read_worktree,
+                )
+                .optional()?;
+            if current.as_ref() != Some(target) {
+                return Err(RegistryError::ScanTargetChanged);
+            }
+        }
+        if let Some(name) = new_group {
+            tx.execute("INSERT INTO groups (name) VALUES (?1)", [group_name(name)?])?;
+            let group = GroupId(tx.last_insert_rowid());
+            Self::register_roots(&tx, roots, Some(group))?;
+            Self::dismiss_roots(&tx, parent.id, roots)?;
+        } else {
+            Self::attach_roots(&tx, parent.id, roots)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn attach_roots(
+        transaction: &Connection,
+        parent: WorktreeId,
+        child_roots: &[PathBuf],
+    ) -> Result<Vec<WorktreeId>> {
         let parent_exists: bool = transaction
             .query_row(
                 "SELECT 1 FROM worktrees WHERE id = ?1",
@@ -627,7 +675,7 @@ impl Registry {
         let mut attached = Vec::with_capacity(child_roots.len());
         for root in child_roots {
             let encoded_root = encode_root(root)?;
-            let child_id = match worktree_id_at(&transaction, &encoded_root)? {
+            let child_id = match worktree_id_at(transaction, &encoded_root)? {
                 Some(id) => id,
                 None => transaction.query_row(
                     "INSERT INTO worktrees (root) VALUES (?1) RETURNING id",
@@ -655,7 +703,6 @@ impl Registry {
                 [parent.get()],
             )?;
         }
-        transaction.commit()?;
         Ok(attached)
     }
 
@@ -679,10 +726,20 @@ impl Registry {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = Self::register_roots(&transaction, roots, group)?;
+        transaction.commit()?;
+        Ok(ids)
+    }
+
+    fn register_roots(
+        transaction: &Connection,
+        roots: &[PathBuf],
+        group: Option<GroupId>,
+    ) -> Result<Vec<WorktreeId>> {
         let mut ids = Vec::with_capacity(roots.len());
         for root in roots {
             let encoded_root = encode_root(root)?;
-            let id = match worktree_id_at(&transaction, &encoded_root)? {
+            let id = match worktree_id_at(transaction, &encoded_root)? {
                 Some(id) => id,
                 None => transaction.query_row(
                     "INSERT INTO worktrees (root) VALUES (?1) RETURNING id",
@@ -691,11 +748,10 @@ impl Registry {
                 )?,
             };
             if let Some(group) = group {
-                insert_member(&transaction, id, group)?;
+                insert_member(transaction, id, group)?;
             }
             ids.push(id);
         }
-        transaction.commit()?;
         Ok(ids)
     }
 
@@ -734,6 +790,16 @@ impl Registry {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::dismiss_roots(&transaction, parent, roots)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn dismiss_roots(
+        transaction: &Connection,
+        parent: WorktreeId,
+        roots: &[PathBuf],
+    ) -> Result<()> {
         for root in roots {
             let encoded = encode_root(root)?;
             transaction.execute(
@@ -741,7 +807,6 @@ impl Registry {
                 params![parent.get(), encoded.as_ref()],
             )?;
         }
-        transaction.commit()?;
         Ok(())
     }
 

@@ -4476,3 +4476,167 @@ mod repo_batch {
         }
     }
 }
+
+mod deep_discovery {
+    use super::*;
+    use githalo::nested::{ScanMode, ScanUpdate};
+
+    #[test]
+    fn deep_scan_of_known_repos_adds_only_selected_roots_under_the_visible_owner() {
+        let temp = tempdir().unwrap();
+        let root = init_plain_repo(temp.path(), "project");
+        let platform = init_plain_repo(&root, "platform");
+        let a = init_plain_repo(&platform, "backend/sdk");
+        let b = init_plain_repo(&platform, "frontend/sdk");
+        let untouched = init_plain_repo(&a, "plugin");
+        let db = temp.path().join("catalog.sqlite3");
+        let mut registry = Registry::open(&db).unwrap();
+        let parent = registry.register(&root, None).unwrap();
+        let child = registry
+            .attach_nested_repos(parent, std::slice::from_ref(&platform))
+            .unwrap()[0];
+        drop(registry);
+        let mut h = Harness::open(&db);
+        let owner = h.workspace.repo(parent).unwrap().target.clone();
+        let scope = h.workspace.repo(child).unwrap().target.clone();
+        assert_eq!(h.workspace.scan_owner(child, None), parent);
+        for (mode, total) in [(ScanMode::Quick, 0), (ScanMode::Deep, 3)] {
+            let rx = h.workspace.scan_nested_for_review(&owner, &owner, mode);
+            loop {
+                if let ScanUpdate::Finished(result) = rx.recv_blocking().unwrap() {
+                    assert_eq!(result.unwrap().repos.len(), total);
+                    break;
+                }
+            }
+        }
+        assert_eq!(h.workspace.repos.len(), 2);
+        h.workspace.adopt_scanned(
+            owner,
+            scope,
+            vec![a.clone(), b.clone()],
+            NestedAdoptMode::UnderParent,
+        );
+        h.wait(
+            "attach chosen grandchildren to the top-level repository",
+            |ws| ws.repos.len() == 4,
+        );
+        assert!(!h.workspace.nested.contains_key(&child));
+        assert_eq!(h.workspace.nested[&parent].children.len(), 3);
+        assert!(h.workspace.repos.iter().all(|r| r.target.root != untouched));
+        let reopened = Harness::open(&db);
+        for path in [&a, &b] {
+            let row = reopened
+                .workspace
+                .repos
+                .iter()
+                .find(|r| r.target.root == *path)
+                .unwrap();
+            let label = reopened
+                .workspace
+                .nested_label(parent, row.target.id)
+                .unwrap();
+            assert_eq!(
+                label,
+                path.strip_prefix(&platform)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            );
+        }
+        assert_eq!(reopened.workspace.nested_label(parent, child), None);
+    }
+
+    #[test]
+    fn legacy_grandchildren_are_visible_and_detach_preserves_the_registered_checkout() {
+        let temp = tempdir().unwrap();
+        let root = init_plain_repo(temp.path(), "owner");
+        let branch = init_plain_repo(&root, "platform");
+        let leaf = init_plain_repo(&branch, "service");
+        let db = temp.path().join("registry.sqlite3");
+        let mut r = Registry::open(&db).unwrap();
+        let owner = r.register(&root, None).unwrap();
+        let middle = r.attach_nested_repos(owner, &[branch]).unwrap()[0];
+        let child = r
+            .attach_nested_repos(middle, std::slice::from_ref(&leaf))
+            .unwrap()[0];
+        let mut h = Harness::open(&db);
+        assert_eq!(h.workspace.nested[&owner].children, [middle, child]);
+        assert_eq!(r.board().unwrap().nested[&middle].children, [child]);
+        assert_eq!(
+            h.workspace.removal_impact_for_repo(middle, true).0.nested,
+            1
+        );
+        h.workspace.dispatch(Action::DetachNested {
+            parent: owner,
+            child,
+        });
+        h.wait("detach displayed descendant from its real parent", |w| {
+            w.nested[&owner].children == [middle]
+        });
+        assert!(!r.board().unwrap().nested.contains_key(&middle));
+        assert_eq!(h.workspace.repo(child).unwrap().target.root, leaf);
+        assert!(h.group(None).members.contains(&child));
+    }
+
+    #[test]
+    fn repaired_scan_source_rejects_a_late_import_without_leaving_an_empty_group() {
+        let temp = tempdir().unwrap();
+        let root = init_plain_repo(temp.path(), "project");
+        let child = init_plain_repo(&root, "platform");
+        let candidate = init_plain_repo(&child, "sdk");
+        let replacement = init_plain_repo(&root, "replacement");
+        let db = temp.path().join("catalog.sqlite3");
+        let mut registry = Registry::open(&db).unwrap();
+        let parent = registry.register(&root, None).unwrap();
+        let scope = registry.attach_nested_repos(parent, &[child]).unwrap()[0];
+        let mut h = Harness::open(&db);
+        let owner = h.workspace.repo(parent).unwrap().target.clone();
+        let preview = h.workspace.repo(scope).unwrap().target.clone();
+        registry.repair_path(scope, &replacement).unwrap();
+        let before = registry.board().unwrap();
+        h.workspace.adopt_scanned(
+            owner,
+            preview,
+            vec![candidate],
+            NestedAdoptMode::NewGroup("stale".into()),
+        );
+        h.wait(
+            "recheck the current registration in the transaction",
+            |ws| ws.pending_nested_imports == 0,
+        );
+        assert_eq!(
+            h.workspace.message.as_deref(),
+            Some(githalo::tr!(NESTED_RESCAN_CHANGED))
+        );
+        assert_eq!(registry.board().unwrap(), before);
+    }
+
+    #[test]
+    fn removed_git_marker_cannot_import_the_enclosing_checkout_or_create_a_group() {
+        let temp = tempdir().unwrap();
+        let root = init_plain_repo(temp.path(), "project");
+        let inner = init_plain_repo(&root, "service");
+        let leaf = init_plain_repo(&inner, "sdk");
+        let mut h = Harness::open(&temp.path().join("catalog.sqlite3"));
+        let id = h.add_repo(&root, None);
+        h.wait("initial state", settled);
+        let owner = h.workspace.repo(id).unwrap().target.clone();
+        fs::rename(leaf.join(".git"), leaf.join(".saved")).unwrap();
+        h.workspace.message = None;
+        h.workspace.adopt_scanned(
+            owner.clone(),
+            owner,
+            vec![leaf],
+            NestedAdoptMode::NewGroup("unwanted".into()),
+        );
+        h.wait("reject an invalidated scan", |w| {
+            w.pending_nested_imports == 0
+        });
+        assert_eq!(
+            h.workspace.message.as_deref(),
+            Some(githalo::tr!(NESTED_RESCAN_CHANGED))
+        );
+        assert_eq!(h.workspace.repos.len(), 1);
+        assert!(h.workspace.groups.iter().all(|g| g.name != "unwanted"));
+    }
+}

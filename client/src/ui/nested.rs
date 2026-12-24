@@ -1,28 +1,26 @@
+mod scan;
+mod selection;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
-use std::collections::BTreeSet;
+use scan::ScanPanel;
+use selection::RepoChoices;
 use std::path::PathBuf;
 
 use githalo::workspace::{
     Action, ContainerDiscovery, DiscoveredNestedRepo, GroupId, NestedAdoptMode, WorktreeId,
 };
 use gpui::{
-    Context, Div, Entity, FontWeight, Pixels, Role, SharedString, Toggled, Window, div, prelude::*,
-    px, rgb,
+    Context, Div, Entity, Focusable, FontWeight, Pixels, Role, SharedString, Toggled, Window, div,
+    prelude::*, px, rgb,
 };
 
 use super::components::*;
 use super::overlay::{Dialog, Overlay, dialog_heading};
 use super::{DesktopView, TextField};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) enum NestedDialogSource {
-    Parent {
-        parent_id: WorktreeId,
-        parent_name: String,
-        parent_root: PathBuf,
-    },
+enum NestedDialogSource {
+    Parent(Box<ScanPanel>),
     Container {
         container_root: PathBuf,
         folder_name: String,
@@ -40,13 +38,52 @@ pub(super) enum NestedPlacementChoice {
 }
 
 pub(super) struct AdoptNestedDialog {
-    pub(super) source: NestedDialogSource,
-    pub(super) repos: Vec<DiscoveredNestedRepo>,
-    pub(super) selected: BTreeSet<PathBuf>,
+    source: NestedDialogSource,
+    choices: RepoChoices,
     pub(super) placement: NestedPlacementChoice,
     pub(super) group_name: Entity<TextField>,
     pub(super) truncated: bool,
     pub(super) error: Option<SharedString>,
+}
+
+impl AdoptNestedDialog {
+    pub(super) fn scan(&self) -> Option<&ScanPanel> {
+        match &self.source {
+            NestedDialogSource::Parent(panel) => Some(panel),
+            _ => None,
+        }
+    }
+    fn toggle_matches(&mut self, select: bool) {
+        self.choices.toggle_matches(select);
+        self.error = None;
+    }
+
+    pub(super) fn reviewing(&self) -> bool {
+        self.choices.reviewing
+    }
+}
+
+fn subtle_action(id: &'static str, label: impl Into<SharedString>) -> gpui::Stateful<Div> {
+    let label = label.into();
+    let t = theme();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .tab_index(0)
+        .cursor_pointer()
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(24.))
+        .px(px(6.))
+        .rounded(px(5.))
+        .text_size(px(11.5))
+        .text_color(rgb(t.link))
+        .hover(|s| s.bg(rgb(t.hover)).underline())
+        .focus_visible(|s| s.bg(rgb(t.active)).underline())
+        .child(label)
 }
 
 impl DesktopView {
@@ -56,44 +93,9 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(parent) = self.workspace.repo(parent_id) else {
-            return;
-        };
-        let Some(repos) = self.workspace.discovered_nested.get(&parent_id).cloned() else {
-            return;
-        };
-        if repos.is_empty() {
-            return;
+        if let Some(repos) = self.workspace.discovered_nested.get(&parent_id).cloned() {
+            self.open_nested_review(parent_id, None, Some(repos), window, cx);
         }
-        let parent_name = parent.name.clone();
-        let parent_root = parent.target.root.clone();
-        let selected: BTreeSet<PathBuf> = repos.iter().map(|r| r.root.clone()).collect();
-        let group_name = cx.new(|cx| {
-            TextField::new(
-                msg::UI_NESTED_ENTER_NEW_GROUP_NAME,
-                parent_name.clone(),
-                false,
-                cx,
-            )
-        });
-        let focus = self.overlay_focus.clone();
-        self.previous_focus = window.focused(cx);
-        self.adopt_nested_scroll = gpui::UniformListScrollHandle::new();
-        self.overlay = Some(Overlay::Dialog(Dialog::AdoptNested(AdoptNestedDialog {
-            source: NestedDialogSource::Parent {
-                parent_id,
-                parent_name,
-                parent_root,
-            },
-            repos,
-            selected,
-            placement: NestedPlacementChoice::Primary,
-            group_name,
-            truncated: false,
-            error: None,
-        })));
-        focus.focus(window, cx);
-        cx.notify();
     }
 
     pub(super) fn sync_container_discovery_dialog(
@@ -131,7 +133,8 @@ impl DesktopView {
         } else {
             NestedPlacementChoice::NewGroup
         };
-        let selected: BTreeSet<PathBuf> = discovery.repos.iter().map(|r| r.root.clone()).collect();
+        // Dropped non-repository folders keep their existing bulk import default.
+        let choices = RepoChoices::quick(discovery.repos);
         let group_name = cx.new(|cx| {
             TextField::new(
                 msg::UI_NESTED_ENTER_NEW_GROUP_NAME,
@@ -150,8 +153,7 @@ impl DesktopView {
                 target_group: discovery.group,
                 target_group_label,
             },
-            repos: discovery.repos,
-            selected,
+            choices,
             placement: default_placement,
             group_name,
             truncated: discovery.truncated,
@@ -167,55 +169,35 @@ impl DesktopView {
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
-        let total = form.repos.len();
-        let selected_count = form.selected.len();
-        let is_parent_mode = matches!(form.source, NestedDialogSource::Parent { .. });
-
-        let (heading, subtitle) = match &form.source {
-            NestedDialogSource::Parent {
-                parent_name,
-                parent_root,
-                ..
-            } => {
-                let title = tr_format!(UiNestedNestedRepositoriesFound, parent_name, total);
-                (title, parent_root.display().to_string())
-            }
+        let total = form.choices.repos.len();
+        let selected_count = form.choices.selected.len();
+        let scan = form.scan();
+        let is_parent_mode = scan.is_some();
+        let status = scan.and_then(|p| p.status(self));
+        let ready = status.is_none();
+        let can_confirm = selected_count > 0 && ready;
+        let matched = form.choices.visible.len();
+        let reviewing = form.reviewing();
+        let filtered = !reviewing && matched != total;
+        let hidden = form.choices.hidden;
+        let needs_review = hidden > 0;
+        let (heading, subtitle, primary_title) = match &form.source {
             NestedDialogSource::Container {
                 folder_name,
                 container_root,
-                ..
-            } => {
-                let title = tr_format!(UiNestedGitRepositoriesFound, folder_name, total);
-                (title, container_root.display().to_string())
-            }
-        };
-
-        let (primary_title, primary_desc, secondary_title, secondary_desc) = match &form.source {
-            NestedDialogSource::Parent { parent_name, .. } => (
-                tr!(UI_NESTED_NEST_UNDER_PARENT_REPO_RECOMMENDED).to_owned(),
-                tr_format!(
-                    UiNestedCollapsibleSubTreeUnderAggregatedSyncBadges,
-                    parent_name
-                ),
-                tr!(UI_NESTED_CREATE_SEPARATE_GROUP).to_owned(),
-                tr!(UI_NESTED_PLACE_SELECTED_REPOSITORIES_INTO_DEDICATED_BUSINESS_GROUP).to_owned(),
-            ),
-            NestedDialogSource::Container {
                 target_group,
                 target_group_label,
-                ..
             } => (
+                tr_format!(UiNestedGitRepositoriesFound, folder_name, total),
+                container_root.display().to_string(),
                 if target_group.is_some() {
                     tr_format!(UiNestedAddDirectly, target_group_label)
                 } else {
                     tr!(UI_NESTED_ADD_UNGROUPED).to_owned()
                 },
-                tr!(UI_NESTED_IMPORT_SELECTED_REPOSITORIES_WITHOUT_CREATING_NEW_GROUP).to_owned(),
-                tr!(UI_NESTED_CREATE_GROUP_FOLDER_RECOMMENDED).to_owned(),
-                tr!(UI_NESTED_CREATE_DEDICATED_GROUP_MONITOR_FETCH_ALL_IMPORTED).to_owned(),
             ),
+            NestedDialogSource::Parent(_) => (String::new(), String::new(), String::new()),
         };
-
         let choice_card = |id: &'static str,
                            active: bool,
                            title: String,
@@ -288,48 +270,77 @@ impl DesktopView {
                 }))
         };
 
-        // Order cards so the recommended one always appears on the left.
-        let cards_row = if is_parent_mode {
-            div()
-                .flex()
-                .gap(px(8.))
-                .child(choice_card(
-                    "nested-mode-primary",
-                    form.placement == NestedPlacementChoice::Primary,
-                    primary_title,
-                    primary_desc,
-                    NestedPlacementChoice::Primary,
-                ))
-                .child(choice_card(
-                    "nested-mode-new-group",
-                    form.placement == NestedPlacementChoice::NewGroup,
-                    secondary_title,
-                    secondary_desc,
-                    NestedPlacementChoice::NewGroup,
-                ))
+        let warning = if ready && form.truncated {
+            Some(tr!(NESTED_LIMIT))
+        } else if ready && scan.is_some_and(ScanPanel::unreadable) {
+            Some(tr!(NESTED_UNREADABLE))
+        } else {
+            None
+        };
+        let header = if let Some(panel) = scan {
+            self.scan_heading(panel, warning, cx)
         } else {
             div()
                 .flex()
-                .gap(px(8.))
-                .child(choice_card(
-                    "nested-mode-new-group",
-                    form.placement == NestedPlacementChoice::NewGroup,
-                    secondary_title,
-                    secondary_desc,
-                    NestedPlacementChoice::NewGroup,
-                ))
-                .child(choice_card(
-                    "nested-mode-primary",
-                    form.placement == NestedPlacementChoice::Primary,
-                    primary_title,
-                    primary_desc,
-                    NestedPlacementChoice::Primary,
-                ))
+                .flex_col()
+                .gap(px(4.))
+                .child(dialog_heading(heading))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme().muted))
+                        .child(tr!(UI_NESTED_LIST_ONLY)),
+                )
+                .child(
+                    elide(subtitle)
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme().subtle)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(choice_card(
+                            "nested-mode-new-group",
+                            form.placement == NestedPlacementChoice::NewGroup,
+                            tr!(UI_NESTED_CREATE_GROUP_FOLDER_RECOMMENDED).into(),
+                            tr!(UI_NESTED_CREATE_DEDICATED_GROUP_MONITOR_FETCH_ALL_IMPORTED).into(),
+                            NestedPlacementChoice::NewGroup,
+                        ))
+                        .child(choice_card(
+                            "nested-mode-primary",
+                            form.placement == NestedPlacementChoice::Primary,
+                            primary_title,
+                            tr!(UI_NESTED_IMPORT_SELECTED_REPOSITORIES_WITHOUT_CREATING_NEW_GROUP)
+                                .into(),
+                            NestedPlacementChoice::Primary,
+                        )),
+                )
         };
-
-        let list_max_height = (viewport_height - px(370.)).clamp(px(140.), px(280.));
-        let selection_summary = tr_format!(UiNestedSelected, selected_count, total);
-
+        // A scan, a filter or a warning must never move the mode switch or
+        // the confirmation button. Only the viewport and UI scale size the list.
+        let scale = (self.ui_scale as f32 / 100.).max(1.);
+        let list_height = if is_parent_mode {
+            (viewport_height - px(276. + 96. * scale)).clamp(px(55.), px(204.))
+        } else {
+            let extra =
+                (usize::from(warning.is_some()) + usize::from(form.error.is_some())) as f32 * 30.;
+            let available =
+                (viewport_height - px(315. + 75. * scale + extra)).clamp(px(55.), px(280.));
+            (px(28.) * matched as f32).min(available)
+        };
+        let selection_summary = if reviewing {
+            tr_format!(UiNestedSelected, selected_count, total = matched)
+        } else if filtered {
+            tr_format!(NestedSelectionFiltered, selected = selected_count, matched)
+        } else {
+            tr_format!(UiNestedSelected, selected_count, total)
+        };
+        let status_line = if matched == 0 && !ready {
+            tr!(NESTED_RESULTS).to_owned()
+        } else {
+            status.clone().unwrap_or(selection_summary)
+        };
         let list_card = div()
             .flex()
             .flex_col()
@@ -340,7 +351,7 @@ impl DesktopView {
             .overflow_hidden()
             .child(
                 div()
-                    .h(px(30.))
+                    .h(px(if is_parent_mode { 38. } else { 30. }))
                     .px(px(10.))
                     .flex()
                     .items_center()
@@ -353,219 +364,340 @@ impl DesktopView {
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme().muted))
-                            .child(selection_summary),
+                            .child(elide(status_line))
+                            .min_w_0(),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                text_button("nested-select-all", tr!(COMMON_SELECT_ALL), false)
-                                    .h(px(21.))
-                                    .px(px(7.))
-                                    .text_size(px(11.))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        if let Some(Overlay::Dialog(Dialog::AdoptNested(form))) =
-                                            &mut view.overlay
-                                        {
-                                            form.selected =
-                                                form.repos.iter().map(|r| r.root.clone()).collect();
-                                            form.error = None;
-                                            cx.notify();
-                                        }
-                                    })),
+                    .when(ready && needs_review, |bar| {
+                        bar.child(
+                            subtle_action(
+                                "nested-hidden",
+                                tr_format!(NestedHidden, count = hidden),
                             )
-                            .child(
-                                text_button("nested-select-none", tr!(UI_NESTED_CLEAR), false)
+                            .on_click(cx.listener(|v, _, w, cx| v.review_nested_choices(w, cx))),
+                        )
+                    })
+                    .when(!ready && total > 0, |bar| {
+                        bar.child(
+                            elide(tr!(NESTED_RETAINED))
+                                .text_size(px(11.))
+                                .text_color(rgb(theme().subtle)),
+                        )
+                    })
+                    .when(ready && matched > 0, |bar| {
+                        bar.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    text_button(
+                                        "nested-select-all",
+                                        if filtered {
+                                            tr!(NESTED_MATCHES)
+                                        } else {
+                                            tr!(COMMON_SELECT_ALL)
+                                        },
+                                        false,
+                                    )
                                     .h(px(21.))
                                     .px(px(7.))
                                     .text_size(px(11.))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        if let Some(Overlay::Dialog(Dialog::AdoptNested(form))) =
-                                            &mut view.overlay
-                                        {
-                                            form.selected.clear();
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                    ),
-            )
-            .child({
-                let row_h = px(28.);
-                let list_h = (row_h * total as f32).min(list_max_height);
-                let weak_view = cx.weak_entity();
-                div().py(px(4.)).px(px(4.)).child(
-                    gpui::uniform_list("nested-repo-checklist", total, move |range, window, cx| {
-                        let Some(entity) = weak_view.upgrade() else {
-                            return Vec::new();
-                        };
-                        let view = entity.read(cx);
-                        let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &view.overlay else {
-                            return Vec::new();
-                        };
-                        range
-                            .filter_map(|idx| {
-                                let repo = form.repos.get(idx)?;
-                                let checked = form.selected.contains(&repo.root);
-                                let path = repo.root.clone();
-                                Some(
-                                    div()
-                                        .id(("nested-item", idx))
-                                        .role(Role::CheckBox)
-                                        .aria_label(repo.name.clone())
-                                        .aria_toggled(if checked {
-                                            Toggled::True
-                                        } else {
-                                            Toggled::False
-                                        })
-                                        .tab_index(0)
-                                        .h(row_h)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .px(px(8.))
-                                        .rounded(px(4.))
-                                        .hover(|s| s.bg(rgb(theme().hover)))
-                                        .child(
-                                            div()
-                                                .w(px(14.))
-                                                .h(px(14.))
-                                                .flex_shrink_0()
-                                                .rounded(px(3.))
-                                                .border_1()
-                                                .border_color(rgb(if checked {
-                                                    theme().brand_border
-                                                } else {
-                                                    theme().border
-                                                }))
-                                                .bg(rgb(if checked {
-                                                    theme().primary_bg
-                                                } else {
-                                                    theme().chrome
-                                                }))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(10.))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(rgb(theme().primary_text))
-                                                .child(if checked { "✓" } else { "" }),
-                                        )
-                                        .child(icon(
-                                            Icon::Folder,
-                                            if checked {
-                                                theme().brand
-                                            } else {
-                                                theme().subtle
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .items_baseline()
-                                                .gap(px(8.))
-                                                .child(
-                                                    elide(repo.name.clone())
-                                                        .flex_shrink_0()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(if checked {
-                                                            theme().text
-                                                        } else {
-                                                            theme().subtle
-                                                        })),
-                                                )
-                                                .child(
-                                                    elide(repo.relative_path.clone())
-                                                        .flex_1()
-                                                        .text_size(px(11.))
-                                                        .text_color(rgb(theme().subtle)),
-                                                ),
-                                        )
-                                        .on_click(window.listener_for(
-                                            &entity,
-                                            move |view, _, _, cx| {
-                                                if let Some(Overlay::Dialog(Dialog::AdoptNested(
-                                                    form,
-                                                ))) = &mut view.overlay
-                                                {
-                                                    if !form.selected.remove(&path) {
-                                                        form.selected.insert(path.clone());
-                                                    }
-                                                    form.error = None;
-                                                    cx.notify();
-                                                }
-                                            },
-                                        )),
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            if let Some(Overlay::Dialog(Dialog::AdoptNested(
+                                                form,
+                                            ))) = &mut view.overlay
+                                            {
+                                                form.toggle_matches(true);
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
                                 )
-                            })
-                            .collect()
-                    })
-                    .track_scroll(&self.adopt_nested_scroll)
-                    .h(list_h)
-                    .w_full(),
+                                .child(
+                                    text_button(
+                                        "nested-select-none",
+                                        if filtered {
+                                            tr!(NESTED_CLEAR_MATCHES)
+                                        } else {
+                                            tr!(UI_NESTED_CLEAR)
+                                        },
+                                        false,
+                                    )
+                                    .h(px(21.))
+                                    .px(px(7.))
+                                    .text_size(px(11.))
+                                    .on_click(cx.listener(
+                                        |view, _, _, cx| {
+                                            if let Some(Overlay::Dialog(Dialog::AdoptNested(
+                                                form,
+                                            ))) = &mut view.overlay
+                                            {
+                                                form.toggle_matches(false);
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
+                                ),
+                        )
+                    }),
+            )
+            .when(matched == 0, |d| {
+                let empty = if let Some(message) = status.clone() {
+                    message
+                } else if filtered {
+                    tr!(NESTED_NO_MATCH).to_owned()
+                } else {
+                    tr!(NESTED_NO_NEW).to_owned()
+                };
+                d.child(
+                    div()
+                        .h(list_height + px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgb(theme().muted))
+                        .text_size(px(12.))
+                        .child(icon(Icon::Search, theme().subtle))
+                        .child(empty)
+                        .when(
+                            ready && !filtered && scan.is_some_and(ScanPanel::empty_hint),
+                            |b| b.child(div().text_size(px(11.)).child(tr!(NESTED_TRY_DEEP))),
+                        )
+                        .when_some(scan.and_then(ScanPanel::failure), |b, err| {
+                            b.child(
+                                elide(err.to_owned())
+                                    .text_size(px(11.))
+                                    .text_color(rgb(theme().error)),
+                            )
+                        }),
                 )
+            })
+            .when(matched > 0, |d| {
+                d.child({
+                    let row_h = px(if is_parent_mode { 34. } else { 28. });
+                    let list_h = list_height;
+                    let weak_view = cx.weak_entity();
+                    let list = gpui::uniform_list(
+                        "nested-repo-checklist",
+                        matched,
+                        move |range, window, cx| {
+                            let Some(entity) = weak_view.upgrade() else {
+                                return Vec::new();
+                            };
+                            let view = entity.read(cx);
+                            let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &view.overlay
+                            else {
+                                return Vec::new();
+                            };
+                            range
+                                .filter_map(|idx| {
+                                    let repo =
+                                        form.choices.repos.get(*form.choices.visible.get(idx)?)?;
+                                    let checked = form.choices.selected.contains(&repo.root);
+                                    let path = repo.root.clone();
+                                    Some(
+                                        div()
+                                            .id(("nested-item", idx))
+                                            .w_full()
+                                            .min_w_0()
+                                            .when(checked, |r| r.bg(rgb(theme().brand_bg)))
+                                            .role(Role::CheckBox)
+                                            .aria_label(repo.relative_path.clone())
+                                            .tooltip(tooltip(repo.root.display().to_string()))
+                                            .aria_toggled(if checked {
+                                                Toggled::True
+                                            } else {
+                                                Toggled::False
+                                            })
+                                            .when(ready, |r| {
+                                                r.tab_index(0)
+                                                    .cursor_pointer()
+                                                    .focus_visible(|s| s.bg(rgb(theme().active)))
+                                            })
+                                            .when(!ready, |r| r.opacity(0.58))
+                                            .h(row_h)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .px(px(8.))
+                                            .rounded(px(4.))
+                                            .when(ready, |row| {
+                                                row.hover(|s| s.bg(rgb(theme().hover)))
+                                            })
+                                            .child(super::daily::check_indicator(checked))
+                                            .child(icon(
+                                                Icon::RepoBook,
+                                                if checked {
+                                                    theme().brand
+                                                } else {
+                                                    theme().muted
+                                                },
+                                            ))
+                                            .child(
+                                                elide(repo.name.clone())
+                                                    .text_ellipsis_middle()
+                                                    .max_w(px(235.))
+                                                    .text_size(px(12.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme().text)),
+                                            )
+                                            .when_some(
+                                                repo.relative_path.rsplit_once('/'),
+                                                |d, (parent, _)| {
+                                                    d.child(
+                                                        elide(parent.to_owned())
+                                                            .text_ellipsis_middle()
+                                                            .flex_1()
+                                                            .text_size(px(11.5))
+                                                            .text_color(rgb(theme().subtle)),
+                                                    )
+                                                },
+                                            )
+                                            .when(ready, |d| {
+                                                d.on_click(window.listener_for(
+                                                    &entity,
+                                                    move |view, _, _, cx| {
+                                                        if let Some(Overlay::Dialog(
+                                                            Dialog::AdoptNested(form),
+                                                        )) = &mut view.overlay
+                                                        {
+                                                            if !form.choices.selected.remove(&path)
+                                                            {
+                                                                form.choices
+                                                                    .selected
+                                                                    .insert(path.clone());
+                                                            }
+                                                            form.error = None;
+                                                            cx.notify();
+                                                        }
+                                                    },
+                                                ))
+                                            }),
+                                    )
+                                })
+                                .collect()
+                        },
+                    )
+                    .track_scroll(&self.adopt_nested_scroll)
+                    .h_full()
+                    .flex_1()
+                    .min_w_0();
+                    div()
+                        .p(px(4.))
+                        .child(div().flex().h(list_h).child(list).when_some(
+                            scan.filter(|_| row_h * matched as f32 > list_h),
+                            |row, panel| {
+                                row.child(
+                                    panel.scrollbar.render(
+                                        div()
+                                            .id("nested-scan-scrollbar")
+                                            .w(px(12.))
+                                            .h_full()
+                                            .flex_shrink_0(),
+                                        self.adopt_nested_scroll.clone(),
+                                        |_, _| {},
+                                        |_| None,
+                                    ),
+                                )
+                            },
+                        ))
+                })
             });
 
-        let confirm_label = if is_parent_mode {
+        let confirm_label = if needs_review {
+            tr_format!(NestedReviewSelected, count = selected_count)
+        } else if is_parent_mode {
             tr_format!(UiNestedAdoptSelected, selected_count)
         } else {
             tr_format!(UiNestedImportSelected, selected_count)
         };
 
-        let parent_for_dismiss = match &form.source {
-            NestedDialogSource::Parent { parent_id, .. } => Some(*parent_id),
-            NestedDialogSource::Container { .. } => None,
-        };
-
+        let parent_for_dismiss = scan
+            .filter(|panel| {
+                panel.suggested
+                    && ready
+                    && total > 0
+                    && !filtered
+                    && !reviewing
+                    && form.error.is_none()
+                    && selected_count == 0
+            })
+            .map(|p| p.parent.id);
         div()
             .flex()
             .flex_col()
             .gap(px(10.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .child(dialog_heading(heading))
-                    .child(div().text_size(px(12.)).text_color(rgb(theme().muted)).child(tr!(UI_NESTED_LIST_ONLY)))
-                    .child(
-                        elide(subtitle)
-                            .text_size(px(11.5))
-                            .text_color(rgb(theme().subtle)),
-                    ),
-            )
-            .child(cards_row)
-            .when(form.placement == NestedPlacementChoice::NewGroup, |col| {
-                col.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(rgb(theme().muted))
-                                .child(tr!(UI_NESTED_NEW_GROUP_NAME)),
-                        )
-                        .child(form.group_name.clone()),
-                )
+            .child(header)
+            .when_some(scan, |col, panel| {
+                if reviewing {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .min_w_0()
+                            .h(gpui::rems(1.625))
+                            .gap(px(8.))
+                            .child(
+                                subtle_action(
+                                    "nested-back-to-matches",
+                                    tr!(NESTED_BACK_TO_MATCHES),
+                                )
+                                .on_click(
+                                    cx.listener(|v, _, w, cx| v.return_to_nested_matches(w, cx)),
+                                ),
+                            )
+                            .child(icon(Icon::Search, theme().subtle))
+                            .child(
+                                elide(panel.filter.read(cx).text().to_owned())
+                                    .flex_1()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(theme().muted)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(tr!(NESTED_REVIEW_TITLE)),
+                            ),
+                    )
+                } else {
+                    col.child(panel.filter.clone())
+                }
             })
+            .when(
+                !is_parent_mode && form.placement == NestedPlacementChoice::NewGroup,
+                |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(theme().muted))
+                                    .child(tr!(UI_NESTED_NEW_GROUP_NAME)),
+                            )
+                            .child(form.group_name.clone()),
+                    )
+                },
+            )
             .child(list_card)
-            .when(form.truncated, |col| {
+            .when_some(warning.filter(|_| !is_parent_mode), |col, text| {
                 col.child(
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(theme().warning))
-                        .child(tr!(
-                            UI_NESTED_SCAN_REACHED_DIRECTORY_SAFETY_LIMIT_DEEPER_DIRECTORIES
-                        )),
+                        .child(text),
                 )
             })
-            .children(form.error.clone().map(|err| {
+            .when_some(scan, |col, panel| {
+                col.child(self.scan_destination(panel, form, cx))
+            })
+            .children(form.error.clone().filter(|_| !is_parent_mode).map(|err| {
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb(theme().error))
@@ -577,25 +709,62 @@ impl DesktopView {
                     .items_center()
                     .justify_between()
                     .pt(px(4.))
-                    .child(div().when_some(parent_for_dismiss, |left, parent_id| {
-                        left.child(
-                            text_button("nested-dismiss-all", tr!(UI_NESTED_IGNORE_THESE), false)
-                                .text_color(rgb(theme().subtle))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    let Some(Overlay::Dialog(Dialog::AdoptNested(active)))=&view.overlay else {return};
-                                    if !matches!(active.source,NestedDialogSource::Parent{parent_id:id,..} if id==parent_id){return}
-                                    let paths=active.repos.iter().map(|r|r.root.clone()).collect();
-                                    view.close_overlay(window, cx);
-                                    view.dispatch(
-                                        Action::DismissNested {
-                                            parent: parent_id,
-                                            paths,
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .when(is_parent_mode && parent_for_dismiss.is_none(), |b| {
+                                b.child(
+                                    elide(
+                                        form.error
+                                            .clone()
+                                            .unwrap_or_else(|| tr!(NESTED_LIST_ONLY).into()),
+                                    )
+                                    .text_size(px(11.))
+                                    .text_color(rgb(
+                                        if form.error.is_some() {
+                                            theme().error
+                                        } else {
+                                            theme().muted
                                         },
-                                        cx,
-                                    );
-                                })),
-                        )
-                    }))
+                                    )),
+                                )
+                            })
+                            .when_some(parent_for_dismiss, |left, parent_id| {
+                                left.child(
+                                    subtle_action("nested-dismiss-all", tr!(NESTED_IGNORE))
+                                        .text_color(rgb(theme().subtle))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            let Some(Overlay::Dialog(Dialog::AdoptNested(active))) =
+                                                &view.overlay
+                                            else {
+                                                return;
+                                            };
+                                            if !active.scan().is_some_and(|p| {
+                                                p.parent.id == parent_id && p.ready(view)
+                                            }) {
+                                                return;
+                                            }
+                                            let paths = active
+                                                .choices
+                                                .repos
+                                                .iter()
+                                                .map(|r| r.root.clone())
+                                                .collect();
+                                            view.close_overlay(window, cx);
+                                            view.dispatch(
+                                                Action::DismissNested {
+                                                    parent: parent_id,
+                                                    paths,
+                                                },
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .flex()
@@ -605,28 +774,56 @@ impl DesktopView {
                                 text_button("nested-cancel", tr!(COMMON_CANCEL), false).on_click(
                                     cx.listener(|view, _, window, cx| {
                                         view.close_overlay(window, cx);
-                                        view.dispatch(Action::ClearContainerDiscovery, cx);
                                     }),
                                 ),
                             )
                             .child(
-                                command_button(
-                                    "nested-confirm",
-                                    confirm_label,
-                                    true,
-                                    selected_count > 0,
-                                )
-                                .when(selected_count > 0, |btn| {
-                                    btn.on_click(cx.listener(|view, _, window, cx| {
-                                        view.submit_adopt_nested(window, cx);
-                                    }))
-                                }),
+                                command_button("nested-confirm", confirm_label, true, can_confirm)
+                                    .when(can_confirm, |btn| {
+                                        btn.on_click(cx.listener(
+                                            |view, event: &gpui::ClickEvent, window, cx| {
+                                                // A double click on Review must not confirm it as well.
+                                                if event.click_count() <= 1 {
+                                                    view.submit_adopt_nested(window, cx);
+                                                }
+                                            },
+                                        ))
+                                    }),
                             ),
                     ),
             )
     }
 
+    fn review_nested_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &mut self.overlay
+            && form.choices.hidden > 0
+        {
+            form.choices.review();
+            form.error = None;
+            self.adopt_nested_scroll = gpui::UniformListScrollHandle::new();
+            self.overlay_focus.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn return_to_nested_matches(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &mut self.overlay
+            && let NestedDialogSource::Parent(panel) = &form.source
+        {
+            form.choices.refilter(panel.filter.read(cx).text());
+            form.error = None;
+            self.adopt_nested_scroll = gpui::UniformListScrollHandle::new();
+            panel.filter.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn submit_adopt_nested(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &self.overlay
+            && form.scan().is_some_and(|p| !p.ready(self))
+        {
+            return;
+        }
         let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &mut self.overlay else {
             return;
         };
@@ -635,17 +832,15 @@ impl DesktopView {
         {
             return;
         }
-        if form.selected.is_empty() {
+        if form.choices.hidden > 0 {
+            self.review_nested_choices(window, cx);
+            return;
+        }
+        let Some(paths) = form.choices.import_paths() else {
             form.error = Some(tr!(UI_NESTED_SELECT_LEAST_ONE_REPOSITORY).into());
             cx.notify();
             return;
-        }
-        let paths: Vec<PathBuf> = form
-            .repos
-            .iter()
-            .filter(|r| form.selected.contains(&r.root))
-            .map(|r| r.root.clone())
-            .collect();
+        };
         let placement = form.placement;
         let group_name = form.group_name.read(cx).text().trim().to_owned();
         if placement == NestedPlacementChoice::NewGroup && group_name.is_empty() {
@@ -653,24 +848,22 @@ impl DesktopView {
             cx.notify();
             return;
         }
-        let source = form.source.clone();
-        self.close_overlay(window, cx);
+        let source = &form.source;
         match source {
-            NestedDialogSource::Parent { parent_id, .. } => {
+            NestedDialogSource::Parent(panel) => {
+                let parent = panel.parent.clone();
+                let scope = panel.scope();
+                self.close_overlay(window, cx);
                 let mode = match placement {
                     NestedPlacementChoice::Primary => NestedAdoptMode::UnderParent,
                     NestedPlacementChoice::NewGroup => NestedAdoptMode::NewGroup(group_name),
                 };
-                self.dispatch(
-                    Action::AdoptNested {
-                        parent: parent_id,
-                        paths,
-                        mode,
-                    },
-                    cx,
-                );
+                self.workspace.adopt_scanned(parent, scope, paths, mode);
+                cx.notify();
             }
             NestedDialogSource::Container { target_group, .. } => {
+                let target_group = *target_group;
+                self.close_overlay(window, cx);
                 let new_group_name =
                     (placement == NestedPlacementChoice::NewGroup).then_some(group_name);
                 self.dispatch(
