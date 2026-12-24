@@ -223,9 +223,19 @@ pub fn should_auto_check(last_check_epoch: u64, now_epoch: u64) -> bool {
 
 /// 请求 GitHub Releases API 检测是否有更新版本（内置瞬态故障重试与 macOS 系统代理探测）。
 pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome, String> {
+    let json = latest_release_json(current_version, None)?;
+    evaluate_release_json(&json, current_version)
+}
+
+fn latest_release_json(
+    current_version: &str,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<String, String> {
     let user_agent = format!("GitHalo/{current_version}");
     let header_ua = format!("User-Agent: {user_agent}");
     let args = [
+        "--disable",
+        "--globoff",
         "--proto",
         "=https",
         "--proto-redir",
@@ -245,17 +255,18 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
         "-H",
     ];
     let extra = [header_ua, LATEST_RELEASE_API.to_owned()];
-    let attempts = resolve_updater_proxy_attempts(LATEST_RELEASE_API, 3)?;
+    let attempts =
+        resolve_updater_proxy_attempts(LATEST_RELEASE_API, if cancel.is_some() { 1 } else { 3 })?;
     let backoff = [Duration::from_millis(600), Duration::from_millis(1500)];
 
     for (idx, attempt) in attempts.iter().enumerate() {
-        let output = run_curl_capture(&args, &extra, attempt, None, 2 * 1024 * 1024)
+        let output = run_curl_capture(&args, &extra, attempt, cancel, 2 * 1024 * 1024)
             .map_err(|e| tr_format!(UpdaterFailedRunSystemCurlCheckUpdates, e))?;
 
         if output.exit_code == Some(0) {
             let body = String::from_utf8(output.stdout)
                 .map_err(|_| tr!(UPDATER_UPDATE_SERVICE_RETURNED_INVALID_RESPONSE).to_owned())?;
-            return evaluate_release_json(&body, current_version);
+            return Ok(body);
         }
 
         let lower = output.stderr.to_ascii_lowercase();
@@ -276,6 +287,55 @@ pub fn check_latest_release(current_version: &str) -> Result<CheckUpdateOutcome,
     }
 
     Err(tr!(UPDATER_UPDATE_CHECK_FAILED_UPDATER).into())
+}
+
+/// Explicit connectivity test only. Never download the package, populate
+/// the update cache or assume that a successful HEAD verifies its contents.
+pub fn probe_mirror(base: &str, cancel: &Arc<AtomicBool>) -> Result<(), String> {
+    let base = validate_update_mirror_url(base)?;
+    let release = parse_github_release_json(&latest_release_json(
+        env!("CARGO_PKG_VERSION"),
+        Some(cancel),
+    )?)?;
+    let asset = release.asset_url.as_deref().ok_or_else(|| {
+        tr!(UPDATER_NO_PACKAGE_AVAILABLE_PLATFORM_CHOOSE_MANUAL_DOWNLOAD).to_owned()
+    })?;
+    let sha = release
+        .sha256_url
+        .as_deref()
+        .ok_or_else(|| tr!(UPDATER_MIRROR_NEEDS_CHECKSUM).to_owned())?;
+    let url = mirror_package_url(asset, Some(sha), &base).map_err(|e| e.message)?;
+    let _ = fetch_expected_sha256(sha, cancel)?;
+    check_cancelled(cancel)?;
+    let attempts = resolve_updater_proxy_attempts(&url, 1)?;
+    let attempt = attempts
+        .first()
+        .ok_or_else(|| tr!(UPDATER_MIRROR_TEST_FAILED).to_owned())?;
+    let args = [
+        "--disable",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--location",
+        "--fail",
+        "--silent",
+        "--head",
+        "--connect-timeout",
+        "4",
+        "--max-time",
+        "8",
+        "--write-out",
+        "%{stderr}%{http_code}",
+        &url,
+    ];
+    let output = run_curl_capture(&args, &[], attempt, Some(cancel), 64 * 1024)?;
+    if output.exit_code == Some(0) && output.stderr.trim().starts_with('2') {
+        Ok(())
+    } else {
+        Err(tr!(UPDATER_MIRROR_TEST_FAILED).into())
+    }
 }
 
 /// 解析 GitHub Release JSON 并与当前版本比对。
@@ -323,74 +383,41 @@ pub fn validate_update_mirror_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err(tr!(UPDATER_MIRROR_URL_EMPTY).to_owned());
     }
-    if trimmed
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        || trimmed.contains('\\')
+    let invalid = || tr!(UPDATER_MIRROR_URL_INVALID).to_owned();
+    if raw.len() > 2048
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.contains(['\\', '{', '}', '?', '#'])
     {
-        return Err(tr!(UPDATER_MIRROR_URL_INVALID).to_owned());
+        return Err(invalid());
     }
-    let Some((scheme, rest)) = trimmed.split_once("://") else {
-        return Err(tr!(UPDATER_MIRROR_URL_MUST_USE_HTTPS).to_owned());
-    };
+    let (scheme, rest) = trimmed
+        .split_once("://")
+        .ok_or_else(|| tr!(UPDATER_MIRROR_URL_MUST_USE_HTTPS).to_owned())?;
     if !scheme.eq_ignore_ascii_case("https") {
-        return Err(tr!(UPDATER_MIRROR_URL_MUST_USE_HTTPS).to_owned());
+        return Err(tr!(UPDATER_MIRROR_URL_MUST_USE_HTTPS).into());
     }
-    if rest.contains(['?', '#']) {
-        return Err(tr!(UPDATER_MIRROR_URL_INVALID).to_owned());
-    }
-    let authority = rest.split('/').next().unwrap_or("");
-    if !is_valid_mirror_authority(authority) {
-        return Err(tr!(UPDATER_MIRROR_URL_INVALID).to_owned());
-    }
-    let rest = rest.trim_end_matches('/');
-    Ok(format!("https://{rest}/"))
-}
-
-fn is_valid_mirror_authority(authority: &str) -> bool {
-    if authority.is_empty() || authority.contains('@') {
-        return false;
-    }
-    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
-        let Some((ipv6, suffix)) = after_bracket.split_once(']') else {
-            return false;
-        };
-        if ipv6.is_empty() {
-            return false;
-        }
-        match suffix {
-            "" => (ipv6, None),
-            _ => match suffix.strip_prefix(':') {
-                Some(port) => (ipv6, Some(port)),
-                None => return false,
-            },
-        }
-    } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) => {
-                if host.contains(':') {
-                    return false;
-                }
-                (host, Some(port))
-            }
-            None => (authority, None),
-        }
-    };
-    if host.is_empty()
-        || host.bytes().any(|b| {
-            b.is_ascii_control()
-                || b.is_ascii_whitespace()
-                || matches!(b, b'@' | b'[' | b']' | b'/' | b'\\' | b'?' | b'#')
-        })
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.ends_with(':')
+        || path.contains(['[', ']'])
     {
-        return false;
+        return Err(invalid());
     }
-    if let Some(port) = port
-        && port.parse::<u16>().ok().filter(|&p| p > 0).is_none()
+    let url = url::Url::parse(trimmed).map_err(|_| invalid())?;
+    if url.scheme() != "https"
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port() == Some(0)
     {
-        return false;
+        return Err(invalid());
     }
-    true
+    let prefix = format!("{}/", url.as_str().trim_end_matches('/'));
+    if prefix.len() > 2048 {
+        return Err(invalid());
+    }
+    Ok(prefix)
 }
 
 /// 将官方 Release 安装包地址转换为镜像地址：`<镜像前缀><官方地址>`。
@@ -398,120 +425,175 @@ fn is_valid_mirror_authority(authority: &str) -> bool {
 pub fn resolve_mirror_asset_url(asset_url: &str, mirror_base: &str) -> Result<String, String> {
     let mirror = validate_update_mirror_url(mirror_base)?;
     let official = asset_url.trim();
-    if official
-        .bytes()
-        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
-        || !official.starts_with(GITHUB_RELEASE_DOWNLOAD_PREFIX)
-        || official.len() == GITHUB_RELEASE_DOWNLOAD_PREFIX.len()
-    {
+    let valid = official
+        .strip_prefix(GITHUB_RELEASE_DOWNLOAD_PREFIX)
+        .and_then(|suffix| suffix.split_once('/'))
+        .is_some_and(|(tag, file)| {
+            [tag, file].into_iter().all(|part| {
+                !part.is_empty()
+                    && !part.starts_with('.')
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b))
+            })
+        });
+    if !valid {
         return Err(tr!(UPDATER_MIRROR_UNSUPPORTED_DOWNLOAD_URL).to_owned());
     }
     Ok(format!("{mirror}{official}"))
 }
 
-/// 后台下载新版本安装包并完成校验与准备。
+/// Only a failure specific to a mirror warrants offering an official retry.
+#[derive(Debug)]
+pub struct DownloadError {
+    pub message: String,
+    pub retry_official: bool,
+}
+
+impl From<String> for DownloadError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry_official: false,
+        }
+    }
+}
+
+fn mirror_error(message: String) -> DownloadError {
+    DownloadError {
+        message,
+        retry_official: true,
+    }
+}
+
+const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+
+fn package_limit(size: Option<u64>) -> Result<u64, String> {
+    match size {
+        Some(0) => Err(tr!(UPDATER_INVALID_DOWNLOAD_SIZE).into()),
+        Some(n) if n > MAX_PACKAGE => Err(tr!(UPDATER_INVALID_DOWNLOAD_SIZE).into()),
+        _ => Ok(size.unwrap_or(MAX_PACKAGE)),
+    }
+}
+
+fn mirror_package_url(
+    asset: &str,
+    checksum: Option<&str>,
+    mirror: &str,
+) -> Result<String, DownloadError> {
+    let url = resolve_mirror_asset_url(asset, mirror).map_err(mirror_error)?;
+    if !checksum.is_some_and(|sha| sha.strip_suffix(".sha256") == Some(asset)) {
+        return Err(mirror_error(tr!(UPDATER_MIRROR_NEEDS_CHECKSUM).to_owned()));
+    }
+    Ok(url)
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(AtomicOrdering::Relaxed) {
+        return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
+    }
+    Ok(())
+}
+
+/// Only a verified file may be reused across attempts or sources.
+fn cached_package(path: &Path, expected: Option<&str>, size: Option<u64>) -> bool {
+    expected.is_some_and(|sha| {
+        fs::symlink_metadata(path).is_ok_and(|m| {
+            m.is_file() && m.len() <= MAX_PACKAGE && size.is_none_or(|n| n == m.len())
+        }) && compute_file_sha256(path).is_ok_and(|actual| actual.eq_ignore_ascii_case(sha))
+    })
+}
+
 pub fn download_and_prepare_update(
     release: &ReleaseInfo,
     mirror_base: Option<&str>,
     force_redownload: bool,
     cancel: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(DownloadProgress),
-) -> Result<PreparedUpdate, String> {
-    let Some(asset_url) = release.asset_url.as_deref() else {
-        return Err(tr!(UPDATER_NO_PACKAGE_AVAILABLE_PLATFORM_CHOOSE_MANUAL_DOWNLOAD).into());
-    };
-    // 镜像地址在创建缓存目录前校验，无效配置直接给出明确错误。
-    let mirror_download_url = match mirror_base {
-        Some(base) => Some(resolve_mirror_asset_url(asset_url, base)?),
-        None => None,
-    };
+) -> Result<PreparedUpdate, DownloadError> {
+    let asset_url = release.asset_url.as_deref().ok_or_else(|| {
+        tr!(UPDATER_NO_PACKAGE_AVAILABLE_PLATFORM_CHOOSE_MANUAL_DOWNLOAD).to_owned()
+    })?;
     let asset_name = release
         .asset_name
-        .clone()
-        .ok_or(tr!(UPDATER_MISSING_UPDATE_PACKAGE_FILENAME_PLATFORM))?;
+        .as_deref()
+        .ok_or_else(|| tr!(UPDATER_MISSING_UPDATE_PACKAGE_FILENAME_PLATFORM).to_owned())?;
     validate_single_path_segment(&release.version, tr!(UPDATER_VERSION_NUMBER))?;
-    validate_single_path_segment(&asset_name, tr!(UPDATER_PACKAGE_FILENAME))?;
-
+    validate_single_path_segment(asset_name, tr!(UPDATER_PACKAGE_FILENAME))?;
+    package_limit(release.asset_size)?;
+    let mirror_url = mirror_base
+        .map(|m| mirror_package_url(asset_url, release.sha256_url.as_deref(), m))
+        .transpose()?;
+    #[cfg(windows)]
+    if release.sha256_url.is_none() {
+        return Err(tr!(UPDATER_WINDOWS_UPDATE_PACKAGE_MISSING_ITS_SHA_256)
+            .to_owned()
+            .into());
+    }
+    // The shared version cache and macOS extraction directory have one writer.
+    // A cancelled job may still be finishing a mount or signature check.
+    // This function runs exclusively on the downloader thread.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _writer = WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    check_cancelled(cancel)?;
+    let expected = release
+        .sha256_url
+        .as_deref()
+        .map(|url| fetch_expected_sha256(url, cancel))
+        .transpose()?;
+    check_cancelled(cancel)?;
     let updates_root = updates_cache_root()?;
-    fs::create_dir_all(&updates_root)
-        .map_err(|e| tr_format!(UpdaterFailedCreateUpdateCacheDirectory, e))?;
-    cleanup_old_update_dirs(&updates_root, &release.version);
-
     let version_dir = updates_root.join(&release.version);
     fs::create_dir_all(&version_dir)
         .map_err(|e| tr_format!(UpdaterFailedCreateVersionCacheDirectory, e))?;
-    let package_path = version_dir.join(&asset_name);
-    let partial_path = version_dir.join(format!("{asset_name}.part"));
-    let _ = fs::remove_file(&partial_path);
-
-    // 若 Release 发布了 `.sha256` 校验文件，下载失败必须直接报错，绝不静默跳过完整性校验。
-    let expected_sha256 = if let Some(sha_url) = release.sha256_url.as_deref() {
-        Some(fetch_expected_sha256(sha_url, cancel)?)
-    } else {
-        #[cfg(windows)]
-        return Err(tr!(UPDATER_WINDOWS_UPDATE_PACKAGE_MISSING_ITS_SHA_256).into());
-        #[cfg(not(windows))]
-        None
-    };
-
-    // 切回官方源重试时跳过缓存，避免重新使用镜像下载失败的安装包。
-    let already_cached = !force_redownload
-        && package_path.is_file()
-        && match expected_sha256.as_deref() {
-            Some(expected) => compute_file_sha256(&package_path)
-                .ok()
-                .is_some_and(|actual| actual.eq_ignore_ascii_case(expected)),
-            None => release
-                .asset_size
-                .is_some_and(|size| fs::metadata(&package_path).is_ok_and(|m| m.len() == size)),
-        };
-
-    if !already_cached {
+    cleanup_old_update_dirs(&updates_root, &release.version);
+    let package_path = version_dir.join(asset_name);
+    if force_redownload || !cached_package(&package_path, expected.as_deref(), release.asset_size) {
+        let tmp = tempfile::Builder::new()
+            .suffix(".part")
+            .tempfile_in(&version_dir)
+            .map_err(|e| tr_format!(UpdaterFailedSaveDownloadedPackage, e))?
+            .into_temp_path();
         on_progress(DownloadProgress {
             downloaded: 0,
             total: release.asset_size,
             percent: Some(0),
             stage: DownloadStage::Downloading,
         });
-        let download_url = mirror_download_url.as_deref().unwrap_or(asset_url);
-        if let Err(err) = download_file_with_progress(
-            download_url,
-            &partial_path,
+        let source_error = |message: String| {
+            if mirror_url.is_some() && !cancel.load(AtomicOrdering::Relaxed) {
+                mirror_error(tr_format!(UpdaterMirrorDownloadFailed, value = message))
+            } else {
+                message.into()
+            }
+        };
+        download_file_with_progress(
+            mirror_url.as_deref().unwrap_or(asset_url),
+            &tmp,
             release.asset_size,
             cancel,
             &mut on_progress,
-        ) {
-            if cancel.load(AtomicOrdering::Relaxed) {
-                let _ = fs::remove_file(&partial_path);
-                return Err(err);
-            }
-            return Err(match mirror_download_url {
-                Some(_) => tr_format!(UpdaterMirrorDownloadFailed, value = err),
-                None => err,
+        )
+        .map_err(source_error)?;
+        check_cancelled(cancel)?;
+        if let Some(expected) = expected {
+            on_progress(DownloadProgress {
+                downloaded: release.asset_size.unwrap_or(0),
+                total: release.asset_size,
+                percent: Some(100),
+                stage: DownloadStage::VerifyingChecksum,
             });
+            if !compute_file_sha256(&tmp)?.eq_ignore_ascii_case(&expected) {
+                return Err(source_error(
+                    tr!(UPDATER_SHA_256_CHECKSUM_DID_NOT_MATCH_PACKAGE).to_owned(),
+                ));
+            }
         }
-        if cancel.load(AtomicOrdering::Relaxed) {
-            let _ = fs::remove_file(&partial_path);
-            return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
-        }
-        fs::rename(&partial_path, &package_path)
-            .map_err(|e| tr_format!(UpdaterFailedSaveDownloadedPackage, e))?;
+        check_cancelled(cancel)?;
+        tmp.persist(&package_path)
+            .map_err(|e| tr_format!(UpdaterFailedSaveDownloadedPackage, e = e.error))?;
     }
-
-    if let Some(expected) = expected_sha256.as_deref() {
-        on_progress(DownloadProgress {
-            downloaded: release.asset_size.unwrap_or(0),
-            total: release.asset_size,
-            percent: Some(100),
-            stage: DownloadStage::VerifyingChecksum,
-        });
-        let actual = compute_file_sha256(&package_path)?;
-        if !actual.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_file(&package_path);
-            return Err(tr!(UPDATER_SHA_256_CHECKSUM_DID_NOT_MATCH_PACKAGE).into());
-        }
-    }
-
+    check_cancelled(cancel)?;
     #[cfg(target_os = "macos")]
     let (staged_app_path, install_target) = {
         on_progress(DownloadProgress {
@@ -535,6 +617,7 @@ pub fn download_and_prepare_update(
     #[cfg(not(target_os = "macos"))]
     let (staged_app_path, install_target) = (None, None);
 
+    check_cancelled(cancel)?;
     Ok(PreparedUpdate {
         release: release.clone(),
         package_path,
@@ -1146,6 +1229,8 @@ fn run_curl_capture(
 
 fn fetch_expected_sha256(url: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     let args = [
+        "--disable",
+        "--globoff",
         "--proto",
         "=https",
         "--proto-redir",
@@ -1225,8 +1310,14 @@ fn download_file_once(
     cancel: &Arc<AtomicBool>,
     on_progress: &mut impl FnMut(DownloadProgress),
 ) -> Result<(), DownloadAttemptError> {
+    let limit = package_limit(expected_total).map_err(DownloadAttemptError::Startup)?;
+    let mut file = fs::File::create(dest).map_err(|e| {
+        DownloadAttemptError::Startup(tr_format!(UpdaterFailedSaveDownloadedPackage, e))
+    })?;
     let mut cmd = crate::platform::background_command("curl");
     cmd.args([
+        "--disable",
+        "--globoff",
         "--proto",
         "=https",
         "--proto-redir",
@@ -1239,12 +1330,12 @@ fn download_file_once(
         "15",
         "--max-time",
         "600",
-        "--output",
+        "--max-filesize",
+        &limit.to_string(),
     ])
-    .arg(dest)
     .arg(url)
     .stdin(Stdio::null())
-    .stdout(Stdio::null())
+    .stdout(Stdio::piped())
     .stderr(Stdio::piped());
     apply_proxy_env(&mut cmd, attempt);
 
@@ -1252,6 +1343,13 @@ fn download_file_once(
         DownloadAttemptError::Startup(tr_format!(UpdaterFailedStartDownloadProcess, e))
     })?;
 
+    // Enforce a hard limit even for chunked responses on older curl builds.
+    let mut out = child.stdout.take().expect("piped stdout");
+    let writer = std::thread::spawn(move || {
+        let n = std::io::copy(&mut out.by_ref().take(limit), &mut file)?;
+        let excess = n == limit && out.read(&mut [0])? != 0;
+        Ok::<_, std::io::Error>((n, excess))
+    });
     // 独立后台线程排空 stderr（上限 64 KiB），避免 curl 输出诊断信息塞满管道导致死锁。
     let stderr_pipe = child.stderr.take();
     let stderr_handle = std::thread::spawn(move || {
@@ -1267,6 +1365,7 @@ fn download_file_once(
         if cancel.load(AtomicOrdering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = writer.join();
             let _ = stderr_handle.join();
             let _ = fs::remove_file(dest);
             return Err(DownloadAttemptError::Cancelled);
@@ -1274,6 +1373,20 @@ fn download_file_once(
         match child.try_wait() {
             Ok(Some(status)) => {
                 let stderr_buf = stderr_handle.join().unwrap_or_default();
+                let (final_size, exceeded) = writer
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::ErrorKind::Other.into()))
+                    .map_err(|e| {
+                        DownloadAttemptError::Startup(tr_format!(
+                            UpdaterFailedSaveDownloadedPackage,
+                            e
+                        ))
+                    })?;
+                if exceeded || status.code() == Some(63) {
+                    return Err(DownloadAttemptError::Startup(
+                        tr!(UPDATER_INVALID_DOWNLOAD_SIZE).into(),
+                    ));
+                }
                 if !status.success() {
                     let _ = fs::remove_file(dest);
                     return Err(DownloadAttemptError::Failed {
@@ -1281,11 +1394,11 @@ fn download_file_once(
                         stderr: stderr_buf,
                     });
                 }
-                let final_size = fs::metadata(dest)
-                    .map(|m| m.len())
-                    .ok()
-                    .or(expected_total)
-                    .unwrap_or(0);
+                if final_size == 0 || expected_total.is_some_and(|n| n != final_size) {
+                    return Err(DownloadAttemptError::Startup(
+                        tr!(UPDATER_INVALID_DOWNLOAD_SIZE).into(),
+                    ));
+                }
                 on_progress(DownloadProgress {
                     downloaded: final_size,
                     total: expected_total.or(Some(final_size)),
@@ -1313,6 +1426,7 @@ fn download_file_once(
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = writer.join();
                 let _ = stderr_handle.join();
                 let _ = fs::remove_file(dest);
                 return Err(DownloadAttemptError::Startup(tr_format!(
@@ -1336,10 +1450,8 @@ fn download_file_with_progress(
 
     for (idx, attempt) in attempts.iter().enumerate() {
         if cancel.load(AtomicOrdering::Relaxed) {
-            let _ = fs::remove_file(dest);
             return Err(tr!(UPDATER_DOWNLOAD_CANCELED).into());
         }
-        let _ = fs::remove_file(dest);
 
         match download_file_once(url, dest, expected_total, attempt, cancel, on_progress) {
             Ok(()) => return Ok(()),
@@ -2562,6 +2674,10 @@ mod tests {
             "https://mirror.example.com:0/",
             "https://mirror.example.com:abc/",
             "https://[::1/",
+            "https://[not-an-address]/",
+            "https://mirror.example/{a,b}/",
+            "https://mirror.example/test[1-3]/",
+            "https://mirror.example:/",
         ] {
             assert!(
                 validate_update_mirror_url(invalid).is_err(),
@@ -2593,6 +2709,39 @@ mod tests {
                 "should reject {unsupported:?}"
             );
         }
+    }
+
+    #[test]
+    fn mirror_requires_the_official_checksum_for_the_exact_asset() {
+        let asset = "https://github.com/chobitsX/githalo/releases/download/v1/a.dmg";
+        let correct = format!("{asset}.sha256");
+        for sha in [
+            None,
+            Some("https://mirror.invalid/a.dmg.sha256"),
+            Some("https://github.com/chobitsX/githalo/releases/download/v1/b.dmg.sha256"),
+        ] {
+            assert!(
+                mirror_package_url(asset, sha, "https://mirror.invalid/")
+                    .unwrap_err()
+                    .retry_official
+            );
+        }
+        assert!(mirror_package_url(asset, Some(&correct), "https://mirror.invalid/").is_ok());
+        assert!(package_limit(Some(0)).is_err());
+        assert!(package_limit(Some(MAX_PACKAGE + 1)).is_err());
+        assert_eq!(package_limit(None).unwrap(), MAX_PACKAGE);
+    }
+
+    #[test]
+    fn an_unverified_file_is_never_reused_even_if_the_size_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("package");
+        std::fs::write(&path, b"data").unwrap();
+        assert!(!cached_package(&path, None, Some(4)));
+        let expected = compute_file_sha256(&path).unwrap();
+        assert!(cached_package(&path, Some(&expected), Some(4)));
+        assert!(!cached_package(&path, Some(&expected), Some(3)));
+        assert!(!cached_package(&path, Some("bad"), Some(4)));
     }
 
     #[test]

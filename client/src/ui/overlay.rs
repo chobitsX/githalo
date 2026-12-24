@@ -1174,6 +1174,7 @@ impl DesktopView {
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
+        self.mirror_probe = None;
         if matches!(previous, Some(Overlay::Dialog(Dialog::CrossHistory))) {
             self.cross.dismiss()
         }

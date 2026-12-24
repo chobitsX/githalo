@@ -583,6 +583,8 @@ pub struct DesktopView {
     pub(super) update_download_source: UpdateDownloadSource,
     pub(super) update_mirror_url: String,
     update_mirror_input: Entity<TextField>,
+    editing_mirror: bool,
+    mirror_probe: Option<admin::MirrorProbe>,
     pub(super) auto_fetch_interval: AutoFetchInterval,
     pub(super) auto_fetch_scope: AutoFetchScope,
     auto_fetch_background: bool,
@@ -914,13 +916,13 @@ impl DesktopView {
                 false,
                 cx,
             )
+            .with_char_limit(2048)
         });
         cx.subscribe(
             &update_mirror_input,
-            |view, field, _: &text_field::Changed, cx| {
-                view.update_mirror_url = field.read(cx).text().trim().to_owned();
-                view.save_preferences();
-                cx.notify();
+            |view, _, _: &text_field::Changed, cx| {
+                view.mirror_probe = None;
+                cx.notify()
             },
         )
         .detach();
@@ -1070,6 +1072,8 @@ impl DesktopView {
             update_download_source: prefs.update_download_source,
             update_mirror_url: prefs.update_mirror_url.clone(),
             update_mirror_input,
+            mirror_probe: None,
+            editing_mirror: prefs.update_download_source == UpdateDownloadSource::Custom,
             auto_fetch_interval: prefs.auto_fetch_interval,
             auto_fetch_scope: prefs.auto_fetch_scope,
             auto_fetch_background: prefs.auto_fetch_background,

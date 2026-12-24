@@ -1042,6 +1042,9 @@ impl AppPreferences {
                 }
             }
         }
+        let (source, url) = prefs.validated_update_source();
+        prefs.update_mirror_url = url;
+        prefs.update_download_source = source;
         if !prefs.remember_sidebar_width {
             prefs.sidebar_width = None;
         }
@@ -1055,6 +1058,13 @@ impl AppPreferences {
             prefs.show_branches_panel = false;
         }
         prefs
+    }
+
+    fn validated_update_source(&self) -> (UpdateDownloadSource, String) {
+        match crate::updater::validate_update_mirror_url(&self.update_mirror_url) {
+            Ok(url) => (self.update_download_source, url),
+            Err(_) => (UpdateDownloadSource::GitHub, String::new()),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -1137,10 +1147,11 @@ impl AppPreferences {
         ] {
             content.push_str(&format!("{key}={value}\n"));
         }
+        let (source, url) = self.validated_update_source();
         content.push_str(&format!(
             "update_download_source={}\nupdate_mirror_url={}\n",
-            self.update_download_source.as_key(),
-            encode_pref_value(self.update_mirror_url.trim()),
+            source.as_key(),
+            encode_pref_value(&url),
         ));
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
@@ -1799,6 +1810,27 @@ mod tests {
         assert!(!reset.history_display.hash);
         assert!(reset.history_display.author);
         assert_eq!(reset.theme, prefs.theme);
+    }
+
+    #[test]
+    fn rejected_mirrors_never_become_persistent_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.ini");
+        let invalid = AppPreferences {
+            update_download_source: UpdateDownloadSource::Custom,
+            update_mirror_url: "https://mirror.invalid/?note=example".into(),
+            ..Default::default()
+        };
+        invalid.save(&path).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("mirror.invalid")
+        );
+        assert_eq!(
+            AppPreferences::load(&path).update_download_source,
+            UpdateDownloadSource::GitHub
+        );
     }
 
     #[test]
