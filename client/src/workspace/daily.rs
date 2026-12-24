@@ -615,30 +615,44 @@ impl Workspace {
         if !self.valid_target(&target) {
             return;
         }
-        if self
-            .related_worktrees(&target)
-            .iter()
-            .any(|id| self.writing(*id))
-        {
-            self.daily_error(tr!(
-                WORKING_LINKED_WORKTREE_RUNNING_GIT_OPERATION_TRY_AGAIN_LATER
-            ));
-            return;
+        if let Err(error) = self.enqueue_write(target, kind, label, f) {
+            self.daily_error(error);
         }
-        if self
-            .related_worktrees(&target)
+    }
+
+    /// All writes share the same locks, fetch barriers, registration checks
+    /// and completion path. Batch targets are registered roots, not the tab
+    /// that happens to be active when a worker becomes available.
+    pub(super) fn enqueue_write(
+        &mut self,
+        target: WorktreeTarget,
+        kind: WriteKind,
+        label: String,
+        f: impl FnOnce(Box<dyn FnMut(String, Option<u8>) + Send>) -> Result<Effect, String>
+        + Send
+        + 'static,
+    ) -> Result<u64, String> {
+        let related = self.related_worktrees(&target);
+        if self.writing(target.id) || related.iter().any(|id| self.writing(*id)) {
+            return Err(tr!(WORKING_LINKED_WORKTREE_RUNNING_GIT_OPERATION_TRY_AGAIN_LATER).into());
+        }
+        if related
             .iter()
             .any(|id| self.repo(*id).is_some_and(|r| r.fetching))
         {
-            self.daily_error(tr!(
-                WORKING_REPOSITORY_FETCHING_REMOTE_REFERENCES_WAIT_FETCH_FINISH
-            ));
-            return;
+            return Err(
+                tr!(WORKING_REPOSITORY_FETCHING_REMOTE_REFERENCES_WAIT_FETCH_FINISH).into(),
+            );
         }
         let serial = self.next_id();
-        self.cancel_review();
-        self.cancel_cherry_pick_preview();
-        self.cancel_repo_op_preview();
+        if self.selected == Some(target.id) {
+            self.cancel_review();
+            self.cancel_cherry_pick_preview();
+            self.cancel_repo_op_preview();
+            self.daily.notice = None;
+            self.daily.error = None;
+            self.message = None;
+        }
         let common = self.known_common_dir(target.id);
         self.cancel_queued_auto_fetch_for(target.id, common.as_deref());
         let auto_fetch_barriers = if kind != WriteKind::Commit {
@@ -646,9 +660,6 @@ impl Workspace {
         } else {
             Vec::new()
         };
-        self.daily.notice = None;
-        self.daily.error = None;
-        self.message = None;
         self.writes.insert(
             target.id,
             WriteRecord {
@@ -710,6 +721,7 @@ impl Workspace {
                 result,
             })
         });
+        Ok(serial)
     }
 
     pub(super) fn dispatch_daily(&mut self, action: DailyAction) {
@@ -1369,7 +1381,24 @@ impl Workspace {
                 serial,
                 target,
                 result,
-            } => self.finish_write(serial, target, result),
+            } => {
+                let id = target.id;
+                self.finish_write(serial, target, result);
+                if self.repo_batch.as_ref().is_some_and(|b| b.owns(serial)) {
+                    let outcome = self
+                        .writes
+                        .get(&id)
+                        .filter(|r| r.serial == serial)
+                        .and_then(|r| r.result.clone())
+                        .unwrap_or_else(|| {
+                            Err(
+                                tr!(WORKING_WORKTREE_REGISTRATION_OR_PATH_CHANGED_SELECT_AGAIN)
+                                    .into(),
+                            )
+                        });
+                    self.finish_batch_write(serial, outcome);
+                }
+            }
             _ => {}
         }
     }

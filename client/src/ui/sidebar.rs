@@ -1,4 +1,5 @@
 mod group_status;
+mod multi;
 mod order;
 mod panel_highlight;
 pub(super) use panel_highlight::PanelHighlight;
@@ -1429,7 +1430,11 @@ impl DesktopView {
         self.sync_sidebar_board_cache(cx);
         if let Some((ix, id, group)) = self.sidebar_board_cache.search.current() {
             self.sidebar_list_state.scroll_to_reveal_item(ix);
-            self.select_repo(id, Some(group), window, cx);
+            if self.batch_ui.selecting {
+                self.pick_repo(id, ix, false, cx);
+            } else {
+                self.select_repo(id, Some(group), window, cx);
+            }
         }
     }
 
@@ -1685,6 +1690,14 @@ impl DesktopView {
                                 theme().brand
                             })),
                     )
+            })
+            .when(total_repos > 1 && batch.is_none(), |bar| {
+                bar.child(
+                    icon_button("batch-select", Icon::MultiSelect, tr!(BATCH_SELECT))
+                        .cursor_pointer()
+                        .size(rems(1.5))
+                        .on_click(cx.listener(|view, _, _, cx| view.enter_batch_selection(cx))),
+                )
             })
             .child(
                 icon_button(
@@ -2049,7 +2062,13 @@ impl DesktopView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(toolbar)
+            .child(
+                if self.batch_ui.selecting || self.workspace.repo_batch().is_some() {
+                    self.batch_toolbar(width, cx)
+                } else {
+                    toolbar
+                },
+            )
             .children(search_bar)
             .children(filter_bar)
             .child(board)
@@ -2131,6 +2150,20 @@ impl DesktopView {
                 let Some(repo) = self.workspace.repo(id) else {
                     return div().into_any_element();
                 };
+                if self.batch_ui.selecting {
+                    return self.pick_row(
+                        ix,
+                        repo,
+                        group,
+                        nested_parent,
+                        nested_total,
+                        nested_expanded,
+                        matched_self,
+                        cursor,
+                        entity,
+                        window,
+                    );
+                }
                 let row = self.render_repo_row_virtual(
                     ix,
                     detail.is_some(),
@@ -3415,7 +3448,22 @@ impl DesktopView {
             .on_click(window.listener_for(
                 entity,
                 move |view, event: &gpui::ClickEvent, window, cx| {
-                    view.request_tab(id, Some(group), event.click_count() >= 2, None, window, cx);
+                    let modifiers = event.modifiers();
+                    if view.workspace.repo_batch().is_none()
+                        && (modifiers.platform || modifiers.control || modifiers.shift)
+                    {
+                        cx.stop_propagation();
+                        view.pick_repo(id, ix, modifiers.shift, cx);
+                    } else {
+                        view.request_tab(
+                            id,
+                            Some(group),
+                            event.click_count() >= 2,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
                 },
             ))
             .on_aux_click(window.listener_for(
@@ -4740,9 +4788,8 @@ mod tests {
         assert!(visible.iter().any(|r| r.target.id == selected_id));
     }
 
-    #[test]
-    fn keyboard_search_skips_containers_wraps_and_preserves_target_on_refresh() {
-        let row = |id, matched_self| SidebarRow::Repo {
+    fn search_row(id: i64, matched_self: bool) -> SidebarRow {
+        SidebarRow::Repo {
             detail: None,
             id: WorktreeId::new(id).unwrap(),
             group: None,
@@ -4756,7 +4803,35 @@ mod tests {
             filtered_child_matches: 0,
             filter_mode: RepoFilterMode::All,
             filtering: true,
+        }
+    }
+
+    #[test]
+    fn batch_selection_uses_displayed_rows_even_without_a_search_query() {
+        let mut plain = search_row(8, true);
+        if let SidebarRow::Repo { filtering, .. } = &mut plain {
+            *filtering = false;
+        }
+        let rows = [
+            plain,
+            SidebarRow::BackgroundDirtyScanning,
+            search_row(2, false),
+            search_row(4, true),
+            search_row(1, true),
+        ];
+        let ids = |rows: &[SidebarRow]| {
+            multi::batch_members(rows)
+                .map(WorktreeId::get)
+                .collect::<Vec<_>>()
         };
+        assert_eq!(ids(&rows), [8, 4, 1]);
+        assert_eq!(ids(&rows[..=3]), [8, 4]);
+        assert_eq!(ids(&rows[3..]), [4, 1]);
+    }
+
+    #[test]
+    fn keyboard_search_skips_containers_wraps_and_preserves_target_on_refresh() {
+        let row = search_row;
         let mut search = RepoSearch::default();
         assert!(search.step(true).is_none());
         let rows = [

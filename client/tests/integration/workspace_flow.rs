@@ -4253,3 +4253,226 @@ fn snapshot_restore_updates_the_open_file_without_replacing_history_or_another_w
     assert!(h.workspace.daily.error.is_some());
     assert_eq!(fs::read(b.join(MAIN_FILE)).unwrap(), second_before);
 }
+
+mod repo_batch {
+    use super::*;
+    use githalo::workspace::{BatchOperation, BatchPhase, BatchStatus};
+    use githalo::worktree::WorktreeTarget;
+
+    fn fixtures(root: &Path, count: usize) -> (Harness, Vec<WorktreeTarget>, PathBuf) {
+        let remote = bare_remote(root);
+        let database = root.join("batch.sqlite3");
+        let mut registry = Registry::open(&database).unwrap();
+        let mut targets = Vec::new();
+        for i in 0..count {
+            let dir = clone_worktree(root, &remote, &format!("repo {i}"), "base");
+            git(&dir, &["config", "protocol.allow", "never"]);
+            git(&dir, &["config", "protocol.file.allow", "always"]);
+            let id = registry.register(&dir, None).unwrap();
+            targets.push(registry.worktree(id).unwrap().unwrap());
+        }
+        drop(registry);
+        (Harness::open(&database), targets, remote)
+    }
+    fn review(h: &mut Harness) -> u64 {
+        h.wait("prepare batch", |w| {
+            w.repo_batch()
+                .is_some_and(|b| b.phase == BatchPhase::Review)
+        });
+        h.workspace.repo_batch().unwrap().id
+    }
+    fn finish(h: &mut Harness) {
+        h.wait("finish batch", |w| {
+            w.repo_batch()
+                .is_some_and(|b| b.phase == BatchPhase::Finished)
+        });
+    }
+    fn branch(t: &WorktreeTarget) -> String {
+        git(&t.root, &["symbolic-ref", "--short", "HEAD"])
+            .trim()
+            .to_string()
+    }
+
+    #[test]
+    fn branch_review_deduplicates_and_honors_exclusions_and_stale_checkout() {
+        let tmp = tempdir().unwrap();
+        let (mut h, targets, _) = fixtures(tmp.path(), 5);
+        let name = "feature/订单";
+        git(&targets[1].root, &["branch", name]);
+        fs::write(targets[2].root.join("unsaved.txt"), b"keep me").unwrap();
+        let mut repeated = targets.clone();
+        repeated.push(targets[0].clone());
+        h.workspace
+            .prepare_repo_batch(repeated, BatchOperation::CreateBranch(name.into()), None);
+        let id = review(&mut h);
+        let b = h.workspace.repo_batch().unwrap();
+        assert_eq!((b.rows.len(), b.included, b.blocked), (5, 3, 2));
+        assert!(targets.iter().all(|t| branch(t) == "base"));
+        h.workspace.dispatch(Action::Select(targets[1].id));
+        h.workspace.toggle_batch_row(id, 3);
+        git(&targets[4].root, &["switch", "-c", "changed"]);
+        h.workspace.confirm_repo_batch(id + 1, None);
+        assert_eq!(h.workspace.repo_batch().unwrap().phase, BatchPhase::Review);
+        h.workspace.confirm_repo_batch(id, None);
+        finish(&mut h);
+        let b = h.workspace.repo_batch().unwrap();
+        assert_eq!((b.succeeded, b.failed, b.blocked), (1, 1, 2));
+        assert_eq!(b.rows[3].status, BatchStatus::Excluded);
+        assert_eq!(b.rows[4].status, BatchStatus::Failed);
+        assert_eq!(h.workspace.selected, Some(targets[1].id));
+        assert_eq!(branch(&targets[0]), name);
+        assert_eq!(branch(&targets[1]), "base");
+        assert_eq!(branch(&targets[2]), "base");
+        assert_eq!(
+            fs::read(targets[2].root.join("unsaved.txt")).unwrap(),
+            b"keep me"
+        );
+        assert_eq!(branch(&targets[3]), "base");
+        assert_eq!(branch(&targets[4]), "changed");
+    }
+
+    #[test]
+    fn pull_uses_reviewed_upstreams_and_isolates_changed_and_untracked_repositories() {
+        let tmp = tempdir().unwrap();
+        let (mut h, targets, remote) = fixtures(tmp.path(), 4);
+        git(&targets[1].root, &["branch", "--unset-upstream"]);
+        git(&remote, &["update-ref", "refs/heads/base", UPSTREAM, BASE]);
+        h.workspace
+            .prepare_repo_batch(targets.clone(), BatchOperation::Pull, None);
+        let id = review(&mut h);
+        assert_eq!(h.workspace.repo_batch().unwrap().included, 3);
+        assert_eq!(git(&targets[0].root, &["rev-parse", "HEAD"]).trim(), BASE);
+        git(
+            &targets[2].root,
+            &["config", "branch.base.merge", "refs/heads/local"],
+        );
+        fs::write(targets[3].root.join("after-review"), b"new edit").unwrap();
+        h.workspace.confirm_repo_batch(id, None);
+        finish(&mut h);
+        let b = h.workspace.repo_batch().unwrap();
+        assert_eq!((b.succeeded, b.failed, b.blocked), (1, 2, 1));
+        assert_eq!(
+            git(&targets[0].root, &["rev-parse", "HEAD"]).trim(),
+            UPSTREAM
+        );
+        for t in &targets[1..] {
+            assert_eq!(git(&t.root, &["rev-parse", "HEAD"]).trim(), BASE);
+        }
+        assert!(targets[3].root.join("after-review").is_file());
+    }
+
+    #[test]
+    fn moving_to_a_queued_repository_and_editing_while_running_protects_the_draft() {
+        let tmp = tempdir().unwrap();
+        let (mut h, targets, _) = fixtures(tmp.path(), 4);
+        let op = BatchOperation::CreateBranch("feature/queued".into());
+        h.workspace.prepare_repo_batch(targets.clone(), op, None);
+        let id = review(&mut h);
+        h.workspace.confirm_repo_batch(id, None);
+        h.workspace.dispatch(Action::Select(targets[2].id));
+        let deadline = Instant::now() + WAIT;
+        while h.workspace.repo_batch().unwrap().phase != BatchPhase::Finished {
+            let update = h.receive("check draft before starting next write", deadline);
+            h.workspace.guard_batch_editor(&update, || true);
+            h.workspace.apply(update);
+        }
+        let b = h.workspace.repo_batch().unwrap();
+        assert_eq!((b.succeeded, b.failed), (3, 1));
+        assert_eq!(b.rows[2].status, BatchStatus::Failed);
+        assert_eq!(branch(&targets[2]), "base");
+        assert_eq!(branch(&targets[3]), "feature/queued");
+    }
+
+    #[test]
+    fn divergence_discovered_only_after_fetch_never_merges_or_rewrites_the_checkout() {
+        let tmp = tempdir().unwrap();
+        let (mut h, targets, remote) = fixtures(tmp.path(), 2);
+        git(&targets[0].root, &["fetch", "origin", "refs/heads/local"]);
+        git(&targets[0].root, &["switch", "-c", "topic", LOCAL]);
+        git(
+            &targets[0].root,
+            &["branch", "--set-upstream-to=origin/base"],
+        );
+        h.workspace
+            .prepare_repo_batch(targets.clone(), BatchOperation::Pull, None);
+        let id = review(&mut h);
+        assert_eq!(h.workspace.repo_batch().unwrap().included, 2);
+        git(&remote, &["update-ref", "refs/heads/base", UPSTREAM, BASE]);
+        h.workspace.confirm_repo_batch(id, None);
+        finish(&mut h);
+        let b = h.workspace.repo_batch().unwrap();
+        assert_eq!((b.succeeded, b.failed), (1, 1));
+        assert_eq!(git(&targets[0].root, &["rev-parse", "HEAD"]).trim(), LOCAL);
+        assert!(git(&targets[0].root, &["status", "--porcelain"]).is_empty());
+        assert!(!targets[0].root.join(".git/MERGE_HEAD").exists());
+        assert_eq!(
+            git(&targets[1].root, &["rev-parse", "HEAD"]).trim(),
+            UPSTREAM
+        );
+        h.workspace
+            .prepare_repo_batch(targets, BatchOperation::Pull, None);
+        review(&mut h);
+        assert_eq!(
+            h.workspace.repo_batch().unwrap().rows[0].status,
+            BatchStatus::Blocked
+        );
+    }
+
+    #[test]
+    fn linked_worktrees_share_branch_names_and_keep_the_first_reviewed_target() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (mut h, mut targets, _) = fixtures(&root, 1);
+        let linked = root.join("linked");
+        successful_git(
+            git_command(&targets[0].root)
+                .args(["worktree", "add", "--quiet", "-b", "linked"])
+                .arg(githalo::platform::git_path(&linked))
+                .arg("base~1"),
+        );
+        let other = h.add_repo(&linked, None);
+        h.wait("settle linked checkout", settled);
+        targets.push(h.workspace.repo(other).unwrap().target.clone());
+        let op = BatchOperation::CreateBranch("feature/shared".into());
+        h.workspace.prepare_repo_batch(targets.clone(), op, None);
+        let id = review(&mut h);
+        let b = h.workspace.repo_batch().unwrap();
+        assert_eq!((b.included, b.blocked), (1, 1));
+        assert_eq!(b.rows[1].status, BatchStatus::Blocked);
+        h.workspace.confirm_repo_batch(id, None);
+        finish(&mut h);
+        assert_eq!(branch(&targets[0]), "feature/shared");
+        assert_eq!(branch(&targets[1]), "linked");
+        assert_eq!(git(&linked, &["rev-parse", "feature/shared"]).trim(), BASE);
+    }
+
+    #[test]
+    fn repeated_review_and_stop_never_execute_superseded_or_queued_targets() {
+        let tmp = tempdir().unwrap();
+        let (mut h, targets, _) = fixtures(tmp.path(), 5);
+        h.workspace.prepare_repo_batch(
+            targets.clone(),
+            BatchOperation::CreateBranch("obsolete".into()),
+            None,
+        );
+        let stale = h.workspace.repo_batch().unwrap().id;
+        h.workspace.prepare_repo_batch(
+            targets.clone(),
+            BatchOperation::CreateBranch("feature/test".into()),
+            None,
+        );
+        h.workspace.confirm_repo_batch(stale, None);
+        let id = review(&mut h);
+        h.workspace.confirm_repo_batch(id, Some(targets[4].id));
+        h.workspace.stop_repo_batch(id);
+        h.workspace.dismiss_repo_batch(id);
+        finish(&mut h);
+        let b = h.workspace.repo_batch().unwrap();
+        assert_eq!((b.succeeded, b.cancelled, b.blocked), (2, 2, 1));
+        assert_eq!(b.completed(), b.included);
+        for (i, t) in targets.iter().enumerate() {
+            assert_eq!(branch(t), if i < 2 { "feature/test" } else { "base" });
+            assert!(git(&t.root, &["branch", "--list", "obsolete"]).is_empty());
+        }
+    }
+}

@@ -258,6 +258,8 @@ impl DesktopView {
         };
         let cursor = self.workspace.file_search.cursor();
         let was_ready = self.workspace.file_search.ready();
+        self.workspace
+            .guard_batch_editor(&update, || self.file_viewer_ui.has_dirty_editors(cx));
         let visible = self.workspace.apply_to_view(update);
         if self.workspace.file_search.ready()
             && (!was_ready || cursor != self.workspace.file_search.cursor())

@@ -425,6 +425,7 @@ pub(super) enum Icon {
     Branch,
     Calendar,
     CherryPick,
+    MultiSelect,
     Check,
     FirstParent,
     ChevronDown,
@@ -558,6 +559,13 @@ fn icon_canvas(kind: Icon, color: Option<u32>, base_stroke: f32) -> gpui::Canvas
                     stroke.move_to(at(13.2, 11.4));
                     stroke.arc_to(rad(2.0), px(0.), false, true, at(9.2, 11.4));
                     stroke.arc_to(rad(2.0), px(0.), false, true, at(13.2, 11.4));
+                    &[]
+                }
+                Icon::MultiSelect => {
+                    draw(&[(1.5, 4.5), (3.5, 6.4), (6.3, 2.9)]);
+                    draw(&[(8.2, 4.7), (14.5, 4.7)]);
+                    draw(&[(1.5, 10.8), (3.5, 12.7), (6.3, 9.2)]);
+                    draw(&[(8.2, 11.), (14.5, 11.)]);
                     &[]
                 }
                 Icon::Check => {

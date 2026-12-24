@@ -21,6 +21,7 @@ macro_rules! primary_key {
 
 mod admin;
 mod app_menu;
+mod batch;
 mod branches;
 mod change_menu;
 mod cherry_pick;
@@ -477,6 +478,7 @@ pub struct DesktopView {
     nested_order_holds: i18n::NestedOrderHolds,
     repo_order_version: u64,
     sidebar_board_cache: sidebar::SidebarBoardCache,
+    batch_ui: batch::BatchUi,
     sidebar_list_state: ListState,
     recent_repos: Vec<i64>,
     repo_tabs: repo_tabs::RepoTabs,
@@ -970,6 +972,7 @@ impl DesktopView {
             nested_order_holds: prefs.nested_order_holds,
             repo_order_version: 0,
             sidebar_board_cache: sidebar::SidebarBoardCache::default(),
+            batch_ui: batch::BatchUi::default(),
             sidebar_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
             recent_repos: prefs.recent_repos,
             repo_tabs,
@@ -4238,6 +4241,10 @@ impl Render for DesktopView {
                     .is_focused(window)
                 {
                     view.dismiss_search(&view.file_viewer_ui.tree_filter, window, cx);
+                } else if view.batch_ui.selecting
+                    && !view.repo_filter.focus_handle(cx).is_focused(window)
+                {
+                    view.exit_batch_selection(cx);
                 } else if view.repo_tabs.drawer {
                     view.repo_tabs.drawer = false;
                     cx.notify();

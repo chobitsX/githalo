@@ -873,7 +873,11 @@ fn check_direct_operation(preview: &RemotePreview) -> Result<(), String> {
     if !preview.is_current_branch {
         return Ok(());
     }
-    let dir = &preview.state.identity.git_dir;
+    check_operation(&preview.state)
+}
+
+fn check_operation(state: &WorktreeState) -> Result<(), String> {
+    let dir = &state.identity.git_dir;
     for marker in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -896,6 +900,24 @@ fn check_direct_checkout(preview: &RemotePreview) -> Result<(), String> {
         && crate::git::read_local_changes_count(&preview.worktree().root)?.files != 0
     {
         return Err(tr!(DIRECT_SYNC_DIRTY).into());
+    }
+    Ok(())
+}
+
+pub(crate) fn check_batch_pull(preview: &RemotePreview) -> Result<(), String> {
+    if !preview.is_current_branch || preview.kind != RemoteOperation::Pull {
+        return Err(tr!(DIRECT_SYNC_CHECK_TARGET).into());
+    }
+    if preview.known_diverged {
+        return Err(tr!(DIRECT_SYNC_DIVERGED).into());
+    }
+    check_batch_checkout(&preview.state)
+}
+
+pub(super) fn check_batch_checkout(state: &WorktreeState) -> Result<(), String> {
+    check_operation(state)?;
+    if crate::git::read_local_changes_count(&state.target.root)?.files != 0 {
+        return Err(tr!(BATCH_DIRTY).into());
     }
     Ok(())
 }

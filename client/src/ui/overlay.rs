@@ -177,6 +177,8 @@ pub(super) enum Dialog {
         id: WorktreeId,
         remove_nested: bool,
     },
+    BatchBranch(Entity<TextField>),
+    BatchReview,
     NewBranch(BranchForm),
     SetUpstream(SetUpstreamForm),
     GitReview {
@@ -1247,6 +1249,9 @@ impl DesktopView {
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
+        if matches!(previous, Some(Overlay::Dialog(Dialog::BatchReview))) {
+            self.leave_batch_dialog();
+        }
         if matches!(
             previous,
             Some(Overlay::Menu {
@@ -1817,6 +1822,18 @@ impl DesktopView {
                             v.cross_from_group(group, w, cx);
                         },
                     ));
+                    if self.workspace.repo_batch().is_none() {
+                        items.push(menu_item(
+                            "batch-select-group",
+                            tr!(BATCH_GROUP),
+                            None,
+                            cx,
+                            move |v, _, w, cx| {
+                                v.close_overlay(w, cx);
+                                v.pick_group_repos(group, cx);
+                            },
+                        ));
+                    }
                     self.append_group_status_menu(group, &mut items, cx);
                 }
                 if let Some(id) = group {
@@ -1917,6 +1934,18 @@ impl DesktopView {
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
                             view.request_sidebar_pull(request.clone(), group, window, cx);
+                        },
+                    ));
+                }
+                if has_nested && self.workspace.repo_batch().is_none() {
+                    items.push(menu_item(
+                        "batch-select-children",
+                        tr!(BATCH_CHILDREN),
+                        None,
+                        cx,
+                        move |v, _, w, cx| {
+                            v.close_overlay(w, cx);
+                            v.pick_child_repos(id, cx);
                         },
                     ));
                 }
@@ -2681,6 +2710,18 @@ impl DesktopView {
                                 })),
                         ),
                     );
+            }
+            Dialog::BatchBranch(input) => {
+                container = container
+                    .aria_label(tr!(BATCH_CREATE))
+                    .w(px(488.))
+                    .child(self.batch_branch_form(input, cx));
+            }
+            Dialog::BatchReview => {
+                container = container
+                    .aria_label(tr!(BATCH_REVIEW))
+                    .w((viewport_width - px(48.)).min(px(704.)))
+                    .child(self.batch_dialog(viewport_height, cx));
             }
             Dialog::NewBranch(form) => {
                 container = container

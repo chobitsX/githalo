@@ -1,5 +1,7 @@
 //! Desktop-independent application state. Slow operations send tagged results back to the UI.
+mod batch;
 mod browse_cache;
+pub use batch::{BatchOperation, BatchPhase, BatchRow, BatchStatus, RepoBatch};
 mod cherry_pick;
 mod daily;
 mod details;
@@ -360,7 +362,8 @@ impl Update {
         }
         matches!(
             self.0,
-            Event::ProjectIgnores(..)
+            Event::BatchChecked(_)
+                | Event::ProjectIgnores(..)
                 | Event::FileSearch(..)
                 | Event::RepositoryNoteSaved { .. }
                 | Event::FetchTime {
@@ -372,6 +375,7 @@ impl Update {
 }
 
 enum Event {
+    BatchChecked(Box<batch::Checked>),
     FileSearch(file_search::SearchUpdate),
     RefProbe(u64, bool, Option<refresh::RefStamp>),
     Daily(Box<daily::DailyEvent>),
@@ -505,6 +509,7 @@ pub struct Workspace {
     /// Only a successful explicit single-tag push requests a new advertisement.
     pub last_tag_push: Option<(WorktreeTarget, String, String)>,
     writes: BTreeMap<WorktreeId, daily::WriteRecord>,
+    repo_batch: Option<RepoBatch>,
     batch_fetch: Option<status::BatchFetchTracker>,
     // Rebuilt only when registrations or their shared Git directories change.
     worktrees_by_common: std::sync::OnceLock<BTreeMap<PathBuf, Vec<WorktreeId>>>,
@@ -642,6 +647,7 @@ impl Workspace {
                 last_commit: None,
                 last_tag_push: None,
                 writes: BTreeMap::new(),
+                repo_batch: None,
                 batch_fetch: None,
                 worktrees_by_common: Default::default(),
                 ready: false,
@@ -1795,6 +1801,7 @@ impl Workspace {
 
     pub fn apply(&mut self, update: Update) {
         match update.0 {
+            Event::BatchChecked(checked) => self.apply_batch_check(*checked),
             Event::RefProbe(id, initial, stamp) => self.finish_refresh_probe(id, initial, stamp),
             Event::Daily(event) => self.apply_daily(*event),
             Event::Stash(event) => self.apply_stash(*event),

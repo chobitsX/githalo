@@ -15,7 +15,7 @@ use crate::git::{
 use crate::worktree::WorktreeTarget;
 
 mod remote;
-pub(crate) use remote::{check_direct, run_direct};
+pub(crate) use remote::{check_batch_pull, check_direct, run_direct};
 pub mod sync;
 pub mod tag_locations;
 
@@ -370,11 +370,13 @@ pub fn create_branch(
     start_oid: Option<&str>,
     checkout: bool,
 ) -> Result<(), String> {
+    create_from_state(&snapshot.state, name, start_oid, checkout)
+}
+
+fn check_new_name(state: &WorktreeState, name: &str) -> Result<(), String> {
     if name.is_empty() || name.starts_with('-') || name == "@" {
         return Err(tr!(COMMON_ENTER_VALID_NEW_BRANCH_NAME).into());
     }
-    let state = &snapshot.state;
-    state.verify()?;
     let checked_name = checked(
         state.command().args(["check-ref-format", "--branch", name]),
         tr!(COMMON_INVALID_BRANCH_NAME),
@@ -382,8 +384,56 @@ pub fn create_branch(
     if line_content(&checked_name)? != name.as_bytes() || name == "@" {
         return Err(tr!(BRANCH_ENTER_NEW_BRANCH_NAME).into());
     }
+    Ok(())
+}
+
+/// Narrow preview for creating a branch at HEAD. No full branch or tag
+/// enumeration is needed, even when preparing many repositories.
+pub(crate) struct NewBranchPlan {
+    state: WorktreeState,
+    name: String,
+}
+
+impl NewBranchPlan {
+    pub(crate) fn prepare(target: &WorktreeTarget, name: &str) -> Result<Self, String> {
+        let state = WorktreeState::read(target)?;
+        check_new_name(&state, name)?;
+        if state.head_oid.is_none() {
+            return Err(tr!(BRANCH_WORKTREE_HAS_NO_COMMITS).into());
+        }
+        if ref_exists(&target.root, OsStr::new(&format!("refs/heads/{name}")))? {
+            return Err(tr!(BATCH_BRANCH_EXISTS).into());
+        }
+        remote::check_batch_checkout(&state)?;
+        Ok(Self {
+            state,
+            name: name.to_owned(),
+        })
+    }
+
+    pub(crate) fn branch(&self) -> Option<&OsStr> {
+        self.state.branch_ref.as_deref()
+    }
+    pub(crate) fn head(&self) -> &str {
+        self.state.head_oid.as_deref().expect("verified HEAD")
+    }
+
+    pub(crate) fn execute(&self) -> Result<(), String> {
+        remote::check_batch_checkout(&self.state)?;
+        create_from_state(&self.state, &self.name, None, true)
+    }
+}
+
+fn create_from_state(
+    state: &WorktreeState,
+    name: &str,
+    start_oid: Option<&str>,
+    checkout: bool,
+) -> Result<(), String> {
+    state.verify()?;
+    check_new_name(state, name)?;
     let start = start_oid
-        .or(snapshot.head_oid())
+        .or(state.head_oid.as_deref())
         .ok_or(tr!(BRANCH_WORKTREE_HAS_NO_COMMITS))?;
     if !is_oid(start.as_bytes()) {
         return Err(tr!(BRANCH_STARTING_POINT_REQUIRES_FULL_COMMIT_ID).into());
