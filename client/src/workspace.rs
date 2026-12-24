@@ -42,7 +42,7 @@ pub use crate::project_files::{
     TextEncoding,
 };
 pub use crate::registry::GroupId;
-use crate::registry::{Registry, RegistryBoard, RegistryError};
+use crate::registry::{GroupContainer, Registry, RegistryBoard, RegistryError};
 pub use crate::worktree::WorktreeId;
 use crate::worktree::{SyncSnapshot, UpstreamConfig, WorktreeTarget};
 use async_channel::Receiver;
@@ -304,6 +304,14 @@ pub enum Action {
         new_group_name: Option<String>,
         group: Option<GroupId>,
     },
+    /// Import into one group for `container`, shown under its first-level folders.
+    ImportContainerByFolder {
+        container: PathBuf,
+        paths: Vec<PathBuf>,
+    },
+    ToggleGroupFolder(GroupId, String),
+    /// Rescan the group's container: add new repositories and drop the ones deleted from disk.
+    SyncContainer(GroupId),
     ClearContainerDiscovery,
     ScanUnscannedDirty,
     ClearMessage,
@@ -520,6 +528,7 @@ pub struct Workspace {
     preferred_start: Vec<WorktreeId>,
     pub groups: Vec<GroupView>,
     pub repos: Vec<RepoRow>,
+    pub group_containers: BTreeMap<GroupId, GroupContainer>,
     repository_notes: BTreeMap<WorktreeId, Arc<str>>,
     pub nested: BTreeMap<WorktreeId, NestedChildrenView>,
     dismissed_nested: BTreeMap<WorktreeId, BTreeSet<PathBuf>>,
@@ -656,6 +665,7 @@ impl Workspace {
                 preferred_start: Vec::new(),
                 groups: vec![],
                 repos: vec![],
+                group_containers: BTreeMap::new(),
                 repository_notes: BTreeMap::new(),
                 nested: BTreeMap::new(),
                 dismissed_nested: BTreeMap::new(),
@@ -1116,6 +1126,13 @@ impl Workspace {
                 }),
                 Err(err) => store.run(move |_| Err(err)),
             });
+    }
+
+    /// Folder heading a group member is shown under, for groups imported from a container.
+    pub fn group_folder(&self, group: Option<GroupId>, member: WorktreeId) -> Option<String> {
+        self.group_containers
+            .get(&group?)?
+            .folder_of(&self.repo(member)?.target.root)
     }
 
     pub fn repository_note(&self, id: WorktreeId) -> Option<&Arc<str>> {
@@ -1731,6 +1748,128 @@ impl Workspace {
                     });
                 });
             }
+            Action::ImportContainerByFolder { container, paths } => {
+                self.container_discovery = None;
+                if paths.is_empty() {
+                    return;
+                }
+                let store = self.runtime.store_handle();
+                self.runtime.status.execute(move || {
+                    let roots = discover_unique_roots(paths);
+                    if roots.is_empty() {
+                        store.run(|_| {
+                            Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_IMPORT).to_owned())
+                        });
+                        return;
+                    }
+                    // Repository roots are canonical, so the container must be too.
+                    let container = std::fs::canonicalize(&container).unwrap_or(container);
+                    let name = container_name(&container);
+                    store.run(move |db| {
+                        db.register_container(&container, &name, &roots)
+                            .map_err(|e| e.to_string())?;
+                        Ok(Event::Board {
+                            board: db.board().map_err(|e| e.to_string())?,
+                            reload: false,
+                            notice: None,
+                        })
+                    });
+                });
+            }
+            Action::SyncContainer(group) => {
+                let Some(container) = self.group_containers.get(&group) else {
+                    return;
+                };
+                let container = container.root.clone();
+                let members: Vec<WorktreeTarget> = self
+                    .groups
+                    .iter()
+                    .filter(|g| g.id == Some(group))
+                    .flat_map(|g| &g.members)
+                    .filter_map(|&id| self.repo(id).map(|r| r.target.clone()))
+                    .collect();
+                let busy: BTreeSet<WorktreeId> = members
+                    .iter()
+                    .map(|t| t.id)
+                    .filter(|&id| {
+                        let (_, affected) = self.removal_impact_for_repo(id, true);
+                        affected.iter().any(|&id| self.writing(id))
+                    })
+                    .collect();
+                let store = self.runtime.store_handle();
+                self.runtime.scan.execute(move || {
+                    // An unmounted or unreadable container says nothing about its repositories.
+                    if let Err(err) = std::fs::read_dir(&container) {
+                        let message = format!("{}: {err}", container.display());
+                        store.run(move |_| Err(message));
+                        return;
+                    }
+                    let scan = crate::nested::scan_nested_repos(
+                        &container,
+                        DEFAULT_MAX_DEPTH,
+                        DEFAULT_MAX_DIRS,
+                    );
+                    let truncated = scan.truncated;
+                    let known: BTreeSet<&PathBuf> = members.iter().map(|t| &t.root).collect();
+                    let added = discover_unique_roots(
+                        scan.repos
+                            .into_iter()
+                            .map(|r| r.root)
+                            .filter(|root| !known.contains(root))
+                            .collect(),
+                    );
+                    // Only a confirmed absence counts, and only inside this container.
+                    let missing: Vec<WorktreeTarget> = members
+                        .iter()
+                        .filter(|t| {
+                            t.root.starts_with(&container)
+                                && !busy.contains(&t.id)
+                                && matches!(t.root.join(".git").try_exists(), Ok(false))
+                        })
+                        .cloned()
+                        .collect();
+                    store.run(move |db| {
+                        let removed = db
+                            .sync_container(group, &added, &missing)
+                            .map_err(|e| e.to_string())?;
+                        let changed = (!added.is_empty() || removed > 0).then(|| {
+                            tr_format!(
+                                WorkspaceContainerSynced,
+                                added = added.len(),
+                                removed = removed
+                            )
+                        });
+                        let limit =
+                            tr!(UI_NESTED_SCAN_REACHED_DIRECTORY_SAFETY_LIMIT_DEEPER_DIRECTORIES);
+                        let notice = match (changed, truncated) {
+                            (Some(changed), true) => format!("{changed} · {limit}"),
+                            (Some(changed), false) => changed,
+                            (None, true) => limit.to_owned(),
+                            (None, false) => tr!(WORKSPACE_CONTAINER_UP_TO_DATE).to_owned(),
+                        };
+                        Ok(Event::Board {
+                            board: db.board().map_err(|e| e.to_string())?,
+                            reload: false,
+                            notice: Some(notice),
+                        })
+                    });
+                });
+            }
+            Action::ToggleGroupFolder(group, folder) => {
+                let Some(container) = self.group_containers.get_mut(&group) else {
+                    return;
+                };
+                let expanded = container.collapsed.remove(&folder);
+                if !expanded {
+                    container.collapsed.insert(folder.clone());
+                }
+                self.bump_board_version();
+                self.runtime.store(move |db| {
+                    db.set_group_folder_expanded(group, &folder, expanded)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Event::Noop)
+                });
+            }
             Action::ClearContainerDiscovery => {
                 self.container_discovery = None;
             }
@@ -1971,6 +2110,7 @@ impl Workspace {
         self.catalog_version = self.catalog_version.wrapping_add(1);
         self.ready = true;
         self.repository_notes = board.notes;
+        self.group_containers = board.containers;
         let previous = self.owner_target();
         let mut old: BTreeMap<_, _> = std::mem::take(&mut self.repos)
             .into_iter()
@@ -2280,11 +2420,7 @@ impl Workspace {
             return;
         }
         self.message = None;
-        let folder_name = container
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "Repositories".to_owned());
+        let folder_name = container_name(&container);
         self.container_discovery = Some(ContainerDiscovery {
             container,
             folder_name,
@@ -2293,6 +2429,14 @@ impl Workspace {
             truncated: outcome.truncated,
         });
     }
+}
+
+fn container_name(container: &Path) -> String {
+    container
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "Repositories".to_owned())
 }
 
 /// Resolves and deduplicates repository roots, parallelizing across worker threads when importing

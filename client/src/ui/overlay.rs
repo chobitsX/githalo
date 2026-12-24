@@ -1811,6 +1811,20 @@ impl DesktopView {
                     .iter()
                     .any(|row| row.id == group && !row.members.is_empty());
                 let mut items = vec![add_worktree(group, cx)];
+                if let Some(id) =
+                    group.filter(|id| self.workspace.group_containers.contains_key(id))
+                {
+                    items.push(menu_item(
+                        "sync-container",
+                        tr!(SIDEBAR_SYNC_CONTAINER),
+                        None,
+                        cx,
+                        move |view, _, window, cx| {
+                            view.close_overlay(window, cx);
+                            view.dispatch(Action::SyncContainer(id), cx);
+                        },
+                    ));
+                }
                 if has_members {
                     items.push(menu_item(
                         "search-group",

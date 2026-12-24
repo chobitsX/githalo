@@ -28,6 +28,20 @@ const REPOSITORY_NOTES: &str = "
     ) STRICT;
 ";
 
+// Optional extension to v3, like the notes. Older clients show these groups flat.
+const GROUP_CONTAINERS: &str = "
+    CREATE TABLE IF NOT EXISTS group_containers (
+        group_id INTEGER PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+        root BLOB NOT NULL UNIQUE
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS collapsed_group_folders (
+        group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        folder TEXT NOT NULL,
+        PRIMARY KEY (group_id, folder)
+    ) STRICT, WITHOUT ROWID;
+";
+
 const SCHEMA_V1: &str = "
     CREATE TABLE worktrees (
         id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
@@ -130,11 +144,29 @@ pub struct RegistryNested {
     pub children: Vec<WorktreeId>,
 }
 
+/// Directory a group was imported from. Members are shown under its first-level folders.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GroupContainer {
+    pub root: PathBuf,
+    pub collapsed: BTreeSet<String>,
+}
+
+impl GroupContainer {
+    /// First-level folder holding `repo`, or `None` for a direct child or an outside path.
+    pub fn folder_of(&self, repo: &Path) -> Option<String> {
+        let mut parts = repo.strip_prefix(&self.root).ok()?.components();
+        let folder = parts.next()?;
+        parts.next()?;
+        Some(folder.as_os_str().to_string_lossy().into_owned())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegistryBoard {
     pub worktrees: Vec<WorktreeTarget>,
     pub notes: BTreeMap<WorktreeId, Arc<str>>,
     pub groups: Vec<RegistryGroup>,
+    pub containers: BTreeMap<GroupId, GroupContainer>,
     pub ungrouped_expanded: bool,
     pub nested: BTreeMap<WorktreeId, RegistryNested>,
     pub dismissed_nested: BTreeMap<WorktreeId, Vec<PathBuf>>,
@@ -260,6 +292,7 @@ impl Registry {
         }
 
         connection.execute_batch(REPOSITORY_NOTES)?;
+        connection.execute_batch(GROUP_CONTAINERS)?;
         Ok(Self { connection })
     }
 
@@ -312,6 +345,31 @@ impl Registry {
                     .ok_or(RegistryError::UnknownGroup(group))?
                     .members
                     .push(worktree);
+            }
+        }
+        let mut containers = {
+            let mut statement =
+                transaction.prepare("SELECT group_id, root FROM group_containers")?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        GroupId(row.get(0)?),
+                        GroupContainer {
+                            root: PathBuf::from(read_os_string(row, 1)?),
+                            collapsed: BTreeSet::new(),
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
+        };
+        {
+            let mut statement =
+                transaction.prepare("SELECT group_id, folder FROM collapsed_group_folders")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(container) = containers.get_mut(&GroupId(row.get(0)?)) {
+                    container.collapsed.insert(row.get(1)?);
+                }
             }
         }
         let ungrouped_expanded = transaction.query_row(
@@ -368,6 +426,7 @@ impl Registry {
             worktrees,
             notes,
             groups: groups.into_values().collect(),
+            containers,
             ungrouped_expanded,
             nested,
             dismissed_nested,
@@ -679,24 +738,96 @@ impl Registry {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut ids = Vec::with_capacity(roots.len());
-        for root in roots {
-            let encoded_root = encode_root(root)?;
-            let id = match worktree_id_at(&transaction, &encoded_root)? {
-                Some(id) => id,
-                None => transaction.query_row(
-                    "INSERT INTO worktrees (root) VALUES (?1) RETURNING id",
-                    [encoded_root],
-                    |row| read_worktree_id(row, 0),
-                )?,
-            };
-            if let Some(group) = group {
-                insert_member(&transaction, id, group)?;
-            }
-            ids.push(id);
-        }
+        let ids = insert_worktrees(&transaction, roots, group)?;
         transaction.commit()?;
         Ok(ids)
+    }
+
+    /// Imports `roots` into the group bound to `container`, creating it on the first import.
+    pub fn register_container(
+        &mut self,
+        container: &Path,
+        name: &str,
+        roots: &[PathBuf],
+    ) -> Result<()> {
+        let name = group_name(name)?;
+        let container = encode_root(container)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = transaction
+            .query_row(
+                "SELECT group_id FROM group_containers WHERE root = ?1",
+                [container.as_ref()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let group = GroupId(match existing {
+            Some(id) => id,
+            None => {
+                transaction.execute("INSERT INTO groups (name) VALUES (?1)", [name])?;
+                let id = transaction.last_insert_rowid();
+                transaction.execute(
+                    "INSERT INTO group_containers (group_id, root) VALUES (?1, ?2)",
+                    params![id, container.as_ref()],
+                )?;
+                id
+            }
+        });
+        insert_worktrees(&transaction, roots, Some(group))?;
+        transaction.execute(
+            "UPDATE groups SET expanded = 1 WHERE id = ?1",
+            [group.get()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Applies one container rescan: adds `roots` to `group` and unregisters `missing`
+    /// together with their exclusive nested repositories.
+    /// Returns how many registrations were removed.
+    pub fn sync_container(
+        &mut self,
+        group: GroupId,
+        roots: &[PathBuf],
+        missing: &[WorktreeTarget],
+    ) -> Result<usize> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut to_delete = BTreeSet::new();
+        for target in missing {
+            // The revision keeps a registration repaired during the scan.
+            let unchanged: bool = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM worktrees WHERE id = ?1 AND path_revision = ?2)",
+                params![target.id.get(), target.path_revision as i64],
+                |row| row.get(0),
+            )?;
+            if unchanged {
+                to_delete.insert(target.id);
+            }
+        }
+        let removed = expand_and_delete_worktrees(&transaction, to_delete, true)?;
+        insert_worktrees(&transaction, roots, Some(group))?;
+        transaction.commit()?;
+        Ok(removed)
+    }
+
+    pub fn set_group_folder_expanded(
+        &mut self,
+        group: GroupId,
+        folder: &str,
+        expanded: bool,
+    ) -> Result<()> {
+        self.connection.execute(
+            if expanded {
+                "DELETE FROM collapsed_group_folders WHERE group_id = ?1 AND folder = ?2"
+            } else {
+                "INSERT OR IGNORE INTO collapsed_group_folders (group_id, folder) VALUES (?1, ?2)"
+            },
+            params![group.get(), folder],
+        )?;
+        Ok(())
     }
 
     /// Sets the expansion state of a parent repository's nested sub-tree.
@@ -1005,6 +1136,30 @@ fn worktree_id_at(connection: &Connection, root: &[u8]) -> rusqlite::Result<Opti
             read_worktree_id(row, 0)
         })
         .optional()
+}
+
+fn insert_worktrees(
+    connection: &Connection,
+    roots: &[PathBuf],
+    group: Option<GroupId>,
+) -> Result<Vec<WorktreeId>> {
+    let mut ids = Vec::with_capacity(roots.len());
+    for root in roots {
+        let encoded_root = encode_root(root)?;
+        let id = match worktree_id_at(connection, &encoded_root)? {
+            Some(id) => id,
+            None => connection.query_row(
+                "INSERT INTO worktrees (root) VALUES (?1) RETURNING id",
+                [encoded_root],
+                |row| read_worktree_id(row, 0),
+            )?,
+        };
+        if let Some(group) = group {
+            insert_member(connection, id, group)?;
+        }
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 fn insert_member(

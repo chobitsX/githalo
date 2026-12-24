@@ -37,6 +37,9 @@ pub(super) enum NestedPlacementChoice {
     Primary,
     /// Create a new named business group.
     NewGroup,
+    /// One group with first-level folder headings (`<task>/<project>` worktree layouts;
+    /// Container source only).
+    ByFolder,
 }
 
 pub(super) struct AdoptNestedDialog {
@@ -128,6 +131,8 @@ impl DesktopView {
         };
         let default_placement = if discovery.group.is_some() {
             NestedPlacementChoice::Primary
+        } else if discovery.repos.iter().all(|r| r.top_folder().is_some()) {
+            NestedPlacementChoice::ByFolder
         } else {
             NestedPlacementChoice::NewGroup
         };
@@ -190,6 +195,9 @@ impl DesktopView {
             }
         };
 
+        let can_group_by_folder =
+            !is_parent_mode && form.repos.iter().any(|r| r.top_folder().is_some());
+
         let (primary_title, primary_desc, secondary_title, secondary_desc) = match &form.source {
             NestedDialogSource::Parent { parent_name, .. } => (
                 tr!(UI_NESTED_NEST_UNDER_PARENT_REPO_RECOMMENDED).to_owned(),
@@ -211,7 +219,11 @@ impl DesktopView {
                     tr!(UI_NESTED_ADD_UNGROUPED).to_owned()
                 },
                 tr!(UI_NESTED_IMPORT_SELECTED_REPOSITORIES_WITHOUT_CREATING_NEW_GROUP).to_owned(),
-                tr!(UI_NESTED_CREATE_GROUP_FOLDER_RECOMMENDED).to_owned(),
+                if can_group_by_folder {
+                    tr!(UI_NESTED_CREATE_SEPARATE_GROUP).to_owned()
+                } else {
+                    tr!(UI_NESTED_CREATE_GROUP_FOLDER_RECOMMENDED).to_owned()
+                },
                 tr!(UI_NESTED_CREATE_DEDICATED_GROUP_MONITOR_FETCH_ALL_IMPORTED).to_owned(),
             ),
         };
@@ -311,6 +323,15 @@ impl DesktopView {
             div()
                 .flex()
                 .gap(px(8.))
+                .when(can_group_by_folder, |row| {
+                    row.child(choice_card(
+                        "nested-mode-by-folder",
+                        form.placement == NestedPlacementChoice::ByFolder,
+                        tr!(UI_NESTED_GROUP_BY_SUBFOLDER).to_owned(),
+                        tr!(UI_NESTED_ONE_GROUP_WITH_SUBFOLDERS).to_owned(),
+                        NestedPlacementChoice::ByFolder,
+                    ))
+                })
                 .child(choice_card(
                     "nested-mode-new-group",
                     form.placement == NestedPlacementChoice::NewGroup,
@@ -658,7 +679,9 @@ impl DesktopView {
         match source {
             NestedDialogSource::Parent { parent_id, .. } => {
                 let mode = match placement {
-                    NestedPlacementChoice::Primary => NestedAdoptMode::UnderParent,
+                    NestedPlacementChoice::Primary | NestedPlacementChoice::ByFolder => {
+                        NestedAdoptMode::UnderParent
+                    }
                     NestedPlacementChoice::NewGroup => NestedAdoptMode::NewGroup(group_name),
                 };
                 self.dispatch(
@@ -666,6 +689,17 @@ impl DesktopView {
                         parent: parent_id,
                         paths,
                         mode,
+                    },
+                    cx,
+                );
+            }
+            NestedDialogSource::Container { container_root, .. }
+                if placement == NestedPlacementChoice::ByFolder =>
+            {
+                self.dispatch(
+                    Action::ImportContainerByFolder {
+                        container: container_root,
+                        paths,
                     },
                     cx,
                 );

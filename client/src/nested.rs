@@ -44,6 +44,14 @@ pub struct DiscoveredNestedRepo {
     pub relative_path: String,
 }
 
+impl DiscoveredNestedRepo {
+    /// First-level folder holding this repository, or `None` when the repository itself is
+    /// an immediate child of the scanned root.
+    pub fn top_folder(&self) -> Option<&str> {
+        self.relative_path.split_once('/').map(|(folder, _)| folder)
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct NestedScanOutcome {
     pub repos: Vec<DiscoveredNestedRepo>,
