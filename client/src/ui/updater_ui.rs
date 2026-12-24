@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use githalo::i18n::UpdateDownloadSource;
 use githalo::updater::{
     AUTO_CHECK_INTERVAL_SECS, CheckUpdateOutcome, DownloadProgress, DownloadStage, InstallAction,
     PreparedUpdate, RELEASES_PAGE_URL, ReleaseInfo, apply_prepared_update_and_relaunch,
@@ -40,6 +41,8 @@ pub(super) enum AppUpdateState {
         percent: Option<u8>,
         stage: DownloadStage,
         cancel: Arc<AtomicBool>,
+        since: Option<std::time::Instant>,
+        mirror: bool,
     },
     ReadyToRestart {
         prepared: PreparedUpdate,
@@ -47,7 +50,29 @@ pub(super) enum AppUpdateState {
     Error {
         message: String,
         release: Option<ReleaseInfo>,
+        used_mirror: bool,
     },
+}
+
+fn owns_download(state: &AppUpdateState, token: &Arc<AtomicBool>) -> bool {
+    matches!(state, AppUpdateState::Downloading { cancel, .. } if Arc::ptr_eq(cancel,token) && !cancel.load(Ordering::Relaxed))
+}
+
+fn transfer_summary(source: &str, bytes: u64, total: Option<u64>, elapsed: Duration) -> String {
+    if bytes == 0 || elapsed < Duration::from_millis(450) {
+        return source.into();
+    }
+    let rate = (bytes as f64 / elapsed.as_secs_f64()) as u64;
+    let speed = format_bytes(rate);
+    match total.filter(|&n| n > bytes && rate > 0) {
+        Some(n) => tr_format!(
+            UpdateTransferEta,
+            source,
+            speed,
+            seconds = (n - bytes).div_ceil(rate)
+        ),
+        None => tr_format!(UpdateTransferRate, source, speed),
+    }
 }
 
 impl DesktopView {
@@ -185,6 +210,7 @@ impl DesktopView {
                             AppUpdateState::Error {
                                 message,
                                 release: None,
+                                used_mirror: false,
                             }
                         } else {
                             // 后台静默检查遇断网/离线时不打扰用户
@@ -199,10 +225,18 @@ impl DesktopView {
     }
 
     /// 开始后台下载并校验新版本安装包。
-    pub(super) fn start_update_download(&mut self, release: ReleaseInfo, cx: &mut Context<Self>) {
+    pub(super) fn start_update_download(
+        &mut self,
+        release: ReleaseInfo,
+        force_redownload: bool,
+        cx: &mut Context<Self>,
+    ) {
         if matches!(self.app_update, AppUpdateState::Downloading { .. }) {
             return;
         }
+        let mirror_base = (!force_redownload
+            && self.update_download_source == UpdateDownloadSource::Custom)
+            .then(|| self.update_mirror_url.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         self.app_update = AppUpdateState::Downloading {
             release: release.clone(),
@@ -211,15 +245,17 @@ impl DesktopView {
             percent: Some(0),
             stage: DownloadStage::Downloading,
             cancel: cancel.clone(),
+            since: None,
+            mirror: mirror_base.is_some(),
         };
         cx.notify();
 
         enum DownloadMsg {
             Progress(DownloadProgress),
-            Done(Box<Result<PreparedUpdate, String>>),
+            Done(Box<Result<PreparedUpdate, githalo::updater::DownloadError>>),
         }
 
-        let (tx, rx) = async_channel::unbounded();
+        let (tx, rx) = async_channel::bounded(8);
         let release_for_thread = release.clone();
         let cancel_for_thread = cancel.clone();
         std::thread::Builder::new()
@@ -227,6 +263,8 @@ impl DesktopView {
             .spawn(move || {
                 let result = download_and_prepare_update(
                     &release_for_thread,
+                    mirror_base.as_deref(),
+                    force_redownload,
                     &cancel_for_thread,
                     |progress| {
                         let _ = tx.try_send(DownloadMsg::Progress(progress));
@@ -239,44 +277,49 @@ impl DesktopView {
         cx.spawn(async move |view, cx| {
             while let Ok(msg) = rx.recv().await {
                 let keep_going = view
-                    .update(cx, |view, cx| match msg {
-                        DownloadMsg::Progress(progress) => {
-                            if let AppUpdateState::Downloading {
-                                downloaded,
-                                total,
-                                percent,
-                                stage,
-                                ..
-                            } = &mut view.app_update
-                            {
-                                *downloaded = progress.downloaded;
-                                *total = progress.total;
-                                *percent = progress.percent;
-                                *stage = progress.stage;
-                                cx.notify();
-                            }
-                            true
+                    .update(cx, |view, cx| {
+                        if !owns_download(&view.app_update, &cancel) {
+                            return false;
                         }
-                        DownloadMsg::Done(result) => {
-                            match *result {
-                                Ok(prepared) => {
-                                    view.app_update = AppUpdateState::ReadyToRestart { prepared };
+                        match msg {
+                            DownloadMsg::Progress(progress) => {
+                                if let AppUpdateState::Downloading {
+                                    downloaded,
+                                    total,
+                                    percent,
+                                    stage,
+                                    since,
+                                    ..
+                                } = &mut view.app_update
+                                {
+                                    if progress.downloaded < *downloaded || since.is_none() {
+                                        *since = Some(std::time::Instant::now());
+                                    }
+                                    *downloaded = progress.downloaded;
+                                    *total = progress.total;
+                                    *percent = progress.percent;
+                                    *stage = progress.stage;
+                                    cx.notify();
                                 }
-                                Err(err) => {
-                                    if cancel.load(Ordering::Relaxed) {
-                                        view.app_update = AppUpdateState::Available {
-                                            release: release.clone(),
-                                        };
-                                    } else {
+                                true
+                            }
+                            DownloadMsg::Done(result) => {
+                                match *result {
+                                    Ok(prepared) => {
+                                        view.app_update =
+                                            AppUpdateState::ReadyToRestart { prepared };
+                                    }
+                                    Err(err) => {
                                         view.app_update = AppUpdateState::Error {
-                                            message: err,
+                                            message: err.message,
                                             release: Some(release.clone()),
+                                            used_mirror: err.retry_official,
                                         };
                                     }
                                 }
+                                cx.notify();
+                                false
                             }
-                            cx.notify();
-                            false
                         }
                     })
                     .unwrap_or(false);
@@ -344,6 +387,7 @@ impl DesktopView {
                         view.app_update = AppUpdateState::Error {
                             message,
                             release: Some(release),
+                            used_mirror: false,
                         };
                     }
                 }
@@ -642,6 +686,7 @@ impl DesktopView {
                                                 cx.listener(move |view, _, _, cx| {
                                                     view.start_update_download(
                                                         release_clone.clone(),
+                                                        false,
                                                         cx,
                                                     );
                                                 }),
@@ -657,6 +702,8 @@ impl DesktopView {
                 total,
                 percent,
                 stage,
+                since,
+                mirror,
                 ..
             } => {
                 let pct = percent.unwrap_or(0);
@@ -706,6 +753,28 @@ impl DesktopView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(rgb(theme().text))
                                     .child(stage_label),
+                            )
+                            .when(
+                                *stage == DownloadStage::Downloading && since.is_some(),
+                                |card| {
+                                    let source = if *mirror {
+                                        tr!(SETTINGS_UPDATE_SOURCE_CUSTOM)
+                                    } else {
+                                        tr!(SETTINGS_UPDATE_SOURCE_GITHUB)
+                                    };
+                                    let text = transfer_summary(
+                                        source,
+                                        *downloaded,
+                                        *total,
+                                        since.map_or(Duration::ZERO, |s| s.elapsed()),
+                                    );
+                                    card.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme().muted))
+                                            .child(text),
+                                    )
+                                },
                             )
                             .child(
                                 div()
@@ -823,8 +892,13 @@ impl DesktopView {
                             ),
                     )
             }
-            AppUpdateState::Error { message, release } => {
+            AppUpdateState::Error {
+                message,
+                release,
+                used_mirror,
+            } => {
                 let retry_release = release.clone();
+                let switch_release = used_mirror.then(|| release.clone()).flatten();
                 let open_url = release
                     .as_ref()
                     .map(|r| r.html_url.clone())
@@ -846,22 +920,41 @@ impl DesktopView {
                             .text_color(rgb(theme().error))
                             .child(message.clone()),
                     )
+                    .when_some(switch_release, |body, rel| {
+                        body.child(
+                            text_button(
+                                "update-switch-official-source",
+                                tr!(UPDATE_SWITCH_TO_OFFICIAL_SOURCE_AND_RETRY),
+                                true,
+                            )
+                            .w_full()
+                            .on_click(cx.listener(
+                                move |view, _, _, cx| {
+                                    view.start_update_download(rel.clone(), true, cx);
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.))
                             .child(
-                                text_button(
-                                    "update-open-releases-fallback",
-                                    tr!(UPDATE_DOWNLOAD_MANUALLY),
-                                    false,
-                                )
-                                .on_click(cx.listener(
-                                    move |_, _, _, cx| {
-                                        cx.open_url(&open_url);
-                                    },
-                                )),
+                                div().flex().items_center().gap(px(8.)).child(
+                                    text_button(
+                                        "update-open-releases-fallback",
+                                        tr!(UPDATE_DOWNLOAD_MANUALLY),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |_, _, _, cx| {
+                                            cx.open_url(&open_url);
+                                        },
+                                    )),
+                                ),
                             )
                             .child(
                                 div()
@@ -875,14 +968,20 @@ impl DesktopView {
                                             })),
                                     )
                                     .child(
-                                        text_button("update-retry", tr!(COMMON_RETRY), true)
-                                            .on_click(cx.listener(move |view, _, _, cx| {
+                                        text_button(
+                                            "update-retry",
+                                            tr!(COMMON_RETRY),
+                                            !*used_mirror,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |view, _, _, cx| {
                                                 if let Some(rel) = retry_release.clone() {
-                                                    view.start_update_download(rel, cx);
+                                                    view.start_update_download(rel, false, cx);
                                                 } else {
                                                     view.start_update_check(true, cx);
                                                 }
-                                            })),
+                                            }),
+                                        ),
                                     ),
                             ),
                     )
@@ -1160,6 +1259,26 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_and_superseded_downloads_cannot_publish_progress_or_results() {
+        let old = Arc::new(AtomicBool::new(false));
+        let current = Arc::new(AtomicBool::new(false));
+        let state = AppUpdateState::Downloading {
+            release: sample_release("1.0.0"),
+            downloaded: 0,
+            total: None,
+            percent: None,
+            stage: DownloadStage::Downloading,
+            cancel: current.clone(),
+            since: None,
+            mirror: true,
+        };
+        assert!(!owns_download(&state, &old));
+        assert!(owns_download(&state, &current));
+        current.store(true, Ordering::Relaxed);
+        assert!(!owns_download(&state, &current));
+    }
+
+    #[test]
     fn can_auto_check_in_state_allows_idle_uptodate_and_check_error_only() {
         let rel = sample_release("1.0.0");
         assert!(can_auto_check_in_state(&AppUpdateState::Idle));
@@ -1169,6 +1288,7 @@ mod tests {
         assert!(can_auto_check_in_state(&AppUpdateState::Error {
             message: "offline".to_owned(),
             release: None,
+            used_mirror: false,
         }));
 
         assert!(!can_auto_check_in_state(&AppUpdateState::Checking {
@@ -1187,6 +1307,8 @@ mod tests {
             percent: Some(10),
             stage: DownloadStage::Downloading,
             cancel: Arc::new(AtomicBool::new(false)),
+            since: None,
+            mirror: false,
         }));
         assert!(!can_auto_check_in_state(&AppUpdateState::ReadyToRestart {
             prepared: PreparedUpdate {
@@ -1199,6 +1321,7 @@ mod tests {
         assert!(!can_auto_check_in_state(&AppUpdateState::Error {
             message: "checksum mismatch".to_owned(),
             release: Some(rel),
+            used_mirror: false,
         }));
     }
 
@@ -1217,6 +1340,7 @@ mod tests {
             status_bar_pill_summary(&AppUpdateState::Error {
                 message: "offline".to_owned(),
                 release: None,
+                used_mirror: false,
             })
             .is_none()
         );
@@ -1243,6 +1367,8 @@ mod tests {
             percent: Some(42),
             stage: DownloadStage::Downloading,
             cancel: Arc::new(AtomicBool::new(false)),
+            since: None,
+            mirror: false,
         })
         .unwrap();
         assert_eq!(downloading.tone, UpdateTone::Downloading);
@@ -1257,6 +1383,8 @@ mod tests {
             percent: Some(100),
             stage: DownloadStage::VerifyingSignature,
             cancel: Arc::new(AtomicBool::new(false)),
+            since: None,
+            mirror: false,
         })
         .unwrap();
         assert_eq!(verifying.tone, UpdateTone::Downloading);
@@ -1279,6 +1407,7 @@ mod tests {
         let err_dl = status_bar_pill_summary(&AppUpdateState::Error {
             message: "checksum mismatch".to_owned(),
             release: Some(rel),
+            used_mirror: false,
         })
         .unwrap();
         assert_eq!(err_dl.tone, UpdateTone::Error);
