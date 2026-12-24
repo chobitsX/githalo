@@ -749,6 +749,7 @@ impl DesktopView {
             .filter_map(WorktreeId::new)
             .collect();
         workspace.prefer_initial_tabs(initial);
+        workspace.first_parent = prefs.history_first_parent;
         workspace.show_changes_to_parents = prefs.show_changes_to_parents;
         workspace.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
         workspace.daily.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
@@ -1247,6 +1248,7 @@ impl DesktopView {
             pull_strategy: self.default_pull_strategy,
             commit_time_format: self.commit_time_format,
             history_display: self.history_display,
+            history_first_parent: self.workspace.first_parent,
             local_avatar_repos: self.local_avatar_repos.clone(),
             show_commit_details: self.show_commit_details,
             commit_refs_expanded: self.commit_refs_expanded,

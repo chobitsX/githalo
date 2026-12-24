@@ -255,6 +255,7 @@ pub(super) fn record_menu_height(height: f32) {
 
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
+        MenuKind::HistoryScope => 272.,
         MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(target) => branch_tree_menu_width_px(target),
         MenuKind::BranchTreeSettings | MenuKind::TagRemotes => 272.,
@@ -1616,26 +1617,50 @@ impl DesktopView {
             MenuKind::RepoTab(id) => self.repo_tab_menu(*id, cx),
             MenuKind::BranchPlacement => self.placement_menu(cx),
             MenuKind::EditorTools => self.editor_tools(cx),
-            MenuKind::HistoryScope => [
-                (true, tr!(COMMON_CURRENT_BRANCH)),
-                (false, tr!(COMMON_ALL_BRANCHES)),
-            ]
-            .into_iter()
-            .map(|(head, label)| {
-                menu_item(
-                    if head { "history-head" } else { "history-all" },
-                    label,
-                    None,
+            MenuKind::HistoryScope => {
+                let mut items: Vec<_> = [
+                    (true, tr!(COMMON_CURRENT_BRANCH)),
+                    (false, tr!(COMMON_ALL_BRANCHES)),
+                ]
+                .into_iter()
+                .map(|(head, label)| {
+                    menu_item(
+                        if head { "history-head" } else { "history-all" },
+                        super::checked_option(
+                            if head {
+                                self.workspace.branch_filter.as_deref() == Some("HEAD")
+                            } else {
+                                self.workspace.branch_filter.is_none()
+                            },
+                            label,
+                        ),
+                        None,
+                        cx,
+                        move |view, _, window, cx| {
+                            view.close_overlay(window, cx);
+                            view.branches_ui.selected_key =
+                                Some(if head { "head" } else { "all" }.to_owned());
+                            view.dispatch(
+                                Action::SetBranchFilter(head.then(|| "HEAD".to_owned())),
+                                cx,
+                            );
+                        },
+                    )
+                })
+                .collect();
+                items.push(menu_rule());
+                items.push(menu_item(
+                    "history-first-parent",
+                    super::checked_option(self.workspace.first_parent, tr!(LOG_FIRST_PARENT)),
+                    Some(tr!(LOG_FIRST_PARENT_HINT).into()),
                     cx,
-                    move |view, _, window, cx| {
+                    |view, _, window, cx| {
                         view.close_overlay(window, cx);
-                        view.branches_ui.selected_key =
-                            Some(if head { "head" } else { "all" }.to_owned());
-                        view.dispatch(Action::SetBranchFilter(head.then(|| "HEAD".to_owned())), cx);
+                        view.toggle_first_parent(cx);
                     },
-                )
-            })
-            .collect(),
+                ));
+                items
+            }
             MenuKind::CommitDiffOptions(tools) => self.commit_diff_options(*tools, cx),
             MenuKind::WorkingDiffView => self.working_view_options(cx),
             MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),

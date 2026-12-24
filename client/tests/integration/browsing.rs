@@ -379,6 +379,23 @@ fn multi_commit_batch_handles_cross_branch_merge_empty_and_rename_commits() {
     run_git(&root, &["merge", "--no-ff", "feat", "-m", "merge feat"]);
     let c5 = run_git(&root, &["rev-parse", "HEAD"]);
 
+    // Traverse the mainline before applying the limit, but preserve both
+    // parents for merge details. An independent branch tip remains in --all.
+    let main = history::recent_for_branch_with_traversal(&root, 3, Some("HEAD"), true).unwrap();
+    assert_eq!(
+        main.iter().map(|c| &c.oid).collect::<Vec<_>>(),
+        [&c5, &c3, &c2]
+    );
+    assert_eq!(main[0].parents, [c3.clone(), c4.clone()]);
+    let all = history::recent_for_branch_with_traversal(&root, 10, None, true).unwrap();
+    assert!(all.iter().any(|c| c.oid == c4));
+    assert!(
+        history::recent_for_branch(&root, 10, Some("HEAD"))
+            .unwrap()
+            .iter()
+            .any(|c| c.oid == c4)
+    );
+
     // The single-process log must exactly match the original two-tree comparison.
     for oid in [&c1, &c2, &c3, &c4, &c5] {
         let single = history::changed_files_for_commits(&root, std::slice::from_ref(oid)).unwrap();

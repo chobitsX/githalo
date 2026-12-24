@@ -369,6 +369,17 @@ pub fn recent_for_branch(
     limit: usize,
     branch_ref: Option<&str>,
 ) -> Result<Vec<Commit>, String> {
+    recent_for_branch_with_traversal(root, limit, branch_ref, false)
+}
+
+/// Limit the revision walk, not the stored merge metadata (%P). Applying the
+/// filter before --max-count keeps pagination correct across large merges.
+pub fn recent_for_branch_with_traversal(
+    root: &Path,
+    limit: usize,
+    branch_ref: Option<&str>,
+    first_parent: bool,
+) -> Result<Vec<Commit>, String> {
     let limit = limit.max(1);
     let mut cmd = read_command(root);
     cmd.args([
@@ -380,6 +391,9 @@ pub fn recent_for_branch(
     ])
     .arg(format!("--max-count={limit}"))
     .arg(COMMIT_LOG_FORMAT);
+    if first_parent {
+        cmd.arg("--first-parent");
+    }
 
     if let Some(reference) = branch_ref.map(str::trim).filter(|s| !s.is_empty()) {
         let verified = read_command(root)

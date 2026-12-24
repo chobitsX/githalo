@@ -35,7 +35,7 @@ struct GraphRow {
 }
 
 impl Graph {
-    pub(super) fn from_commits(commits: &[Commit]) -> Self {
+    pub(super) fn from_commits(commits: &[Commit], first_parent: bool) -> Self {
         let mut lanes: Vec<Option<(&str, usize)>> = Vec::new();
         let mut sequence = (0..COLOR_COUNT).cycle();
         let mut width = 1;
@@ -58,6 +58,7 @@ impl Graph {
                 let parents = commit
                     .parents
                     .iter()
+                    .take(if first_parent { 1 } else { usize::MAX })
                     .enumerate()
                     .map(|(index, parent)| {
                         if let Some((lane, (_, idx))) =
@@ -317,14 +318,25 @@ impl BranchSpriteBudget {
     }
 }
 
-pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> impl IntoElement {
+pub(super) fn cell(
+    graph: Option<Rc<Graph>>,
+    row_index: usize,
+    width: f32,
+    linear: Option<&Commit>,
+) -> impl IntoElement + use<> {
+    let linear = linear.map(|c| {
+        (
+            c.refs.iter().any(|r| r.kind == CommitRefKind::Head),
+            !c.parents.is_empty(),
+        )
+    });
     canvas(
         |_, _, _| (),
         move |bounds, _, window, cx| {
             let t = theme();
             let colors = t.graph_colors;
             let mid = bounds.center().y;
-            let Some(graph) = &graph else {
+            if graph.is_none() && linear.is_none() {
                 dot(
                     window,
                     point(bounds.left() + px(INSET), mid),
@@ -332,33 +344,60 @@ pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> im
                     rgb(colors[0]).into(),
                 );
                 return;
-            };
-            let row = &graph.rows[row_index];
-            let spacing = px(SPACING * (width - INSET * 2.) / (graph.width - INSET * 2.).max(1.));
+            }
             // GPUI snaps quads to device pixels and preserves path coordinates.
             // Snap the shared stroke edges before drawing either primitive.
             let stroke = LaneStroke::new(window.scale_factor());
             let top = stroke.snap(bounds.top());
             let bottom = stroke.snap(bounds.bottom());
-            let at = |lane| stroke.center(bounds.left() + px(INSET) + spacing * lane as f32);
-            let row_color = colors[row.color_idx % colors.len()];
-            for &(lane, idx) in &row.through {
-                stroke.paint_vertical(window, at(lane), top, bottom, colors[idx % colors.len()]);
-            }
-            let x = at(row.node);
-            if row.incoming_node {
-                stroke.paint_vertical(window, x, top, mid, row_color);
-            }
-            for &(lane, idx) in &row.parents {
-                let color = colors[idx % colors.len()];
-                let parent_x = at(lane);
-                if parent_x == x {
-                    stroke.paint_vertical(window, x, mid, bottom, color);
-                } else {
-                    stroke.paint_branch(window, cx, point(x, mid), point(parent_x, bottom), color);
+            let (x, row_color, is_head) = if let Some((head, parent)) = linear {
+                let x = stroke.center(bounds.left() + px(INSET));
+                if row_index > 0 {
+                    stroke.paint_vertical(window, x, top, mid, colors[0]);
                 }
-            }
-            if row.is_head {
+                if parent {
+                    stroke.paint_vertical(window, x, mid, bottom, colors[0]);
+                }
+                (x, colors[0], head)
+            } else if let Some(graph) = &graph {
+                let row = &graph.rows[row_index];
+                let spacing =
+                    px(SPACING * (width - INSET * 2.) / (graph.width - INSET * 2.).max(1.));
+                let at = |lane| stroke.center(bounds.left() + px(INSET) + spacing * lane as f32);
+                let row_color = colors[row.color_idx % colors.len()];
+                for &(lane, idx) in &row.through {
+                    stroke.paint_vertical(
+                        window,
+                        at(lane),
+                        top,
+                        bottom,
+                        colors[idx % colors.len()],
+                    );
+                }
+                let x = at(row.node);
+                if row.incoming_node {
+                    stroke.paint_vertical(window, x, top, mid, row_color);
+                }
+                for &(lane, idx) in &row.parents {
+                    let color = colors[idx % colors.len()];
+                    let parent_x = at(lane);
+                    if parent_x == x {
+                        stroke.paint_vertical(window, x, mid, bottom, color);
+                    } else {
+                        stroke.paint_branch(
+                            window,
+                            cx,
+                            point(x, mid),
+                            point(parent_x, bottom),
+                            color,
+                        );
+                    }
+                }
+                (x, row_color, row.is_head)
+            } else {
+                return;
+            };
+            if is_head {
                 dot(window, point(x, mid), px(10.5), rgb(row_color).into());
                 dot(window, point(x, mid), px(7.0), rgb(t.panel).into());
                 dot(window, point(x, mid), px(3.8), rgb(row_color).into());
@@ -376,6 +415,26 @@ pub(super) fn cell(graph: Option<Rc<Graph>>, row_index: usize, width: f32) -> im
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_parent_walk_does_not_leave_a_dangling_lane_after_a_merge() {
+        let commit = |name: &str, parents: &[&str]| Commit {
+            oid: name.into(),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
+            subject: String::new(),
+            author: String::new(),
+            author_email: String::new(),
+            date: String::new(),
+            timestamp: None,
+            refs: Vec::new(),
+        };
+        let rows = [commit("merge", &["main", "side"]), commit("main", &[])];
+        let graph = Graph::from_commits(&rows, true);
+        assert_eq!(graph.rows[0].parents.len(), 1);
+        assert!(graph.rows[1].through.is_empty());
+        assert_eq!(Graph::from_commits(&rows, false).rows[0].parents.len(), 2);
+        assert_eq!(rows[0].parents, ["main", "side"]);
+    }
 
     #[test]
     fn curves_land_on_both_pixel_aligned_edges_of_the_next_row() {

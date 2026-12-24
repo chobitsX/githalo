@@ -553,6 +553,7 @@ pub struct AppPreferences {
     pub pull_strategy: PullStrategy,
     pub commit_time_format: CommitTimeFormat,
     pub history_display: HistoryDisplay,
+    pub history_first_parent: bool,
     pub local_avatar_repos: std::collections::BTreeSet<i64>,
     pub show_commit_details: bool,
     pub commit_refs_expanded: bool,
@@ -682,6 +683,7 @@ impl Default for AppPreferences {
             pull_strategy: PullStrategy::FastForwardOnly,
             commit_time_format: CommitTimeFormat::default(),
             history_display: HistoryDisplay::default(),
+            history_first_parent: false,
             local_avatar_repos: Default::default(),
             show_commit_details: true,
             commit_refs_expanded: true,
@@ -915,6 +917,9 @@ impl AppPreferences {
                 "commit_sign_off" => prefs.commit_sign_off = parse_bool(value),
                 "commit_no_verify" => prefs.commit_no_verify = parse_bool(value),
                 "commit_show_conventional" => prefs.commit_show_conventional = parse_bool(value),
+                "history_first_parent" => {
+                    prefs.history_first_parent = value.trim().eq_ignore_ascii_case("true")
+                }
                 "show_changes_to_parents" => prefs.show_changes_to_parents = parse_bool(value),
                 "markdown_view_mode" => {
                     prefs.markdown_view_mode = MarkdownViewMode::from_key(value);
@@ -1150,6 +1155,7 @@ impl AppPreferences {
         for (key, value) in [
             ("show_repository_notes", self.show_repository_notes),
             ("commit_diff_in_history", self.commit_diff_in_history),
+            ("history_first_parent", self.history_first_parent),
             ("history_show_hash", display.hash),
             ("history_show_author", display.author),
             ("history_show_time", display.time),
@@ -1480,6 +1486,7 @@ mod tests {
             editor_show_inline_blame: true,
             pull_strategy: PullStrategy::Rebase,
             commit_time_format: CommitTimeFormat::Absolute,
+            history_first_parent: true,
             history_display: HistoryDisplay {
                 hash: true,
                 author: false,

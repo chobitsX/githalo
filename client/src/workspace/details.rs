@@ -200,6 +200,7 @@ impl Workspace {
         self.dispatch(Action::ShowPanel(Panel::Repositories));
         self.browse.wanted = selected;
         self.browse.restored_tip = None;
+        self.browse.walk_return = None;
         self.branch_filter = filter;
         self.history_limit = limit.max(history::RECENT_LIMIT);
         self.load_history();
@@ -259,6 +260,9 @@ impl Workspace {
         self.selected_commit_refs = Arc::default();
         self.commit_refs_loading = false;
         self.commits = Arc::default();
+        self.browse.walk_return = None;
+        self.browse.linear = false;
+        self.displayed_first_parent = self.first_parent;
         self.commit_index = Arc::default();
         self.details_ready = false;
         self.browse.restored_tip = None;
@@ -348,12 +352,13 @@ impl Workspace {
     }
 
     fn restore_history(&mut self) {
-        let Some(page) = self
-            .browse_target()
-            .and_then(|target| self.browse.page(&target, &self.branch_filter))
-        else {
+        let Some(page) = self.browse_target().and_then(|target| {
+            self.browse
+                .page(&target, &self.branch_filter, self.first_parent)
+        }) else {
             return;
         };
+        self.browse.linear = self.first_parent && self.branch_filter.is_some();
         self.commits = page.commits;
         self.commit_index = page.index;
         self.history_limit = self
@@ -385,6 +390,7 @@ impl Workspace {
             return;
         }
         self.cancel_commit_location();
+        self.browse.walk_return = None;
         self.browse.wanted = None;
         self.browse.restored_tip = None;
         if !self.history_loading && self.commit_index.contains_key(oid) {
@@ -413,6 +419,41 @@ impl Workspace {
         }
     }
 
+    pub(super) fn set_first_parent(&mut self, value: bool) {
+        if self.first_parent == value {
+            return;
+        }
+        self.first_parent = value;
+        self.browse.wanted = None;
+        self.browse.restored_tip = None;
+        // Reversing just this filter while its query is pending (or failed)
+        // can keep the exact page on screen. Do not cancel a newer branch
+        // change, locate, refresh, or another worktree's request.
+        if self.browse.walk_request == Some(self.history_request)
+            && value == self.displayed_first_parent
+            && !self.commits.is_empty()
+        {
+            self.history_request = self.next_id();
+            self.latest_history_request
+                .store(self.history_request, Ordering::Relaxed);
+            self.browse.walk_request = None;
+            self.history_loading = false;
+            if self.history_failed {
+                self.history_failed = false;
+                self.message = None;
+            }
+            return;
+        }
+        let can_reverse = !self.history_loading && !self.history_failed && !self.commits.is_empty();
+        self.load_history();
+        self.browse.walk_request = can_reverse.then_some(self.history_request);
+    }
+
+    /// This describes the displayed page, even while a different scope loads.
+    pub fn linear_history(&self) -> bool {
+        self.browse.linear
+    }
+
     pub(super) fn load_history(&mut self) {
         let Some(target) = self.current_target() else {
             return;
@@ -427,13 +468,39 @@ impl Workspace {
         self.history_loading = true;
         self.history_failed = false;
         let latest = self.latest_history_request.clone();
+        let first_parent = self.first_parent;
+        let same_mode = first_parent == self.displayed_first_parent;
+        let anchor = match self.selected_commits.as_slice() {
+            [oid] if !same_mode && first_parent && self.browse.locating.is_none() => {
+                self.commit_position(oid)
+            }
+            _ => None,
+        };
         let previous = self.commits.clone();
         self.runtime.detail.read_latest(latest, tag, move || {
             Event::History(
                 tag,
-                history::recent_for_branch(&target.root, limit, filter.as_deref()).map(|commits| {
+                history::recent_for_branch_with_traversal(
+                    &target.root,
+                    limit,
+                    filter.as_deref(),
+                    first_parent,
+                )
+                .map(|commits| {
                     let mut page = Page::new(commits);
-                    if page.commits == previous {
+                    // A hidden row generally follows its merge in topological
+                    // order. Find the closest retained predecessor off-thread.
+                    if let Some(i) = anchor
+                        && let Some(hidden) = previous.get(i)
+                        && !page.index.contains_key(&hidden.oid)
+                        && let Some(visible) = previous[..i]
+                            .iter()
+                            .rev()
+                            .find(|c| page.index.contains_key(&c.oid))
+                    {
+                        page.replacement = Some((hidden.oid.clone(), visible.oid.clone()));
+                    }
+                    if same_mode && page.commits == previous {
                         page.commits = previous;
                     }
                     page
@@ -461,8 +528,19 @@ impl Workspace {
                 }
             }
         }
+        if let Err(error) = &result
+            && self.first_parent != self.displayed_first_parent
+            && !self.commits.is_empty()
+        {
+            self.history_failed = true;
+            self.message = Some(tr_format!(
+                WorkspaceDetailsFailedReadCommitHistory,
+                e = error
+            ));
+            return;
+        }
         self.history_failed = result.is_err();
-        let page = result.unwrap_or_else(|e| {
+        let mut page = result.unwrap_or_else(|e| {
             self.message = Some(tr_format!(WorkspaceDetailsFailedReadCommitHistory, e));
             Page::new(Vec::new())
         });
@@ -473,13 +551,21 @@ impl Workspace {
             self.branch_filter.as_deref() == Some("HEAD")
                 && page.commits.first().is_some_and(|commit| commit.oid != tip)
         });
+        let replacement = page.replacement.take();
         self.browse.invalidate_refs(&target);
         // A failed read is not evidence of an empty branch. Do not replace
         // a known-good bookmark with a synthetic empty page.
         if !self.history_failed {
-            self.browse
-                .store_page(target.clone(), self.branch_filter.clone(), &page);
+            self.browse.store_page(
+                target.clone(),
+                self.branch_filter.clone(),
+                self.first_parent,
+                &page,
+            );
         }
+        let walk_changed = self.displayed_first_parent != self.first_parent;
+        self.displayed_first_parent = self.first_parent;
+        self.browse.linear = self.first_parent && self.branch_filter.is_some();
         self.commits = page.commits;
         self.commit_index = page.index;
         if let Some(oid) = self.browse.wanted.take()
@@ -487,6 +573,27 @@ impl Workspace {
         {
             self.select_commit(&oid);
             return;
+        }
+        if walk_changed {
+            self.browse.walk_request = None;
+            let next = if self.first_parent {
+                replacement
+            } else {
+                self.browse
+                    .walk_return
+                    .take()
+                    .map(|(hidden, visible)| (visible, hidden))
+            };
+            if let Some((from, to)) = next
+                && matches!(self.selected_commits.as_slice(), [oid] if oid == &from)
+                && self.commit_index.contains_key(&to)
+            {
+                self.select_commit(&to);
+                if self.first_parent {
+                    self.browse.walk_return = Some((from, to));
+                }
+                return;
+            }
         }
         let kept: Vec<String> = self
             .selected_commits
@@ -1917,6 +2024,116 @@ mod tests {
         assert!(!ws.apply_to_view(Update(Event::History(previous, Err("late".into())))));
         ws.apply_history(Ok(Page::new(vec![])));
         assert!(!ws.history_failed && !ws.history_loading && ws.commits.is_empty());
+    }
+
+    #[test]
+    fn first_parent_keeps_the_old_page_until_ready_and_separates_cached_walks() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        ws.repos.push(RepoRow::new(WorktreeTarget {
+            id,
+            root: temp.path().to_owned(),
+            path_revision: 1,
+        }));
+        ws.selected = Some(id);
+        let commit = |ch: char| Commit {
+            oid: ch.to_string().repeat(40),
+            parents: Vec::new(),
+            subject: String::new(),
+            author: String::new(),
+            author_email: String::new(),
+            date: String::new(),
+            timestamp: None,
+            refs: Vec::new(),
+        };
+        let target = ws.browse_target().unwrap();
+        let filter = ws.branch_filter.clone();
+        ws.apply_history(Ok(Page::new(vec![commit('a'), commit('b')])));
+        let original = ws.commits.clone();
+        let selected = ws.selected_commit.clone();
+        ws.dispatch(Action::SetFirstParent(true));
+        let stale = ws.history_request;
+        assert!(ws.history_loading && !ws.displayed_first_parent);
+        assert!(Arc::ptr_eq(&ws.commits, &original));
+        ws.dispatch(Action::SetFirstParent(false));
+        assert!(!ws.history_loading && !ws.history_failed);
+        assert!(Arc::ptr_eq(&ws.commits, &original));
+        ws.dispatch(Action::SetFirstParent(true));
+        assert!(!ws.apply_to_view(Update(Event::History(
+            stale,
+            Ok(Page::new(vec![commit('c')]))
+        ))));
+        assert!(Arc::ptr_eq(&ws.commits, &original));
+        ws.apply_history(Err("offline".into()));
+        assert!(ws.history_failed && !ws.displayed_first_parent);
+        assert!(Arc::ptr_eq(&ws.commits, &original));
+        assert_eq!(ws.selected_commit, selected);
+        ws.dispatch(Action::RetryHistory);
+        ws.apply_history(Ok(Page::new(vec![commit('a')])));
+        assert!(ws.displayed_first_parent);
+        assert_eq!(ws.selected_commit, selected);
+        assert_eq!(
+            ws.browse
+                .page(&target, &filter, true)
+                .unwrap()
+                .commits
+                .len(),
+            1
+        );
+        assert_eq!(
+            ws.browse
+                .page(&target, &filter, false)
+                .unwrap()
+                .commits
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_hidden_selection_returns_unless_the_user_picks_another_row() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        ws.repos.push(RepoRow::new(WorktreeTarget {
+            id,
+            root: temp.path().to_owned(),
+            path_revision: 1,
+        }));
+        ws.selected = Some(id);
+        let commit = |ch: char| Commit {
+            oid: ch.to_string().repeat(40),
+            parents: Vec::new(),
+            subject: String::new(),
+            author: String::new(),
+            author_email: String::new(),
+            date: String::new(),
+            timestamp: None,
+            refs: Vec::new(),
+        };
+        let all = || Page::new(vec![commit('a'), commit('b'), commit('c'), commit('d')]);
+        let filtered = || {
+            let mut p = Page::new(vec![commit('a'), commit('b'), commit('d')]);
+            p.replacement = Some((commit('c').oid, commit('b').oid));
+            p
+        };
+        ws.apply_history(Ok(all()));
+        ws.dispatch(Action::SelectCommit(commit('c').oid));
+        ws.dispatch(Action::SetFirstParent(true));
+        ws.apply_history(Ok(filtered()));
+        assert_eq!(ws.selected_commit, Some(commit('b').oid));
+        assert!(ws.linear_history());
+        ws.dispatch(Action::SetFirstParent(false));
+        ws.apply_history(Ok(all()));
+        assert_eq!(ws.selected_commit, Some(commit('c').oid));
+        ws.dispatch(Action::SetFirstParent(true));
+        ws.apply_history(Ok(filtered()));
+        ws.dispatch(Action::SelectCommit(commit('d').oid));
+        ws.dispatch(Action::SetFirstParent(false));
+        ws.apply_history(Ok(all()));
+        assert_eq!(ws.selected_commit, Some(commit('d').oid));
+        assert!(!ws.linear_history());
     }
 
     #[test]

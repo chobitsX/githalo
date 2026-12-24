@@ -707,7 +707,12 @@ impl DesktopView {
         Some(
             cache
                 .graph
-                .get_or_insert_with(|| Rc::new(graph::Graph::from_commits(commits)))
+                .get_or_insert_with(|| {
+                    Rc::new(graph::Graph::from_commits(
+                        commits,
+                        self.workspace.displayed_first_parent,
+                    ))
+                })
                 .clone(),
         )
     }
@@ -887,6 +892,12 @@ impl DesktopView {
         );
     }
 
+    pub(super) fn toggle_first_parent(&mut self, cx: &mut Context<Self>) {
+        self.tooltip_scope.invalidate();
+        self.dispatch(Action::SetFirstParent(!self.workspace.first_parent), cx);
+        self.save_preferences();
+    }
+
     pub(super) fn history_filters(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let scope = match self.workspace.branch_filter.as_deref() {
             Some("HEAD") => tr!(COMMON_CURRENT_BRANCH).to_owned(),
@@ -944,9 +955,29 @@ impl DesktopView {
     fn log_meta(&self, cx: &mut Context<Self>) -> Div {
         let filtered = !self.search.read(cx).text().trim().is_empty();
         let commits = &self.workspace.commits;
-        let count = self.visible_commit_indices(cx).len();
+        let count = if filtered {
+            self.visible_commit_indices(cx).len()
+        } else {
+            commits.len()
+        };
         let selected_count = self.workspace.selected_commits.len();
-        let can_load_more = commits.len() >= self.workspace.history_limit;
+        let mismatch = self.workspace.first_parent != self.workspace.displayed_first_parent;
+        let failed = mismatch && self.workspace.history_failed;
+        let can_load_more = !mismatch && commits.len() >= self.workspace.history_limit;
+        let badge = if failed {
+            tr!(LOG_WALK_FAILED)
+        } else if mismatch && self.workspace.first_parent {
+            tr!(LOG_WALK_APPLYING)
+        } else if mismatch {
+            tr!(LOG_WALK_RESTORING)
+        } else {
+            tr!(LOG_FIRST_PARENT_BADGE)
+        };
+        let dismiss = if mismatch {
+            tr!(LOG_WALK_CANCEL)
+        } else {
+            tr!(LOG_FIRST_PARENT_CLEAR)
+        };
 
         let total = commits.len();
         let meta = match (filtered, selected_count > 1) {
@@ -971,6 +1002,53 @@ impl DesktopView {
             .items_center()
             .gap(px(7.))
             .border_color(rgb(theme().border))
+            .when(self.workspace.first_parent || mismatch, |bar| {
+                bar.child(
+                    div()
+                        .id("first-parent-filter")
+                        .role(Role::Button)
+                        .aria_label(dismiss)
+                        .tab_index(0)
+                        .tooltip(tooltip(dismiss.into()))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .rounded(px(5.))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .cursor_pointer()
+                        .bg(rgb(if failed {
+                            theme().danger_bg
+                        } else if mismatch {
+                            theme().chrome
+                        } else {
+                            theme().active
+                        }))
+                        .text_color(rgb(if failed {
+                            theme().error
+                        } else if mismatch {
+                            theme().muted
+                        } else {
+                            theme().brand_text
+                        }))
+                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .focus_visible(|s| s.bg(rgb(theme().hover)))
+                        .text_size(rems(0.72))
+                        .child(elide(badge))
+                        .child(icon_sized(
+                            Icon::Close,
+                            if failed { theme().error } else { theme().muted },
+                            11.,
+                        ))
+                        .on_click(cx.listener(|view, _, _, cx| view.toggle_first_parent(cx))),
+                )
+            })
+            .when(total > 0 && self.workspace.history_failed, |bar| {
+                bar.child(
+                    text_button("history-retry-loaded", tr!(COMMON_RETRY), false)
+                        .on_click(cx.listener(|v, _, _, cx| v.dispatch(Action::RetryHistory, cx))),
+                )
+            })
             .child(
                 elide(meta.clone())
                     .id("history-count")
@@ -1021,18 +1099,32 @@ impl DesktopView {
     fn log(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let total = self.workspace.commits.len();
         let filtered = !self.search.read(cx).text().trim().is_empty();
-        let visible = self.visible_commit_indices(cx);
-        let count = visible.len();
-        let graph = (!filtered && count > 0)
+        // Unfiltered history is already in row order. A single first-parent
+        // walk has one lane, so only visible rows need graph geometry.
+        if !filtered && !self.history_details.log_cache.borrow().query.is_empty() {
+            let mut cache = self.history_details.log_cache.borrow_mut();
+            cache.query.clear();
+            cache.visible_indices = None;
+        }
+        let visible = filtered.then(|| self.visible_commit_indices(cx));
+        let count = visible.as_ref().map_or(total, |rows| rows.len());
+        let linear = !filtered && self.workspace.linear_history();
+        let graph = (!filtered && !linear && count > 0)
             .then(|| self.cached_commit_graph())
             .flatten();
-        let natural_width = graph.as_ref().map_or(18., |g| g.width);
+        let natural_width = graph
+            .as_ref()
+            .map_or(if linear { 16. } else { 18. }, |g| g.width);
         let columns =
             columns::Layout::new(width, natural_width, self.ui_scale, self.history_display);
         self.history_details.columns.set(columns);
         // Filtering can unmount the hovered cell without sending a mouse-leave.
         if let Some(key @ ("log-hash", source)) = self.hovered_hint_bar.read(cx).row_owner
-            && (columns.hash.is_none() || visible.binary_search(&source).is_err())
+            && (columns.hash.is_none()
+                || source >= total
+                || visible
+                    .as_ref()
+                    .is_some_and(|rows| rows.binary_search(&source).is_err()))
         {
             self.hover_status_row(key, None, cx);
         }
@@ -1148,7 +1240,7 @@ impl DesktopView {
                 let view = entity.read(cx);
                 range
                     .filter_map(|index| {
-                        let source = visible[index];
+                        let source = visible.as_ref().map_or(index, |rows| rows[index]);
                         let commit = view.workspace.commits.get(source)?;
                         let selected = if view.workspace.selected_commits.len() > 1 {
                             view.history_details
@@ -1187,7 +1279,12 @@ impl DesktopView {
                                     }))
                                 })
                                 .focus_visible(|s| s.bg(rgb(theme().active)))
-                                .child(graph::cell(graph.clone(), source, graph_width))
+                                .child(graph::cell(
+                                    graph.clone(),
+                                    source,
+                                    graph_width,
+                                    linear.then_some(commit),
+                                ))
                                 .child(commit_columns(
                                     commit,
                                     source,
@@ -4420,6 +4517,7 @@ struct LogViewCache {
     query: String,
     visible_indices: Option<Rc<Vec<usize>>>,
     graph: Option<Rc<graph::Graph>>,
+    first_parent: bool,
 }
 
 #[derive(Default)]
@@ -4734,9 +4832,20 @@ impl HistoryDetails {
                 .and_then(|idx| self.log_scrolls.remove(idx))
                 .map(|(_, s)| s)
                 .unwrap_or_default();
+        } else if cache.first_parent != w.displayed_first_parent
+            && cache.query.is_empty()
+            && let Some(row) = w
+                .selected_commit
+                .as_deref()
+                .and_then(|oid| w.commit_position(oid))
+        {
+            // Keep a surviving selection in view without recentering rows
+            // that remain visible after removing the secondary branches.
+            scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
         *cache = LogViewCache {
             page,
+            first_parent: w.displayed_first_parent,
             ..Default::default()
         };
     }

@@ -244,6 +244,7 @@ pub enum Action {
         anchor: Option<String>,
     },
     SetBranchFilter(Option<String>),
+    SetFirstParent(bool),
     SetShowChangesToParents(bool),
     RetryHistory,
     LoadMoreHistory,
@@ -318,6 +319,7 @@ impl Action {
                 | Self::SelectParentFile { .. }
                 | Self::CloseDiff
                 | Self::SetBranchFilter(_)
+                | Self::SetFirstParent(_)
                 | Self::LoadMoreHistory
                 | Self::ShowPanel(_)
                 | Self::ActivateProjectFile(Some(_))
@@ -542,6 +544,9 @@ pub struct Workspace {
     refresh: refresh::RefreshState,
     details_ready: bool,
     pub branch_filter: Option<String>,
+    pub first_parent: bool,
+    /// A previous page stays on screen while a different walk is pending.
+    pub displayed_first_parent: bool,
     pub history_limit: usize,
     pub selected_commit: Option<String>,
     pub selected_commits: Vec<String>,
@@ -674,6 +679,8 @@ impl Workspace {
                 refresh: Default::default(),
                 details_ready: false,
                 branch_filter: Some("HEAD".to_owned()),
+                first_parent: false,
+                displayed_first_parent: false,
                 history_limit: crate::history::RECENT_LIMIT,
                 selected_commit: None,
                 selected_commits: vec![],
@@ -1466,6 +1473,7 @@ impl Workspace {
                 self.edit_catalog(move |db| db.move_member(id, from, to))
             }
             Action::SelectCommit(oid) => {
+                self.browse.walk_return = None;
                 self.browse.wanted = None;
                 self.select_commit(&oid)
             }
@@ -1474,11 +1482,14 @@ impl Workspace {
                 primary,
                 anchor,
             } => {
+                self.browse.walk_return = None;
                 self.browse.wanted = None;
                 self.select_commits(&oids, primary.as_deref(), anchor.as_deref())
             }
+            Action::SetFirstParent(value) => self.set_first_parent(value),
             Action::SetBranchFilter(filter) => {
                 if self.branch_filter != filter {
+                    self.browse.walk_return = None;
                     self.browse.wanted = None;
                     self.branch_filter = filter;
                     self.history_limit = crate::history::RECENT_LIMIT;

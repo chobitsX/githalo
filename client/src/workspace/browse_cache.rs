@@ -10,6 +10,8 @@ pub(super) struct Page {
     pub commits: Arc<Vec<Commit>>,
     pub index: Arc<CommitIndex>,
     pub selected: Option<String>,
+    // One-shot selection guidance. Never cache the user's temporary switch.
+    pub replacement: Option<(String, String)>,
     cacheable: bool,
 }
 
@@ -47,6 +49,7 @@ impl Page {
             commits: Arc::new(commits),
             index: Arc::new(index),
             selected: None,
+            replacement: None,
             cacheable,
         }
     }
@@ -154,8 +157,12 @@ impl PatchCache {
 #[derive(Default)]
 pub(super) struct BrowseCache {
     pub indicators: super::indicators::IndicatorCache,
-    pages: Recent<(WorktreeTarget, Option<String>), Page, 8>,
+    pages: Recent<(WorktreeTarget, Option<String>, bool), Page, 8>,
     pub wanted: Option<String>,
+    /// Side-branch commit and the mainline row chosen in its place.
+    pub walk_return: Option<(String, String)>,
+    pub walk_request: Option<u64>,
+    pub linear: bool,
     /// A direct lookup keeps the previously displayed page and its scope
     /// together until the requested revision has actually been resolved.
     pub locating: Option<String>,
@@ -170,12 +177,25 @@ pub(super) struct BrowseCache {
 }
 
 impl BrowseCache {
-    pub fn page(&mut self, target: &WorktreeTarget, filter: &Option<String>) -> Option<Page> {
-        self.pages.get(&(target.clone(), filter.clone())).cloned()
+    pub fn page(
+        &mut self,
+        target: &WorktreeTarget,
+        filter: &Option<String>,
+        first_parent: bool,
+    ) -> Option<Page> {
+        self.pages
+            .get(&(target.clone(), filter.clone(), first_parent))
+            .cloned()
     }
 
-    pub fn store_page(&mut self, target: WorktreeTarget, filter: Option<String>, page: &Page) {
-        let target = (target, filter);
+    pub fn store_page(
+        &mut self,
+        target: WorktreeTarget,
+        filter: Option<String>,
+        first_parent: bool,
+        page: &Page,
+    ) {
+        let target = (target, filter, first_parent);
         self.pages.take(&target);
         if page.cacheable {
             self.pages.put(target, page.clone());
@@ -192,7 +212,7 @@ impl BrowseCache {
             .pages
             .0
             .iter_mut()
-            .find(|((t, _), p)| t == target && Arc::ptr_eq(&p.commits, commits))
+            .find(|((t, _, _), p)| t == target && Arc::ptr_eq(&p.commits, commits))
         {
             page.selected = oid.cloned();
         }
@@ -231,7 +251,7 @@ impl BrowseCache {
         self.indicators.recent.0.retain(|(target, _)| valid(target));
         self.working.0.retain(|(target, _)| valid(target));
         self.patches.0.0.retain(|(k, _)| valid(&k.target));
-        self.pages.0.retain(|((t, _), _)| valid(t));
+        self.pages.0.retain(|((t, _, _), _)| valid(t));
         self.details.0.retain(|(k, _)| valid(&k.target));
         self.refs.0.retain(|((t, _), _)| valid(t));
     }
