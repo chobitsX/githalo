@@ -695,6 +695,9 @@ mod snapshot_actions {
     fn staged_and_unstaged_edits_are_distinct_and_restore_never_stages() {
         let dir = tempdir().unwrap();
         let root = clone_fixture(&dir, "base");
+        // The fixture helper ignores system config, but the application honors it.
+        // Pin the working-tree conversion for both invocations of Git.
+        run_git(&root, &["config", "--local", "core.autocrlf", "false"]);
         let head = run_git(&root, &["rev-parse", "HEAD"]);
         let old = run_git(&root, &["rev-parse", "HEAD~1"]);
         let file = version(&root, &old, "src/main.rs");
@@ -842,6 +845,7 @@ mod snapshot_actions {
 
         let dir = tempdir().unwrap();
         let root = clone_fixture(&dir, "base");
+        run_git(&root, &["config", "--local", "core.autocrlf", "true"]);
         let old = run_git(&root, &["rev-parse", "HEAD~1"]);
         let file = version(&root, &old, "src/main.rs");
         let path = root.join(&file.path);

@@ -4201,6 +4201,8 @@ fn snapshot_restore_updates_the_open_file_without_replacing_history_or_another_w
     let root = directory.path().canonicalize().unwrap();
     let a = clone_worktree(&root, Path::new(BUNDLE), "first", "local");
     let b = clone_worktree(&root, Path::new(BUNDLE), "second", "upstream");
+    // Exercise a CRLF checkout even when the host Git defaults to LF.
+    git(&a, &["config", "--local", "core.autocrlf", "true"]);
     let db = root.join("workspace.sqlite3");
     let mut registry = Registry::open(&db).unwrap();
     let first = registry.register(&a, None).unwrap();
@@ -4235,6 +4237,11 @@ fn snapshot_restore_updates_the_open_file_without_replacing_history_or_another_w
     assert_eq!(h.workspace.daily.error, None);
     assert!(Arc::ptr_eq(&h.workspace.commits, &history));
     assert_eq!(git(&a, &["hash-object", MAIN_FILE]).trim(), file.blob);
+    assert!(
+        fs::read_to_string(a.join(MAIN_FILE))
+            .unwrap()
+            .contains("\r\n")
+    );
     assert!(matches!(&h.workspace.open_project_files[0].content,
         Some(ProjectFileContent::Text { content, .. }) if *content == fs::read_to_string(a.join(MAIN_FILE)).unwrap()));
 
