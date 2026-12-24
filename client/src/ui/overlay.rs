@@ -145,7 +145,10 @@ pub(super) enum PendingDirtyAction {
 }
 
 pub(super) enum Overlay {
-    HistoryDisplay(Point<Pixels>),
+    HistoryDisplay {
+        anchor: Point<Pixels>,
+        avatar_settings: bool,
+    },
     CommitRefs(super::history::RefPopup),
     Menu {
         kind: MenuKind,
@@ -1482,11 +1485,14 @@ impl DesktopView {
                 }),
             );
         let overlay = match self.overlay.as_ref()? {
-            Overlay::HistoryDisplay(anchor) => div()
+            Overlay::HistoryDisplay {
+                anchor,
+                avatar_settings,
+            } => div()
                 .absolute()
                 .inset_0()
                 .child(backdrop)
-                .child(self.history_display_panel(*anchor, window, cx))
+                .child(self.history_display_panel(*anchor, *avatar_settings, window, cx))
                 .into_any_element(),
             Overlay::CommitRefs(popup) => div()
                 .absolute()

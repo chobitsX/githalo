@@ -1,6 +1,7 @@
 //! History presentation is separate from history loading and selection.
 use super::*;
 use crate::ui::{
+    Dismiss,
     daily::check_indicator,
     overlay::{Overlay, menu_item, popup_shadow},
 };
@@ -120,7 +121,7 @@ impl Setting {
 
 impl DesktopView {
     pub(super) fn history_display_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = matches!(self.overlay, Some(Overlay::HistoryDisplay(_)));
+        let open = matches!(self.overlay, Some(Overlay::HistoryDisplay { .. }));
         let t = theme();
         div()
             .id("history-display")
@@ -160,122 +161,45 @@ impl DesktopView {
     ) {
         self.set_hovered_hint(None, cx);
         self.remember_focus(window, cx);
-        self.overlay = Some(Overlay::HistoryDisplay(anchor));
+        self.overlay = Some(Overlay::HistoryDisplay {
+            anchor,
+            avatar_settings: false,
+        });
         self.overlay_focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn show_avatar_settings(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Overlay::HistoryDisplay {
+            avatar_settings, ..
+        }) = &mut self.overlay
+        {
+            *avatar_settings = show;
+            self.overlay_focus.focus(window, cx);
+            cx.notify();
+        }
     }
 
     pub(in crate::ui) fn history_display_panel(
         &self,
         anchor: Point<Pixels>,
+        avatar_settings: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme();
-        let layout = self.history_details.columns.get();
-        let mut options = self.history_display;
-        let sample = self
-            .workspace
-            .selected_commit
-            .as_deref()
-            .and_then(|oid| self.workspace.commit_position(oid))
-            .and_then(|idx| self.workspace.commits.get(idx))
-            .or_else(|| self.workspace.commits.first());
-        let heading = |label| {
-            div()
-                .px(px(9.))
-                .py(px(5.))
-                .text_size(rems(0.69))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(t.subtle))
-                .child(label)
-        };
-        let reset = text_button("history-display-reset", tr!(LOG_DISPLAY_RESET), false)
-            .h(rems(1.45))
-            .text_size(rems(0.69))
-            .cursor_pointer()
-            .on_click(cx.listener(|view, _, _, cx| {
-                if view.history_display != HistoryDisplay::default() {
-                    if view.history_display.online_avatars {
-                        view.portraits.invalidate(cx);
-                    }
-                    view.history_display = HistoryDisplay::default();
-                    view.save_preferences();
-                    cx.notify();
-                }
-            }));
-        let mut option = |setting: Setting| {
-            let checked = *setting.field(&mut options);
-            let label = setting.label();
-            let hidden = checked && setting.hidden(layout);
-            let sample = if hidden {
-                Some(tr!(LOG_DISPLAY_AUTO_HIDDEN).to_owned())
-            } else {
-                sample.filter(|_| checked).and_then(|commit| match setting {
-                    Setting::Hash => Some(short(&commit.oid)),
-                    Setting::Author => Some(commit.author.chars().take(42).collect()),
-                    Setting::Time => Some(format_commit_time(
-                        commit,
-                        &chrono::Local::now(),
-                        self.commit_time_format,
-                    )),
-                    _ => None,
-                })
-            };
-            div()
-                .id(("history-option", setting as usize))
-                .role(Role::CheckBox)
-                .aria_label(label)
-                .aria_toggled(if checked {
-                    Toggled::True
-                } else {
-                    Toggled::False
-                })
-                .when(hidden, |r| r.aria_description(tr!(LOG_DISPLAY_AUTO_HIDDEN)))
-                .tab_index(0)
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .px(px(9.))
-                .h(rems(1.9))
-                .rounded(px(5.))
-                .hover(|s| s.bg(rgb(t.hover)))
-                .focus_visible(|s| s.bg(rgb(t.active)))
-                .child(check_indicator(checked))
-                .child(elide(label).flex_shrink_0().text_size(rems(0.79)))
-                .child(div().flex_1())
-                .when_some(sample, |r, text| {
-                    r.child(
-                        elide(text)
-                            .when(!hidden && matches!(setting, Setting::Hash), |d| {
-                                d.font_family(mono_font())
-                            })
-                            .text_color(rgb(t.subtle))
-                            .text_size(rems(0.69)),
-                    )
-                })
-                .on_click(cx.listener(move |view, e: &gpui::ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    if e.click_count() > 1 {
-                        return;
-                    }
-                    if matches!(setting, Setting::OnlineAvatars) && view.portraits.clearing {
-                        return;
-                    }
-                    let value = setting.field(&mut view.history_display);
-                    *value = !*value;
-                    if matches!(setting, Setting::OnlineAvatars) {
-                        view.portraits.invalidate(cx);
-                    }
-                    view.save_preferences();
-                    cx.notify();
-                }))
-        };
         let panel = div()
-            .id("history-display-panel")
+            .id(if avatar_settings {
+                "avatar-settings-panel"
+            } else {
+                "history-display-panel"
+            })
             .role(Role::Group)
-            .aria_label(tr!(LOG_DISPLAY))
+            .aria_label(if avatar_settings {
+                tr!(LOG_AVATAR_SETTINGS)
+            } else {
+                tr!(LOG_DISPLAY)
+            })
             .track_focus(&self.overlay_focus)
             .tab_group()
             .occlude()
@@ -288,7 +212,80 @@ impl DesktopView {
             .border_color(rgb(t.border_strong))
             .shadow(popup_shadow())
             .bg(rgb(t.popup))
-            .text_color(rgb(t.text))
+            .text_color(rgb(t.text));
+        let panel = if avatar_settings {
+            panel
+                .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
+                    view.show_avatar_settings(false, window, cx);
+                }))
+                .child(self.avatar_settings_page(cx))
+        } else {
+            panel.child(self.history_display_page(cx))
+        };
+        anchored()
+            .anchor(Anchor::TopRight)
+            .position(anchor)
+            .snap_to_window_with_margin(px(8.))
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn history_display_page(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let sample = self
+            .workspace
+            .selected_commit
+            .as_deref()
+            .and_then(|oid| self.workspace.commit_position(oid))
+            .and_then(|idx| self.workspace.commits.get(idx))
+            .or_else(|| self.workspace.commits.first());
+        let reset = text_button("history-display-reset", tr!(LOG_DISPLAY_RESET), false)
+            .h(rems(1.45))
+            .text_size(rems(0.69))
+            .cursor_pointer()
+            .on_click(cx.listener(|view, _, _, cx| {
+                let defaults = display_defaults(view.history_display);
+                if view.history_display != defaults {
+                    view.history_display = defaults;
+                    view.save_preferences();
+                    cx.notify();
+                }
+            }));
+        let settings = div()
+            .id("history-avatar-settings")
+            .role(Role::Button)
+            .aria_label(tr!(LOG_AVATAR_SETTINGS))
+            .tab_index(0)
+            .cursor_pointer()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(3.))
+            .h(rems(1.65))
+            .px(px(6.))
+            .rounded(px(5.))
+            .text_size(rems(0.72))
+            .text_color(rgb(t.muted))
+            .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.brand_text)))
+            .focus_visible(|s| s.bg(rgb(t.active)))
+            .child(tr!(LOG_AVATAR_SETTINGS_LINK))
+            .child(icon_sized(Icon::ChevronRight, t.subtle, 12.))
+            .on_click(cx.listener(|view, e: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                if e.click_count() <= 1 {
+                    view.show_avatar_settings(true, window, cx);
+                }
+            }));
+        let heading = |label| {
+            div()
+                .px(px(9.))
+                .py(px(5.))
+                .text_size(rems(0.69))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(t.subtle))
+                .child(label)
+        };
+        div()
             .child(
                 div()
                     .flex()
@@ -299,9 +296,9 @@ impl DesktopView {
                     .child(heading(tr!(LOG_DISPLAY_COLUMNS)))
                     .child(reset),
             )
-            .child(option(Setting::Hash))
-            .child(option(Setting::Author))
-            .child(option(Setting::Time))
+            .child(self.history_option(Setting::Hash, sample, cx))
+            .child(self.history_option(Setting::Author, sample, cx))
+            .child(self.history_option(Setting::Time, sample, cx))
             .child(
                 div()
                     .mt(px(5.))
@@ -310,18 +307,110 @@ impl DesktopView {
                     .pt(px(3.))
                     .child(heading(tr!(LOG_DISPLAY_STYLE))),
             )
-            .child(option(Setting::Avatars))
-            .child(option(Setting::CompactRefs))
-            .child(option(Setting::Merges))
             .child(
                 div()
-                    .mt(px(5.))
-                    .border_t_1()
-                    .border_color(rgb(t.border))
-                    .pt(px(3.))
-                    .child(heading(tr!(LOG_AVATAR_TITLE))),
+                    .flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .child(
+                        self.history_option(Setting::Avatars, None, cx)
+                            .flex_1()
+                            .min_w_0(),
+                    )
+                    .child(settings),
             )
-            .child(option(Setting::OnlineAvatars))
+            .child(self.history_option(Setting::CompactRefs, None, cx))
+            .child(self.history_option(Setting::Merges, None, cx))
+            .when(
+                self.history_display.hash && self.history_details.columns.get().hash.is_some(),
+                |page| {
+                    page.child(
+                        div()
+                            .mt(px(5.))
+                            .border_t_1()
+                            .border_color(rgb(t.border))
+                            .px(px(9.))
+                            .py(px(7.))
+                            .line_height(rems(1.02))
+                            .text_size(rems(0.69))
+                            .text_color(rgb(t.muted))
+                            .child(tr!(LOG_DISPLAY_COPY_HINT)),
+                    )
+                },
+            )
+    }
+
+    fn avatar_settings_page(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let clearing = self.portraits.clearing;
+        let clear_label = if clearing {
+            tr!(LOG_AVATAR_CLEARING)
+        } else if self.history_display.online_avatars {
+            tr!(LOG_AVATAR_CLEAR)
+        } else {
+            tr!(LOG_AVATAR_CLEAR_CACHE)
+        };
+        let provider = |name: &'static str, detail: &'static str| {
+            div()
+                .flex()
+                .gap(px(6.))
+                .text_size(rems(0.72))
+                .line_height(rems(1.08))
+                .child(
+                    div()
+                        .w(rems(3.55))
+                        .flex_shrink_0()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(rgb(t.muted))
+                        .child(detail),
+                )
+        };
+        div()
+            .child(
+                div()
+                    .id("avatar-settings-back")
+                    .role(Role::Button)
+                    .aria_label(tr!(LOG_AVATAR_BACK))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(7.))
+                    .h(rems(1.95))
+                    .rounded(px(5.))
+                    .hover(|s| s.bg(rgb(t.hover)))
+                    .focus_visible(|s| s.bg(rgb(t.active)))
+                    .child(icon(Icon::ChevronLeft, t.muted))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(rems(0.8))
+                            .child(tr!(LOG_AVATAR_SETTINGS)),
+                    )
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        cx.stop_propagation();
+                        view.show_avatar_settings(false, window, cx);
+                    })),
+            )
+            .child(div().my(px(4.)).border_t_1().border_color(rgb(t.border)))
+            .child(self.history_option(Setting::OnlineAvatars, None, cx))
+            .child(
+                div()
+                    .pl(px(32.))
+                    .pr(px(9.))
+                    .pb(px(5.))
+                    .text_size(rems(0.69))
+                    .line_height(rems(1.03))
+                    .text_color(rgb(t.muted))
+                    .child(tr!(LOG_AVATAR_SCOPE)),
+            )
             .when_some(self.workspace.selected, |panel, id| {
                 let local = self.local_avatar_repos.contains(&id.get());
                 panel.child(
@@ -364,44 +453,150 @@ impl DesktopView {
             })
             .child(
                 div()
-                    .px(px(9.))
-                    .pb(px(7.))
-                    .text_size(rems(0.69))
-                    .line_height(rems(1.02))
-                    .text_color(rgb(t.muted))
-                    .child(tr!(LOG_AVATAR_PRIVACY)),
-            )
-            .child(
-                div().px(px(9.)).pb(px(6.)).child(
-                    command_button(
-                        "avatar-clear",
-                        tr!(LOG_AVATAR_CLEAR),
-                        false,
-                        !self.portraits.clearing,
+                    .mx(px(9.))
+                    .mt(px(7.))
+                    .p(px(9.))
+                    .rounded(px(6.))
+                    .bg(rgb(t.card))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_size(rems(0.69))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(t.subtle))
+                            .child(tr!(LOG_AVATAR_PRIVACY)),
                     )
-                    .text_size(rems(0.69))
-                    .w_full()
-                    .on_click(cx.listener(|view, _, _, cx| view.disable_and_clear_avatars(cx))),
-                ),
+                    .child(provider(
+                        tr!(LOG_AVATAR_GITHUB),
+                        tr!(LOG_AVATAR_GITHUB_DATA),
+                    ))
+                    .child(provider(
+                        tr!(LOG_AVATAR_GRAVATAR),
+                        tr!(LOG_AVATAR_GRAVATAR_DATA),
+                    )),
             )
             .child(
                 div()
-                    .mt(px(5.))
-                    .border_t_1()
-                    .border_color(rgb(t.border))
                     .px(px(9.))
-                    .py(px(7.))
-                    .line_height(rems(1.02))
-                    .text_size(rems(0.69))
-                    .text_color(rgb(t.muted))
-                    .child(tr!(LOG_DISPLAY_COPY_HINT)),
-            );
-        anchored()
-            .anchor(Anchor::TopRight)
-            .position(anchor)
-            .snap_to_window_with_margin(px(8.))
-            .child(panel)
-            .into_any_element()
+                    .pt(px(12.))
+                    .pb(px(5.))
+                    .child(
+                        command_button("avatar-clear", clear_label, false, !clearing)
+                            .text_size(rems(0.73))
+                            .w_full()
+                            .when(!clearing, |b| {
+                                b.on_click(cx.listener(|view, e: &gpui::ClickEvent, _, cx| {
+                                    if e.click_count() <= 1 {
+                                        view.disable_and_clear_avatars(cx)
+                                    }
+                                }))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .pt(px(5.))
+                            .text_size(rems(0.69))
+                            .line_height(rems(1.02))
+                            .text_color(rgb(t.subtle))
+                            .child(tr!(LOG_AVATAR_KEEP_LOCAL)),
+                    ),
+            )
+    }
+
+    fn history_option(
+        &self,
+        setting: Setting,
+        sample: Option<&Commit>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let t = theme();
+        let layout = self.history_details.columns.get();
+        let mut options = self.history_display;
+        let checked = *setting.field(&mut options);
+        let label = setting.label();
+        let hidden = checked && setting.hidden(layout);
+        let sample = if hidden {
+            Some(tr!(LOG_DISPLAY_AUTO_HIDDEN).to_owned())
+        } else {
+            sample.filter(|_| checked).and_then(|commit| match setting {
+                Setting::Hash => Some(short(&commit.oid)),
+                Setting::Author => Some(commit.author.chars().take(42).collect()),
+                Setting::Time => Some(format_commit_time(
+                    commit,
+                    &chrono::Local::now(),
+                    self.commit_time_format,
+                )),
+                _ => None,
+            })
+        };
+        let enabled = !matches!(setting, Setting::OnlineAvatars) || !self.portraits.clearing;
+        div()
+            .id(("history-option", setting as usize))
+            .role(Role::CheckBox)
+            .aria_label(label)
+            .aria_toggled(if checked {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .when(hidden, |r| r.aria_description(tr!(LOG_DISPLAY_AUTO_HIDDEN)))
+            .when(matches!(setting, Setting::OnlineAvatars), |r| {
+                r.aria_description(tr_format!(
+                    LogAvatarOnlineDescription,
+                    scope = tr!(LOG_AVATAR_SCOPE),
+                    github = tr!(LOG_AVATAR_GITHUB_DATA),
+                    gravatar = tr!(LOG_AVATAR_GRAVATAR_DATA)
+                ))
+            })
+            .when(enabled, |row| row.tab_index(0).cursor_pointer())
+            .when(!enabled, |row| row.opacity(0.55))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .px(px(9.))
+            .h(rems(1.9))
+            .rounded(px(5.))
+            .hover(|s| s.bg(rgb(t.hover)))
+            .focus_visible(|s| s.bg(rgb(t.active)))
+            .child(check_indicator(checked))
+            .child(elide(label).flex_shrink_0().text_size(rems(0.79)))
+            .child(div().flex_1())
+            .when_some(sample, |r, text| {
+                r.child(
+                    elide(text)
+                        .when(!hidden && matches!(setting, Setting::Hash), |d| {
+                            d.font_family(mono_font())
+                        })
+                        .text_color(rgb(t.subtle))
+                        .text_size(rems(0.69)),
+                )
+            })
+            .on_click(cx.listener(move |view, e: &gpui::ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if e.click_count() > 1 {
+                    return;
+                }
+                if matches!(setting, Setting::OnlineAvatars) && view.portraits.clearing {
+                    return;
+                }
+                let value = setting.field(&mut view.history_display);
+                *value = !*value;
+                if matches!(setting, Setting::OnlineAvatars) {
+                    view.portraits.invalidate(cx);
+                }
+                view.save_preferences();
+                cx.notify();
+            }))
+    }
+}
+
+fn display_defaults(current: HistoryDisplay) -> HistoryDisplay {
+    // Reset only the visible column and style choices, never network consent.
+    HistoryDisplay {
+        online_avatars: current.online_avatars,
+        ..HistoryDisplay::default()
     }
 }
 
@@ -623,6 +818,24 @@ impl DesktopView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resetting_visible_columns_does_not_change_online_avatar_consent() {
+        for online_avatars in [true, false] {
+            let default = HistoryDisplay {
+                online_avatars,
+                ..Default::default()
+            };
+            let customized = HistoryDisplay {
+                avatars: false,
+                hash: true,
+                author: false,
+                mark_merges: true,
+                ..default
+            };
+            assert_eq!(display_defaults(customized), default);
+        }
+    }
 
     #[test]
     fn hash_and_subject_survive_narrow_panes_dense_graphs_and_zoom() {
