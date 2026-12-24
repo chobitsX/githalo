@@ -869,6 +869,7 @@ mod snapshot_actions {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let root = clone_fixture(&dir, "base");
+        run_git(&root, &["config", "--local", "core.autocrlf", "false"]);
         let name = ":(glob)*.sh";
         let path = root.join(name);
         fs::write(&path, "echo ok\n").unwrap();
