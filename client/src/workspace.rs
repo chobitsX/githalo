@@ -49,7 +49,8 @@ use crate::worktree::{SyncSnapshot, UpstreamConfig, WorktreeTarget};
 use async_channel::Receiver;
 pub use cherry_pick::{CherryPickAction, CherryPickState};
 pub use daily::{
-    ActiveWrite, CommitReceipt, DailyAction, DailyReview, DailyState, ReviewKind, WriteKind,
+    ActiveWrite, CommitReceipt, DailyAction, DailyReview, DailyState, Incoming, ReviewKind,
+    WriteKind,
 };
 pub use file_search::FileSearch;
 pub use indicators::TabIndicators;
@@ -359,6 +360,7 @@ impl Update {
             return matches!(
                 event.as_ref(),
                 daily::DailyEvent::Prepared(_, Ok(ReviewKind::Remote(_)))
+                    | daily::DailyEvent::Incoming(..)
             );
         }
         matches!(

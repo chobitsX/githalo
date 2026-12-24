@@ -2,7 +2,7 @@ use async_channel::{Receiver, TryRecvError};
 use githalo::{
     branch_ops::RemoteOperation,
     staging::{CommitOptions, CommitScope, DiffSide},
-    workspace::{Action, DailyAction, Panel, ReviewKind, Update, Workspace, WorktreeId},
+    workspace::{Action, DailyAction, Incoming, Panel, ReviewKind, Update, Workspace, WorktreeId},
 };
 use std::{
     fs,
@@ -1102,4 +1102,179 @@ fn direct_update_only_moves_the_requested_unoccupied_branch() {
     assert_eq!(git(&path, &["rev-parse", "refs/heads/other"]), tip);
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), old);
     assert_eq!(git(&path, &["status", "--porcelain"]), "");
+}
+
+fn incoming(w: &Workspace) -> Option<Incoming<'_>> {
+    match &w.daily.review.as_ref()?.kind {
+        ReviewKind::Remote(preview) => w.daily.incoming(preview),
+        ReviewKind::Commit { .. } => None,
+    }
+}
+
+fn subjects(state: Option<Incoming<'_>>) -> Option<Vec<String>> {
+    match state {
+        Some(Incoming::Ready(commits)) => {
+            Some(commits.latest.iter().map(|c| c.subject.clone()).collect())
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn an_occupied_branch_lists_its_incoming_commits_without_authorizing_a_pull() {
+    let mut c = Case::new();
+    let (id, path) = c.add("occupied-list");
+    c.ws.dispatch(Action::Select(id));
+    c.wait(|w| w.selected == Some(id) && !w.daily.branches_loading);
+    git(&path, &["branch", "--no-track", "upstream", "base"]);
+    git(
+        &path,
+        &["branch", "--set-upstream-to=origin/upstream", "upstream"],
+    );
+    git(&path, &["worktree", "add", "-q", "../occupier", "upstream"]);
+    c.ws.dispatch(Action::RefreshGroup(None));
+    c.wait(|w| {
+        let row = w.repo(id).unwrap();
+        row.branch_summary
+            .as_ref()
+            .is_some_and(|s| s.totals.behind == 1 && w.can_review_summary(s))
+    });
+    let summary = c.ws.repo(id).unwrap().branch_summary.clone().unwrap();
+    let &[index] = summary.candidates(RemoteOperation::Pull) else {
+        panic!()
+    };
+    assert!(summary.branches[index].occupied);
+    let range = summary.branches[index].incoming_range().unwrap();
+    assert!(c.ws.daily.incoming_range(&range).is_none());
+    let read = || DailyAction::ReadIncoming {
+        summary: summary.clone(),
+        index,
+    };
+    c.action(read());
+    assert!(matches!(
+        c.ws.daily.incoming_range(&range),
+        Some(Incoming::Loading)
+    ));
+    // Closing the review stops the read, although there is no preview to cancel.
+    assert!(c.ws.daily.has_review());
+    c.action(DailyAction::CancelReview);
+    assert!(c.ws.daily.incoming_range(&range).is_none() && !c.ws.daily.has_review());
+    c.action(read());
+    c.wait(|w| subjects(w.daily.incoming_range(&range)).is_some());
+    assert_eq!(
+        subjects(c.ws.daily.incoming_range(&range)).unwrap(),
+        [git(&path, &["log", "-1", "--format=%s", "origin/upstream"])]
+    );
+    assert!(c.ws.daily.review.is_none() && c.ws.daily.error.is_none() && !c.ws.daily.preparing);
+}
+
+#[test]
+fn a_kept_incoming_list_is_read_again_after_a_shallow_clone_is_deepened() {
+    let mut c = Case::new();
+    let (id, path) = c.add("deepened");
+    c.ws.dispatch(Action::Select(id));
+    c.wait(|w| w.selected == Some(id) && !w.daily.branches_loading);
+    for subject in ["one", "two", "three"] {
+        git(&path, &["commit", "-q", "--allow-empty", "-m", subject]);
+    }
+    git(&path, &["update-ref", "refs/remotes/origin/base", "HEAD"]);
+    git(&path, &["reset", "-q", "--hard", "HEAD~3"]);
+    let shallow = path.join(".git/shallow");
+    let tip = git(&path, &["rev-parse", "origin/base"]);
+    fs::write(&shallow, format!("{tip}\n")).unwrap();
+    c.remote_review(id, RemoteOperation::Pull);
+    c.wait(|w| subjects(incoming(w)).is_some());
+    assert_eq!(subjects(incoming(&c.ws)).unwrap(), ["three"]);
+    c.action(DailyAction::CancelReview);
+
+    // Neither tip moves.
+    fs::remove_file(&shallow).unwrap();
+    c.remote_review(id, RemoteOperation::Pull);
+    assert!(subjects(incoming(&c.ws)).is_some());
+    c.wait(|w| subjects(incoming(w)).is_some_and(|list| list.len() == 3));
+    assert_eq!(subjects(incoming(&c.ws)).unwrap(), ["three", "two", "one"]);
+}
+
+#[test]
+fn incoming_commits_follow_the_selected_branch_and_reuse_finished_reads() {
+    let mut c = Case::new();
+    let (id, path) = c.add("incoming");
+    c.ws.dispatch(Action::Select(id));
+    c.wait(|w| w.selected == Some(id) && !w.daily.branches_loading);
+    for upstream in ["upstream", "local"] {
+        let name = format!("from-{upstream}");
+        git(&path, &["branch", "--no-track", &name, "base"]);
+        git(
+            &path,
+            &["config", &format!("branch.{name}.remote"), "origin"],
+        );
+        git(
+            &path,
+            &[
+                "config",
+                &format!("branch.{name}.merge"),
+                &format!("refs/heads/{upstream}"),
+            ],
+        );
+    }
+    let target = c.ws.repo(id).unwrap().target.clone();
+    let select = |branch: &str| DailyAction::PrepareRemote {
+        target: target.clone(),
+        kind: RemoteOperation::Pull,
+        branch_ref: Some(format!("refs/heads/from-{branch}").into()),
+    };
+    let listed = |w: &Workspace| match incoming(w) {
+        Some(Incoming::Ready(commits)) => {
+            Some(commits.latest.iter().map(|c| c.oid.clone()).collect())
+        }
+        _ => None,
+    };
+    let range = |tip: &str| -> Vec<String> {
+        git(&path, &["rev-list", &format!("base..origin/{tip}")])
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    };
+    // Select another branch while the first list is being read.
+    c.action(select("upstream"));
+    c.wait(|w| !w.daily.preparing);
+    assert!(incoming(&c.ws).is_some(), "{:?}", c.ws.daily.error);
+    c.action(select("local"));
+    assert!(incoming(&c.ws).is_none());
+    c.wait(|w| listed(w).is_some());
+    let local: Vec<String> = listed(&c.ws).unwrap();
+    assert!(!local.is_empty());
+    assert_eq!(local, range("local"));
+
+    c.action(select("upstream"));
+    assert!(incoming(&c.ws).is_none());
+    c.wait(|w| listed(w).is_some());
+    assert_eq!(listed(&c.ws).unwrap(), range("upstream"));
+    // Returning to a branch shows its list together with the new preview.
+    c.action(select("local"));
+    c.wait(|w| !w.daily.preparing);
+    assert_eq!(listed(&c.ws).unwrap(), local);
+}
+
+#[test]
+fn a_failed_incoming_list_does_not_block_the_confirmed_pull() {
+    let mut c = Case::new();
+    let (id, path) = c.add("failed-list");
+    c.ws.dispatch(Action::Select(id));
+    c.wait(|w| w.selected == Some(id) && !w.daily.branches_loading);
+    let old = git(&path, &["rev-parse", "HEAD"]);
+    let tip = git(&c.remote, &["rev-parse", "upstream"]);
+    git(&c.remote, &["update-ref", "refs/heads/base", &tip, &old]);
+    git(&path, &["fetch", "-q", "origin"]);
+    c.remote_review(id, RemoteOperation::Pull);
+    c.wait(|w| subjects(incoming(w)).is_some());
+    c.action(DailyAction::CancelReview);
+    // Only `git log` reads this setting. The earlier list must not stay up.
+    git(&path, &["config", "log.date", "invalid"]);
+    let review = c.remote_review(id, RemoteOperation::Pull);
+    c.wait(|w| matches!(incoming(w), Some(Incoming::Failed(_))));
+    assert!(c.ws.daily.error.is_none());
+    c.action(DailyAction::Confirm(review));
+    c.wait(|w| !w.writing(id));
+    assert_eq!(git(&path, &["rev-parse", "HEAD"]), tip);
 }

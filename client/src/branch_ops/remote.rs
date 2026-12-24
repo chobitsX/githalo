@@ -18,7 +18,9 @@ use crate::git::{
 };
 use crate::worktree::{UpstreamConfig, WorktreeTarget};
 
+mod incoming;
 mod recovery;
+pub use incoming::{INCOMING_LIMIT, IncomingCommits, IncomingRange, read_incoming};
 use recovery::fast_forward;
 
 /// Throttled real-time progress snapshot emitted while a remote Pull or Push is running.

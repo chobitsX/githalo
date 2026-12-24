@@ -36,6 +36,7 @@ mod graph;
 mod history;
 mod hover_fade;
 mod image_diff;
+mod incoming_commits;
 #[cfg(target_os = "linux")]
 mod linux_window;
 mod markdown_preview;

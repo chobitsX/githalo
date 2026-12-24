@@ -1,6 +1,7 @@
 //! A repository total opens a single-branch review. The list is a read-only
 //! snapshot; every selection requests a separate, validated Git preview.
 use super::components::*;
+use super::incoming_commits::{self, IncomingList, Placement};
 use super::operations::ReviewDialog;
 use super::overlay::{Dialog, Overlay, dialog_heading};
 use super::scrollbar::ListScrollbar;
@@ -45,6 +46,8 @@ pub(super) struct BranchPicker {
     filtering: Option<gpui::Task<()>>,
     scroll: UniformListScrollHandle,
     scrollbar: ListScrollbar,
+    pub(super) incoming: IncomingList,
+    details: gpui::ScrollHandle,
 }
 
 fn kind_for(
@@ -197,6 +200,8 @@ impl DesktopView {
             filtering: None,
             scroll: UniformListScrollHandle::new(),
             scrollbar: ListScrollbar::default(),
+            incoming: IncomingList::default(),
+            details: gpui::ScrollHandle::default(),
         };
         self.open_confirmation(
             Dialog::GitReview {
@@ -260,7 +265,10 @@ impl DesktopView {
         }
         self.workspace
             .dispatch(Action::Daily(DailyAction::CancelReview));
-        p.selected = Some(index);
+        if p.selected.replace(index) != Some(index) {
+            p.incoming.reset_scroll();
+        }
+        p.incoming.restart(cx);
         *kind = kind_for(p.direction, Some(entry), self.default_pull_strategy);
         if !entry.occupied && !(p.direction == RemoteOperation::Push && entry.push_diverged) {
             self.workspace
@@ -268,6 +276,13 @@ impl DesktopView {
                     summary: p.summary.clone(),
                     index,
                     kind: p.direction,
+                }));
+        }
+        if p.direction == RemoteOperation::Pull {
+            self.workspace
+                .dispatch(Action::Daily(DailyAction::ReadIncoming {
+                    summary: p.summary.clone(),
+                    index,
                 }));
         }
         cx.notify();
@@ -479,6 +494,10 @@ impl DesktopView {
             .h(list_height)
             .flex_shrink_0()
             .child(list)
+            // The details around this list can scroll too. Move only the list.
+            .when(count > rows, |row| {
+                row.on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            })
             .when(reserve_scrollbar, |row| {
                 let track = div().w(px(SCROLLBAR_WIDTH)).flex_shrink_0().h_full();
                 if count > rows {
@@ -678,6 +697,40 @@ impl DesktopView {
                     .text_color(rgb(if warning { t.warning } else { t.muted }))
                     .child(note),
             );
+        // Below the branch details if both fit. In a short window it follows them
+        // in the scrolling area instead, so it cannot hide a warning. Both tabs
+        // keep the same height either way, so the footer does not move.
+        let content_height = height - px(152.);
+        let search = if capacity > MAX_VISIBLE_ROWS { 34. } else { 0. };
+        let partial = if summary.incomplete { 8. } else { 0. };
+        // Text around the branch rows, with three lines for the note.
+        let lines = if summary.incomplete { 7. } else { 6. };
+        let text = px(lines * 1.22 * 16. * self.ui_scale as f32 / 100.);
+        let reserved = list_height + text + px(152. + 66. + 10. + search + partial);
+        let incoming_rows = incoming_commits::visible_rows(height, reserved);
+        let incoming_height = incoming_commits::panel_height(incoming_rows);
+        let lists_incoming = !summary.candidates(RemoteOperation::Pull).is_empty();
+        let below = lists_incoming && reserved + incoming_height <= height;
+        let incoming = (lists_incoming && pull).then(|| {
+            let range = entry.and_then(|e| e.incoming_range());
+            incoming_commits::panel(
+                range.and_then(|range| daily.incoming_range(&range)),
+                entry.map(|e| e.count(op)),
+                chosen.is_some_and(|(_, dest)| dest.remote != "."),
+                &p.incoming,
+                if below {
+                    Placement::Below(incoming_rows)
+                } else {
+                    Placement::Inline(&p.details)
+                },
+            )
+        });
+        let (inline, incoming) = if below {
+            let space = div().h(incoming_height).flex_shrink_0();
+            (None, Some(space.children(incoming)))
+        } else {
+            (incoming, None)
+        };
         let strategy = pull && entry.is_some_and(|e| e.current);
         let footer = div()
             .flex()
@@ -722,10 +775,15 @@ impl DesktopView {
             .child(
                 div()
                     .id("sync-review-content")
+                    .track_scroll(&p.details)
                     .flex()
                     .flex_col()
                     .min_h_0()
-                    .max_h(height - px(152.))
+                    .when(below, |body| {
+                        body.max_h(content_height - incoming_height - px(10.))
+                    })
+                    .when(!below, |body| body.max_h(content_height))
+                    .when(lists_incoming && !below, |body| body.h(content_height))
                     .overflow_y_scroll()
                     .gap(px(8.))
                     .child(table)
@@ -737,8 +795,10 @@ impl DesktopView {
                                 .text_color(rgb(t.subtle))
                                 .child(tr!(SYNC_COUNTS_PARTIAL)),
                         )
-                    }),
+                    })
+                    .children(inline),
             )
+            .children(incoming)
             .child(footer)
     }
 }

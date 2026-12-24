@@ -114,6 +114,11 @@ impl<K: PartialEq, V, const N: usize> Recent<K, V, N> {
         Some(&mut self.0.front_mut()?.1)
     }
 
+    /// Read without changing the order, for example while rendering.
+    pub(super) fn peek(&self, key: &K) -> Option<&V> {
+        self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
     pub(super) fn put(&mut self, key: K, value: V) {
         self.take(&key);
         if self.0.len() == N {

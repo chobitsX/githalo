@@ -20,9 +20,10 @@ pub mod sync;
 pub mod tag_locations;
 
 pub use remote::{
-    PullStrategy, PushOptions, RemoteFailure, RemoteOperation, RemoteOutcome, RemotePreview,
-    RemoteProgress, preview_pull, preview_pull_branch, preview_push, preview_push_branch,
-    run_remote, run_remote_with_options, run_remote_with_progress,
+    INCOMING_LIMIT, IncomingCommits, IncomingRange, PullStrategy, PushOptions, RemoteFailure,
+    RemoteOperation, RemoteOutcome, RemotePreview, RemoteProgress, preview_pull,
+    preview_pull_branch, preview_push, preview_push_branch, read_incoming, run_remote,
+    run_remote_with_options, run_remote_with_progress,
 };
 
 const HEADS: &[u8] = b"refs/heads/";

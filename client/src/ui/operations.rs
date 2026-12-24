@@ -10,7 +10,7 @@ use std::sync::Arc;
 use githalo::branch_ops::{
     BranchSnapshot, LocalBranch, PullStrategy, PushOptions, RemoteOperation, RemotePreview,
 };
-use githalo::workspace::{DailyAction, DailyReview, RepoOpAction, ReviewKind};
+use githalo::workspace::{DailyAction, DailyReview, Incoming, RepoOpAction, ReviewKind};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
     AnyElement, Context, Div, Entity, Focusable, FontWeight, ListHorizontalSizingBehavior, Pixels,
@@ -19,6 +19,7 @@ use gpui::{
 
 use super::components::*;
 use super::daily::{check_indicator, path_label};
+use super::incoming_commits::{self, IncomingList, Placement};
 use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item, menu_rule};
 use super::{Confirm, DesktopView, TextField};
 
@@ -126,6 +127,7 @@ pub(super) struct RemoteReviewState {
     scroll: gpui::ScrollHandle,
     show_progress: bool,
     progress_timer: Option<gpui::Task<()>>,
+    pub(super) incoming: IncomingList,
 }
 
 struct RemoteChoice {
@@ -159,6 +161,7 @@ impl RemoteReviewState {
 
     fn start_validation(&mut self, cx: &mut Context<DesktopView>) {
         self.show_progress = false;
+        self.incoming.restart(cx);
         // Replacing the task cancels the old delay, including on dismissal.
         self.progress_timer = Some(cx.spawn(async move |view, cx| {
             cx.background_executor()
@@ -1018,6 +1021,7 @@ impl DesktopView {
         };
         state.reason = None;
         state.scroll.set_offset(gpui::Point::default());
+        state.incoming.reset_scroll();
         state.start_validation(cx);
         // Replace the read in place. This invalidates the old confirmation
         // immediately without reopening the dialog or resyncing other panels.
@@ -1538,11 +1542,52 @@ impl DesktopView {
             };
             let switcher = self.remote_branch_quick_switcher(state, kind, cx);
             let available = viewport_height - px(if switcher.is_some() { 185. } else { 147. });
-            // Only the details may scroll; changing targets cannot move the
-            // header, the switcher, or the action bar.
+            // Only the details and the incoming commits may scroll; changing
+            // targets cannot move the header, the switcher, or the action bar.
             let base_height = if pull { 215. } else { 277. };
-            let height = px(base_height + if state.expanded { 185. } else { 0. })
-                .min(available.max(px(116.)));
+            let reserved = viewport_height - available + px(base_height + 10.);
+            let rows = incoming_commits::visible_rows(viewport_height, reserved);
+            let incoming_height = incoming_commits::panel_height(rows);
+            // In a short window the commits follow the details in the scrolling
+            // area, so they cannot hide a warning or the strategy.
+            let below = pull && reserved + incoming_height <= viewport_height;
+            let height = if pull && !below {
+                available.max(px(116.))
+            } else {
+                let taken = if below {
+                    incoming_height + px(10.)
+                } else {
+                    px(0.)
+                };
+                px(base_height + if state.expanded { 185. } else { 0. })
+                    .min((available - taken).max(px(116.)))
+            };
+            let incoming = pull.then(|| {
+                let choice = state.active(kind);
+                let preview = match review.map(|review| &review.kind) {
+                    Some(ReviewKind::Remote(preview)) => Some(preview),
+                    _ if current && daily.preparing => choice.and_then(|c| c.last.as_ref()),
+                    _ => None,
+                };
+                incoming_commits::panel(
+                    preview
+                        .and_then(|preview| daily.incoming(preview))
+                        .or(checking.then_some(Incoming::Loading)),
+                    Some(choice.map_or(0, |c| c.count as u64)),
+                    preview.is_some_and(|preview| preview.remote() != "."),
+                    &state.incoming,
+                    if below {
+                        Placement::Below(rows)
+                    } else {
+                        Placement::Inline(&state.scroll)
+                    },
+                )
+            });
+            let (inline, incoming) = if below {
+                (None, incoming)
+            } else {
+                (incoming, None)
+            };
             body.child(
                 div()
                     .flex()
@@ -1610,9 +1655,11 @@ impl DesktopView {
                                         ),
                                 )
                             })
-                            .child(content.flex_shrink_0()),
+                            .child(content.flex_shrink_0())
+                            .children(inline),
                     ),
             )
+            .children(incoming)
         } else {
             body.child(dialog_heading(kind.title())).child(
                 div()

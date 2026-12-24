@@ -11,8 +11,8 @@ use super::{Event, Panel, Workspace, browse_cache::Recent, runtime::LatestRead};
 use crate::git::{FetchOutcome, LocalChangesCount};
 use crate::{
     branch_ops::{
-        self, BranchSnapshot, PullStrategy, PushOptions, RemoteOperation, RemoteOutcome,
-        RemotePreview,
+        self, BranchSnapshot, IncomingCommits, IncomingRange, PullStrategy, PushOptions,
+        RemoteOperation, RemoteOutcome, RemotePreview,
     },
     staging::{
         self, ChangeDiff, ChangesSnapshot, CommitOptions, CommitPreview, CommitScope,
@@ -90,6 +90,11 @@ pub enum DailyAction {
         index: usize,
         kind: RemoteOperation,
     },
+    /// List what a branch is missing, even if it cannot be updated from here.
+    ReadIncoming {
+        summary: Arc<branch_ops::sync::BranchSummary>,
+        index: usize,
+    },
     PrepareRemote {
         target: WorktreeTarget,
         kind: RemoteOperation,
@@ -129,6 +134,16 @@ pub struct CommitReceipt {
 }
 
 type WorkingKey = (DiffSide, PathBuf, crate::history::DiffQueryOptions);
+
+/// The commit list of one Pull review. It never decides whether a Pull can run.
+#[derive(Clone, Copy, Debug)]
+pub enum Incoming<'a> {
+    Loading,
+    /// There is no local tracking ref to compare with.
+    Unavailable,
+    Failed(&'a str),
+    Ready(&'a Arc<IncomingCommits>),
+}
 
 pub(super) struct WorkingDisplay {
     snapshot: Arc<ChangesSnapshot>,
@@ -171,6 +186,10 @@ pub struct DailyState {
     review_request: u64,
     direct_summary: Option<Arc<branch_ops::sync::BranchSummary>>,
     review_read: LatestRead,
+    incoming: Recent<IncomingRange, Arc<IncomingCommits>, 8>,
+    incoming_request: Option<IncomingRange>,
+    incoming_error: Option<(IncomingRange, String)>,
+    incoming_read: LatestRead,
 }
 
 impl DailyState {
@@ -189,6 +208,29 @@ impl DailyState {
 
     pub fn preview_request(&self) -> u64 {
         self.diff_request
+    }
+
+    /// Whether closing a review has work or a result to discard.
+    pub fn has_review(&self) -> bool {
+        self.preparing || self.review.is_some() || self.incoming_request.is_some()
+    }
+
+    /// The list for one Pull preview. `None` means that it was never requested.
+    pub fn incoming(&self, preview: &RemotePreview) -> Option<Incoming<'_>> {
+        match preview.incoming_range() {
+            Some(range) => self.incoming_range(&range),
+            None => Some(Incoming::Unavailable),
+        }
+    }
+
+    pub fn incoming_range(&self, range: &IncomingRange) -> Option<Incoming<'_>> {
+        if let Some(commits) = self.incoming.peek(range) {
+            return Some(Incoming::Ready(commits));
+        }
+        match &self.incoming_error {
+            Some((failed, reason)) if failed == range => Some(Incoming::Failed(reason)),
+            _ => (self.incoming_request.as_ref() == Some(range)).then_some(Incoming::Loading),
+        }
     }
 
     pub(super) fn cancel_diff(&mut self) {
@@ -269,6 +311,7 @@ pub(super) enum DailyEvent {
         Result<Arc<BranchSnapshot>, String>,
     ),
     Prepared(u64, Result<ReviewKind, String>),
+    Incoming(u64, IncomingRange, Result<Arc<IncomingCommits>, String>),
     Progress {
         serial: u64,
         worktree_id: WorktreeId,
@@ -285,6 +328,7 @@ pub(super) enum DailyEvent {
 fn event(result: DailyEvent) -> Event {
     Event::Daily(Box::new(result))
 }
+
 fn same<T>(held: &Option<Arc<T>>, supplied: &Arc<T>) -> bool {
     held.as_ref()
         .is_some_and(|current| Arc::ptr_eq(current, supplied))
@@ -386,6 +430,9 @@ impl Workspace {
 
     pub(super) fn cancel_review(&mut self) {
         self.daily.review_read.cancel();
+        self.daily.incoming_read.cancel();
+        self.daily.incoming_request = None;
+        self.daily.incoming_error = None;
         self.daily.direct_summary = None;
         self.daily.review_request = self.next_id();
         self.daily.preparing = false;
@@ -587,6 +634,32 @@ impl Workspace {
                 return Event::Noop;
             }
             event(DailyEvent::Prepared(serial, result))
+        });
+    }
+
+    // Independent of the preview that authorizes a Pull, so a long history or a
+    // failed read only affects this list. A finished list stays visible while it
+    // is read again, because deepening a shallow clone changes the same range.
+    fn load_incoming(&mut self, target: WorktreeTarget, range: IncomingRange) {
+        if self.daily.incoming_request.as_ref() == Some(&range) {
+            return;
+        }
+        self.daily.incoming_request = Some(range.clone());
+        let review = self.daily.review_request;
+        let owner = self.daily.incoming_read.start_token();
+        self.runtime.detail.run(move || {
+            if owner.strong_count() == 0 {
+                return Event::Noop;
+            }
+            let result = crate::git::auto_fetch::with_timeout(
+                owner.clone(),
+                std::time::Duration::from_secs(10),
+                || branch_ops::read_incoming(&target, &range),
+            );
+            if owner.strong_count() == 0 {
+                return Event::Noop;
+            }
+            event(DailyEvent::Incoming(review, range, result.map(Arc::new)))
         });
     }
 
@@ -988,6 +1061,16 @@ impl Workspace {
                 });
                 self.daily.direct_summary = Some(summary);
             }
+            DailyAction::ReadIncoming { summary, index } => {
+                if self.can_review_summary(&summary)
+                    && let Some(range) = summary
+                        .branches
+                        .get(index)
+                        .and_then(|branch| branch.incoming_range())
+                {
+                    self.load_incoming(summary.target.clone(), range);
+                }
+            }
             DailyAction::PrepareBranchSync {
                 summary,
                 index,
@@ -1358,8 +1441,27 @@ impl Workspace {
             DailyEvent::Prepared(tag, result) if tag == self.daily.review_request => {
                 self.daily.preparing = false;
                 match result {
-                    Ok(kind) => self.daily.review = Some(DailyReview { id: tag, kind }),
+                    Ok(kind) => {
+                        // A direct Pull has no review to show.
+                        if self.daily.direct_summary.is_none()
+                            && let ReviewKind::Remote(preview) = &kind
+                            && let Some(range) = preview.incoming_range()
+                        {
+                            self.load_incoming(preview.worktree().clone(), range);
+                        }
+                        self.daily.review = Some(DailyReview { id: tag, kind });
+                    }
                     Err(error) => self.daily_error(error),
+                }
+            }
+            DailyEvent::Incoming(tag, range, result) if tag == self.daily.review_request => {
+                match result {
+                    Ok(commits) => self.daily.incoming.put(range, commits),
+                    Err(error) => {
+                        // The earlier list may no longer be right.
+                        self.daily.incoming.take(&range);
+                        self.daily.incoming_error = Some((range, error));
+                    }
                 }
             }
             DailyEvent::Progress {

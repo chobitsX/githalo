@@ -8,7 +8,7 @@ use std::{
 use githalo::{
     branch_ops::{
         self, PullStrategy, PushOptions, RemoteOutcome, preview_pull, preview_pull_branch,
-        preview_push, preview_push_branch, run_remote_with_options,
+        preview_push, preview_push_branch, read_incoming, run_remote_with_options,
     },
     merge_ops, rebase_ops,
     worktree::{WorktreeId, WorktreeTarget},
@@ -515,4 +515,109 @@ fn push_non_current_branch_succeeds_without_checkout() {
     assert_eq!(outcome, RemoteOutcome::Pushed);
     assert_eq!(git(&bare, &["rev-parse", "refs/heads/dev"]), dev_new_tip);
     assert_eq!(git(&local, &["symbolic-ref", "HEAD"]), "refs/heads/feature");
+}
+
+/// Append `count` commits to a branch with a single Git process.
+fn import_commits(root: &Path, branch: &str, count: usize) {
+    use std::io::Write as _;
+    let mut stream = String::new();
+    for n in 1..=count {
+        let subject = format!("change {n}");
+        stream.push_str(&format!(
+            "commit refs/heads/{branch}\ncommitter Other Dev <dev@example.invalid> {} +0000\ndata {}\n{subject}\n",
+            1_900_000_000 + n,
+            subject.len()
+        ));
+        if n == 1 {
+            stream.push_str(&format!("from refs/heads/{branch}^0\n"));
+        }
+    }
+    let mut child = git_cmd(root)
+        .args(["fast-import", "--quiet"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stream.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn incoming_commits_come_from_local_refs_and_exclude_local_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_bare, target, local, peer) = setup_remote_and_clones(&dir);
+    let read = || {
+        let range = preview_pull(&target).unwrap().incoming_range().unwrap();
+        read_incoming(&target, &range).unwrap()
+    };
+    git(&local, &["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+    git(&local, &["config", "push.default", "simple"]);
+
+    let current = read();
+    assert_eq!((current.total, current.latest.len()), (0, 0));
+
+    let first = commit_file(&peer, "a.txt", "a\n", "first\tchange · ñ");
+    commit_file(&peer, "b.txt", "b\n", "second change\n\nbody");
+    let author = "--author=Zoë 开发 <zoe@example.invalid>";
+    git(&peer, &["commit", "--amend", "--no-edit", author]);
+    let second = git(&peer, &["rev-parse", "HEAD"]);
+    git(&peer, &["push", "origin", "main"]);
+    // Opening a review must not contact the remote.
+    assert_eq!(read().total, 0);
+
+    git(&local, &["fetch", "origin"]);
+    commit_file(&local, "local.txt", "local\n", "local work");
+    assert!(preview_pull(&target).unwrap().is_known_diverged());
+    let incoming = read();
+    assert_eq!(incoming.total, 2);
+    let rows: Vec<_> = incoming
+        .latest
+        .iter()
+        .map(|c| (c.oid.as_str(), c.subject.as_str(), c.author.as_str()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (second.as_str(), "second change", "Zoë 开发"),
+            (first.as_str(), "first\tchange · ñ", "Remote Author"),
+        ]
+    );
+    assert!(preview_push(&target).unwrap().incoming_range().is_none());
+}
+
+#[test]
+fn incoming_commits_distinguish_a_missing_tracking_ref_and_support_other_branches() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_bare, target, local, _peer) = setup_remote_and_clones(&dir);
+    git(&local, &["branch", "--track", "dev", "origin/main"]);
+    git(&local, &["branch", "--no-track", "source", "main"]);
+    git(&local, &["branch", "--track", "offline", "source"]);
+    import_commits(&local, "source", 53);
+    git(
+        &local,
+        &["update-ref", "refs/remotes/origin/main", "source~3"],
+    );
+
+    let branch = |name: &str| preview_pull_branch(&target, OsStr::new(name)).unwrap();
+    let read = |name: &str| {
+        let range = branch(name).incoming_range().unwrap();
+        read_incoming(&target, &range).unwrap()
+    };
+    let dev = read("refs/heads/dev");
+    assert_eq!((dev.total, dev.latest.len()), (50, 50));
+
+    // An upstream in this repository has no tracking ref, but can be compared.
+    assert_eq!(branch("refs/heads/offline").remote(), ".");
+    let incoming = read("refs/heads/offline");
+    assert_eq!((incoming.total, incoming.latest.len()), (53, 50));
+    assert_eq!(incoming.latest[0].subject, "change 53");
+    assert_eq!(incoming.latest[49].subject, "change 4");
+    assert_eq!(incoming.latest[0].author, "Other Dev");
+
+    git(&local, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert!(branch("refs/heads/dev").incoming_range().is_none());
 }

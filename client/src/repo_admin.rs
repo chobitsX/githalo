@@ -776,7 +776,7 @@ pub fn preview_worktree_sync(
     };
 
     let incoming_commits = if behind_count > 0 {
-        read_incoming_commits(&checkout, head_oid, &base.oid, 50)?
+        read_commit_range(checkout.command(), head_oid, &base.oid, 50)?
     } else {
         Vec::new()
     };
@@ -1067,20 +1067,22 @@ fn probe_ahead_remote_upstream(
     })
 }
 
-fn read_incoming_commits(
-    checkout: &Checkout,
-    head_oid: &str,
-    base_oid: &str,
+/// The latest commits in `tip` that `base` does not contain.
+pub(crate) fn read_commit_range(
+    mut command: Command,
+    base: &str,
+    tip: &str,
     limit: usize,
 ) -> Result<Vec<SyncCommitItem>, String> {
-    let range = format!("{head_oid}..{base_oid}");
+    let range = format!("{base}..{tip}");
     let limit_arg = format!("--max-count={limit}");
     let data = checked(
-        checkout.command().args([
+        command.args([
             "log",
             &limit_arg,
             "--no-show-signature",
             "--no-color",
+            "--encoding=UTF-8",
             "-z",
             "--format=%H%x00%s%x00%an",
             &range,
