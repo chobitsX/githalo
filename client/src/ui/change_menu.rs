@@ -55,6 +55,7 @@ fn empty_diff_tooltip(_kind: DiffBlockKind) -> String {
 /// Target metadata when right-clicking a changed file row inside Commit Details.
 #[derive(Clone, Debug)]
 pub(super) struct CommitChangeFileTarget {
+    pub(super) worktree: WorktreeTarget,
     pub(super) local: Rc<std::cell::Cell<(bool, bool)>>,
     pub(super) oids: Vec<String>,
     pub(super) file: ChangedFile,
@@ -483,7 +484,11 @@ impl DesktopView {
         let writable = self.daily_can_write();
         let is_single = oids.len() == 1 && !primary_oid.is_empty();
         let commit_obj = is_single
-            .then(|| self.workspace.commits.iter().find(|c| c.oid == primary_oid))
+            .then(|| {
+                self.workspace
+                    .commit_position(&primary_oid)
+                    .and_then(|i| self.workspace.commits.get(i))
+            })
             .flatten();
         let is_merge = commit_obj.is_some_and(|c| c.parents.len() > 1);
         let is_deleted_in_commit = file.status.starts_with('D');
@@ -924,6 +929,32 @@ impl DesktopView {
                     cx.write_to_clipboard(ClipboardItem::new_string(abs.clone()));
                     view.notice = Some(tr!(CHANGE_COPIED_ABSOLUTE_PATH).to_owned());
                     view.close_overlay(window, cx);
+                },
+            ));
+        }
+
+        {
+            let path = file.path.clone();
+            let commit = primary_oid.clone();
+            let source = item.worktree.clone();
+            let reason = if !is_single {
+                Some(tr!(CHANGE_REQUIRES_SINGLE_SELECTED_COMMIT))
+            } else if is_deleted_in_commit {
+                Some(tr!(CHANGE_FILE_WAS_DELETED_COMMIT))
+            } else {
+                None
+            };
+            items.push(ctx_item(
+                "chg-reveal-in-commit-tree",
+                tr!(FILE_SEARCH_REVEAL),
+                None,
+                reason.map(str::to_owned),
+                reason.is_none(),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    view.reveal_snapshot_file(&source, &commit, &path, cx);
                 },
             ));
         }

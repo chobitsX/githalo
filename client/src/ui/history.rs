@@ -2354,6 +2354,7 @@ impl DesktopView {
             .when(!self.history_details.holding, |row| {
                 row.on_click(
                     cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                        view.snapshot.cancel_reveal();
                         let file_changed = view.workspace.selected_file.as_ref()
                             != Some(&click_path)
                             || view.workspace.selected_file_parent != click_parent;
@@ -2398,7 +2399,12 @@ impl DesktopView {
                     MouseButton::Right,
                     cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
                         cx.stop_propagation();
+                        let Some(worktree) = view.active_worktree().cloned() else {
+                            return;
+                        };
+                        view.snapshot.cancel_reveal();
                         let target = CommitChangeFileTarget {
+                            worktree,
                             local: Default::default(),
                             oids: view.active_selected_commit_oids(),
                             file: ctx_file.clone(),

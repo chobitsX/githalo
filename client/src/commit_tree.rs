@@ -66,6 +66,28 @@ impl Directory {
         self.bytes.capacity() + self.rows.capacity() * size_of::<Record>()
     }
 
+    /// Git sorts a tree name as if it ended in '/'. The parser keeps the
+    /// relative order within each of the two groups. No lossy path keys.
+    pub fn position(&self, name: &std::ffi::OsStr, directory: bool) -> Option<usize> {
+        let split = self.rows.partition_point(|row| row.kind == Kind::Tree);
+        let (start, rows) = if directory {
+            (0, &self.rows[..split])
+        } else {
+            (split, &self.rows[split..])
+        };
+        let key = name.as_encoded_bytes();
+        let slash = directory.then_some(b'/');
+        rows.binary_search_by(|row| {
+            let raw = &self.bytes[row.name as usize..row.end as usize];
+            raw.iter()
+                .copied()
+                .chain(slash)
+                .cmp(key.iter().copied().chain(slash))
+        })
+        .ok()
+        .map(|index| start + index)
+    }
+
     pub fn entry(&self, index: usize) -> Option<Entry<'_>> {
         let row = self.rows.get(index)?;
         let name = row.name as usize;
@@ -205,6 +227,36 @@ fn parse(bytes: Vec<u8>, check: impl Fn() -> Result<(), Failure>) -> Result<Dire
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn position_respects_git_order_and_preserves_literal_names() {
+        let oid = "a".repeat(40);
+        let mut bytes = Vec::new();
+        for name in ["foo.bar", "foo", "foo0", "目录"] {
+            bytes.extend(format!("040000 tree {oid}\t{name}\0").as_bytes());
+        }
+        for name in ["a", "a.b", "a0", "b\tc", "脚本"] {
+            bytes.extend(format!("100644 blob {oid}\t{name}\0").as_bytes());
+        }
+        let dir = parse(bytes, || Ok(())).unwrap();
+        for i in 0..dir.len() {
+            let entry = dir.entry(i).unwrap();
+            assert_eq!(dir.position(&entry.name, entry.kind == Kind::Tree), Some(i));
+            assert_eq!(dir.position(&entry.name, entry.kind != Kind::Tree), None);
+        }
+        assert_eq!(dir.position("missing".as_ref(), false), None);
+    }
+
+    #[test]
+    fn locate_last_file_in_wide_directory() {
+        let oid = "b".repeat(40);
+        let mut bytes = Vec::new();
+        for index in 0..MAX_ITEMS {
+            bytes.extend(format!("100644 blob {oid}\tfile-{index:06}\0").as_bytes());
+        }
+        let dir = parse(bytes, || Ok(())).unwrap();
+        assert_eq!(dir.position("file-099999".as_ref(), false), Some(99_999));
+    }
 
     #[test]
     fn folders_first_preserves_raw_names_and_special_modes() {

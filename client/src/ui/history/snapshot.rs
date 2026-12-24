@@ -9,6 +9,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+mod reveal;
+
 const MAX_FRAMES: usize = 3;
 const MAX_FOLDERS: usize = 96;
 const MAX_MEMORY: usize = 16 * 1024 * 1024;
@@ -149,6 +151,7 @@ struct Frame {
 #[derive(Default)]
 pub(in crate::ui) struct Snapshot {
     enabled: bool,
+    reveal: Option<reveal::Pending>,
     pub(in crate::ui) saving: Option<Arc<FileVersion>>,
     target: Option<WorktreeTarget>,
     requested: String,
@@ -159,6 +162,7 @@ pub(in crate::ui) struct Snapshot {
 
 impl Snapshot {
     fn cancel(&mut self) {
+        self.cancel_reveal();
         self.reads.clear();
         self.requested.clear();
         self.error = None;
@@ -191,6 +195,10 @@ impl DesktopView {
     }
 
     pub(super) fn toggle_snapshot(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.snapshot.reveal.is_some() {
+            self.snapshot.cancel_reveal();
+            cx.notify();
+        }
         if self.snapshot.enabled == enabled
             || (enabled && self.workspace.selected_commits.len() != 1)
         {
@@ -206,6 +214,14 @@ impl DesktopView {
         if self.snapshot.target.is_some() && self.snapshot.target.as_ref() != self.active_worktree()
         {
             self.snapshot = Snapshot::default();
+        }
+        if self
+            .snapshot
+            .reveal
+            .as_ref()
+            .is_some_and(|request| !self.can_reveal_snapshot(&request.target, &request.commit))
+        {
+            self.snapshot.cancel_reveal();
         }
         if !self.snapshot.enabled {
             return;
@@ -511,6 +527,13 @@ impl DesktopView {
         }
         header
             .child(div().flex_1())
+            .when(state.reveal.as_ref().is_some_and(|p| p.slow), |s| {
+                s.child(
+                    elide(tr!(LOG_SNAPSHOT_LOCATING))
+                        .text_size(rems(0.71))
+                        .text_color(rgb(theme().muted)),
+                )
+            })
             .when(snapshot && !oid.is_empty(), |s| {
                 s.child(
                     elide(short(oid))
@@ -697,7 +720,9 @@ impl DesktopView {
             .tooltip(tooltip(tip))
             .tab_index(0)
             .tab_stop(clickable)
-            .when(selected, |s| s.bg(rgb(theme().active)))
+            .when(selected, |s| {
+                s.relative().bg(rgb(theme().active)).child(selection_bar())
+            })
             .when(is_dir, |s| {
                 s.aria_expanded(expanded)
                     .child(icon(

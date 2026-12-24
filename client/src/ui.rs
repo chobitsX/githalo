@@ -2595,6 +2595,7 @@ impl DesktopView {
 
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
         if action.cancels_commit_location() {
+            self.snapshot.cancel_reveal();
             self.history_details.cancel_file_location();
             self.cancel_tab_file();
         }
