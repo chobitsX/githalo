@@ -231,11 +231,12 @@ impl Summary {
 
 impl PatchData {
     pub(in crate::ui) fn parse_commit(diff: &str, file: &ChangedFile, tab: u8) -> Self {
-        let Some((summary, body)) = Summary::parse(diff, file) else {
-            return Self::parse(diff, Some(&file.path), tab);
-        };
+        let (summary, body) = Summary::parse(diff, file).map_or((None, diff), |(summary, body)| {
+            (Some(Box::new(summary)), body)
+        });
         let mut data = Self::parse(body, Some(&file.path), tab);
-        data.summary = Some(Box::new(summary));
+        data.summary = summary;
+        data.context = super::context::Layout::from_patch(diff, &data).map(Box::new);
         data
     }
 }

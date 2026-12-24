@@ -1916,15 +1916,19 @@ impl DesktopView {
             )
     }
 
-    pub(super) fn diff_context_toggle(
+    fn diff_context_toggle(
         &self,
         id: &'static str,
-        full_context: bool,
+        mode: impl Into<history::context::Mode>,
         enabled: bool,
         disabled_tip: Option<&'static str>,
         on_change: impl Fn(&mut Self, bool, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> Div {
+        use history::context::Mode;
+        let mode = mode.into();
+        let full_context = matches!(mode, Mode::Full);
+        let expanded = matches!(mode, Mode::Expanded(_));
         let on_change = Rc::new(on_change);
         let on_full = on_change.clone();
         let on_changes = on_change;
@@ -1980,8 +1984,12 @@ impl DesktopView {
         let changes_btn = div()
             .id((id, 1usize))
             .role(Role::Button)
-            .aria_selected(!full_context || !enabled)
-            .aria_label(tr!(WINDOW_CHANGES_ONLY))
+            .aria_selected(!expanded && (!full_context || !enabled))
+            .aria_label(if expanded {
+                tr!(LOG_CONTEXT_COLLAPSE)
+            } else {
+                tr!(WINDOW_CHANGES_ONLY)
+            })
             .tab_index(0)
             .h(rems(1.375))
             .px(px(8.))
@@ -1994,7 +2002,9 @@ impl DesktopView {
             } else {
                 t.chrome
             }))
-            .text_color(rgb(if !full_context || !enabled {
+            .text_color(rgb(if expanded {
+                t.brand_text
+            } else if !full_context || !enabled {
                 t.text
             } else {
                 t.subtle
@@ -2004,14 +2014,27 @@ impl DesktopView {
             })
             .when(enabled, |btn| {
                 btn.tooltip(tooltip(
-                    tr!(WINDOW_SHOW_ONLY_CHANGED_HUNKS_COMPACT_3_LINE_CONTEXT).to_owned(),
+                    if expanded {
+                        tr!(LOG_CONTEXT_COLLAPSE_HINT)
+                    } else {
+                        tr!(WINDOW_SHOW_ONLY_CHANGED_HUNKS_COMPACT_3_LINE_CONTEXT)
+                    }
+                    .to_owned(),
                 ))
                 .hover(move |s| s.text_color(rgb(t.text)))
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    on_changes(view, false, cx);
+                    if let Mode::Expanded(tab) = mode {
+                        view.collapse_context(tab, cx);
+                    } else {
+                        on_changes(view, false, cx);
+                    }
                 }))
             })
-            .child(tr!(WINDOW_CHANGES));
+            .child(if expanded {
+                tr!(LOG_CONTEXT_COLLAPSE)
+            } else {
+                tr!(WINDOW_CHANGES)
+            });
         group = group.child(full_btn).child(changes_btn);
         group
     }
@@ -2413,6 +2436,7 @@ impl DesktopView {
         let activate_view = cx.entity().downgrade();
         let menu_view = cx.entity().downgrade();
         history::DiffSelectionHost {
+            context: None,
             on_activate: Rc::new(move |patch, window, app| {
                 let _ = activate_view.update(app, |view, cx| {
                     view.activate_diff_patch(patch, window, cx);

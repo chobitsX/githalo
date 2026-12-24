@@ -43,6 +43,7 @@ use super::{
 };
 
 mod columns;
+pub(super) mod context;
 mod dock;
 mod file_change;
 mod file_tabs;
@@ -3345,6 +3346,14 @@ impl DesktopView {
                             },
                         ) as ExpandOmittedFn
                     });
+                let mut host = self.diff_selection_host(cx);
+                if !self.workspace.diff_full_context
+                    && !self.workspace.diff_loading
+                    && !self.history_details.holding
+                    && patch.context.is_some()
+                {
+                    host.context = Some(context::Target::new(cx, None, scroll, side_by_side));
+                }
                 if !side_by_side {
                     let gutter = if matches!(place, DiffPlace::Right | DiffPlace::Compact) {
                         UnifiedGutter::Compact
@@ -3358,7 +3367,7 @@ impl DesktopView {
                         gutter,
                         None,
                         on_expand_omitted,
-                        Some(self.diff_selection_host(cx)),
+                        Some(host),
                     );
                 }
                 let (left_label, right_label) = self.commit_diff_column_labels(Some(path));
@@ -3371,7 +3380,7 @@ impl DesktopView {
                     &right_label,
                     None,
                     on_expand_omitted,
-                    Some(self.diff_selection_host(cx)),
+                    Some(host),
                 )
             })
         } else if self.workspace.diff_loading {
@@ -3731,7 +3740,11 @@ impl DesktopView {
             if layout.context {
                 bar = bar.child(self.diff_context_toggle(
                     "commit-diff-context",
-                    self.workspace.diff_full_context,
+                    context::Mode::history(
+                        self.workspace.diff_full_context,
+                        self.history_details.patch_ref(),
+                        None,
+                    ),
                     can_full,
                     Some(tr!(
                         LOG_FULL_FILE_CONTEXT_UNAVAILABLE_NON_CONTIGUOUS_COMBINED_COMMITS
@@ -3739,6 +3752,24 @@ impl DesktopView {
                     |view, full, cx| view.dispatch(Action::SetDiffFullContext(full), cx),
                     cx,
                 ));
+            }
+            if !layout.context
+                && !compact_tools
+                && self
+                    .history_details
+                    .patch_ref()
+                    .is_some_and(|p| p.compact.is_some())
+            {
+                bar = bar.child(
+                    icon_button(
+                        "commit-collapse-context",
+                        Icon::CollapseAll,
+                        tr!(LOG_CONTEXT_COLLAPSE),
+                    )
+                    .size(px(23.))
+                    .bg(rgb(theme().brand_bg))
+                    .on_click(cx.listener(|v, _, _, cx| v.collapse_context(None, cx))),
+                );
             }
             if layout.two_modes && !narrow {
                 bar = bar.child(self.diff_mode_toggle_for("commit-diff-mode", split, true, cx));
@@ -3941,6 +3972,22 @@ impl DesktopView {
         if !tools.context
             && (self.workspace.selected_commits.len() <= 1 || self.workspace.changes_contiguous)
         {
+            if self
+                .history_details
+                .patch_ref()
+                .is_some_and(|p| p.compact.is_some())
+            {
+                items.push(menu_item(
+                    "diff-collapse-context",
+                    tr!(LOG_CONTEXT_COLLAPSE),
+                    None,
+                    cx,
+                    |view, _, window, cx| {
+                        view.close_overlay(window, cx);
+                        view.collapse_context(None, cx);
+                    },
+                ));
+            }
             items.push(menu_item(
                 "diff-full-context",
                 super::checked_option(self.workspace.diff_full_context, tr!(COMMON_SHOW_FULL_FILE)),
@@ -5815,6 +5862,7 @@ type DiffContextMenuFn = Rc<
 /// 连接 `ParsedPatch` 选区交互与外层视图焦点、剪贴板和右键菜单的回调句柄。
 #[derive(Clone)]
 pub(super) struct DiffSelectionHost {
+    pub(super) context: Option<context::Target>,
     pub(super) on_activate: DiffActivateFn,
     pub(super) on_context_menu: DiffContextMenuFn,
 }
@@ -6311,6 +6359,7 @@ impl DiffSyntaxJob {
 }
 
 pub(super) struct PatchData {
+    context: Option<Box<context::Layout>>,
     summary: Option<Box<file_change::Summary>>,
     line_index: PatchLineIndex,
     pub(super) lines: Vec<DiffLine>,
@@ -6339,6 +6388,7 @@ pub(super) struct PatchData {
 impl PatchData {
     pub(super) fn finish(self) -> (ParsedPatch, Option<DiffSyntaxJob>) {
         let Self {
+            context,
             summary,
             line_index,
             lines,
@@ -6362,6 +6412,9 @@ impl PatchData {
         });
         (
             ParsedPatch {
+                context,
+                context_busy: Cell::new(None),
+                compact: None,
                 summary,
                 line_index,
                 lines,
@@ -6480,6 +6533,9 @@ impl PatchLoader {
 }
 
 pub(super) struct ParsedPatch {
+    context: Option<Box<context::Layout>>,
+    context_busy: Cell<Option<usize>>,
+    compact: Option<context::Compact>,
     summary: Option<Box<file_change::Summary>>,
     line_index: PatchLineIndex,
     pub(super) lines: Vec<DiffLine>,
@@ -8089,7 +8145,8 @@ pub(super) fn render_patch_view_with_options(
     selection_host: Option<DiffSelectionHost>,
 ) -> AnyElement {
     if side_by_side {
-        let count = patch.visible_split_rows.len();
+        let context = selection_host.as_ref().and_then(|h| h.context.clone());
+        let count = patch.visible_split_rows.len() + context::footer(&patch, &context);
         let ruler_patch = patch.clone();
         let ruler_scroll = scroll.clone();
         let sel_patch = patch.clone();
@@ -8106,6 +8163,11 @@ pub(super) fn render_patch_view_with_options(
                 let syntax_guard = patch.borrow_syntax();
                 range
                     .filter_map(|visible_idx| {
+                        if let Some(control) = context.as_ref().and_then(|target| {
+                            target.row(&patch, visible_idx, on_expand_omitted.as_ref())
+                        }) {
+                            return Some(control);
+                        }
                         let raw_idx = *patch.visible_split_rows.get(visible_idx)?;
                         let row = patch.split_rows.get(raw_idx)?;
                         let meta = patch.split_meta.get(raw_idx);
@@ -8203,7 +8265,8 @@ fn render_unified_patch(
     on_expand_omitted: Option<ExpandOmittedFn>,
     selection_host: Option<DiffSelectionHost>,
 ) -> AnyElement {
-    let count = patch.lines.len();
+    let context = selection_host.as_ref().and_then(|h| h.context.clone());
+    let count = patch.lines.len() + context::footer(&patch, &context);
     let longest = patch.longest;
     let ruler_patch = patch.clone();
     let ruler_scroll = scroll.clone();
@@ -8214,6 +8277,12 @@ fn render_unified_patch(
             let syntax_guard = patch.borrow_syntax();
             range
                 .filter_map(|index| {
+                    if let Some(control) = context
+                        .as_ref()
+                        .and_then(|target| target.row(&patch, index, on_expand_omitted.as_ref()))
+                    {
+                        return Some(control);
+                    }
                     let line = patch.lines.get(index)?;
                     let block_start = patch.unified_block_starts.get(index).copied().flatten();
                     let spans = syntax_guard
@@ -9145,6 +9214,7 @@ impl PatchData {
 
         let syntax_template = (!template.batches.is_empty()).then(|| Arc::new(template));
         Self {
+            context: None,
             summary: None,
             line_index: PatchLineIndex {
                 split: LineIndex::build(&split_rows, split_number),

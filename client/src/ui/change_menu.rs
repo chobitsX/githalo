@@ -2662,7 +2662,11 @@ impl DesktopView {
                         bar.child(self.diff_whitespace_controls("custom-diff-ws", true, cx))
                             .child(self.diff_context_toggle(
                                 "custom-diff-context",
-                                *full_context,
+                                super::history::context::Mode::history(
+                                    *full_context,
+                                    patch.as_deref(),
+                                    Some(tab_id),
+                                ),
                                 can_full_context,
                                 None,
                                 move |view, next, cx| {
@@ -3095,6 +3099,15 @@ impl DesktopView {
                 None
             };
             parsed.with_file_summary(cx, |cx| {
+                let mut host = self.diff_selection_host(cx);
+                if !full_context && !loading && can_full_context && !can_apply_blocks {
+                    host.context = Some(super::history::context::Target::new(
+                        cx,
+                        Some(tab_id),
+                        scroll,
+                        self.diff_side_by_side,
+                    ));
+                }
                 render_patch_view_with_options(
                     list_id,
                     parsed.clone(),
@@ -3104,7 +3117,7 @@ impl DesktopView {
                     right_label,
                     actions,
                     on_expand_omitted,
-                    Some(self.diff_selection_host(cx)),
+                    Some(host),
                 )
             })
         } else if loading {
@@ -3355,7 +3368,11 @@ impl DesktopView {
                 bar.child(self.diff_whitespace_controls("fs-custom-diff-ws", true, cx))
                     .child(self.diff_context_toggle(
                         "fs-custom-diff-context",
-                        *full_context,
+                        super::history::context::Mode::history(
+                            *full_context,
+                            patch.as_deref(),
+                            Some(tab_id),
+                        ),
                         can_full_context,
                         None,
                         move |view, next, cx| {
