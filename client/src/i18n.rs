@@ -405,6 +405,8 @@ pub struct HistoryDisplay {
     pub author: bool,
     pub time: bool,
     pub avatars: bool,
+    /// Explicit global opt-in, independent of the list column visibility.
+    pub online_avatars: bool,
     pub compact_refs: bool,
     pub mark_merges: bool,
 }
@@ -416,6 +418,7 @@ impl Default for HistoryDisplay {
             author: true,
             time: true,
             avatars: true,
+            online_avatars: false,
             compact_refs: false,
             mark_merges: false,
         }
@@ -481,6 +484,32 @@ impl CommitDetailsPosition {
     }
 }
 
+/// 应用内更新安装包的下载源。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UpdateDownloadSource {
+    /// GitHub 官方 Releases 直链（默认）。
+    #[default]
+    GitHub,
+    /// 用户配置的镜像前缀。
+    Custom,
+}
+
+impl UpdateDownloadSource {
+    pub fn as_key(self) -> &'static str {
+        match self {
+            Self::GitHub => "github",
+            Self::Custom => "custom",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "custom" => Self::Custom,
+            _ => Self::GitHub,
+        }
+    }
+}
+
 /// 提交详情置于底部时的默认高度（像素）。
 pub const DEFAULT_COMMIT_DETAILS_BOTTOM_HEIGHT: u16 = 300;
 
@@ -524,6 +553,7 @@ pub struct AppPreferences {
     pub pull_strategy: PullStrategy,
     pub commit_time_format: CommitTimeFormat,
     pub history_display: HistoryDisplay,
+    pub local_avatar_repos: std::collections::BTreeSet<i64>,
     pub show_commit_details: bool,
     pub commit_refs_expanded: bool,
     /// 提交详情的位置，默认在右侧。
@@ -564,6 +594,10 @@ pub struct AppPreferences {
     pub markdown_show_toc: bool,
     /// 启动后在后台静默检查 GitHub 新版本（默认开启）。
     pub auto_check_updates: bool,
+    /// 更新安装包下载源（默认 GitHub 官方源）。
+    pub update_download_source: UpdateDownloadSource,
+    /// 自定义更新镜像地址（仅当 `update_download_source` 为 `Custom` 时生效）。
+    pub update_mirror_url: String,
     /// 后台静默自动获取远端更新的间隔（默认每 10 分钟）。
     pub auto_fetch_interval: AutoFetchInterval,
     /// 后台静默自动获取远端更新的范围（默认仅当前选中仓库）。
@@ -648,6 +682,7 @@ impl Default for AppPreferences {
             pull_strategy: PullStrategy::FastForwardOnly,
             commit_time_format: CommitTimeFormat::default(),
             history_display: HistoryDisplay::default(),
+            local_avatar_repos: Default::default(),
             show_commit_details: true,
             commit_refs_expanded: true,
             commit_details_position: CommitDetailsPosition::Right,
@@ -677,6 +712,8 @@ impl Default for AppPreferences {
             markdown_view_mode: MarkdownViewMode::Split,
             markdown_show_toc: true,
             auto_check_updates: true,
+            update_download_source: UpdateDownloadSource::GitHub,
+            update_mirror_url: String::new(),
             auto_fetch_interval: AutoFetchInterval::Minutes10,
             auto_fetch_scope: AutoFetchScope::ActiveRepo,
             auto_fetch_background: true,
@@ -791,7 +828,14 @@ impl AppPreferences {
                 "history_show_hash" => prefs.history_display.hash = parse_bool(value),
                 "history_show_author" => prefs.history_display.author = parse_bool(value),
                 "history_show_time" => prefs.history_display.time = parse_bool(value),
+                "local_avatar_repos" => {
+                    prefs.local_avatar_repos = parse_id_list(value).into_iter().collect()
+                }
                 "history_show_avatars" => prefs.history_display.avatars = parse_bool(value),
+                // The permissive parser for display-only flags treats unknown values as true.
+                "history_online_avatars" => {
+                    prefs.history_display.online_avatars = value.trim().eq_ignore_ascii_case("true")
+                }
                 "history_compact_refs" => prefs.history_display.compact_refs = parse_bool(value),
                 "history_mark_merges" => prefs.history_display.mark_merges = parse_bool(value),
                 "show_commit_details" => prefs.show_commit_details = parse_bool(value),
@@ -877,6 +921,12 @@ impl AppPreferences {
                 }
                 "markdown_show_toc" => prefs.markdown_show_toc = parse_bool(value),
                 "auto_check_updates" => prefs.auto_check_updates = parse_bool(value),
+                "update_download_source" => {
+                    prefs.update_download_source = UpdateDownloadSource::from_key(value);
+                }
+                "update_mirror_url" => {
+                    prefs.update_mirror_url = decode_pref_value(value.trim());
+                }
                 "auto_fetch_interval" => {
                     prefs.auto_fetch_interval = AutoFetchInterval::from_key(value);
                 }
@@ -1004,6 +1054,9 @@ impl AppPreferences {
                 }
             }
         }
+        let (source, url) = prefs.validated_update_source();
+        prefs.update_mirror_url = url;
+        prefs.update_download_source = source;
         if !prefs.remember_sidebar_width {
             prefs.sidebar_width = None;
         }
@@ -1017,6 +1070,13 @@ impl AppPreferences {
             prefs.show_branches_panel = false;
         }
         prefs
+    }
+
+    fn validated_update_source(&self) -> (UpdateDownloadSource, String) {
+        match crate::updater::validate_update_mirror_url(&self.update_mirror_url) {
+            Ok(url) => (self.update_download_source, url),
+            Err(_) => (UpdateDownloadSource::GitHub, String::new()),
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
@@ -1094,11 +1154,18 @@ impl AppPreferences {
             ("history_show_author", display.author),
             ("history_show_time", display.time),
             ("history_show_avatars", display.avatars),
+            ("history_online_avatars", display.online_avatars),
             ("history_compact_refs", display.compact_refs),
             ("history_mark_merges", display.mark_merges),
         ] {
             content.push_str(&format!("{key}={value}\n"));
         }
+        let (source, url) = self.validated_update_source();
+        content.push_str(&format!(
+            "update_download_source={}\nupdate_mirror_url={}\n",
+            source.as_key(),
+            encode_pref_value(&url),
+        ));
         if let Some(split) = self.commit_details_right_split {
             content.push_str(&format!("commit_details_right_split={split}\n"));
         }
@@ -1138,6 +1205,15 @@ impl AppPreferences {
             "open_tabs={tabs}\nbranch_pane_width={}\nbranch_pane_height={}\nreduce_motion={}\n",
             self.branch_pane_width, self.branch_pane_height, self.reduce_motion
         ));
+        if !self.local_avatar_repos.is_empty() {
+            let ids = self
+                .local_avatar_repos
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            content.push_str(&format!("local_avatar_repos={ids}\n"));
+        }
         if !self.recent_repos.is_empty() {
             let ids = self
                 .recent_repos
@@ -1346,9 +1422,17 @@ mod tests {
         fs::write(&path, "show_commit_details=false\n").unwrap();
         let legacy = AppPreferences::load(&path);
         assert!(!legacy.show_commit_details);
+        assert!(legacy.history_display.avatars);
+        assert!(!legacy.history_display.online_avatars);
         assert!(legacy.commit_refs_expanded);
         assert!(legacy.prioritize_changed_children);
         assert!(legacy.sidebar_group_order.is_empty());
+        fs::write(
+            &path,
+            "history_show_avatars=true\nhistory_online_avatars=invalid\n",
+        )
+        .unwrap();
+        assert!(!AppPreferences::load(&path).history_display.online_avatars);
 
         let mut favorites = BTreeSet::new();
         favorites.insert("refs/heads/main".to_owned());
@@ -1401,6 +1485,7 @@ mod tests {
                 author: false,
                 time: false,
                 avatars: false,
+                online_avatars: true,
                 compact_refs: true,
                 mark_merges: true,
             },
@@ -1436,6 +1521,8 @@ mod tests {
             markdown_view_mode: MarkdownViewMode::Preview,
             markdown_show_toc: false,
             auto_check_updates: false,
+            update_download_source: UpdateDownloadSource::Custom,
+            update_mirror_url: "https://gh-proxy.com/".to_owned(),
             auto_fetch_interval: AutoFetchInterval::Minutes20,
             auto_fetch_scope: AutoFetchScope::ActiveAndVisibleTopLevel,
             auto_fetch_background: false,
@@ -1443,6 +1530,7 @@ mod tests {
             last_update_check_epoch: 1_795_740_000,
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
+            local_avatar_repos: [3, 8].into_iter().collect(),
             open_tabs: vec![8, 12],
             show_repository_notes: false,
             remember_sidebar_width: true,
@@ -1718,6 +1806,8 @@ mod tests {
         assert!(loaded.proxy_apply_to_updates);
         assert!(loaded.repo_proxies.is_empty());
         assert!(loaded.default_clone_dir.is_empty());
+        assert_eq!(loaded.update_download_source, UpdateDownloadSource::GitHub);
+        assert!(loaded.update_mirror_url.is_empty());
         assert_eq!(loaded.code_font_size, DEFAULT_CODE_FONT_SIZE);
         assert_eq!(loaded.code_line_height, CodeLineHeight::Default);
         assert!(loaded.code_font_family.is_empty());
@@ -1752,6 +1842,76 @@ mod tests {
         assert!(!reset.history_display.hash);
         assert!(reset.history_display.author);
         assert_eq!(reset.theme, prefs.theme);
+    }
+
+    #[test]
+    fn rejected_mirrors_never_become_persistent_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefs.ini");
+        let invalid = AppPreferences {
+            update_download_source: UpdateDownloadSource::Custom,
+            update_mirror_url: "https://mirror.invalid/?note=example".into(),
+            ..Default::default()
+        };
+        invalid.save(&path).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("mirror.invalid")
+        );
+        assert_eq!(
+            AppPreferences::load(&path).update_download_source,
+            UpdateDownloadSource::GitHub
+        );
+    }
+
+    #[test]
+    fn update_download_source_preferences_round_trip_and_default_to_github() {
+        assert_eq!(
+            UpdateDownloadSource::default(),
+            UpdateDownloadSource::GitHub
+        );
+        assert_eq!(
+            UpdateDownloadSource::from_key("custom"),
+            UpdateDownloadSource::Custom
+        );
+        assert_eq!(
+            UpdateDownloadSource::from_key(" CUSTOM "),
+            UpdateDownloadSource::Custom
+        );
+        assert_eq!(
+            UpdateDownloadSource::from_key("unknown"),
+            UpdateDownloadSource::GitHub
+        );
+        assert_eq!(UpdateDownloadSource::Custom.as_key(), "custom");
+        assert_eq!(UpdateDownloadSource::GitHub.as_key(), "github");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        fs::write(&path, "auto_check_updates=true\n").unwrap();
+        let legacy = AppPreferences::load(&path);
+        assert_eq!(legacy.update_download_source, UpdateDownloadSource::GitHub);
+        assert!(legacy.update_mirror_url.is_empty());
+
+        let mut prefs = legacy;
+        prefs.update_download_source = UpdateDownloadSource::Custom;
+        prefs.update_mirror_url = "https://mirror.example.com/github/".to_owned();
+        prefs.save(&path).unwrap();
+        let loaded = AppPreferences::load(&path);
+        assert_eq!(loaded.update_download_source, UpdateDownloadSource::Custom);
+        assert_eq!(
+            loaded.update_mirror_url,
+            "https://mirror.example.com/github/"
+        );
+
+        prefs.update_download_source = UpdateDownloadSource::GitHub;
+        prefs.save(&path).unwrap();
+        let loaded = AppPreferences::load(&path);
+        assert_eq!(loaded.update_download_source, UpdateDownloadSource::GitHub);
+        assert_eq!(
+            loaded.update_mirror_url,
+            "https://mirror.example.com/github/"
+        );
     }
 
     #[test]

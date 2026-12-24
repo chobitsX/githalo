@@ -46,12 +46,14 @@ mod columns;
 mod dock;
 mod file_change;
 mod file_tabs;
+mod portraits;
 mod preview;
 mod ref_overflow;
 mod snapshot;
 mod tabs;
 pub(super) use columns::HashTarget;
 pub(super) use dock::HistoryDock;
+pub(super) use portraits::Portraits;
 pub(super) use ref_overflow::RefPopup;
 pub(super) use snapshot::Snapshot;
 pub(super) use tabs::{MainTabs, Tab};
@@ -1190,9 +1192,8 @@ impl DesktopView {
                                     commit,
                                     source,
                                     columns,
-                                    &now,
-                                    view.commit_time_format,
-                                    exact_time,
+                                    (&now, view.commit_time_format, exact_time),
+                                    || view.portraits.picture(commit, 17., &entity, window),
                                     |skip| {
                                         ref_overflow::button(
                                             &view.workspace.commits,
@@ -1918,7 +1919,7 @@ impl DesktopView {
         let owned_commits: Rc<Vec<Commit>> =
             Rc::new(commits.iter().map(|c| (*c).clone()).collect());
         let weak_view = cx.weak_entity();
-        uniform_list(list_id, count, move |range, window, _cx| {
+        uniform_list(list_id, count, move |range, window, cx| {
             let Some(entity) = weak_view.upgrade() else {
                 return Vec::new();
             };
@@ -1969,7 +1970,12 @@ impl DesktopView {
                                     .gap(px(6.))
                                     .min_w_0()
                                     .text_size(rems(0.71))
-                                    .child(author_avatar(&commit.author, 15.))
+                                    .child(
+                                        entity
+                                            .read(cx)
+                                            .portraits
+                                            .picture(commit, 15., &entity, window),
+                                    )
                                     .child(
                                         elide(commit.author.clone())
                                             .flex_1()
@@ -2586,7 +2592,7 @@ impl DesktopView {
                     .items_center()
                     .min_w_0()
                     .gap(px(6.))
-                    .child(author_avatar(&commit.author, 18.))
+                    .child(self.portrait_button(commit, cx))
                     .child(elide(commit.author.clone()))
                     .into_any_element(),
             ))
@@ -3992,9 +3998,8 @@ fn commit_columns(
     commit: &Commit,
     row_id: usize,
     columns: columns::Layout,
-    now: &chrono::DateTime<chrono::Local>,
-    time_format: CommitTimeFormat,
-    exact_time: String,
+    (now, time_format, exact_time): (&chrono::DateTime<chrono::Local>, CommitTimeFormat, String),
+    avatar: impl FnOnce() -> Div,
     overflow: impl FnOnce(usize) -> AnyElement,
 ) -> impl IntoElement {
     let subj_view = render_styled_subject(subject(commit));
@@ -4044,9 +4049,7 @@ fn commit_columns(
                     .items_center()
                     .gap(px(6.))
                     .min_w_0()
-                    .when(columns.avatars, |r| {
-                        r.child(author_avatar(&commit.author, 17.))
-                    })
+                    .when(columns.avatars, |r| r.child(avatar()))
                     .child(
                         elide(commit.author.clone())
                             .flex_1()
@@ -4110,7 +4113,7 @@ fn render_styled_subject(raw: &str) -> Div {
     elide(raw.to_owned()).flex_1()
 }
 
-fn author_avatar(author: &str, size_px: f32) -> Div {
+fn initials_avatar(author: &str, size_px: f32) -> Div {
     let t = theme();
     let mut hash: usize = 5381;
     for b in author.bytes() {

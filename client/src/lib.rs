@@ -1,5 +1,7 @@
 //! Local Git operations, persisted repository groups, and the desktop workspace state.
 
+#[cfg(feature = "desktop")]
+pub mod avatars;
 pub mod branch_ops;
 pub mod cherry_pick;
 pub mod code_style;

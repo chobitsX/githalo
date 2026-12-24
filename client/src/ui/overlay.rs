@@ -65,6 +65,7 @@ pub(super) enum MenuKind {
     EditorTools,
     HistoryScope,
     HistoryHash(super::history::HashTarget),
+    AuthorAvatar(githalo::avatars::Author),
     WorkingDiffActions,
     WorkingDiffView,
     CommitDiffOptions(super::history::CommitTools),
@@ -1179,6 +1180,7 @@ impl DesktopView {
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
+        self.mirror_probe = None;
         if matches!(previous, Some(Overlay::Dialog(Dialog::CrossHistory))) {
             self.cross.dismiss()
         }
@@ -1618,6 +1620,7 @@ impl DesktopView {
             MenuKind::CommitHistory => self.commit_history_menu(cx),
             MenuKind::CommitOptions => self.commit_options_menu(cx),
             MenuKind::HistoryHash(target) => target.menu(cx),
+            MenuKind::AuthorAvatar(author) => self.avatar_menu(author, cx),
             MenuKind::Commit(oid) => self.commit_menu_items(oid, cx),
             MenuKind::Commits(oids) => self.multi_commit_menu_items(oids, cx),
             MenuKind::CommitChangedFile(target) => self.commit_changed_file_menu_items(target, cx),

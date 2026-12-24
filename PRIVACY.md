@@ -16,11 +16,15 @@ If you configure a custom proxy, its address, bypass rules, and repository-speci
 
 ### 3. Network connections
 
-Automatic update checks are enabled by default and contact the GitHub API. The request User-Agent includes the GitHalo version. Update downloads contact GitHub and its download infrastructure. These services receive information necessary for network requests, such as the source IP address and request information. Update requests do not include repository files, commit contents, or your local repository list. Automatic update checks can be disabled in settings.
+Automatic update checks are enabled by default and contact the GitHub API. The request User-Agent includes the GitHalo version. Update downloads use GitHub by default. If you choose a custom mirror, it receives your IP address and the public GitHub package URL. GitHalo still checks versions and retrieves checksums from GitHub. A one-time retry from GitHub preserves your mirror setting. These services receive information necessary for network requests, such as the source IP address and request information. Update requests do not include repository files, commit contents, or your local repository list. Automatic update checks can be disabled in settings.
 
 Clone, fetch, pull, and push operations use your local Git installation to communicate with remote services you configure. By default, GitHalo checks the selected repository about every ten minutes while the app is open, including when its window is inactive. In **Preferences → Git → Automatic Fetch**, you can disable background checks, change the interval, include other top-level repositories, or disable scheduled fetching. A separate option, off by default, fetches updates from all registered repositories, including nested repositories, when you return from another app. Turn off both options to stop automatic fetching. Checking more repositories or running checks in the background may increase network and battery use. Remote services receive the authentication and Git protocol data required for these operations, including commits and file contents when pushed.
 
 Tag comparison uses a separate read-only Git request to the selected remote of the active repository. When the foreground window displays the expanded Tags list or tags in commit details, GitHalo can request tag names and object IDs even if automatic fetch is off. It reuses results for five minutes. Collapse both lists to stop these visibility-based checks. A manual fetch or tag push can also trigger a check.
+
+Online avatars are off by default. The History setting applies across repositories. Select **Local only for this repository** to exclude a repository and its linked worktrees. For GitHub noreply addresses, GitHub receives the account ID or username. For other addresses, Gravatar receives a SHA-256 hash of the trimmed, lowercased author email. This hash can still identify a known email address. GitHalo caches downloaded pictures locally. Turning the setting off cancels pending lookups and hides downloaded pictures. You can turn it off and clear downloaded pictures together. This keeps local overrides.
+
+Local PNG avatars are stored by author email across repositories. They take precedence over online lookups and can be removed from the avatar menu.
 
 Connections may use system, Git, or application proxy settings. A configured proxy receives connection information and any proxy authentication required by your configuration. When you request a connectivity test, GitHalo may connect to the configured proxy or query an HTTP/HTTPS Git remote using Git. Your Git configuration, hooks, credential helpers, and other external tools may perform additional processing or network requests. Third-party services handle information under their own privacy policies.
 
@@ -52,11 +56,15 @@ GitHalo 在本地保存仓库登记、分组、最近访问记录、界面偏好
 
 ### 3. 网络连接
 
-GitHalo 默认启用自动检查更新，通过 GitHub API 获取发布信息；检查请求的 User-Agent 包含 GitHalo 版本号。用户下载更新时，应用会连接 GitHub 及其下载基础设施。相关服务会收到网络连接所必需的信息，例如来源 IP 地址和请求信息。更新请求不包含仓库文件、提交内容或本地仓库列表。用户可以在设置中关闭自动检查更新。
+GitHalo 默认启用自动检查更新，通过 GitHub API 获取发布信息；检查请求的 User-Agent 包含 GitHalo 版本号。用户下载更新时，应用会连接 GitHub 及其下载基础设施。相关服务会收到网络连接所必需的信息，例如来源 IP 地址和请求信息。更新请求不包含仓库文件、提交内容或本地仓库列表。用户可以在设置中关闭自动检查更新。 如配置自定义镜像，镜像会收到请求的 IP 地址及公开的 GitHub 安装包链接。版本和校验文件仍从 GitHub 获取。单次从官方源重试会保留镜像设置。
 
 克隆、获取、拉取和推送通过本机 Git 连接用户指定的远端服务。GitHalo 运行期间默认约每十分钟自动获取当前仓库的远端更新，窗口处于后台时也会继续。可在「偏好设置 → Git 设置 → 自动获取」中单独关闭后台获取、调整频率、纳入更多顶级仓库或关闭定时获取。另可选择在从其他应用切回时获取所有已登记仓库（含子仓）的远端更新，该选项默认关闭。关闭定时获取和切回获取即可停用全部自动获取。扩大范围或允许后台获取可能增加网络流量和耗电。远端服务会按照相应操作接收必要的认证信息、Git 协议数据，以及推送时的提交和文件内容。
 
 标签核对会通过 Git 向当前仓库所选远端单独发起只读请求。即使关闭自动获取，前台窗口显示展开的标签列表或提交详情中的标签时，GitHalo 仍可能查询远端标签名和对象 ID，结果复用五分钟。收起这两处列表即可停止由显示标签触发的核对。手动获取或推送标签也可能触发核对。
+
+在线头像默认关闭。在历史列表中启用后，可以勾选「此仓库仅使用本地头像」来排除某个仓库及其关联工作树。对于 GitHub 隐私邮箱，GitHub 会收到账号 ID 或用户名。对于其他邮箱，GitHalo 去除首尾空白并转为小写后，将邮箱的 SHA-256 摘要发送给 Gravatar。已知邮箱仍可通过摘要匹配。下载的头像缓存在本地。关闭开关后，GitHalo 会取消待处理的请求并隐藏已下载的头像。也可以在关闭时一并清理下载缓存，本地指定的头像会保留。
+
+本地 PNG 头像按作者邮箱跨仓库使用，优先于在线查询，可在头像菜单中移除。
 
 连接可能使用系统、Git 或应用配置的代理。配置的代理会收到连接信息，以及用户配置所要求的代理认证信息。用户主动发起连通性测试时，GitHalo 可能连接配置的代理，或通过 Git 查询 HTTP/HTTPS 远端。用户配置的 Git、钩子、凭证助手及其他外部工具可能另行处理数据或发起网络请求。第三方服务对信息的处理适用其自身的隐私政策。
 

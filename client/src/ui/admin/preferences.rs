@@ -196,6 +196,10 @@ impl SettingsSection {
             Self::Updates => &[
                 tr!(SETTINGS_CURRENT_VERSION),
                 tr!(SETTINGS_AUTOMATICALLY_CHECK_UPDATES),
+                tr!(SETTINGS_UPDATE_DOWNLOAD_SOURCE),
+                tr!(SETTINGS_UPDATE_MIRROR_URL),
+                tr!(SETTINGS_UPDATE_SOURCE_GITHUB),
+                tr!(SETTINGS_UPDATE_SOURCE_CUSTOM),
             ],
             Self::Shortcuts => &[
                 tr!(SETTINGS_KEYBOARD_SHORTCUTS),

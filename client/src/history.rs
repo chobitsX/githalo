@@ -17,8 +17,8 @@ pub const RECENT_LIMIT: usize = 200;
 const PATCH_LIMIT: u64 = 512 * 1024;
 /// 完整上下文文件对比（`--unified=999999`）的单次最大预览字节上限，防止巨型压缩文件耗尽内存或阻塞。
 pub const FULL_FILE_PATCH_LIMIT: u64 = 4 * 1024 * 1024;
-/// 统一 `git log` 输出格式：OID / 父节点 / 作者 / 短日期（搜索兼容） / 作者 Unix 时间戳 / 标题。
-pub const COMMIT_LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%as%x00%at%x00%s";
+/// 统一 `git log` 输出格式：OID / 父节点 / 作者 / 作者邮箱 / 短日期（搜索兼容） / 作者 Unix 时间戳 / 标题。
+pub const COMMIT_LOG_FORMAT: &str = "--format=%H%x00%P%x00%an%x00%ae%x00%as%x00%at%x00%s";
 
 /// Diff 查询参数（完整上下文与忽略空白变更）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -47,6 +47,8 @@ pub struct Commit {
     pub parents: Vec<String>,
     pub subject: String,
     pub author: String,
+    /// Raw author address (%ae), independent of the committer and local Git identity.
+    pub author_email: String,
     pub date: String,
     /// 提交作者 Unix 时间戳（秒，来自 Git `%at`；缺省时回退到 `date`）。
     pub timestamp: Option<i64>,
@@ -319,6 +321,41 @@ fn fields(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     data.strip_suffix(b"\0").unwrap_or(data).split(|c| *c == 0)
 }
 
+impl Commit {
+    /// Decode the fields after `oid` in COMMIT_LOG_FORMAT order. Leave file
+    /// paths or the next record untouched and report missing fields via `incomplete`.
+    pub(crate) fn from_log_fields<'a>(
+        oid: String,
+        fields: &mut impl Iterator<Item = &'a [u8]>,
+        incomplete: &str,
+    ) -> Result<Self, String> {
+        let mut next = || {
+            fields
+                .next()
+                .map(|v| String::from_utf8_lossy(v).into_owned())
+                .ok_or_else(|| incomplete.to_owned())
+        };
+        Ok(Self {
+            oid,
+            parents: next()?.split_whitespace().map(String::from).collect(),
+            author: next()?,
+            author_email: next()?,
+            date: next()?,
+            timestamp: next()?.trim().parse::<i64>().ok(),
+            subject: next()?,
+            refs: Vec::new(),
+        })
+    }
+
+    /// Parse one `git log -1 -z` record, rejecting invalid OIDs and incomplete metadata.
+    pub(crate) fn from_log_record(data: &[u8]) -> Result<Self, String> {
+        let mut parts = fields(data);
+        let incomplete = tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_DETAILS);
+        let oid = crate::git::object_id(parts.next().ok_or_else(|| incomplete.to_owned())?)?;
+        Self::from_log_fields(oid, &mut parts, incomplete)
+    }
+}
+
 pub fn recent(root: &Path) -> Result<Vec<Commit>, String> {
     recent_with_limit(root, RECENT_LIMIT)
 }
@@ -395,23 +432,12 @@ pub fn recent_for_branch(
     }
     let mut iter = fields(&data);
     let mut commits = Vec::new();
+    let incomplete = tr!(REVISION_GIT_RETURNED_INCOMPLETE_COMMIT_RECORD);
     while let Some(oid) = iter.next() {
-        let mut next = || {
-            iter.next()
-                .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(|| tr!(REVISION_GIT_RETURNED_INCOMPLETE_COMMIT_RECORD).to_owned())
-        };
         let oid = String::from_utf8_lossy(oid).into_owned();
-        let refs = refs_by_oid.remove(&oid).unwrap_or_default();
-        commits.push(Commit {
-            oid,
-            parents: next()?.split_whitespace().map(String::from).collect(),
-            author: next()?,
-            date: next()?,
-            timestamp: next()?.trim().parse::<i64>().ok(),
-            subject: next()?,
-            refs,
-        });
+        let mut commit = Commit::from_log_fields(oid, &mut iter, incomplete)?;
+        commit.refs = refs_by_oid.remove(&commit.oid).unwrap_or_default();
+        commits.push(commit);
     }
     Ok(commits)
 }
@@ -1389,7 +1415,7 @@ pub fn file_revisions_at(
         "--no-textconv",
         "-z",
         "--max-count=150",
-        "--format=%x00%H%x00%P%x00%an%x00%as%x00%at%x00%s",
+        "--format=%x00%H%x00%P%x00%an%x00%ae%x00%as%x00%at%x00%s",
         revision,
         "--",
     ])
@@ -1401,30 +1427,22 @@ fn parse_file_revisions(data: &[u8], requested: &Path) -> Result<Vec<FileRevisio
     if data.is_empty() {
         return Ok(Vec::new());
     }
-    let invalid = || tr!(REVISION_GIT_RETURNED_INCOMPLETE_FILE_HISTORY_RECORD).to_owned();
+    let incomplete = tr!(REVISION_GIT_RETURNED_INCOMPLETE_FILE_HISTORY_RECORD);
+    let invalid = || incomplete.to_owned();
     let mut iter = fields(data).peekable();
     let mut entries = Vec::new();
-    // Empty field before every header. Consume all six fixed fields first:
-    // parents and subject may themselves be empty. Paths are NUL-delimited.
+    // Empty field before every header. Consume the fixed fields first:
+    // parents, email and subject may be empty. Paths are NUL-delimited.
     while let Some(marker) = iter.next() {
         if !marker.is_empty() || entries.len() >= 150 {
             return Err(invalid());
         }
         let oid = iter.next().filter(|oid| is_oid(oid)).ok_or_else(invalid)?;
-        let mut next = || {
-            iter.next()
-                .map(|v| String::from_utf8_lossy(v).into_owned())
-                .ok_or_else(invalid)
-        };
-        let commit = Commit {
-            oid: String::from_utf8_lossy(oid).into_owned(),
-            parents: next()?.split_whitespace().map(String::from).collect(),
-            author: next()?,
-            date: next()?,
-            timestamp: next()?.trim().parse::<i64>().ok(),
-            subject: next()?,
-            refs: Vec::new(),
-        };
+        let commit = Commit::from_log_fields(
+            String::from_utf8_lossy(oid).into_owned(),
+            &mut iter,
+            incomplete,
+        )?;
         let mut path = requested.to_owned();
         if let Some(raw) = iter.next_if(|raw| !raw.is_empty()) {
             let raw = raw
@@ -2545,6 +2563,7 @@ mod tests {
             parents: vec![],
             subject: String::new(),
             author: String::new(),
+            author_email: String::new(),
             date: authored.format("%Y-%m-%d").to_string(),
             timestamp: Some(authored.timestamp()),
             refs: vec![],
@@ -2647,10 +2666,11 @@ mod tests {
         let oid = "a".repeat(40);
         let parent = "b".repeat(40);
         let records = format!(
-            "\0{oid}\0{parent}\0A\x002026-01-01\x001\0\0\nnew file.rs\0\0{parent}\0\0B\x002026-01-01\x002\0root\0\nold\nfile.rs\0"
+            "\0{oid}\0{parent}\0A\0\x002026-01-01\x001\0\0\nnew file.rs\0\0{parent}\0\0B\0b@example.invalid\x002026-01-01\x002\0root\0\nold\nfile.rs\0"
         );
         let entries = parse_file_revisions(records.as_bytes(), Path::new("new file.rs")).unwrap();
         assert_eq!(entries.len(), 2);
+        assert!(entries[0].commit.author_email.is_empty());
         assert!(entries[0].commit.subject.is_empty());
         assert_eq!(entries[0].path, Path::new("new file.rs"));
         assert!(entries[1].commit.parents.is_empty());
@@ -2659,7 +2679,7 @@ mod tests {
     }
 
     #[test]
-    fn recent_and_file_history_populate_commit_timestamps() {
+    fn recent_and_file_history_populate_author_email_and_timestamps() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         run_git(root, &["init", "-b", "main"]);
@@ -2668,10 +2688,20 @@ mod tests {
 
         fs::write(root.join("note.txt"), "hello\n").unwrap();
         run_git(root, &["add", "note.txt"]);
-        run_git(root, &["commit", "-m", "initial commit"]);
+        run_git(
+            root,
+            &[
+                "commit",
+                "--author=Contributor <author@example.invalid>",
+                "-m",
+                "initial commit",
+            ],
+        );
 
         let commits = recent(root).unwrap();
         assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].author, "Contributor");
+        assert_eq!(commits[0].author_email, "author@example.invalid");
         let ts = commits[0]
             .timestamp
             .expect("recent() must populate Commit.timestamp");
@@ -2684,6 +2714,7 @@ mod tests {
 
         let file_commits = file_history(root, Path::new("note.txt")).unwrap();
         assert_eq!(file_commits.len(), 1);
+        assert_eq!(file_commits[0].author_email, commits[0].author_email);
         assert_eq!(file_commits[0].timestamp, Some(ts));
     }
 }

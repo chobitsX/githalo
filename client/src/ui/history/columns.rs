@@ -78,6 +78,7 @@ enum Setting {
     Author,
     Time,
     Avatars,
+    OnlineAvatars,
     CompactRefs,
     Merges,
 }
@@ -89,6 +90,7 @@ impl Setting {
             Self::Author => tr!(COMMON_AUTHOR),
             Self::Time => tr!(LOG_WHEN),
             Self::Avatars => tr!(LOG_DISPLAY_AVATARS),
+            Self::OnlineAvatars => tr!(LOG_AVATAR_ONLINE),
             Self::CompactRefs => tr!(LOG_DISPLAY_COMPACT_REFS),
             Self::Merges => tr!(LOG_DISPLAY_MERGES),
         }
@@ -100,6 +102,7 @@ impl Setting {
             Self::Author => &mut options.author,
             Self::Time => &mut options.time,
             Self::Avatars => &mut options.avatars,
+            Self::OnlineAvatars => &mut options.online_avatars,
             Self::CompactRefs => &mut options.compact_refs,
             Self::Merges => &mut options.mark_merges,
         }
@@ -193,6 +196,9 @@ impl DesktopView {
             .cursor_pointer()
             .on_click(cx.listener(|view, _, _, cx| {
                 if view.history_display != HistoryDisplay::default() {
+                    if view.history_display.online_avatars {
+                        view.portraits.invalidate(cx);
+                    }
                     view.history_display = HistoryDisplay::default();
                     view.save_preferences();
                     cx.notify();
@@ -254,8 +260,14 @@ impl DesktopView {
                     if e.click_count() > 1 {
                         return;
                     }
+                    if matches!(setting, Setting::OnlineAvatars) && view.portraits.clearing {
+                        return;
+                    }
                     let value = setting.field(&mut view.history_display);
                     *value = !*value;
+                    if matches!(setting, Setting::OnlineAvatars) {
+                        view.portraits.invalidate(cx);
+                    }
                     view.save_preferences();
                     cx.notify();
                 }))
@@ -301,6 +313,77 @@ impl DesktopView {
             .child(option(Setting::Avatars))
             .child(option(Setting::CompactRefs))
             .child(option(Setting::Merges))
+            .child(
+                div()
+                    .mt(px(5.))
+                    .border_t_1()
+                    .border_color(rgb(t.border))
+                    .pt(px(3.))
+                    .child(heading(tr!(LOG_AVATAR_TITLE))),
+            )
+            .child(option(Setting::OnlineAvatars))
+            .when_some(self.workspace.selected, |panel, id| {
+                let local = self.local_avatar_repos.contains(&id.get());
+                panel.child(
+                    div()
+                        .id("local-avatar-repo")
+                        .role(Role::CheckBox)
+                        .aria_label(tr!(LOG_AVATAR_LOCAL_REPO))
+                        .aria_toggled(if local { Toggled::True } else { Toggled::False })
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(4.))
+                        .hover(|s| s.bg(rgb(t.hover)))
+                        .focus_visible(|s| s.bg(rgb(t.active)))
+                        .child(check_indicator(local))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(rems(0.79))
+                                .child(tr!(LOG_AVATAR_LOCAL_REPO)),
+                        )
+                        .on_click(cx.listener(move |view, e: &gpui::ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            if e.click_count() > 1 || view.workspace.selected != Some(id) {
+                                return;
+                            }
+                            if !view.local_avatar_repos.remove(&id.get()) {
+                                view.local_avatar_repos.insert(id.get());
+                            }
+                            view.portraits.invalidate(cx);
+                            view.save_preferences();
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .px(px(9.))
+                    .pb(px(7.))
+                    .text_size(rems(0.69))
+                    .line_height(rems(1.02))
+                    .text_color(rgb(t.muted))
+                    .child(tr!(LOG_AVATAR_PRIVACY)),
+            )
+            .child(
+                div().px(px(9.)).pb(px(6.)).child(
+                    command_button(
+                        "avatar-clear",
+                        tr!(LOG_AVATAR_CLEAR),
+                        false,
+                        !self.portraits.clearing,
+                    )
+                    .text_size(rems(0.69))
+                    .w_full()
+                    .on_click(cx.listener(|view, _, _, cx| view.disable_and_clear_avatars(cx))),
+                ),
+            )
             .child(
                 div()
                     .mt(px(5.))
@@ -603,6 +686,7 @@ mod tests {
             subject: "fix: 保留选择".into(),
             parents: vec![],
             author: "Dev".into(),
+            author_email: String::new(),
             date: String::new(),
             timestamp: None,
             refs: vec![],

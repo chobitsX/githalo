@@ -30,6 +30,7 @@ impl Page {
                         + c.oid.len() * 2
                         + c.subject.len()
                         + c.author.len()
+                        + c.author_email.len()
                         + c.date.len()
                         + c.parents
                             .iter()
