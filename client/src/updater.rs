@@ -1031,6 +1031,34 @@ fn run_curl_capture(
     })
 }
 
+/// Fetch a thumbnail from a fixed provider using the existing proxy policy.
+/// Accept only successful HTTPS responses up to `limit` bytes, without redirects.
+#[cfg(feature = "desktop")]
+pub(crate) fn fetch_avatar(url: &str, limit: usize) -> Option<Vec<u8>> {
+    let attempts = resolve_updater_proxy_attempts(url, 1).ok()?;
+    let args = [
+        "--disable",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--fail",
+        "--silent",
+        "--connect-timeout",
+        "3",
+        "--max-time",
+        "6",
+        "--max-filesize",
+        &limit.to_string(),
+        "--write-out",
+        "%{stderr}%{http_code}",
+        url,
+    ];
+    // Older curl versions only apply --max-filesize when Content-Length is known.
+    let output = run_curl_capture(&args, &[], attempts.first()?, None, limit + 1).ok()?;
+    (output.exit_code == Some(0) && output.stderr.trim() == "200" && output.stdout.len() <= limit)
+        .then_some(output.stdout)
+}
+
 fn fetch_expected_sha256(url: &str, cancel: &Arc<AtomicBool>) -> Result<String, String> {
     let args = [
         "--proto",

@@ -22,6 +22,10 @@ Clone, fetch, pull, and push operations use your local Git installation to commu
 
 Tag comparison uses a separate read-only Git request to the selected remote of the active repository. When the foreground window displays the expanded Tags list or tags in commit details, GitHalo can request tag names and object IDs even if automatic fetch is off. It reuses results for five minutes. Collapse both lists to stop these visibility-based checks. A manual fetch or tag push can also trigger a check.
 
+Online avatars are off by default. Enabling them in History applies to all repositories. For GitHub noreply addresses, GitHub receives the account ID or username. For other addresses, Gravatar receives a SHA-256 hash of the trimmed, lowercased author email. This hash can still identify a known email address. GitHalo caches downloaded pictures locally. Turning the setting off stops new requests and hides downloaded pictures.
+
+Local PNG avatars are stored by author email across repositories. They take precedence over online lookups and can be removed from the avatar menu.
+
 Connections may use system, Git, or application proxy settings. A configured proxy receives connection information and any proxy authentication required by your configuration. When you request a connectivity test, GitHalo may connect to the configured proxy or query an HTTP/HTTPS Git remote using Git. Your Git configuration, hooks, credential helpers, and other external tools may perform additional processing or network requests. Third-party services handle information under their own privacy policies.
 
 ### 4. Credentials and analytics
@@ -57,6 +61,10 @@ GitHalo 默认启用自动检查更新，通过 GitHub API 获取发布信息；
 克隆、获取、拉取和推送通过本机 Git 连接用户指定的远端服务。GitHalo 运行期间默认约每十分钟自动获取当前仓库的远端更新，窗口处于后台时也会继续。可在「偏好设置 → Git 设置 → 自动获取」中单独关闭后台获取、调整频率、纳入更多顶级仓库或关闭定时获取。另可选择在从其他应用切回时获取所有已登记仓库（含子仓）的远端更新，该选项默认关闭。关闭定时获取和切回获取即可停用全部自动获取。扩大范围或允许后台获取可能增加网络流量和耗电。远端服务会按照相应操作接收必要的认证信息、Git 协议数据，以及推送时的提交和文件内容。
 
 标签核对会通过 Git 向当前仓库所选远端单独发起只读请求。即使关闭自动获取，前台窗口显示展开的标签列表或提交详情中的标签时，GitHalo 仍可能查询远端标签名和对象 ID，结果复用五分钟。收起这两处列表即可停止由显示标签触发的核对。手动获取或推送标签也可能触发核对。
+
+在线头像默认关闭。在历史列表中启用后，对所有仓库生效。对于 GitHub 隐私邮箱，GitHub 会收到账号 ID 或用户名。对于其他邮箱，GitHalo 去除首尾空白并转为小写后，将邮箱的 SHA-256 摘要发送给 Gravatar。已知邮箱仍可通过摘要匹配。下载的头像缓存在本地。关闭开关后，GitHalo 停止发起新请求并隐藏已下载的头像。
+
+本地 PNG 头像按作者邮箱跨仓库使用，优先于在线查询，可在头像菜单中移除。
 
 连接可能使用系统、Git 或应用配置的代理。配置的代理会收到连接信息，以及用户配置所要求的代理认证信息。用户主动发起连通性测试时，GitHalo 可能连接配置的代理，或通过 Git 查询 HTTP/HTTPS 远端。用户配置的 Git、钩子、凭证助手及其他外部工具可能另行处理数据或发起网络请求。第三方服务对信息的处理适用其自身的隐私政策。
 

@@ -78,6 +78,7 @@ enum Setting {
     Author,
     Time,
     Avatars,
+    OnlineAvatars,
     CompactRefs,
     Merges,
 }
@@ -89,6 +90,7 @@ impl Setting {
             Self::Author => tr!(COMMON_AUTHOR),
             Self::Time => tr!(LOG_WHEN),
             Self::Avatars => tr!(LOG_DISPLAY_AVATARS),
+            Self::OnlineAvatars => tr!(LOG_AVATAR_ONLINE),
             Self::CompactRefs => tr!(LOG_DISPLAY_COMPACT_REFS),
             Self::Merges => tr!(LOG_DISPLAY_MERGES),
         }
@@ -100,6 +102,7 @@ impl Setting {
             Self::Author => &mut options.author,
             Self::Time => &mut options.time,
             Self::Avatars => &mut options.avatars,
+            Self::OnlineAvatars => &mut options.online_avatars,
             Self::CompactRefs => &mut options.compact_refs,
             Self::Merges => &mut options.mark_merges,
         }
@@ -193,6 +196,9 @@ impl DesktopView {
             .cursor_pointer()
             .on_click(cx.listener(|view, _, _, cx| {
                 if view.history_display != HistoryDisplay::default() {
+                    if view.history_display.online_avatars {
+                        view.portraits.invalidate(cx);
+                    }
                     view.history_display = HistoryDisplay::default();
                     view.save_preferences();
                     cx.notify();
@@ -256,6 +262,9 @@ impl DesktopView {
                     }
                     let value = setting.field(&mut view.history_display);
                     *value = !*value;
+                    if matches!(setting, Setting::OnlineAvatars) {
+                        view.portraits.invalidate(cx);
+                    }
                     view.save_preferences();
                     cx.notify();
                 }))
@@ -301,6 +310,24 @@ impl DesktopView {
             .child(option(Setting::Avatars))
             .child(option(Setting::CompactRefs))
             .child(option(Setting::Merges))
+            .child(
+                div()
+                    .mt(px(5.))
+                    .border_t_1()
+                    .border_color(rgb(t.border))
+                    .pt(px(3.))
+                    .child(heading(tr!(LOG_AVATAR_TITLE))),
+            )
+            .child(option(Setting::OnlineAvatars))
+            .child(
+                div()
+                    .px(px(9.))
+                    .pb(px(7.))
+                    .text_size(rems(0.69))
+                    .line_height(rems(1.02))
+                    .text_color(rgb(t.muted))
+                    .child(tr!(LOG_AVATAR_PRIVACY)),
+            )
             .child(
                 div()
                     .mt(px(5.))
@@ -603,6 +630,7 @@ mod tests {
             subject: "fix: 保留选择".into(),
             parents: vec![],
             author: "Dev".into(),
+            author_email: String::new(),
             date: String::new(),
             timestamp: None,
             refs: vec![],

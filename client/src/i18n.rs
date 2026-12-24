@@ -405,6 +405,8 @@ pub struct HistoryDisplay {
     pub author: bool,
     pub time: bool,
     pub avatars: bool,
+    /// Explicit global opt-in, independent of the list column visibility.
+    pub online_avatars: bool,
     pub compact_refs: bool,
     pub mark_merges: bool,
 }
@@ -416,6 +418,7 @@ impl Default for HistoryDisplay {
             author: true,
             time: true,
             avatars: true,
+            online_avatars: false,
             compact_refs: false,
             mark_merges: false,
         }
@@ -792,6 +795,10 @@ impl AppPreferences {
                 "history_show_author" => prefs.history_display.author = parse_bool(value),
                 "history_show_time" => prefs.history_display.time = parse_bool(value),
                 "history_show_avatars" => prefs.history_display.avatars = parse_bool(value),
+                // The permissive parser for display-only flags treats unknown values as true.
+                "history_online_avatars" => {
+                    prefs.history_display.online_avatars = value.trim().eq_ignore_ascii_case("true")
+                }
                 "history_compact_refs" => prefs.history_display.compact_refs = parse_bool(value),
                 "history_mark_merges" => prefs.history_display.mark_merges = parse_bool(value),
                 "show_commit_details" => prefs.show_commit_details = parse_bool(value),
@@ -1094,6 +1101,7 @@ impl AppPreferences {
             ("history_show_author", display.author),
             ("history_show_time", display.time),
             ("history_show_avatars", display.avatars),
+            ("history_online_avatars", display.online_avatars),
             ("history_compact_refs", display.compact_refs),
             ("history_mark_merges", display.mark_merges),
         ] {
@@ -1346,9 +1354,17 @@ mod tests {
         fs::write(&path, "show_commit_details=false\n").unwrap();
         let legacy = AppPreferences::load(&path);
         assert!(!legacy.show_commit_details);
+        assert!(legacy.history_display.avatars);
+        assert!(!legacy.history_display.online_avatars);
         assert!(legacy.commit_refs_expanded);
         assert!(legacy.prioritize_changed_children);
         assert!(legacy.sidebar_group_order.is_empty());
+        fs::write(
+            &path,
+            "history_show_avatars=true\nhistory_online_avatars=invalid\n",
+        )
+        .unwrap();
+        assert!(!AppPreferences::load(&path).history_display.online_avatars);
 
         let mut favorites = BTreeSet::new();
         favorites.insert("refs/heads/main".to_owned());
@@ -1401,6 +1417,7 @@ mod tests {
                 author: false,
                 time: false,
                 avatars: false,
+                online_avatars: true,
                 compact_refs: true,
                 mark_merges: true,
             },
