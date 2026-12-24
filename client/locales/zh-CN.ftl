@@ -3608,3 +3608,24 @@ sync-picker-branch-diverged = 该分支已分叉，不能快进。请先检出�
 sync-picker-selection = 已选择 { $name } · { $count } 个提交
 sync-picker-local = 基于本地记录
 sync-picker-row = { $name } · { $destination } · { $direction } { $count }
+
+## 提交文件树中的单文件操作
+snapshot-save-as = 另存为…
+snapshot-restore-action = 恢复到工作区…
+snapshot-restore = 恢复到工作区
+snapshot-file-actions = 文件操作
+snapshot-save-progress = 正在保存 { $file }…
+snapshot-restore-progress = 正在恢复 { $file }…
+snapshot-restore-info = 仅替换工作区中的这个文件，已暂存的内容保持不变。
+snapshot-restore-missing = 将在工作区创建这个文件，不会自动暂存。
+snapshot-restore-dirty = 替换后，这个文件中未暂存的修改将丢失。
+snapshot-restore-untracked = 这个文件尚未被 Git 跟踪，替换后无法通过 Git 找回当前内容。
+snapshot-restore-identical = 工作区文件与这个版本相同，无需恢复。
+snapshot-replace = 替换文件
+snapshot-check-failed = 无法核对文件状态，请检查仓库后重试。
+snapshot-extract-failed = 无法提取此版本，请检查剩余磁盘空间和本地 Git 对象。
+snapshot-unsafe-path = 目标须为可写的普通文件，路径不能指向 Git 元数据、符号链接或嵌套仓库。
+snapshot-changed = 文件或仓库已发生变化，请重新核对后再恢复。
+snapshot-use-restore = 请换个文件名或保存到工作树外。要替换工作区中的原文件，请使用「恢复到工作区」。
+snapshot-size-limit = 此操作支持最大 256 MiB 的文件。
+snapshot-prompt-failed = 无法打开保存对话框，请重试。

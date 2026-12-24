@@ -671,3 +671,221 @@ fn full_context_diff_returns_entire_file_and_supports_staging_single_block() {
     assert!(remaining_unstaged.text.contains("+line 02 work-edit"));
     assert!(!remaining_unstaged.text.contains("+line 28 work-edit"));
 }
+
+mod snapshot_actions {
+    use super::*;
+    use githalo::history_ops::{FileVersion, RestoreState};
+    use githalo::worktree::{WorktreeId, WorktreeTarget};
+
+    fn version(root: &Path, commit: &str, path: &str) -> FileVersion {
+        FileVersion {
+            target: WorktreeTarget {
+                id: WorktreeId::new(1).unwrap(),
+                root: root.to_owned(),
+                path_revision: 1,
+            },
+            commit: commit.into(),
+            path: path.into(),
+            blob: run_git(root, &["rev-parse", &format!("{commit}:{path}")]),
+            executable: false,
+        }
+    }
+
+    #[test]
+    fn staged_and_unstaged_edits_are_distinct_and_restore_never_stages() {
+        let dir = tempdir().unwrap();
+        let root = clone_fixture(&dir, "base");
+        let head = run_git(&root, &["rev-parse", "HEAD"]);
+        let old = run_git(&root, &["rev-parse", "HEAD~1"]);
+        let file = version(&root, &old, "src/main.rs");
+        let path = root.join(&file.path);
+        assert!(file.review_restore(|| false).is_err());
+        assert_eq!(
+            file.review_restore(|| true).unwrap().state(),
+            RestoreState::Clean
+        );
+        fs::write(&path, "staged").unwrap();
+        run_git(&root, &["add", "--", "src/main.rs"]);
+        let index = run_git(&root, &["ls-files", "-s"]);
+        assert_eq!(
+            file.review_restore(|| true).unwrap().state(),
+            RestoreState::Clean
+        );
+        fs::write(&path, "local one").unwrap();
+        let first = file.review_restore(|| true).unwrap();
+        assert_eq!(first.state(), RestoreState::Modified);
+        fs::write(&path, "local two").unwrap();
+        assert!(first.restore().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"local two");
+        let next = file.review_restore(|| true).unwrap();
+        next.restore().unwrap();
+        assert_eq!(run_git(&root, &["hash-object", "src/main.rs"]), file.blob);
+        assert_eq!(run_git(&root, &["rev-parse", "HEAD"]), head);
+        assert_eq!(run_git(&root, &["ls-files", "-s"]), index);
+        assert_eq!(
+            file.review_restore(|| true).unwrap().state(),
+            RestoreState::Identical
+        );
+    }
+
+    #[test]
+    fn literal_binary_export_and_missing_file_restore_ignore_preview_limits() {
+        let dir = tempdir().unwrap();
+        let root = clone_fixture(&dir, "base");
+        let name = "new/档案[1].bin";
+        let path = root.join(name);
+        fs::create_dir(path.parent().unwrap()).unwrap();
+        let mut bytes = vec![0xff; 3 * 1024 * 1024 + 1];
+        bytes[..4].copy_from_slice(&[0, 0xff, b'\r', b'\n']);
+        fs::write(&path, &bytes).unwrap();
+        run_git(&root, &["--literal-pathspecs", "add", "--", name]);
+        let tree = run_git(&root, &["write-tree"]);
+        let file = version(&root, &tree, name);
+        run_git(&root, &["--literal-pathspecs", "reset", "HEAD", "--", name]);
+        fs::write(&path, "mine").unwrap();
+        let copy = dir.path().join("export.bin");
+        file.save_as(&copy).unwrap();
+        assert_eq!(fs::read(&copy).unwrap(), bytes);
+        assert!(file.save_as(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"mine");
+        let untracked = file.review_restore(|| true).unwrap();
+        assert_eq!(untracked.state(), RestoreState::Untracked);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(path.parent().unwrap()).unwrap();
+        assert!(untracked.restore().is_err());
+        let missing = file.review_restore(|| true).unwrap();
+        assert_eq!(missing.state(), RestoreState::Missing);
+        missing.restore().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert!(run_git(&root, &["ls-files", "new"]).is_empty());
+    }
+
+    #[test]
+    fn rejects_stale_index_and_wrong_blob_or_path_without_modifying_destination() {
+        let dir = tempdir().unwrap();
+        let root = clone_fixture(&dir, "base");
+        let old = run_git(&root, &["rev-parse", "HEAD~1"]);
+        let mut file = version(&root, &old, "src/main.rs");
+        let path = root.join(&file.path);
+        fs::write(&path, "draft").unwrap();
+        let review = file.review_restore(|| true).unwrap();
+        run_git(&root, &["add", "src/main.rs"]);
+        assert!(review.restore().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"draft");
+        let copy = dir.path().join("existing");
+        fs::write(&copy, "keep").unwrap();
+        file.blob = run_git(&root, &["rev-parse", "HEAD:README.md"]);
+        for path in [
+            "src/main.rs",
+            ".git/config",
+            "../existing",
+            "src",
+            ":(glob)**",
+        ] {
+            file.path = path.into();
+            assert!(file.review_restore(|| true).is_err());
+            assert!(file.save_as(&copy).is_err());
+        }
+        assert_eq!(fs::read(copy).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn export_uses_stored_bytes_and_restore_honors_checkout_line_endings() {
+        let dir = tempdir().unwrap();
+        let root = clone_fixture(&dir, "base");
+        let head = run_git(&root, &["rev-parse", "HEAD"]);
+        let file = version(&root, &head, "README.md");
+        let path = root.join(&file.path);
+        fs::write(root.join(".gitattributes"), "README.md text eol=crlf\n").unwrap();
+        let copy = dir.path().join("alternative.md");
+        fs::write(&copy, "previous").unwrap();
+        file.save_as(&copy).unwrap();
+        let raw = fs::read_to_string(copy).unwrap();
+        assert!(raw.contains('\n') && !raw.contains('\r'));
+        fs::remove_file(&path).unwrap();
+        let review = file.review_restore(|| true).unwrap();
+        fs::write(&path, "new arrival").unwrap();
+        assert!(review.restore().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"new arrival");
+        fs::remove_file(&path).unwrap();
+        file.review_restore(|| true).unwrap().restore().unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            raw.replace('\n', "\r\n")
+        );
+    }
+
+    #[test]
+    fn stale_head_or_oversized_local_file_cannot_be_replaced() {
+        let dir = tempdir().unwrap();
+        let root = clone_fixture(&dir, "base");
+        let old = run_git(&root, &["rev-parse", "HEAD~1"]);
+        let file = version(&root, &old, "src/main.rs");
+        let path = root.join(&file.path);
+        let review = file.review_restore(|| true).unwrap();
+        let before = fs::read(&path).unwrap();
+        run_git(&root, &["switch", "-c", "same-commit-different-branch"]);
+        assert!(review.restore().is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(256 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(file.review_restore(|| true).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn respects_editor_lock_and_restores_executable_bit_for_literal_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let root = clone_fixture(&dir, "base");
+        let name = ":(glob)*.sh";
+        let path = root.join(name);
+        fs::write(&path, "echo ok\n").unwrap();
+        fs::write(root.join("other.sh"), "keep").unwrap();
+        run_git(
+            &root,
+            &["--literal-pathspecs", "add", "--chmod=+x", "--", name],
+        );
+        let tree = run_git(&root, &["write-tree"]);
+        let mut file = version(&root, &tree, name);
+        file.executable = true;
+        fs::write(&path, "modified").unwrap();
+        let review = file.review_restore(|| true).unwrap();
+        let handle = fs::File::open(&path).unwrap();
+        handle.try_lock().unwrap();
+        assert!(review.restore().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"modified");
+        handle.unlock().unwrap();
+        review.restore().unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"echo ok\n");
+        assert_ne!(path.metadata().unwrap().permissions().mode() & 0o100, 0);
+        assert_eq!(fs::read(root.join("other.sh")).unwrap(), b"keep");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn never_follows_links_or_writes_into_a_nested_worktree() {
+        use std::os::unix::fs::symlink;
+        let dir = tempdir().unwrap();
+        let root = clone_fixture(&dir, "base");
+        let old = run_git(&root, &["rev-parse", "HEAD~1"]);
+        let file = version(&root, &old, "src/main.rs");
+        let outside = dir.path().join("main.rs");
+        fs::write(&outside, "keep").unwrap();
+        let review = file.review_restore(|| true).unwrap();
+        fs::rename(root.join("src"), root.join("original")).unwrap();
+        symlink(dir.path(), root.join("src")).unwrap();
+        assert!(review.restore().is_err());
+        assert!(file.review_restore(|| true).is_err());
+        fs::remove_file(root.join("src")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        symlink(&outside, root.join(&file.path)).unwrap();
+        assert!(file.review_restore(|| true).is_err());
+        fs::remove_file(root.join(&file.path)).unwrap();
+        fs::create_dir(root.join("src/.git")).unwrap();
+        assert!(file.review_restore(|| true).is_err());
+        assert_eq!(fs::read(outside).unwrap(), b"keep");
+    }
+}

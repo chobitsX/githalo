@@ -2,6 +2,7 @@
 //! separate from the diff's selection, file actions and scroll position.
 use super::*;
 use githalo::commit_tree::{self, Directory, Failure, Kind};
+use githalo::history_ops::FileVersion;
 use githalo::worktree::WorktreeTarget;
 use gpui::UniformListScrollHandle;
 use std::collections::VecDeque;
@@ -148,6 +149,7 @@ struct Frame {
 #[derive(Default)]
 pub(in crate::ui) struct Snapshot {
     enabled: bool,
+    pub(in crate::ui) saving: Option<Arc<FileVersion>>,
     target: Option<WorktreeTarget>,
     requested: String,
     frames: VecDeque<Frame>,
@@ -178,7 +180,7 @@ impl Snapshot {
 }
 
 impl DesktopView {
-    fn accepts_snapshot(&self, oid: &str) -> bool {
+    pub(in crate::ui) fn accepts_snapshot(&self, oid: &str) -> bool {
         let state = &self.snapshot;
         state.enabled
             && !self.history_details.holding
@@ -678,7 +680,13 @@ impl DesktopView {
             .filter(|commit| commit.oid == frame.oid && !is_dir)
             .and_then(|_| order.positions.get(&path))
             .and_then(|&pos| order.at(&details.frame.files, pos));
-        let selected = frame.selected.as_ref() == Some(&path);
+        let selected = match &self.overlay {
+            Some(crate::ui::overlay::Overlay::Menu {
+                kind: MenuKind::SnapshotFile(file),
+                ..
+            }) => file.path == path && file.commit == oid,
+            _ => frame.selected.as_ref() == Some(&path),
+        };
         let tip = format!("{} @ {}", path.display(), short_oid(&oid));
         let row = file_row(run.depth)
             .id(("snapshot-entry", index))
@@ -723,6 +731,51 @@ impl DesktopView {
                         .child(n),
                 )
             })
+            .when(
+                clickable && matches!(entry.kind, Kind::File | Kind::Executable),
+                |s| {
+                    let commit = oid.clone();
+                    s.on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if !view.accepts_snapshot(&commit) || !view.snapshot.ready() {
+                                return;
+                            }
+                            let Some(frame) = view.snapshot.frames.front() else {
+                                return;
+                            };
+                            let Some((run, folder, local)) = frame.tree.row(index) else {
+                                return;
+                            };
+                            let Some(entry) = folder.dir.entry(local) else {
+                                return;
+                            };
+                            if run.parent.join(&entry.name) != path
+                                || !matches!(entry.kind, Kind::File | Kind::Executable)
+                            {
+                                return;
+                            }
+                            let Some(target) = view.snapshot.target.clone() else {
+                                return;
+                            };
+                            let file = FileVersion {
+                                target,
+                                commit: commit.clone(),
+                                path: path.clone(),
+                                blob: entry.oid.into(),
+                                executable: entry.kind == Kind::Executable,
+                            };
+                            view.open_menu(
+                                MenuKind::SnapshotFile(Arc::new(file)),
+                                event.position,
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
+                },
+            )
             .when(clickable, |s| {
                 s.hover(|s| s.bg(rgb(theme().hover)))
                     .focus_visible(|s| s.bg(rgb(theme().hover)))

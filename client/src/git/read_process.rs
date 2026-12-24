@@ -104,11 +104,38 @@ impl Drop for Job {
 /// check-ignore must reject truncated input or output. Drain both pipes
 /// concurrently and stop the whole process group on cancellation.
 pub(crate) fn read_bounded(
-    mut cmd: Command,
+    cmd: Command,
     input: Option<&[u8]>,
     cap: usize,
     live: &(impl Fn() -> bool + Sync),
 ) -> Option<Vec<u8>> {
+    let mut output = Vec::new();
+    read_output(cmd, input, cap, live, |mut pipe| {
+        pipe.read_to_end(&mut output)
+    })?;
+    Some(output)
+}
+
+/// Stream large objects to a temporary file under the same cancellation and
+/// process-group rules. A successful return can still mean cap + 1 (overflow).
+pub(crate) fn copy_bounded(
+    cmd: Command,
+    file: &mut std::fs::File,
+    cap: usize,
+    live: &(impl Fn() -> bool + Sync),
+) -> Option<usize> {
+    read_output(cmd, None, cap, live, |mut pipe| {
+        std::io::copy(&mut pipe, file).map(|n| n as usize)
+    })
+}
+
+fn read_output(
+    mut cmd: Command,
+    input: Option<&[u8]>,
+    cap: usize,
+    live: &(impl Fn() -> bool + Sync),
+    drain: impl FnOnce(std::io::Take<std::process::ChildStdout>) -> std::io::Result<usize> + Send,
+) -> Option<usize> {
     if !live() {
         return None;
     }
@@ -120,12 +147,11 @@ pub(crate) fn read_bounded(
     let mut process = ReadProcess::spawn(cmd.stdout(Stdio::piped()).stderr(Stdio::null())).ok()?;
     let stdout = process.child.stdout.take()?;
     let stdin = process.child.stdin.take();
-    let mut output = Vec::new();
     thread::scope(|scope| {
         let writer = input
             .zip(stdin)
             .map(|(data, mut pipe)| scope.spawn(move || pipe.write_all(data)));
-        let reader = scope.spawn(|| stdout.take(cap as u64 + 1).read_to_end(&mut output));
+        let reader = scope.spawn(move || drain(stdout.take(cap as u64 + 1)));
         while !reader.is_finished() {
             if !live() {
                 process.stop();
@@ -162,6 +188,5 @@ pub(crate) fn read_bounded(
         size.filter(|&n| {
             status.success() || (input.is_some() && n == 0 && status.code() == Some(1))
         })
-    })?;
-    Some(output)
+    })
 }

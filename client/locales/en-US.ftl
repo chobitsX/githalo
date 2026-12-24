@@ -3812,3 +3812,24 @@ sync-picker-branch-diverged = This branch has diverged. Check it out first, then
 sync-picker-selection = { $name } · Commits { $count }
 sync-picker-local = Local snapshot
 sync-picker-row = { $name } · { $destination } · { $direction } { $count }
+
+## Single files from the commit tree
+snapshot-save-as = Save As…
+snapshot-restore-action = Restore to Working Tree…
+snapshot-restore = Restore to Working Tree
+snapshot-file-actions = File Actions
+snapshot-save-progress = Saving { $file }…
+snapshot-restore-progress = Restoring { $file }…
+snapshot-restore-info = Only the working file will change. Staged changes stay intact.
+snapshot-restore-missing = This will create the missing file. It will not be staged.
+snapshot-restore-dirty = Replacing this file will discard its unstaged changes.
+snapshot-restore-untracked = This file is untracked. Git cannot recover its current contents after replacement.
+snapshot-restore-identical = The file already matches this version.
+snapshot-replace = Replace File
+snapshot-check-failed = Could not verify this file. Check the repository and try again.
+snapshot-extract-failed = Could not extract this version. Check available disk space and the local Git objects.
+snapshot-unsafe-path = Choose a writable regular file outside Git metadata, symbolic links and nested repositories.
+snapshot-changed = The file or repository changed. Review the file again before restoring it.
+snapshot-use-restore = Choose a new name or save outside this worktree. To replace the working file, use Restore to Working Tree.
+snapshot-size-limit = This action supports files up to 256 MiB.
+snapshot-prompt-failed = Could not open the Save dialog. Try again.

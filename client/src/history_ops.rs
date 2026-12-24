@@ -1,5 +1,8 @@
 //! History write operations: Undo Commit, Reset (Soft/Mixed/Hard/Keep), Revert with recovery, and Tags.
 
+mod file_version;
+pub use file_version::{FileVersion, RestoreReview, RestoreState};
+
 use crate::i18n::LocalizedText;
 use crate::i18n::WORKTREE_CHANGED;
 use crate::i18n::msg;

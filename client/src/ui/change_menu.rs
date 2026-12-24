@@ -27,6 +27,9 @@ use super::history::{
 use super::overlay::{Dialog, Overlay, dialog_heading, menu_rule, record_menu_height};
 use super::{Confirm, DesktopView, FullscreenDiffSource, TextField};
 
+mod snapshot;
+pub(super) use snapshot::RestoreDialog;
+
 const MAX_LOCAL_DIFF_UNDO_STEPS: usize = 20;
 const MAX_LOCAL_DIFF_UNDO_BYTES: usize = 5 * 1024 * 1024;
 
@@ -119,7 +122,7 @@ pub(super) enum CustomMainTabKind {
     },
     RepoVersion {
         // Only tree tabs carry this token. Closing the tab cancels its blob read.
-        snapshot: Option<std::sync::Arc<()>>,
+        snapshot: Option<std::sync::Arc<(String, githalo::commit_tree::Kind)>>,
         target: WorktreeTarget,
         path: PathBuf,
         oid: String,
@@ -2259,7 +2262,7 @@ impl DesktopView {
         let key = format!("rev:{id}");
         let image = !matches!(blob, Some((_, githalo::commit_tree::Kind::Link)))
             && githalo::image_diff::supported(&path);
-        let snapshot = blob.as_ref().map(|_| std::sync::Arc::new(()));
+        let snapshot = blob.clone().map(std::sync::Arc::new);
         let token = snapshot.as_ref().map(std::sync::Arc::downgrade);
         let tab = CustomMainTab {
             id,
@@ -2817,6 +2820,36 @@ impl DesktopView {
                             }),
                         )
                     })
+                    .when(
+                        snapshot.as_ref().is_some_and(|s| {
+                            matches!(
+                                s.1,
+                                githalo::commit_tree::Kind::File
+                                    | githalo::commit_tree::Kind::Executable
+                            ) && self.active_worktree() == Some(target)
+                                && self.accepts_snapshot(oid)
+                        }),
+                        |bar| {
+                            bar.child(
+                                icon_button(
+                                    "snapshot-actions",
+                                    Icon::More,
+                                    tr!(SNAPSHOT_FILE_ACTIONS),
+                                )
+                                .size(px(23.))
+                                .on_click(cx.listener(
+                                    move |view, event: &gpui::ClickEvent, window, cx| {
+                                        view.open_snapshot_tab_menu(
+                                            tab_id,
+                                            event.position(),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                        },
+                    )
                     .when(has_copy_text, |bar| {
                         bar.child(
                             command_button("repo-ver-copy", tr!(CHANGE_COPY_ALL), false, true)
@@ -4058,7 +4091,10 @@ mod snapshot_tab_tests {
             title: "README.md".into(),
             tooltip: String::new(),
             kind: CustomMainTabKind::RepoVersion {
-                snapshot: Some(std::sync::Arc::new(())),
+                snapshot: Some(std::sync::Arc::new((
+                    "b".repeat(40),
+                    githalo::commit_tree::Kind::File,
+                ))),
                 target: target.clone(),
                 path: "README.md".into(),
                 oid: "123456789a".into(),

@@ -1258,7 +1258,7 @@ impl Workspace {
         self.project_gutter_requests.remove(path);
     }
 
-    fn queue_project_file(&mut self, root: PathBuf, path: PathBuf, foreground: bool) {
+    pub(super) fn queue_project_file(&mut self, root: PathBuf, path: PathBuf, foreground: bool) {
         let request = self.next_id();
         self.project_gutter_requests.remove(&path);
         // Only visible binary previews own a bounded read. Skip the text

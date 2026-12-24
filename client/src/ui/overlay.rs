@@ -105,6 +105,7 @@ pub(super) enum MenuKind {
     Commit(String),
     Commits(Vec<String>),
     CommitChangedFile(CommitChangeFileTarget),
+    SnapshotFile(Arc<githalo::history_ops::FileVersion>),
     CommitChangedDir(CommitChangeDirTarget),
     Add,
     Group(Option<GroupId>),
@@ -225,6 +226,7 @@ pub(super) enum Dialog {
     ExtractSelectedChanges(ExtractChangesDialog),
     DropSelectedChanges(DropChangesDialog),
     GetFromRevision(GetFromRevisionDialog),
+    RestoreFile(super::change_menu::RestoreDialog),
     CreatePatch(CreatePatchDialog),
     Settings,
     About,
@@ -1246,6 +1248,19 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.begin_path_prompt(window, cx, move |view, cx| {
+            view.launch_path_prompt(operation, cx)
+        });
+    }
+
+    // Folder pickers and Save As need the same handoff from a native popup
+    // to the main window, particularly for dialog ownership on Windows.
+    pub(super) fn begin_path_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        launch: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) {
         if self.path_prompt_open {
             return;
         }
@@ -1266,13 +1281,13 @@ impl DesktopView {
 
         match launch_mode {
             PathPromptLaunchMode::Immediate => {
-                self.launch_path_prompt(operation, cx);
+                launch(self, cx);
             }
             PathPromptLaunchMode::NextFrame => {
                 let weak = cx.entity().downgrade();
                 window.on_next_frame(move |_, cx| {
                     let _ = weak.update(cx, |view, cx| {
-                        view.launch_path_prompt(operation, cx);
+                        launch(view, cx);
                     });
                 });
             }
@@ -1314,7 +1329,7 @@ impl DesktopView {
                         }
                     }
                     let _ = view.update(cx, |view, cx| {
-                        view.launch_path_prompt(operation, cx);
+                        launch(view, cx);
                     });
                 })
                 .detach();
@@ -1502,11 +1517,19 @@ impl DesktopView {
                                     .rounded(px(8.))
                                     .shadow(popup_shadow())
                                     .children(items)
-                                    .with_animation(
-                                        "menu-enter",
-                                        gpui::Animation::new(Duration::from_millis(85)),
-                                        |menu, delta| menu.opacity(0.82 + 0.18 * delta),
-                                    ),
+                                    .map(|menu| {
+                                        // Repeated file-tree actions should not redraw the
+                                        // history and preview for an opacity transition.
+                                        if matches!(kind, MenuKind::SnapshotFile(_)) {
+                                            return menu.into_any_element();
+                                        }
+                                        menu.with_animation(
+                                            "menu-enter",
+                                            gpui::Animation::new(Duration::from_millis(85)),
+                                            |menu, delta| menu.opacity(0.82 + 0.18 * delta),
+                                        )
+                                        .into_any_element()
+                                    }),
                             ),
                     )
                     .into_any_element()
@@ -1595,6 +1618,7 @@ impl DesktopView {
             MenuKind::Commit(oid) => self.commit_menu_items(oid, cx),
             MenuKind::Commits(oids) => self.multi_commit_menu_items(oids, cx),
             MenuKind::CommitChangedFile(target) => self.commit_changed_file_menu_items(target, cx),
+            MenuKind::SnapshotFile(file) => self.snapshot_file_menu(file, cx),
             MenuKind::CommitChangedDir(target) => self.commit_changed_dir_menu_items(target, cx),
             MenuKind::Add => vec![
                 add_worktree(None, cx),
@@ -2847,6 +2871,12 @@ impl DesktopView {
                     .aria_label(tr!(COMMON_GET_REVISION))
                     .w(px(480.))
                     .child(self.get_from_revision_dialog(form, cx));
+            }
+            Dialog::RestoreFile(form) => {
+                container = container
+                    .aria_label(tr!(SNAPSHOT_RESTORE))
+                    .w((viewport_width - px(32.)).min(px(476.)))
+                    .child(self.restore_file_dialog(form, cx));
             }
             Dialog::CreatePatch(form) => {
                 container = container

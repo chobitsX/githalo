@@ -3858,7 +3858,8 @@ impl DesktopView {
             .selected
             .and_then(|id| self.workspace.repo(id))
             .is_some_and(|r| r.fetching);
-        let running = active_write.is_some() || checking || fetching;
+        let saving = self.snapshot.saving.as_ref();
+        let running = active_write.is_some() || checking || fetching || saving.is_some();
         let active_msg = active_write.map(|active| match active.progress.as_deref() {
             Some(detail) => format!("{} · {detail}", active.label),
             None => active.label.clone(),
@@ -3884,6 +3885,8 @@ impl DesktopView {
                 (githalo::workspace::WriteKind::Commit, _) => tr!(WINDOW_COMMITTING).into(),
                 _ => tr!(WINDOW_BUSY).into(),
             }
+        } else if saving.is_some() {
+            tr!(WINDOW_BUSY).into()
         } else if checking {
             tr!(DIRECT_SYNC_CHECKING).into()
         } else if fetching {
@@ -3893,6 +3896,13 @@ impl DesktopView {
         };
         let message: Option<(String, u32, bool, bool)> = if let Some(text) = active_msg {
             Some((text, active_color, false, false))
+        } else if let Some(file) = saving {
+            Some((
+                tr_format!(SnapshotSaveProgress, file = file.path.display()),
+                active_color,
+                false,
+                false,
+            ))
         } else if let Some(error) = &state.error {
             Some((error.clone(), theme().error, true, true))
         } else if let Some(notice) = &self.notice {
