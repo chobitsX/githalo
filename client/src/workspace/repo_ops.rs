@@ -1867,6 +1867,8 @@ impl Workspace {
                     self.repo_ops.compare_diff_loading = false;
                     return;
                 };
+                compare.selected_file = Some(file.clone());
+                compare.diff = None;
                 #[cfg(feature = "desktop")]
                 if crate::image_diff::supports_change(&file) {
                     compare.selected_file = Some(file);
@@ -1949,6 +1951,10 @@ impl Workspace {
                 }) {
                     self.repo_ops.compare_diff_loading = false;
                     return;
+                }
+                if let Some(compare) = self.repo_ops.compare.as_mut() {
+                    compare.selected_file = Some(file.clone());
+                    compare.diff = None;
                 }
                 #[cfg(feature = "desktop")]
                 if crate::image_diff::supports_change(&file)

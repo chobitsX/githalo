@@ -1886,6 +1886,7 @@ pub fn file_content_at_revision(
         content,
         total_bytes: total_bytes.max(buf.len() as u64),
         truncated,
+        encoding: crate::project_files::TextEncoding::Utf8,
     })
 }
 

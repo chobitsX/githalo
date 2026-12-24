@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 use githalo::i18n::MarkdownViewMode;
 use githalo::markdown::{self, ResolvedLink};
 use githalo::project_files::{
-    FileVersion, GutterDiffHunk, GutterDiffKind, ProjectFileSave, renamed_path,
+    FileVersion, GutterDiffHunk, GutterDiffKind, ProjectFileSave, TextEncoding, renamed_path,
 };
 use githalo::syntax;
 use githalo::workspace::{
@@ -635,11 +635,19 @@ impl DesktopView {
                 editor.update(cx, |ed, cx| {
                     ed.set_gutter_diff(gutter, cx);
                     ed.set_inline_blame(blame, blame_loading, cx);
-                    if let Some(ProjectFileContent::Text { truncated, .. }) = &open.content {
+                    if let Some(ProjectFileContent::Text {
+                        truncated,
+                        encoding,
+                        ..
+                    }) = &open.content
+                    {
                         // Promotion is independent of disk revision and must not
                         // replace the editor, selection, undo stack or scroll.
                         if force || !ed.is_dirty() || open.from_save {
-                            ed.set_read_only(open.preview || *truncated, cx);
+                            ed.set_read_only(
+                                open.preview || *truncated || !encoding.is_editable(),
+                                cx,
+                            );
                         }
                         if !force && open.revision <= ed.base_revision() {
                             return;
@@ -678,7 +686,10 @@ impl DesktopView {
                     return None;
                 }
                 let Some(ProjectFileContent::Text {
-                    content, truncated, ..
+                    content,
+                    truncated,
+                    encoding,
+                    ..
                 }) = &open.content
                 else {
                     return None;
@@ -692,7 +703,7 @@ impl DesktopView {
                         .unwrap_or_else(|| PreparedDocument::new(&open.path, content)),
                     revision: open.revision,
                     version: open.version,
-                    read_only: *truncated || open.preview,
+                    read_only: *truncated || open.preview || !encoding.is_editable(),
                     preview: open.preview,
                     gutter: open.gutter_diff.clone(),
                     blame: open.inline_blame.clone(),
@@ -1384,6 +1395,23 @@ impl DesktopView {
             self.file_viewer_ui.force_reload_paths.insert(path.clone());
         }
         self.dispatch(Action::ReloadProjectFile(path), cx);
+    }
+
+    pub(super) fn request_project_file_encoding(
+        &mut self,
+        path: PathBuf,
+        encoding: TextEncoding,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_viewer_ui.is_dirty(&path, cx) {
+            self.notice = Some(tr!(EDITOR_SAVE_DRAFT_FIRST).to_owned());
+            cx.notify();
+            return;
+        }
+        if self.file_viewer_ui.editors.contains_key(&path) {
+            self.file_viewer_ui.force_reload_paths.insert(path.clone());
+        }
+        self.dispatch(Action::SetProjectFileEncoding { path, encoding }, cx);
     }
 
     pub(super) fn enable_inline_blame_for_path(&mut self, path: &Path, cx: &mut Context<Self>) {
@@ -2492,7 +2520,21 @@ impl DesktopView {
                         })),
                 )
                 .child(div().flex_shrink_0().child(eol_label))
-                .child(div().flex_shrink_0().child("UTF-8"))
+                .child(
+                    div()
+                        .id("editor-status-encoding")
+                        .flex_shrink_0()
+                        .px(px(5.))
+                        .rounded(px(3.))
+                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .child(match &open.content {
+                            Some(ProjectFileContent::Text { encoding, .. }) => encoding.label(),
+                            _ => "",
+                        })
+                        .on_click(cx.listener(|view, e: &gpui::ClickEvent, w, cx| {
+                            view.open_menu(MenuKind::EditorTools, e.position(), w, cx)
+                        })),
+                )
                 .child(div().flex_shrink_0().child(indent_label))
                 .child(
                     div()
@@ -2597,11 +2639,70 @@ impl DesktopView {
             tr!(EDITOR_RELOAD_DISK_ACTION),
             None,
             cx,
-            move |v, _, w, cx| {
-                v.close_overlay(w, cx);
-                v.request_reload_project_file(path.clone(), w, cx);
+            {
+                let reload_path = path.clone();
+                move |v, _, w, cx| {
+                    v.close_overlay(w, cx);
+                    v.request_reload_project_file(reload_path.clone(), w, cx);
+                }
             },
         ));
+        if let Some(ProjectFileContent::Text {
+            encoding: current, ..
+        }) = self
+            .workspace
+            .open_project_files
+            .iter()
+            .find(|open| open.path == path)
+            .and_then(|open| open.content.as_ref())
+        {
+            items.push(menu_rule());
+            for (id, encoding, label) in [
+                (
+                    "editor-encoding-utf8",
+                    TextEncoding::Utf8,
+                    tr!(EDITOR_ENCODING_UTF8),
+                ),
+                (
+                    "editor-encoding-utf8-bom",
+                    TextEncoding::Utf8Bom,
+                    tr!(EDITOR_ENCODING_UTF8_BOM),
+                ),
+                (
+                    "editor-encoding-gbk",
+                    TextEncoding::Gbk,
+                    tr!(EDITOR_ENCODING_GBK),
+                ),
+                (
+                    "editor-encoding-gb18030",
+                    TextEncoding::Gb18030,
+                    tr!(EDITOR_ENCODING_GB18030),
+                ),
+                (
+                    "editor-encoding-utf16-le",
+                    TextEncoding::Utf16Le,
+                    tr!(EDITOR_ENCODING_UTF16_LE),
+                ),
+                (
+                    "editor-encoding-utf16-be",
+                    TextEncoding::Utf16Be,
+                    tr!(EDITOR_ENCODING_UTF16_BE),
+                ),
+            ] {
+                let p = path.clone();
+                let marker = if *current == encoding { " ✓" } else { "" };
+                items.push(menu_item(
+                    id,
+                    format!("{}{}", label, marker),
+                    None,
+                    cx,
+                    move |v, _, w, cx| {
+                        v.close_overlay(w, cx);
+                        v.request_project_file_encoding(p.clone(), encoding, cx);
+                    },
+                ));
+            }
+        }
         items
     }
     /// Context menu when right-clicking the line-number / git-marker gutter in the code editor.
