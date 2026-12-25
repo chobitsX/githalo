@@ -132,7 +132,7 @@ impl DesktopView {
         if self.overlay.is_some() {
             return;
         }
-        let Some(discovery) = self.workspace.container_discovery.clone() else {
+        let Some(discovery) = self.workspace.container_discovery.take() else {
             return;
         };
         self.open_container_import_dialog(discovery, window, cx);
@@ -162,11 +162,13 @@ impl DesktopView {
             NestedPlacementChoice::NewGroup
         };
         // Dropped non-repository folders keep their existing bulk import default.
-        let by_folder = discovery.repos.iter().any(|r| r.top_folder().is_some());
-        let mut choices = RepoChoices::quick(discovery.repos);
-        if discovery.refresh.is_some() {
-            choices.toggle_matches(false);
-        }
+        let by_folder =
+            discovery.refresh.is_none() && discovery.repos.iter().any(|r| r.top_folder().is_some());
+        let choices = if discovery.refresh.is_some() {
+            RepoChoices::unchecked(discovery.repos)
+        } else {
+            RepoChoices::quick(discovery.repos)
+        };
         let group_name = cx.new(|cx| {
             TextField::new(
                 msg::UI_NESTED_ENTER_NEW_GROUP_NAME,

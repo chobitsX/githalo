@@ -20,6 +20,16 @@ pub(super) struct RepoChoices {
 }
 
 impl RepoChoices {
+    /// Folder refresh is opt-in, including when every proposal is an addition.
+    /// Never build a throwaway selection set just to clear it in the first frame.
+    pub(super) fn unchecked(repos: Vec<DiscoveredNestedRepo>) -> Self {
+        Self {
+            visible: (0..repos.len()).collect(),
+            repos,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn quick(repos: Vec<DiscoveredNestedRepo>) -> Self {
         let mut list = Self::default();
         list.replace(repos, ScanMode::Quick, "");
@@ -142,6 +152,13 @@ mod tests {
         "services/checkout-api",
         "services/web-console",
     ];
+
+    #[test]
+    fn folder_review_has_visible_rows_without_implicit_consent() {
+        let list = RepoChoices::unchecked(repos(&["task-a/web", "task-b/web"]));
+        assert_eq!(list.visible, [0, 1]);
+        assert!(list.selected.is_empty() && list.import_paths().is_none());
+    }
 
     #[test]
     fn suggested_and_manual_quick_scans_select_all_but_deep_starts_empty() {

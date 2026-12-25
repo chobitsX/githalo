@@ -1617,7 +1617,9 @@ fn container_import_by_folder_keeps_one_group_with_folder_headings() {
     fs::remove_dir_all(container.join("task-b")).unwrap();
     fs::remove_file(container.join("task-c/web/.git")).unwrap();
     link("task-d/web");
+    let version = harness.workspace.board_version;
     harness.workspace.dispatch(Action::SyncContainer(group));
+    assert_eq!(harness.workspace.board_version, version);
     harness
         .workspace
         .dispatch(Action::CancelContainerScan(group));

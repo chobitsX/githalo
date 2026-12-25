@@ -165,7 +165,6 @@ impl Workspace {
         let token = Arc::downgrade(&owner);
         self.folder_scan = Some((group, serial, owner));
         self.message = Some(tr!(WORKSPACE_SCANNING_FOLDER_GIT_REPOSITORIES_ACTION).into());
-        self.bump_board_version();
         self.runtime.scan.run(move || {
             let result = scan(group, root, members, token.clone());
             if token.strong_count() == 0 {
@@ -185,7 +184,6 @@ impl Workspace {
             return;
         }
         self.folder_scan = None;
-        self.bump_board_version();
         self.message = match result {
             Err(e) => Some(e),
             Ok(d) if !d.refresh.as_ref().is_some_and(|r| r.current(self)) => {

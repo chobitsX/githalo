@@ -1798,7 +1798,6 @@ impl Workspace {
                 if self.scanning_folder(group) {
                     self.folder_scan = None;
                     self.message = None;
-                    self.bump_board_version();
                 }
             }
             Action::ApplyFolderChanges { review, paths } => {
