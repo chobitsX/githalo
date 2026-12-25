@@ -115,6 +115,7 @@ fn scan(
         });
     }
     Ok(Box::new(ContainerDiscovery {
+        enclosing: None,
         folder_name: container_name(&root),
         container: root.clone(),
         group: Some(group),
@@ -139,17 +140,161 @@ impl Workspace {
     }
 
     pub fn folder_visible(&self, group: GroupId, member: WorktreeId) -> bool {
-        let Some(c) = self.group_containers.get(&group) else {
+        self.item_visible(DirectoryScope::Group(Some(group)), member)
+    }
+
+    pub fn directory_open(&self, scope: DirectoryScope, index: usize, active: bool) -> bool {
+        let Some(view) = self.directory_view(scope) else {
             return true;
         };
-        let Some(folder) = c.folders.get(&member) else {
+        let Some(node) = view.nodes.get(index) else {
             return true;
         };
-        !c.collapsed.contains(folder.as_ref())
-            || self.selected.is_some_and(|id| {
-                self.hidden_selected_folder != Some((group, id))
-                    && c.folders.get(&id) == Some(folder)
+        !view.collapsed.contains(node.key.as_ref())
+            || (active
+                && !self
+                    .hidden_folders
+                    .get(&scope)
+                    .is_some_and(|keys| keys.contains(node.key.as_ref())))
+    }
+
+    pub(super) fn item_visible(&self, scope: DirectoryScope, id: WorktreeId) -> bool {
+        if !self.directory_mode(scope) {
+            return true;
+        }
+        self.path_is_open(scope, id)
+    }
+
+    pub(super) fn item_visible_in(
+        &self,
+        group: Option<GroupId>,
+        scope: DirectoryScope,
+        id: WorktreeId,
+    ) -> bool {
+        !self.directory_mode_in(group, scope) || self.path_is_open(scope, id)
+    }
+
+    fn path_is_open(&self, scope: DirectoryScope, id: WorktreeId) -> bool {
+        let Some(v) = self.directory_view(scope) else {
+            return true;
+        };
+        let open = |idx| {
+            self.directory_open(
+                scope,
+                idx,
+                self.selected
+                    .is_some_and(|selected| v.contains(idx, selected)),
+            )
+        };
+        v.folder(id)
+            .is_none_or(|i| open(i) && v.nodes[i].parent.is_none_or(open))
+    }
+
+    fn persist_directory(&mut self, edit: DirectoryPreference, enabled: bool) {
+        let serial = self.next_id();
+        self.directories.apply(&edit, enabled);
+        self.pending_directories
+            .insert(edit.clone(), (serial, enabled));
+        self.runtime.store(move |db| {
+            let error = db
+                .save_directory_preference(&edit, enabled)
+                .err()
+                .map(|e| e.to_string());
+            Ok(Event::DirectorySaved {
+                edit,
+                serial,
+                error,
             })
+        });
+    }
+
+    pub(super) fn set_member_directory_mode(
+        &mut self,
+        group: Option<GroupId>,
+        parent: WorktreeId,
+        enabled: bool,
+    ) {
+        let scope = DirectoryScope::Parent(parent);
+        if !self
+            .groups
+            .iter()
+            .any(|g| g.id == group && g.members.contains(&parent))
+            || self.directory_mode_in(group, scope) == enabled
+        {
+            return;
+        }
+        self.persist_directory(DirectoryPreference::Member(group, parent), enabled);
+        self.hidden_folders.remove(&scope);
+        self.directory_revision = self.directory_revision.wrapping_add(1);
+        self.bump_board_version();
+    }
+
+    pub(super) fn set_directory_mode(&mut self, scope: DirectoryScope, enabled: bool) {
+        if let DirectoryScope::Group(group) = scope {
+            if !self.groups.iter().any(|g| g.id == group) {
+                return;
+            }
+            // The group choice also replaces previous exceptions, even if
+            // the group itself already used this format.
+            self.pending_directories
+                .retain(|key, _| !matches!(key,DirectoryPreference::Member(g,_) if *g==group));
+        } else if self.directory_mode(scope) == enabled {
+            return;
+        }
+        self.persist_directory(DirectoryPreference::Mode(scope), enabled);
+        self.hidden_folders.remove(&scope);
+        self.directory_revision = self.directory_revision.wrapping_add(1);
+        self.bump_board_version();
+        if matches!(scope, DirectoryScope::Group(_))
+            && self.auto_fetch.scope == crate::i18n::AutoFetchScope::ActiveAndVisibleTopLevel
+        {
+            self.rebuild_auto_fetch_scope();
+        }
+    }
+
+    pub(super) fn set_directory_expanded(
+        &mut self,
+        scope: DirectoryScope,
+        key: String,
+        expand: bool,
+    ) {
+        let Some(v) = self.directories.views.get(&scope) else {
+            return;
+        };
+        let Some(i) = v.nodes.iter().position(|n| n.key.as_ref() == key) else {
+            return;
+        };
+        if expand {
+            if let Some(hidden) = self.hidden_folders.get_mut(&scope) {
+                hidden.remove(&key);
+            }
+        } else {
+            self.hidden_folders
+                .entry(scope)
+                .or_default()
+                .insert(key.clone());
+        }
+        let refresh = if expand { v.members_in(i) } else { Vec::new() };
+        self.persist_directory(DirectoryPreference::Folder(scope, key), expand);
+        if matches!(scope, DirectoryScope::Group(_)) {
+            self.rebuild_auto_fetch_scope();
+        }
+        for id in refresh {
+            if !self.path_is_open(scope, id) {
+                continue;
+            }
+            if self.repo(id).is_some_and(|r| r.stale || !r.has_status()) {
+                self.start_status_if_changed(id);
+            }
+            if self.selected != Some(id)
+                && self
+                    .repo(id)
+                    .is_some_and(|r| r.dirty_stale || r.local_changes.is_none())
+            {
+                self.start_dirty_check(id);
+            }
+        }
+        self.bump_board_version();
     }
 
     pub(super) fn scan_folder(&mut self, group: GroupId) {

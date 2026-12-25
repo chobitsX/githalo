@@ -44,8 +44,12 @@ pub use crate::project_files::{
     FileGitStatus, GutterDiffHunk, GutterDiffKind, GutterDiffMap, ProjectEntry, ProjectFileContent,
     TextEncoding,
 };
-pub use crate::registry::GroupId;
-use crate::registry::{GroupContainer, Registry, RegistryBoard, RegistryError};
+use crate::registry::{
+    DirectoryPreference, GroupContainer, Registry, RegistryBoard, RegistryError,
+};
+pub use crate::registry::{
+    DirectoryScope, DirectoryView, GroupId, RegistryNested as NestedChildrenView,
+};
 pub use crate::worktree::WorktreeId;
 use crate::worktree::{SyncSnapshot, UpstreamConfig, WorktreeTarget};
 use async_channel::Receiver;
@@ -111,12 +115,6 @@ pub struct GroupView {
     pub members: Vec<WorktreeId>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct NestedChildrenView {
-    pub expanded: bool,
-    pub children: Vec<WorktreeId>,
-}
-
 /// Summary of how many registrations will be removed by a destructive catalog action.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RemovalImpact {
@@ -133,6 +131,8 @@ impl RemovalImpact {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ContainerDiscovery {
+    /// An already registered repository around a dropped plain subdirectory.
+    pub enclosing: Option<WorktreeTarget>,
     pub container: PathBuf,
     pub folder_name: String,
     pub refresh: Option<Arc<FolderChanges>>,
@@ -145,6 +145,7 @@ pub struct ContainerDiscovery {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum NestedAdoptMode {
     UnderParent,
+    ByDirectory,
     NewGroup(String),
 }
 
@@ -315,7 +316,13 @@ pub enum Action {
         container: PathBuf,
         paths: Vec<PathBuf>,
     },
-    ToggleGroupFolder(GroupId, String),
+    SetDirectoryMode(DirectoryScope, bool),
+    SetMemberDirectoryMode {
+        group: Option<GroupId>,
+        parent: WorktreeId,
+        enabled: bool,
+    },
+    SetDirectoryExpanded(DirectoryScope, String, bool),
     /// Read-only. Only explicit review can change this group's membership.
     SyncContainer(GroupId),
     CancelContainerScan(GroupId),
@@ -513,10 +520,18 @@ enum Event {
         serial: u64,
         result: Result<Box<ContainerDiscovery>, String>,
     },
+    DirectorySaved {
+        edit: DirectoryPreference,
+        serial: u64,
+        error: Option<String>,
+    },
+    ContainerScanning(u64),
     ContainerScan {
+        serial: u64,
+        enclosing: Option<PathBuf>,
         container: PathBuf,
         group: Option<GroupId>,
-        outcome: NestedScanOutcome,
+        outcome: Result<NestedScanOutcome, String>,
     },
 }
 
@@ -550,10 +565,13 @@ pub struct Workspace {
     pub repos: Vec<RepoRow>,
     pub group_containers: BTreeMap<GroupId, GroupContainer>,
     folder_scan: Option<(GroupId, u64, Arc<()>)>,
-    pub(crate) hidden_selected_folder: Option<(GroupId, WorktreeId)>,
+    hidden_folders: BTreeMap<DirectoryScope, BTreeSet<String>>,
+    pending_directories: BTreeMap<DirectoryPreference, (u64, bool)>,
+    directories: Box<crate::registry::DirectoryIndex>,
+    registered_nested: Option<BTreeMap<WorktreeId, NestedChildrenView>>,
+    pub directory_revision: u64,
     repository_notes: BTreeMap<WorktreeId, Arc<str>>,
     pub nested: BTreeMap<WorktreeId, NestedChildrenView>,
-    nested_index: discovery::NestedIndex,
     pub pending_nested_imports: usize,
     dismissed_nested: BTreeMap<WorktreeId, BTreeSet<PathBuf>>,
     pub discovered_nested: BTreeMap<WorktreeId, Vec<DiscoveredNestedRepo>>,
@@ -573,6 +591,8 @@ pub struct Workspace {
     auto_fetch_outage: status::OutageGuard,
     auto_fetch_in_flight: BTreeMap<WorktreeId, status::AutoFetchFlight>,
     pub container_discovery: Option<ContainerDiscovery>,
+    container_request: u64,
+    container_read: runtime::LatestRead,
     pub selected: Option<WorktreeId>,
     pub active_linked: Option<ActiveLinkedWorktree>,
     pub panel: Panel,
@@ -691,10 +711,13 @@ impl Workspace {
                 repos: vec![],
                 group_containers: BTreeMap::new(),
                 folder_scan: None,
-                hidden_selected_folder: None,
+                hidden_folders: BTreeMap::new(),
+                pending_directories: BTreeMap::new(),
+                directories: Default::default(),
+                registered_nested: None,
+                directory_revision: 0,
                 repository_notes: BTreeMap::new(),
                 nested: BTreeMap::new(),
-                nested_index: Default::default(),
                 pending_nested_imports: 0,
                 dismissed_nested: BTreeMap::new(),
                 discovered_nested: BTreeMap::new(),
@@ -714,6 +737,8 @@ impl Workspace {
                 auto_fetch_outage: Default::default(),
                 auto_fetch_in_flight: BTreeMap::new(),
                 container_discovery: None,
+                container_request: 0,
+                container_read: Default::default(),
                 selected: None,
                 active_linked: None,
                 panel: Panel::Repositories,
@@ -919,12 +944,7 @@ impl Workspace {
     ) {
         let mut children_by_parent: BTreeMap<WorktreeId, Vec<WorktreeId>> = BTreeMap::new();
         let mut parents_by_child: BTreeMap<WorktreeId, Vec<WorktreeId>> = BTreeMap::new();
-        for (&parent, entry) in self
-            .nested_index
-            .registered
-            .as_ref()
-            .unwrap_or(&self.nested)
-        {
+        for (&parent, entry) in self.registered_nested.as_ref().unwrap_or(&self.nested) {
             let slot = children_by_parent.entry(parent).or_default();
             for &child in &entry.children {
                 slot.push(child);
@@ -1057,16 +1077,16 @@ impl Workspace {
                 continue;
             }
             for &member in &group.members {
-                if let Some(gid) = group.id
-                    && !self.folder_visible(gid, member)
-                {
+                if !self.item_visible(DirectoryScope::Group(group.id), member) {
                     continue;
                 }
                 visible.insert(member);
                 if let Some(nested) = self.nested.get(&member)
                     && nested.expanded
                 {
-                    visible.extend(nested.children.iter().copied());
+                    visible.extend(nested.children.iter().copied().filter(|&child| {
+                        self.item_visible_in(group.id, DirectoryScope::Parent(member), child)
+                    }));
                 }
             }
         }
@@ -1166,13 +1186,54 @@ impl Workspace {
             });
     }
 
-    /// Folder heading a group member is shown under, for groups imported from a container.
+    pub fn directory_view(&self, scope: DirectoryScope) -> Option<&DirectoryView> {
+        self.directories.views.get(&scope)
+    }
+
+    pub fn directory_mode(&self, scope: DirectoryScope) -> bool {
+        self.directory_view(scope).is_some_and(|v| v.enabled)
+    }
+
+    pub fn directory_mode_in(&self, group: Option<GroupId>, scope: DirectoryScope) -> bool {
+        self.directories.mode_in(group, scope)
+    }
+
+    pub fn directory_label(
+        &self,
+        group: Option<GroupId>,
+        scope: DirectoryScope,
+        id: WorktreeId,
+    ) -> Option<&str> {
+        self.directory_view(scope)?
+            .label_for(id, self.directory_mode_in(group, scope))
+    }
+
+    /// Return no selection for a mix of visible formats. A single parent
+    /// with many children has no top-level folders of its own to vote on.
+    pub fn group_directory_selection(&self, group: &GroupView) -> Option<bool> {
+        let scope = DirectoryScope::Group(group.id);
+        let top = self.directory_view(scope);
+        let mut choice = top.filter(|v| !v.nodes.is_empty()).map(|v| v.enabled);
+        for &parent in &group.members {
+            let children = DirectoryScope::Parent(parent);
+            if self
+                .directory_view(children)
+                .is_none_or(|v| v.nodes.is_empty())
+            {
+                continue;
+            }
+            let current = self.directory_mode_in(group.id, children);
+            if choice.is_some_and(|c| c != current) {
+                return None;
+            }
+            choice = Some(current);
+        }
+        Some(choice.unwrap_or_else(|| self.directory_mode(scope)))
+    }
+
     pub fn group_folder(&self, group: Option<GroupId>, member: WorktreeId) -> Option<&str> {
-        self.group_containers
-            .get(&group?)?
-            .folders
-            .get(&member)
-            .map(AsRef::as_ref)
+        let view = self.directory_view(DirectoryScope::Group(group))?;
+        Some(&view.nodes[view.folder(member)?].key)
     }
 
     pub fn repository_note(&self, id: WorktreeId) -> Option<&Arc<str>> {
@@ -1292,6 +1353,9 @@ impl Workspace {
                         Ok(Event::Noop)
                     });
                     for repo_id in to_refresh {
+                        if !self.item_visible(DirectoryScope::Group(id), repo_id) {
+                            continue;
+                        }
                         if self
                             .repo(repo_id)
                             .is_some_and(|r| r.stale || !r.has_status())
@@ -1413,21 +1477,42 @@ impl Workspace {
                     return;
                 }
                 let scan_pool = self.runtime.scan.clone();
+                let serial = self.next_id();
+                self.container_request = serial;
+                let current = self.container_read.start();
+                let events = self.runtime.events_sender();
                 let store = self.runtime.store_handle();
                 self.runtime.status.execute(move || {
                     let mut roots = BTreeSet::new();
                     let mut non_git_dirs = Vec::new();
+                    let mut enclosing = None;
+                    let single = paths.len() == 1;
                     let mut skipped = 0usize;
                     let mut first_error = None;
                     for path in paths {
-                        let candidate = if path.is_file() {
+                        let file = path.is_file();
+                        let candidate = if file {
                             path.parent().map(PathBuf::from).unwrap_or(path)
                         } else {
                             path
                         };
                         match git::discover(&candidate) {
                             Ok(root) => {
-                                roots.insert(root);
+                                // Git walks up to the enclosing repository even when
+                                // the user explicitly dropped a container below it.
+                                if single
+                                    && !file
+                                    && let Ok(dir) = std::fs::canonicalize(&candidate)
+                                    && dir != root
+                                    && dir.starts_with(&root)
+                                    && dir.is_dir()
+                                    && !dir.join(".git").exists()
+                                {
+                                    enclosing = Some(root);
+                                    non_git_dirs.push(dir);
+                                } else {
+                                    roots.insert(root);
+                                }
                             }
                             Err(err) => {
                                 if candidate.is_dir() {
@@ -1442,28 +1527,27 @@ impl Workspace {
                     }
                     if roots.is_empty() {
                         if let Some(container) = non_git_dirs.into_iter().next() {
-                            let container_scan = container.clone();
+                            let _ = events.try_send(Update(Event::ContainerScanning(serial)));
                             scan_pool.run(move || {
-                                let outcome = crate::nested::scan_nested_repos(
-                                    &container_scan,
-                                    DEFAULT_MAX_DEPTH,
-                                    DEFAULT_MAX_DIRS,
-                                );
-                                Event::ContainerScan {
-                                    container: container_scan,
-                                    group,
-                                    outcome,
+                                if !current() {
+                                    return Event::Noop;
                                 }
-                            });
-                            store.run(move |db| {
-                                Ok(Event::Board {
-                                    board: db.board().map_err(|e| e.to_string())?,
-                                    reload: false,
-                                    notice: Some(
-                                        tr!(WORKSPACE_SCANNING_FOLDER_GIT_REPOSITORIES_ACTION)
-                                            .to_owned(),
-                                    ),
-                                })
+                                let result = crate::nested::scan_for_import(
+                                    &container,
+                                    crate::nested::ScanMode::Quick,
+                                    &BTreeSet::new(),
+                                    |_| current(),
+                                );
+                                if !current() {
+                                    return Event::Noop;
+                                }
+                                Event::ContainerScan {
+                                    serial,
+                                    container,
+                                    enclosing,
+                                    group,
+                                    outcome: result,
+                                }
                             });
                             return;
                         }
@@ -1666,6 +1750,9 @@ impl Workspace {
                         Ok(Event::Noop)
                     });
                     for child in children_to_refresh {
+                        if !self.item_visible(DirectoryScope::Parent(parent), child) {
+                            continue;
+                        }
                         if self.repo(child).is_some_and(|r| r.stale || !r.has_status()) {
                             self.start_status_if_changed(child);
                         }
@@ -1712,7 +1799,7 @@ impl Workspace {
             }
             Action::DetachNested { parent, child } => {
                 let parent = self
-                    .nested_index
+                    .directories
                     .source
                     .get(&(parent, child))
                     .copied()
@@ -1805,56 +1892,18 @@ impl Workspace {
             Action::ApplyFolderChanges { review, paths } => {
                 self.apply_folder_changes(review, paths)
             }
-            Action::ToggleGroupFolder(group, folder) => {
-                let Some(container) = self.group_containers.get(&group) else {
-                    return;
-                };
-                let current = self
-                    .selected
-                    .filter(|id| self.group_folder(Some(group), *id) == Some(folder.as_str()));
-                let expanded = container.collapsed.contains(&folder)
-                    && current.is_none_or(|id| self.hidden_selected_folder == Some((group, id)));
-                let Some(container) = self.group_containers.get_mut(&group) else {
-                    return;
-                };
-                if expanded {
-                    container.collapsed.remove(&folder);
-                    self.hidden_selected_folder = None;
-                } else {
-                    container.collapsed.insert(folder.clone());
-                    self.hidden_selected_folder = current.map(|id| (group, id));
-                }
-                let refresh: Vec<_> = if expanded {
-                    container
-                        .folders
-                        .iter()
-                        .filter_map(|(&id, f)| (f.as_ref() == folder).then_some(id))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                if self.auto_fetch.scope == crate::i18n::AutoFetchScope::ActiveAndVisibleTopLevel {
-                    self.rebuild_auto_fetch_scope();
-                }
-                for id in refresh {
-                    if self.repo(id).is_some_and(|r| r.stale || !r.has_status()) {
-                        self.start_status_if_changed(id);
-                    }
-                    if self
-                        .repo(id)
-                        .is_some_and(|r| r.dirty_stale || r.local_changes.is_none())
-                    {
-                        self.start_dirty_check(id);
-                    }
-                }
-                self.bump_board_version();
-                self.runtime.store(move |db| {
-                    db.set_group_folder_expanded(group, &folder, expanded)
-                        .map_err(|e| e.to_string())?;
-                    Ok(Event::Noop)
-                });
+            Action::SetDirectoryMode(scope, enabled) => self.set_directory_mode(scope, enabled),
+            Action::SetMemberDirectoryMode {
+                group,
+                parent,
+                enabled,
+            } => self.set_member_directory_mode(group, parent, enabled),
+            Action::SetDirectoryExpanded(scope, folder, expand) => {
+                self.set_directory_expanded(scope, folder, expand)
             }
             Action::ClearContainerDiscovery => {
+                self.container_read.cancel();
+                self.container_request = 0;
                 self.container_discovery = None;
             }
             Action::ScanUnscannedDirty => {
@@ -1910,7 +1959,7 @@ impl Workspace {
             return self.board_version != version;
         }
         let visible = match &update.0 {
-            Event::Neighbors(..) | Event::Noop => false,
+            Event::Neighbors(..) | Event::Noop | Event::DirectorySaved { error: None, .. } => false,
             Event::ProjectIgnores(tag, _) => *tag == self.project_status_request,
             Event::Changes(t, _) => *t == self.changes_request,
             Event::CommitRefs(t, _) => *t == self.commit_refs_request,
@@ -2087,12 +2136,39 @@ impl Workspace {
                 outcome,
                 manual,
             } => self.apply_nested_scan(target, outcome, manual),
+            Event::DirectorySaved {
+                edit: key,
+                serial,
+                error,
+            } => {
+                if self
+                    .pending_directories
+                    .get(&key)
+                    .is_some_and(|(n, _)| *n == serial)
+                {
+                    self.pending_directories.remove(&key);
+                    if let Some(error) = error {
+                        self.message = Some(error);
+                    }
+                }
+            }
+            Event::ContainerScanning(serial) if self.container_request == serial => {
+                self.message = Some(tr!(WORKSPACE_SCANNING_FOLDER_GIT_REPOSITORIES_ACTION).into());
+            }
             Event::FolderScanned { serial, result } => self.finish_folder_scan(serial, result),
             Event::ContainerScan {
+                serial,
+                enclosing,
                 container,
                 group,
                 outcome,
-            } => self.apply_container_scan(container, group, outcome),
+            } if self.container_request == serial => {
+                self.container_read.cancel();
+                match outcome {
+                    Ok(outcome) => self.apply_container_scan(container, group, enclosing, outcome),
+                    Err(err) => self.message = Some(err),
+                }
+            }
             _ => {} // The selected worktree, commit, file or directory changed in the meantime.
         }
     }
@@ -2157,27 +2233,24 @@ impl Workspace {
                 }
             })
             .collect();
-        let mut nested_children = BTreeSet::new();
-        self.nested = board
+        let nested_children: BTreeSet<_> = board
             .nested
-            .into_iter()
-            .map(|(parent, entry)| {
-                nested_children.extend(entry.children.iter().copied());
-                (
-                    parent,
-                    NestedChildrenView {
-                        expanded: entry.expanded,
-                        children: entry.children,
-                    },
-                )
-            })
+            .values()
+            .flat_map(|e| e.children.iter().copied())
             .collect();
-        self.nested_index = discovery::NestedIndex::build(
-            &mut self.nested,
-            &nested_children,
-            &assigned,
-            &self.repos,
-        );
+        self.directories = board.directories;
+        // An earlier catalog load may arrive between a click and the store's
+        // acknowledgement. Never flash back to the previous view in that gap.
+        for (edit, (_, enabled)) in &self.pending_directories {
+            self.directories.apply(edit, *enabled);
+        }
+        if let Some(projected) = self.directories.projected.take() {
+            self.registered_nested = Some(board.nested);
+            self.nested = projected;
+        } else {
+            self.registered_nested = None;
+            self.nested = board.nested;
+        }
         self.dismissed_nested = board
             .dismissed_nested
             .into_iter()
@@ -2411,15 +2484,62 @@ impl Workspace {
         &mut self,
         container: PathBuf,
         group: Option<GroupId>,
-        outcome: NestedScanOutcome,
+        enclosing: Option<PathBuf>,
+        mut outcome: NestedScanOutcome,
     ) {
         if outcome.repos.is_empty() {
-            self.message = Some(tr!(WORKSPACE_NO_GIT_REPOSITORIES_FOUND_DROPPED_FOLDER).to_owned());
+            if outcome.truncated {
+                self.message = Some(tr!(NESTED_LIMIT).into());
+            } else if outcome.incomplete {
+                self.message = Some(tr!(NESTED_UNREADABLE).into());
+            } else if let Some(root) = enclosing {
+                self.add_repository(root, group, String::new());
+            } else {
+                self.message =
+                    Some(tr!(WORKSPACE_NO_GIT_REPOSITORIES_FOUND_DROPPED_FOLDER).to_owned());
+            }
             return;
+        }
+        let enclosing = enclosing
+            .filter(|_| group.is_none())
+            .and_then(|root| {
+                self.repos
+                    .iter()
+                    .find(|r| r.target.root == root)
+                    .map(|r| r.target.clone())
+            })
+            .filter(|t| self.scan_owner(t.id, None) == t.id);
+        if let Some(parent) = &enclosing
+            && let Some(entry) = self.nested.get(&parent.id)
+        {
+            let known: BTreeSet<_> = entry
+                .children
+                .iter()
+                .filter_map(|&id| self.repo(id).map(|r| r.target.root.as_path()))
+                .collect();
+            outcome.repos.retain(|r| !known.contains(r.root.as_path()));
+            if outcome.repos.is_empty() {
+                if !entry.expanded {
+                    self.dispatch(Action::ToggleNested(parent.id));
+                }
+                self.set_directory_mode(DirectoryScope::Parent(parent.id), true);
+                self.message = Some(
+                    if outcome.truncated {
+                        tr!(NESTED_LIMIT)
+                    } else if outcome.incomplete {
+                        tr!(NESTED_UNREADABLE)
+                    } else {
+                        tr!(NESTED_NO_NEW)
+                    }
+                    .into(),
+                );
+                return;
+            }
         }
         self.message = None;
         let folder_name = container_name(&container);
         self.container_discovery = Some(ContainerDiscovery {
+            enclosing,
             container,
             folder_name,
             refresh: None,

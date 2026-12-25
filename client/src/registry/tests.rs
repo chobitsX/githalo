@@ -23,6 +23,7 @@ fn reopening_preserves_cross_group_memberships_and_expansion() {
     assert_eq!(
         registry.board().unwrap(),
         RegistryBoard {
+            directories: Default::default(),
             containers: BTreeMap::new(),
             worktrees: Vec::new(),
             groups: Vec::new(),
@@ -478,6 +479,7 @@ fn version_one_migration_preserves_registrations_and_fetch_times() {
             .unwrap()
     );
     let expected_board = RegistryBoard {
+        directories: Default::default(),
         containers: BTreeMap::new(),
         worktrees: vec![target.clone()],
         groups: vec![RegistryGroup {

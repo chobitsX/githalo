@@ -1583,9 +1583,11 @@ fn container_import_by_folder_keeps_one_group_with_folder_headings() {
         id: group,
         name: "Tasks".into(),
     });
-    harness
-        .workspace
-        .dispatch(Action::ToggleGroupFolder(group, "task-a".into()));
+    harness.workspace.dispatch(Action::SetDirectoryExpanded(
+        githalo::workspace::DirectoryScope::Group(Some(group)),
+        "task-a".into(),
+        false,
+    ));
     link("task-c/web");
     import(&mut harness, 5);
     assert_eq!(harness.workspace.groups[0].name, "Tasks");
@@ -1669,7 +1671,11 @@ fn container_import_by_folder_keeps_one_group_with_folder_headings() {
     drop(harness);
 
     let harness = Harness::open(&database);
-    let collapsed = &harness.workspace.group_containers[&group].collapsed;
+    let collapsed = &harness
+        .workspace
+        .directory_view(githalo::workspace::DirectoryScope::Group(Some(group)))
+        .unwrap()
+        .collapsed;
     assert_eq!(collapsed.iter().collect::<Vec<_>>(), ["task-a"]);
 }
 
@@ -5070,4 +5076,259 @@ mod working_edit {
             b"original\r\n"
         );
     }
+}
+
+#[test]
+fn directory_views_switch_without_reloading_and_persist_independently() {
+    use githalo::workspace::DirectoryScope;
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("views.db");
+    let owner = init_plain_repo(tmp.path(), "workspace");
+    let web1 = init_plain_repo(&owner, "source/common/web");
+    let web2 = init_plain_repo(&owner, "source/mobile/web");
+    let other = init_plain_repo(&owner, "source/common/api");
+    let mut reg = Registry::open(&db).unwrap();
+    let group = reg.create_group("develop").unwrap();
+    let parent = reg.register(&owner, None).unwrap();
+    let ids = reg
+        .attach_nested_repos(parent, &[web1, web2, other])
+        .unwrap();
+    for &i in &ids {
+        reg.add_member(i, group).unwrap();
+    }
+    let before = reg.board().unwrap();
+    let mut h = Harness::open(&db);
+    let g = DirectoryScope::Group(Some(group));
+    let p = DirectoryScope::Parent(parent);
+    assert!(!h.workspace.directory_mode(p) && !h.workspace.directory_mode(g));
+    let version = h.workspace.catalog_version;
+    let selected = h.workspace.selected;
+    for enabled in [true, false, true] {
+        h.workspace.dispatch(Action::SetDirectoryMode(p, enabled));
+        assert_eq!(h.workspace.directory_mode(p), enabled);
+        assert_eq!(h.workspace.catalog_version, version);
+        assert_eq!(h.workspace.selected, selected);
+    }
+    h.workspace
+        .dispatch(Action::SetDirectoryExpanded(p, "common".into(), false));
+    h.workspace.dispatch(Action::SetDirectoryMode(g, true));
+    h.workspace
+        .dispatch(Action::SetDirectoryExpanded(g, "mobile".into(), false));
+    h.workspace.dispatch(Action::SetDirectoryMode(g, false));
+    assert!(h.workspace.directory_view(g).unwrap().path_visible(ids[1]));
+    assert!(!h.workspace.directory_view(p).unwrap().path_visible(ids[0]));
+    h.workspace.dispatch(Action::Reload);
+    h.wait("persist visible modes", |ws| ws.catalog_version > version);
+    drop(h);
+    let h = Harness::open(&db);
+    assert!(h.workspace.directory_mode(p));
+    assert!(!h.workspace.directory_mode(g));
+    assert!(
+        h.workspace
+            .directory_view(g)
+            .unwrap()
+            .collapsed
+            .contains("mobile")
+    );
+    assert!(
+        h.workspace
+            .directory_view(p)
+            .unwrap()
+            .collapsed
+            .contains("common")
+    );
+    assert_eq!(h.workspace.nested_label(parent, ids[0]), None);
+    let after = reg.board().unwrap();
+    assert_eq!(after.worktrees, before.worktrees);
+    assert_eq!(after.nested, before.nested);
+    assert_eq!(after.groups, before.groups);
+    assert!(after.containers.is_empty());
+}
+
+#[test]
+fn directory_drop_inside_registered_parent_preserves_parent_and_only_adds_choices() {
+    use githalo::workspace::DirectoryScope;
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("inner.db");
+    let owner = init_plain_repo(tmp.path(), "workspace");
+    let api = init_plain_repo(&owner, "sources/services/api");
+    let web = init_plain_repo(&owner, "sources/client/web");
+    let ignored = init_plain_repo(&owner, "sources/other/unselected");
+    let mut reg = Registry::open(&db).unwrap();
+    let parent = reg.register(&owner, None).unwrap();
+    let first = reg
+        .attach_nested_repos(parent, std::slice::from_ref(&api))
+        .unwrap()[0];
+    let mut h = Harness::open(&db);
+    let drop_dir = || Action::AddRepos {
+        paths: vec![owner.join("sources")],
+        group: None,
+    };
+    h.workspace.dispatch(drop_dir());
+    h.wait("find a folder inside a registered checkout", |ws| {
+        ws.container_discovery.is_some()
+    });
+    let d = h.workspace.container_discovery.take().unwrap();
+    assert_eq!(d.repos.len(), 2);
+    assert!(d.repos.iter().any(|r| r.root == web));
+    assert!(d.repos.iter().any(|r| r.root == ignored));
+    let target = d.enclosing.unwrap();
+    assert_eq!(target.id, parent);
+    h.workspace.adopt_scanned(
+        target.clone(),
+        target,
+        vec![web.clone()],
+        NestedAdoptMode::ByDirectory,
+    );
+    h.wait("attach only checked roots", |ws| {
+        ws.pending_nested_imports == 0
+    });
+    assert!(h.workspace.directory_mode(DirectoryScope::Parent(parent)));
+    assert!(h.workspace.nested[&parent].children.contains(&first));
+    let after = reg.board().unwrap();
+    assert_eq!(after.worktrees.len(), 3);
+    assert!(after.groups.is_empty());
+    assert!(!after.worktrees.iter().any(|r| r.root == ignored));
+    assert_eq!(after.nested[&parent].children.len(), 2);
+}
+
+#[test]
+fn group_view_inherits_across_parents_and_isolates_shared_members_after_restart() {
+    use githalo::workspace::DirectoryScope;
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("group-views.sqlite");
+    let mut registry = Registry::open(&db).unwrap();
+    let group = registry.create_group("site").unwrap();
+    let other = registry.create_group("another").unwrap();
+    let root = init_plain_repo(temp.path(), "shared");
+    let parent = registry.register(&root, Some(group)).unwrap();
+    registry.add_member(parent, other).unwrap();
+    let ids = registry
+        .attach_nested_repos(
+            parent,
+            &[
+                init_plain_repo(&root, "client/web"),
+                init_plain_repo(&root, "admin/web"),
+            ],
+        )
+        .unwrap();
+    let g = DirectoryScope::Group(Some(group));
+    let p = DirectoryScope::Parent(parent);
+    let mut h = Harness::open(&db);
+    let group_view = |ws: &Workspace| {
+        ws.group_directory_selection(ws.groups.iter().find(|g| g.id == Some(group)).unwrap())
+    };
+    let sync = |h: &mut Harness| {
+        let v = h.workspace.catalog_version;
+        h.workspace.dispatch(Action::Reload);
+        h.wait("flush the directory settings", |ws| ws.catalog_version > v);
+    };
+    // This is an ordinary group with only one direct member. Use the legacy
+    // parent preference until the group gets an explicit choice.
+    h.workspace.dispatch(Action::SetDirectoryMode(p, true));
+    assert_eq!(group_view(&h.workspace), Some(true));
+    let version = h.workspace.catalog_version;
+    h.workspace.dispatch(Action::SetDirectoryMode(g, false));
+    assert_eq!(h.workspace.catalog_version, version);
+    assert!(!h.workspace.directory_mode_in(Some(group), p));
+    assert!(h.workspace.directory_mode_in(Some(other), p));
+    assert_eq!(
+        h.workspace.directory_label(Some(group), p, ids[0]),
+        Some("client/web")
+    );
+    assert_eq!(h.workspace.directory_label(Some(other), p, ids[0]), None);
+    sync(&mut h);
+    drop(h);
+    let second = init_plain_repo(temp.path(), "second");
+    let second_id = registry.register(&second, Some(group)).unwrap();
+    registry
+        .attach_nested_repos(
+            second_id,
+            &[
+                init_plain_repo(&second, "services/a"),
+                init_plain_repo(&second, "libraries/b"),
+            ],
+        )
+        .unwrap();
+    let second_scope = DirectoryScope::Parent(second_id);
+    let mut h = Harness::open(&db);
+    assert_eq!(group_view(&h.workspace), Some(false));
+    assert!(!h.workspace.directory_mode_in(Some(group), second_scope));
+    assert!(h.workspace.directory_mode_in(Some(other), p));
+
+    let one = |enabled| Action::SetMemberDirectoryMode {
+        group: Some(group),
+        parent,
+        enabled,
+    };
+    h.workspace.dispatch(one(true));
+    assert_eq!(group_view(&h.workspace), None);
+    h.workspace.dispatch(one(false));
+    assert!(h.workspace.directory_mode_in(Some(other), p));
+    h.workspace.dispatch(one(true));
+    sync(&mut h);
+    drop(h);
+    let mut h = Harness::open(&db);
+    assert_eq!(group_view(&h.workspace), None);
+    assert!(h.workspace.directory_mode_in(Some(group), p));
+    assert!(!h.workspace.directory_mode_in(Some(group), second_scope));
+    // Reapplying the same group default must also clear individual exceptions.
+    h.workspace.dispatch(Action::SetDirectoryMode(g, false));
+    assert_eq!(group_view(&h.workspace), Some(false));
+    h.workspace.dispatch(one(true));
+    h.workspace.dispatch(Action::SetDirectoryMode(g, false));
+    h.workspace.dispatch(Action::SetDirectoryMode(g, true));
+    h.workspace
+        .dispatch(Action::SetDirectoryExpanded(p, "admin".into(), false));
+    h.workspace.dispatch(Action::RenameGroup {
+        id: group,
+        name: "site renamed".into(),
+    });
+    h.wait("rename after choosing group layout", |ws| {
+        ws.groups.iter().any(|g| g.name == "site renamed")
+    });
+    drop(h);
+    let h = Harness::open(&db);
+    assert_eq!(group_view(&h.workspace), Some(true));
+    assert!(h.workspace.directory_mode_in(Some(group), second_scope));
+    assert!(
+        h.workspace
+            .directory_view(p)
+            .unwrap()
+            .collapsed
+            .contains("admin")
+    );
+    assert_eq!(registry.board().unwrap().nested[&parent].children, ids);
+}
+
+#[test]
+fn empty_group_remembers_future_layout_even_before_any_subfolders_exist() {
+    use githalo::workspace::DirectoryScope;
+    let temp = tempdir().unwrap();
+    let db = temp.path().join("empty-group.db");
+    let mut h = Harness::open(&db);
+    let group = h.create_group("later");
+    let scope = DirectoryScope::Group(Some(group));
+    h.workspace.dispatch(Action::SetDirectoryMode(scope, true));
+    let v = h.workspace.catalog_version;
+    h.workspace.dispatch(Action::Reload);
+    h.wait("save an empty group view", |ws| ws.catalog_version > v);
+    drop(h);
+    let mut registry = Registry::open(&db).unwrap();
+    let r = init_plain_repo(temp.path(), "project");
+    let parent = registry.register(&r, Some(group)).unwrap();
+    registry
+        .attach_nested_repos(
+            parent,
+            &[
+                init_plain_repo(&r, "app/main"),
+                init_plain_repo(&r, "tools/cli"),
+            ],
+        )
+        .unwrap();
+    let h = Harness::open(&db);
+    assert!(
+        h.workspace
+            .directory_mode_in(Some(group), DirectoryScope::Parent(parent))
+    );
 }

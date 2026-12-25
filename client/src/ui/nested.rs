@@ -23,6 +23,7 @@ enum NestedDialogSource {
     Parent(Box<ScanPanel>),
     Container {
         container_root: PathBuf,
+        enclosing: Option<githalo::worktree::WorktreeTarget>,
         folder_name: String,
         target_group: Option<GroupId>,
         target_group_label: String,
@@ -156,14 +157,21 @@ impl DesktopView {
         };
         let default_placement = if discovery.group.is_some() {
             NestedPlacementChoice::Primary
-        } else if discovery.repos.iter().all(|r| r.top_folder().is_some()) {
+        } else if discovery.enclosing.is_some()
+            || self
+                .workspace
+                .group_containers
+                .values()
+                .any(|c| c.root == discovery.container)
+        {
             NestedPlacementChoice::ByFolder
         } else {
             NestedPlacementChoice::NewGroup
         };
         // Dropped non-repository folders keep their existing bulk import default.
-        let by_folder =
-            discovery.refresh.is_none() && discovery.repos.iter().any(|r| r.top_folder().is_some());
+        let by_folder = discovery.enclosing.is_some()
+            || (discovery.refresh.is_none()
+                && discovery.repos.iter().any(|r| r.top_folder().is_some()));
         let choices = if discovery.refresh.is_some() {
             RepoChoices::unchecked(discovery.repos)
         } else {
@@ -183,6 +191,7 @@ impl DesktopView {
         self.overlay = Some(Overlay::Dialog(Dialog::AdoptNested(AdoptNestedDialog {
             source: NestedDialogSource::Container {
                 container_root: discovery.container,
+                enclosing: discovery.enclosing,
                 folder_name: discovery.folder_name,
                 target_group: discovery.group,
                 target_group_label,
@@ -244,6 +253,12 @@ impl DesktopView {
                 ..
             }
         );
+        let enclosing = match &form.source {
+            NestedDialogSource::Container {
+                enclosing: Some(t), ..
+            } => Some(t),
+            _ => None,
+        };
         let choice_card = |id: &'static str,
                            active: bool,
                            title: String,
@@ -370,9 +385,18 @@ impl DesktopView {
                         .text_size(px(12.))
                         .text_color(rgb(theme().muted))
                         .child(if form.placement == NestedPlacementChoice::ByFolder {
-                            tr!(FOLDER_ONE_LEVEL)
+                            if let Some(parent) = enclosing {
+                                let name = parent
+                                    .root
+                                    .file_name()
+                                    .unwrap_or_default()
+                                    .to_string_lossy();
+                                tr_format!(FolderAddUnderOwner, name)
+                            } else {
+                                tr!(FOLDER_ONE_LEVEL).to_owned()
+                            }
                         } else {
-                            tr!(UI_NESTED_LIST_ONLY)
+                            tr!(UI_NESTED_LIST_ONLY).to_owned()
                         }),
                 )
                 .child(
@@ -388,8 +412,18 @@ impl DesktopView {
                             row.child(choice_card(
                                 "nested-mode-by-folder",
                                 form.placement == NestedPlacementChoice::ByFolder,
-                                tr!(UI_NESTED_GROUP_BY_SUBFOLDER).into(),
-                                tr!(FOLDER_ONE_LEVEL).into(),
+                                if enclosing.is_some() {
+                                    tr!(SIDEBAR_CHILDREN_BY_DIRECTORY)
+                                } else {
+                                    tr!(UI_NESTED_GROUP_BY_SUBFOLDER)
+                                }
+                                .into(),
+                                if enclosing.is_some() {
+                                    tr!(SIDEBAR_CHILDREN_BY_DIRECTORY)
+                                } else {
+                                    tr!(FOLDER_ONE_LEVEL)
+                                }
+                                .into(),
                                 NestedPlacementChoice::ByFolder,
                             ))
                         })
@@ -995,6 +1029,20 @@ impl DesktopView {
                 let review = review.clone();
                 self.close_overlay(window, cx);
                 self.dispatch(Action::ApplyFolderChanges { review, paths }, cx);
+            }
+            NestedDialogSource::Container {
+                enclosing: Some(parent),
+                ..
+            } if placement == NestedPlacementChoice::ByFolder => {
+                let parent = parent.clone();
+                self.close_overlay(window, cx);
+                self.workspace.adopt_scanned(
+                    parent.clone(),
+                    parent,
+                    paths,
+                    NestedAdoptMode::ByDirectory,
+                );
+                cx.notify();
             }
             NestedDialogSource::Container { container_root, .. }
                 if placement == NestedPlacementChoice::ByFolder =>

@@ -15,7 +15,7 @@ use githalo::merge_ops::MergeStatus;
 use githalo::rebase_ops::RebaseStatus;
 use githalo::repo_admin::LinkedWorktreeInfo;
 use githalo::workspace::{
-    Action, CherryPickAction, DailyAction, GroupId, RepoOpAction, WorktreeId,
+    Action, CherryPickAction, DailyAction, DirectoryScope, GroupId, RepoOpAction, WorktreeId,
 };
 use githalo::worktree::WorktreeTarget;
 use gpui::{
@@ -287,6 +287,7 @@ pub(super) fn record_menu_height(height: f32) {
 
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
+        MenuKind::Group(_) | MenuKind::Repository { .. } => 258.,
         MenuKind::HistoryScope => 222.,
         MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(target) => branch_tree_menu_width_px(target),
@@ -1760,6 +1761,146 @@ impl DesktopView {
         ]
     }
 
+    fn directory_mode_item(
+        &self,
+        group: Option<GroupId>,
+        parent: Option<WorktreeId>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chosen = match parent {
+            Some(id) => Some(
+                self.workspace
+                    .directory_mode_in(group, DirectoryScope::Parent(id)),
+            ),
+            None => self
+                .sidebar_board_cache
+                .group_modes
+                .get(&group)
+                .copied()
+                .unwrap_or_else(|| {
+                    Some(self.workspace.directory_mode(DirectoryScope::Group(group)))
+                }),
+        };
+        let title = if parent.is_some() {
+            tr!(SIDEBAR_MEMBER_VIEW)
+        } else if chosen.is_none() {
+            tr!(SIDEBAR_MIXED_VIEW)
+        } else {
+            tr!(SIDEBAR_GROUP_VIEW)
+        };
+        let t = theme();
+        // The underline belongs to the text only. The whole icon + label
+        // remains a stable target in both languages, independent of selection.
+        let scale = self.ui_scale as f32 / 100.;
+        let button = |enabled: bool| {
+            let active = chosen == Some(enabled);
+            let ink = if active { t.brand_text } else { t.muted };
+            let (glyph, label) = if enabled {
+                (Icon::FolderHierarchy, tr!(SIDEBAR_VIEW_FOLDERS))
+            } else {
+                (Icon::FlatList, tr!(SIDEBAR_VIEW_FLAT))
+            };
+            let full = match (parent, enabled) {
+                (Some(_), true) => tr!(SIDEBAR_CHILDREN_BY_DIRECTORY),
+                (Some(_), false) => tr!(SIDEBAR_CHILDREN_FLAT),
+                (None, true) => tr!(SIDEBAR_GROUP_BY_DIRECTORY),
+                (None, false) => tr!(SIDEBAR_GROUP_FLAT),
+            };
+            let run = Rc::new(
+                move |view: &mut DesktopView,
+                      _: &ClickEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Self>| {
+                    view.close_overlay(window, cx);
+                    if let Some(parent) = parent {
+                        view.dispatch(
+                            Action::SetMemberDirectoryMode {
+                                group,
+                                parent,
+                                enabled,
+                            },
+                            cx,
+                        );
+                    } else {
+                        view.dispatch(
+                            Action::SetDirectoryMode(DirectoryScope::Group(group), enabled),
+                            cx,
+                        );
+                    }
+                },
+            );
+            div()
+                .id(("directory-mode", usize::from(enabled)))
+                .role(Role::MenuItemRadio)
+                .aria_label(full)
+                .aria_toggled(if active {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
+                .tooltip(tooltip(full.to_owned()))
+                .tab_index(0)
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .w(rems(if enabled { 4.75 } else { 3.5 }))
+                .h(rems(1.625))
+                .gap(rems(0.25))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .text_size(rems(0.78125))
+                .line_height(rems(1.0625))
+                .text_color(rgb(ink))
+                .hover(|s| s.bg(rgb(t.hover)))
+                .focus_visible(|s| s.border_color(rgb(t.brand)))
+                .child(icon_sized(glyph, ink, 15. * scale))
+                .child(
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .child(label)
+                        .when(active, |text| {
+                            text.font_weight(FontWeight::SEMIBOLD).child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .right_0()
+                                    .bottom(rems(-0.1875))
+                                    .h(rems(0.125))
+                                    .rounded(px(1.))
+                                    .bg(rgb(t.brand_text)),
+                            )
+                        }),
+                )
+                .on_click(cx.listener(move |v, e, w, cx| {
+                    cx.stop_propagation();
+                    v.run_menu_action(e, w, cx, run.clone());
+                }))
+        };
+        record_menu_height(29.);
+        div()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .h(rems(1.8125))
+            .pl(px(8.))
+            .pr(px(4.))
+            .child(elide(title).flex_1().text_color(rgb(t.text)))
+            .child(button(false))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w(px(1.))
+                    .h(rems(0.94))
+                    .bg(rgb(t.border_strong)),
+            )
+            .child(button(true))
+            .into_any_element()
+    }
+
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match kind {
             MenuKind::RepoTab(id) => self.repo_tab_menu(*id, cx),
@@ -1846,7 +1987,11 @@ impl DesktopView {
                     .groups
                     .iter()
                     .any(|row| row.id == group && !row.members.is_empty());
-                let mut items = vec![add_worktree(group, cx)];
+                let mut items = vec![
+                    self.directory_mode_item(group, None, cx),
+                    menu_rule(),
+                    add_worktree(group, cx),
+                ];
                 if let Some(id) =
                     group.filter(|id| self.workspace.group_containers.contains_key(id))
                 {
@@ -1899,6 +2044,7 @@ impl DesktopView {
                     self.append_group_status_menu(group, &mut items, cx);
                 }
                 if let Some(id) = group {
+                    items.push(menu_rule());
                     items.push(menu_item(
                         "rename-group",
                         tr!(DIALOG_RENAME_GROUP_ACTION),
@@ -1999,18 +2145,6 @@ impl DesktopView {
                         },
                     ));
                 }
-                if has_nested && self.workspace.repo_batch().is_none() {
-                    items.push(menu_item(
-                        "batch-select-children",
-                        tr!(BATCH_CHILDREN),
-                        None,
-                        cx,
-                        move |v, _, w, cx| {
-                            v.close_overlay(w, cx);
-                            v.pick_child_repos(id, cx);
-                        },
-                    ));
-                }
                 if has_nested && self.workspace.can_extend_batch_fetch() {
                     items.push(menu_item(
                         "refresh-with-nested",
@@ -2023,6 +2157,40 @@ impl DesktopView {
                         },
                     ));
                 }
+                items.push(menu_rule());
+                if has_nested
+                    && self
+                        .workspace
+                        .directory_view(DirectoryScope::Parent(id))
+                        .is_some_and(|v| !v.nodes.is_empty())
+                {
+                    items.push(self.directory_mode_item(group, Some(id), cx));
+                }
+                if has_nested && self.workspace.repo_batch().is_none() {
+                    items.push(menu_item(
+                        "batch-select-children",
+                        tr!(BATCH_CHILDREN),
+                        None,
+                        cx,
+                        move |v, _, w, cx| {
+                            v.close_overlay(w, cx);
+                            v.pick_child_repos(id, cx);
+                        },
+                    ));
+                }
+                items.extend([
+                    menu_item(
+                        "scan-nested",
+                        tr!(DIALOG_SCAN_NESTED_REPOSITORIES_ACTION),
+                        None,
+                        cx,
+                        move |view, _, window, cx| {
+                            view.close_overlay(window, cx);
+                            view.open_nested_scan(id, nested_parent, window, cx);
+                        },
+                    ),
+                    menu_rule(),
+                ]);
                 items.extend([menu_item(
                     "pin-repo-top",
                     tr!(DIALOG_MOVE_TOP_PIN),
@@ -2059,16 +2227,6 @@ impl DesktopView {
                 }
                 items.extend([
                     menu_item(
-                        "scan-nested",
-                        tr!(DIALOG_SCAN_NESTED_REPOSITORIES_ACTION),
-                        None,
-                        cx,
-                        move |view, _, window, cx| {
-                            view.close_overlay(window, cx);
-                            view.open_nested_scan(id, nested_parent, window, cx);
-                        },
-                    ),
-                    menu_item(
                         "repository-note",
                         if self.workspace.repository_note(id).is_some() {
                             tr!(REPOSITORY_NOTE_EDIT_ACTION)
@@ -2098,6 +2256,7 @@ impl DesktopView {
                             view.select_path(PathOperation::Repair(id), window, cx);
                         },
                     ),
+                    menu_rule(),
                     {
                         let repo_name = repo.name.clone();
                         let repo_root = repo.target.root.clone();
@@ -2151,6 +2310,10 @@ impl DesktopView {
                         )
                     },
                 ]);
+                let has_groups = self.workspace.groups.iter().any(|group| group.id.is_some());
+                if nested_parent.is_some() || has_groups {
+                    items.push(menu_rule());
+                }
                 if let Some(parent_id) = nested_parent {
                     items.push(menu_item(
                         "detach-nested",
@@ -2169,25 +2332,22 @@ impl DesktopView {
                         },
                     ));
                 }
-                if self.workspace.groups.iter().any(|group| group.id.is_some()) {
-                    items.extend([
-                        menu_rule(),
-                        menu_item(
-                            "membership",
-                            tr!(DIALOG_MANAGE_GROUPS_ACTION),
-                            None,
-                            cx,
-                            move |view, _, _, cx| {
-                                view.replace_menu(
-                                    MenuKind::Membership {
-                                        id,
-                                        move_from: None,
-                                    },
-                                    cx,
-                                );
-                            },
-                        ),
-                    ]);
+                if has_groups {
+                    items.extend([menu_item(
+                        "membership",
+                        tr!(DIALOG_MANAGE_GROUPS_ACTION),
+                        None,
+                        cx,
+                        move |view, _, _, cx| {
+                            view.replace_menu(
+                                MenuKind::Membership {
+                                    id,
+                                    move_from: None,
+                                },
+                                cx,
+                            );
+                        },
+                    )]);
                 }
                 if let Some(from) = group {
                     if self

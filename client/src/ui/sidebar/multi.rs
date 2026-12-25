@@ -292,8 +292,9 @@ impl DesktopView {
         let key = scoped_repo_element_key(group, id, parent.is_some());
         let checked = self.batch_ui.picks.get(&id) == Some(&repo.target);
         let branch = repo.branch.clone();
-        let label = parent
-            .and_then(|p| self.workspace.nested_label(p, id))
+        let label = self
+            .workspace
+            .directory_label(group, directories::scope_for(group, parent), id)
             .unwrap_or(&repo.name)
             .to_owned();
         let tip = repo.target.root.display().to_string();

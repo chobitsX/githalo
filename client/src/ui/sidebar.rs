@@ -1,4 +1,7 @@
+mod directories;
 mod group_status;
+use directories::Item;
+use githalo::workspace::DirectoryScope;
 mod multi;
 mod order;
 mod panel_highlight;
@@ -141,14 +144,7 @@ enum SidebarRow {
         expanded: bool,
         has_members: bool,
     },
-    /// First-level folder heading inside a group imported from a container directory.
-    FolderHeader {
-        group: GroupId,
-        name: String,
-        count: usize,
-        filtering: bool,
-        expanded: bool,
-    },
+    FolderHeader(directories::FolderRow),
     Repo {
         detail: Option<Detail>,
         id: WorktreeId,
@@ -189,6 +185,7 @@ enum SidebarRow {
 struct SidebarCacheKey {
     inspection: Option<Inspection>,
     board_version: u64,
+    directory_revision: u64,
     selected: Option<WorktreeId>,
     preferred_group: Option<Option<GroupId>>,
     query: String,
@@ -210,6 +207,8 @@ pub(super) struct SidebarBoardCache {
     rows: Vec<SidebarRow>,
     // Header and menu share the same filtered targets without growing every list row.
     summaries: std::collections::HashMap<Option<GroupId>, GroupSummary>,
+    mode_revision: Option<(u64, u64)>,
+    pub(super) group_modes: std::collections::HashMap<Option<GroupId>, Option<bool>>,
     inspection: Option<Inspection>,
     pub(super) total_repos: usize,
     pub(super) top_level_repos: usize,
@@ -386,6 +385,7 @@ struct DraggedRepo {
     id: WorktreeId,
     from: Option<GroupId>,
     nested_parent: Option<WorktreeId>,
+    folder: Option<std::sync::Arc<str>>,
     name: String,
     path: PathBuf,
 }
@@ -569,6 +569,7 @@ impl DesktopView {
         let mut next_key = SidebarCacheKey {
             inspection: self.sidebar_board_cache.inspection,
             board_version: self.workspace.board_version,
+            directory_revision: self.workspace.directory_revision,
             selected: self.workspace.selected,
             preferred_group: self.preferred_group,
             query: raw_query,
@@ -579,6 +580,19 @@ impl DesktopView {
         };
         if self.sidebar_board_cache.key.as_ref() == Some(&next_key) {
             return;
+        }
+        let revision = (
+            self.workspace.catalog_version,
+            self.workspace.directory_revision,
+        );
+        if self.sidebar_board_cache.mode_revision != Some(revision) {
+            self.sidebar_board_cache.group_modes = self
+                .workspace
+                .groups
+                .iter()
+                .map(|g| (g.id, self.workspace.group_directory_selection(g)))
+                .collect();
+            self.sidebar_board_cache.mode_revision = Some(revision);
         }
         let filter_changed = self.sidebar_board_cache.key.as_ref().is_none_or(|prev| {
             prev.query != next_key.query || prev.filter_mode != next_key.filter_mode
@@ -779,49 +793,23 @@ impl DesktopView {
                 continue;
             }
 
-            // Direct children come first, then one heading per folder in name order.
-            // The registry already indexed folder membership. Bucket once
-            // per board version, preserving the manual order within a folder.
-            let mut folder_starts = std::collections::BTreeMap::new();
-            if group
-                .id
-                .is_some_and(|g| self.workspace.group_containers.contains_key(&g))
-            {
-                let mut buckets = std::collections::BTreeMap::<&str, Vec<WorktreeId>>::new();
-                visible_members.retain(|&id| {
-                    if let Some(name) = self.workspace.group_folder(group.id, id) {
-                        buckets.entry(name).or_default().push(id);
-                        false
-                    } else {
-                        true
+            let target = inspection.map(|d| d.inspection.target);
+            for item in directories::outline(
+                &self.workspace,
+                group.id,
+                None,
+                visible_members,
+                filtering,
+                target,
+                repo_matches,
+            ) {
+                let member_id = match item {
+                    Item::Folder(folder) => {
+                        rows.push(SidebarRow::FolderHeader(folder));
+                        continue;
                     }
-                });
-                for (name, items) in buckets {
-                    folder_starts.insert(visible_members.len(), (name, items.len()));
-                    visible_members.extend(items);
-                }
-            }
-            let mut folder_expanded = true;
-            for (idx, member_id) in visible_members.into_iter().enumerate() {
-                if let Some(&(name, count)) = folder_starts.get(&idx)
-                    && let Some(group_id) = group.id
-                {
-                    folder_expanded = filtering
-                        || self.workspace.folder_visible(group_id, member_id)
-                        || inspection.is_some_and(|d| {
-                            self.workspace.group_folder(group.id, d.inspection.target) == Some(name)
-                        });
-                    rows.push(SidebarRow::FolderHeader {
-                        group: group_id,
-                        name: name.to_owned(),
-                        count,
-                        filtering,
-                        expanded: folder_expanded,
-                    });
-                }
-                if !folder_expanded {
-                    continue;
-                }
+                    Item::Repo(id) => id,
+                };
                 let Some(repo) = self.workspace.repo(member_id) else {
                     continue;
                 };
@@ -917,7 +905,7 @@ impl DesktopView {
                 }
 
                 if should_show_children {
-                    let mut sorted_children = if show_filtered_children {
+                    let mut sorted_children = if filtering {
                         matched_children
                     } else {
                         all_children
@@ -938,22 +926,45 @@ impl DesktopView {
                     } else {
                         DEFAULT_NESTED_VISIBLE_LIMIT.max(promoted.min(AUTO_DIVERGED_NESTED_CAP))
                     };
+                    let tree_mode = self
+                        .workspace
+                        .directory_mode_in(group.id, DirectoryScope::Parent(member_id));
                     let current_limit = self
                         .nested_visible_limits
                         .get(&member_id)
                         .copied()
                         .map_or(default_limit, |saved| saved.max(default_limit));
-                    let visible_children = select_visible_nested_children(
-                        &sorted_children,
-                        current_limit,
-                        inspected_child.or(self.workspace.selected),
-                    );
+                    let visible_children = if tree_mode || show_filtered_children {
+                        sorted_children
+                    } else {
+                        select_visible_nested_children(
+                            &sorted_children,
+                            current_limit,
+                            inspected_child.or(self.workspace.selected),
+                        )
+                    };
                     let remaining = total_children.saturating_sub(visible_children.len());
-                    let is_expanded_beyond_default =
-                        total_children > default_limit && current_limit > default_limit;
+                    let is_expanded_beyond_default = !tree_mode
+                        && !show_filtered_children
+                        && total_children > default_limit
+                        && current_limit > default_limit;
 
-                    for child in visible_children {
-                        let child_id = child.target.id;
+                    for item in directories::outline(
+                        &self.workspace,
+                        group.id,
+                        Some(member_id),
+                        visible_children.into_iter().map(|c| c.target.id),
+                        filtering,
+                        inspected_child,
+                        repo_matches,
+                    ) {
+                        let child_id = match item {
+                            Item::Folder(folder) => {
+                                rows.push(SidebarRow::FolderHeader(folder));
+                                continue;
+                            }
+                            Item::Repo(id) => id,
+                        };
                         let child_selected = self.workspace.selected == Some(child_id)
                             && visible_group == Some(group.id);
                         let detail = inspection.filter(|d| d.inspection.target == child_id);
@@ -1071,17 +1082,25 @@ impl DesktopView {
                 .search
                 .rebuild(&rows, filter_changed);
         } else {
-            if self.sidebar_board_cache.has_query
+            let show_active = self.sidebar_board_cache.key.as_ref().is_some_and(|last| {
+                last.directory_revision != next_key.directory_revision
+                    || (last.selected != next_key.selected && next_key.selected.is_some())
+            });
+            if (self.sidebar_board_cache.has_query || show_active)
                 && let Some(ix) = rows
                     .iter()
                     .position(|row| matches!(row, SidebarRow::Repo { selected: true, .. }))
             {
                 // reset() drops measured row sizes. Anchor by index instead of
                 // trying to reveal the new row using stale pixel bounds.
-                self.sidebar_list_state.scroll_to(gpui::ListOffset {
-                    item_ix: ix.saturating_sub(1),
-                    offset_in_item: px(0.),
-                });
+                if self.sidebar_board_cache.has_query {
+                    self.sidebar_list_state.scroll_to(gpui::ListOffset {
+                        item_ix: ix.saturating_sub(1),
+                        offset_in_item: px(0.),
+                    });
+                } else {
+                    self.sidebar_list_state.scroll_to_reveal_item(ix);
+                }
             }
             self.sidebar_board_cache.search.hits.clear();
         }
@@ -1089,7 +1108,7 @@ impl DesktopView {
             let show_header = ix > 0
                 && matches!(
                     rows[ix - 1],
-                    SidebarRow::GroupHeader { .. } | SidebarRow::FolderHeader { .. }
+                    SidebarRow::GroupHeader { .. } | SidebarRow::FolderHeader(_)
                 )
                 && self.sidebar_list_state.viewport_bounds().size.height
                     >= px(165. * self.ui_scale as f32 / 100.);
@@ -2156,30 +2175,35 @@ impl DesktopView {
         let Some(row) = self.sidebar_board_cache.rows.get(ix) else {
             return div().into_any_element();
         };
-        // Rows below a folder heading move one level in, including nested repositories.
-        let folder_member = match *row {
+        let depth = match *row {
             SidebarRow::Repo {
                 id,
                 group,
                 nested_parent,
                 ..
-            } => Some((group, nested_parent.unwrap_or(id))),
+            } => {
+                let outer =
+                    directories::depth(&self.workspace, group, None, nested_parent.unwrap_or(id));
+                let inner = nested_parent.map_or(0, |parent| {
+                    directories::depth(&self.workspace, group, Some(parent), id)
+                });
+                (outer + inner).min(2)
+            }
             SidebarRow::ScanningNested { parent_id, group }
             | SidebarRow::DiscoveredNested {
                 parent_id, group, ..
             }
             | SidebarRow::NestedControls {
                 parent_id, group, ..
-            } => Some((group, parent_id)),
-            _ => None,
+            } => directories::depth(&self.workspace, group, None, parent_id),
+            _ => 0,
         };
         let content = self.render_sidebar_row_content(ix, row, cursor, entity, window);
-        if folder_member.is_some_and(|(group, id)| self.workspace.group_folder(group, id).is_some())
-        {
+        if depth > 0 {
             div()
                 .w_full()
                 .min_w_0()
-                .pl(px(SIDEBAR_FOLDER_INDENT))
+                .pl(px(SIDEBAR_FOLDER_INDENT * f32::from(depth)))
                 .child(content)
                 .into_any_element()
         } else {
@@ -2196,77 +2220,7 @@ impl DesktopView {
         window: &mut Window,
     ) -> AnyElement {
         match *row {
-            SidebarRow::FolderHeader {
-                group,
-                ref name,
-                count,
-                filtering,
-                expanded,
-            } => {
-                let folder = name.clone();
-                let contains_active = !expanded
-                    && self.workspace.selected.is_some_and(|id| {
-                        self.workspace.group_folder(Some(group), id) == Some(name.as_str())
-                    });
-                div()
-                    .when(contains_active, |row| row.bg(rgb(theme().brand_bg)))
-                    .id((
-                        gpui::ElementId::from(("group-folder", group.get() as usize)),
-                        name.clone(),
-                    ))
-                    .role(Role::Button)
-                    .aria_label(name.clone())
-                    .aria_expanded(expanded)
-                    .tab_index(0)
-                    .w_full()
-                    .min_w_0()
-                    .h(rems(1.625))
-                    .pl(px(SIDEBAR_FOLDER_INDENT))
-                    .pr(px(8.))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme().hover)))
-                    .focus_visible(|s| s.bg(rgb(theme().hover)))
-                    .child(icon(
-                        if expanded {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        theme().subtle,
-                    ))
-                    .child(icon(Icon::Folder, theme().subtle))
-                    .when(contains_active, |row| {
-                        row.child(
-                            div()
-                                .id("active-folder-mark")
-                                .tooltip(tooltip(tr!(FOLDER_CURRENT).into()))
-                                .child(icon(Icon::Check, theme().brand)),
-                        )
-                    })
-                    .child(
-                        elide(name.clone())
-                            .text_size(rems(0.75))
-                            .text_color(rgb(theme().text)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(rems(0.7))
-                            .text_color(rgb(theme().subtle))
-                            .child(count.to_string()),
-                    )
-                    .when(!filtering, |row| {
-                        row.on_click(window.listener_for(entity, move |view, _, _, cx| {
-                            view.dismiss_group_inspection(cx);
-                            view.dispatch(Action::ToggleGroupFolder(group, folder.clone()), cx);
-                        }))
-                    })
-                    .into_any_element()
-            }
+            SidebarRow::FolderHeader(ref folder) => self.directory_header(folder, entity, window),
             SidebarRow::GroupHeader {
                 group_id,
                 group_index,
@@ -2614,6 +2568,16 @@ impl DesktopView {
 
         div()
             .id(("repo-group", group_key))
+            .on_aux_click(window.listener_for(
+                entity,
+                move |view, event: &gpui::ClickEvent, window, cx| {
+                    if event.is_right_click() {
+                        cx.stop_propagation();
+                        view.set_hovered_hint(None, cx);
+                        view.open_menu(MenuKind::Group(id), event.position(), window, cx);
+                    }
+                },
+            ))
             .group("repo-group-header")
             .w_full()
             .role(Role::Group)
@@ -3496,24 +3460,14 @@ impl DesktopView {
         let preview_midpoint = midpoint.clone();
         let drop_midpoint = midpoint.clone();
         let list = self.sidebar_list_state.clone();
-        // Rows are sorted by folder, so an order only applies between rows of the same one.
+        let scope = directories::scope_for(group, nested_parent);
+        let folder = directories::folder_key(&self.workspace, group, scope, id);
         let same_folder = {
-            let container = group.and_then(|id| {
-                self.workspace
-                    .group_containers
-                    .get(&id)
-                    .map(|c| c.root.clone())
-            });
-            let root = repo.target.root.clone();
-            move |dragged: &DraggedRepo| {
-                container.as_ref().is_none_or(|c| {
-                    githalo::registry::GroupContainer::folder_under(c, &dragged.path)
-                        == githalo::registry::GroupContainer::folder_under(c, &root)
-                })
-            }
+            let folder = folder.clone();
+            move |dragged: &DraggedRepo| dragged.folder == folder
         };
         let can_reorder = same_folder.clone();
-        let nested_label = nested_parent.and_then(|parent| self.workspace.nested_label(parent, id));
+        let nested_label = self.workspace.directory_label(group, scope, id);
         let label = gpui::SharedString::from(nested_label.unwrap_or(&repo.name).to_owned());
         let note = self.workspace.repository_note(id);
         let inline_note =
@@ -3564,7 +3518,7 @@ impl DesktopView {
                             style.bg(rgb(theme().brand_bg))
                         }
                     }
-                    (a, b) if a == b => Edge::for_row(
+                    (a, b) if a == b && same_folder(dragged) => Edge::for_row(
                         &list,
                         ix,
                         window,
@@ -3595,7 +3549,7 @@ impl DesktopView {
                     match (dragged.nested_parent, nested_parent) {
                         // Only siblings can be reordered inside a parent.
                         (Some(drag_parent), Some(target_parent))
-                            if drag_parent == target_parent =>
+                            if drag_parent == target_parent && can_reorder(dragged) =>
                         {
                             view.reorder_nested_repo(
                                 target_parent,
@@ -3643,6 +3597,7 @@ impl DesktopView {
                     id,
                     from: group,
                     nested_parent,
+                    folder,
                     name: drag_name,
                     path: drag_path,
                     verified_dir: repo.has_status()
@@ -4691,18 +4646,9 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
             SidebarRow::GroupHeader { group_id: ga, .. },
             SidebarRow::GroupHeader { group_id: gb, .. },
         ) => ga == gb,
-        (
-            SidebarRow::FolderHeader {
-                group: ga,
-                name: na,
-                ..
-            },
-            SidebarRow::FolderHeader {
-                group: gb,
-                name: nb,
-                ..
-            },
-        ) => ga == gb && na == nb,
+        (SidebarRow::FolderHeader(a), SidebarRow::FolderHeader(b)) => {
+            a.scope == b.scope && a.group == b.group && a.key == b.key
+        }
         (
             SidebarRow::Repo {
                 id: ia,

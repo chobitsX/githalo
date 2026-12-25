@@ -450,6 +450,8 @@ pub(super) enum Icon {
     Globe,
     HeadTag,
     HistoryClock,
+    FlatList,
+    FolderHierarchy,
     ListTree,
     Maximize,
     Minimize,
@@ -708,6 +710,26 @@ fn icon_canvas(kind: Icon, color: Option<u32>, base_stroke: f32) -> gpui::Canvas
                     stroke.move_to(at(13., 8.));
                     stroke.arc_to(rad(5.), px(0.), false, true, at(3., 8.));
                     stroke.arc_to(rad(5.), px(0.), false, true, at(13., 8.));
+                    &[]
+                }
+                Icon::FlatList => {
+                    for y in [3.5, 8., 12.5] {
+                        draw(&[(4.5, y), (15., y)]);
+                    }
+                    &[(1.75, 3.5), (1.75, 8.), (1.75, 12.5)]
+                }
+                Icon::FolderHierarchy => {
+                    for (x, y) in [(8., 1.5), (3., 10.5), (13., 10.5)] {
+                        draw(&[
+                            (x - 2., y),
+                            (x + 2., y),
+                            (x + 2., y + 4.),
+                            (x - 2., y + 4.),
+                            (x - 2., y),
+                        ]);
+                    }
+                    draw(&[(8., 5.5), (8., 8.)]);
+                    draw(&[(3., 10.5), (3., 8.), (13., 8.), (13., 10.5)]);
                     &[]
                 }
                 Icon::ListTree => {
