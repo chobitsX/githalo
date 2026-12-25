@@ -776,7 +776,7 @@ pub fn preview_worktree_sync(
     };
 
     let incoming_commits = if behind_count > 0 {
-        read_commit_range(checkout.command(), head_oid, &base.oid, 50)?
+        read_commit_range(checkout.command(), head_oid, &base.oid, 0, 50)?
     } else {
         Vec::new()
     };
@@ -1072,6 +1072,7 @@ pub(crate) fn read_commit_range(
     mut command: Command,
     base: &str,
     tip: &str,
+    skip: usize,
     limit: usize,
 ) -> Result<Vec<SyncCommitItem>, String> {
     let range = format!("{base}..{tip}");
@@ -1080,6 +1081,7 @@ pub(crate) fn read_commit_range(
         command.args([
             "log",
             &limit_arg,
+            &format!("--skip={skip}"),
             "--no-show-signature",
             "--no-color",
             "--encoding=UTF-8",

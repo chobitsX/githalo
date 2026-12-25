@@ -717,9 +717,14 @@ impl DesktopView {
             let range = entry.and_then(|e| e.review_range(op));
             incoming_commits::panel(
                 range.and_then(|range| daily.incoming_range(&range)),
-                entry.map(|e| e.count(op)),
-                op,
-                chosen.is_some_and(|(_, dest)| dest.remote != "."),
+                incoming_commits::PanelSource {
+                    known: entry.map(|e| e.count(op)),
+                    op,
+                    fetches: chosen.is_some_and(|(_, dest)| dest.remote != "."),
+                    compare: entry
+                        .filter(|_| pull)
+                        .and_then(|e| super::branch_compare::BranchPair::picker(target.clone(), e)),
+                },
                 &p.incoming,
                 cx,
                 if below {

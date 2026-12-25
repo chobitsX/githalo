@@ -304,3 +304,69 @@ fn tag_locations_compare_real_refs_without_writing_or_fetching() {
             .is_some()
     );
 }
+
+#[test]
+fn branch_comparison_separates_upstream_local_and_uncommitted_changes() {
+    use branch_ops::IncomingRange;
+    let (_dir, target, _) = setup_repo_with_remote();
+    let root = &target.root;
+    let base = git(root, &["rev-parse", "HEAD"]);
+    let add = |path: &str| {
+        fs::write(root.join(path), path).unwrap();
+        git(root, &["add", path]);
+        git(root, &["commit", "-m", path]);
+        git(root, &["rev-parse", "HEAD"])
+    };
+    git(root, &["checkout", "-b", "topic"]);
+    let first = add("one");
+    let upstream = add("two");
+    git(root, &["checkout", "main"]);
+    let local = add("mine");
+    fs::write(root.join("README.md"), "dirty").unwrap();
+
+    assert!(IncomingRange::between("--all", &upstream).is_none());
+    let range = IncomingRange::between(&local, &upstream).unwrap();
+    assert_eq!(range.common_ancestor(&target).unwrap(), base);
+    let (page, more) = range.page(&target, 0).unwrap();
+    assert!(!more);
+    assert_eq!(page.len(), 2);
+    assert_eq!(page[0].oid, upstream);
+    assert_eq!(range.page(&target, 1).unwrap().0[0].oid, first);
+    assert_eq!(range.reversed().page(&target, 0).unwrap().0[0].oid, local);
+    assert_eq!(
+        history::compare_revisions(root, &base, range.tip())
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        history::compare_revisions(root, range.base(), range.tip())
+            .unwrap()
+            .len(),
+        3
+    );
+    assert_eq!(
+        history::compare_with_working_tree(root, range.tip())
+            .unwrap()
+            .len(),
+        4
+    );
+    assert_eq!(history::changed_files(root, range.tip()).unwrap().len(), 1);
+    let synced = IncomingRange::between(&local, &local).unwrap();
+    assert!(synced.page(&target, 0).unwrap().0.is_empty());
+    assert_eq!(
+        history::compare_with_working_tree(root, synced.tip())
+            .unwrap()
+            .len(),
+        1
+    );
+    git(root, &["checkout", "--orphan", "other"]);
+    git(root, &["commit", "-m", "unrelated"]);
+    let orphan = git(root, &["rev-parse", "HEAD"]);
+    assert!(
+        IncomingRange::between(&local, &orphan)
+            .unwrap()
+            .common_ancestor(&target)
+            .is_err()
+    );
+}

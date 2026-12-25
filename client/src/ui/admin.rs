@@ -434,9 +434,24 @@ struct CompareDiffLine {
     text: SharedString,
 }
 
-fn compare_lines(diff: &str) -> Vec<CompareDiffLine> {
-    diff.lines()
-        .map(|line| {
+#[derive(Default)]
+pub(super) struct CompareLines {
+    rows: Vec<CompareDiffLine>,
+    longest: usize,
+}
+impl CompareLines {
+    pub(super) fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+pub(super) fn compare_lines(diff: &str) -> CompareLines {
+    let mut longest = 0;
+    let mut max_width = 0;
+    let rows = diff
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
             let kind = if line.starts_with("@@") {
                 CompareDiffLineKind::Hunk
             } else if line.starts_with('+') && !line.starts_with("+++") {
@@ -457,16 +472,63 @@ fn compare_lines(diff: &str) -> Vec<CompareDiffLine> {
             } else {
                 SharedString::from(format_blame_display_line(line))
             };
+            if text.len() > max_width {
+                max_width = text.len();
+                longest = index;
+            }
             CompareDiffLine { kind, text }
         })
-        .collect()
+        .collect();
+    CompareLines { rows, longest }
+}
+
+pub(super) fn compare_diff_list(
+    cached_lines: Rc<CompareLines>,
+    scroll: &UniformListScrollHandle,
+) -> AnyElement {
+    let line_count = cached_lines.rows.len();
+    let longest = cached_lines.longest;
+    if line_count == 0 {
+        return empty(tr!(COMMON_NO_TEXT_DIFF_FILE)).into_any_element();
+    }
+    uniform_list("compare-diff-lines", line_count, move |range, _, _| {
+        let t = theme();
+        range
+            .filter_map(|idx| {
+                let line = cached_lines.rows.get(idx)?;
+                let (bg, fg) = match line.kind {
+                    CompareDiffLineKind::Hunk => (Some(t.accent_bg), t.link),
+                    CompareDiffLineKind::Add => (Some(t.success_bg), t.success),
+                    CompareDiffLineKind::Del => (Some(t.danger_bg), t.error),
+                    CompareDiffLineKind::Meta => (None, t.subtle),
+                    CompareDiffLineKind::Context => (None, t.text),
+                };
+                Some(
+                    div()
+                        .h(px(githalo::code_style::row_height_px()))
+                        .px(px(6.))
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .when_some(bg, |row, color| row.bg(rgb(color)))
+                        .text_color(rgb(fg))
+                        .child(line.text.clone())
+                        .into_any_element(),
+                )
+            })
+            .collect()
+    })
+    .with_width_from_item(Some(longest))
+    .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+    .track_scroll(scroll)
+    .size_full()
+    .into_any_element()
 }
 
 #[derive(Default)]
 struct CompareDiffLinesCache {
     source: Option<std::sync::Weak<str>>,
     pending: Option<gpui::Task<()>>,
-    lines: Rc<Vec<CompareDiffLine>>,
+    lines: Rc<CompareLines>,
 }
 
 pub(super) struct CompareRevisionsDialog {
@@ -2831,36 +2893,7 @@ impl DesktopView {
                     if cache.pending.is_some() {
                         empty(tr!(SETTINGS_LOADING_DIFF_ACTION)).into_any_element()
                     } else {
-                        let line_count = cached_lines.len();
-                        uniform_list("compare-diff-lines", line_count, move |range, _, _| {
-                            let t = theme();
-                            range
-                                .filter_map(|idx| {
-                                    let line = cached_lines.get(idx)?;
-                                    let (bg, fg) = match line.kind {
-                                        CompareDiffLineKind::Hunk => (Some(t.accent_bg), t.link),
-                                        CompareDiffLineKind::Add => (Some(t.success_bg), t.success),
-                                        CompareDiffLineKind::Del => (Some(t.danger_bg), t.error),
-                                        CompareDiffLineKind::Meta => (None, t.subtle),
-                                        CompareDiffLineKind::Context => (None, t.text),
-                                    };
-                                    Some(
-                                        div()
-                                            .h(px(githalo::code_style::row_height_px()))
-                                            .px(px(6.))
-                                            .whitespace_nowrap()
-                                            .overflow_hidden()
-                                            .when_some(bg, |row, color| row.bg(rgb(color)))
-                                            .text_color(rgb(fg))
-                                            .child(line.text.clone())
-                                            .into_any_element(),
-                                    )
-                                })
-                                .collect()
-                        })
-                        .track_scroll(&dialog.diff_scroll)
-                        .size_full()
-                        .into_any_element()
+                        compare_diff_list(cached_lines, &dialog.diff_scroll)
                     }
                 } else {
                     div()
@@ -2923,7 +2956,6 @@ impl DesktopView {
         let fs_to = dialog.to_oid.clone();
         let fs_from_label = from_short.clone();
         let fs_to_label = to_short.clone();
-        let comparison_files = data.map(|d| Arc::from(d.files.clone().into_boxed_slice()));
         let comparison_files_scroll = dialog.files_scroll.clone();
 
         div()
@@ -2966,6 +2998,10 @@ impl DesktopView {
                             .h(px(23.))
                             .on_click(cx.listener(
                                 move |view, _, window, cx| {
+                                    let Some(data) = view.workspace.repo_ops.compare.as_ref()
+                                    else {
+                                        return;
+                                    };
                                     view.comparison_sidebar = Some(super::ComparisonSidebar {
                                         target: fs_target.clone(),
                                         from_oid: fs_from.clone(),
@@ -2973,7 +3009,7 @@ impl DesktopView {
                                         from_label: fs_from_label.clone(),
                                         to_label: fs_to_label.clone(),
                                         to_working_tree: to_wt,
-                                        files: comparison_files.clone().unwrap_or_default(),
+                                        files: data.files.clone().into(),
                                         files_scroll: comparison_files_scroll.clone(),
                                         selected_file: Some(cmp_file.clone()),
                                         tab_id: 0,
@@ -3600,7 +3636,7 @@ impl DesktopView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn select_fullscreen_comparison_file(
+    pub(super) fn select_fullscreen_comparison_file(
         &mut self,
         target: WorktreeTarget,
         from_oid: String,

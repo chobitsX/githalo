@@ -2566,11 +2566,11 @@ impl DesktopView {
                         None,
                         cx,
                         move |view, _, window, cx| {
-                            view.open_compare_revisions_labeled(
-                                from_oid.clone(),
-                                to_oid.clone(),
-                                Some(cur_label.clone()),
-                                Some(target_label.clone()),
+                            view.compare_branch_tips(
+                                &from_oid,
+                                &to_oid,
+                                cur_label.clone(),
+                                target_label.clone(),
                                 window,
                                 cx,
                             );

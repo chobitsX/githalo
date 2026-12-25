@@ -121,6 +121,7 @@ impl ReviewDialog {
 /// are retained, in their original order, regardless of which one is active.
 #[derive(Default)]
 pub(super) struct RemoteReviewState {
+    pub(super) popup_rows: Option<usize>,
     reason: Option<String>,
     choices: std::cell::OnceCell<Vec<RemoteChoice>>,
     expanded: bool,
@@ -921,6 +922,200 @@ impl DesktopView {
             )
     }
 
+    pub(super) fn prepare_pull_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prepare_remote(RemoteOperation::Pull, window, cx);
+        if let Some(Overlay::Dialog(Dialog::GitReview {
+            remote: Some(state),
+            ..
+        })) = &mut self.overlay
+        {
+            if self.file_viewer_ui.has_dirty_editors(cx) {
+                state.reason = Some(tr!(DIRECT_SYNC_UNSAVED).into());
+                return;
+            }
+            // Freeze the size at open so a late log cannot move the Pull button.
+            state.popup_rows = Some(
+                self.workspace
+                    .active_sync_counts()
+                    .and_then(|(status, issue, stale)| {
+                        if issue.is_some() || stale {
+                            None
+                        } else {
+                            status
+                        }
+                    })
+                    .map_or(5, |s| s.behind.clamp(2, 6) as usize),
+            );
+        }
+    }
+
+    pub(super) fn can_show_pull_popup(&self, kind: &ReviewDialog, target: &WorktreeTarget) -> bool {
+        self.active_worktree() == Some(target)
+            && (self.workspace.daily.preparing
+                || self
+                    .workspace
+                    .daily
+                    .review
+                    .as_ref()
+                    .is_some_and(|r| kind.matches(target, r)))
+    }
+
+    pub(super) fn pull_popup(
+        &self,
+        kind: &ReviewDialog,
+        state: &RemoteReviewState,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = theme();
+        let daily = &self.workspace.daily;
+        let preview = daily.review.as_ref().and_then(|r| match &r.kind {
+            ReviewKind::Remote(p) if !daily.preparing => Some(p.as_ref()),
+            _ => None,
+        });
+        let source = preview.and_then(super::branch_compare::BranchPair::pull);
+        let diverged = preview.is_some_and(RemotePreview::is_known_diverged);
+        let quick = matches!(
+            kind,
+            ReviewDialog::Pull {
+                strategy: PullStrategy::FastForwardOnly,
+                ..
+            }
+        ) && !diverged;
+        let ready =
+            preview.is_some() && self.daily_can_write() && !self.daily_ui.review_loader.pending();
+        let incoming = preview
+            .and_then(|p| daily.incoming(p))
+            .or(daily.preparing.then_some(Incoming::Loading));
+        let remote = preview.is_none_or(|p| p.remote() != ".");
+        let max_rows = state.popup_rows.unwrap_or(6);
+        let rows = (((height - px(246.)) / px(45.)).floor() as usize).clamp(2, max_rows);
+        let empty = matches!(incoming,Some(Incoming::Ready(c)) if c.latest.is_empty());
+        let local_name = preview
+            .map(|p| {
+                p.branch_ref()
+                    .to_string_lossy()
+                    .trim_start_matches("refs/heads/")
+                    .to_owned()
+            })
+            .or_else(|| self.workspace.active_branch().map(str::to_owned))
+            .unwrap_or_default();
+        let upstream = preview
+            .map(super::branch_compare::upstream_name)
+            .or_else(|| {
+                self.workspace
+                    .active_upstream()
+                    .map(|(name, _)| name.to_owned())
+            })
+            .unwrap_or_else(|| "…".into());
+        let options = |view: &mut DesktopView,
+                       _: &gpui::ClickEvent,
+                       _: &mut Window,
+                       cx: &mut Context<DesktopView>| {
+            if let Some(Overlay::Dialog(Dialog::GitReview {
+                remote: Some(state),
+                ..
+            })) = &mut view.overlay
+            {
+                state.popup_rows = None;
+                cx.notify();
+            }
+        };
+        div()
+            .flex()
+            .flex_col()
+            .text_size(px(12.))
+            .gap(px(8.))
+            .py(px(10.))
+            .px(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(dialog_heading(tr!(REVIEW_PULL_PREVIEW)))
+                    .child(div().flex_1())
+                    .child(
+                        icon_button("pull-options", Icon::More, tr!(COMPARE_OPTIONS))
+                            .cursor_pointer()
+                            .on_click(cx.listener(options)),
+                    )
+                    .child(
+                        icon_button("close-pull-popup", Icon::Close, tr!(COMMON_CLOSE))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|v, _, w, cx| v.close_overlay(w, cx))),
+                    ),
+            )
+            .child(super::branch_compare::route(upstream, local_name))
+            .child(incoming_commits::panel(
+                incoming,
+                incoming_commits::PanelSource {
+                    known: Some(0),
+                    op: RemoteOperation::Pull,
+                    fetches: remote,
+                    compare: source.clone(),
+                },
+                &state.incoming,
+                cx,
+                Placement::Popup(rows),
+            ))
+            .when(diverged || remote, |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(5.))
+                        .p(px(7.))
+                        .text_size(px(11.5))
+                        .bg(rgb(if diverged { t.warn_bg } else { t.accent_bg }))
+                        .text_color(rgb(if diverged { t.warning } else { t.muted }))
+                        .child(if diverged {
+                            tr!(COMPARE_DIVERGED)
+                        } else {
+                            tr!(COMPARE_PREVIEW_NOTE)
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(super::branch_compare::comparison_link(source.clone(), cx))
+                    .child(div().flex_1())
+                    .when_some(source.filter(|_| empty && quick), |b, pair| {
+                        b.child(
+                            text_button("pull-compare-tree", tr!(COMPARE_CURRENT_TREE), false)
+                                .on_click(cx.listener(move |v, _, w, cx| {
+                                    v.compare_pull(
+                                        pair.clone(),
+                                        super::branch_compare::ReviewFocus::Tree,
+                                        w,
+                                        cx,
+                                    )
+                                })),
+                        )
+                    })
+                    .when(quick, |bar| {
+                        bar.child(
+                            command_button("confirm-popup-pull", tr!(COMMON_PULL), true, ready)
+                                .when(ready, |b| {
+                                    b.on_click(
+                                        cx.listener(|v, _, w, cx| v.confirm_git_review(w, cx)),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(!quick, |bar| {
+                        bar.child(
+                            text_button("expand-pull-options", tr!(COMPARE_OPTIONS), true)
+                                .on_click(cx.listener(options)),
+                        )
+                    }),
+            )
+    }
+
     pub(super) fn prepare_remote(
         &mut self,
         kind: RemoteOperation,
@@ -1584,9 +1779,14 @@ impl DesktopView {
                                 .filter(|state| matches!(state, Incoming::Ready(_)))
                         })
                         .or(checking.then_some(Incoming::Loading)),
-                    Some(choice.map_or(0, |c| c.count as u64)),
-                    RemoteOperation::Pull,
-                    preview.is_none_or(|preview| preview.remote() != "."),
+                    incoming_commits::PanelSource {
+                        known: Some(choice.map_or(0, |c| c.count as u64)),
+                        op: RemoteOperation::Pull,
+                        fetches: preview.is_none_or(|preview| preview.remote() != "."),
+                        compare: preview
+                            .filter(|_| !checking)
+                            .and_then(|p| super::branch_compare::BranchPair::pull(p)),
+                    },
                     &state.incoming,
                     cx,
                     if below {

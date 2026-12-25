@@ -4,7 +4,7 @@
 //! requires an exact match, so a slow or failed log must not affect the write.
 
 use super::{RemoteOperation, RemotePreview, use_stored_history};
-use crate::git::{checked, read_command};
+use crate::git::{checked, is_oid, line_content, object_id, read_command, run};
 use crate::repo_admin::{SyncCommitItem, read_commit_range};
 use crate::tr;
 use crate::worktree::WorktreeTarget;
@@ -25,6 +25,57 @@ impl IncomingRange {
             base: base.to_owned(),
             tip: tip.to_owned(),
         }
+    }
+    /// Immutable revision pair for read-only comparisons. Never accept revspecs
+    /// (or option-like input) from the UI.
+    pub fn between(base: &str, tip: &str) -> Option<Self> {
+        (base.len() == tip.len() && is_oid(base.as_bytes()) && is_oid(tip.as_bytes()))
+            .then(|| Self::new(base, tip))
+    }
+
+    pub fn reversed(&self) -> Self {
+        Self::new(&self.tip, &self.base)
+    }
+
+    pub fn base(&self) -> &str {
+        &self.base
+    }
+    pub fn tip(&self) -> &str {
+        &self.tip
+    }
+
+    /// Only the upstream side, even if the two tips have diverged. Never
+    /// substitute the endpoint diff when history is shallow or unrelated.
+    pub fn common_ancestor(&self, target: &WorktreeTarget) -> Result<String, String> {
+        if self.base == self.tip {
+            return Ok(self.base.clone());
+        }
+        let mut cmd = read_command(&target.root);
+        use_stored_history(&mut cmd);
+        let result = run(cmd.args(["merge-base", &self.base, &self.tip]))?;
+        if !result.status.success() {
+            return Err(tr!(COMPARE_NO_ANCESTOR).into());
+        }
+        object_id(line_content(&result.stdout)?)
+    }
+
+    /// One bounded page. The extra row is just a lookahead, so even the
+    /// first screen of a large range doesn't wait on a full count.
+    pub fn page(
+        &self,
+        target: &WorktreeTarget,
+        offset: usize,
+    ) -> Result<(Vec<SyncCommitItem>, bool), String> {
+        let mut cmd = read_command(&target.root);
+        use_stored_history(&mut cmd);
+        let mut items = read_commit_range(cmd, &self.base, &self.tip, offset, INCOMING_LIMIT + 1)?;
+        let more = items.len() > INCOMING_LIMIT;
+        items.truncate(INCOMING_LIMIT);
+        for item in &mut items {
+            item.subject = bounded(std::mem::take(&mut item.subject), 512);
+            item.author = bounded(std::mem::take(&mut item.author), 128);
+        }
+        Ok((items, more))
     }
 }
 
@@ -73,27 +124,17 @@ pub(crate) fn read_progressive(
     publish: impl FnOnce(&IncomingCommits),
 ) -> Result<IncomingCommits, String> {
     let IncomingRange { base, tip } = range;
-    let command = || {
-        let mut command = read_command(&target.root);
-        use_stored_history(&mut command);
-        command
-    };
-    let mut latest = read_commit_range(command(), base, tip, INCOMING_LIMIT + 1)?;
-    let more = latest.len() > INCOMING_LIMIT;
-    latest.truncate(INCOMING_LIMIT);
-    // At most 50 * (512 + 128 + two ellipses + OID) bytes of text per page.
-    for item in &mut latest {
-        item.subject = bounded(std::mem::take(&mut item.subject), 512);
-        item.author = bounded(std::mem::take(&mut item.author), 128);
-    }
+    let (latest, more) = range.page(target, 0)?;
     let mut page = IncomingCommits {
         total: (!more).then_some(latest.len() as u64),
         latest,
     };
     if more {
         publish(&page);
+        let mut cmd = read_command(&target.root);
+        use_stored_history(&mut cmd);
         page.total = checked(
-            command().args(["rev-list", "--count", &format!("{base}..{tip}"), "--"]),
+            cmd.args(["rev-list", "--count", &format!("{base}..{tip}"), "--"]),
             tr!(REPO_READ_INCOMING_COMMITS),
         )
         .ok()

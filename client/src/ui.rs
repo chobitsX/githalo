@@ -22,6 +22,7 @@ macro_rules! primary_key {
 mod admin;
 mod app_menu;
 mod batch;
+mod branch_compare;
 mod branches;
 mod change_menu;
 mod cherry_pick;
@@ -3654,17 +3655,31 @@ impl DesktopView {
                 // Keep the quick action's original hit area. This sibling always
                 // opens a read-only review, regardless of the fast-forward policy.
                 .child(
-                    icon_button("preview-pull", Icon::Eye, tr!(REVIEW_OPEN_PULL_PREVIEW))
-                        .w(px(24.))
-                        .when(!writable, |b| b.opacity(0.45))
-                        .when(writable, |b| {
-                            b.cursor_pointer()
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    cx.stop_propagation();
-                                    view.prepare_remote(RemoteOperation::Pull, window, cx);
-                                }))
-                        }),
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(rems(1.5))
+                        .child(div().h(px(13.)).w(px(1.)).bg(rgb(theme().border_strong)))
+                        .child(
+                            icon_button(
+                                "preview-pull",
+                                Icon::ChevronDown,
+                                tr!(REVIEW_OPEN_PULL_PREVIEW),
+                            )
+                            .w(px(24.))
+                            .h(rems(1.5))
+                            .when(!writable, |b| b.opacity(0.45))
+                            .when(writable, |b| {
+                                b.cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|view, _, window, cx| {
+                                        cx.stop_propagation();
+                                        view.prepare_pull_popup(window, cx);
+                                    }))
+                            }),
+                        ),
                 )
                 .child(vertical_rule())
                 .child(
@@ -4295,7 +4310,7 @@ impl Render for DesktopView {
                     view.close_popup_menu(cx);
                     view.focus.focus(window, cx);
                 } else if view.overlay.is_some() {
-                    if !view.cancel_admin_removal(cx) {
+                    if !view.return_to_pull(window, cx) && !view.cancel_admin_removal(cx) {
                         view.close_overlay(window, cx);
                     }
                 } else if view

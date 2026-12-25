@@ -257,6 +257,7 @@ pub(super) enum Dialog {
     RemoveWorktree(RemoveWorktreeDialog),
     SyncWorktree(SyncWorktreeDialog),
     FileInspect(FileInspectDialog),
+    BranchCompare(Box<super::branch_compare::BranchComparison>),
     CompareRevisions(CompareRevisionsDialog),
     Tags(TagsDialog),
     AdoptNested(AdoptNestedDialog),
@@ -1294,7 +1295,8 @@ impl DesktopView {
         if matches!(previous, Some(Overlay::Dialog(Dialog::CrossHistory))) {
             self.cross.dismiss()
         }
-        if matches!(previous, Some(Overlay::Dialog(Dialog::GitReview { .. })))
+        if (matches!(previous, Some(Overlay::Dialog(Dialog::GitReview { .. })))
+            || matches!(&previous, Some(Overlay::Dialog(Dialog::BranchCompare(c))) if c.has_preview()))
             && self.workspace.daily.has_review()
         {
             self.dispatch_daily(DailyAction::CancelReview, cx);
@@ -1666,6 +1668,39 @@ impl DesktopView {
                 .child(backdrop.top(rems(super::toolbar::TITLEBAR_HEIGHT)))
                 .child(self.toolbar_popover(picker, window, cx))
                 .into_any_element(),
+            Overlay::Dialog(Dialog::GitReview {
+                kind,
+                target,
+                remote: Some(state),
+                ..
+            }) if state.popup_rows.is_some() && self.can_show_pull_popup(kind, target) => {
+                let size = window.viewport_size();
+                div()
+                    .absolute()
+                    .inset_0()
+                    .child(backdrop)
+                    .child(
+                        div()
+                            .absolute()
+                            .top(rems(super::toolbar::TITLEBAR_HEIGHT))
+                            .right((size.width - px(462.)).clamp(px(8.), window.rem_size() * 8.7))
+                            .w((size.width - px(16.)).min(px(450.)))
+                            .id("pull-popover")
+                            .role(Role::Dialog)
+                            .aria_label(tr!(REVIEW_PULL_PREVIEW))
+                            .track_focus(&self.overlay_focus)
+                            .tab_group()
+                            .occlude()
+                            .bg(rgb(theme().panel))
+                            .border_1()
+                            .border_color(rgb(theme().border_strong))
+                            .rounded(px(10.))
+                            .shadow(popup_shadow())
+                            .overflow_hidden()
+                            .child(self.pull_popup(kind, state, size.height, cx)),
+                    )
+                    .into_any_element()
+            }
             Overlay::Dialog(dialog) => div()
                 .absolute()
                 .inset_0()
@@ -3242,6 +3277,19 @@ impl DesktopView {
                     .w((viewport_width - px(48.)).min(px(1080.)))
                     .max_w(px(1280.))
                     .child(self.file_inspect_dialog(dialog, viewport_height, cx));
+            }
+            Dialog::BranchCompare(comparison) => {
+                let width = (viewport_width - px(36.)).min(px(1440.));
+                container = container
+                    .aria_label(tr!(COMPARE_TITLE))
+                    .w(width)
+                    .p(px(12.))
+                    .child(self.branch_comparison(
+                        comparison,
+                        width - px(26.),
+                        viewport_height,
+                        cx,
+                    ));
             }
             Dialog::CompareRevisions(dialog) => {
                 container = container

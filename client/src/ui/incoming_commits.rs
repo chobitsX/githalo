@@ -1,5 +1,6 @@
 //! Local commit lists in the Pull and sidebar reviews. The panel keeps its size while
 //! reads finish or the branch changes, so the actions below it never move.
+use super::branch_compare::{BranchPair, comparison_link};
 use super::components::*;
 use super::overlay::{Dialog, Overlay};
 use super::scrollbar::ListScrollbar;
@@ -26,6 +27,7 @@ const CHROME: f32 = HEADING_HEIGHT + GAP + 2. * (PADDING + 1.);
 
 #[derive(Clone, Copy)]
 pub(super) enum Placement {
+    Popup(usize),
     /// Under the details, as a list of this many rows that scrolls by itself.
     Below(usize),
     /// A bounded viewport at the end of the details in short windows.
@@ -139,54 +141,130 @@ fn message(text: &str, detail: Option<&str>) -> AnyElement {
         .into_any_element()
 }
 
-fn commit_row(commits: &IncomingCommits, index: usize) -> Option<AnyElement> {
+fn commit_row(
+    commits: &IncomingCommits,
+    index: usize,
+    popup: bool,
+    source: Option<&BranchPair>,
+    view: &gpui::WeakEntity<DesktopView>,
+) -> Option<AnyElement> {
     let commit = commits.latest.get(index)?;
     let t = theme();
     let oid = commit.oid.clone();
-    let short = commit.oid.get(..8).unwrap_or(&commit.oid);
-    Some(
-        div()
-            .id(("incoming-commit", index))
-            .role(Role::ListItem)
-            .aria_label(format!("{short} · {} · {}", commit.subject, commit.author))
-            .tooltip(tooltip(format!("{}\n{}", commit.subject, commit.author)))
-            .h(px(ROW_HEIGHT))
-            .w_full()
-            .px(px(6.))
-            .flex()
-            .items_center()
-            .gap(px(9.))
-            .text_size(px(11.5))
+    let short = oid.get(..8).unwrap_or(&oid).to_owned();
+    let hash = div()
+        .flex_shrink_0()
+        .id(("copy-sync-oid", index))
+        .role(Role::Button)
+        .aria_label(format!("{} {short}", tr!(SETTINGS_COPY_HASH)))
+        .tooltip(tooltip(tr!(SETTINGS_COPY_HASH).to_owned()))
+        .cursor_pointer()
+        .hover(|s| s.underline())
+        .on_click(move |_, _, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(oid.clone()));
+            cx.stop_propagation();
+        })
+        .font_family(mono_font())
+        .text_size(px(11.))
+        .text_color(rgb(t.link))
+        .child(short.clone());
+    let author = elide(commit.author.clone())
+        .max_w(px(145.))
+        .text_size(px(11.))
+        .text_color(rgb(t.subtle));
+    let subject = elide(commit.subject.clone());
+    let mut row = div()
+        .id(("incoming-commit", index))
+        .role(if source.is_some() {
+            Role::Button
+        } else {
+            Role::ListItem
+        })
+        .aria_label(if source.is_some() {
+            format!(
+                "{} · {short} · {} · {}",
+                tr!(COMPARE_REVIEW_COMMIT),
+                commit.subject,
+                commit.author
+            )
+        } else {
+            format!("{short} · {} · {}", commit.subject, commit.author)
+        })
+        .tooltip(tooltip(format!("{}\n{}", commit.subject, commit.author)))
+        .h(px(if popup { 45. } else { ROW_HEIGHT }))
+        .w_full()
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .text_size(px(11.5));
+    if popup {
+        row = row
+            .border_b_1()
+            .border_color(rgb(t.border))
             .child(
                 div()
+                    .size(px(7.))
                     .flex_shrink_0()
-                    .id(("copy-sync-oid", index))
-                    .role(Role::Button)
-                    .aria_label(format!("{} {short}", tr!(SETTINGS_COPY_HASH)))
-                    .tooltip(tooltip(tr!(SETTINGS_COPY_HASH).to_owned()))
-                    .cursor_pointer()
-                    .hover(|s| s.underline())
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(oid.clone()));
-                        cx.stop_propagation();
-                    })
-                    .font_family(mono_font())
-                    .text_color(rgb(t.link))
-                    .child(short.to_owned()),
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(t.remote_text)),
             )
-            .child(elide(commit.subject.clone()).flex_1())
             .child(
-                elide(commit.author.clone())
-                    .flex_shrink_0()
-                    .max_w(px(150.))
-                    .text_size(px(11.))
-                    .text_color(rgb(t.subtle)),
-            )
-            .into_any_element(),
-    )
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .line_height(px(17.))
+                    .text_size(px(12.))
+                    .child(subject)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(hash)
+                            .child(author),
+                    ),
+            );
+    } else {
+        row = row
+            .child(hash)
+            .child(subject.flex_1())
+            .child(author.flex_shrink_0());
+    }
+    if let Some(pair) = source.cloned() {
+        let weak = view.clone();
+        let id = commit.oid.clone();
+        row = row
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(t.hover)))
+            .child(icon(Icon::ChevronRight, t.muted))
+            .on_click(move |_, w, cx| {
+                let _ = weak.update(cx, |v, cx| {
+                    v.compare_pull(
+                        pair.clone(),
+                        super::branch_compare::ReviewFocus::Commit(id.clone()),
+                        w,
+                        cx,
+                    )
+                });
+                cx.stop_propagation();
+            });
+    }
+    Some(row.into_any_element())
 }
 
-fn commit_rows(commits: &Arc<IncomingCommits>, list: &IncomingList, rows: usize) -> AnyElement {
+fn commit_rows(
+    commits: &Arc<IncomingCommits>,
+    list: &IncomingList,
+    rows: usize,
+    popup: bool,
+    source: Option<BranchPair>,
+    cx: &mut Context<DesktopView>,
+) -> AnyElement {
+    let weak = cx.weak_entity();
     let count = commits.latest.len();
     let data = commits.clone();
     div()
@@ -195,7 +273,7 @@ fn commit_rows(commits: &Arc<IncomingCommits>, list: &IncomingList, rows: usize)
         .child(
             uniform_list("incoming-commit-list", count, move |range, _, _| {
                 range
-                    .filter_map(|index| commit_row(&data, index))
+                    .filter_map(|index| commit_row(&data, index, popup, source.as_ref(), &weak))
                     .collect::<Vec<_>>()
             })
             .track_scroll(&list.scroll)
@@ -221,7 +299,7 @@ fn commit_rows(commits: &Arc<IncomingCommits>, list: &IncomingList, rows: usize)
 }
 
 /// Returns whether the key scrolls the commits, even at either end.
-fn scroll_by_key(scroll: &ScrollHandle, key: &Keystroke) -> bool {
+fn scroll_by_key(scroll: &ScrollHandle, key: &Keystroke, row_h: f32) -> bool {
     if key.modifiers.modified() {
         return false;
     }
@@ -230,8 +308,8 @@ fn scroll_by_key(scroll: &ScrollHandle, key: &Keystroke) -> bool {
     let page = scroll.bounds().size.height;
     let top = -offset.y;
     let next = match key.key.as_str() {
-        "up" => top - px(ROW_HEIGHT),
-        "down" => top + px(ROW_HEIGHT),
+        "up" => top - px(row_h),
+        "down" => top + px(row_h),
         "pageup" => top - page,
         "pagedown" => top + page,
         "home" => px(0.),
@@ -245,22 +323,35 @@ fn scroll_by_key(scroll: &ScrollHandle, key: &Keystroke) -> bool {
 /// `known` is the count from the last status read, or `None` when no branch
 /// is selected. `fetches` is false for an upstream in the same repository,
 /// which Pull reads without fetching.
+pub(super) struct PanelSource {
+    pub known: Option<u64>,
+    pub op: RemoteOperation,
+    pub fetches: bool,
+    pub compare: Option<BranchPair>,
+}
+
 pub(super) fn panel(
     state: Option<Incoming<'_>>,
-    known: Option<u64>,
-    op: RemoteOperation,
-    fetches: bool,
+    input: PanelSource,
     list: &IncomingList,
     cx: &mut Context<DesktopView>,
     placement: Placement,
 ) -> Div {
+    let PanelSource {
+        known,
+        op,
+        fetches,
+        compare,
+    } = input;
+    let popup = matches!(placement, Placement::Popup(_));
+    let row_h = if popup { 45. } else { ROW_HEIGHT };
     let commits = match state {
         Some(Incoming::Ready(commits)) => Some(commits),
         _ => None,
     };
     let count = commits.map_or(0, |commits| commits.latest.len());
     let rows = match placement {
-        Placement::Below(n) => n,
+        Placement::Below(n) | Placement::Popup(n) => n,
         Placement::Inline => 4,
     };
     let scroll = list.scroll.0.borrow().base_handle.clone();
@@ -275,7 +366,9 @@ pub(super) fn panel(
             },
             None,
         ),
-        Some(Incoming::Ready(commits)) => commit_rows(commits, list, rows),
+        Some(Incoming::Ready(commits)) => {
+            commit_rows(commits, list, rows, popup, compare.clone(), cx)
+        }
         Some(Incoming::Unavailable) => message(tr!(REVIEW_INCOMING_NO_TRACKING_REF), None),
         Some(Incoming::Failed(reason)) => message(tr!(REVIEW_INCOMING_UNAVAILABLE), Some(reason)),
         Some(Incoming::Loading) if list.slow => message(
@@ -298,7 +391,7 @@ pub(super) fn panel(
         .flex()
         .flex_col()
         .flex_shrink_0()
-        .h(panel_height(rows))
+        .h(px(CHROME + row_h * rows as f32))
         .gap(px(GAP))
         .child(
             div()
@@ -315,7 +408,10 @@ pub(super) fn panel(
                         .text_color(rgb(t.muted)),
                 )
                 .child(div().flex_1())
-                .when(from_tracking_ref, |row| {
+                .when(!popup && compare.is_some(), |row| {
+                    row.child(comparison_link(compare, cx))
+                })
+                .when(!popup && from_tracking_ref, |row| {
                     let hint = if pull {
                         tr!(REVIEW_TRACKING_HINT)
                     } else {
@@ -357,19 +453,19 @@ pub(super) fn panel(
                 } else {
                     tr!(REVIEW_OUTGOING_COMMITS)
                 })
-                .h(px(ROW_HEIGHT * rows as f32 + 2. * (PADDING + 1.)))
+                .h(px(row_h * rows as f32 + 2. * (PADDING + 1.)))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .py(px(PADDING))
                 .rounded(px(6.))
                 .border_1()
                 .border_color(rgb(t.border))
-                .bg(rgb(t.sidebar_bg))
+                .bg(rgb(if popup { t.panel } else { t.sidebar_bg }))
                 .when(scrollable, |body| {
                     body.tab_index(0)
                         .focus_visible(move |s| s.border_color(rgb(t.brand)))
                         .on_key_down(move |event, window, cx| {
-                            if scroll_by_key(&scroll, &event.keystroke) {
+                            if scroll_by_key(&scroll, &event.keystroke, row_h) {
                                 window.refresh();
                                 cx.stop_propagation();
                             }

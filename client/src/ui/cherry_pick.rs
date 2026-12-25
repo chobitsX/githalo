@@ -351,6 +351,45 @@ impl DesktopView {
             items.push(menu_rule());
         }
         if let Some(target) = self.active_worktree().cloned() {
+            let local_oid = commit.oid.clone();
+            let local_label = short.clone();
+            items.push(menu_item(
+                "context-compare-working",
+                tr!(COMPARE_HISTORY_LOCAL),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    view.compare_history_tree(&local_oid, &local_label, window, cx);
+                },
+            ));
+            if let Some(remote) = commit
+                .refs
+                .iter()
+                .find(|r| r.kind == CommitRefKind::RemoteBranch)
+                && let Some(head) = self
+                    .active_branch_snapshot()
+                    .and_then(|s| s.head_oid().map(str::to_owned))
+            {
+                let remote_name = remote.name.clone();
+                let tip = commit.oid.clone();
+                let current = target_branch.clone();
+                items.push(menu_item(
+                    "context-compare-branch",
+                    tr!(BRANCH_MENU_COMPARE_CURRENT_BRANCH),
+                    Some(remote_name.clone()),
+                    cx,
+                    move |view, _, window, cx| {
+                        view.compare_branch_tips(
+                            &head,
+                            &tip,
+                            current.clone(),
+                            remote_name.clone(),
+                            window,
+                            cx,
+                        );
+                    },
+                ));
+            }
             let base_id = target.id;
             let base_oid = commit.oid.clone();
             items.push(menu_item(
