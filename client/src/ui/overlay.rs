@@ -1294,7 +1294,7 @@ impl DesktopView {
             self.cross.dismiss()
         }
         if matches!(previous, Some(Overlay::Dialog(Dialog::GitReview { .. })))
-            && (self.workspace.daily.preparing || self.workspace.daily.review.is_some())
+            && self.workspace.daily.has_review()
         {
             self.dispatch_daily(DailyAction::CancelReview, cx);
         }

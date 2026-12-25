@@ -36,6 +36,7 @@ mod graph;
 mod history;
 mod hover_fade;
 mod image_diff;
+mod incoming_commits;
 #[cfg(target_os = "linux")]
 mod linux_window;
 mod markdown_preview;
@@ -3649,6 +3650,21 @@ impl DesktopView {
                             },
                         ))
                     }),
+                )
+                // Keep the quick action's original hit area. This sibling always
+                // opens a read-only review, regardless of the fast-forward policy.
+                .child(
+                    icon_button("preview-pull", Icon::Eye, tr!(REVIEW_OPEN_PULL_PREVIEW))
+                        .w(px(24.))
+                        .when(!writable, |b| b.opacity(0.45))
+                        .when(writable, |b| {
+                            b.cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    view.prepare_remote(RemoteOperation::Pull, window, cx);
+                                }))
+                        }),
                 )
                 .child(vertical_rule())
                 .child(

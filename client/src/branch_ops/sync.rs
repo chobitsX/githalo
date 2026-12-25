@@ -1,6 +1,8 @@
 //! Per-worktree, read-only branch totals. All enumeration, comparison and
 //! sorting happens in the summary pool. A snapshot never authorizes a write.
-use super::{HEADS, RemoteOperation, RemotePreview, checked, os_string, read_command, run};
+use super::{
+    HEADS, IncomingRange, RemoteOperation, RemotePreview, checked, os_string, read_command, run,
+};
 use crate::worktree::{SyncCounts, WorktreeTarget};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -48,6 +50,24 @@ impl BranchDelta {
         match op {
             RemoteOperation::Pull => self.counts.behind,
             RemoteOperation::Push => self.counts.ahead,
+        }
+    }
+
+    /// The commits counted by `counts.behind`.
+    pub fn incoming_range(&self) -> Option<IncomingRange> {
+        self.pull
+            .as_ref()
+            .map(|upstream| IncomingRange::new(&self.oid, &upstream.oid))
+    }
+
+    /// A push may target a different remote or branch from the pull upstream.
+    pub fn review_range(&self, kind: RemoteOperation) -> Option<IncomingRange> {
+        match kind {
+            RemoteOperation::Pull => self.incoming_range(),
+            RemoteOperation::Push => self
+                .push
+                .as_ref()
+                .map(|d| IncomingRange::new(&d.oid, &self.oid)),
         }
     }
 
