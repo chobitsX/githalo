@@ -24,7 +24,7 @@ use super::history::{
     DiffActionTone, DiffBlockActions, DiffBlockKind, ExpandOmittedFn, ParsedPatch,
     render_patch_view_with_options,
 };
-use super::overlay::{Dialog, Overlay, dialog_heading, menu_rule, record_menu_height};
+use super::overlay::{Dialog, Overlay, dialog_heading, menu_entry, menu_rule};
 use super::{Confirm, DesktopView, FullscreenDiffSource, TextField};
 
 mod snapshot;
@@ -385,7 +385,6 @@ fn ctx_item(
     + 'static,
 ) -> AnyElement {
     let label = label.into();
-    record_menu_height(if subtitle.is_some() { 40.0 } else { 26.0 });
     let title_row = div()
         .flex()
         .items_center()
@@ -420,16 +419,10 @@ fn ctx_item(
             )
         });
 
-    let mut row = div()
+    let mut row = menu_entry(subtitle.is_some())
         .id(id)
         .role(Role::MenuItem)
         .aria_label(label)
-        .flex()
-        .flex_col()
-        .justify_center()
-        .min_h(px(26.))
-        .px(px(8.))
-        .py(px(3.))
         .rounded(px(4.))
         .child(title_row)
         .when_some(subtitle, |item, sub| {

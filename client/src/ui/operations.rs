@@ -20,7 +20,7 @@ use gpui::{
 use super::components::*;
 use super::daily::{check_indicator, path_label};
 use super::incoming_commits::{self, IncomingList, Placement};
-use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item, menu_rule};
+use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item, menu_label, menu_rule};
 use super::{Confirm, DesktopView, TextField};
 
 #[derive(Clone)]
@@ -2526,27 +2526,6 @@ impl DesktopView {
                 }),
             )
     }
-}
-
-fn menu_label(label: impl Into<SharedString>, subtitle: Option<String>) -> AnyElement {
-    let label = label.into();
-    super::overlay::record_menu_height(if subtitle.is_some() { 42.0 } else { 27.0 });
-    div()
-        .flex()
-        .flex_col()
-        .min_h(px(27.))
-        .justify_center()
-        .px(px(8.))
-        .py(px(3.))
-        .text_color(rgb(theme().muted))
-        .child(elide(label))
-        .children(subtitle.map(|subtitle| {
-            div()
-                .text_size(px(11.))
-                .text_color(rgb(theme().subtle))
-                .child(subtitle)
-        }))
-        .into_any_element()
 }
 
 pub(super) fn review_label(label: &'static str) -> Div {

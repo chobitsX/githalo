@@ -282,6 +282,7 @@ cherry-pick-dialog-append-source-commit-reference-git-cherry-pick-x = Append sou
 cherry-pick-dialog-apply-oldest-newest-onto = Apply oldest-to-newest onto { $target-branch }
 cherry-pick-dialog-apply-onto = Apply { $short } onto { $target-branch }
 cherry-pick-dialog-batch-cherry-pick-commits = Batch Cherry-pick ({ $count } commits)
+cherry-pick-dialog-commit-actions = Cherry-pick / Revert / Reset
 cherry-pick-dialog-batch-cherry-pick-revert = Batch Cherry-pick / Revert
 cherry-pick-dialog-batch-revert-commits = Batch Revert ({ $count } commits)
 cherry-pick-dialog-busy = Another Git operation is in progress; continue or abort it first

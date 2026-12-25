@@ -278,12 +278,74 @@ pub(super) enum Dialog {
     },
 }
 
-thread_local! {
-    static MENU_HEIGHT_ACC: Cell<f32> = const { Cell::new(0.0) };
+const MENU_PADDING: f32 = 4.;
+const MENU_MARGIN: f32 = 8.;
+const MENU_ROW: f32 = 27.;
+const MENU_TWO_LINES: f32 = 45.;
+const MENU_DIVIDER: f32 = 7.;
+const MENU_VIEW_PICKER: f32 = 29.;
+
+#[derive(Clone, Copy)]
+struct MenuLayout {
+    scale: u16,
+    content_height: f32,
 }
 
-pub(super) fn record_menu_height(height: f32) {
-    MENU_HEIGHT_ACC.with(|acc| acc.set(acc.get() + height));
+thread_local! {
+    static MENU_LAYOUT: Cell<MenuLayout> = const { Cell::new(MenuLayout {scale:100,content_height:0.}) };
+}
+
+// Popups need their bounds before the first frame. Round each row once,
+// then use that exact pixel height for both placement and GPUI layout.
+fn menu_row(base: f32) -> gpui::Div {
+    let height = MENU_LAYOUT.with(|slot| {
+        let mut layout = slot.get();
+        let height = (base * f32::from(layout.scale) / 100.).round();
+        layout.content_height += height;
+        slot.set(layout);
+        height
+    });
+    div()
+        .h(px(height))
+        .flex_shrink_0()
+        .line_height(rems(1.1875))
+}
+
+pub(super) fn menu_entry(has_subtitle: bool) -> gpui::Div {
+    menu_row(if has_subtitle {
+        MENU_TWO_LINES
+    } else {
+        MENU_ROW
+    })
+    .flex()
+    .flex_col()
+    .justify_center()
+    .px(px(8.))
+}
+
+pub(super) fn menu_label(label: impl Into<SharedString>, subtitle: Option<String>) -> AnyElement {
+    menu_entry(subtitle.is_some())
+        .text_color(rgb(theme().muted))
+        .child(elide(label))
+        .children(subtitle.map(|text| {
+            elide(text)
+                .text_size(rems(0.6875))
+                .text_color(rgb(theme().subtle))
+        }))
+        .into_any_element()
+}
+
+fn with_menu_layout<T>(scale: u16, build: impl FnOnce() -> T) -> (T, Pixels) {
+    MENU_LAYOUT.with(|slot| {
+        let previous = slot.replace(MenuLayout {
+            scale,
+            content_height: 0.,
+        });
+        let items = build();
+        let layout = slot.replace(previous);
+        // Both menu surfaces have fixed padding and a 1px border.
+        (items, px(layout.content_height + 2. * (MENU_PADDING + 1.)))
+    })
 }
 
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
@@ -367,7 +429,7 @@ fn compute_popup_menu_bounds(
     menu_size: Size<Pixels>,
     display_visible: Bounds<Pixels>,
 ) -> Bounds<Pixels> {
-    let margin = px(8.);
+    let margin = px(MENU_MARGIN);
     let max_w = (display_visible.size.width - margin * 2.).max(px(160.));
     let max_h = (display_visible.size.height - margin * 2.).max(px(120.));
     let win_w = menu_size.width.min(max_w);
@@ -409,7 +471,7 @@ fn menu_fits_in_parent_window(
     parent_viewport: Size<Pixels>,
     popup_bounds: Bounds<Pixels>,
 ) -> bool {
-    let margin = px(4.);
+    let margin = px(MENU_MARGIN);
     let local_x = popup_bounds.origin.x - parent_origin.x;
     let local_y = popup_bounds.origin.y - parent_origin.y;
     local_x >= margin
@@ -784,7 +846,7 @@ impl Render for PopupMenuWindow {
         let scale = self.ui_scale as f32 / 100.;
         window.set_rem_size(px(16. * scale));
         let kind = self.kind.clone();
-        let items = parent.update(cx, |view, cx| view.menu_items(&kind, cx));
+        let (items, _) = parent.update(cx, |view, cx| view.menu_layout(&kind, cx));
         div()
             .id("native-popup-menu")
             .key_context("GitClient")
@@ -803,7 +865,7 @@ impl Render for PopupMenuWindow {
             .rounded(px(8.))
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .p(px(4.))
+            .p(px(MENU_PADDING))
             .children(items)
             .into_any_element()
     }
@@ -925,18 +987,9 @@ impl DesktopView {
     }
 
     fn measure_menu_size(&mut self, kind: &MenuKind, cx: &mut Context<Self>) -> Size<Pixels> {
-        MENU_HEIGHT_ACC.with(|acc| acc.set(0.0));
-        let _ = self.menu_items(kind, cx);
-        let raw_h = MENU_HEIGHT_ACC.with(Cell::get);
-        let scale = (self.ui_scale as f32 / 100.0).max(0.9);
-        // Add container padding (8px) + border (2px) + subtle breathing margin (4px).
-        let height = if raw_h > 0.0 {
-            raw_h * scale.max(1.0) + 14.0
-        } else {
-            48.0
-        };
-        let width = menu_width_px(kind) * scale.max(1.0);
-        size(px(width), px(height))
+        let scale = self.ui_scale as f32 / 100.;
+        let (_, height) = self.menu_layout(kind, cx);
+        size(px(menu_width_px(kind) * scale.max(1.)), height)
     }
 
     // Probe once per menu, never while measuring or drawing it. The cells
@@ -1218,26 +1271,28 @@ impl DesktopView {
                         .unwrap_or_else(|| {
                             Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)))
                         });
-                    let max_w = (display_visible.size.width - px(16.)).max(px(160.));
-                    let max_h = (display_visible.size.height - px(24.)).max(px(120.));
+                    let max_w = (display_visible.size.width - px(2. * MENU_MARGIN)).max(px(160.));
+                    let max_h = (display_visible.size.height - px(2. * MENU_MARGIN)).max(px(120.));
                     let next_w = next_size.width.min(max_w);
                     let next_h = next_size.height.min(max_h);
                     let clamped_x = cur
                         .origin
                         .x
                         .min(
-                            display_visible.origin.x + display_visible.size.width - px(8.) - next_w,
+                            display_visible.origin.x + display_visible.size.width
+                                - px(MENU_MARGIN)
+                                - next_w,
                         )
-                        .max(display_visible.origin.x + px(8.));
+                        .max(display_visible.origin.x + px(MENU_MARGIN));
                     let clamped_y = cur
                         .origin
                         .y
                         .min(
                             display_visible.origin.y + display_visible.size.height
-                                - px(8.)
+                                - px(MENU_MARGIN)
                                 - next_h,
                         )
-                        .max(display_visible.origin.y + px(8.));
+                        .max(display_visible.origin.y + px(MENU_MARGIN));
                     resized_bounds = Some(Bounds::new(
                         point(clamped_x, clamped_y),
                         size(next_w, next_h),
@@ -1618,7 +1673,7 @@ impl DesktopView {
                 .child(popup.panel(self, window, cx))
                 .into_any_element(),
             Overlay::Menu { kind, anchor } => {
-                let items = self.menu_items(kind, cx);
+                let (items, _) = self.menu_layout(kind, cx);
                 let scale = (self.ui_scale as f32 / 100.0).max(1.0);
                 div()
                     .absolute()
@@ -1627,7 +1682,7 @@ impl DesktopView {
                     .child(
                         anchored()
                             .position(*anchor)
-                            .snap_to_window_with_margin(px(8.))
+                            .snap_to_window_with_margin(px(MENU_MARGIN))
                             .child(
                                 div()
                                     .id("popup-menu")
@@ -1636,9 +1691,9 @@ impl DesktopView {
                                     .tab_group()
                                     .occlude()
                                     .w(px(menu_width_px(kind) * scale))
-                                    .max_h(window.viewport_size().height - px(24.))
+                                    .max_h(window.viewport_size().height - px(2. * MENU_MARGIN))
                                     .overflow_y_scroll()
-                                    .p(px(4.))
+                                    .p(px(MENU_PADDING))
                                     .bg(rgb(theme().popup))
                                     .border_1()
                                     .border_color(rgb(theme().border_strong))
@@ -1718,7 +1773,7 @@ impl DesktopView {
         let t = theme();
         let row = |id: &'static str, glyph, label: &'static str, selected| {
             let color = if selected { t.brand_text } else { t.muted };
-            div()
+            menu_row(32.)
                 .id(id)
                 .tab_index(0)
                 .aria_label(label)
@@ -1727,7 +1782,6 @@ impl DesktopView {
                 .items_center()
                 .gap(rems(0.55))
                 .px(rems(0.6))
-                .h(rems(2.0))
                 .rounded(px(5.))
                 .focus_visible(|s| s.bg(rgb(t.active)))
                 .hover(|s| s.bg(rgb(t.hover)))
@@ -1915,12 +1969,10 @@ impl DesktopView {
                     v.run_menu_action(e, w, cx, run.clone());
                 }))
         };
-        record_menu_height(29.);
-        div()
+        menu_row(MENU_VIEW_PICKER)
             .flex()
             .items_center()
             .gap(px(2.))
-            .h(rems(1.8125))
             .pl(px(8.))
             .pr(px(4.))
             .child(elide(title).flex_1().text_color(rgb(t.text)))
@@ -1934,6 +1986,10 @@ impl DesktopView {
             )
             .child(button(true))
             .into_any_element()
+    }
+
+    fn menu_layout(&self, kind: &MenuKind, cx: &mut Context<Self>) -> (Vec<AnyElement>, Pixels) {
+        with_menu_layout(self.ui_scale, || self.menu_items(kind, cx))
     }
 
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -3471,19 +3527,12 @@ pub(super) fn menu_item(
     run: impl Fn(&mut DesktopView, &ClickEvent, &mut Window, &mut Context<DesktopView>) + 'static,
 ) -> AnyElement {
     let label = label.into();
-    record_menu_height(if subtitle.is_some() { 42.0 } else { 27.0 });
     let run = Rc::new(run);
-    div()
+    menu_entry(subtitle.is_some())
         .id(id)
         .role(Role::MenuItem)
         .aria_label(label.clone())
         .tab_index(0)
-        .flex()
-        .flex_col()
-        .justify_center()
-        .min_h(px(27.))
-        .px(px(8.))
-        .py(px(3.))
         .rounded(px(4.))
         .hover(|s| s.bg(rgb(theme().active)))
         .focus_visible(|s| s.bg(rgb(theme().active)))
@@ -3492,7 +3541,7 @@ pub(super) fn menu_item(
             item.aria_description(subtitle.clone()).child(
                 elide(subtitle)
                     .text_color(rgb(theme().subtle))
-                    .text_size(px(11.)),
+                    .text_size(rems(0.6875)),
             )
         })
         .on_click(cx.listener(move |view, event, window, cx| {
@@ -3515,12 +3564,12 @@ fn add_worktree(group: Option<GroupId>, cx: &mut Context<DesktopView>) -> AnyEle
 }
 
 pub(super) fn menu_rule() -> AnyElement {
-    record_menu_height(7.0);
-    div()
-        .my(px(3.))
-        .mx(px(4.))
-        .h(px(1.))
-        .bg(rgb(theme().border))
+    menu_row(MENU_DIVIDER)
+        .flex()
+        .flex_col()
+        .justify_center()
+        .px(px(4.))
+        .child(div().h(px(1.)).bg(rgb(theme().border)))
         .into_any_element()
 }
 
@@ -3678,6 +3727,66 @@ pub(super) fn dialog_heading(title: impl Into<SharedString>) -> gpui::Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commit_popup_includes_the_last_row_at_every_ui_scale() {
+        // Ordinary commit: five commands with descriptions, six single lines
+        // including the two copy commands, and three group separators.
+        for (scale, expected) in [
+            (90, 377.),
+            (100, 418.),
+            (110, 464.),
+            (120, 496.),
+            (130, 542.),
+        ] {
+            let (_, height) = with_menu_layout(scale, || {
+                for _ in 0..5 {
+                    let _ = menu_entry(true);
+                }
+                for _ in 0..6 {
+                    let _ = menu_entry(false);
+                }
+                for _ in 0..3 {
+                    let _ = menu_row(MENU_DIVIDER);
+                }
+            });
+            assert_eq!(height, px(expected), "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn popup_rounds_each_row_and_does_not_leak_measurements() {
+        let (_, first) = with_menu_layout(110, || {
+            for _ in 0..13 {
+                let _ = menu_entry(false);
+            }
+            let (_, other) = with_menu_layout(100, || {
+                let _ = menu_entry(true);
+            });
+            assert_eq!(other, px(55.));
+        });
+        assert_eq!(first, px(400.));
+        assert_eq!(
+            with_menu_layout(100, || {
+                let _ = menu_entry(false);
+            })
+            .1,
+            px(37.)
+        );
+    }
+
+    #[test]
+    fn oversized_popup_reserves_visible_margins() {
+        let screen = Bounds::new(point(px(100.), px(35.)), size(px(950.), px(400.)));
+        let bounds = compute_popup_menu_bounds(
+            screen.origin,
+            point(px(245.), px(352.)),
+            size(px(280.), px(542.)),
+            screen,
+        );
+        assert_eq!(bounds.origin.y, px(43.));
+        assert_eq!(bounds.size.height, px(384.));
+    }
 
     /// Run alone on an interactive Windows desktop, with --ignored --test-threads=1.
     /// Real native windows are required: the test platform cannot model dialog ownership.

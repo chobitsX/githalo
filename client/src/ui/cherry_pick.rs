@@ -15,7 +15,7 @@ use super::components::*;
 use super::daily::check_indicator;
 use super::history::mono_font;
 use super::operations::{branch_label, review_detail, review_label};
-use super::overlay::{Dialog, Overlay, dialog_heading, menu_item, menu_rule};
+use super::overlay::{Dialog, Overlay, dialog_heading, menu_item, menu_label, menu_rule};
 
 pub(super) struct CherryPickDialog {
     pub(super) target: WorktreeTarget,
@@ -255,19 +255,10 @@ impl DesktopView {
             } else {
                 tr!(CHERRY_PICK_DIALOG_REPOSITORY_CURRENTLY_BUSY)
             };
-            items.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_h(px(27.))
-                    .justify_center()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_color(rgb(theme().subtle))
-                    .child("Cherry-pick / Revert / Reset")
-                    .child(div().text_size(px(11.)).child(reason))
-                    .into_any_element(),
-            );
+            items.push(menu_label(
+                tr!(CHERRY_PICK_DIALOG_COMMIT_ACTIONS),
+                Some(reason.to_owned()),
+            ));
         }
         items.push(menu_rule());
         if self.daily_can_write() {
@@ -600,19 +591,10 @@ impl DesktopView {
             } else {
                 tr!(CHERRY_PICK_DIALOG_REPOSITORY_CURRENTLY_BUSY)
             };
-            items.push(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_h(px(27.))
-                    .justify_center()
-                    .px(px(8.))
-                    .py(px(3.))
-                    .text_color(rgb(theme().subtle))
-                    .child(tr!(CHERRY_PICK_DIALOG_BATCH_CHERRY_PICK_REVERT))
-                    .child(div().text_size(px(11.)).child(reason))
-                    .into_any_element(),
-            );
+            items.push(menu_label(
+                tr!(CHERRY_PICK_DIALOG_BATCH_CHERRY_PICK_REVERT),
+                Some(reason.to_owned()),
+            ));
         }
         items.push(menu_rule());
         let all_oids = selected

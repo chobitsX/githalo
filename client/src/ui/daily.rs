@@ -3601,15 +3601,10 @@ impl DesktopView {
             }
         }
         if messages.is_empty() {
-            return vec![
-                div()
-                    .px(px(10.))
-                    .py(px(8.))
-                    .text_size(px(11.5))
-                    .text_color(rgb(theme().subtle))
-                    .child(tr!(COMMIT_NO_COMMIT_MESSAGE_HISTORY_YET))
-                    .into_any_element(),
-            ];
+            return vec![super::overlay::menu_label(
+                tr!(COMMIT_NO_COMMIT_MESSAGE_HISTORY_YET),
+                None,
+            )];
         }
         messages
             .into_iter()

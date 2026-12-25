@@ -3191,24 +3191,20 @@ fn menu_item_shortcut(
     + 'static,
 ) -> AnyElement {
     let label = label.into();
-    super::overlay::record_menu_height(27.0);
     let on_click = std::rc::Rc::new(on_click);
-    div()
+    super::overlay::menu_entry(false)
         .id(id)
         .role(Role::MenuItem)
         .aria_label(label.clone())
         .tab_index(0)
-        .px(px(8.))
-        .py(px(4.))
-        .min_h(px(27.))
         .rounded(px(4.))
-        .flex()
+        .flex_row()
         .items_center()
         .justify_between()
         .gap(px(14.))
         .hover(|s| s.bg(rgb(theme().active)))
         .focus_visible(|s| s.bg(rgb(theme().active)))
-        .child(div().text_color(rgb(theme().text)).child(label))
+        .child(elide(label))
         .child(
             div()
                 .flex_shrink_0()

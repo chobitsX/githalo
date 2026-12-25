@@ -274,6 +274,7 @@ cherry-pick-dialog-append-source-commit-reference-git-cherry-pick-x = 在提交�
 cherry-pick-dialog-apply-oldest-newest-onto = 按从旧到新顺序应用到 { $target-branch }
 cherry-pick-dialog-apply-onto = 将 { $short } 应用到 { $target-branch }
 cherry-pick-dialog-batch-cherry-pick-commits = 批量 Cherry-pick（{ $count } 条提交）
+cherry-pick-dialog-commit-actions = Cherry-pick / Revert / Reset
 cherry-pick-dialog-batch-cherry-pick-revert = 批量 Cherry-pick / Revert
 cherry-pick-dialog-batch-revert-commits = 批量 Revert（{ $count } 条提交）
 cherry-pick-dialog-busy = 已有进行中的 Git 冲突/恢复操作，请先继续或中止
