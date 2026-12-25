@@ -26,6 +26,9 @@ enum NestedDialogSource {
         folder_name: String,
         target_group: Option<GroupId>,
         target_group_label: String,
+        by_folder: bool,
+        refresh: Option<std::sync::Arc<githalo::workspace::FolderChanges>>,
+        incomplete: bool,
     },
 }
 
@@ -35,6 +38,9 @@ pub(super) enum NestedPlacementChoice {
     Primary,
     /// Create a new named business group.
     NewGroup,
+    /// One group with first-level folder headings (`<task>/<project>` worktree layouts;
+    /// Container source only).
+    ByFolder,
 }
 
 pub(super) struct AdoptNestedDialog {
@@ -53,7 +59,27 @@ impl AdoptNestedDialog {
             _ => None,
         }
     }
+    fn refresh(&self) -> Option<&githalo::workspace::FolderChanges> {
+        match &self.source {
+            NestedDialogSource::Container { refresh, .. } => refresh.as_deref(),
+            _ => None,
+        }
+    }
     fn toggle_matches(&mut self, select: bool) {
+        if select
+            && let NestedDialogSource::Container {
+                refresh: Some(review),
+                ..
+            } = &self.source
+        {
+            for r in &self.choices.repos {
+                if !review.is_missing(&r.root) {
+                    self.choices.selected.insert(r.root.clone());
+                }
+            }
+            self.error = None;
+            return;
+        }
         self.choices.toggle_matches(select);
         self.error = None;
     }
@@ -106,7 +132,7 @@ impl DesktopView {
         if self.overlay.is_some() {
             return;
         }
-        let Some(discovery) = self.workspace.container_discovery.clone() else {
+        let Some(discovery) = self.workspace.container_discovery.take() else {
             return;
         };
         self.open_container_import_dialog(discovery, window, cx);
@@ -130,11 +156,19 @@ impl DesktopView {
         };
         let default_placement = if discovery.group.is_some() {
             NestedPlacementChoice::Primary
+        } else if discovery.repos.iter().all(|r| r.top_folder().is_some()) {
+            NestedPlacementChoice::ByFolder
         } else {
             NestedPlacementChoice::NewGroup
         };
         // Dropped non-repository folders keep their existing bulk import default.
-        let choices = RepoChoices::quick(discovery.repos);
+        let by_folder =
+            discovery.refresh.is_none() && discovery.repos.iter().any(|r| r.top_folder().is_some());
+        let choices = if discovery.refresh.is_some() {
+            RepoChoices::unchecked(discovery.repos)
+        } else {
+            RepoChoices::quick(discovery.repos)
+        };
         let group_name = cx.new(|cx| {
             TextField::new(
                 msg::UI_NESTED_ENTER_NEW_GROUP_NAME,
@@ -152,6 +186,9 @@ impl DesktopView {
                 folder_name: discovery.folder_name,
                 target_group: discovery.group,
                 target_group_label,
+                by_folder,
+                refresh: discovery.refresh,
+                incomplete: discovery.incomplete,
             },
             choices,
             placement: default_placement,
@@ -187,6 +224,7 @@ impl DesktopView {
                 container_root,
                 target_group,
                 target_group_label,
+                ..
             } => (
                 tr_format!(UiNestedGitRepositoriesFound, folder_name, total),
                 container_root.display().to_string(),
@@ -198,6 +236,14 @@ impl DesktopView {
             ),
             NestedDialogSource::Parent(_) => (String::new(), String::new(), String::new()),
         };
+        let refresh = form.refresh();
+        let by_folder = matches!(
+            form.source,
+            NestedDialogSource::Container {
+                by_folder: true,
+                ..
+            }
+        );
         let choice_card = |id: &'static str,
                            active: bool,
                            title: String,
@@ -253,14 +299,9 @@ impl DesktopView {
                                 .text_color(rgb(theme().text)),
                         ),
                 )
-                .child(
-                    div()
-                        .pl(px(16.))
-                        .text_size(px(11.))
-                        .line_height(px(15.))
-                        .text_color(rgb(theme().muted))
-                        .child(desc),
-                )
+                .tooltip(tooltip(desc))
+                .focus_visible(|s| s.bg(rgb(theme().hover)))
+                .cursor_pointer()
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &mut view.overlay {
                         form.placement = choice;
@@ -272,13 +313,52 @@ impl DesktopView {
 
         let warning = if ready && form.truncated {
             Some(tr!(NESTED_LIMIT))
-        } else if ready && scan.is_some_and(ScanPanel::unreadable) {
+        } else if ready
+            && (scan.is_some_and(ScanPanel::unreadable)
+                || matches!(
+                    form.source,
+                    NestedDialogSource::Container {
+                        incomplete: true,
+                        ..
+                    }
+                ))
+        {
             Some(tr!(NESTED_UNREADABLE))
         } else {
             None
         };
         let header = if let Some(panel) = scan {
             self.scan_heading(panel, warning, cx)
+        } else if let Some(review) = refresh {
+            let (added, missing) = review.counts();
+            let name = match &form.source {
+                NestedDialogSource::Container {
+                    target_group_label, ..
+                } => target_group_label.as_str(),
+                _ => unreachable!(),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(5.))
+                .child(dialog_heading(tr_format!(FolderReviewTitle, name)))
+                .child(
+                    elide(subtitle)
+                        .text_size(px(11.))
+                        .text_color(rgb(theme().subtle)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme().muted))
+                        .child(tr!(FOLDER_REVIEW_DESCRIPTION)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme().text))
+                        .child(tr_format!(FolderReviewSummary, added, missing)),
+                )
         } else {
             div()
                 .flex()
@@ -289,7 +369,11 @@ impl DesktopView {
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(theme().muted))
-                        .child(tr!(UI_NESTED_LIST_ONLY)),
+                        .child(if form.placement == NestedPlacementChoice::ByFolder {
+                            tr!(FOLDER_ONE_LEVEL)
+                        } else {
+                            tr!(UI_NESTED_LIST_ONLY)
+                        }),
                 )
                 .child(
                     elide(subtitle)
@@ -300,10 +384,24 @@ impl DesktopView {
                     div()
                         .flex()
                         .gap(px(8.))
+                        .when(by_folder, |row| {
+                            row.child(choice_card(
+                                "nested-mode-by-folder",
+                                form.placement == NestedPlacementChoice::ByFolder,
+                                tr!(UI_NESTED_GROUP_BY_SUBFOLDER).into(),
+                                tr!(FOLDER_ONE_LEVEL).into(),
+                                NestedPlacementChoice::ByFolder,
+                            ))
+                        })
                         .child(choice_card(
                             "nested-mode-new-group",
                             form.placement == NestedPlacementChoice::NewGroup,
-                            tr!(UI_NESTED_CREATE_GROUP_FOLDER_RECOMMENDED).into(),
+                            if by_folder {
+                                tr!(FOLDER_NEW_GROUP)
+                            } else {
+                                tr!(UI_NESTED_CREATE_GROUP_FOLDER_RECOMMENDED)
+                            }
+                            .into(),
                             tr!(UI_NESTED_CREATE_DEDICATED_GROUP_MONITOR_FETCH_ALL_IMPORTED).into(),
                             NestedPlacementChoice::NewGroup,
                         ))
@@ -325,8 +423,13 @@ impl DesktopView {
         } else {
             let extra =
                 (usize::from(warning.is_some()) + usize::from(form.error.is_some())) as f32 * 30.;
-            let available =
-                (viewport_height - px(315. + 75. * scale + extra)).clamp(px(55.), px(280.));
+            let available = (viewport_height
+                - px(if refresh.is_some() {
+                    228. + 50. * scale + extra
+                } else {
+                    255. + 75. * scale + extra
+                }))
+            .clamp(px(28.), px(280.));
             (px(28.) * matched as f32).min(available)
         };
         let selection_summary = if reviewing {
@@ -392,7 +495,9 @@ impl DesktopView {
                                 .child(
                                     text_button(
                                         "nested-select-all",
-                                        if filtered {
+                                        if refresh.is_some() {
+                                            tr!(FOLDER_ADD_ALL)
+                                        } else if filtered {
                                             tr!(NESTED_MATCHES)
                                         } else {
                                             tr!(COMMON_SELECT_ALL)
@@ -528,6 +633,24 @@ impl DesktopView {
                                                 row.hover(|s| s.bg(rgb(theme().hover)))
                                             })
                                             .child(super::daily::check_indicator(checked))
+                                            .when_some(form.refresh(), |row, review| {
+                                                let missing = review.is_missing(&repo.root);
+                                                row.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgb(if missing {
+                                                            theme().warning
+                                                        } else {
+                                                            theme().success
+                                                        }))
+                                                        .child(if missing {
+                                                            tr!(FOLDER_REVIEW_DETACH)
+                                                        } else {
+                                                            tr!(FOLDER_REVIEW_ADD)
+                                                        }),
+                                                )
+                                            })
                                             .child(icon(
                                                 Icon::RepoBook,
                                                 if checked {
@@ -607,7 +730,9 @@ impl DesktopView {
                 })
             });
 
-        let confirm_label = if needs_review {
+        let confirm_label = if refresh.is_some() {
+            tr_format!(FolderReviewApply, count = selected_count)
+        } else if needs_review {
             tr_format!(NestedReviewSelected, count = selected_count)
         } else if is_parent_mode {
             tr_format!(UiNestedAdoptSelected, selected_count)
@@ -855,11 +980,34 @@ impl DesktopView {
                 let scope = panel.scope();
                 self.close_overlay(window, cx);
                 let mode = match placement {
-                    NestedPlacementChoice::Primary => NestedAdoptMode::UnderParent,
+                    NestedPlacementChoice::Primary | NestedPlacementChoice::ByFolder => {
+                        NestedAdoptMode::UnderParent
+                    }
                     NestedPlacementChoice::NewGroup => NestedAdoptMode::NewGroup(group_name),
                 };
                 self.workspace.adopt_scanned(parent, scope, paths, mode);
                 cx.notify();
+            }
+            NestedDialogSource::Container {
+                refresh: Some(review),
+                ..
+            } => {
+                let review = review.clone();
+                self.close_overlay(window, cx);
+                self.dispatch(Action::ApplyFolderChanges { review, paths }, cx);
+            }
+            NestedDialogSource::Container { container_root, .. }
+                if placement == NestedPlacementChoice::ByFolder =>
+            {
+                let container_root = container_root.clone();
+                self.close_overlay(window, cx);
+                self.dispatch(
+                    Action::ImportContainerByFolder {
+                        container: container_root,
+                        paths,
+                    },
+                    cx,
+                );
             }
             NestedDialogSource::Container { target_group, .. } => {
                 let target_group = *target_group;

@@ -78,6 +78,9 @@ impl Workspace {
             return;
         }
         self.browse.explicit_empty = false;
+        if self.selected != id {
+            self.hidden_selected_folder = None;
+        }
         self.selected = id;
         self.active_linked = None;
         self.reload_active_context(true);
@@ -177,6 +180,9 @@ impl Workspace {
         }
         let id = target.map(|t| t.id);
         self.browse.explicit_empty = id.is_none();
+        if self.selected != id {
+            self.hidden_selected_folder = None;
+        }
         self.selected = id;
         self.active_linked = None;
         self.panel = panel;

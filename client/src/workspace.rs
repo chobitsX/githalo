@@ -3,9 +3,11 @@ mod batch;
 mod browse_cache;
 pub use batch::{BatchOperation, BatchPhase, BatchRow, BatchStatus, RepoBatch};
 mod cherry_pick;
+mod containers;
 mod daily;
 mod details;
 mod discovery;
+pub use containers::FolderChanges;
 mod file_search;
 mod ignored;
 mod indicators;
@@ -43,7 +45,7 @@ pub use crate::project_files::{
     TextEncoding,
 };
 pub use crate::registry::GroupId;
-use crate::registry::{Registry, RegistryBoard, RegistryError};
+use crate::registry::{GroupContainer, Registry, RegistryBoard, RegistryError};
 pub use crate::worktree::WorktreeId;
 use crate::worktree::{SyncSnapshot, UpstreamConfig, WorktreeTarget};
 use async_channel::Receiver;
@@ -132,6 +134,8 @@ impl RemovalImpact {
 pub struct ContainerDiscovery {
     pub container: PathBuf,
     pub folder_name: String,
+    pub refresh: Option<Arc<FolderChanges>>,
+    pub incomplete: bool,
     pub group: Option<GroupId>,
     pub repos: Vec<DiscoveredNestedRepo>,
     pub truncated: bool,
@@ -304,6 +308,19 @@ pub enum Action {
         paths: Vec<PathBuf>,
         new_group_name: Option<String>,
         group: Option<GroupId>,
+    },
+    /// Import into one group for `container`, shown under its first-level folders.
+    ImportContainerByFolder {
+        container: PathBuf,
+        paths: Vec<PathBuf>,
+    },
+    ToggleGroupFolder(GroupId, String),
+    /// Read-only. Only explicit review can change this group's membership.
+    SyncContainer(GroupId),
+    CancelContainerScan(GroupId),
+    ApplyFolderChanges {
+        review: Arc<FolderChanges>,
+        paths: Vec<PathBuf>,
     },
     ClearContainerDiscovery,
     ScanUnscannedDirty,
@@ -490,6 +507,10 @@ enum Event {
         outcome: NestedScanOutcome,
         manual: bool,
     },
+    FolderScanned {
+        serial: u64,
+        result: Result<Box<ContainerDiscovery>, String>,
+    },
     ContainerScan {
         container: PathBuf,
         group: Option<GroupId>,
@@ -525,6 +546,9 @@ pub struct Workspace {
     preferred_start: Vec<WorktreeId>,
     pub groups: Vec<GroupView>,
     pub repos: Vec<RepoRow>,
+    pub group_containers: BTreeMap<GroupId, GroupContainer>,
+    folder_scan: Option<(GroupId, u64, Arc<()>)>,
+    pub(crate) hidden_selected_folder: Option<(GroupId, WorktreeId)>,
     repository_notes: BTreeMap<WorktreeId, Arc<str>>,
     pub nested: BTreeMap<WorktreeId, NestedChildrenView>,
     nested_index: discovery::NestedIndex,
@@ -663,6 +687,9 @@ impl Workspace {
                 preferred_start: Vec::new(),
                 groups: vec![],
                 repos: vec![],
+                group_containers: BTreeMap::new(),
+                folder_scan: None,
+                hidden_selected_folder: None,
                 repository_notes: BTreeMap::new(),
                 nested: BTreeMap::new(),
                 nested_index: Default::default(),
@@ -1028,6 +1055,11 @@ impl Workspace {
                 continue;
             }
             for &member in &group.members {
+                if let Some(gid) = group.id
+                    && !self.folder_visible(gid, member)
+                {
+                    continue;
+                }
                 visible.insert(member);
                 if let Some(nested) = self.nested.get(&member)
                     && nested.expanded
@@ -1130,6 +1162,15 @@ impl Workspace {
                 }),
                 Err(err) => store.run(move |_| Err(err)),
             });
+    }
+
+    /// Folder heading a group member is shown under, for groups imported from a container.
+    pub fn group_folder(&self, group: Option<GroupId>, member: WorktreeId) -> Option<&str> {
+        self.group_containers
+            .get(&group?)?
+            .folders
+            .get(&member)
+            .map(AsRef::as_ref)
     }
 
     pub fn repository_note(&self, id: WorktreeId) -> Option<&Arc<str>> {
@@ -1365,6 +1406,7 @@ impl Workspace {
             }
             Action::AddRepo { path, group } => self.add_repository(path, group, String::new()),
             Action::AddRepos { paths, group } => {
+                self.folder_scan = None;
                 if paths.is_empty() {
                     return;
                 }
@@ -1721,6 +1763,95 @@ impl Workspace {
                     });
                 });
             }
+            Action::ImportContainerByFolder { container, paths } => {
+                self.container_discovery = None;
+                if paths.is_empty() {
+                    return;
+                }
+                let store = self.runtime.store_handle();
+                self.runtime.status.execute(move || {
+                    let Ok(container) = std::fs::canonicalize(&container) else {
+                        store.run(|_| Err(tr!(NESTED_RESCAN_CHANGED).to_owned()));
+                        return;
+                    };
+                    let roots = match containers::verified_roots(&container, paths) {
+                        Ok(roots) => roots,
+                        Err(err) => {
+                            store.run(move |_| Err(err));
+                            return;
+                        }
+                    };
+                    let name = container_name(&container);
+                    store.run(move |db| {
+                        db.register_container(&container, &name, &roots)
+                            .map_err(|e| e.to_string())?;
+                        Ok(Event::Board {
+                            board: db.board().map_err(|e| e.to_string())?,
+                            reload: false,
+                            notice: None,
+                        })
+                    });
+                });
+            }
+            Action::SyncContainer(group) => self.scan_folder(group),
+            Action::CancelContainerScan(group) => {
+                if self.scanning_folder(group) {
+                    self.folder_scan = None;
+                    self.message = None;
+                }
+            }
+            Action::ApplyFolderChanges { review, paths } => {
+                self.apply_folder_changes(review, paths)
+            }
+            Action::ToggleGroupFolder(group, folder) => {
+                let Some(container) = self.group_containers.get(&group) else {
+                    return;
+                };
+                let current = self
+                    .selected
+                    .filter(|id| self.group_folder(Some(group), *id) == Some(folder.as_str()));
+                let expanded = container.collapsed.contains(&folder)
+                    && current.is_none_or(|id| self.hidden_selected_folder == Some((group, id)));
+                let Some(container) = self.group_containers.get_mut(&group) else {
+                    return;
+                };
+                if expanded {
+                    container.collapsed.remove(&folder);
+                    self.hidden_selected_folder = None;
+                } else {
+                    container.collapsed.insert(folder.clone());
+                    self.hidden_selected_folder = current.map(|id| (group, id));
+                }
+                let refresh: Vec<_> = if expanded {
+                    container
+                        .folders
+                        .iter()
+                        .filter_map(|(&id, f)| (f.as_ref() == folder).then_some(id))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if self.auto_fetch.scope == crate::i18n::AutoFetchScope::ActiveAndVisibleTopLevel {
+                    self.rebuild_auto_fetch_scope();
+                }
+                for id in refresh {
+                    if self.repo(id).is_some_and(|r| r.stale || !r.has_status()) {
+                        self.start_status_if_changed(id);
+                    }
+                    if self
+                        .repo(id)
+                        .is_some_and(|r| r.dirty_stale || r.local_changes.is_none())
+                    {
+                        self.start_dirty_check(id);
+                    }
+                }
+                self.bump_board_version();
+                self.runtime.store(move |db| {
+                    db.set_group_folder_expanded(group, &folder, expanded)
+                        .map_err(|e| e.to_string())?;
+                    Ok(Event::Noop)
+                });
+            }
             Action::ClearContainerDiscovery => {
                 self.container_discovery = None;
             }
@@ -1954,6 +2085,7 @@ impl Workspace {
                 outcome,
                 manual,
             } => self.apply_nested_scan(target, outcome, manual),
+            Event::FolderScanned { serial, result } => self.finish_folder_scan(serial, result),
             Event::ContainerScan {
                 container,
                 group,
@@ -1968,6 +2100,7 @@ impl Workspace {
         self.catalog_version = self.catalog_version.wrapping_add(1);
         self.ready = true;
         self.repository_notes = board.notes;
+        self.group_containers = board.containers;
         let previous = self.owner_target();
         let mut old: BTreeMap<_, _> = std::mem::take(&mut self.repos)
             .into_iter()
@@ -2283,19 +2416,25 @@ impl Workspace {
             return;
         }
         self.message = None;
-        let folder_name = container
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| "Repositories".to_owned());
+        let folder_name = container_name(&container);
         self.container_discovery = Some(ContainerDiscovery {
             container,
             folder_name,
+            refresh: None,
+            incomplete: outcome.incomplete,
             group,
             repos: outcome.repos,
             truncated: outcome.truncated,
         });
     }
+}
+
+fn container_name(container: &Path) -> String {
+    container
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or_else(|| "Repositories".to_owned())
 }
 
 /// Resolves and deduplicates repository roots, parallelizing across worker threads when importing

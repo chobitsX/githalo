@@ -1518,6 +1518,257 @@ fn nested_repositories_discover_async_adopt_under_parent_and_support_container_f
 }
 
 #[test]
+fn container_import_by_folder_keeps_one_group_with_folder_headings() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let main = clone_worktree(&root, &remote, "main-clone", "base");
+    let container = root.join("git_work");
+    let link = |path: &str| {
+        let path = container.join(path);
+        let path = path.to_str().unwrap();
+        git(&main, &["worktree", "add", "--quiet", "--detach", path]);
+    };
+    link("task-a/web");
+    link("task-a/api");
+    link("task-b/web");
+    link("loose");
+
+    let database = root.join("by-folder.sqlite3");
+    let mut harness = Harness::open(&database);
+    let import = |harness: &mut Harness, count: usize| {
+        harness.workspace.dispatch(Action::AddRepos {
+            paths: vec![container.clone()],
+            group: None,
+        });
+        harness.wait("scan task worktrees", |ws| {
+            ws.container_discovery
+                .as_ref()
+                .is_some_and(|d| d.repos.len() == count)
+        });
+        let found = harness.workspace.container_discovery.clone().unwrap();
+        harness.workspace.dispatch(Action::ImportContainerByFolder {
+            container: found.container,
+            paths: found.repos.into_iter().map(|r| r.root).collect(),
+        });
+        harness.wait("import task worktrees", |ws| ws.repos.len() == count);
+    };
+    let folders = |ws: &Workspace| -> Vec<Option<String>> {
+        let groups: Vec<_> = ws.groups.iter().filter(|g| g.id.is_some()).collect();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(
+            groups[0].members.len(),
+            ws.group_containers[&groups[0].id.unwrap()].members.len()
+        );
+        let mut folders: Vec<_> = groups[0]
+            .members
+            .iter()
+            .map(|&id| ws.group_folder(groups[0].id, id).map(str::to_owned))
+            .collect();
+        folders.sort();
+        folders
+    };
+    let named = |name: &str| Some(name.to_owned());
+
+    import(&mut harness, 4);
+    assert_eq!(harness.workspace.groups[0].name, "git_work");
+    assert_eq!(
+        folders(&harness.workspace),
+        [None, named("task-a"), named("task-a"), named("task-b")]
+    );
+
+    // A renamed group is still found by its directory and receives new worktrees.
+    let group = harness.workspace.groups[0].id.unwrap();
+    harness.workspace.dispatch(Action::RenameGroup {
+        id: group,
+        name: "Tasks".into(),
+    });
+    harness
+        .workspace
+        .dispatch(Action::ToggleGroupFolder(group, "task-a".into()));
+    link("task-c/web");
+    import(&mut harness, 5);
+    assert_eq!(harness.workspace.groups[0].name, "Tasks");
+    assert_eq!(folders(&harness.workspace)[4], named("task-c"));
+
+    // Refresh is read-only until the user confirms individual membership changes.
+    // A tab switch reveals its task without overriding the stored collapse preference.
+    let task_a = harness
+        .workspace
+        .repos
+        .iter()
+        .find(|r| r.target.root.ends_with("task-a/web"))
+        .unwrap()
+        .target
+        .id;
+    let task_b = harness
+        .workspace
+        .repos
+        .iter()
+        .find(|r| r.target.root.ends_with("task-b/web"))
+        .unwrap()
+        .target
+        .id;
+    harness.workspace.dispatch(Action::Select(task_b));
+    assert!(!harness.workspace.folder_visible(group, task_a));
+    harness.workspace.dispatch(Action::Select(task_a));
+    assert!(harness.workspace.folder_visible(group, task_a));
+    harness.workspace.dispatch(Action::Select(task_b));
+    fs::remove_dir_all(container.join("task-b")).unwrap();
+    fs::remove_file(container.join("task-c/web/.git")).unwrap();
+    link("task-d/web");
+    let version = harness.workspace.board_version;
+    harness.workspace.dispatch(Action::SyncContainer(group));
+    assert_eq!(harness.workspace.board_version, version);
+    harness
+        .workspace
+        .dispatch(Action::CancelContainerScan(group));
+    assert!(!harness.workspace.scanning_folder(group));
+    harness.workspace.dispatch(Action::SyncContainer(group));
+    harness.workspace.dispatch(Action::SyncContainer(group));
+    harness.wait("review the folder", |ws| ws.container_discovery.is_some());
+    let proposed = harness.workspace.container_discovery.clone().unwrap();
+    let review = proposed.refresh.unwrap();
+    assert_eq!(review.counts(), (1, 2));
+    assert_eq!(harness.workspace.repos.len(), 5);
+    assert!(harness.workspace.groups[0].members.contains(&task_b));
+    let paths = proposed.repos.into_iter().map(|r| r.root).collect();
+    harness
+        .workspace
+        .dispatch(Action::ApplyFolderChanges { review, paths });
+    harness.wait("refresh the container", |ws| {
+        ws.repos
+            .iter()
+            .any(|r| r.target.root.ends_with("task-d/web"))
+    });
+    assert_eq!(
+        folders(&harness.workspace),
+        [None, named("task-a"), named("task-a"), named("task-d")]
+    );
+    assert!(container.join("task-c/web").is_dir());
+
+    // An unavailable container must not empty the group.
+    let moved = root.join("moved");
+    fs::rename(&container, &moved).unwrap();
+    harness.workspace.message = None;
+    harness.workspace.dispatch(Action::SyncContainer(group));
+    harness.wait("report the missing container", |ws| {
+        !ws.scanning_folder(group) && ws.message.is_some()
+    });
+    assert!(harness.workspace.container_discovery.is_none());
+    assert_eq!(harness.workspace.groups[0].members.len(), 4);
+    assert_eq!(harness.workspace.repos.len(), 6);
+    assert!(
+        harness
+            .workspace
+            .groups
+            .iter()
+            .any(|g| g.id.is_none() && g.members.contains(&task_b))
+    );
+    fs::rename(&moved, &container).unwrap();
+    drop(harness);
+
+    let harness = Harness::open(&database);
+    let collapsed = &harness.workspace.group_containers[&group].collapsed;
+    assert_eq!(collapsed.iter().collect::<Vec<_>>(), ["task-a"]);
+}
+
+#[test]
+fn container_refresh_preserves_nested_repositories_and_reports_a_truncated_scan() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let remote = bare_remote(&root);
+    let main = clone_worktree(&root, &remote, "main-clone", "base");
+    let container = root.join("git_work");
+    let link = |path: &str| {
+        let path = container.join(path);
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "--quiet",
+                "--detach",
+                path.to_str().unwrap(),
+            ],
+        );
+        path
+    };
+    let parent_root = link("task-a/web");
+    let child_root = link("task-a/web/sub");
+    let kept = link("task-b/web");
+
+    let mut harness = Harness::open(&root.join("refresh.sqlite3"));
+    harness.workspace.dispatch(Action::ImportContainerByFolder {
+        container: container.clone(),
+        paths: vec![parent_root.clone(), kept.clone()],
+    });
+    harness.wait("import task worktrees", |ws| ws.repos.len() == 2);
+    let group = harness.workspace.groups[0].id.unwrap();
+    let parent = harness
+        .workspace
+        .repos
+        .iter()
+        .find(|r| r.target.root == parent_root)
+        .unwrap()
+        .target
+        .id;
+    harness.workspace.dispatch(Action::AdoptNested {
+        parent,
+        paths: vec![child_root.clone()],
+        mode: NestedAdoptMode::UnderParent,
+    });
+    harness.wait("attach the nested worktree", |ws| ws.repos.len() == 3);
+
+    // The parent may briefly lose its marker while the nested checkout stays valid.
+    let child = harness.workspace.nested[&parent].children[0];
+    let saved = root.join("marker");
+    fs::rename(parent_root.join(".git"), &saved).unwrap();
+    harness.workspace.dispatch(Action::SyncContainer(group));
+    harness.wait("report the missing parent", |ws| {
+        ws.container_discovery.is_some()
+    });
+    let review = harness
+        .workspace
+        .container_discovery
+        .clone()
+        .unwrap()
+        .refresh
+        .unwrap();
+    assert_eq!(review.counts(), (0, 1));
+    assert_eq!(
+        harness.workspace.repo(child).unwrap().target.root,
+        child_root
+    );
+    fs::rename(&saved, parent_root.join(".git")).unwrap();
+    harness.workspace.message = None;
+    harness.workspace.dispatch(Action::ApplyFolderChanges {
+        review,
+        paths: vec![parent_root.clone()],
+    });
+    harness.wait("reject an obsolete removal", |ws| {
+        ws.message
+            .as_ref()
+            .is_some_and(|msg| msg.contains("Scan again"))
+    });
+    assert!(harness.workspace.groups[0].members.contains(&parent));
+    assert_eq!(harness.workspace.nested[&parent].children, [child]);
+    fs::rename(parent_root.join(".git"), &saved).unwrap();
+
+    // An incomplete scan must not claim that the folder is up to date.
+    for i in 0..=githalo::nested::DEFAULT_MAX_DIRS {
+        fs::create_dir(container.join(format!("a{i:05}"))).unwrap();
+    }
+    harness.workspace.message = None;
+    harness.workspace.dispatch(Action::SyncContainer(group));
+    harness.wait("report the truncated scan", |ws| !ws.scanning_folder(group));
+    assert!(harness.workspace.container_discovery.is_none());
+    assert_eq!(harness.workspace.repos.len(), 3);
+    let message = harness.workspace.message.as_deref().unwrap();
+    assert!(message.contains("safety limit"), "{message}");
+}
+
+#[test]
 #[ignore = "manual timing benchmark"]
 fn first_release_timings() {
     const WORKTREES: usize = 8;

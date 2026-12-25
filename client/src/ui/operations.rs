@@ -139,8 +139,8 @@ struct RemoteChoice {
 
 impl RemoteChoice {
     fn diverged(&self) -> bool {
-        self.last.as_deref().map_or_else(
-            || self.branch.ahead > 0 && self.branch.behind > 0,
+        self.last.as_deref().map_or(
+            self.branch.ahead > 0 && self.branch.behind > 0,
             RemotePreview::is_known_diverged,
         )
     }

@@ -28,6 +28,20 @@ const REPOSITORY_NOTES: &str = "
     ) STRICT;
 ";
 
+// Optional extension to v3, like the notes. Older clients show these groups flat.
+const GROUP_CONTAINERS: &str = "
+    CREATE TABLE IF NOT EXISTS group_containers (
+        group_id INTEGER PRIMARY KEY REFERENCES groups(id) ON DELETE CASCADE,
+        root BLOB NOT NULL UNIQUE
+    ) STRICT;
+
+    CREATE TABLE IF NOT EXISTS collapsed_group_folders (
+        group_id INTEGER NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+        folder TEXT NOT NULL,
+        PRIMARY KEY (group_id, folder)
+    ) STRICT, WITHOUT ROWID;
+";
+
 const SCHEMA_V1: &str = "
     CREATE TABLE worktrees (
         id INTEGER PRIMARY KEY AUTOINCREMENT CHECK (id > 0),
@@ -130,11 +144,32 @@ pub struct RegistryNested {
     pub children: Vec<WorktreeId>,
 }
 
+/// Directory a group was imported from. Members are shown under its first-level folders.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GroupContainer {
+    pub root: PathBuf,
+    pub collapsed: BTreeSet<String>,
+    /// Built once on the store worker. Refresh takes a constant-time snapshot.
+    pub members: Arc<[WorktreeTarget]>,
+    pub folders: BTreeMap<WorktreeId, Arc<str>>,
+}
+
+impl GroupContainer {
+    /// First-level folder holding `repo`, or `None` for a direct child or an outside path.
+    pub fn folder_under<'a>(root: &Path, repo: &'a Path) -> Option<&'a OsStr> {
+        let mut parts = repo.strip_prefix(root).ok()?.components();
+        let folder = parts.next()?;
+        parts.next()?;
+        Some(folder.as_os_str())
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RegistryBoard {
     pub worktrees: Vec<WorktreeTarget>,
     pub notes: BTreeMap<WorktreeId, Arc<str>>,
     pub groups: Vec<RegistryGroup>,
+    pub containers: BTreeMap<GroupId, GroupContainer>,
     pub ungrouped_expanded: bool,
     pub nested: BTreeMap<WorktreeId, RegistryNested>,
     pub dismissed_nested: BTreeMap<WorktreeId, Vec<PathBuf>>,
@@ -262,6 +297,7 @@ impl Registry {
         }
 
         connection.execute_batch(REPOSITORY_NOTES)?;
+        connection.execute_batch(GROUP_CONTAINERS)?;
         Ok(Self { connection })
     }
 
@@ -315,6 +351,50 @@ impl Registry {
                     .members
                     .push(worktree);
             }
+        }
+        let mut containers = {
+            let mut statement =
+                transaction.prepare("SELECT group_id, root FROM group_containers")?;
+            statement
+                .query_map([], |row| {
+                    Ok((
+                        GroupId(row.get(0)?),
+                        GroupContainer {
+                            root: PathBuf::from(read_os_string(row, 1)?),
+                            collapsed: BTreeSet::new(),
+                            members: Arc::default(),
+                            folders: BTreeMap::new(),
+                        },
+                    ))
+                })?
+                .collect::<rusqlite::Result<BTreeMap<_, _>>>()?
+        };
+        {
+            let mut statement =
+                transaction.prepare("SELECT group_id, folder FROM collapsed_group_folders")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(container) = containers.get_mut(&GroupId(row.get(0)?)) {
+                    container.collapsed.insert(row.get(1)?);
+                }
+            }
+        }
+        for (&id, container) in &mut containers {
+            let group = groups.get(&id).ok_or(RegistryError::UnknownGroup(id))?;
+            let mut members = Vec::with_capacity(group.members.len());
+            for &member in &group.members {
+                let i = worktrees
+                    .binary_search_by_key(&member, |w| w.id)
+                    .map_err(|_| RegistryError::UnknownWorktree(member))?;
+                let target = &worktrees[i];
+                if let Some(folder) = GroupContainer::folder_under(&container.root, &target.root) {
+                    container
+                        .folders
+                        .insert(member, Arc::from(folder.to_string_lossy()));
+                }
+                members.push(target.clone());
+            }
+            container.members = members.into();
         }
         let ungrouped_expanded = transaction.query_row(
             "SELECT ungrouped_expanded FROM board_preferences WHERE id = 1",
@@ -370,6 +450,7 @@ impl Registry {
             worktrees,
             notes,
             groups: groups.into_values().collect(),
+            containers,
             ungrouped_expanded,
             nested,
             dismissed_nested,
@@ -753,6 +834,115 @@ impl Registry {
             ids.push(id);
         }
         Ok(ids)
+    }
+
+    /// Imports `roots` into the group bound to `container`, creating it on the first import.
+    pub fn register_container(
+        &mut self,
+        container: &Path,
+        name: &str,
+        roots: &[PathBuf],
+    ) -> Result<()> {
+        let name = group_name(name)?;
+        let container = encode_root(container)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing = transaction
+            .query_row(
+                "SELECT group_id FROM group_containers WHERE root = ?1",
+                [container.as_ref()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let group = GroupId(match existing {
+            Some(id) => id,
+            None => {
+                transaction.execute("INSERT INTO groups (name) VALUES (?1)", [name])?;
+                let id = transaction.last_insert_rowid();
+                transaction.execute(
+                    "INSERT INTO group_containers (group_id, root) VALUES (?1, ?2)",
+                    params![id, container.as_ref()],
+                )?;
+                id
+            }
+        });
+        Self::register_roots(&transaction, roots, Some(group))?;
+        transaction.execute(
+            "UPDATE groups SET expanded = 1 WHERE id = ?1",
+            [group.get()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Apply an explicitly reviewed membership delta. Never unregister a
+    /// worktree here: notes, nested edges and other groups belong to the user.
+    pub(crate) fn apply_folder_changes(
+        &mut self,
+        group: GroupId,
+        container: &Path,
+        expected: &[WorktreeTarget],
+        add: &[PathBuf],
+        detach: &[WorktreeId],
+    ) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let bound: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM group_containers WHERE group_id=?1 AND root=?2)",
+            params![group.get(), encode_root(container)?],
+            |row| row.get(0),
+        )?;
+        if !bound
+            || add
+                .iter()
+                .any(|p| p == container || !p.starts_with(container))
+        {
+            return Err(RegistryError::ScanTargetChanged);
+        }
+        {
+            let mut st = tx.prepare(
+                "SELECT w.id,w.root,w.path_revision FROM worktrees w
+                JOIN group_members m ON w.id=m.worktree_id WHERE m.group_id=?1 ORDER BY w.id",
+            )?;
+            let mut rows = st.query([group.get()])?;
+            for target in expected {
+                let row = rows.next()?.ok_or(RegistryError::ScanTargetChanged)?;
+                if read_worktree(row)? != *target {
+                    return Err(RegistryError::ScanTargetChanged);
+                }
+            }
+            if rows.next()?.is_some() {
+                return Err(RegistryError::ScanTargetChanged);
+            }
+        }
+        for &id in detach {
+            if expected.binary_search_by_key(&id, |t| t.id).is_err() {
+                return Err(RegistryError::ScanTargetChanged);
+            }
+            delete_member(&tx, id, group)?;
+        }
+        Self::register_roots(&tx, add, Some(group))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_group_folder_expanded(
+        &mut self,
+        group: GroupId,
+        folder: &str,
+        expanded: bool,
+    ) -> Result<()> {
+        self.connection.execute(
+            if expanded {
+                "DELETE FROM collapsed_group_folders WHERE group_id = ?1 AND folder = ?2"
+            } else {
+                "INSERT OR IGNORE INTO collapsed_group_folders (group_id, folder) VALUES (?1, ?2)"
+            },
+            params![group.get(), folder],
+        )?;
+        Ok(())
     }
 
     /// Sets the expansion state of a parent repository's nested sub-tree.
