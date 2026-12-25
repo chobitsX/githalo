@@ -1,5 +1,9 @@
 //! Read-only, bounded multi-repository history. No active workspace state is
 //! touched until the user explicitly chooses a hit in the desktop UI.
+mod lookup;
+mod search;
+pub use search::{Progress, Stage};
+
 use crate::{
     git::{self, read_command},
     history::{self, ChangedFile},
@@ -10,7 +14,7 @@ use crate::{
 use chrono::{Duration as Days, Local, NaiveDate, TimeZone};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::{Read, Write},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -31,6 +35,18 @@ pub struct Query {
     pub term: String,
 }
 impl Query {
+    /// A prefix is interpreted within each repository's object format.
+    pub fn hash_prefix(&self) -> Option<String> {
+        self.is_hash()
+            .then(|| self.term.trim().to_ascii_lowercase())
+    }
+    pub fn is_hash(&self) -> bool {
+        Self::is_hash_term(self.term.trim())
+    }
+    pub fn is_hash_term(term: &str) -> bool {
+        (7..=64).contains(&term.len()) && term.bytes().all(|c| c.is_ascii_hexdigit())
+    }
+
     pub fn recent(days: i64, term: String) -> Self {
         let end = Local::now().date_naive();
         Self {
@@ -85,9 +101,16 @@ pub struct Hit {
     pub timestamp: i64,
     pub time: String,
 }
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Results {
-    pub hits: Vec<Hit>,
+    pub hits: Vec<Arc<Hit>>,
+    /// These rows precede dated message matches and have their own budget.
+    pub hash_count: usize,
+    pub hash_limited: bool,
+    pub fragment_search: bool,
+    pub fragment_limited: bool,
+    hash_failures: BTreeMap<WorktreeId, String>,
+    message_failures: BTreeMap<WorktreeId, String>,
     pub failures: BTreeMap<WorktreeId, String>,
     pub limited: bool,
 }
@@ -103,14 +126,26 @@ fn limited_text(bytes: &[u8], max: usize) -> String {
 
 // Drain both pipes concurrently. Check cancellation even if Git hasn't produced
 // its first byte. A slow mount must not tie up the foreground history pool.
-fn read(mut cmd: Command, max: usize, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+fn read(cmd: Command, max: usize, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+    read_input(cmd, max, cancel, None)
+}
+fn read_input(
+    mut cmd: Command,
+    max: usize,
+    cancel: &AtomicBool,
+    input: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
     if cancel.load(Ordering::Acquire) {
         return Err(tr!(CROSS_STOPPED).into());
     }
     let mut child = cmd
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stderr(Stdio::piped())
         .stdout(Stdio::piped())
         .git_spawn()
@@ -121,6 +156,11 @@ fn read(mut cmd: Command, max: usize, cancel: &AtomicBool) -> Result<Vec<u8>, St
     let mut bytes = Vec::new();
     let mut errors = Vec::new();
     let status = thread::scope(|scope| {
+        if let (Some(bytes), Some(mut pipe)) = (input, child.stdin.take()) {
+            scope.spawn(move || {
+                let _ = pipe.write_all(bytes);
+            });
+        }
         let stdout = scope.spawn(|| out.take(max as u64 + 1).read_to_end(&mut bytes));
         scope.spawn(|| {
             let _ = err.take(65536).read_to_end(&mut errors);
@@ -184,6 +224,20 @@ fn read(mut cmd: Command, max: usize, cancel: &AtomicBool) -> Result<Vec<u8>, St
     Ok(bytes)
 }
 
+fn log_command(target: &WorktreeTarget) -> Command {
+    let mut cmd = read_command(&target.root);
+    cmd.args([
+        "log",
+        "--no-show-signature",
+        "--no-color",
+        "--no-notes",
+        "--no-decorate",
+        "-z",
+        "--format=%H%x00%ct%x00%an%x00%B",
+    ]);
+    cmd
+}
+
 fn scan(
     target: WorktreeTarget,
     query: &Query,
@@ -191,47 +245,55 @@ fn scan(
     limit: usize,
 ) -> Result<(Vec<Hit>, bool), String> {
     let (start, until) = query.bounds()?;
-    let mut cmd = read_command(&target.root);
+    let mut cmd = log_command(&target);
     let word = query.term.to_lowercase();
-    let maybe_id =
-        !word.is_empty() && word.len() <= 64 && word.bytes().all(|b| b.is_ascii_hexdigit());
-    // When the query may be a hash we also need to examine OIDs, not only messages.
-    let max = if maybe_id { MAX_SCANNED } else { limit };
-    cmd.args([
-        "log",
-        "--no-show-signature",
-        "--no-color",
-        "--no-notes",
-        "--no-decorate",
-        "--branches",
-        "--remotes",
-        "-z",
-        "--format=%H%x00%ct%x00%an%x00%B",
-    ])
-    .arg(format!("--since-as-filter=@{start}"))
-    .arg(format!("--until=@{}", until - 1))
-    .arg(format!("--max-count={}", max + 1));
-    if !word.is_empty() && !maybe_id {
+    // Retain the old date-bounded substring search for short hexadecimal words.
+    // Longer prefixes have their own lookup; let Git filter messages at source.
+    let short = !word.is_empty() && word.len() < 7 && word.bytes().all(|b| b.is_ascii_hexdigit());
+    let max = if short { MAX_SCANNED } else { limit };
+    cmd.args(["--branches", "--remotes"])
+        .arg(format!("--since-as-filter=@{start}"))
+        .arg(format!("--until=@{}", until - 1))
+        .arg(format!("--max-count={}", max + 1));
+    if !word.is_empty() && !short {
         cmd.args(["-i", "--fixed-strings"])
             .arg(format!("--grep={}", query.term));
     }
     cmd.arg("--");
     let data = read(cmd, OUTPUT_CAP, cancel)?;
+    parse_log(&data, target, limit, cancel, |timestamp, oid, message| {
+        timestamp >= start
+            && timestamp < until
+            && (!short
+                || oid.contains(&word)
+                || String::from_utf8_lossy(message)
+                    .to_lowercase()
+                    .contains(&word))
+    })
+}
+
+fn parse_log(
+    data: &[u8],
+    target: WorktreeTarget,
+    limit: usize,
+    cancel: &AtomicBool,
+    accept: impl Fn(i64, &str, &[u8]) -> bool,
+) -> Result<(Vec<Hit>, bool), String> {
     let target = Arc::new(target);
     let mut fields = data
         .strip_suffix(&[0])
-        .unwrap_or(&data)
+        .unwrap_or(data)
         .split(|&b| b == 0)
         .filter(|_| !data.is_empty());
     let mut hits = Vec::new();
     let mut scanned = 0;
     while let Some(oid) = fields.next() {
+        scanned += 1;
+        if scanned > MAX_SCANNED {
+            return Ok((hits, true));
+        }
         if cancel.load(Ordering::Relaxed) {
             return Err(tr!(CROSS_STOPPED).into());
-        }
-        scanned += 1;
-        if scanned > max {
-            return Ok((hits, true));
         }
         let invalid = || tr!(REVISION_GIT_RETURNED_INCOMPLETE_COMMIT_RECORD).to_owned();
         let timestamp = std::str::from_utf8(fields.next().ok_or_else(invalid)?)
@@ -244,15 +306,7 @@ fn scan(
             return Err(invalid());
         }
         let oid = String::from_utf8_lossy(oid).into_owned();
-        if timestamp < start || timestamp >= until {
-            continue;
-        }
-        if maybe_id
-            && !oid.contains(&word)
-            && !String::from_utf8_lossy(message)
-                .to_lowercase()
-                .contains(&word)
-        {
+        if !accept(timestamp, &oid, message) {
             continue;
         }
         if hits.len() == limit {
@@ -278,65 +332,6 @@ fn scan(
         });
     }
     Ok((hits, false))
-}
-
-impl Results {
-    fn merge(&mut self, mut hits: Vec<Hit>, limited: bool, limit: usize) {
-        self.hits.append(&mut hits);
-        self.hits.sort_unstable_by(|a, b| {
-            b.timestamp
-                .cmp(&a.timestamp)
-                .then(a.target.id.cmp(&b.target.id))
-                .then(a.oid.cmp(&b.oid))
-        });
-        self.limited |= limited || self.hits.len() > limit;
-        self.hits.truncate(limit);
-    }
-    /// A retry supplies only failed targets plus the successful rows from the last pass.
-    pub fn search(
-        mut self,
-        targets: Vec<WorktreeTarget>,
-        q: Query,
-        limit: usize,
-        cancel: &AtomicBool,
-    ) -> Self {
-        let limit = limit.clamp(1, MAX_HITS);
-        let mut seen = BTreeSet::new();
-        let jobs = std::sync::Mutex::new(targets.into_iter().filter(|t| seen.insert(t.id)));
-        let (send, recv) = std::sync::mpsc::sync_channel(3);
-        thread::scope(|s| {
-            for _ in 0..3 {
-                let tx = send.clone();
-                let jobs = &jobs;
-                let q = &q;
-                s.spawn(move || {
-                    while !cancel.load(Ordering::Acquire) {
-                        let Some(target) = jobs.lock().unwrap().next() else {
-                            break;
-                        };
-                        let id = target.id;
-                        if tx.send((id, scan(target, q, cancel, limit))).is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(send);
-            for (id, r) in recv {
-                if cancel.load(Ordering::Relaxed) {
-                    continue;
-                }
-                self.failures.remove(&id);
-                match r {
-                    Ok((hits, cut)) => self.merge(hits, cut, limit),
-                    Err(error) => {
-                        self.failures.insert(id, error);
-                    }
-                }
-            }
-        });
-        self
-    }
 }
 
 fn show(hit: &Hit) -> Result<Command, String> {

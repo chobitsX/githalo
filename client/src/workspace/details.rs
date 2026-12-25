@@ -1,4 +1,4 @@
-use super::browse_cache::{DetailKey, Details, Page};
+use super::browse_cache::{DetailKey, Details, Location, Page};
 use super::*;
 use crate::project_files::{EditorFile, FileVersion, ProjectFileSave};
 use crate::tr;
@@ -163,6 +163,38 @@ impl Workspace {
         }
     }
 
+    /// Jump into the target tab's history, keeping newer commits above the hit.
+    pub fn activate_search_result(
+        &mut self,
+        target: &WorktreeTarget,
+        history: HistoryWindow,
+        oid: String,
+    ) -> bool {
+        if !crate::git::is_oid(oid.as_bytes())
+            || self.repo(target.id).is_none_or(|r| r.target != *target)
+        {
+            return false;
+        }
+        if self.active_target() == Some(target) {
+            self.dispatch(Action::ShowPanel(Panel::Repositories));
+            if self.branch_filter == history.filter
+                && !self.history_loading
+                && self.commit_position(&oid).is_some()
+            {
+                self.locate_commit(&oid);
+                return true;
+            }
+            self.browse.wanted = None;
+            self.browse.walk_return = None;
+            self.browse.restored_tip = None;
+            self.browse.locating = Some(Location::Search(oid));
+            self.load_history();
+        } else {
+            self.activate_tab_inner(Some(target), Panel::Repositories, history, Some(oid), true);
+        }
+        true
+    }
+
     /// Enter a registered target in one transition. Do not queue an intermediate
     /// HEAD read, or let a cached page choose an operation target.
     pub fn activate_tab(
@@ -172,6 +204,44 @@ impl Workspace {
         filter: Option<String>,
         selected: Option<String>,
         limit: usize,
+    ) -> bool {
+        self.activate_bookmark(
+            target,
+            panel,
+            HistoryWindow {
+                filter,
+                limit,
+                offset: 0,
+            },
+            selected,
+        )
+    }
+
+    pub fn history_window(&self) -> HistoryWindow {
+        HistoryWindow {
+            filter: self.branch_filter.clone(),
+            offset: self.browse.offset,
+            limit: self.history_limit,
+        }
+    }
+
+    pub fn activate_bookmark(
+        &mut self,
+        target: Option<&WorktreeTarget>,
+        panel: Panel,
+        history: HistoryWindow,
+        selected: Option<String>,
+    ) -> bool {
+        self.activate_tab_inner(target, panel, history, selected, false)
+    }
+
+    fn activate_tab_inner(
+        &mut self,
+        target: Option<&WorktreeTarget>,
+        panel: Panel,
+        history: HistoryWindow,
+        selected: Option<String>,
+        locate: bool,
     ) -> bool {
         if let Some(t) = target
             && self.repo(t.id).map(|r| &r.target) != Some(t)
@@ -186,7 +256,7 @@ impl Workspace {
         self.selected = id;
         self.active_linked = None;
         self.panel = panel;
-        self.reload_tab_context(true, filter, selected, limit);
+        self.reload_tab_context(true, history, selected, locate);
         if id.is_some() {
             self.maybe_auto_fetch_selected();
         }
@@ -200,33 +270,40 @@ impl Workspace {
         selected: Option<String>,
         limit: usize,
     ) {
+        self.restore_history_window(
+            HistoryWindow {
+                filter,
+                limit,
+                offset: 0,
+            },
+            selected,
+        );
+    }
+
+    pub fn restore_history_window(&mut self, history: HistoryWindow, selected: Option<String>) {
         if self.selected.is_none() {
             return;
         }
         self.dispatch(Action::ShowPanel(Panel::Repositories));
+        self.browse.offset = history.offset;
         self.browse.wanted = selected;
         self.browse.restored_tip = None;
         self.browse.walk_return = None;
-        self.branch_filter = filter;
-        self.history_limit = limit.max(history::RECENT_LIMIT);
+        self.branch_filter = history.filter;
+        self.history_limit = history.limit.max(history::RECENT_LIMIT);
         self.load_history();
     }
 
     pub(super) fn reload_active_context(&mut self, reset_worktrees: bool) {
-        self.reload_tab_context(
-            reset_worktrees,
-            Some("HEAD".into()),
-            None,
-            history::RECENT_LIMIT,
-        );
+        self.reload_tab_context(reset_worktrees, HistoryWindow::default(), None, false);
     }
 
     fn reload_tab_context(
         &mut self,
         reset_worktrees: bool,
-        filter: Option<String>,
+        history: HistoryWindow,
         selected: Option<String>,
-        limit: usize,
+        locate: bool,
     ) {
         self.history_request = self.next_id();
         self.latest_history_request
@@ -272,10 +349,15 @@ impl Workspace {
         self.commit_index = Arc::default();
         self.details_ready = false;
         self.browse.restored_tip = None;
-        self.branch_filter = filter;
+        self.branch_filter = history.filter;
         self.browse.wanted = selected;
-        self.browse.locating = None;
-        self.history_limit = limit.max(history::RECENT_LIMIT);
+        self.browse.offset = history.offset;
+        self.browse.locating = if locate {
+            self.browse.wanted.clone().map(Location::Search)
+        } else {
+            None
+        };
+        self.history_limit = history.limit.max(history::RECENT_LIMIT);
         self.changes = Arc::default();
         self.changes_contiguous = true;
         self.parent_changes = Arc::default();
@@ -358,12 +440,20 @@ impl Workspace {
     }
 
     fn restore_history(&mut self) {
+        if self.browse.offset != 0 {
+            return;
+        }
         let Some(page) = self.browse_target().and_then(|target| {
             self.browse
                 .page(&target, &self.branch_filter, self.first_parent)
         }) else {
             return;
         };
+        if let Some(Location::Search(id)) = &self.browse.locating
+            && !page.index.contains_key(id)
+        {
+            return;
+        }
         self.browse.linear = self.first_parent && self.branch_filter.is_some();
         self.commits = page.commits;
         self.commit_index = page.index;
@@ -408,12 +498,12 @@ impl Workspace {
             self.select_commit(oid);
             return;
         }
-        self.browse.locating = Some(oid.to_owned());
+        self.browse.locating = Some(Location::Direct(oid.to_owned()));
         self.load_history();
     }
 
     pub fn locating_commit(&self) -> Option<&str> {
-        self.browse.locating.as_deref()
+        self.browse.locating.as_ref().map(Location::oid)
     }
 
     pub fn cancel_commit_location(&mut self) {
@@ -429,6 +519,7 @@ impl Workspace {
         if self.first_parent == value {
             return;
         }
+        self.browse.offset = 0;
         self.first_parent = value;
         self.browse.wanted = None;
         self.browse.restored_tip = None;
@@ -460,14 +551,34 @@ impl Workspace {
         self.browse.linear
     }
 
+    pub fn history_offset(&self) -> usize {
+        self.browse.offset
+    }
+
     pub(super) fn load_history(&mut self) {
+        self.load_history_window(false);
+    }
+    pub(super) fn load_history_window(&mut self, newer: bool) {
         let Some(target) = self.current_target() else {
             return;
         };
         let tag = self.next_id();
-        let (filter, limit) = match &self.browse.locating {
-            Some(oid) => (Some(oid.clone()), history::RECENT_LIMIT),
-            None => (self.branch_filter.clone(), self.history_limit),
+        let search = match &self.browse.locating {
+            Some(Location::Search(id)) => Some(id.clone()),
+            _ => None,
+        };
+        let preceding = if newer {
+            self.browse.offset.min(history::RECENT_LIMIT)
+        } else {
+            0
+        };
+        let (filter, limit, offset) = match &self.browse.locating {
+            Some(Location::Direct(oid)) => (Some(oid.clone()), history::RECENT_LIMIT, 0),
+            _ => (
+                self.branch_filter.clone(),
+                self.history_limit.saturating_add(preceding),
+                self.browse.offset - preceding,
+            ),
         };
         self.history_request = tag;
         self.latest_history_request.store(tag, Ordering::Relaxed);
@@ -483,17 +594,19 @@ impl Workspace {
             _ => None,
         };
         let previous = self.commits.clone();
+        let current = latest.clone();
         self.runtime.detail.read_latest(latest, tag, move || {
+            let window = HistoryWindow {
+                filter,
+                limit,
+                offset,
+            };
+            let result = window.load(&target.root, first_parent, search.as_deref(), || {
+                current.load(Ordering::Relaxed) == tag
+            });
             Event::History(
                 tag,
-                history::recent_for_branch_with_traversal(
-                    &target.root,
-                    limit,
-                    filter.as_deref(),
-                    first_parent,
-                )
-                .map(|commits| {
-                    let mut page = Page::new(commits);
+                result.map(|mut page| {
                     // A hidden row generally follows its merge in topological
                     // order. Find the closest retained predecessor off-thread.
                     if let Some(i) = anchor
@@ -517,11 +630,11 @@ impl Workspace {
 
     pub(super) fn apply_history(&mut self, result: Result<Page, String>) {
         self.history_loading = false;
-        if let Some(oid) = self.browse.locating.take() {
+        if let Some(location) = self.browse.locating.take() {
+            self.browse.wanted = None;
+            let oid = location.oid().to_owned();
             match &result {
                 Ok(page) if page.index.contains_key(&oid) => {
-                    self.branch_filter = Some(oid.clone());
-                    self.history_limit = history::RECENT_LIMIT;
                     self.browse.wanted = Some(oid);
                 }
                 Err(e) if !e.trim().is_empty() => {
@@ -535,7 +648,7 @@ impl Workspace {
             }
         }
         if let Err(error) = &result
-            && self.first_parent != self.displayed_first_parent
+            && (self.first_parent != self.displayed_first_parent || self.browse.offset > 0)
             && !self.commits.is_empty()
         {
             self.history_failed = true;
@@ -553,6 +666,11 @@ impl Workspace {
         let Some(target) = self.browse_target() else {
             return;
         };
+        if let Some(window) = page.window.take() {
+            self.branch_filter = window.filter;
+            self.browse.offset = window.offset;
+            self.history_limit = window.limit;
+        }
         let follow_tip = self.browse.restored_tip.take().is_some_and(|tip| {
             self.branch_filter.as_deref() == Some("HEAD")
                 && page.commits.first().is_some_and(|commit| commit.oid != tip)
@@ -561,7 +679,7 @@ impl Workspace {
         self.browse.invalidate_refs(&target);
         // A failed read is not evidence of an empty branch. Do not replace
         // a known-good bookmark with a synthetic empty page.
-        if !self.history_failed {
+        if !self.history_failed && self.browse.offset == 0 {
             self.browse.store_page(
                 target.clone(),
                 self.branch_filter.clone(),

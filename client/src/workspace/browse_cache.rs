@@ -6,7 +6,102 @@ use std::collections::HashMap;
 pub(super) type CommitIndex = HashMap<String, usize>;
 
 #[derive(Clone)]
+pub struct HistoryWindow {
+    pub filter: Option<String>,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+impl Default for HistoryWindow {
+    fn default() -> Self {
+        Self {
+            filter: Some("HEAD".into()),
+            limit: crate::history::RECENT_LIMIT,
+            offset: 0,
+        }
+    }
+}
+
+impl HistoryWindow {
+    fn read(&self, root: &std::path::Path, first_parent: bool) -> Result<Page, String> {
+        let mut page = Page::new(crate::history::history_window(
+            root,
+            self.limit,
+            self.filter.as_deref(),
+            first_parent,
+            self.offset,
+        )?);
+        page.window = Some(self.clone());
+        Ok(page)
+    }
+
+    fn around(filter: Option<String>, index: usize) -> Self {
+        const SIZE: usize = crate::history::RECENT_LIMIT;
+        // Near the tip, keep a complete prefix. Farther away, only materialize
+        // one page with the hit in the middle, plus an affordance to page up.
+        if index < SIZE + SIZE / 2 {
+            Self {
+                filter,
+                offset: 0,
+                limit: (index + SIZE / 2 + 1).div_ceil(SIZE) * SIZE,
+            }
+        } else {
+            Self {
+                filter,
+                offset: index - SIZE / 2,
+                limit: SIZE,
+            }
+        }
+    }
+
+    pub(super) fn load(
+        self,
+        root: &std::path::Path,
+        first_parent: bool,
+        search: Option<&str>,
+        live: impl Fn() -> bool,
+    ) -> Result<Page, String> {
+        let page = self.read(root, first_parent)?;
+        let Some(oid) = search.filter(|id| !page.index.contains_key(*id)) else {
+            return Ok(page);
+        };
+        // Reuse the tab's branch whenever possible. Look in the all-branches
+        // walk next. Read IDs only, with exactly the same topological ordering.
+        for scope in
+            std::iter::once(self.filter.as_deref()).chain(self.filter.is_some().then_some(None))
+        {
+            if !live() {
+                return Ok(page);
+            }
+            if scope == self.filter.as_deref()
+                && self.offset == 0
+                && page.commits.len() < self.limit
+            {
+                continue;
+            }
+            if let Some(index) = crate::history::history_position(root, oid, scope, first_parent)? {
+                if !live() {
+                    return Ok(page);
+                }
+                let candidate =
+                    Self::around(scope.map(str::to_owned), index).read(root, first_parent)?;
+                if candidate.index.contains_key(oid) {
+                    return Ok(candidate);
+                }
+            }
+        }
+        // Preserve access to objects outside the bounded walk, including local
+        // commits without a ref and those excluded by first-parent traversal.
+        if !live() {
+            return Ok(page);
+        }
+        Self::around(Some(oid.to_owned()), 0).read(root, first_parent)
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Page {
+    pub window: Option<HistoryWindow>,
     pub commits: Arc<Vec<Commit>>,
     pub index: Arc<CommitIndex>,
     pub selected: Option<String>,
@@ -46,6 +141,7 @@ impl Page {
                 .sum::<usize>()
                 <= 1024 * 1024;
         Self {
+            window: None,
             commits: Arc::new(commits),
             index: Arc::new(index),
             selected: None,
@@ -159,6 +255,18 @@ impl PatchCache {
     }
 }
 
+pub(super) enum Location {
+    Direct(String),
+    Search(String),
+}
+impl Location {
+    pub fn oid(&self) -> &str {
+        match self {
+            Self::Direct(oid) | Self::Search(oid) => oid,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct BrowseCache {
     pub indicators: super::indicators::IndicatorCache,
@@ -170,7 +278,8 @@ pub(super) struct BrowseCache {
     pub linear: bool,
     /// A direct lookup keeps the previously displayed page and its scope
     /// together until the requested revision has actually been resolved.
-    pub locating: Option<String>,
+    pub locating: Option<Location>,
+    pub offset: usize,
     pub explicit_empty: bool,
     pub working: Recent<WorktreeTarget, super::daily::WorkingDisplay, 6>,
     details: Recent<DetailKey, Details, 64>,
@@ -265,6 +374,14 @@ impl BrowseCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_location_has_bounded_context_on_both_sides() {
+        let near = HistoryWindow::around(None, 201);
+        assert_eq!((near.offset, near.limit), (0, 400));
+        let deep = HistoryWindow::around(Some("HEAD".into()), 20_000);
+        assert_eq!((deep.offset, deep.limit), (19_900, 200));
+    }
 
     #[test]
     fn promotion_evicts_the_oldest_and_replaces_duplicate_keys() {

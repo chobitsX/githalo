@@ -2,7 +2,7 @@
 //! always goes through Workspace and is validated again on activation.
 use super::*;
 use githalo::branch_ops::sync::BranchSummary;
-use githalo::workspace::SidebarPull;
+use githalo::workspace::{HistoryWindow, SidebarPull};
 use gpui::{
     Bounds, ScrollWheelEvent, canvas, fill, linear_color_stop, linear_gradient, point, rgba, size,
 };
@@ -52,9 +52,8 @@ pub(super) struct Switch {
 #[derive(Clone)]
 struct ViewState {
     panel: Panel,
-    filter: Option<String>,
+    history: HistoryWindow,
     selected: Option<String>,
-    limit: usize,
     query: String,
     branches: String,
     collapsed: HashSet<String>,
@@ -75,9 +74,8 @@ impl Default for ViewState {
     fn default() -> Self {
         Self {
             panel: Panel::Repositories,
-            filter: Some("HEAD".to_owned()),
+            history: HistoryWindow::default(),
             selected: None,
-            limit: githalo::history::RECENT_LIMIT,
             query: String::new(),
             branches: String::new(),
             collapsed: Default::default(),
@@ -391,9 +389,8 @@ impl DesktopView {
     fn capture_tab(&self, cx: &App) -> ViewState {
         ViewState {
             panel: self.workspace.panel,
-            filter: self.workspace.branch_filter.clone(),
+            history: self.workspace.history_window(),
             selected: self.workspace.selected_commit.clone(),
-            limit: self.workspace.history_limit,
             query: self.search.read(cx).text().to_owned(),
             branches: self.branches_ui.search.read(cx).text().to_owned(),
             collapsed: self.branches_ui.collapsed.clone(),
@@ -441,6 +438,13 @@ impl DesktopView {
             }
             self.file_viewer_ui.selected_tree_path = Some(path);
             self.sync_file_viewer(None, cx);
+        }
+        if reveal
+            && let (Some(target), Some(oid)) =
+                (self.workspace.active_target(), view.selected.as_ref())
+        {
+            self.history_details
+                .request_log_reveal(target.clone(), oid.clone());
         }
         self.repo_tabs.pending_file = match (
             self.workspace.active_target().cloned(),
@@ -725,26 +729,23 @@ impl DesktopView {
                     });
                 slot.return_to.get_or_insert(previous);
                 state = ViewState {
-                    filter: Some(oid.clone()),
+                    history: state.history,
+                    branch_key: state.branch_key,
                     selected: Some(oid),
                     diff_path: file,
                     ..Default::default()
                 };
             }
             self.reset_tab_transients(!same, window, cx);
-            if same {
-                self.workspace.navigate_history(
-                    state.filter.clone(),
-                    state.selected.clone(),
-                    state.limit,
-                );
+            if returning && let (Some(t), Some(oid)) = (target.as_ref(), state.selected.clone()) {
+                self.workspace
+                    .activate_search_result(t, state.history.clone(), oid);
             } else {
-                self.workspace.activate_tab(
+                self.workspace.activate_bookmark(
                     target.as_ref(),
                     state.panel,
-                    state.filter.clone(),
+                    state.history.clone(),
                     state.selected.clone(),
-                    state.limit,
                 );
             }
             self.stash_sub_tab = state.stash;
@@ -827,7 +828,7 @@ impl DesktopView {
             return;
         };
         self.workspace
-            .navigate_history(state.filter.clone(), state.selected.clone(), state.limit);
+            .restore_history_window(state.history.clone(), state.selected.clone());
         self.stash_sub_tab = state.stash;
         self.dispatch(Action::ShowPanel(state.panel), cx);
         self.restore_tab_ui(state, false, cx);

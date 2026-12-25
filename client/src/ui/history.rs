@@ -642,7 +642,7 @@ impl DesktopView {
             source
         };
         self.log_scroll
-            .scroll_to_item(index, ScrollStrategy::Center);
+            .scroll_to_item_strict(index, ScrollStrategy::Center);
         if let Some(path) = path {
             self.history_details
                 .request_file_reveal(&self.workspace, path);
@@ -1101,6 +1101,17 @@ impl DesktopView {
                     )
                 },
             )
+            .when(self.workspace.history_offset() > 0 && !mismatch, |row| {
+                row.child(
+                    command_button(
+                        "load-newer-history",
+                        tr!(LOG_LOAD_NEWER),
+                        false,
+                        !self.workspace.history_loading,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| v.dispatch(Action::LoadNewerHistory, cx))),
+                )
+            })
             .when(can_load_more, |row| {
                 row.child(
                     text_button("load-more-history", tr!(LOG_LOAD_EARLIER), false).on_click(
@@ -4589,6 +4600,9 @@ fn file_row(depth: usize) -> Div {
 
 #[derive(Default)]
 struct LogViewCache {
+    row_count: usize,
+    first_oid: Option<String>,
+    offset: usize,
     page: Weak<Vec<Commit>>,
     multi_rows: HashSet<usize>,
     query: String,
@@ -4910,6 +4924,13 @@ impl HistoryDetails {
                 .and_then(|idx| self.log_scrolls.remove(idx))
                 .map(|(_, s)| s)
                 .unwrap_or_default();
+        } else if cache.offset > w.history_offset()
+            && cache.query.is_empty()
+            && let Some(first) = &cache.first_oid
+            && let Some(prepended) = w.commit_position(first)
+            && prepended > 0
+        {
+            super::scrollbar::preserve_anchor(scroll, cache.row_count, 0, prepended);
         } else if cache.first_parent != w.displayed_first_parent
             && cache.query.is_empty()
             && let Some(row) = w
@@ -4922,6 +4943,9 @@ impl HistoryDetails {
             scroll.scroll_to_item(row, ScrollStrategy::Center);
         }
         *cache = LogViewCache {
+            row_count: w.commits.len(),
+            first_oid: w.commits.first().map(|c| c.oid.clone()),
+            offset: w.history_offset(),
             page,
             first_parent: w.displayed_first_parent,
             ..Default::default()
@@ -4933,6 +4957,18 @@ impl HistoryDetails {
             path,
             selection: workspace.browse_request(),
             patch: workspace.patch_request(),
+        });
+    }
+
+    pub(super) fn request_log_reveal(
+        &mut self,
+        target: githalo::worktree::WorktreeTarget,
+        oid: String,
+    ) {
+        self.file_location = Some(FileLocation {
+            target,
+            oid,
+            path: None,
         });
     }
 

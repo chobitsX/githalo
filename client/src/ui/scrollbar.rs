@@ -7,6 +7,32 @@ use gpui::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+/// Keep the visible rows in place when results are inserted above them.
+/// GPUI reports the viewport and the *whole* list, not the height of a row.
+/// Defer the scroll until layout has measured the new, longer list.
+pub(super) fn preserve_anchor(
+    scroll: &UniformListScrollHandle,
+    previous_count: usize,
+    old: usize,
+    new: usize,
+) {
+    if old == new || previous_count == 0 {
+        return;
+    }
+    let top = {
+        let state = scroll.0.borrow();
+        let Some(size) = state.last_item_size else {
+            return;
+        };
+        let row = size.contents.height / previous_count as f32;
+        if row <= px(0.) {
+            return;
+        }
+        (-state.base_handle.offset().y / row).round() as usize
+    };
+    scroll.scroll_to_item_strict((top + new).saturating_sub(old), gpui::ScrollStrategy::Top);
+}
+
 const VSCROLL_PAD_Y: f32 = 2.0;
 const VSCROLL_MIN_THUMB: f32 = 28.0;
 

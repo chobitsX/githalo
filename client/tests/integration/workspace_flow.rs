@@ -3314,6 +3314,7 @@ fn project_images_are_read_only_and_refresh_does_not_reuse_a_closed_tab() {
 fn cross_history_merges_requests_by_registration_and_previews_without_writes() {
     use githalo::cross_history::{Query, Results, files, patch};
     use githalo::worktree::WorktreeTarget;
+    use std::collections::BTreeSet;
     use std::sync::atomic::AtomicBool;
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
@@ -3345,8 +3346,30 @@ fn cross_history_merges_requests_by_registration_and_previews_without_writes() {
     let day = &item.time[..10];
     let q = Query::parse(day, day, &LOCAL[..12]).unwrap();
     let hits = Results::default().search(targets.clone(), q, 10, &cancel);
-    assert_eq!(hits.hits.len(), 1);
-    assert_eq!(hits.hits[0].oid, LOCAL);
+    // A single-branch clone from the fixture bundle can contain objects
+    // that are not on any of its branches. ID lookup searches the local store.
+    let expected: BTreeSet<_> = targets[..2]
+        .iter()
+        .filter(|t| {
+            git_command(&t.root)
+                .args(["cat-file", "-e", LOCAL])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        })
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(hits.hash_count, expected.len());
+    assert_eq!(hits.hits.len(), expected.len());
+    assert!(hits.hits.iter().all(|h| h.oid == LOCAL));
+    assert_eq!(
+        hits.hits
+            .iter()
+            .map(|h| h.target.id)
+            .collect::<BTreeSet<_>>(),
+        expected
+    );
     let list = files(item, &cancel).unwrap();
     assert!(!list.is_empty());
     let lines = patch(item, &list[0], &cancel).unwrap();
@@ -5331,4 +5354,194 @@ fn empty_group_remembers_future_layout_even_before_any_subfolders_exist() {
         h.workspace
             .directory_mode_in(Some(group), DirectoryScope::Parent(parent))
     );
+}
+
+#[test]
+fn cross_hash_search_is_local_date_independent_typed_and_cancellable() {
+    use githalo::cross_history::{Query, Results, Stage};
+    use githalo::worktree::WorktreeTarget;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "first", "local");
+    let b = clone_worktree(&root, Path::new(BUNDLE), "second", "local");
+    let targets = vec![a.clone(), b]
+        .into_iter()
+        .enumerate()
+        .map(|(i, root)| WorktreeTarget {
+            id: WorktreeId::new(i as i64 + 1).unwrap(),
+            path_revision: 1,
+            root,
+        })
+        .collect::<Vec<_>>();
+    let query = |term: &str| Query::parse("2000-01-01", "2000-01-01", term).unwrap();
+    let cancelled = AtomicBool::new(false);
+    let prefix = LOCAL[..7].to_uppercase();
+    assert_eq!(query(&prefix).hash_prefix().as_deref(), Some(&LOCAL[..7]));
+    for term in [&LOCAL[..6], "#abcdef0", "--all", "123456g", &"e".repeat(65)] {
+        assert!(query(term).hash_prefix().is_none());
+    }
+    let mut progress = Vec::new();
+    let r = Results::default().search_progressive(
+        targets.clone(),
+        query(&prefix),
+        1,
+        &cancelled,
+        false,
+        |p, s| {
+            if s.hash_count > 0 {
+                progress.push((p.stage, s.hash_count));
+            }
+        },
+    );
+    assert_eq!(progress.first(), Some(&(Stage::Hashes, 1)));
+    assert_eq!(r.hash_count, 2);
+    assert_eq!(r.hits.len(), 2);
+    assert!(r.failures.is_empty());
+    assert!(r.hits.iter().all(|h| h.oid == LOCAL));
+    assert_ne!(r.hits[0].target.id, r.hits[1].target.id);
+    let mut phases = Vec::new();
+    let again = r.hashes_only().search_progressive(
+        targets.clone(),
+        Query::parse("2000-01-01", "2099-12-31", &prefix).unwrap(),
+        10,
+        &cancelled,
+        true,
+        |p, _| phases.push(p.stage),
+    );
+    assert!(phases.iter().all(|s| *s == Stage::Messages));
+    assert_eq!(again.hash_count, 2);
+    assert_eq!(
+        Results::default()
+            .search(targets.clone(), query(LOCAL), 100, &cancelled)
+            .hits
+            .len(),
+        2
+    );
+    assert!(
+        Results::default()
+            .search(targets.clone(), query(&LOCAL[..6]), 100, &cancelled)
+            .hits
+            .is_empty()
+    );
+    for obj in ["HEAD^{tree}", "HEAD:src/main.rs"] {
+        let id = git(&a, &["rev-parse", obj]);
+        let r = Results::default().search(targets.clone(), query(id.trim()), 100, &cancelled);
+        assert!(r.hits.is_empty());
+        assert!(r.failures.is_empty());
+    }
+    Results::default().search_progressive(targets, query(LOCAL), 100, &cancelled, false, |p, _| {
+        assert_eq!(p.stage, Stage::Hashes);
+        cancelled.store(true, Ordering::Release);
+    });
+    assert!(cancelled.load(Ordering::Acquire));
+}
+
+#[test]
+fn cross_hash_retry_keeps_successes_and_recovers_a_missing_worktree() {
+    use githalo::cross_history::{Query, Results};
+    use githalo::worktree::WorktreeTarget;
+    use std::sync::atomic::AtomicBool;
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "good", "local");
+    let b = root.join("not-available");
+    let target = |id, root| WorktreeTarget {
+        id: WorktreeId::new(id).unwrap(),
+        path_revision: 1,
+        root,
+    };
+    let good = target(1, a);
+    let absent = target(2, b);
+    let cancel = AtomicBool::new(false);
+    let q = Query::parse("2000-01-01", "2000-01-01", LOCAL).unwrap();
+    let initial = Results::default().search(vec![good, absent.clone()], q.clone(), 10, &cancel);
+    assert_eq!(initial.hash_count, 1);
+    assert_eq!(initial.failures.len(), 1);
+    clone_worktree(&root, Path::new(BUNDLE), "not-available", "local");
+    let finished = initial.search(vec![absent], q, 10, &cancel);
+    assert_eq!(finished.hash_count, 2);
+    assert_eq!(finished.hits.len(), 2);
+    assert_ne!(finished.hits[0].target.id, finished.hits[1].target.id);
+    assert!(finished.failures.is_empty());
+}
+
+#[test]
+fn cross_hash_fragments_find_old_suffixes_and_infixes_without_widening_messages() {
+    use githalo::cross_history::{Query, Results, Stage};
+    use githalo::worktree::WorktreeTarget;
+    use std::sync::atomic::AtomicBool;
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let targets = ["release", "sandbox"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| WorktreeTarget {
+            id: WorktreeId::new(i as i64 + 1).unwrap(),
+            root: clone_worktree(&root, Path::new(BUNDLE), name, "local"),
+            path_revision: 1,
+        })
+        .collect::<Vec<_>>();
+    let cancel = AtomicBool::new(false);
+    for (term, expected, fragment) in [
+        (&LOCAL[..9], 2, false),
+        (&LOCAL[31..], 2, true),
+        (&LOCAL[12..21], 2, true),
+        ("0000000000000000000000000000000000000000", 0, false),
+    ] {
+        let mut stages = Vec::new();
+        let q = Query::parse("2000-01-01", "2000-01-01", &term.to_uppercase()).unwrap();
+        let result = Results::default().search_progressive(
+            targets.clone(),
+            q,
+            100,
+            &cancel,
+            false,
+            |p, _| stages.push(p.stage),
+        );
+        assert_eq!(stages.contains(&Stage::Fragments), fragment);
+        assert_eq!(result.hash_count, expected);
+        assert!(result.hits.iter().all(|h| h.oid == LOCAL));
+        assert!(result.failures.is_empty());
+        assert_eq!(result.fragment_search, fragment);
+    }
+}
+
+#[test]
+fn cross_location_retains_newer_rows_and_reuses_the_loaded_page() {
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "first", "local");
+    let b = clone_worktree(&root, Path::new(BUNDLE), "second", "local");
+    let mut h = Harness::open(&root.join("registry.sqlite3"));
+    let one = h.add_repo(&a, None);
+    let two = h.add_repo(&b, None);
+    h.workspace.dispatch(Action::Select(one));
+    h.wait("load first", settled);
+    let first = h.workspace.repo(one).unwrap().target.clone();
+    let second = h.workspace.repo(two).unwrap().target.clone();
+    let page = h.workspace.commits.clone();
+    assert!(
+        h.workspace
+            .activate_search_result(&first, Default::default(), BASE.into())
+    );
+    assert!(std::sync::Arc::ptr_eq(&page, &h.workspace.commits));
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+    assert!(
+        h.workspace
+            .activate_search_result(&second, Default::default(), BASE.into())
+    );
+    h.wait("cross repository jump", settled);
+    assert_eq!(h.workspace.branch_filter.as_deref(), Some("HEAD"));
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+    assert_eq!(h.workspace.commits.first().unwrap().oid, LOCAL);
+    assert!(h.workspace.commit_position(BASE).unwrap() > 0);
+    assert_eq!(git(&b, &["rev-parse", "HEAD"]).trim(), LOCAL);
+    assert!(
+        h.workspace
+            .activate_search_result(&first, Default::default(), BASE.into())
+    );
+    h.workspace.dispatch(Action::SelectCommit(LOCAL.to_owned()));
+    h.wait("manual selection wins", settled);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(LOCAL));
 }

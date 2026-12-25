@@ -2,6 +2,7 @@
 mod batch;
 mod browse_cache;
 pub use batch::{BatchOperation, BatchPhase, BatchRow, BatchStatus, RepoBatch};
+pub use browse_cache::HistoryWindow;
 mod cherry_pick;
 mod containers;
 mod daily;
@@ -257,6 +258,7 @@ pub enum Action {
     SetShowChangesToParents(bool),
     RetryHistory,
     LoadMoreHistory,
+    LoadNewerHistory,
     SelectFile(PathBuf),
     SelectParentFile {
         parent_oid: String,
@@ -349,6 +351,7 @@ impl Action {
                 | Self::SetBranchFilter(_)
                 | Self::SetFirstParent(_)
                 | Self::LoadMoreHistory
+                | Self::LoadNewerHistory
                 | Self::ShowPanel(_)
                 | Self::ActivateProjectFile(Some(_))
                 | Self::PreviewProjectFile(_)
@@ -1639,6 +1642,7 @@ impl Workspace {
                 if self.branch_filter != filter {
                     self.browse.walk_return = None;
                     self.browse.wanted = None;
+                    self.browse.offset = 0;
                     self.branch_filter = filter;
                     self.history_limit = crate::history::RECENT_LIMIT;
                     self.load_history();
@@ -1648,6 +1652,11 @@ impl Workspace {
             Action::RetryHistory => {
                 if self.history_failed && !self.history_loading {
                     self.load_history();
+                }
+            }
+            Action::LoadNewerHistory => {
+                if self.browse.offset != 0 && !self.history_loading {
+                    self.load_history_window(true);
                 }
             }
             Action::LoadMoreHistory => {

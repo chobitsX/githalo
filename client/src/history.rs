@@ -381,17 +381,17 @@ pub fn recent_for_branch_with_traversal(
     branch_ref: Option<&str>,
     first_parent: bool,
 ) -> Result<Vec<Commit>, String> {
-    let limit = limit.max(1);
-    let mut cmd = read_command(root);
-    cmd.args([
-        "log",
-        "--topo-order",
-        "--no-show-signature",
-        "--no-color",
-        "-z",
-    ])
-    .arg(format!("--max-count={limit}"))
-    .arg(COMMIT_LOG_FORMAT);
+    history_window(root, limit, branch_ref, first_parent, 0)
+}
+
+// The ID-only position walk and the rich page must use the same scope
+// and ordering, including detached HEAD and custom upstream refspecs.
+fn append_history_roots(
+    cmd: &mut Command,
+    root: &Path,
+    branch_ref: Option<&str>,
+    first_parent: bool,
+) -> Result<bool, String> {
     if first_parent {
         cmd.arg("--first-parent");
     }
@@ -407,7 +407,7 @@ pub fn recent_for_branch_with_traversal(
             .git_output()
             .map_err(|e| e.to_string())?;
         if !verified.status.success() {
-            return Ok(Vec::new());
+            return Ok(false);
         }
         let oid = std::str::from_utf8(&verified.stdout)
             .map_err(|_| tr!(REVISION_INVALID_BRANCH_COMMIT_ID))?
@@ -434,6 +434,50 @@ pub fn recent_for_branch_with_traversal(
                 cmd.arg(oid);
             }
         }
+    }
+    Ok(true)
+}
+
+pub(crate) fn history_position(
+    root: &Path,
+    oid: &str,
+    branch_ref: Option<&str>,
+    first_parent: bool,
+) -> Result<Option<usize>, String> {
+    let mut cmd = read_command(root);
+    cmd.args(["rev-list", "--topo-order", "--max-count=50000"]);
+    if !append_history_roots(&mut cmd, root, branch_ref, first_parent)? {
+        return Ok(None);
+    }
+    let data = run(cmd.arg("--"))?;
+    Ok(data
+        .split(|&b| b == b'\n')
+        .position(|id| id.strip_suffix(b"\r").unwrap_or(id) == oid.as_bytes()))
+}
+
+pub(crate) fn history_window(
+    root: &Path,
+    limit: usize,
+    branch_ref: Option<&str>,
+    first_parent: bool,
+    offset: usize,
+) -> Result<Vec<Commit>, String> {
+    let limit = limit.max(1);
+    let mut cmd = read_command(root);
+    cmd.args([
+        "log",
+        "--topo-order",
+        "--no-show-signature",
+        "--no-color",
+        "-z",
+    ])
+    .arg(format!("--max-count={limit}"))
+    .arg(COMMIT_LOG_FORMAT);
+    if offset != 0 {
+        cmd.arg(format!("--skip={offset}"));
+    }
+    if !append_history_roots(&mut cmd, root, branch_ref, first_parent)? {
+        return Ok(Vec::new());
     }
     // Decoration is independent of the verified log endpoint. Neither read runs
     // on the UI thread, and an unavailable decoration must not hide the history.

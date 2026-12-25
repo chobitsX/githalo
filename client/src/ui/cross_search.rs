@@ -1,6 +1,8 @@
 //! Modal read-only history browser. Results own their repository identities.
 //! Selection and preview have independent cancellation tokens, and never call
 //! into the active workspace's writable preview paths.
+mod hash_rows;
+mod stream;
 use super::*;
 use githalo::{
     cross_history::{self, Hit, MAX_HITS, Query, Results},
@@ -52,6 +54,7 @@ struct Preview {
     files: Vec<ChangedFile>,
     file: usize,
     lines: Vec<String>,
+    widest: Option<usize>,
     error: Option<String>,
     read: Option<Read>,
     files_scroll: UniformListScrollHandle,
@@ -68,6 +71,14 @@ pub(super) struct CrossSearch {
     rows: Vec<Entry>,
     flyout: Flyout,
     before_dates: Option<(String, String, bool)>,
+    // A sidebar search has an independent scope and never replaces History's filters.
+    normal: Option<Box<CrossSearch>>,
+    progress: Option<cross_history::Progress>,
+    complete: bool,
+    stopped: bool,
+    oid_width: usize,
+    searched: Arc<[githalo::worktree::WorktreeTarget]>,
+    paths: Arc<std::collections::HashMap<WorktreeId, String>>,
     run: Option<Read>,
     applied: Option<Query>,
     dirty: bool,
@@ -81,6 +92,25 @@ pub(super) struct CrossSearch {
     scroll: UniformListScrollHandle,
     scope_scroll: UniformListScrollHandle,
 }
+// Keep file mode and binary metadata. For a normal text patch the file
+// column already identifies the path, so start at the first hunk.
+fn preview_lines(mut lines: Vec<String>) -> (Vec<String>, Option<usize>) {
+    if matches!(lines.first(),Some(s) if s.starts_with("diff --git "))
+        && lines.get(1).is_some_and(|s| s.starts_with("index "))
+        && lines.get(2).is_some_and(|s| s.starts_with("--- "))
+        && lines.get(3).is_some_and(|s| s.starts_with("+++ "))
+        && lines.get(4).is_some_and(|s| s.starts_with("@@ "))
+    {
+        lines.drain(..4);
+    }
+    let widest = lines
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, s)| s.len())
+        .map(|(i, _)| i);
+    (lines, widest)
+}
+
 impl Preview {
     fn ready_file(&self, hit: &Hit) -> Option<&std::path::Path> {
         let shown = self.shown.as_ref()?;
@@ -125,6 +155,13 @@ impl CrossSearch {
             rows: Vec::new(),
             flyout: Flyout::None,
             before_dates: None,
+            normal: None,
+            progress: None,
+            complete: false,
+            stopped: false,
+            oid_width: 10,
+            searched: Default::default(),
+            paths: Default::default(),
             run: None,
             applied: None,
             dirty: true,
@@ -150,6 +187,8 @@ impl CrossSearch {
     }
     fn mark_dirty(&mut self) {
         self.run = None;
+        self.stopped = false;
+        self.progress = None;
         self.dirty = true;
         self.warning = None;
         self.preview.read = None;
@@ -169,13 +208,19 @@ impl CrossSearch {
         self.preview.ready_file(self.hit()?)
     }
     fn usable(&self) -> bool {
-        !self.dirty && self.run.is_none() && self.applied.is_some()
+        !self.dirty && self.applied.is_some()
     }
     fn hit(&self) -> Option<&Hit> {
-        self.results.hits.get(self.selected)
+        self.results.hits.get(self.selected).map(Arc::as_ref)
+    }
+    fn stop(&mut self) {
+        if self.run.take().is_some() {
+            self.stopped = true;
+            self.progress = None;
+        }
     }
     pub fn dismiss(&mut self) {
-        self.run = None;
+        self.stop();
         self.preview.read = None;
         self.preview.requested_file = None;
         self.flyout = Flyout::None;
@@ -217,12 +262,24 @@ impl DesktopView {
             self.open_cross(Some(scope), w, cx);
         }
     }
+    pub(super) fn open_all_cross(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let mut fresh = CrossSearch::new(cx);
+        fresh.scope = self.workspace.repos.iter().map(|r| r.target.id).collect();
+        fresh.dates(&Query::recent(7, String::new()), cx);
+        let mut old = std::mem::replace(&mut self.cross, fresh);
+        self.cross.normal = old.normal.take().or_else(|| Some(Box::new(old)));
+        self.reopen_cross(w, cx);
+    }
+
     pub(super) fn open_cross(
         &mut self,
         group: Option<Vec<WorktreeId>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(normal) = self.cross.normal.take() {
+            self.cross = *normal;
+        }
         let local = self.search.read(cx).text().trim().to_owned();
         let source = self.workspace.selected.map(|id| (id, local.clone()));
         let first = self.cross.applied.is_none();
@@ -327,113 +384,17 @@ impl DesktopView {
         self.cross.filter.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
-    fn start_cross(&mut self, more: bool, retry: bool, cx: &mut Context<Self>) {
-        let state = &mut self.cross;
-        state.run = None;
-        let query = match Query::parse(
-            state.start.read(cx).text(),
-            state.end.read(cx).text(),
-            state.term.read(cx).text(),
-        ) {
-            Ok(q) => q,
-            Err(e) => {
-                state.warning = Some(e);
-                cx.notify();
-                return;
-            }
-        };
-        let retry = retry && !state.dirty && state.applied.as_ref() == Some(&query);
-        let targets = state
-            .scope
-            .iter()
-            .filter(|id| !retry || state.results.failures.contains_key(id))
-            .filter_map(|&id| self.workspace.repo(id).map(|r| r.target.clone()))
-            .collect::<Vec<_>>();
-        if targets.is_empty() {
-            state.warning = Some(tr!(CROSS_CHOOSE).into());
-            cx.notify();
-            return;
-        }
-        let limit = if more {
-            (state.limit * 2).min(MAX_HITS)
-        } else if retry {
-            state.limit
-        } else {
-            100
-        };
-        let prior = retry.then(|| state.results.clone());
-        let id = begin(&mut state.run);
-        state.preview.read = None;
-        state.warning = None;
-        state.flyout = Flyout::None;
-        let selected = state.hit().map(|h| (h.target.clone(), h.oid.clone()));
-        let token = id.clone();
-        let task = cx.background_spawn(async move {
-            let base = prior
-                .map(|r| Results {
-                    hits: r.hits.clone(),
-                    failures: r.failures.clone(),
-                    limited: r.limited,
-                })
-                .unwrap_or_default();
-            let result = base.search(targets, query.clone(), limit, &token);
-            let index = selected
-                .and_then(|(target, oid)| {
-                    result
-                        .hits
-                        .iter()
-                        .position(|h| h.target == target && h.oid == oid)
-                })
-                .unwrap_or(0);
-            let count = result
-                .hits
-                .iter()
-                .map(|h| h.target.id)
-                .collect::<HashSet<_>>()
-                .len();
-            (query, Arc::new(result), index, count)
-        });
-        cx.spawn(async move |weak, cx| {
-            let (query, results, index, count) = task.await;
-            let _ = weak.update(cx, |v, cx| {
-                let s = &mut v.cross;
-                if !live(&s.run, &id) {
-                    return;
-                }
-                s.run = None;
-                s.dirty = false;
-                s.limit = limit;
-                s.results = results;
-                s.applied = Some(query);
-                s.applied_scope = s.scope.clone();
-                s.repos_hit = count;
-                s.selected = index;
-                if !more {
-                    s.scroll.scroll_to_item(index, ScrollStrategy::Top);
-                }
-                if s.results.hits.is_empty() {
-                    s.preview = Preview::default();
-                } else if !s.holds_previous()
-                    && s.preview.shown.is_some()
-                    && s.preview.error.is_none()
-                    && !s.preview.lines.is_empty()
-                {
-                    // The same immutable commit survived a scope change.
-                    s.preview.requested_file = None;
-                } else {
-                    v.select_hit(index, cx);
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify()
-    }
     fn select_hit(&mut self, index: usize, cx: &mut Context<Self>) {
         if !self.cross.usable() {
             return;
         }
-        let Some(hit) = self.cross.results.hits.get(index).cloned() else {
+        let Some(hit) = self
+            .cross
+            .results
+            .hits
+            .get(index)
+            .map(|h| h.as_ref().clone())
+        else {
             return;
         };
         self.cross.selected = index;
@@ -465,7 +426,7 @@ impl DesktopView {
             let result = cross_history::files(&hit, &token).map(|files| {
                 let patch = files
                     .first()
-                    .map(|file| cross_history::patch(&hit, file, &token))
+                    .map(|file| cross_history::patch(&hit, file, &token).map(preview_lines))
                     .transpose();
                 (files, patch)
             });
@@ -485,7 +446,7 @@ impl DesktopView {
                     Ok((files, patch)) => {
                         ready.files = files;
                         match patch {
-                            Ok(lines) => ready.lines = lines.unwrap_or_default(),
+                            Ok(lines) => (ready.lines, ready.widest) = lines.unwrap_or_default(),
                             Err(err) => ready.error = Some(err),
                         }
                     }
@@ -516,7 +477,7 @@ impl DesktopView {
         let delay = cx.background_executor().timer(Duration::from_millis(32));
         let task = cx.background_spawn(async move {
             delay.await;
-            cross_history::patch(&hit, &file, &token)
+            cross_history::patch(&hit, &file, &token).map(preview_lines)
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
@@ -529,9 +490,10 @@ impl DesktopView {
                 state.file = index;
                 state.requested_file = None;
                 state.lines.clear();
+                state.widest = None;
                 state.diff_scroll = Default::default();
                 match result {
-                    Ok(lines) => state.lines = lines,
+                    Ok(lines) => (state.lines, state.widest) = lines,
                     Err(e) => state.error = Some(e),
                 }
                 cx.notify();
@@ -588,7 +550,9 @@ impl DesktopView {
         } else {
             self.cross.selected.saturating_sub(1)
         };
-        self.cross.scroll.scroll_to_item(next, ScrollStrategy::Top);
+        self.cross
+            .scroll
+            .scroll_to_item(self.cross.row_for_hit(next), ScrollStrategy::Top);
         self.select_hit(next, cx)
     }
 }
@@ -607,6 +571,16 @@ impl DesktopView {
         let query = div().flex_1().min_w_0().child(s.term.clone());
 
         let running = s.run.is_some();
+        let idle = s.applied.is_none() && !running;
+        let word = s.term.read(cx).text().trim();
+        let is_hash = Query::is_hash_term(word);
+        let all = count > 0 && s.normal.is_some() && count == self.workspace.repos.len();
+        let date_range = format!(
+            "{} – {}",
+            s.start.read(cx).text().chars().take(10).collect::<String>(),
+            s.end.read(cx).text().chars().take(10).collect::<String>()
+        );
+
         let button = command_button(
             "cross-submit",
             if running {
@@ -615,28 +589,45 @@ impl DesktopView {
                 tr!(CROSS_SEARCH)
             },
             true,
-            running || count > 0,
+            running || (count > 0 && (s.normal.is_none() || !word.is_empty())),
         )
         .on_click(cx.listener(|v, _, _, cx| {
             if v.cross.run.is_some() {
-                v.cross.run = None;
-                v.cross.warning = Some(tr!(CROSS_STOPPED).into());
+                v.cross.stop();
                 cx.notify()
             } else {
                 v.start_cross(false, false, cx)
             }
         }));
-        let scope = text_button("cross-scope", tr_format!(CrossScopeCount, count), false)
-            .child(icon(Icon::ChevronDown, t.muted))
-            .on_click(cx.listener(|v, _, w, cx| v.open_scope(w, cx)));
+        let scope = text_button(
+            "cross-scope",
+            if all {
+                tr_format!(CrossAllCount, count)
+            } else {
+                tr_format!(CrossScopeCount, count)
+            },
+            false,
+        )
+        .child(icon(Icon::ChevronDown, t.muted))
+        .on_click(cx.listener(|v, _, w, cx| v.open_scope(w, cx)));
         let when = if small {
-            tr!(CROSS_DATE).to_owned()
+            if is_hash {
+                tr!(CROSS_MESSAGE_DATES)
+            } else {
+                tr!(CROSS_DATE)
+            }
+            .to_owned()
         } else if s.start.read(cx).text().len() <= 10 && s.end.read(cx).text().len() <= 10 {
-            format!("{} – {}", s.start.read(cx).text(), s.end.read(cx).text())
+            if is_hash {
+                tr_format!(CrossMessagePeriod, range = date_range.clone())
+            } else {
+                date_range.clone()
+            }
         } else {
             tr!(CROSS_CUSTOM_DATE).into()
         };
         let date = text_button("cross-dates", when, false)
+            .tooltip(tooltip(date_range))
             .child(icon(Icon::Calendar, t.muted))
             .on_click(cx.listener(|v, _, w, cx| {
                 v.cross.before_dates = Some((
@@ -707,11 +698,39 @@ impl DesktopView {
             .text_color(rgb(t.muted));
         let repos = s.repos_hit;
         let status = if running {
-            tr!(CROSS_RUNNING).to_owned()
+            if let Some(cross_history::Progress { stage, done, total }) = s.progress {
+                let found = if s.dirty { 0 } else { results };
+                match stage {
+                    cross_history::Stage::Hashes => {
+                        tr_format!(CrossHashProgress, done, total, count = found)
+                    }
+                    cross_history::Stage::Fragments => {
+                        tr_format!(CrossFragmentProgress, done, total, count = found)
+                    }
+                    cross_history::Stage::Messages => {
+                        tr_format!(CrossMessageProgress, done, total, count = found)
+                    }
+                }
+            } else {
+                tr!(CROSS_RUNNING).to_owned()
+            }
         } else if let Some(msg) = &s.warning {
             msg.clone()
+        } else if s.stopped || (s.usable() && !s.complete) {
+            tr!(CROSS_PARTIAL_STOP).into()
+        } else if idle {
+            if word.is_empty() {
+                tr!(CROSS_SEARCH_IDLE)
+            } else {
+                tr!(CROSS_READY)
+            }
+            .into()
         } else if s.dirty {
             tr!(CROSS_PRIOR).into()
+        } else if s.results.fragment_limited {
+            tr!(CROSS_FRAGMENT_LIMIT).into()
+        } else if s.results.hash_limited {
+            tr!(CROSS_REFINE_HASH).into()
         } else if s.results.limited && s.limit == MAX_HITS {
             tr!(CROSS_LIMIT).into()
         } else {
@@ -745,7 +764,7 @@ impl DesktopView {
                 )),
             );
         }
-        if s.usable() && !s.results.failures.is_empty() {
+        if s.usable() && !running && !s.results.failures.is_empty() {
             let count = s.results.failures.len();
             footer = footer.child(
                 text_button("cross-errors", tr_format!(CrossPartial, count), false)
@@ -756,7 +775,7 @@ impl DesktopView {
                     })),
             );
         }
-        if s.usable() && s.results.limited && s.limit < MAX_HITS {
+        if s.usable() && !running && s.complete && s.results.limited && s.limit < MAX_HITS {
             footer = footer.child(
                 text_button("cross-more", tr!(CROSS_MORE), false)
                     .on_click(cx.listener(|v, _, _, cx| v.start_cross(true, false, cx))),
@@ -783,32 +802,51 @@ impl DesktopView {
                     }),
             );
 
+        let empty = !running && results == 0;
         let body = div()
             .flex()
             .flex_1()
             .min_h_0()
-            .border_t_1()
-            .border_color(rgb(t.border))
             .bg(rgb(t.panel))
-            .when(
-                s.usable() && results == 0 && s.results.failures.is_empty(),
-                |body| {
-                    body.child(
-                        workspace_empty(Icon::Search, tr!(CROSS_NONE), tr!(CROSS_WIDEN_SEARCH))
-                            .child(
-                                text_button("cross-expand-scope", tr!(CROSS_SCOPE), false)
-                                    .on_click(cx.listener(|v, _, w, cx| v.open_scope(w, cx))),
+            .border_t_1()
+            .border_color(rgb(t.border));
+        let body = if empty {
+            let failed = !s.results.failures.is_empty() && s.usable() && !s.stopped;
+            let (title, detail) = if s.stopped {
+                (tr!(CROSS_STOPPED), tr!(CROSS_PARTIAL_STOP))
+            } else if idle || s.dirty {
+                (tr!(CROSS_HASH_HINT), tr!(CROSS_HASH_DETAIL))
+            } else if !s.results.failures.is_empty() {
+                (tr!(CROSS_INCOMPLETE), tr!(CROSS_FAILURE_HINT))
+            } else if s.results.fragment_limited {
+                (tr!(CROSS_INCOMPLETE), tr!(CROSS_FRAGMENT_LIMIT))
+            } else if s.hash_search() {
+                (tr!(CROSS_HASH_EMPTY), tr!(CROSS_HASH_EMPTY_HINT))
+            } else {
+                (tr!(CROSS_NONE), tr!(CROSS_WIDEN_SEARCH))
+            };
+            body.child(
+                workspace_empty(Icon::Search, title, detail)
+                    .when(failed, |b| {
+                        b.child(
+                            text_button("cross-retry-empty", tr!(CROSS_RETRY), false).on_click(
+                                cx.listener(|v, _, _, cx| v.start_cross(false, true, cx)),
                             ),
-                    )
-                },
+                        )
+                    })
+                    .when(!failed && !idle && !s.stopped && !s.dirty, |b| {
+                        b.child(
+                            text_button("cross-expand-scope", tr!(CROSS_SCOPE), false)
+                                .on_click(cx.listener(|v, _, w, cx| v.open_scope(w, cx))),
+                        )
+                    }),
             )
-            .when(
-                !s.usable() || results > 0 || !s.results.failures.is_empty(),
-                |body| {
-                    body.child(self.cross_list(small, cx))
-                        .child(self.cross_details(width, height, cx))
-                },
-            );
+        } else if results == 0 {
+            body.child(super::components::empty(tr!(CROSS_RUNNING)))
+        } else {
+            body.child(self.cross_list(small, cx))
+                .child(self.cross_details(width, height, cx))
+        };
         div()
             .relative()
             .size_full()
@@ -821,6 +859,22 @@ impl DesktopView {
             .on_action(cx.listener(|v, _: &PaletteUp, _, cx| v.step_hit(false, cx)))
             .child(title)
             .child(bar)
+            .child(
+                div()
+                    .h(px(2.))
+                    .w_full()
+                    .bg(rgb(t.border))
+                    .flex_shrink_0()
+                    .when_some(s.progress.filter(|_| running), |bar, p| {
+                        let ratio = p.done as f32 / p.total.max(1) as f32;
+                        let ratio = match p.stage {
+                            cross_history::Stage::Hashes => ratio * 0.4,
+                            cross_history::Stage::Fragments => 0.4 + ratio * 0.2,
+                            cross_history::Stage::Messages => 0.6 + ratio * 0.4,
+                        };
+                        bar.child(div().h_full().w(gpui::relative(ratio)).bg(rgb(t.brand)))
+                    }),
+            )
             .child(body)
             .child(footer)
             .when(s.flyout != Flyout::None, |area| {
@@ -841,12 +895,7 @@ impl DesktopView {
         }
         match self.cross.flyout {
             Flyout::Scope => self.apply_scope(w, cx),
-            Flyout::None
-                if self.cross.term.focus_handle(cx).is_focused(w)
-                    && self.cross.ready_file().is_some() =>
-            {
-                self.locate_cross_result(true, w, cx)
-            }
+            Flyout::None if self.cross.run.is_some() => {}
             Flyout::Dates | Flyout::None => {
                 self.cross.before_dates = None;
                 self.dismiss_cross_flyout(w, cx);
@@ -866,6 +915,9 @@ impl DesktopView {
         self.dismiss_cross_flyout(w, cx);
     }
     fn cross_list(&self, small: bool, cx: &mut Context<Self>) -> Div {
+        if self.cross.hash_search() && !self.cross.results.hits.is_empty() {
+            return self.hash_list(small, cx);
+        }
         let t = theme();
         let s = &self.cross;
         let count = s.results.hits.len();
@@ -1022,8 +1074,11 @@ impl DesktopView {
         let t = theme();
         let s = &self.cross;
         let preview = &s.preview;
+        let scale = self.ui_scale as f32 / 100.;
+        let tiny = height < px(480. * scale);
         let mut pane = div()
-            .w((width * 0.39).clamp(px(220.), px(465.)))
+            .w((width * if width < px(925. * scale) { 0.48 } else { 0.44 })
+                .clamp(px(232.), px(556. * scale)))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -1045,57 +1100,94 @@ impl DesktopView {
         let title = self
             .workspace
             .repo(h.target.id)
-            .map(|r| r.name.clone())
+            .map(|r| {
+                if s.hash_search() {
+                    s.paths
+                        .get(&r.target.id)
+                        .cloned()
+                        .unwrap_or_else(|| r.name.clone())
+                } else {
+                    r.name.clone()
+                }
+            })
             .unwrap_or_else(|| tr!(CROSS_MISSING).into());
         let compact = height < px(560. * self.ui_scale as f32 / 100.);
-        pane = pane
+        let oid = &h.oid[..h.oid.len().min(s.oid_width)];
+        let subtitle = format!("{oid} · {} · {}", h.author, h.time);
+        let repo = elide(title)
+            .text_ellipsis_middle()
+            .text_size(rems(0.74))
+            .text_color(rgb(t.brand_text))
+            .id("cross-repository")
+            .tooltip(tooltip(h.target.root.display().to_string()));
+        let loading = preview.read.is_some();
+        let details = div()
+            .flex()
+            .flex_col()
+            .gap(px(if tiny { 2. } else { 5. }))
+            .flex_shrink_0()
+            .px(px(11.))
+            .py(px(if tiny { 5. } else { 10. }))
+            .line_height(rems(1.12))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(5.))
-                    .flex_shrink_0()
-                    .p(px(11.))
+                    .items_center()
+                    .gap(px(6.))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                elide(if preview.read.is_some() {
-                                    tr!(CROSS_LOADING)
-                                } else {
-                                    tr!(LOG_COMMIT_DETAILS)
-                                })
-                                .text_color(rgb(t.muted)),
-                            )
-                            .child(div().flex_1())
-                            .child(elide(title).text_color(rgb(t.brand_text))),
+                        elide(
+                            if loading {
+                                tr!(CROSS_LOADING)
+                            } else if tiny {
+                                oid
+                            } else {
+                                tr!(LOG_COMMIT_DETAILS)
+                            }
+                            .to_owned(),
+                        )
+                        .text_size(rems(0.75))
+                        .text_color(rgb(t.muted)),
                     )
-                    .child(
-                        elide(h.subject.clone())
-                            .id("cross-subject")
-                            .tooltip(tooltip(format!("{}\n{}", h.subject, h.body)))
-                            .font_weight(FontWeight::SEMIBOLD),
-                    )
-                    .when(!compact && !h.body.is_empty(), |d| {
-                        d.child(elide(h.body.clone()).text_color(rgb(t.muted)))
-                    })
-                    .child(
-                        elide(format!("{} · {} · {}", &h.oid[..8], h.author, h.time))
-                            .text_size(rems(0.73))
-                            .text_color(rgb(t.link)),
-                    ),
+                    .child(div().flex_1())
+                    .child(repo),
             )
             .child(
+                elide(h.subject.clone())
+                    .id("cross-subject")
+                    .tooltip(tooltip(format!("{}\n{}\n{}", h.oid, h.subject, h.body)))
+                    .text_size(rems(0.82))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .when(!compact && !h.body.is_empty(), |d| {
+                d.child(elide(h.body.clone()).text_color(rgb(t.muted)))
+            })
+            .when(!tiny, |d| {
+                d.child(
+                    elide(subtitle)
+                        .text_size(rems(0.73))
+                        .text_color(rgb(t.link)),
+                )
+            });
+        pane = pane.child(details).when(!tiny, |pane| {
+            pane.child(
                 div()
                     .flex_shrink_0()
                     .px(px(10.))
                     .py(px(5.))
+                    .text_size(rems(0.77))
                     .border_y_1()
                     .border_color(rgb(t.border))
-                    .child(tr_format!(CrossFiles, count = preview.files.len())),
-            );
+                    .child(
+                        if preview.shown.is_none()
+                            || preview.error.is_some() && preview.files.is_empty()
+                        {
+                            tr!(COMMON_CHANGED_FILES).to_owned()
+                        } else {
+                            tr_format!(CrossFiles, count = preview.files.len())
+                        },
+                    ),
+            )
+        });
         if !preview.files.is_empty() {
             pane = pane.child(
                 uniform_list(
@@ -1124,7 +1216,12 @@ impl DesktopView {
                                             r.bg(rgb(t.active))
                                         })
                                         .child(icon(Icon::File, t.link))
-                                        .child(elide(path).flex_1())
+                                        .child(
+                                            elide(path)
+                                                .text_ellipsis_middle()
+                                                .flex_1()
+                                                .text_size(rems(0.75)),
+                                        )
                                         .child(elide(f.status.clone()).text_color(rgb(t.link)))
                                         .on_click(
                                             cx.listener(move |v, _, _, cx| v.cross_patch(i, cx)),
@@ -1136,7 +1233,7 @@ impl DesktopView {
                     }),
                 )
                 .track_scroll(&preview.files_scroll)
-                .h((height * 0.2).min(px(26.4
+                .h((height * if tiny { 0.165 } else { 0.2 }).min(px(26.4
                     * (self.ui_scale as f32 / 100.)
                     * preview.files.len().min(6) as f32)))
                 .flex_shrink_0(),
@@ -1159,22 +1256,23 @@ impl DesktopView {
                         Some(
                             div()
                                 .id(("cross-line", i))
-                                .w_full()
-                                .min_w_0()
+                                .font_family(history::code_font())
+                                .whitespace_nowrap()
                                 .overflow_hidden()
                                 .h(rems(1.35))
                                 .px(px(6.))
                                 .bg(rgb(bg))
                                 .text_color(rgb(fg))
                                 .text_size(rems(0.74))
-                                .tooltip(tooltip(line.clone()))
-                                .child(elide(line.clone()))
+                                .child(line.clone())
                                 .into_any_element(),
                         )
                     })
                     .collect::<Vec<_>>()
             }),
         )
+        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
+        .with_width_from_item(preview.widest)
         .track_scroll(&preview.diff_scroll)
         .min_h_0()
         .flex_1();
@@ -1367,6 +1465,11 @@ impl DesktopView {
                                 v.cross.dates(&Query::recent(days, String::new()), cx);
                                 v.cross.mark_dirty();
                                 v.dismiss_cross_flyout(w, cx);
+                                if v.cross.hash_search()
+                                    && Query::is_hash_term(v.cross.term.read(cx).text().trim())
+                                {
+                                    v.start_cross(false, false, cx);
+                                }
                             })),
                     );
                 }

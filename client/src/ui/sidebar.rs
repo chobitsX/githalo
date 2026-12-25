@@ -1772,6 +1772,18 @@ impl DesktopView {
                         .on_click(cx.listener(|view, _, _, cx| view.enter_batch_selection(cx))),
                 )
             })
+            .when(total_repos > 0, |bar| {
+                bar.child(
+                    icon_button(
+                        "cross-all-repositories",
+                        Icon::Search,
+                        tr!(CROSS_ALL_ACTION),
+                    )
+                    .size(rems(1.5))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _, w, cx| view.open_all_cross(w, cx))),
+                )
+            })
             .child(
                 icon_button(
                     "add",
@@ -1787,12 +1799,14 @@ impl DesktopView {
                 )),
             )
             .child(fetch_all.size(rems(1.5)))
-            .child(
-                icon_button("reload", Icon::Reload, tr!(SIDEBAR_RELOAD_LOCAL_STATUS))
-                    .cursor_pointer()
-                    .size(rems(1.5))
-                    .on_click(cx.listener(|view, _, _, cx| view.dispatch(Action::Reload, cx))),
-            )
+            .when(batch.is_none() || width >= px(380. * scale), |bar| {
+                bar.child(
+                    icon_button("reload", Icon::Reload, tr!(SIDEBAR_RELOAD_LOCAL_STATUS))
+                        .cursor_pointer()
+                        .size(rems(1.5))
+                        .on_click(cx.listener(|view, _, _, cx| view.dispatch(Action::Reload, cx))),
+                )
+            })
             .when(show_drawer_button, |bar| {
                 bar.child(
                     icon_button(
