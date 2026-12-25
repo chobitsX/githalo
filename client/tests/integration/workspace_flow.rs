@@ -1651,7 +1651,7 @@ fn container_import_by_folder_keeps_one_group_with_folder_headings() {
 
     // An unavailable container must not empty the group.
     let moved = root.join("moved");
-    fs::rename(&container, &moved).unwrap();
+    super::sync_recovery::rename_fixture_dir(&container, &moved).unwrap();
     harness.workspace.message = None;
     harness.workspace.dispatch(Action::SyncContainer(group));
     harness.wait("report the missing container", |ws| {
@@ -1667,7 +1667,7 @@ fn container_import_by_folder_keeps_one_group_with_folder_headings() {
             .iter()
             .any(|g| g.id.is_none() && g.members.contains(&task_b))
     );
-    fs::rename(&moved, &container).unwrap();
+    super::sync_recovery::rename_fixture_dir(&moved, &container).unwrap();
     drop(harness);
 
     let harness = Harness::open(&database);
