@@ -1,3 +1,4 @@
+mod edit;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -636,6 +637,8 @@ struct WorkingViewport {
 }
 
 pub(super) struct DailyUi {
+    edit: Option<edit::WorkingEdit>,
+    opening: Option<(Arc<ChangeDiff>, gpui::Task<()>)>,
     before_fullscreen: Option<WorkingViewport>,
     worktree: Option<WorktreeTarget>,
     drafts: BTreeMap<(WorktreeId, u64), Entity<TextField>>,
@@ -710,6 +713,8 @@ impl Default for DailyUi {
             files_scroll: UniformListScrollHandle::new(),
             patch_scroll: UniformListScrollHandle::new(),
             before_fullscreen: None,
+            edit: None,
+            opening: None,
             patch: None,
             patch_loader: Default::default(),
             review_loader: Default::default(),
@@ -1365,6 +1370,11 @@ impl DesktopView {
             return;
         }
         self.retain_active_tab();
+        if paths.iter().any(|p| self.file_viewer_ui.is_dirty(p, cx)) {
+            self.notice = Some(tr!(WORKING_EDIT_REQUIRED).into());
+            cx.notify();
+            return;
+        }
         self.clear_inclusion_overrides(draft_key(&snapshot.worktree), &paths);
         let action = if stage {
             DailyAction::BatchStage { snapshot, paths }
@@ -1482,6 +1492,14 @@ impl DesktopView {
                 } else {
                     let (include_full, include_staged_only) =
                         self.collect_checked_commit_scope(&snapshot);
+                    if include_full
+                        .iter()
+                        .any(|p| self.file_viewer_ui.is_dirty(p, cx))
+                    {
+                        self.notice = Some(tr!(WORKING_EDIT_REQUIRED).into());
+                        cx.notify();
+                        return;
+                    }
                     let total = include_full.len() + include_staged_only.len();
                     let summary = if total == 0 {
                         tr!(COMMIT_NO_ADDITIONAL_FILES_EDIT_LAST_COMMIT_MESSAGE_ONLY).to_owned()
@@ -1546,6 +1564,14 @@ impl DesktopView {
         }
 
         let (include_full, include_staged_only) = self.collect_checked_commit_scope(&snapshot);
+        if include_full
+            .iter()
+            .any(|p| self.file_viewer_ui.is_dirty(p, cx))
+        {
+            self.notice = Some(tr!(WORKING_EDIT_REQUIRED).into());
+            cx.notify();
+            return;
+        }
         if include_full.is_empty() && include_staged_only.is_empty() {
             return;
         }
@@ -1921,6 +1947,9 @@ impl DesktopView {
         height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.daily_ui.edit.is_some() {
+            return self.render_working_edit(width, false, cx);
+        }
         let compact = height < px(600. * self.ui_scale as f32 / 100.);
         let count = self
             .workspace
@@ -2988,7 +3017,17 @@ impl DesktopView {
                     .child(mark),
             )
             .when(staging_view, |row| {
-                if is_conflicted {
+                if self.file_viewer_ui.is_dirty(&file_path, cx) {
+                    row.child(
+                        div()
+                            .id(("working-draft-status", row_idx))
+                            .w(px(20.))
+                            .flex()
+                            .justify_center()
+                            .tooltip(tooltip(tr!(WORKING_EDIT_REQUIRED).into()))
+                            .child(div().size(px(7.)).rounded(px(4.)).bg(rgb(theme().warning))),
+                    )
+                } else if is_conflicted {
                     row.child(div().w(px(20.)).flex_shrink_0())
                 } else {
                     let is_stage = entry.staged.is_none();
@@ -3904,7 +3943,7 @@ impl DesktopView {
                 )
             })
             .child(div().flex_1())
-            .children(patch.map(|patch| self.working_patch_commands(patch, cx)));
+            .children(patch.map(|patch| self.working_patch_commands(patch, width, cx)));
         let show_ws_banner = !picture
             && patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
         let content = match patch {
@@ -3995,6 +4034,9 @@ impl DesktopView {
         width: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
+        if self.daily_ui.edit.is_some() {
+            return self.render_working_edit(width, true, cx);
+        }
         let Some((side, path)) = self.workspace.daily.selection.clone() else {
             return div()
                 .flex()
@@ -4224,7 +4266,7 @@ impl DesktopView {
                     self.working_view_controls(width < px(1100. * self.ui_scale as f32 / 100.), cx),
                 )
             })
-            .children(patch.map(|p| self.working_patch_commands(p, cx)));
+            .children(patch.map(|p| self.working_patch_commands(p, width, cx)));
 
         let show_ws_banner = !picture
             && patch.is_some_and(|p| p.diff.ignore_whitespace && !p.patch.lines.is_empty());
@@ -4259,8 +4301,15 @@ impl DesktopView {
             .child(content)
     }
 
-    fn working_patch_commands(&self, patch: &WorkingPatch, cx: &mut Context<Self>) -> Div {
-        let writable = self.daily_can_write()
+    fn working_patch_commands(
+        &self,
+        patch: &WorkingPatch,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let saved = !self.file_viewer_ui.is_dirty(&patch.diff.file.path, cx);
+        let writable = saved
+            && self.daily_can_write()
             && !self.workspace.daily.diff_loading
             && !self.workspace.daily.changes_loading;
         let diff = &patch.diff;
@@ -4308,12 +4357,18 @@ impl DesktopView {
             .flex_shrink_0()
             .items_center()
             .gap(px(6.))
+            .child(self.working_edit_button(
+                patch,
+                width < px(520. * self.ui_scale as f32 / 100.),
+                cx,
+            ))
             .child(
                 command_button("update-index", index_label, true, writable).when(
                     writable,
                     |button| {
                         button.on_click(cx.listener(move |view, _, _, cx| {
                             if view.daily_can_write()
+                                && !view.file_viewer_ui.is_dirty(&update_diff.file.path, cx)
                                 && same_arc(view.workspace.daily.diff.as_ref(), Some(&update_diff))
                             {
                                 view.clear_inclusion_overrides(
@@ -4361,6 +4416,18 @@ impl DesktopView {
             return Vec::new();
         };
         let diff = patch.diff.clone();
+        if diff.side == DiffSide::Unstaged && self.file_viewer_ui.is_dirty(&diff.file.path, cx) {
+            return vec![menu_item(
+                "working-edit-draft",
+                tr!(WORKING_EDIT_RESUME),
+                None,
+                cx,
+                move |v, _, w, cx| {
+                    v.close_overlay(w, cx);
+                    v.start_working_edit(diff.clone(), None, w, cx);
+                },
+            )];
+        }
         let hunks = self.daily_ui.selected_hunks.len();
         let label = if hunks == 0 {
             tr!(COMMIT_ONLY_FILE_ACTION).to_owned()
@@ -4436,6 +4503,9 @@ impl DesktopView {
             || diff.ignore_whitespace
             || self.workspace.daily.diff_ignore_whitespace
         {
+            return None;
+        }
+        if self.file_viewer_ui.is_dirty(&diff.file.path, cx) {
             return None;
         }
         let disabled = !self.daily_can_write()
@@ -4578,6 +4648,7 @@ impl DesktopView {
     ) {
         if !self.daily_can_write()
             || self.daily_ui.applying_block
+            || self.file_viewer_ui.is_dirty(&diff.file.path, cx)
             || diff.ignore_whitespace
             || self.workspace.daily.diff_ignore_whitespace
             || !same_arc(self.workspace.daily.diff.as_ref(), Some(&diff))
@@ -4658,6 +4729,9 @@ impl DesktopView {
         let Some((target, path)) = self.daily_ui.local_undo_target.clone() else {
             return;
         };
+        if self.file_viewer_ui.is_dirty(&path, cx) {
+            return;
+        }
         let Some(snapshot) = self.daily_ui.local_undo_stack.pop() else {
             return;
         };
@@ -4703,6 +4777,7 @@ impl DesktopView {
     ) {
         if !self.daily_can_write()
             || self.daily_ui.applying_block
+            || self.file_viewer_ui.is_dirty(&diff.file.path, cx)
             || diff.ignore_whitespace
             || self.workspace.daily.diff_ignore_whitespace
             || !same_arc(self.workspace.daily.diff.as_ref(), Some(&diff))
@@ -5075,6 +5150,14 @@ impl DesktopView {
         let Some(snapshot) = self.workspace.daily.changes.clone() else {
             return;
         };
+        if diff
+            .as_ref()
+            .is_some_and(|d| self.file_viewer_ui.is_dirty(&d.file.path, cx))
+        {
+            self.notice = Some(tr!(WORKING_EDIT_REQUIRED).into());
+            cx.notify();
+            return;
+        }
         if diff.is_some() && !same_arc(self.workspace.daily.diff.as_ref(), diff.as_ref()) {
             return;
         }

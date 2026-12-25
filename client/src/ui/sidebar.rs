@@ -780,42 +780,44 @@ impl DesktopView {
             }
 
             // Direct children come first, then one heading per folder in name order.
-            let mut folder_counts = std::collections::BTreeMap::<String, usize>::new();
-            let mut members: Vec<(Option<String>, WorktreeId)> = visible_members
-                .into_iter()
-                .map(|id| (self.workspace.group_folder(group.id, id), id))
-                .collect();
-            members.sort_by(|a, b| a.0.cmp(&b.0));
-            for folder in members.iter().filter_map(|(folder, _)| folder.as_ref()) {
-                *folder_counts.entry(folder.clone()).or_default() += 1;
-            }
-            let mut current_folder = None;
-            let mut folder_expanded = true;
-
-            for (folder, member_id) in members {
-                if folder != current_folder {
-                    if let (Some(name), Some(group_id)) = (&folder, group.id) {
-                        folder_expanded = filtering
-                            || !self
-                                .workspace
-                                .group_containers
-                                .get(&group_id)
-                                .is_some_and(|c| c.collapsed.contains(name))
-                            // A status detail must stay reachable inside a collapsed folder.
-                            || inspection.is_some_and(|d| {
-                                let target = d.inspection.target;
-                                self.workspace.group_folder(group.id, target).as_ref()
-                                    == Some(name)
-                            });
-                        rows.push(SidebarRow::FolderHeader {
-                            group: group_id,
-                            name: name.clone(),
-                            count: folder_counts.get(name).copied().unwrap_or_default(),
-                            filtering,
-                            expanded: folder_expanded,
-                        });
+            // The registry already indexed folder membership. Bucket once
+            // per board version, preserving the manual order within a folder.
+            let mut folder_starts = std::collections::BTreeMap::new();
+            if group
+                .id
+                .is_some_and(|g| self.workspace.group_containers.contains_key(&g))
+            {
+                let mut buckets = std::collections::BTreeMap::<&str, Vec<WorktreeId>>::new();
+                visible_members.retain(|&id| {
+                    if let Some(name) = self.workspace.group_folder(group.id, id) {
+                        buckets.entry(name).or_default().push(id);
+                        false
+                    } else {
+                        true
                     }
-                    current_folder = folder;
+                });
+                for (name, items) in buckets {
+                    folder_starts.insert(visible_members.len(), (name, items.len()));
+                    visible_members.extend(items);
+                }
+            }
+            let mut folder_expanded = true;
+            for (idx, member_id) in visible_members.into_iter().enumerate() {
+                if let Some(&(name, count)) = folder_starts.get(&idx)
+                    && let Some(group_id) = group.id
+                {
+                    folder_expanded = filtering
+                        || self.workspace.folder_visible(group_id, member_id)
+                        || inspection.is_some_and(|d| {
+                            self.workspace.group_folder(group.id, d.inspection.target) == Some(name)
+                        });
+                    rows.push(SidebarRow::FolderHeader {
+                        group: group_id,
+                        name: name.to_owned(),
+                        count,
+                        filtering,
+                        expanded: folder_expanded,
+                    });
                 }
                 if !folder_expanded {
                     continue;
@@ -2202,7 +2204,12 @@ impl DesktopView {
                 expanded,
             } => {
                 let folder = name.clone();
+                let contains_active = !expanded
+                    && self.workspace.selected.is_some_and(|id| {
+                        self.workspace.group_folder(Some(group), id) == Some(name.as_str())
+                    });
                 div()
+                    .when(contains_active, |row| row.bg(rgb(theme().brand_bg)))
                     .id((
                         gpui::ElementId::from(("group-folder", group.get() as usize)),
                         name.clone(),
@@ -2232,6 +2239,14 @@ impl DesktopView {
                         theme().subtle,
                     ))
                     .child(icon(Icon::Folder, theme().subtle))
+                    .when(contains_active, |row| {
+                        row.child(
+                            div()
+                                .id("active-folder-mark")
+                                .tooltip(tooltip(tr!(FOLDER_CURRENT).into()))
+                                .child(icon(Icon::Check, theme().brand)),
+                        )
+                    })
                     .child(
                         elide(name.clone())
                             .text_size(rems(0.75))
@@ -2671,17 +2686,29 @@ impl DesktopView {
                     .when_some(
                         id.filter(|id| self.workspace.group_containers.contains_key(id)),
                         |actions, id| {
+                            let scanning = self.workspace.scanning_folder(id);
                             actions.child(
                                 group_action(
                                     "sync-container",
-                                    Icon::Reload,
-                                    tr!(SIDEBAR_SYNC_CONTAINER),
+                                    if scanning { Icon::Close } else { Icon::Reload },
+                                    if scanning {
+                                        tr!(FOLDER_STOP_SCAN)
+                                    } else {
+                                        tr!(SIDEBAR_SYNC_CONTAINER)
+                                    },
                                 )
                                 .on_click(window.listener_for(
                                     entity,
                                     move |view, _, _, cx| {
                                         cx.stop_propagation();
-                                        view.dispatch(Action::SyncContainer(id), cx);
+                                        view.dispatch(
+                                            if scanning {
+                                                Action::CancelContainerScan(id)
+                                            } else {
+                                                Action::SyncContainer(id)
+                                            },
+                                            cx,
+                                        );
                                     },
                                 )),
                             )
@@ -2806,6 +2833,7 @@ impl DesktopView {
                 div()
                     .id(("nested-adopt-btn", parent_key))
                     .role(Role::Button)
+                    .aria_label(tr!(SIDEBAR_ADOPT_ACTION))
                     .tab_index(0)
                     .flex_shrink_0()
                     .px(px(7.))
@@ -3470,23 +3498,30 @@ impl DesktopView {
         let list = self.sidebar_list_state.clone();
         // Rows are sorted by folder, so an order only applies between rows of the same one.
         let same_folder = {
-            let container = group.and_then(|id| self.workspace.group_containers.get(&id).cloned());
+            let container = group.and_then(|id| {
+                self.workspace
+                    .group_containers
+                    .get(&id)
+                    .map(|c| c.root.clone())
+            });
             let root = repo.target.root.clone();
             move |dragged: &DraggedRepo| {
-                container
-                    .as_ref()
-                    .is_none_or(|c| c.folder_of(&dragged.path) == c.folder_of(&root))
+                container.as_ref().is_none_or(|c| {
+                    githalo::registry::GroupContainer::folder_under(c, &dragged.path)
+                        == githalo::registry::GroupContainer::folder_under(c, &root)
+                })
             }
         };
         let can_reorder = same_folder.clone();
-        let label = gpui::SharedString::from(repo.name.clone());
+        let nested_label = nested_parent.and_then(|parent| self.workspace.nested_label(parent, id));
+        let label = gpui::SharedString::from(nested_label.unwrap_or(&repo.name).to_owned());
         let note = self.workspace.repository_note(id);
         let inline_note =
             note.filter(|_| self.show_repository_notes && sidebar_width >= window.rem_size() * 17.);
         let base_row = div()
             .id(("repository", row_key))
-            .when(stacked || note.is_some(), |row| {
-                let title = stacked.then(|| label.clone());
+            .when(stacked || note.is_some() || nested_label.is_some(), |row| {
+                let title = (stacked || nested_label.is_some()).then(|| label.clone());
                 let note = note.map(gpui::SharedString::from);
                 row.tooltip(super::repository_note::note_tooltip(title, note))
             })

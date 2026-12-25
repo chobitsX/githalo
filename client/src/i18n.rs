@@ -405,7 +405,7 @@ pub struct HistoryDisplay {
     pub author: bool,
     pub time: bool,
     pub avatars: bool,
-    /// Explicit global opt-in, independent of the list column visibility.
+    /// Default for repositories without an override, independent of column visibility.
     pub online_avatars: bool,
     pub compact_refs: bool,
     pub mark_merges: bool,
@@ -418,7 +418,7 @@ impl Default for HistoryDisplay {
             author: true,
             time: true,
             avatars: true,
-            online_avatars: false,
+            online_avatars: true,
             compact_refs: false,
             mark_merges: false,
         }
@@ -554,7 +554,13 @@ pub struct AppPreferences {
     pub commit_time_format: CommitTimeFormat,
     pub history_display: HistoryDisplay,
     pub history_first_parent: bool,
+    /// Per-registration opt-ins, bound to the digest of the reviewed origin.
+    pub avatar_projects: std::collections::BTreeMap<i64, String>,
     pub local_avatar_repos: std::collections::BTreeSet<i64>,
+    /// Settings for automatic matching. Existing email and project permissions
+    /// remain single-source until the user changes their choice.
+    pub automatic_avatar_repos: std::collections::BTreeSet<i64>,
+    pub automatic_avatar_default: bool,
     pub show_commit_details: bool,
     pub commit_refs_expanded: bool,
     /// 提交详情的位置，默认在右侧。
@@ -685,6 +691,9 @@ impl Default for AppPreferences {
             history_display: HistoryDisplay::default(),
             history_first_parent: false,
             local_avatar_repos: Default::default(),
+            automatic_avatar_repos: Default::default(),
+            automatic_avatar_default: true,
+            avatar_projects: Default::default(),
             show_commit_details: true,
             commit_refs_expanded: true,
             commit_details_position: CommitDetailsPosition::Right,
@@ -770,10 +779,19 @@ impl AppPreferences {
     }
 
     pub fn load(path: &Path) -> Self {
-        let Ok(content) = fs::read_to_string(path) else {
-            return Self::default();
-        };
         let mut prefs = Self::default();
+        let content = match fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return prefs,
+            // An unreadable profile may contain a per-repository opt-out.
+            Err(_) => {
+                prefs.history_display.online_avatars = false;
+                prefs.automatic_avatar_default = false;
+                return prefs;
+            }
+        };
+        let mut saved_online = false;
+        let mut saved_matching = false;
         let mut has_branches_drawer_key = false;
         let mut legacy_unified = false;
         let mut layout = None;
@@ -830,12 +848,33 @@ impl AppPreferences {
                 "history_show_hash" => prefs.history_display.hash = parse_bool(value),
                 "history_show_author" => prefs.history_display.author = parse_bool(value),
                 "history_show_time" => prefs.history_display.time = parse_bool(value),
+                "avatar_projects" => {
+                    prefs.avatar_projects = value
+                        .split(',')
+                        .filter_map(|pair| {
+                            let (id, digest) = pair.split_once(':')?;
+                            let id = id.parse::<i64>().ok()?;
+                            (id > 0
+                                && digest.len() == 64
+                                && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .then(|| (id, digest.to_owned()))
+                        })
+                        .collect();
+                }
+                "automatic_avatar_repos" => {
+                    prefs.automatic_avatar_repos = parse_id_list(value).into_iter().collect()
+                }
+                "automatic_avatar_default" => {
+                    saved_matching = true;
+                    prefs.automatic_avatar_default = value.trim().eq_ignore_ascii_case("true")
+                }
                 "local_avatar_repos" => {
                     prefs.local_avatar_repos = parse_id_list(value).into_iter().collect()
                 }
                 "history_show_avatars" => prefs.history_display.avatars = parse_bool(value),
                 // The permissive parser for display-only flags treats unknown values as true.
                 "history_online_avatars" => {
+                    saved_online = true;
                     prefs.history_display.online_avatars = value.trim().eq_ignore_ascii_case("true")
                 }
                 "history_compact_refs" => prefs.history_display.compact_refs = parse_bool(value),
@@ -1059,6 +1098,11 @@ impl AppPreferences {
                 }
             }
         }
+        // Earlier versions saved only the email lookup switch. Keep its
+        // original scope, regardless of the order of the two keys on disk.
+        if saved_online && !saved_matching {
+            prefs.automatic_avatar_default = false;
+        }
         let (source, url) = prefs.validated_update_source();
         prefs.update_mirror_url = url;
         prefs.update_download_source = source;
@@ -1161,6 +1205,7 @@ impl AppPreferences {
             ("history_show_time", display.time),
             ("history_show_avatars", display.avatars),
             ("history_online_avatars", display.online_avatars),
+            ("automatic_avatar_default", self.automatic_avatar_default),
             ("history_compact_refs", display.compact_refs),
             ("history_mark_merges", display.mark_merges),
         ] {
@@ -1211,14 +1256,28 @@ impl AppPreferences {
             "open_tabs={tabs}\nbranch_pane_width={}\nbranch_pane_height={}\nreduce_motion={}\n",
             self.branch_pane_width, self.branch_pane_height, self.reduce_motion
         ));
-        if !self.local_avatar_repos.is_empty() {
-            let ids = self
-                .local_avatar_repos
+        if !self.avatar_projects.is_empty() {
+            let projects = self
+                .avatar_projects
+                .iter()
+                .map(|(id, digest)| format!("{id}:{digest}"))
+                .collect::<Vec<_>>()
+                .join(",");
+            content.push_str(&format!("avatar_projects={projects}\n"));
+        }
+        for (name, repos) in [
+            ("local_avatar_repos", &self.local_avatar_repos),
+            ("automatic_avatar_repos", &self.automatic_avatar_repos),
+        ] {
+            if repos.is_empty() {
+                continue;
+            }
+            let ids = repos
                 .iter()
                 .map(i64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            content.push_str(&format!("local_avatar_repos={ids}\n"));
+            content.push_str(&format!("{name}={ids}\n"));
         }
         if !self.recent_repos.is_empty() {
             let ids = self
@@ -1420,6 +1479,67 @@ mod tests {
     }
 
     #[test]
+    fn online_avatars_start_on_and_remember_global_and_repository_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        let mut prefs = AppPreferences::load(&path);
+        assert!(prefs.history_display.online_avatars && prefs.automatic_avatar_default);
+        prefs.local_avatar_repos.insert(7);
+        prefs.save(&path).unwrap();
+        let mut reopened = AppPreferences::load(&path);
+        assert!(reopened.history_display.online_avatars && reopened.automatic_avatar_default);
+        assert!(reopened.local_avatar_repos.remove(&7));
+
+        reopened.history_display.online_avatars = false;
+        reopened.automatic_avatar_default = false;
+        reopened.automatic_avatar_repos.insert(7);
+        reopened.local_avatar_repos.insert(8);
+        reopened.save(&path).unwrap();
+        let off = AppPreferences::load(&path);
+        assert!(!off.history_display.online_avatars && !off.automatic_avatar_default);
+        assert_eq!(off.automatic_avatar_repos, BTreeSet::from([7]));
+        assert_eq!(off.local_avatar_repos, BTreeSet::from([8]));
+        off.save(&path).unwrap();
+        assert_eq!(AppPreferences::load(&path), off);
+    }
+
+    #[test]
+    fn saved_avatar_settings_override_defaults_without_expanding_legacy_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        for (data, online, automatic) in [
+            ("theme=dark", true, true),
+            ("history_online_avatars=false", false, false),
+            ("history_online_avatars=true", true, false),
+            ("history_online_avatars=invalid", false, false),
+            (
+                "automatic_avatar_default=true\nhistory_online_avatars=true",
+                true,
+                true,
+            ),
+            (
+                "history_online_avatars=true\nautomatic_avatar_default=false",
+                true,
+                false,
+            ),
+        ] {
+            fs::write(&path, data).unwrap();
+            let prefs = AppPreferences::load(&path);
+            assert_eq!(
+                (
+                    prefs.history_display.online_avatars,
+                    prefs.automatic_avatar_default
+                ),
+                (online, automatic)
+            );
+            prefs.save(&path).unwrap();
+            assert_eq!(AppPreferences::load(&path), prefs);
+        }
+        fs::write(&path, [0xff, 0xff]).unwrap();
+        assert!(!AppPreferences::load(&path).history_display.online_avatars);
+    }
+
+    #[test]
     fn preferences_round_trip_on_disk() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.ini");
@@ -1429,7 +1549,16 @@ mod tests {
         let legacy = AppPreferences::load(&path);
         assert!(!legacy.show_commit_details);
         assert!(legacy.history_display.avatars);
-        assert!(!legacy.history_display.online_avatars);
+        assert!(legacy.history_display.online_avatars);
+        assert!(legacy.avatar_projects.is_empty());
+        assert!(legacy.automatic_avatar_repos.is_empty());
+        assert!(legacy.automatic_avatar_default);
+        std::fs::write(
+            &path,
+            "avatar_projects=4:broken,0:abc,2:https://host.example",
+        )
+        .unwrap();
+        assert!(AppPreferences::load(&path).avatar_projects.is_empty());
         assert!(legacy.commit_refs_expanded);
         assert!(legacy.prioritize_changed_children);
         assert!(legacy.sidebar_group_order.is_empty());
@@ -1538,6 +1667,9 @@ mod tests {
             skipped_update_version: "0.8.1".to_owned(),
             recent_repos: vec![12, 8, 3],
             local_avatar_repos: [3, 8].into_iter().collect(),
+            automatic_avatar_repos: [5, 7].into_iter().collect(),
+            automatic_avatar_default: true,
+            avatar_projects: [(4, "a".repeat(64))].into_iter().collect(),
             open_tabs: vec![8, 12],
             show_repository_notes: false,
             remember_sidebar_width: true,

@@ -47,6 +47,7 @@ pub(super) mod context;
 mod dock;
 mod file_change;
 mod file_tabs;
+mod hosted;
 mod portraits;
 mod preview;
 mod ref_overflow;
@@ -6700,6 +6701,18 @@ impl ParsedPatch {
         }
     }
 
+    /// Deletions, headings, gaps and the left pane have no editable worktree line.
+    pub(super) fn worktree_line(&self, side: DiffSelectionSide, row: usize) -> Option<usize> {
+        match side {
+            DiffSelectionSide::SplitLeft => None,
+            DiffSelectionSide::SplitRight => match self.split_rows.get(row)? {
+                SplitDiffRow::Pair { right, .. } => right.line_no,
+                _ => None,
+            },
+            DiffSelectionSide::Unified => self.lines.get(row)?.new,
+        }
+    }
+
     /// 获取指定侧与行索引对应的显示原文；对对齐占位空行、Hunk 与文件头返回 `None`。
     pub(super) fn text_for_row(&self, side: DiffSelectionSide, row: usize) -> Option<String> {
         match side {
@@ -10189,6 +10202,35 @@ mod tests {
         let patch = ParsedPatch::new(&"+\n".repeat(120_001));
         assert_eq!(patch.lines.len(), 1);
         assert!(patch.diff_blocks.is_empty());
+    }
+
+    #[test]
+    fn working_edit_uses_the_actual_new_line_and_skips_deletions_and_headers() {
+        use DiffSelectionSide::*;
+        let patch = ParsedPatch::new(
+            "diff --git a/x b/x\n@@ -71,3 +18,2 @@\n context\n-old\n-removed\n+new\n",
+        );
+        let unified = patch
+            .lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, _)| patch.worktree_line(Unified, i))
+            .collect::<Vec<_>>();
+        let split = patch
+            .split_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, _)| patch.worktree_line(SplitRight, i))
+            .collect::<Vec<_>>();
+        assert_eq!(unified, [18, 19]);
+        assert_eq!(split, unified);
+        assert!(
+            patch
+                .split_rows
+                .iter()
+                .enumerate()
+                .all(|(i, _)| patch.worktree_line(SplitLeft, i).is_none())
+        );
     }
 
     #[test]

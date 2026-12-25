@@ -452,6 +452,7 @@ pub(super) enum Icon {
     HistoryClock,
     ListTree,
     Maximize,
+    Minimize,
     Merge,
     Minus,
     More,
@@ -477,6 +478,7 @@ pub(super) enum Icon {
     TagBoth,
     TagDifferent,
     TagUnknown,
+    Pencil,
     Target,
     Upload,
     #[cfg(target_os = "linux")]
@@ -713,6 +715,11 @@ fn icon_canvas(kind: Icon, color: Option<u32>, base_stroke: f32) -> gpui::Canvas
                     draw(&[(5.5, 8.0), (13.2, 8.0)]);
                     draw(&[(5.5, 12.0), (13.2, 12.0)]);
                     &[(3.0, 8.0), (3.0, 12.0)]
+                }
+                Icon::Minimize => {
+                    draw(&[(2., 6.), (6., 6.), (6., 2.)]);
+                    draw(&[(10., 14.), (10., 10.), (14., 10.)]);
+                    &[]
                 }
                 Icon::Maximize => {
                     draw(&[(9.2, 2.8), (13.2, 2.8), (13.2, 6.8)]);
@@ -1025,6 +1032,18 @@ fn icon_canvas(kind: Icon, color: Option<u32>, base_stroke: f32) -> gpui::Canvas
                         (3., 7.8),
                     ]);
                     &[(10.4, 5.4)]
+                }
+                Icon::Pencil => {
+                    draw(&[
+                        (2., 14.),
+                        (2.7, 10.6),
+                        (11.6, 1.7),
+                        (14.3, 4.4),
+                        (5.4, 13.3),
+                        (2., 14.),
+                    ]);
+                    draw(&[(9.8, 3.5), (12.5, 6.2)]);
+                    &[]
                 }
                 Icon::Target => {
                     draw(&[(8., 2.), (8., 4.6)]);

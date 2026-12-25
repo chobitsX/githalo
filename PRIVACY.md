@@ -22,7 +22,11 @@ Clone, fetch, pull, and push operations use your local Git installation to commu
 
 Tag comparison uses a separate read-only Git request to the selected remote of the active repository. When the foreground window displays the expanded Tags list or tags in commit details, GitHalo can request tag names and object IDs even if automatic fetch is off. It reuses results for five minutes. Collapse both lists to stop these visibility-based checks. A manual fetch or tag push can also trigger a check.
 
-Online avatars are off by default. The History setting applies across repositories. Select **Local only for this repository** to exclude a repository and its linked worktrees. For GitHub noreply addresses, GitHub receives the account ID or username. For other addresses, Gravatar receives a SHA-256 hash of the trimmed, lowercased author email. This hash can still identify a known email address. GitHalo caches downloaded pictures locally. Turning the setting off cancels pending lookups and hides downloaded pictures. You can turn it off and clear downloaded pictures together. This keeps local overrides.
+**Online avatars** is on by default when there is no saved preference. GitHalo remembers the switch for the current repository and its linked worktrees across restarts. Previously saved choices, including local-only settings, are preserved. In **More options**, you can make that choice the default for repositories without their own setting. Local pictures take priority. When a lookup has no result, GitHalo displays initials.
+
+- With automatic matching enabled, GitHalo uses HTTPS to read up to 100 recent public commits from the default branch of a supported GitHub.com or GitLab.com project. Matching happens locally. The host receives the project path, and picture requests use GitHub account IDs or same-host GitLab avatar paths. GitHalo does not send local commit IDs or Git credentials. Supported self-managed hosts starting with `gitlab.` require the repository switch. If an explicitly authorized project changes, online lookups pause until you re-enable the switch.
+- When no project account matches or the public history is unavailable, GitHalo can look up pictures by email. GitHub receives the account ID or username for GitHub noreply addresses. Gravatar receives a SHA-256 hash of other trimmed, lowercased email addresses. Someone who knows an address can match its hash.
+- A previous email-only or project-only permission keeps its original scope until you turn online avatars off and back on. Turning the switch off stops lookups and hides downloaded pictures in that repository. Project matches stay in memory. Thumbnails are cached on disk. **Turn off all lookups and clear cache** also removes project permissions and downloaded thumbnails.
 
 Local PNG avatars are stored by author email across repositories. They take precedence over online lookups and can be removed from the avatar menu.
 
@@ -62,7 +66,11 @@ GitHalo 默认启用自动检查更新，通过 GitHub API 获取发布信息；
 
 标签核对会通过 Git 向当前仓库所选远端单独发起只读请求。即使关闭自动获取，前台窗口显示展开的标签列表或提交详情中的标签时，GitHalo 仍可能查询远端标签名和对象 ID，结果复用五分钟。收起这两处列表即可停止由显示标签触发的核对。手动获取或推送标签也可能触发核对。
 
-在线头像默认关闭。在历史列表中启用后，可以勾选「此仓库仅使用本地头像」来排除某个仓库及其关联工作树。对于 GitHub 隐私邮箱，GitHub 会收到账号 ID 或用户名。对于其他邮箱，GitHalo 去除首尾空白并转为小写后，将邮箱的 SHA-256 摘要发送给 Gravatar。已知邮箱仍可通过摘要匹配。下载的头像缓存在本地。关闭开关后，GitHalo 会取消待处理的请求并隐藏已下载的头像。也可以在关闭时一并清理下载缓存，本地指定的头像会保留。
+未保存过偏好时，「在线头像」默认开启。当前仓库及其关联工作树共用这项设置，重启后仍然生效。升级时保留已有选择，包括仅使用本地头像的设置。可在「更多选项」中将当前选择设为其他未单独设置仓库的默认值。GitHalo 优先使用本地图片，没有匹配时显示姓名缩写。
+
+- 开启自动匹配后，对于受支持的 GitHub.com、GitLab.com 项目，GitHalo 通过 HTTPS 读取默认分支最近 100 条公开提交，在本机匹配作者。平台会收到项目路径。获取图片时，GitHub 会收到账号 ID，GitLab 会收到同一站点的头像路径。GitHalo 不发送本地提交 ID 或 Git 凭据。主机名以 `gitlab.` 开头的受支持自建站点需在该仓库单独开启。已单独授权的项目发生变化时，暂停联网查询，重新打开开关后恢复。
+- 未匹配到项目账号或无法读取公开提交时，GitHalo 会尝试按邮箱查找。对于 GitHub 隐私邮箱，GitHub 会收到账号 ID 或用户名。对于其他邮箱，GitHalo 去除首尾空白并转为小写后，将 SHA-256 摘要发送给 Gravatar。已知邮箱仍可通过摘要匹配。
+- 旧版仅按邮箱或仅按项目匹配的授权范围保持不变，关闭后重新开启可使用自动匹配。关闭开关会停止当前仓库的查询并隐藏在线图片。项目匹配结果只保留在内存中，缩略图缓存在本地。「关闭所有在线头像并清除缓存」还会移除各仓库的平台授权和下载的缩略图。
 
 本地 PNG 头像按作者邮箱跨仓库使用，优先于在线查询，可在头像菜单中移除。
 

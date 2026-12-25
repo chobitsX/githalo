@@ -147,10 +147,38 @@ pub(super) enum PendingDirtyAction {
 
 const FIRST_PARENT_HINT: (&str, usize) = ("history-first-parent", 0);
 
+/// Only the display popover has a parent page to return to. An author
+/// menu opens avatar preferences directly, at the position of that menu.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HistoryPanel {
+    Columns,
+    AvatarsFromColumns,
+    AvatarsFromAuthor,
+    MoreFromAuthor,
+    MoreFromColumns,
+}
+
+impl HistoryPanel {
+    pub(super) fn parent(self) -> Option<Self> {
+        match self {
+            Self::MoreFromAuthor => Some(Self::AvatarsFromAuthor),
+            Self::MoreFromColumns => Some(Self::AvatarsFromColumns),
+            Self::AvatarsFromColumns => Some(Self::Columns),
+            Self::Columns | Self::AvatarsFromAuthor => None,
+        }
+    }
+}
+
 pub(super) enum Overlay {
+    AvatarPicker {
+        anchor: Point<Pixels>,
+        author: githalo::avatars::Author,
+        directory: std::sync::Arc<githalo::avatars::hosting::Directory>,
+        selected: Option<usize>,
+    },
     HistoryDisplay {
         anchor: Point<Pixels>,
-        avatar_settings: bool,
+        page: HistoryPanel,
     },
     CommitRefs(super::history::RefPopup),
     Menu {
@@ -1563,14 +1591,22 @@ impl DesktopView {
                 }),
             );
         let overlay = match self.overlay.as_ref()? {
-            Overlay::HistoryDisplay {
+            Overlay::AvatarPicker {
                 anchor,
-                avatar_settings,
+                author,
+                directory,
+                selected,
             } => div()
                 .absolute()
                 .inset_0()
                 .child(backdrop)
-                .child(self.history_display_panel(*anchor, *avatar_settings, window, cx))
+                .child(self.avatar_picker(*anchor, author, directory, *selected, window, cx))
+                .into_any_element(),
+            Overlay::HistoryDisplay { anchor, page } => div()
+                .absolute()
+                .inset_0()
+                .child(backdrop)
+                .child(self.history_display_panel(*anchor, *page, window, cx))
                 .into_any_element(),
             Overlay::CommitRefs(popup) => div()
                 .absolute()
@@ -1814,14 +1850,26 @@ impl DesktopView {
                 if let Some(id) =
                     group.filter(|id| self.workspace.group_containers.contains_key(id))
                 {
+                    let scanning = self.workspace.scanning_folder(id);
                     items.push(menu_item(
                         "sync-container",
-                        tr!(SIDEBAR_SYNC_CONTAINER),
+                        if scanning {
+                            tr!(FOLDER_STOP_SCAN)
+                        } else {
+                            tr!(SIDEBAR_SYNC_CONTAINER)
+                        },
                         None,
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
-                            view.dispatch(Action::SyncContainer(id), cx);
+                            view.dispatch(
+                                if scanning {
+                                    Action::CancelContainerScan(id)
+                                } else {
+                                    Action::SyncContainer(id)
+                                },
+                                cx,
+                            );
                         },
                     ));
                 }
@@ -2017,7 +2065,7 @@ impl DesktopView {
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
-                            view.dispatch(Action::ScanNested(id), cx);
+                            view.open_nested_scan(id, nested_parent, window, cx);
                         },
                     ),
                     menu_item(
@@ -3050,9 +3098,32 @@ impl DesktopView {
             Dialog::AdoptNested(form) => {
                 container = container
                     .key_context("GroupNameDialog")
-                    .aria_label(tr!(DIALOG_ADOPT_NESTED_REPOSITORIES))
-                    .w(px(580.))
+                    .aria_label(if form.reviewing() {
+                        tr!(NESTED_REVIEW_TITLE)
+                    } else if form.scan().is_some() {
+                        tr!(NESTED_TITLE)
+                    } else {
+                        tr!(DIALOG_ADOPT_NESTED_REPOSITORIES)
+                    })
+                    .when(form.reviewing(), |d| {
+                        d.on_action(cx.listener(|v, _: &super::Dismiss, w, cx| {
+                            cx.stop_propagation();
+                            v.return_to_nested_matches(w, cx);
+                        }))
+                    })
+                    .w((viewport_width - px(36.)).min(px(if form.scan().is_some() {
+                        640.
+                    } else {
+                        580.
+                    })))
                     .on_action(cx.listener(|view, _: &Confirm, window, cx| {
+                        if let Some(Overlay::Dialog(Dialog::AdoptNested(form))) = &view.overlay
+                            && form
+                                .scan()
+                                .is_some_and(|s| s.filter.focus_handle(cx).is_focused(window))
+                        {
+                            return;
+                        }
                         view.submit_adopt_nested(window, cx);
                     }))
                     .child(self.adopt_nested_dialog(form, viewport_height, cx));
@@ -3254,6 +3325,20 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let mut items = Vec::new();
+        if let Some((source, line)) =
+            clicked_row.and_then(|row| self.working_edit_line(patch, side, row))
+        {
+            items.push(menu_item(
+                "edit-worktree-line",
+                tr!(WORKING_EDIT_AT_LINE),
+                None,
+                cx,
+                move |v, _, w, cx| {
+                    v.close_overlay(w, cx);
+                    v.start_working_edit(source.clone(), Some(line), w, cx);
+                },
+            ));
+        }
         let has_sel = patch.selection.has_selection();
         let copy_key = format!("{}C", primary_key!());
         let select_all_key = format!("{}A", primary_key!());

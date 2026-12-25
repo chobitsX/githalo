@@ -7691,15 +7691,17 @@ fn settings_toggle_row(
         .on_click(on_click)
 }
 
-fn segmented_option_tab(
+pub(super) fn segmented_option_tab(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     active: bool,
 ) -> gpui::Stateful<Div> {
     let t = theme();
+    let label = label.into();
     div()
         .id(id)
         .role(Role::Tab)
+        .aria_label(label.clone())
         .aria_selected(active)
         .tab_index(0)
         .flex_1()
@@ -7721,7 +7723,7 @@ fn segmented_option_tab(
         })
         .text_color(rgb(if active { t.brand_text } else { t.muted }))
         .when(!active, |tab| tab.hover(move |s| s.bg(rgb(t.hover))))
-        .child(label.into())
+        .child(label)
 }
 
 fn checkbox_mark(checked: bool) -> Div {

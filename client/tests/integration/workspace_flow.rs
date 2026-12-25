@@ -1556,11 +1556,14 @@ fn container_import_by_folder_keeps_one_group_with_folder_headings() {
     let folders = |ws: &Workspace| -> Vec<Option<String>> {
         let groups: Vec<_> = ws.groups.iter().filter(|g| g.id.is_some()).collect();
         assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].members.len(), ws.repos.len());
+        assert_eq!(
+            groups[0].members.len(),
+            ws.group_containers[&groups[0].id.unwrap()].members.len()
+        );
         let mut folders: Vec<_> = groups[0]
             .members
             .iter()
-            .map(|&id| ws.group_folder(groups[0].id, id))
+            .map(|&id| ws.group_folder(groups[0].id, id).map(str::to_owned))
             .collect();
         folders.sort();
         folders
@@ -1588,12 +1591,49 @@ fn container_import_by_folder_keeps_one_group_with_folder_headings() {
     assert_eq!(harness.workspace.groups[0].name, "Tasks");
     assert_eq!(folders(&harness.workspace)[4], named("task-c"));
 
-    // Refreshing drops deleted worktrees, including a leftover folder without `.git`,
-    // and adds new ones. Files on disk stay untouched.
+    // Refresh is read-only until the user confirms individual membership changes.
+    // A tab switch reveals its task without overriding the stored collapse preference.
+    let task_a = harness
+        .workspace
+        .repos
+        .iter()
+        .find(|r| r.target.root.ends_with("task-a/web"))
+        .unwrap()
+        .target
+        .id;
+    let task_b = harness
+        .workspace
+        .repos
+        .iter()
+        .find(|r| r.target.root.ends_with("task-b/web"))
+        .unwrap()
+        .target
+        .id;
+    harness.workspace.dispatch(Action::Select(task_b));
+    assert!(!harness.workspace.folder_visible(group, task_a));
+    harness.workspace.dispatch(Action::Select(task_a));
+    assert!(harness.workspace.folder_visible(group, task_a));
+    harness.workspace.dispatch(Action::Select(task_b));
     fs::remove_dir_all(container.join("task-b")).unwrap();
     fs::remove_file(container.join("task-c/web/.git")).unwrap();
     link("task-d/web");
     harness.workspace.dispatch(Action::SyncContainer(group));
+    harness
+        .workspace
+        .dispatch(Action::CancelContainerScan(group));
+    assert!(!harness.workspace.scanning_folder(group));
+    harness.workspace.dispatch(Action::SyncContainer(group));
+    harness.workspace.dispatch(Action::SyncContainer(group));
+    harness.wait("review the folder", |ws| ws.container_discovery.is_some());
+    let proposed = harness.workspace.container_discovery.clone().unwrap();
+    let review = proposed.refresh.unwrap();
+    assert_eq!(review.counts(), (1, 2));
+    assert_eq!(harness.workspace.repos.len(), 5);
+    assert!(harness.workspace.groups[0].members.contains(&task_b));
+    let paths = proposed.repos.into_iter().map(|r| r.root).collect();
+    harness
+        .workspace
+        .dispatch(Action::ApplyFolderChanges { review, paths });
     harness.wait("refresh the container", |ws| {
         ws.repos
             .iter()
@@ -1610,8 +1650,19 @@ fn container_import_by_folder_keeps_one_group_with_folder_headings() {
     fs::rename(&container, &moved).unwrap();
     harness.workspace.message = None;
     harness.workspace.dispatch(Action::SyncContainer(group));
-    harness.wait("report the missing container", |ws| ws.message.is_some());
-    assert_eq!(harness.workspace.repos.len(), 4);
+    harness.wait("report the missing container", |ws| {
+        !ws.scanning_folder(group) && ws.message.is_some()
+    });
+    assert!(harness.workspace.container_discovery.is_none());
+    assert_eq!(harness.workspace.groups[0].members.len(), 4);
+    assert_eq!(harness.workspace.repos.len(), 6);
+    assert!(
+        harness
+            .workspace
+            .groups
+            .iter()
+            .any(|g| g.id.is_none() && g.members.contains(&task_b))
+    );
     fs::rename(&moved, &container).unwrap();
     drop(harness);
 
@@ -1621,7 +1672,7 @@ fn container_import_by_folder_keeps_one_group_with_folder_headings() {
 }
 
 #[test]
-fn container_refresh_removes_nested_repositories_and_reports_a_truncated_scan() {
+fn container_refresh_preserves_nested_repositories_and_reports_a_truncated_scan() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let remote = bare_remote(&root);
@@ -1662,24 +1713,45 @@ fn container_refresh_removes_nested_repositories_and_reports_a_truncated_scan() 
         .id;
     harness.workspace.dispatch(Action::AdoptNested {
         parent,
-        paths: vec![child_root],
+        paths: vec![child_root.clone()],
         mode: NestedAdoptMode::UnderParent,
     });
     harness.wait("attach the nested worktree", |ws| ws.repos.len() == 3);
 
-    // The nested repository goes with its parent instead of becoming ungrouped.
-    fs::remove_dir_all(container.join("task-a")).unwrap();
+    // The parent may briefly lose its marker while the nested checkout stays valid.
+    let child = harness.workspace.nested[&parent].children[0];
+    let saved = root.join("marker");
+    fs::rename(parent_root.join(".git"), &saved).unwrap();
     harness.workspace.dispatch(Action::SyncContainer(group));
-    harness.wait("remove the deleted task", |ws| {
-        ws.repos.iter().all(|r| r.target.id != parent)
+    harness.wait("report the missing parent", |ws| {
+        ws.container_discovery.is_some()
     });
-    let roots: Vec<_> = harness
+    let review = harness
         .workspace
-        .repos
-        .iter()
-        .map(|r| r.target.root.clone())
-        .collect();
-    assert_eq!(roots, [kept]);
+        .container_discovery
+        .clone()
+        .unwrap()
+        .refresh
+        .unwrap();
+    assert_eq!(review.counts(), (0, 1));
+    assert_eq!(
+        harness.workspace.repo(child).unwrap().target.root,
+        child_root
+    );
+    fs::rename(&saved, parent_root.join(".git")).unwrap();
+    harness.workspace.message = None;
+    harness.workspace.dispatch(Action::ApplyFolderChanges {
+        review,
+        paths: vec![parent_root.clone()],
+    });
+    harness.wait("reject an obsolete removal", |ws| {
+        ws.message
+            .as_ref()
+            .is_some_and(|msg| msg.contains("Scan again"))
+    });
+    assert!(harness.workspace.groups[0].members.contains(&parent));
+    assert_eq!(harness.workspace.nested[&parent].children, [child]);
+    fs::rename(parent_root.join(".git"), &saved).unwrap();
 
     // An incomplete scan must not claim that the folder is up to date.
     for i in 0..=githalo::nested::DEFAULT_MAX_DIRS {
@@ -1687,7 +1759,9 @@ fn container_refresh_removes_nested_repositories_and_reports_a_truncated_scan() 
     }
     harness.workspace.message = None;
     harness.workspace.dispatch(Action::SyncContainer(group));
-    harness.wait("report the truncated scan", |ws| ws.message.is_some());
+    harness.wait("report the truncated scan", |ws| !ws.scanning_folder(group));
+    assert!(harness.workspace.container_discovery.is_none());
+    assert_eq!(harness.workspace.repos.len(), 3);
     let message = harness.workspace.message.as_deref().unwrap();
     assert!(message.contains("safety limit"), "{message}");
 }
@@ -2748,10 +2822,31 @@ fn auto_fetch_shared_worktrees_only_credit_the_checked_upstream() {
 }
 
 #[cfg(unix)]
+fn prepare_git_wrapper(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    // A parallel fork can briefly inherit the writer before exec closes it.
+    // Wait only for the fixture to become executable, never retry Git operations.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Command::new(path).arg("--version").output() {
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => {
+                let output = result.expect("execute test Git wrapper");
+                assert!(output.status.success(), "{output:?}");
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn auto_fetch_pauses_queue_and_yields_to_manual_fetch_during_slow_network() {
     use githalo::git_env::{probe_git_executable, set_test_repo_override};
-    use std::os::unix::fs::PermissionsExt;
 
     struct Restore(PathBuf);
     impl Drop for Restore {
@@ -2795,7 +2890,7 @@ exec '{}' "$@"
         ),
     )
     .unwrap();
-    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    prepare_git_wrapper(&wrapper);
     let _guard = Restore(repos[0].clone());
     set_test_repo_override(&repos[0], Some(&wrapper));
     harness
@@ -2854,7 +2949,6 @@ fn per_repo_git_path_override_isolates_and_inherits_across_subrepos() {
         set_test_repo_override,
     };
     use githalo::worktree::{SyncStatus, WorktreeTarget};
-    use std::os::unix::fs::PermissionsExt;
 
     struct OverrideGuard(PathBuf);
     impl Drop for OverrideGuard {
@@ -2881,9 +2975,8 @@ fn per_repo_git_path_override_isolates_and_inherits_across_subrepos() {
         real_git.display(),
     );
     fs::write(&wrapper, script).unwrap();
-    let mut perms = fs::metadata(&wrapper).unwrap().permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&wrapper, perms).unwrap();
+    prepare_git_wrapper(&wrapper);
+    fs::remove_file(&marker_a).unwrap(); // Discard the --version probe.
 
     // 目录自动探测（传安装根目录而非具体二进制）也能解析到 custom-git/bin/git。
     let resolved = resolve_git_executable(root.join("custom-git").to_str().unwrap())
@@ -4004,6 +4097,45 @@ fn project_ignore_refresh_follows_a_return_to_already_cached_rows() {
 }
 
 #[test]
+fn project_file_bomless_utf16_opens_and_reloads_read_only() {
+    use githalo::project_files::{ProjectFileContent, TextEncoding};
+
+    let dir = tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "utf16", "base");
+    let mut h = Harness::open(&root.join("workspace.sqlite3"));
+    h.add_repo(&repo, None);
+    let path = PathBuf::from("sample.cpp");
+    let source = "int main() { return 42; }\r\n";
+    let bytes: Vec<_> = source.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    fs::write(repo.join(&path), &bytes).unwrap();
+
+    for action in [
+        Action::PreviewProjectFile(path.clone()),
+        Action::OpenProjectFile(path.clone()),
+        Action::SetProjectFileEncoding {
+            path: path.clone(),
+            encoding: TextEncoding::Utf16Be,
+        },
+        Action::ReloadProjectFile(path.clone()),
+    ] {
+        h.workspace.dispatch(action);
+        h.wait("read UTF-16 source", |w| !w.open_project_files[0].loading);
+        let file = &h.workspace.open_project_files[0];
+        assert!(matches!(
+            &file.content,
+            Some(ProjectFileContent::Text {
+                content,
+                encoding: TextEncoding::Utf16Be,
+                ..
+            }) if content == source
+        ));
+        assert_eq!(file.version, None);
+    }
+    assert_eq!(fs::read(repo.join(path)).unwrap(), bytes);
+}
+
+#[test]
 fn project_file_preview_replaces_in_place_and_never_demotes_an_open_editor() {
     let dir = tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -4649,5 +4781,291 @@ mod repo_batch {
             assert_eq!(branch(t), if i < 2 { "feature/test" } else { "base" });
             assert!(git(&t.root, &["branch", "--list", "obsolete"]).is_empty());
         }
+    }
+}
+
+mod deep_discovery {
+    use super::*;
+    use githalo::nested::{ScanMode, ScanUpdate};
+
+    #[test]
+    fn deep_scan_of_known_repos_adds_only_selected_roots_under_the_visible_owner() {
+        let temp = tempdir().unwrap();
+        let root = init_plain_repo(temp.path(), "project");
+        let platform = init_plain_repo(&root, "platform");
+        let a = init_plain_repo(&platform, "backend/sdk");
+        let b = init_plain_repo(&platform, "frontend/sdk");
+        let untouched = init_plain_repo(&a, "plugin");
+        let db = temp.path().join("catalog.sqlite3");
+        let mut registry = Registry::open(&db).unwrap();
+        let parent = registry.register(&root, None).unwrap();
+        let child = registry
+            .attach_nested_repos(parent, std::slice::from_ref(&platform))
+            .unwrap()[0];
+        drop(registry);
+        let mut h = Harness::open(&db);
+        let owner = h.workspace.repo(parent).unwrap().target.clone();
+        let scope = h.workspace.repo(child).unwrap().target.clone();
+        assert_eq!(h.workspace.scan_owner(child, None), parent);
+        for (mode, total) in [(ScanMode::Quick, 0), (ScanMode::Deep, 3)] {
+            let rx = h.workspace.scan_nested_for_review(&owner, &owner, mode);
+            loop {
+                if let ScanUpdate::Finished(result) = rx.recv_blocking().unwrap() {
+                    assert_eq!(result.unwrap().repos.len(), total);
+                    break;
+                }
+            }
+        }
+        assert_eq!(h.workspace.repos.len(), 2);
+        h.workspace.adopt_scanned(
+            owner,
+            scope,
+            vec![a.clone(), b.clone()],
+            NestedAdoptMode::UnderParent,
+        );
+        h.wait(
+            "attach chosen grandchildren to the top-level repository",
+            |ws| ws.repos.len() == 4,
+        );
+        assert!(!h.workspace.nested.contains_key(&child));
+        assert_eq!(h.workspace.nested[&parent].children.len(), 3);
+        assert!(h.workspace.repos.iter().all(|r| r.target.root != untouched));
+        let reopened = Harness::open(&db);
+        for path in [&a, &b] {
+            let row = reopened
+                .workspace
+                .repos
+                .iter()
+                .find(|r| r.target.root == *path)
+                .unwrap();
+            let label = reopened
+                .workspace
+                .nested_label(parent, row.target.id)
+                .unwrap();
+            assert_eq!(
+                label,
+                path.strip_prefix(&platform)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            );
+        }
+        assert_eq!(reopened.workspace.nested_label(parent, child), None);
+    }
+
+    #[test]
+    fn legacy_grandchildren_are_visible_and_detach_preserves_the_registered_checkout() {
+        let temp = tempdir().unwrap();
+        let root = init_plain_repo(temp.path(), "owner");
+        let branch = init_plain_repo(&root, "platform");
+        let leaf = init_plain_repo(&branch, "service");
+        let db = temp.path().join("registry.sqlite3");
+        let mut r = Registry::open(&db).unwrap();
+        let owner = r.register(&root, None).unwrap();
+        let middle = r.attach_nested_repos(owner, &[branch]).unwrap()[0];
+        let child = r
+            .attach_nested_repos(middle, std::slice::from_ref(&leaf))
+            .unwrap()[0];
+        let mut h = Harness::open(&db);
+        assert_eq!(h.workspace.nested[&owner].children, [middle, child]);
+        assert_eq!(r.board().unwrap().nested[&middle].children, [child]);
+        assert_eq!(
+            h.workspace.removal_impact_for_repo(middle, true).0.nested,
+            1
+        );
+        h.workspace.dispatch(Action::DetachNested {
+            parent: owner,
+            child,
+        });
+        h.wait("detach displayed descendant from its real parent", |w| {
+            w.nested[&owner].children == [middle]
+        });
+        assert!(!r.board().unwrap().nested.contains_key(&middle));
+        assert_eq!(h.workspace.repo(child).unwrap().target.root, leaf);
+        assert!(h.group(None).members.contains(&child));
+    }
+
+    #[test]
+    fn repaired_scan_source_rejects_a_late_import_without_leaving_an_empty_group() {
+        let temp = tempdir().unwrap();
+        let root = init_plain_repo(temp.path(), "project");
+        let child = init_plain_repo(&root, "platform");
+        let candidate = init_plain_repo(&child, "sdk");
+        let replacement = init_plain_repo(&root, "replacement");
+        let db = temp.path().join("catalog.sqlite3");
+        let mut registry = Registry::open(&db).unwrap();
+        let parent = registry.register(&root, None).unwrap();
+        let scope = registry.attach_nested_repos(parent, &[child]).unwrap()[0];
+        let mut h = Harness::open(&db);
+        let owner = h.workspace.repo(parent).unwrap().target.clone();
+        let preview = h.workspace.repo(scope).unwrap().target.clone();
+        registry.repair_path(scope, &replacement).unwrap();
+        let before = registry.board().unwrap();
+        h.workspace.adopt_scanned(
+            owner,
+            preview,
+            vec![candidate],
+            NestedAdoptMode::NewGroup("stale".into()),
+        );
+        h.wait(
+            "recheck the current registration in the transaction",
+            |ws| ws.pending_nested_imports == 0,
+        );
+        assert_eq!(
+            h.workspace.message.as_deref(),
+            Some(githalo::tr!(NESTED_RESCAN_CHANGED))
+        );
+        assert_eq!(registry.board().unwrap(), before);
+    }
+
+    #[test]
+    fn removed_git_marker_cannot_import_the_enclosing_checkout_or_create_a_group() {
+        let temp = tempdir().unwrap();
+        let root = init_plain_repo(temp.path(), "project");
+        let inner = init_plain_repo(&root, "service");
+        let leaf = init_plain_repo(&inner, "sdk");
+        let mut h = Harness::open(&temp.path().join("catalog.sqlite3"));
+        let id = h.add_repo(&root, None);
+        h.wait("initial state", settled);
+        let owner = h.workspace.repo(id).unwrap().target.clone();
+        fs::rename(leaf.join(".git"), leaf.join(".saved")).unwrap();
+        h.workspace.message = None;
+        h.workspace.adopt_scanned(
+            owner.clone(),
+            owner,
+            vec![leaf],
+            NestedAdoptMode::NewGroup("unwanted".into()),
+        );
+        h.wait("reject an invalidated scan", |w| {
+            w.pending_nested_imports == 0
+        });
+        assert_eq!(
+            h.workspace.message.as_deref(),
+            Some(githalo::tr!(NESTED_RESCAN_CHANGED))
+        );
+        assert_eq!(h.workspace.repos.len(), 1);
+        assert!(h.workspace.groups.iter().all(|g| g.name != "unwanted"));
+    }
+}
+
+#[cfg(feature = "desktop")]
+mod working_edit {
+    use super::*;
+    use githalo::{
+        project_files::ProjectFileSave,
+        staging::{ChangeDiff, DiffSide, WorkingEditSource},
+        workspace::DailyAction,
+    };
+    use std::sync::Arc;
+
+    fn review(dir: &Path) -> (Harness, Arc<ChangeDiff>, WorktreeId) {
+        let root = dir.canonicalize().unwrap();
+        let a = clone_worktree(&root, Path::new(BUNDLE), "edit", "base");
+        let b = clone_worktree(&root, Path::new(BUNDLE), "elsewhere", "upstream");
+        git(&a, &["config", "core.autocrlf", "false"]);
+        fs::write(a.join(MAIN_FILE), "staged\r\n").unwrap();
+        git(&a, &["add", "--", MAIN_FILE]);
+        fs::write(a.join(MAIN_FILE), "original\r\n").unwrap();
+        let database = root.join("catalog.sqlite3");
+        let mut r = Registry::open(&database).unwrap();
+        r.register(&a, None).unwrap();
+        let other = r.register(&b, None).unwrap();
+        drop(r);
+        let mut h = Harness::open(&database);
+        h.workspace.dispatch(Action::ShowPanel(Panel::Commit));
+        h.wait("editable changes", settled);
+        h.workspace.dispatch(Action::Daily(DailyAction::OpenChange {
+            snapshot: h.workspace.daily.changes.clone().unwrap(),
+            side: DiffSide::Unstaged,
+            path: MAIN_FILE.into(),
+        }));
+        h.wait("verified diff", settled);
+        let shown = h.workspace.daily.diff.clone().unwrap();
+        (h, shown, other)
+    }
+
+    fn save(h: &mut Harness, source: &Arc<ChangeDiff>, text: &str) -> Result<(), String> {
+        let expected = h
+            .workspace
+            .open_project_files
+            .iter()
+            .find(|f| f.path == Path::new(MAIN_FILE))
+            .unwrap()
+            .version
+            .unwrap();
+        let rx = h.workspace.save_working_edit(
+            source.clone(),
+            ProjectFileSave {
+                path: MAIN_FILE.into(),
+                expected,
+                content: text.to_owned(),
+            },
+        );
+        let deadline = Instant::now() + WAIT;
+        while rx.is_empty() {
+            let update = h.receive("save from diff", deadline);
+            h.workspace.apply(update);
+        }
+        rx.try_recv().unwrap()
+    }
+
+    #[test]
+    fn consecutive_saves_refresh_only_the_working_tree_and_refuse_external_edits() {
+        let dir = tempdir().unwrap();
+        let (mut h, shown, _) = review(dir.path());
+        let repo = &shown.worktree.root;
+        let hash = git(repo, &["rev-parse", ":src/main.rs"]);
+        let base = h
+            .workspace
+            .install_working_edit(WorkingEditSource::prepare(shown.clone()).unwrap())
+            .unwrap();
+        assert_eq!(base.text, "staged\n");
+        assert_eq!(h.workspace.panel, Panel::Commit);
+        assert_eq!(h.workspace.open_project_files.len(), 1);
+        assert!(!h.workspace.open_project_files[0].preview);
+        for contents in ["第一次\r\n", "第二次\r\n"] {
+            save(&mut h, &shown, contents).unwrap();
+            h.wait("diff after save", settled);
+            assert_eq!(fs::read(repo.join(MAIN_FILE)).unwrap(), contents.as_bytes());
+            assert!(
+                h.workspace
+                    .daily
+                    .diff
+                    .as_ref()
+                    .unwrap()
+                    .text
+                    .contains(contents.trim())
+            );
+            assert_eq!(git(repo, &["rev-parse", ":src/main.rs"]), hash);
+        }
+        fs::write(repo.join(MAIN_FILE), "external edit\n").unwrap();
+        assert!(save(&mut h, &shown, "must not overwrite").is_err());
+        assert_eq!(fs::read(repo.join(MAIN_FILE)).unwrap(), b"external edit\n");
+    }
+
+    #[test]
+    fn switching_repositories_discards_late_edit_preparation() {
+        let dir = tempdir().unwrap();
+        let (mut h, shown, other) = review(dir.path());
+        let prepared = WorkingEditSource::prepare(shown).unwrap();
+        h.workspace.dispatch(Action::Select(other));
+        assert!(h.workspace.install_working_edit(prepared).is_err());
+        assert!(h.workspace.open_project_files.is_empty());
+        assert_eq!(h.workspace.selected, Some(other));
+    }
+
+    #[test]
+    fn an_external_branch_switch_at_the_same_commit_invalidates_save() {
+        let dir = tempdir().unwrap();
+        let (mut h, shown, _) = review(dir.path());
+        h.workspace
+            .install_working_edit(WorkingEditSource::prepare(shown.clone()).unwrap())
+            .unwrap();
+        git(&shown.worktree.root, &["switch", "-c", "other"]);
+        assert!(save(&mut h, &shown, "wrong branch").is_err());
+        assert_eq!(
+            fs::read(shown.worktree.root.join(MAIN_FILE)).unwrap(),
+            b"original\r\n"
+        );
     }
 }

@@ -56,99 +56,213 @@ impl DiscoveredNestedRepo {
 pub struct NestedScanOutcome {
     pub repos: Vec<DiscoveredNestedRepo>,
     pub truncated: bool,
+    pub incomplete: bool,
 }
 
-/// Scans subdirectories of `root` using breadth-first traversal with pruning.
-///
-/// Never includes `root` itself, never follows symlinks, skips heavy build/dependency
-/// directories, and stops descending once a directory contains `.git`.
-pub fn scan_nested_repos(root: &Path, max_depth: usize, max_dirs: usize) -> NestedScanOutcome {
-    let Ok(canonical_root) = fs::canonicalize(root) else {
-        return NestedScanOutcome::default();
-    };
-    if !canonical_root.is_dir() || max_depth == 0 || max_dirs == 0 {
-        return NestedScanOutcome::default();
-    }
+/// A manual deep scan has one budget across the whole tree, including
+/// directories below repositories that were already added to the sidebar.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ScanMode {
+    Quick,
+    Deep,
+}
 
-    let mut queue = VecDeque::new();
-    let mut seen_roots = BTreeSet::new();
-    seen_roots.insert(canonical_root.clone());
-    let mut repos = Vec::new();
-    let mut visited_dirs = 0usize;
-    let mut truncated = false;
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ScanProgress {
+    pub directories: usize,
+    pub found: usize,
+}
 
-    queue.push_back((canonical_root.clone(), 0usize));
+#[derive(Debug)]
+pub enum ScanUpdate {
+    Progress(ScanProgress),
+    Finished(Result<NestedScanOutcome, String>),
+}
 
-    while let Some((dir, depth)) = queue.pop_front() {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
+struct Limits {
+    depth: usize,
+    dirs: usize,
+    entries: usize,
+    results: usize,
+    deep: bool,
+}
 
-        // Filter to non-symlink directories using `DirEntry::file_type()` (from readdir d_type
-        // on macOS/Linux) before sorting so directories containing tens of thousands of regular
-        // files do not incur an `lstat` syscall and sort entry for every file.
-        let mut children: Vec<(PathBuf, String)> = Vec::new();
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !crate::platform::can_descend(&entry, ft) {
-                continue;
-            }
-            let name_os = entry.file_name();
-            let name = name_os.to_string_lossy();
-            if should_skip_dir(&name) {
-                continue;
-            }
-            children.push((entry.path(), name.into_owned()));
+impl Limits {
+    fn quick(depth: usize, dirs: usize) -> Self {
+        Self {
+            depth,
+            dirs,
+            entries: 250_000,
+            results: dirs,
+            deep: false,
         }
-        children.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+}
 
-        for (path, name) in children {
-            visited_dirs += 1;
-            if visited_dirs > max_dirs {
-                truncated = true;
+pub fn scan_nested_repos(root: &Path, max_depth: usize, max_dirs: usize) -> NestedScanOutcome {
+    walk(
+        root,
+        Limits::quick(max_depth, max_dirs),
+        &BTreeSet::new(),
+        |_| true,
+    )
+    .unwrap_or_default()
+}
+
+pub(crate) fn scan_for_import(
+    root: &Path,
+    mode: ScanMode,
+    attached: &BTreeSet<PathBuf>,
+    progress: impl FnMut(ScanProgress) -> bool,
+) -> Result<NestedScanOutcome, String> {
+    let limits = match mode {
+        ScanMode::Quick => Limits::quick(DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS),
+        ScanMode::Deep => Limits {
+            depth: 16,
+            dirs: 16_000,
+            entries: 500_000,
+            results: 2_000,
+            deep: true,
+        },
+    };
+    walk(root, limits, attached, progress).map_err(|err| err.to_string())
+}
+
+// Breadth first, without following links or entering dependency/build trees.
+// Check cancellation even in a single directory with hundreds of thousands
+// of ordinary files. The callback throttles notifications independently.
+fn walk(
+    root: &Path,
+    limits: Limits,
+    attached: &BTreeSet<PathBuf>,
+    mut keep_going: impl FnMut(ScanProgress) -> bool,
+) -> std::io::Result<NestedScanOutcome> {
+    let canonical_root = fs::canonicalize(root)?;
+    let mut seen_roots = BTreeSet::from([canonical_root.clone()]);
+    let mut outcome = NestedScanOutcome::default();
+    if limits.depth == 0 || limits.dirs == 0 {
+        return Ok(outcome);
+    }
+    let start = std::time::Instant::now();
+    let mut queue = VecDeque::from([(canonical_root.clone(), 0usize)]);
+    let mut progress = ScanProgress::default();
+    let mut remaining = limits.entries;
+    'scan: while let Some((dir, depth)) = queue.pop_front() {
+        if !keep_going(progress) {
+            return Ok(NestedScanOutcome::default());
+        }
+        if start.elapsed().as_secs() >= 20 {
+            outcome.truncated = true;
+            break;
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if depth == 0 => return Err(err),
+            Err(_) => {
+                outcome.incomplete = true;
+                continue;
+            }
+        };
+        let mut children = Vec::new();
+        for entry in entries {
+            if remaining == 0 {
+                outcome.truncated = true;
                 break;
             }
-
-            let next_depth = depth + 1;
-            if path.join(".git").exists() {
-                let Ok(canonical) = fs::canonicalize(&path) else {
-                    continue;
-                };
-                if !seen_roots.insert(canonical.clone()) {
-                    continue;
+            remaining -= 1;
+            if remaining.is_multiple_of(64) {
+                if !keep_going(progress) {
+                    return Ok(NestedScanOutcome::default());
                 }
-                let relative_path = canonical
-                    .strip_prefix(&canonical_root)
-                    .unwrap_or(&canonical)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let display_name = canonical
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or(name);
-                repos.push(DiscoveredNestedRepo {
-                    root: canonical,
-                    name: display_name,
-                    relative_path,
-                });
-                // Stop-at-repo-root: do not descend into source trees of discovered repos.
+                if start.elapsed().as_secs() >= 20 {
+                    outcome.truncated = true;
+                    break 'scan;
+                }
+            }
+            let Ok(entry) = entry else {
+                outcome.incomplete = true;
+                continue;
+            };
+            let Ok(ft) = entry.file_type() else {
+                outcome.incomplete = true;
+                continue;
+            };
+            if !crate::platform::can_descend(&entry, ft)
+                || should_skip_dir(&entry.file_name().to_string_lossy())
+            {
                 continue;
             }
-
-            if next_depth < max_depth {
-                queue.push_back((path, next_depth));
+            if children.len() == limits.dirs - progress.directories {
+                outcome.truncated = true;
+                break;
+            }
+            children.push(entry.path());
+        }
+        children.sort_unstable();
+        for path in children {
+            if !keep_going(progress) {
+                return Ok(NestedScanOutcome::default());
+            }
+            if start.elapsed().as_secs() >= 20 {
+                outcome.truncated = true;
+                break 'scan;
+            }
+            progress.directories += 1;
+            let is_repo = match path.join(".git").try_exists() {
+                Ok(found) => found,
+                Err(_) => {
+                    outcome.incomplete = true;
+                    continue;
+                }
+            };
+            if is_repo {
+                let Ok(canonical) = fs::canonicalize(&path) else {
+                    outcome.incomplete = true;
+                    continue;
+                };
+                if !canonical.starts_with(&canonical_root) || !seen_roots.insert(canonical.clone())
+                {
+                    continue;
+                }
+                if !attached.contains(&canonical) {
+                    let relative_path = canonical
+                        .strip_prefix(&canonical_root)
+                        .unwrap_or(&canonical)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    outcome.repos.push(DiscoveredNestedRepo {
+                        name: canonical
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                        root: canonical,
+                        relative_path,
+                    });
+                    progress.found += 1;
+                    if progress.found >= limits.results && limits.deep {
+                        outcome.truncated = true;
+                        break 'scan;
+                    }
+                }
+                if !limits.deep {
+                    continue;
+                }
+            }
+            if depth + 1 < limits.depth {
+                queue.push_back((path, depth + 1));
+            } else if limits.deep {
+                outcome.truncated = true;
             }
         }
-
-        if truncated {
+        if outcome.truncated && (remaining == 0 || progress.directories == limits.dirs) {
             break;
         }
     }
-
-    repos.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
-    NestedScanOutcome { repos, truncated }
+    outcome
+        .repos
+        .sort_unstable_by(|a, b| a.relative_path.cmp(&b.relative_path));
+    Ok(outcome)
 }
 
 fn should_skip_dir(name: &str) -> bool {
@@ -214,5 +328,92 @@ mod tests {
         let outcome = scan_nested_repos(&root, DEFAULT_MAX_DEPTH, 4);
         assert!(outcome.truncated);
         assert_eq!(outcome.repos.len(), 4);
+    }
+
+    #[test]
+    fn deep_discovery_crosses_registered_boundaries_and_prunes_dependency_trees() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let first = root.join("platform");
+        make_fake_repo(&first, false);
+        make_fake_repo(&first.join("service"), true);
+        make_fake_repo(&first.join("service/packages/internal/sdk"), false);
+        make_fake_repo(&first.join("target/ignored"), false);
+        make_fake_repo(&first.join(".hidden/ignored"), false);
+        make_fake_repo(&root.join("plain/tree/sdk"), false);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&root, first.join("loop")).unwrap();
+        let known = BTreeSet::from([first]);
+        let quick = scan_for_import(&root, ScanMode::Quick, &known, |_| true).unwrap();
+        assert_eq!(quick.repos.len(), 1);
+        assert_eq!(quick.repos[0].relative_path, "plain/tree/sdk");
+        let deep = scan_for_import(&root, ScanMode::Deep, &known, |_| true).unwrap();
+        assert!(!deep.truncated && !deep.incomplete);
+        assert_eq!(
+            deep.repos
+                .iter()
+                .map(|r| r.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "plain/tree/sdk",
+                "platform/service",
+                "platform/service/packages/internal/sdk"
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_limits_cover_the_whole_tree_and_cancellation_discards_partial_results() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        for i in 0..8 {
+            make_fake_repo(&root.join(format!("r{i}/inner/leaf")), false);
+        }
+        let limits = || Limits {
+            depth: 8,
+            dirs: 100,
+            entries: 200,
+            results: 100,
+            deep: true,
+        };
+        for bound in [
+            Limits {
+                depth: 2,
+                ..limits()
+            },
+            Limits {
+                dirs: 4,
+                ..limits()
+            },
+            Limits {
+                entries: 2,
+                ..limits()
+            },
+            Limits {
+                results: 3,
+                ..limits()
+            },
+        ] {
+            let result = walk(root, bound, &BTreeSet::new(), |_| true).unwrap();
+            assert!(result.truncated);
+            assert!(result.repos.len() <= 3);
+        }
+        let mut stopped = false;
+        let cancelled = walk(root, limits(), &BTreeSet::new(), |p| {
+            stopped = p.found >= 1;
+            !stopped
+        })
+        .unwrap();
+        assert!(stopped);
+        assert!(cancelled.repos.is_empty());
+        assert!(
+            scan_for_import(
+                &root.join("missing"),
+                ScanMode::Deep,
+                &BTreeSet::new(),
+                |_| true
+            )
+            .is_err()
+        );
     }
 }

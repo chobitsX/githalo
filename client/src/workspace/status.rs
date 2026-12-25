@@ -1857,8 +1857,16 @@ impl Workspace {
         if scope != AutoFetchScope::ActiveRepo {
             for group in &self.groups {
                 if group.expanded || scope == AutoFetchScope::ActiveAndAllTopLevel {
+                    let container = group.id.and_then(|id| self.group_containers.get(&id));
                     self.auto_fetch_top_level
-                        .extend(group.members.iter().copied());
+                        .extend(group.members.iter().copied().filter(|id| {
+                            scope == AutoFetchScope::ActiveAndAllTopLevel
+                                || !container.is_some_and(|c| {
+                                    c.folders
+                                        .get(id)
+                                        .is_some_and(|folder| c.collapsed.contains(folder.as_ref()))
+                                })
+                        }));
                 }
             }
             for child in self.nested.values().flat_map(|n| &n.children) {

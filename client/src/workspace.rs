@@ -3,8 +3,11 @@ mod batch;
 mod browse_cache;
 pub use batch::{BatchOperation, BatchPhase, BatchRow, BatchStatus, RepoBatch};
 mod cherry_pick;
+mod containers;
 mod daily;
 mod details;
+mod discovery;
+pub use containers::FolderChanges;
 mod file_search;
 mod ignored;
 mod indicators;
@@ -131,6 +134,8 @@ impl RemovalImpact {
 pub struct ContainerDiscovery {
     pub container: PathBuf,
     pub folder_name: String,
+    pub refresh: Option<Arc<FolderChanges>>,
+    pub incomplete: bool,
     pub group: Option<GroupId>,
     pub repos: Vec<DiscoveredNestedRepo>,
     pub truncated: bool,
@@ -310,8 +315,13 @@ pub enum Action {
         paths: Vec<PathBuf>,
     },
     ToggleGroupFolder(GroupId, String),
-    /// Rescan the group's container: add new repositories and drop the ones deleted from disk.
+    /// Read-only. Only explicit review can change this group's membership.
     SyncContainer(GroupId),
+    CancelContainerScan(GroupId),
+    ApplyFolderChanges {
+        review: Arc<FolderChanges>,
+        paths: Vec<PathBuf>,
+    },
     ClearContainerDiscovery,
     ScanUnscannedDirty,
     ClearMessage,
@@ -488,10 +498,18 @@ enum Event {
         result: Result<(), String>,
         reply: async_channel::Sender<Result<(), String>>,
     },
+    NestedImported {
+        count: usize,
+        result: Result<RegistryBoard, String>,
+    },
     NestedScan {
         target: WorktreeTarget,
         outcome: NestedScanOutcome,
         manual: bool,
+    },
+    FolderScanned {
+        serial: u64,
+        result: Result<Box<ContainerDiscovery>, String>,
     },
     ContainerScan {
         container: PathBuf,
@@ -529,8 +547,12 @@ pub struct Workspace {
     pub groups: Vec<GroupView>,
     pub repos: Vec<RepoRow>,
     pub group_containers: BTreeMap<GroupId, GroupContainer>,
+    folder_scan: Option<(GroupId, u64, Arc<()>)>,
+    pub(crate) hidden_selected_folder: Option<(GroupId, WorktreeId)>,
     repository_notes: BTreeMap<WorktreeId, Arc<str>>,
     pub nested: BTreeMap<WorktreeId, NestedChildrenView>,
+    nested_index: discovery::NestedIndex,
+    pub pending_nested_imports: usize,
     dismissed_nested: BTreeMap<WorktreeId, BTreeSet<PathBuf>>,
     pub discovered_nested: BTreeMap<WorktreeId, Vec<DiscoveredNestedRepo>>,
     pub scanning_nested: BTreeSet<WorktreeId>,
@@ -666,8 +688,12 @@ impl Workspace {
                 groups: vec![],
                 repos: vec![],
                 group_containers: BTreeMap::new(),
+                folder_scan: None,
+                hidden_selected_folder: None,
                 repository_notes: BTreeMap::new(),
                 nested: BTreeMap::new(),
+                nested_index: Default::default(),
+                pending_nested_imports: 0,
                 dismissed_nested: BTreeMap::new(),
                 discovered_nested: BTreeMap::new(),
                 scanning_nested: BTreeSet::new(),
@@ -891,7 +917,12 @@ impl Workspace {
     ) {
         let mut children_by_parent: BTreeMap<WorktreeId, Vec<WorktreeId>> = BTreeMap::new();
         let mut parents_by_child: BTreeMap<WorktreeId, Vec<WorktreeId>> = BTreeMap::new();
-        for (&parent, entry) in &self.nested {
+        for (&parent, entry) in self
+            .nested_index
+            .registered
+            .as_ref()
+            .unwrap_or(&self.nested)
+        {
             let slot = children_by_parent.entry(parent).or_default();
             for &child in &entry.children {
                 slot.push(child);
@@ -1024,6 +1055,11 @@ impl Workspace {
                 continue;
             }
             for &member in &group.members {
+                if let Some(gid) = group.id
+                    && !self.folder_visible(gid, member)
+                {
+                    continue;
+                }
                 visible.insert(member);
                 if let Some(nested) = self.nested.get(&member)
                     && nested.expanded
@@ -1129,10 +1165,12 @@ impl Workspace {
     }
 
     /// Folder heading a group member is shown under, for groups imported from a container.
-    pub fn group_folder(&self, group: Option<GroupId>, member: WorktreeId) -> Option<String> {
+    pub fn group_folder(&self, group: Option<GroupId>, member: WorktreeId) -> Option<&str> {
         self.group_containers
             .get(&group?)?
-            .folder_of(&self.repo(member)?.target.root)
+            .folders
+            .get(&member)
+            .map(AsRef::as_ref)
     }
 
     pub fn repository_note(&self, id: WorktreeId) -> Option<&Arc<str>> {
@@ -1368,6 +1406,7 @@ impl Workspace {
             }
             Action::AddRepo { path, group } => self.add_repository(path, group, String::new()),
             Action::AddRepos { paths, group } => {
+                self.folder_scan = None;
                 if paths.is_empty() {
                     return;
                 }
@@ -1655,42 +1694,12 @@ impl Workspace {
                 paths,
                 mode,
             } => {
-                if paths.is_empty() {
-                    return;
-                }
-                self.discovered_nested.remove(&parent);
-                self.bump_board_version();
-                let store = self.runtime.store_handle();
-                self.runtime.status.execute(move || {
-                    let roots = discover_unique_roots(paths);
-                    if roots.is_empty() {
-                        store.run(|_| {
-                            Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_ADOPT).to_owned())
-                        });
-                        return;
+                if let Some(scope) = self.repo(parent).map(|r| r.target.clone()) {
+                    let owner = self.scan_owner(parent, None);
+                    if let Some(target) = self.repo(owner).map(|r| r.target.clone()) {
+                        self.adopt_scanned(target, scope, paths, mode);
                     }
-                    store.run(move |db| {
-                        match mode {
-                            NestedAdoptMode::UnderParent => {
-                                db.attach_nested_repos(parent, &roots)
-                                    .map_err(|e| e.to_string())?;
-                            }
-                            NestedAdoptMode::NewGroup(name) => {
-                                let group_id = db.create_group(&name).map_err(|e| e.to_string())?;
-                                db.register_batch(&roots, Some(group_id))
-                                    .map_err(|e| e.to_string())?;
-                                let _ = db.set_group_expanded(Some(group_id), true);
-                                // Remember these paths as handled for the parent so the banner won't re-appear.
-                                let _ = db.dismiss_nested_paths(parent, &roots);
-                            }
-                        }
-                        Ok(Event::Board {
-                            board: db.board().map_err(|e| e.to_string())?,
-                            reload: false,
-                            notice: None,
-                        })
-                    });
-                });
+                }
             }
             Action::DismissNested { parent, paths } => {
                 self.discovered_nested.remove(&parent);
@@ -1700,6 +1709,12 @@ impl Workspace {
                 }
             }
             Action::DetachNested { parent, child } => {
+                let parent = self
+                    .nested_index
+                    .source
+                    .get(&(parent, child))
+                    .copied()
+                    .unwrap_or(parent);
                 self.edit_catalog(move |db| db.detach_nested_repo(parent, child));
             }
             Action::RefreshWithNested(parent) => {
@@ -1724,7 +1739,7 @@ impl Workspace {
                 }
                 let store = self.runtime.store_handle();
                 self.runtime.status.execute(move || {
-                    let roots = discover_unique_roots(paths);
+                    let roots = discover_unique_roots(&paths);
                     if roots.is_empty() {
                         store.run(|_| {
                             Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_IMPORT).to_owned())
@@ -1755,15 +1770,17 @@ impl Workspace {
                 }
                 let store = self.runtime.store_handle();
                 self.runtime.status.execute(move || {
-                    let roots = discover_unique_roots(paths);
-                    if roots.is_empty() {
-                        store.run(|_| {
-                            Err(tr!(WORKSPACE_NO_VALID_GIT_REPOSITORIES_IMPORT).to_owned())
-                        });
+                    let Ok(container) = std::fs::canonicalize(&container) else {
+                        store.run(|_| Err(tr!(NESTED_RESCAN_CHANGED).to_owned()));
                         return;
-                    }
-                    // Repository roots are canonical, so the container must be too.
-                    let container = std::fs::canonicalize(&container).unwrap_or(container);
+                    };
+                    let roots = match containers::verified_roots(&container, paths) {
+                        Ok(roots) => roots,
+                        Err(err) => {
+                            store.run(move |_| Err(err));
+                            return;
+                        }
+                    };
                     let name = container_name(&container);
                     store.run(move |db| {
                         db.register_container(&container, &name, &roots)
@@ -1776,92 +1793,58 @@ impl Workspace {
                     });
                 });
             }
-            Action::SyncContainer(group) => {
+            Action::SyncContainer(group) => self.scan_folder(group),
+            Action::CancelContainerScan(group) => {
+                if self.scanning_folder(group) {
+                    self.folder_scan = None;
+                    self.message = None;
+                    self.bump_board_version();
+                }
+            }
+            Action::ApplyFolderChanges { review, paths } => {
+                self.apply_folder_changes(review, paths)
+            }
+            Action::ToggleGroupFolder(group, folder) => {
                 let Some(container) = self.group_containers.get(&group) else {
                     return;
                 };
-                let container = container.root.clone();
-                let members: Vec<WorktreeTarget> = self
-                    .groups
-                    .iter()
-                    .filter(|g| g.id == Some(group))
-                    .flat_map(|g| &g.members)
-                    .filter_map(|&id| self.repo(id).map(|r| r.target.clone()))
-                    .collect();
-                let busy: BTreeSet<WorktreeId> = members
-                    .iter()
-                    .map(|t| t.id)
-                    .filter(|&id| {
-                        let (_, affected) = self.removal_impact_for_repo(id, true);
-                        affected.iter().any(|&id| self.writing(id))
-                    })
-                    .collect();
-                let store = self.runtime.store_handle();
-                self.runtime.scan.execute(move || {
-                    // An unmounted or unreadable container says nothing about its repositories.
-                    if let Err(err) = std::fs::read_dir(&container) {
-                        let message = format!("{}: {err}", container.display());
-                        store.run(move |_| Err(message));
-                        return;
-                    }
-                    let scan = crate::nested::scan_nested_repos(
-                        &container,
-                        DEFAULT_MAX_DEPTH,
-                        DEFAULT_MAX_DIRS,
-                    );
-                    let truncated = scan.truncated;
-                    let known: BTreeSet<&PathBuf> = members.iter().map(|t| &t.root).collect();
-                    let added = discover_unique_roots(
-                        scan.repos
-                            .into_iter()
-                            .map(|r| r.root)
-                            .filter(|root| !known.contains(root))
-                            .collect(),
-                    );
-                    // Only a confirmed absence counts, and only inside this container.
-                    let missing: Vec<WorktreeTarget> = members
-                        .iter()
-                        .filter(|t| {
-                            t.root.starts_with(&container)
-                                && !busy.contains(&t.id)
-                                && matches!(t.root.join(".git").try_exists(), Ok(false))
-                        })
-                        .cloned()
-                        .collect();
-                    store.run(move |db| {
-                        let removed = db
-                            .sync_container(group, &added, &missing)
-                            .map_err(|e| e.to_string())?;
-                        let changed = (!added.is_empty() || removed > 0).then(|| {
-                            tr_format!(
-                                WorkspaceContainerSynced,
-                                added = added.len(),
-                                removed = removed
-                            )
-                        });
-                        let limit =
-                            tr!(UI_NESTED_SCAN_REACHED_DIRECTORY_SAFETY_LIMIT_DEEPER_DIRECTORIES);
-                        let notice = match (changed, truncated) {
-                            (Some(changed), true) => format!("{changed} · {limit}"),
-                            (Some(changed), false) => changed,
-                            (None, true) => limit.to_owned(),
-                            (None, false) => tr!(WORKSPACE_CONTAINER_UP_TO_DATE).to_owned(),
-                        };
-                        Ok(Event::Board {
-                            board: db.board().map_err(|e| e.to_string())?,
-                            reload: false,
-                            notice: Some(notice),
-                        })
-                    });
-                });
-            }
-            Action::ToggleGroupFolder(group, folder) => {
+                let current = self
+                    .selected
+                    .filter(|id| self.group_folder(Some(group), *id) == Some(folder.as_str()));
+                let expanded = container.collapsed.contains(&folder)
+                    && current.is_none_or(|id| self.hidden_selected_folder == Some((group, id)));
                 let Some(container) = self.group_containers.get_mut(&group) else {
                     return;
                 };
-                let expanded = container.collapsed.remove(&folder);
-                if !expanded {
+                if expanded {
+                    container.collapsed.remove(&folder);
+                    self.hidden_selected_folder = None;
+                } else {
                     container.collapsed.insert(folder.clone());
+                    self.hidden_selected_folder = current.map(|id| (group, id));
+                }
+                let refresh: Vec<_> = if expanded {
+                    container
+                        .folders
+                        .iter()
+                        .filter_map(|(&id, f)| (f.as_ref() == folder).then_some(id))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if self.auto_fetch.scope == crate::i18n::AutoFetchScope::ActiveAndVisibleTopLevel {
+                    self.rebuild_auto_fetch_scope();
+                }
+                for id in refresh {
+                    if self.repo(id).is_some_and(|r| r.stale || !r.has_status()) {
+                        self.start_status_if_changed(id);
+                    }
+                    if self
+                        .repo(id)
+                        .is_some_and(|r| r.dirty_stale || r.local_changes.is_none())
+                    {
+                        self.start_dirty_check(id);
+                    }
                 }
                 self.bump_board_version();
                 self.runtime.store(move |db| {
@@ -2091,11 +2074,19 @@ impl Workspace {
                 self.apply_project_files_saved(target, saved, &result);
                 let _ = reply.try_send(result);
             }
+            Event::NestedImported { count, result } => {
+                self.pending_nested_imports = self.pending_nested_imports.saturating_sub(count);
+                match result {
+                    Ok(board) => self.apply_board(board, false),
+                    Err(error) => self.message = Some(error),
+                }
+            }
             Event::NestedScan {
                 target,
                 outcome,
                 manual,
             } => self.apply_nested_scan(target, outcome, manual),
+            Event::FolderScanned { serial, result } => self.finish_folder_scan(serial, result),
             Event::ContainerScan {
                 container,
                 group,
@@ -2180,6 +2171,12 @@ impl Workspace {
                 )
             })
             .collect();
+        self.nested_index = discovery::NestedIndex::build(
+            &mut self.nested,
+            &nested_children,
+            &assigned,
+            &self.repos,
+        );
         self.dismissed_nested = board
             .dismissed_nested
             .into_iter()
@@ -2424,6 +2421,8 @@ impl Workspace {
         self.container_discovery = Some(ContainerDiscovery {
             container,
             folder_name,
+            refresh: None,
+            incomplete: outcome.incomplete,
             group,
             repos: outcome.repos,
             truncated: outcome.truncated,
@@ -2441,12 +2440,12 @@ fn container_name(container: &Path) -> String {
 
 /// Resolves and deduplicates repository roots, parallelizing across worker threads when importing
 /// large batches so discovery never blocks the single-threaded SQLite registry worker.
-fn discover_unique_roots(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+fn discover_unique_roots(paths: &[PathBuf]) -> Vec<PathBuf> {
     if paths.len() <= 8 {
         let mut roots = Vec::with_capacity(paths.len());
         let mut seen = BTreeSet::new();
         for path in paths {
-            if let Ok(root) = git::discover(&path)
+            if let Ok(root) = git::discover(path)
                 && seen.insert(root.clone())
             {
                 roots.push(root);

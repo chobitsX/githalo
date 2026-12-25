@@ -1,9 +1,10 @@
 //! Shared portraits for visible history rows and details. No filesystem or
 //! network work on the paint path, including the first lookup for an address.
+use super::hosted::Access;
 use super::*;
-use crate::ui::overlay::menu_item;
+use crate::ui::overlay::{HistoryPanel, Overlay, menu_item, menu_rule};
 use githalo::avatars::{self, Author, Picture};
-use gpui::{Entity, Image, ImageFormat, PathPromptOptions, StyledImage, img};
+use gpui::{Entity, PathPromptOptions, RenderImage, img};
 use std::time::{Duration, Instant};
 
 /// Limit simultaneous reads and queued authors during rapid scrolling.
@@ -37,6 +38,8 @@ struct Requests {
     queued: VecDeque<Job>,
     running: HashMap<Author, Job>,
     visible: HashSet<Author>,
+    /// A visible row missed a place in the bounded queue this frame.
+    needs_refill: bool,
 }
 
 impl Requests {
@@ -64,6 +67,7 @@ impl Requests {
                 .queued
                 .iter()
                 .rposition(|j| !j.refresh && !self.visible.contains(&j.author));
+            self.needs_refill |= stale.is_none();
             let index = stale.or_else(|| {
                 (priority || refresh)
                     .then(|| self.queued.iter().rposition(|j| !j.refresh))
@@ -104,6 +108,29 @@ impl Requests {
             && !job.cancel.load(Ordering::Acquire)
     }
 
+    /// A timer can expire in the middle of a longer scroll. Recheck both
+    /// eligibility and the latest deadline before starting the worker.
+    fn delay(
+        &mut self,
+        job: &Job,
+        online: bool,
+        quiet_after: Instant,
+        now: Instant,
+    ) -> Option<Duration> {
+        if !self.current(job) {
+            return None;
+        }
+        if !job.refresh && !self.visible.contains(&job.author) {
+            self.discard(&job.author);
+            return None;
+        }
+        Some(if online && !job.refresh {
+            quiet_after.saturating_duration_since(now)
+        } else {
+            Duration::ZERO
+        })
+    }
+
     fn discard(&mut self, author: &Author) {
         self.queued.retain(|j| &j.author != author);
         if let Some(job) = self.running.remove(author) {
@@ -111,9 +138,14 @@ impl Requests {
         }
     }
 
+    fn begin_frame(&mut self) {
+        self.visible.clear();
+        self.needs_refill = false;
+    }
+
     fn reset(&mut self) {
         self.queued.clear();
-        self.visible.clear();
+        self.begin_frame();
         for job in self.running.drain().map(|(_, v)| v) {
             job.stop();
         }
@@ -126,9 +158,22 @@ impl Drop for Requests {
     }
 }
 
+struct Portrait {
+    texture: Arc<RenderImage>,
+    bytes: Vec<u8>,
+}
+
+impl Portrait {
+    fn release(&self, cx: &mut App) {
+        let texture = self.texture.clone();
+        // During render the current window is borrowed out of App.
+        cx.defer(move |cx| cx.drop_image(texture, None));
+    }
+}
+
 struct Entry {
     loaded: Instant,
-    image: Option<Arc<Image>>,
+    image: Option<Arc<Portrait>>,
     local: bool,
 }
 
@@ -137,11 +182,13 @@ pub(in crate::ui) struct Portraits {
     requests: RefCell<Requests>,
     entries: HashMap<Author, Entry>,
     editing: HashSet<Author>,
+    pub(super) hosted: super::hosted::Hosting,
     online: bool,
     owner: Option<WorktreeId>,
     last_scroll: Pixels,
     quiet_after: Instant,
     notify_pending: bool,
+    paused: bool,
     pub(super) clearing: bool,
 }
 
@@ -151,41 +198,56 @@ impl Portraits {
         for _ in 0..WORKERS {
             let rx = rx.clone();
             cx.spawn(async move |weak, cx| {
-                while rx.recv().await.is_ok() {
-                    let Ok(Some((job, online, delay))) = weak.update(cx, |view, _| {
-                        let state = &mut view.portraits;
-                        let pending = state.requests.get_mut();
-                        let job = pending.take()?;
-                        if !pending.queued.is_empty() {
-                            let _ = state.wake.try_send(());
-                        }
-                        let delay = state.quiet_after.saturating_duration_since(Instant::now());
-                        Some((job, state.online, delay))
-                    }) else {
+                'requests: while rx.recv().await.is_ok() {
+                    let Ok(Some((job, online, directory, allow_email, mut delay))) =
+                        weak.update(cx, |view, _| {
+                            let allow_email = view.avatar_access() == Access::Automatic;
+                            let state = &mut view.portraits;
+                            let pending = state.requests.get_mut();
+                            let job = pending.take()?;
+                            if !pending.queued.is_empty() {
+                                let _ = state.wake.try_send(());
+                            }
+                            let delay = pending.delay(
+                                &job,
+                                state.online,
+                                state.quiet_after,
+                                Instant::now(),
+                            )?;
+                            Some((
+                                job,
+                                state.online,
+                                state.hosted.directory(),
+                                allow_email,
+                                delay,
+                            ))
+                        })
+                    else {
                         continue;
                     };
-                    // Wait only while the log is moving. Recheck visibility
-                    // before a network request can leave the machine.
-                    if online && !job.refresh && !delay.is_zero() {
+                    while !delay.is_zero() {
                         cx.background_executor().timer(delay).await;
+                        let Ok(Some(remaining)) = weak.update(cx, |view, _| {
+                            let state = &mut view.portraits;
+                            state.requests.get_mut().delay(
+                                &job,
+                                online,
+                                state.quiet_after,
+                                Instant::now(),
+                            )
+                        }) else {
+                            continue 'requests;
+                        };
+                        delay = remaining;
                     }
-                    let Ok(true) = weak.update(cx, |view, _| {
-                        let req = view.portraits.requests.get_mut();
-                        if !req.current(&job) {
-                            return false;
-                        }
-                        if !job.refresh && !req.visible.contains(&job.author) {
-                            req.discard(&job.author);
-                            return false;
-                        }
-                        true
-                    }) else {
-                        continue;
-                    };
                     let task = job.clone();
                     let result = cx
                         .background_spawn(async move {
-                            task.author.files().load(online, task.refresh, &task.cancel)
+                            let files = match directory {
+                                Some(index) => index.files_for(&task.author, allow_email),
+                                None => task.author.files(),
+                            };
+                            files.load(online, task.refresh, &task.cancel)
                         })
                         .await;
                     let _ = weak.update(cx, |view, cx| {
@@ -194,6 +256,26 @@ impl Portraits {
                             return;
                         }
                         state.requests.get_mut().running.remove(&job.author);
+                        // Most authors have no local override. A negative
+                        // read leaves initials unchanged, so normally it
+                        // should not invalidate the entire desktop.
+                        let repaint = job.refresh
+                            || matches!(result, Ok(Some(_)))
+                            || state.requests.get_mut().needs_refill
+                            || state
+                                .entries
+                                .get(&job.author)
+                                .is_some_and(|e| e.image.is_some())
+                            || matches!(
+                                view.overlay,
+                                Some(
+                                    Overlay::AvatarPicker { .. }
+                                        | Overlay::Menu {
+                                            kind: MenuKind::AuthorAvatar(_),
+                                            ..
+                                        }
+                                )
+                            );
                         match result {
                             Ok(None) if job.refresh => {
                                 view.notice = Some(tr!(LOG_AVATAR_FETCH_FAILED).into())
@@ -209,7 +291,7 @@ impl Portraits {
                                 }
                             }
                         }
-                        if !state.notify_pending {
+                        if repaint && !state.notify_pending {
                             state.notify_pending = true;
                             cx.spawn(async move |weak, cx| {
                                 cx.background_executor()
@@ -232,19 +314,28 @@ impl Portraits {
             requests: RefCell::default(),
             entries: HashMap::new(),
             editing: HashSet::new(),
+            hosted: Default::default(),
             online: false,
             owner: None,
             last_scroll: px(0.),
             quiet_after: Instant::now(),
             notify_pending: false,
+            paused: true,
             clearing: false,
         }
+    }
+
+    pub(in crate::ui) fn pause(&mut self) {
+        self.paused = true;
+        self.hosted.pause();
+        self.requests.get_mut().reset();
     }
 
     pub(in crate::ui) fn begin_frame(
         &mut self,
         owner: Option<WorktreeId>,
         online: bool,
+        visible: bool,
         offset: Pixels,
         cx: &mut App,
     ) {
@@ -256,7 +347,8 @@ impl Portraits {
             self.requests.get_mut().reset();
         }
         self.owner = owner;
-        self.requests.get_mut().visible.clear();
+        self.paused = !visible;
+        self.requests.get_mut().begin_frame();
         if self.last_scroll != offset {
             self.last_scroll = offset;
             self.quiet_after = Instant::now() + Duration::from_millis(100);
@@ -270,13 +362,16 @@ impl Portraits {
                 return true;
             }
             if let Some(image) = e.image.take() {
-                image.remove_asset(cx);
+                image.release(cx);
             }
             false
         });
     }
 
     fn request(&self, author: &Author, refresh: bool, priority: bool) {
+        if self.paused {
+            return;
+        }
         if self
             .requests
             .borrow_mut()
@@ -289,7 +384,7 @@ impl Portraits {
     fn discard(&mut self, author: &Author, cx: &mut App) {
         self.requests.get_mut().discard(author);
         if let Some(image) = self.entries.remove(author).and_then(|e| e.image) {
-            image.remove_asset(cx);
+            image.release(cx);
         }
     }
 
@@ -302,7 +397,12 @@ impl Portraits {
             self.discard(&oldest.clone(), cx);
         }
         let local = result.as_ref().is_some_and(|p| p.local);
-        let image = result.map(|p| Arc::new(Image::from_bytes(ImageFormat::Png, p.png)));
+        let image = result.map(|p| {
+            Arc::new(Portrait {
+                texture: Arc::new(RenderImage::new(vec![image::Frame::new(p.bgra)])),
+                bytes: p.png,
+            })
+        });
         self.entries.insert(
             author,
             Entry {
@@ -324,14 +424,10 @@ impl Portraits {
                 {
                     self.request(author, false, priority);
                 }
-                let name = name.to_owned();
-                let fallback = move || initials_avatar(&name, size).into_any_element();
                 return div().size(px(size)).flex_shrink_0().child(
-                    img(image.clone())
+                    img(image.texture.clone())
                         .size_full()
-                        .rounded(px(size / 2.))
-                        .with_loading(fallback.clone())
-                        .with_fallback(fallback),
+                        .rounded(px(size / 2.)),
                 );
             }
             if entry.loaded.elapsed() < RETRY {
@@ -370,6 +466,7 @@ impl Portraits {
 /// File assignments and removals are independent of the global network switch.
 enum Change {
     Choose(PathBuf),
+    Copy(Arc<Portrait>),
     Remove,
     Refresh,
 }
@@ -415,28 +512,107 @@ impl DesktopView {
     ) -> Vec<AnyElement> {
         let entry = self.portraits.entries.get(author);
         let key = author.clone();
-        let mut items = vec![menu_item(
-            "avatar-pick",
-            tr!(LOG_AVATAR_CHOOSE),
-            entry.and_then(|e| {
-                if e.local && e.image.is_none() {
-                    Some(tr!(LOG_AVATAR_BROKEN).to_owned())
-                } else if e.local {
-                    Some(tr!(LOG_AVATAR_LOCAL).to_owned())
-                } else if e.image.is_some() {
-                    Some(tr!(LOG_AVATAR_WEB).to_owned())
-                } else {
-                    None
-                }
-            }),
-            cx,
-            move |view, _, w, cx| {
-                let author = key.clone();
-                view.begin_path_prompt(w, cx, move |view, cx| view.picture_file(author, None, cx));
-            },
-        )];
+        let status = if entry.is_some_and(|e| e.local && e.image.is_none()) {
+            tr!(LOG_AVATAR_BROKEN).to_string()
+        } else if let Some(picture) = entry.filter(|e| e.image.is_some()) {
+            let source = if picture.local {
+                tr!(LOG_AVATAR_LOCAL)
+            } else if let Some(dir) = self
+                .portraits
+                .hosted
+                .directory()
+                .filter(|d| d.contains(author))
+            {
+                super::columns::service_label(dir.service())
+            } else if author.github_address() {
+                tr!(LOG_AVATAR_GITHUB)
+            } else {
+                tr!(LOG_AVATAR_GRAVATAR)
+            };
+            tr_format!(LogAvatarPictureSource, source)
+        } else if self.portraits.hosted.loading {
+            tr!(LOG_AVATAR_PENDING).to_string()
+        } else if self.portraits.hosted.changed {
+            tr!(LOG_AVATAR_PROJECT_CHANGED).to_string()
+        } else if self.portraits.hosted.failed && !self.portraits.online {
+            tr!(LOG_AVATAR_NO_PICTURE).to_string()
+        } else if !self.portraits.online {
+            tr!(LOG_AVATAR_INITIALS).to_string()
+        } else if entry.is_none() {
+            tr!(LOG_AVATAR_PENDING).to_string()
+        } else {
+            tr!(LOG_AVATAR_NO_PICTURE).to_string()
+        };
+        let mut items = vec![
+            menu_item(
+                "avatar-settings",
+                tr!(LOG_AVATAR_SETTINGS),
+                Some(status),
+                cx,
+                |view, _, w, cx| {
+                    let at = view.avatar_anchor(w);
+                    view.close_overlay(w, cx);
+                    view.open_history_panel(at, HistoryPanel::AvatarsFromAuthor, w, cx);
+                },
+            ),
+            menu_rule(),
+            menu_item(
+                "avatar-pick",
+                tr!(LOG_AVATAR_CHOOSE),
+                None,
+                cx,
+                move |view, _, w, cx| {
+                    let author = key.clone();
+                    view.begin_path_prompt(w, cx, move |view, cx| {
+                        view.picture_file(author, None, cx)
+                    });
+                },
+            ),
+        ];
+        if let Some(dir) = self.portraits.hosted.directory()
+            && !dir.is_empty()
+            && !dir.contains(author)
+            && entry.is_none_or(|e| e.image.is_none())
+        {
+            let author = author.clone();
+            items.push(menu_item(
+                "avatar-from-project",
+                tr!(LOG_AVATAR_REUSE),
+                None,
+                cx,
+                move |view, _, w, cx| {
+                    if !view
+                        .portraits
+                        .hosted
+                        .directory()
+                        .is_some_and(|d| Arc::ptr_eq(&dir, &d))
+                    {
+                        return;
+                    }
+                    let anchor = view.avatar_anchor(w);
+                    view.close_overlay(w, cx);
+                    view.remember_focus(w, cx);
+                    view.overlay = Some(Overlay::AvatarPicker {
+                        anchor,
+                        author: author.clone(),
+                        directory: dir.clone(),
+                        selected: None,
+                    });
+                    view.overlay_focus.focus(w, cx);
+                    cx.notify();
+                },
+            ));
+        }
         let local = entry.is_some_and(|e| e.local);
-        if local || self.portraits.online {
+        if local
+            || (self.portraits.online
+                && (self.avatar_access() == Access::Automatic
+                    || self
+                        .portraits
+                        .hosted
+                        .directory()
+                        .is_none_or(|d| d.contains(author))))
+        {
             let key = author.clone();
             let label = if local {
                 tr!(LOG_AVATAR_REMOVE)
@@ -481,9 +657,193 @@ impl DesktopView {
         items
     }
 
+    fn avatar_anchor(&self, window: &Window) -> Point<Pixels> {
+        let right = window.viewport_size().width - px(8.);
+        match &self.overlay {
+            Some(Overlay::Menu { anchor, .. }) => point((anchor.x + px(238.)).min(right), anchor.y),
+            _ => point(right, window.rem_size() * 8.),
+        }
+    }
+
+    /// Only show accounts explicitly linked by this project. Picking a
+    /// thumbnail never merges identities or changes Git configuration.
+    pub(in crate::ui) fn avatar_picker(
+        &self,
+        anchor: Point<Pixels>,
+        author: &Author,
+        dir: &Arc<avatars::hosting::Directory>,
+        selected: Option<usize>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = theme();
+        let directory = dir.clone();
+        let count = dir.accounts().len();
+        let rows = uniform_list(
+            "project-avatar-list",
+            count,
+            cx.processor(move |view, range: Range<usize>, _, cx| {
+                if !view
+                    .portraits
+                    .hosted
+                    .directory()
+                    .is_some_and(|d| Arc::ptr_eq(&d, &directory))
+                {
+                    return Vec::new();
+                }
+                range
+                    .map(|index| {
+                        let (name, key) = &directory.accounts()[index];
+                        let selected = selected == Some(index);
+                        let entry = view.portraits.entries.get(key);
+                        let enabled = entry.is_some_and(|e| e.image.is_some());
+                        div()
+                            .id(("project-avatar", index))
+                            .role(Role::RadioButton)
+                            .aria_label(name.clone())
+                            .aria_selected(selected)
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .px(px(10.))
+                            .h(rems(2.18))
+                            .rounded(px(5.))
+                            .when(selected, |r| {
+                                r.bg(rgb(t.brand_bg)).text_color(rgb(t.brand_text))
+                            })
+                            .child(view.portraits.render(key, name, 23., true))
+                            .child(elide(name.clone()).flex_1().text_size(rems(0.8)))
+                            .when(selected, |r| r.child(icon(Icon::Check, t.brand_text)))
+                            .when(!enabled, |r| {
+                                r.text_color(rgb(t.subtle)).child(
+                                    elide(if entry.is_none() {
+                                        tr!(COMMON_LOADING_ACTION)
+                                    } else {
+                                        tr!(LOG_AVATAR_UNAVAILABLE)
+                                    })
+                                    .text_size(rems(0.67)),
+                                )
+                            })
+                            .when(enabled, |r| {
+                                r.tab_index(0)
+                                    .cursor_pointer()
+                                    .hover(|r| r.bg(rgb(t.hover)))
+                                    .focus_visible(|r| r.bg(rgb(t.active)))
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        if let Some(Overlay::AvatarPicker { selected, .. }) =
+                                            &mut view.overlay
+                                        {
+                                            *selected = Some(index);
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                    })
+                    .collect()
+            }),
+        )
+        .h(rems(2.18 * count.min(6) as f32))
+        .flex_shrink_0();
+        let image = selected
+            .and_then(|idx| dir.accounts().get(idx))
+            .and_then(|(_, key)| self.portraits.entries.get(key)?.image.clone());
+        let target = author.clone();
+        let source = dir.clone();
+        let save = command_button(
+            "copy-project-avatar",
+            tr!(LOG_AVATAR_ASSIGN),
+            true,
+            image.is_some(),
+        )
+        .when_some(image, |b, img| {
+            b.on_click(cx.listener(move |view, _, w, cx| {
+                if !view
+                    .portraits
+                    .hosted
+                    .directory()
+                    .is_some_and(|d| Arc::ptr_eq(&d, &source))
+                {
+                    return;
+                }
+                view.close_overlay(w, cx);
+                view.change_picture(target.clone(), Change::Copy(img.clone()), cx);
+            }))
+        });
+        let panel = div()
+            .id("avatar-picker")
+            .occlude()
+            .track_focus(&self.overlay_focus)
+            .tab_group()
+            .w((window.rem_size() * 19.).min(window.viewport_size().width - px(16.)))
+            .max_h(window.viewport_size().height - px(16.))
+            .overflow_y_scroll()
+            .p(px(8.))
+            .rounded(px(9.))
+            .border_1()
+            .border_color(rgb(t.border_strong))
+            .shadow(crate::ui::overlay::popup_shadow())
+            .bg(rgb(t.popup))
+            .text_color(rgb(t.text))
+            .child(
+                div()
+                    .px(px(8.))
+                    .pt(px(5.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(rems(0.83))
+                    .child(tr!(LOG_AVATAR_PICKER)),
+            )
+            .child(
+                elide(author.address().to_owned())
+                    .id("avatar-picker-address")
+                    .text_ellipsis_middle()
+                    .tooltip(tooltip(author.address().to_owned()))
+                    .px(px(8.))
+                    .py(px(4.))
+                    .text_size(rems(0.77))
+                    .text_color(rgb(t.brand_text)),
+            )
+            .child(
+                div()
+                    .px(px(8.))
+                    .pb(px(9.))
+                    .line_height(rems(1.04))
+                    .text_size(rems(0.71))
+                    .text_color(rgb(t.muted))
+                    .child(tr!(LOG_AVATAR_ASSIGN_SCOPE)),
+            )
+            .child(rows)
+            .child(
+                div()
+                    .mt(px(6.))
+                    .pt(px(8.))
+                    .border_t_1()
+                    .border_color(rgb(t.border))
+                    .flex()
+                    .justify_end()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        text_button("cancel-avatar-picker", tr!(COMMON_CANCEL), false)
+                            .on_click(cx.listener(|v, _, w, cx| v.close_overlay(w, cx))),
+                    )
+                    .child(save),
+            );
+        gpui::anchored()
+            .anchor(gpui::Anchor::TopRight)
+            .position(anchor)
+            .snap_to_window_with_margin(px(8.))
+            .child(panel)
+            .into_any_element()
+    }
+
     /// The save dialog captures the displayed PNG. Import targets the original
     /// author even if selection changes before the native picker returns.
-    fn picture_file(&mut self, author: Author, export: Option<Arc<Image>>, cx: &mut Context<Self>) {
+    fn picture_file(
+        &mut self,
+        author: Author,
+        export: Option<Arc<Portrait>>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |weak, cx| {
             let path = if export.is_some() {
                 let directory = cx
@@ -559,6 +919,7 @@ impl DesktopView {
         let task = cx.background_spawn(async move {
             let files = key.files();
             match change {
+                Change::Copy(image) => files.set_local_bytes(&image.bytes).map(Some),
                 Change::Choose(path) => files.set_local(&path).map(Some),
                 Change::Remove => files.remove_local().map(|_| None),
                 Change::Refresh => unreachable!(),
@@ -595,6 +956,10 @@ impl DesktopView {
         }
         self.portraits.clearing = true;
         self.history_display.online_avatars = false;
+        self.avatar_projects.clear();
+        self.automatic_avatar_repos.clear();
+        self.automatic_avatar_default = false;
+        self.portraits.hosted = Default::default();
         self.portraits.invalidate(cx);
         self.save_preferences();
         cx.notify();
@@ -625,6 +990,57 @@ mod tests {
 
     fn author(i: usize) -> Author {
         Author::new(&format!("user{i}@example.invalid")).unwrap()
+    }
+
+    #[test]
+    fn continuous_scroll_extends_the_deadline_and_skips_stale_authors() {
+        let mut queue = Requests::default();
+        let now = Instant::now();
+        let wait = Duration::from_millis(100);
+        queue.enqueue(&author(1), false, false);
+        let job = queue.take().unwrap();
+        assert_eq!(queue.delay(&job, true, now + wait, now), Some(wait));
+        assert_eq!(
+            queue.delay(&job, true, now + wait + wait, now + wait),
+            Some(wait)
+        );
+        assert_eq!(
+            queue.delay(&job, true, now + wait, now + wait),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            queue.delay(&job, false, now + wait, now),
+            Some(Duration::ZERO)
+        );
+        queue.begin_frame();
+        assert!(queue.delay(&job, true, now + wait, now).is_none());
+        assert!(job.cancel.load(Ordering::Acquire));
+        queue.enqueue(&author(2), true, true);
+        let refresh = queue.take().unwrap();
+        assert_eq!(
+            queue.delay(&refresh, true, now + wait, now),
+            Some(Duration::ZERO)
+        );
+        queue.reset();
+        assert!(queue.delay(&refresh, true, now + wait, now).is_none());
+    }
+
+    #[test]
+    fn misses_need_a_repaint_only_to_admit_waiting_visible_rows() {
+        let mut r = Requests::default();
+        for i in 0..QUEUED {
+            assert!(r.enqueue(&author(i), false, false));
+        }
+        assert!(!r.needs_refill);
+        assert!(!r.enqueue(&author(QUEUED), false, false));
+        assert!(r.needs_refill);
+        r.begin_frame();
+        assert!(r.enqueue(&author(QUEUED), false, false));
+        assert!(!r.needs_refill);
+        let job = r.take().unwrap();
+        r.reset();
+        assert!(job.cancel.load(Ordering::Acquire));
+        assert!(r.take().is_none());
     }
 
     #[test]

@@ -1,7 +1,11 @@
 //! Working tree and index changes, bound to the checkout that produced the preview.
 
 mod commit;
+#[cfg(feature = "desktop")]
+mod edit;
 mod patch;
+#[cfg(feature = "desktop")]
+pub use edit::WorkingEditSource;
 
 pub use commit::{
     CommitOptions, CommitPreview, CommitScope, CommitSelection, amend_with_scope, commit,

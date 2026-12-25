@@ -149,15 +149,18 @@ pub struct RegistryNested {
 pub struct GroupContainer {
     pub root: PathBuf,
     pub collapsed: BTreeSet<String>,
+    /// Built once on the store worker. Refresh takes a constant-time snapshot.
+    pub members: Arc<[WorktreeTarget]>,
+    pub folders: BTreeMap<WorktreeId, Arc<str>>,
 }
 
 impl GroupContainer {
     /// First-level folder holding `repo`, or `None` for a direct child or an outside path.
-    pub fn folder_of(&self, repo: &Path) -> Option<String> {
-        let mut parts = repo.strip_prefix(&self.root).ok()?.components();
+    pub fn folder_under<'a>(root: &Path, repo: &'a Path) -> Option<&'a OsStr> {
+        let mut parts = repo.strip_prefix(root).ok()?.components();
         let folder = parts.next()?;
         parts.next()?;
-        Some(folder.as_os_str().to_string_lossy().into_owned())
+        Some(folder.as_os_str())
     }
 }
 
@@ -185,6 +188,7 @@ pub enum RegistryError {
     EmptyGroupName,
     NoteTooLong,
     NoteTargetChanged,
+    ScanTargetChanged,
     UnknownGroup(GroupId),
     UnknownWorktree(WorktreeId),
     RelativeWorktreeRoot(PathBuf),
@@ -205,6 +209,7 @@ impl fmt::Display for RegistryError {
                 RepositoryNoteLimit,
                 limit = REPOSITORY_NOTE_LIMIT
             )),
+            Self::ScanTargetChanged => f.write_str(tr!(NESTED_RESCAN_CHANGED)),
             Self::NoteTargetChanged => f.write_str(tr!(REPOSITORY_NOTE_TARGET_CHANGED)),
             Self::UnknownGroup(group) => f.write_str(&tr_format!(
                 RegistryGroupHasBeenRemoved,
@@ -357,6 +362,8 @@ impl Registry {
                         GroupContainer {
                             root: PathBuf::from(read_os_string(row, 1)?),
                             collapsed: BTreeSet::new(),
+                            members: Arc::default(),
+                            folders: BTreeMap::new(),
                         },
                     ))
                 })?
@@ -371,6 +378,23 @@ impl Registry {
                     container.collapsed.insert(row.get(1)?);
                 }
             }
+        }
+        for (&id, container) in &mut containers {
+            let group = groups.get(&id).ok_or(RegistryError::UnknownGroup(id))?;
+            let mut members = Vec::with_capacity(group.members.len());
+            for &member in &group.members {
+                let i = worktrees
+                    .binary_search_by_key(&member, |w| w.id)
+                    .map_err(|_| RegistryError::UnknownWorktree(member))?;
+                let target = &worktrees[i];
+                if let Some(folder) = GroupContainer::folder_under(&container.root, &target.root) {
+                    container
+                        .folders
+                        .insert(member, Arc::from(folder.to_string_lossy()));
+                }
+                members.push(target.clone());
+            }
+            container.members = members.into();
         }
         let ungrouped_expanded = transaction.query_row(
             "SELECT ungrouped_expanded FROM board_preferences WHERE id = 1",
@@ -671,6 +695,52 @@ impl Registry {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let attached = Self::attach_roots(&transaction, parent, child_roots)?;
+        transaction.commit()?;
+        Ok(attached)
+    }
+
+    /// Revalidate both ends inside the same transaction as the import.
+    /// No empty group or partial import if a registration has changed.
+    pub(crate) fn import_nested(
+        &mut self,
+        parent: &WorktreeTarget,
+        scope: &WorktreeTarget,
+        roots: &[PathBuf],
+        new_group: Option<&str>,
+    ) -> Result<()> {
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for target in [parent, scope] {
+            let current = tx
+                .query_row(
+                    "SELECT id, root, path_revision FROM worktrees WHERE id = ?1",
+                    [target.id.get()],
+                    read_worktree,
+                )
+                .optional()?;
+            if current.as_ref() != Some(target) {
+                return Err(RegistryError::ScanTargetChanged);
+            }
+        }
+        if let Some(name) = new_group {
+            tx.execute("INSERT INTO groups (name) VALUES (?1)", [group_name(name)?])?;
+            let group = GroupId(tx.last_insert_rowid());
+            Self::register_roots(&tx, roots, Some(group))?;
+            Self::dismiss_roots(&tx, parent.id, roots)?;
+        } else {
+            Self::attach_roots(&tx, parent.id, roots)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn attach_roots(
+        transaction: &Connection,
+        parent: WorktreeId,
+        child_roots: &[PathBuf],
+    ) -> Result<Vec<WorktreeId>> {
         let parent_exists: bool = transaction
             .query_row(
                 "SELECT 1 FROM worktrees WHERE id = ?1",
@@ -686,7 +756,7 @@ impl Registry {
         let mut attached = Vec::with_capacity(child_roots.len());
         for root in child_roots {
             let encoded_root = encode_root(root)?;
-            let child_id = match worktree_id_at(&transaction, &encoded_root)? {
+            let child_id = match worktree_id_at(transaction, &encoded_root)? {
                 Some(id) => id,
                 None => transaction.query_row(
                     "INSERT INTO worktrees (root) VALUES (?1) RETURNING id",
@@ -714,7 +784,6 @@ impl Registry {
                 [parent.get()],
             )?;
         }
-        transaction.commit()?;
         Ok(attached)
     }
 
@@ -738,8 +807,32 @@ impl Registry {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ids = insert_worktrees(&transaction, roots, group)?;
+        let ids = Self::register_roots(&transaction, roots, group)?;
         transaction.commit()?;
+        Ok(ids)
+    }
+
+    fn register_roots(
+        transaction: &Connection,
+        roots: &[PathBuf],
+        group: Option<GroupId>,
+    ) -> Result<Vec<WorktreeId>> {
+        let mut ids = Vec::with_capacity(roots.len());
+        for root in roots {
+            let encoded_root = encode_root(root)?;
+            let id = match worktree_id_at(transaction, &encoded_root)? {
+                Some(id) => id,
+                None => transaction.query_row(
+                    "INSERT INTO worktrees (root) VALUES (?1) RETURNING id",
+                    [encoded_root],
+                    |row| read_worktree_id(row, 0),
+                )?,
+            };
+            if let Some(group) = group {
+                insert_member(transaction, id, group)?;
+            }
+            ids.push(id);
+        }
         Ok(ids)
     }
 
@@ -774,7 +867,7 @@ impl Registry {
                 id
             }
         });
-        insert_worktrees(&transaction, roots, Some(group))?;
+        Self::register_roots(&transaction, roots, Some(group))?;
         transaction.execute(
             "UPDATE groups SET expanded = 1 WHERE id = ?1",
             [group.get()],
@@ -783,34 +876,56 @@ impl Registry {
         Ok(())
     }
 
-    /// Applies one container rescan: adds `roots` to `group` and unregisters `missing`
-    /// together with their exclusive nested repositories.
-    /// Returns how many registrations were removed.
-    pub fn sync_container(
+    /// Apply an explicitly reviewed membership delta. Never unregister a
+    /// worktree here: notes, nested edges and other groups belong to the user.
+    pub(crate) fn apply_folder_changes(
         &mut self,
         group: GroupId,
-        roots: &[PathBuf],
-        missing: &[WorktreeTarget],
-    ) -> Result<usize> {
-        let transaction = self
+        container: &Path,
+        expected: &[WorktreeTarget],
+        add: &[PathBuf],
+        detach: &[WorktreeId],
+    ) -> Result<()> {
+        let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut to_delete = BTreeSet::new();
-        for target in missing {
-            // The revision keeps a registration repaired during the scan.
-            let unchanged: bool = transaction.query_row(
-                "SELECT EXISTS (SELECT 1 FROM worktrees WHERE id = ?1 AND path_revision = ?2)",
-                params![target.id.get(), target.path_revision as i64],
-                |row| row.get(0),
+        let bound: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM group_containers WHERE group_id=?1 AND root=?2)",
+            params![group.get(), encode_root(container)?],
+            |row| row.get(0),
+        )?;
+        if !bound
+            || add
+                .iter()
+                .any(|p| p == container || !p.starts_with(container))
+        {
+            return Err(RegistryError::ScanTargetChanged);
+        }
+        {
+            let mut st = tx.prepare(
+                "SELECT w.id,w.root,w.path_revision FROM worktrees w
+                JOIN group_members m ON w.id=m.worktree_id WHERE m.group_id=?1 ORDER BY w.id",
             )?;
-            if unchanged {
-                to_delete.insert(target.id);
+            let mut rows = st.query([group.get()])?;
+            for target in expected {
+                let row = rows.next()?.ok_or(RegistryError::ScanTargetChanged)?;
+                if read_worktree(row)? != *target {
+                    return Err(RegistryError::ScanTargetChanged);
+                }
+            }
+            if rows.next()?.is_some() {
+                return Err(RegistryError::ScanTargetChanged);
             }
         }
-        let removed = expand_and_delete_worktrees(&transaction, to_delete, true)?;
-        insert_worktrees(&transaction, roots, Some(group))?;
-        transaction.commit()?;
-        Ok(removed)
+        for &id in detach {
+            if expected.binary_search_by_key(&id, |t| t.id).is_err() {
+                return Err(RegistryError::ScanTargetChanged);
+            }
+            delete_member(&tx, id, group)?;
+        }
+        Self::register_roots(&tx, add, Some(group))?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn set_group_folder_expanded(
@@ -865,6 +980,16 @@ impl Registry {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        Self::dismiss_roots(&transaction, parent, roots)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn dismiss_roots(
+        transaction: &Connection,
+        parent: WorktreeId,
+        roots: &[PathBuf],
+    ) -> Result<()> {
         for root in roots {
             let encoded = encode_root(root)?;
             transaction.execute(
@@ -872,7 +997,6 @@ impl Registry {
                 params![parent.get(), encoded.as_ref()],
             )?;
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -1136,30 +1260,6 @@ fn worktree_id_at(connection: &Connection, root: &[u8]) -> rusqlite::Result<Opti
             read_worktree_id(row, 0)
         })
         .optional()
-}
-
-fn insert_worktrees(
-    connection: &Connection,
-    roots: &[PathBuf],
-    group: Option<GroupId>,
-) -> Result<Vec<WorktreeId>> {
-    let mut ids = Vec::with_capacity(roots.len());
-    for root in roots {
-        let encoded_root = encode_root(root)?;
-        let id = match worktree_id_at(connection, &encoded_root)? {
-            Some(id) => id,
-            None => connection.query_row(
-                "INSERT INTO worktrees (root) VALUES (?1) RETURNING id",
-                [encoded_root],
-                |row| read_worktree_id(row, 0),
-            )?,
-        };
-        if let Some(group) = group {
-            insert_member(connection, id, group)?;
-        }
-        ids.push(id);
-    }
-    Ok(ids)
 }
 
 fn insert_member(

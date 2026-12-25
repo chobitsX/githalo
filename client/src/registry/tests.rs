@@ -945,3 +945,44 @@ fn repository_note_limit_is_unicode_aware_and_failed_registration_is_atomic() {
     ));
     assert_eq!(registry.board().unwrap().notes[&id].as_ref(), max);
 }
+
+#[test]
+fn folder_refresh_detaches_only_reviewed_members_and_preserves_notes_and_children() {
+    let dir = tempdir().unwrap();
+    let mut db = Registry::open(&root_in(&dir, "catalog")).unwrap();
+    let root = root_in(&dir, "projects");
+    let web = root.join("task/web");
+    db.register_container(&root, "tasks", std::slice::from_ref(&web))
+        .unwrap();
+    let original = db.board().unwrap();
+    let group = original.groups[0].id;
+    let target = &original.worktrees[0];
+    let id = target.id;
+    let manual = db.create_group("manual").unwrap();
+    db.add_member(id, manual).unwrap();
+    db.set_repository_note(target, "remember me").unwrap();
+    let child = db.attach_nested_repos(id, &[web.join("child")]).unwrap()[0];
+    db.apply_folder_changes(group, &root, &original.worktrees, &[], &[id])
+        .unwrap();
+    let after = db.board().unwrap();
+    assert_eq!(after.notes[&id].as_ref(), "remember me");
+    assert!(after.groups[0].members.is_empty());
+    assert_eq!(after.groups[1].members, [id]);
+    assert_eq!(after.nested[&id].children, [child]);
+    assert_eq!(after.worktrees.len(), 2);
+    let stale = db.apply_folder_changes(
+        group,
+        &root,
+        &original.worktrees,
+        &[root.join("new")],
+        &[id],
+    );
+    assert!(matches!(stale, Err(RegistryError::ScanTargetChanged)));
+    assert_eq!(db.board().unwrap(), after);
+    db.delete_group(group).unwrap();
+    assert!(matches!(
+        db.apply_folder_changes(group, &root, &[], &[root.join("new")], &[]),
+        Err(RegistryError::ScanTargetChanged)
+    ));
+    assert_eq!(db.board().unwrap().worktrees.len(), 2);
+}
