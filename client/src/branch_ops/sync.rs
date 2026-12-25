@@ -60,6 +60,17 @@ impl BranchDelta {
             .map(|upstream| IncomingRange::new(&self.oid, &upstream.oid))
     }
 
+    /// A push may target a different remote or branch from the pull upstream.
+    pub fn review_range(&self, kind: RemoteOperation) -> Option<IncomingRange> {
+        match kind {
+            RemoteOperation::Pull => self.incoming_range(),
+            RemoteOperation::Push => self
+                .push
+                .as_ref()
+                .map(|d| IncomingRange::new(&d.oid, &self.oid)),
+        }
+    }
+
     pub fn matches(&self, preview: &RemotePreview) -> bool {
         self.reference == preview.branch_ref()
             && self.current == preview.is_current_branch()

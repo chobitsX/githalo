@@ -235,6 +235,7 @@ impl DesktopView {
         p.filtering = None;
         p.matches = None;
         p.reset_scroll();
+        p.details.set_offset(Default::default());
         p.search
             .update(cx, |s, cx| s.restore_text(String::new(), cx));
         *kind = kind_for(op, None, self.default_pull_strategy);
@@ -267,6 +268,7 @@ impl DesktopView {
             .dispatch(Action::Daily(DailyAction::CancelReview));
         if p.selected.replace(index) != Some(index) {
             p.incoming.reset_scroll();
+            p.details.set_offset(Default::default());
         }
         p.incoming.restart(cx);
         *kind = kind_for(p.direction, Some(entry), self.default_pull_strategy);
@@ -278,13 +280,12 @@ impl DesktopView {
                     kind: p.direction,
                 }));
         }
-        if p.direction == RemoteOperation::Pull {
-            self.workspace
-                .dispatch(Action::Daily(DailyAction::ReadIncoming {
-                    summary: p.summary.clone(),
-                    index,
-                }));
-        }
+        self.workspace
+            .dispatch(Action::Daily(DailyAction::ReadSyncCommits {
+                kind: p.direction,
+                summary: p.summary.clone(),
+                index,
+            }));
         cx.notify();
     }
 
@@ -675,13 +676,14 @@ impl DesktopView {
                 false,
             )
         };
+        let compact = height < px(560.);
         let details = div()
             .flex()
             .flex_col()
             .justify_center()
-            .min_h(px(88.))
-            .p(px(10.))
-            .gap(px(5.))
+            .min_h(px(if compact { 48. } else { 88. }))
+            .p(px(if compact { 5. } else { 10. }))
+            .gap(px(if compact { 2. } else { 5. }))
             .rounded(px(7.))
             .border_1()
             .border_color(rgb(if warning { t.warn_border } else { t.border }))
@@ -689,6 +691,7 @@ impl DesktopView {
             .child(
                 elide(line)
                     .text_ellipsis_middle()
+                    .when(compact, |line| line.text_size(px(12.)))
                     .font_weight(FontWeight::SEMIBOLD),
             )
             .child(
@@ -709,27 +712,27 @@ impl DesktopView {
         let reserved = list_height + text + px(152. + 66. + 10. + search + partial);
         let incoming_rows = incoming_commits::visible_rows(height, reserved);
         let incoming_height = incoming_commits::panel_height(incoming_rows);
-        let lists_incoming = !summary.candidates(RemoteOperation::Pull).is_empty();
-        let below = lists_incoming && reserved + incoming_height <= height;
-        let incoming = (lists_incoming && pull).then(|| {
-            let range = entry.and_then(|e| e.incoming_range());
+        let below = reserved + incoming_height <= height;
+        let incoming = {
+            let range = entry.and_then(|e| e.review_range(op));
             incoming_commits::panel(
                 range.and_then(|range| daily.incoming_range(&range)),
                 entry.map(|e| e.count(op)),
+                op,
                 chosen.is_some_and(|(_, dest)| dest.remote != "."),
                 &p.incoming,
+                cx,
                 if below {
                     Placement::Below(incoming_rows)
                 } else {
-                    Placement::Inline(&p.details)
+                    Placement::Inline
                 },
             )
-        });
+        };
         let (inline, incoming) = if below {
-            let space = div().h(incoming_height).flex_shrink_0();
-            (None, Some(space.children(incoming)))
+            (None, Some(incoming))
         } else {
-            (incoming, None)
+            (Some(incoming), None)
         };
         let strategy = pull && entry.is_some_and(|e| e.current);
         let footer = div()
@@ -783,12 +786,12 @@ impl DesktopView {
                         body.max_h(content_height - incoming_height - px(10.))
                     })
                     .when(!below, |body| body.max_h(content_height))
-                    .when(lists_incoming && !below, |body| body.h(content_height))
+                    .when(!below, |body| body.h(content_height))
                     .overflow_y_scroll()
                     .gap(px(8.))
                     .child(table)
                     .child(details.flex_shrink_0())
-                    .when(summary.incomplete, |body| {
+                    .when(summary.incomplete && !compact, |body| {
                         body.child(
                             div()
                                 .text_size(px(11.))
@@ -796,7 +799,15 @@ impl DesktopView {
                                 .child(tr!(SYNC_COUNTS_PARTIAL)),
                         )
                     })
-                    .children(inline),
+                    .children(inline)
+                    .when(summary.incomplete && compact, |body| {
+                        body.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgb(t.subtle))
+                                .child(tr!(SYNC_COUNTS_PARTIAL)),
+                        )
+                    }),
             )
             .children(incoming)
             .child(footer)

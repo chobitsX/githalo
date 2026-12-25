@@ -12,25 +12,26 @@ use crate::worktree::WorktreeTarget;
 /// Rows listed in a Pull review. `IncomingCommits::total` covers the rest.
 pub const INCOMING_LIMIT: usize = 50;
 
-/// The local tip of a branch and its upstream tip, both as commit IDs.
+/// The excluded tip and the included tip. Push uses its own destination as the base.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncomingRange {
-    local: String,
-    upstream: String,
+    base: String,
+    tip: String,
 }
 
 impl IncomingRange {
-    pub(in crate::branch_ops) fn new(local: &str, upstream: &str) -> Self {
+    pub(in crate::branch_ops) fn new(base: &str, tip: &str) -> Self {
         Self {
-            local: local.to_owned(),
-            upstream: upstream.to_owned(),
+            base: base.to_owned(),
+            tip: tip.to_owned(),
         }
     }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncomingCommits {
-    pub total: u64,
+    /// Unknown until the count finishes, or if only the count failed.
+    pub total: Option<u64>,
     /// The latest commits, newest first.
     pub latest: Vec<SyncCommitItem>,
 }
@@ -51,25 +52,67 @@ pub fn read_incoming(
     target: &WorktreeTarget,
     range: &IncomingRange,
 ) -> Result<IncomingCommits, String> {
-    let IncomingRange { local, upstream } = range;
-    // Match the ancestry used by the divergence and fast-forward checks.
+    read_progressive(target, range, |_| {})
+}
+
+fn bounded(mut value: String, limit: usize) -> String {
+    if value.len() <= limit {
+        return value;
+    }
+    value.truncate(value.floor_char_boundary(limit));
+    value.push('…');
+    value.shrink_to_fit();
+    value
+}
+
+// Keep the page even when the history walk is too expensive. Re-count after
+// deepening a shallow clone, which can change reachability without moving refs.
+pub(crate) fn read_progressive(
+    target: &WorktreeTarget,
+    range: &IncomingRange,
+    publish: impl FnOnce(&IncomingCommits),
+) -> Result<IncomingCommits, String> {
+    let IncomingRange { base, tip } = range;
     let command = || {
         let mut command = read_command(&target.root);
         use_stored_history(&mut command);
         command
     };
-    let latest = read_commit_range(command(), local, upstream, INCOMING_LIMIT)?;
-    let total = if latest.len() < INCOMING_LIMIT {
-        latest.len() as u64
-    } else {
-        let count = checked(
-            command().args(["rev-list", "--count", &format!("{local}..{upstream}"), "--"]),
-            tr!(REPO_READ_INCOMING_COMMITS),
-        )?;
-        String::from_utf8_lossy(&count)
-            .trim()
-            .parse()
-            .map_err(|_| tr!(COMMON_GIT_RETURNED_INCOMPLETE_COMMIT_LIST).to_owned())?
+    let mut latest = read_commit_range(command(), base, tip, INCOMING_LIMIT + 1)?;
+    let more = latest.len() > INCOMING_LIMIT;
+    latest.truncate(INCOMING_LIMIT);
+    // At most 50 * (512 + 128 + two ellipses + OID) bytes of text per page.
+    for item in &mut latest {
+        item.subject = bounded(std::mem::take(&mut item.subject), 512);
+        item.author = bounded(std::mem::take(&mut item.author), 128);
+    }
+    let mut page = IncomingCommits {
+        total: (!more).then_some(latest.len() as u64),
+        latest,
     };
-    Ok(IncomingCommits { total, latest })
+    if more {
+        publish(&page);
+        page.total = checked(
+            command().args(["rev-list", "--count", &format!("{base}..{tip}"), "--"]),
+            tr!(REPO_READ_INCOMING_COMMITS),
+        )
+        .ok()
+        .and_then(|bytes| std::str::from_utf8(&bytes).ok()?.trim().parse().ok())
+        .filter(|&n| n > INCOMING_LIMIT as u64);
+    }
+    Ok(page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_review_fields_are_bounded_on_utf8_boundaries() {
+        let long = bounded("界".repeat(100_000), 512);
+        assert_eq!(long.len(), 513);
+        assert!(long.ends_with('…'));
+        assert!(long.capacity() < 1024);
+        assert_eq!(bounded("abc".into(), 3), "abc");
+    }
 }

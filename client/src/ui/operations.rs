@@ -137,6 +137,8 @@ struct RemoteChoice {
     destination: Option<String>,
     // For display during revalidation only. Confirm always reads DailyReview.
     last: Option<Arc<RemotePreview>>,
+    // Only for painting a warm dialog. Never used to enable confirmation.
+    range: Option<githalo::branch_ops::IncomingRange>,
 }
 
 impl RemoteChoice {
@@ -1572,14 +1574,25 @@ impl DesktopView {
                 incoming_commits::panel(
                     preview
                         .and_then(|preview| daily.incoming(preview))
+                        .or_else(|| {
+                            if !checking {
+                                return None;
+                            }
+                            choice
+                                .and_then(|c| c.range.as_ref())
+                                .and_then(|range| daily.incoming_range(range))
+                                .filter(|state| matches!(state, Incoming::Ready(_)))
+                        })
                         .or(checking.then_some(Incoming::Loading)),
                     Some(choice.map_or(0, |c| c.count as u64)),
-                    preview.is_some_and(|preview| preview.remote() != "."),
+                    RemoteOperation::Pull,
+                    preview.is_none_or(|preview| preview.remote() != "."),
                     &state.incoming,
+                    cx,
                     if below {
                         Placement::Below(rows)
                     } else {
-                        Placement::Inline(&state.scroll)
+                        Placement::Inline
                     },
                 )
             });
@@ -2186,6 +2199,12 @@ impl DesktopView {
                         count,
                         destination,
                         last: None,
+                        range: delta
+                            .filter(|d| {
+                                d.current
+                                    == (snapshot.branch_ref() == Some(branch.reference.as_os_str()))
+                            })
+                            .and_then(|d| d.incoming_range()),
                     }
                 })
                 .collect()

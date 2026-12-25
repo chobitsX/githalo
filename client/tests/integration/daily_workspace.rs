@@ -819,6 +819,20 @@ fn repository_totals_use_the_push_remote_and_reject_stale_tracking_refs() {
     let entry = &summary.branches[index];
     assert_eq!(entry.pull.as_ref().unwrap().label, "origin/base");
     assert_eq!(entry.push.as_ref().unwrap().label, "fork/base");
+    let range = entry.review_range(RemoteOperation::Push).unwrap();
+    c.action(DailyAction::ReadSyncCommits {
+        summary: summary.clone(),
+        index,
+        kind: RemoteOperation::Push,
+    });
+    c.wait(|w| subjects(w.daily.incoming_range(&range)).is_some());
+    let Some(Incoming::Ready(page)) = c.ws.daily.incoming_range(&range) else {
+        panic!()
+    };
+    assert_eq!(page.latest.len(), 1);
+    assert_eq!(page.latest[0].oid, git(&path, &["rev-parse", "HEAD"]));
+    assert!(c.ws.daily.review.is_none());
+    c.action(DailyAction::CancelReview);
     assert_eq!(summary.totals.behind, 0);
     let preview = || DailyAction::PrepareBranchSync {
         summary: summary.clone(),
@@ -958,6 +972,12 @@ fn prepare_direct(c: &mut Case, id: WorktreeId, kind: RemoteOperation) -> u64 {
     });
     let request = c.ws.daily.direct_request().expect("direct request");
     c.wait(|w| !w.daily.preparing);
+    if kind == RemoteOperation::Pull {
+        assert!(
+            incoming(&c.ws).is_none(),
+            "a direct pull must not read a display list"
+        );
+    }
     request
 }
 
@@ -1146,7 +1166,8 @@ fn an_occupied_branch_lists_its_incoming_commits_without_authorizing_a_pull() {
     assert!(summary.branches[index].occupied);
     let range = summary.branches[index].incoming_range().unwrap();
     assert!(c.ws.daily.incoming_range(&range).is_none());
-    let read = || DailyAction::ReadIncoming {
+    let read = || DailyAction::ReadSyncCommits {
+        kind: RemoteOperation::Pull,
         summary: summary.clone(),
         index,
     };
@@ -1159,7 +1180,11 @@ fn an_occupied_branch_lists_its_incoming_commits_without_authorizing_a_pull() {
     assert!(c.ws.daily.has_review());
     c.action(DailyAction::CancelReview);
     assert!(c.ws.daily.incoming_range(&range).is_none() && !c.ws.daily.has_review());
+    git(&path, &["config", "log.date", "invalid"]);
     c.action(read());
+    c.wait(|w| matches!(w.daily.incoming_range(&range), Some(Incoming::Failed(_))));
+    git(&path, &["config", "--unset", "log.date"]);
+    c.action(DailyAction::RetrySyncCommits);
     c.wait(|w| subjects(w.daily.incoming_range(&range)).is_some());
     assert_eq!(
         subjects(c.ws.daily.incoming_range(&range)).unwrap(),

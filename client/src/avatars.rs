@@ -1,6 +1,8 @@
 //! History avatars. Only address normalization belongs on the render thread.
 //! Local overrides and opt-in downloads are stored separately by email digest.
 
+pub mod hosting;
+
 use image::{ImageFormat, ImageReader, Limits};
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -32,7 +34,20 @@ pub struct Author(String);
 /// Local pictures take precedence across repositories until explicitly removed.
 pub struct Picture {
     pub png: Vec<u8>,
+    /// Already decoded on the worker. Keep the original PNG for exports.
+    pub bgra: image::RgbaImage,
     pub local: bool,
+}
+
+impl Picture {
+    fn prepare(png: Vec<u8>, pixels: &image::RgbaImage, local: bool) -> Self {
+        // 64 px covers the 17-23 px list, details and picker at 2x scale.
+        let mut bgra = image::imageops::thumbnail(pixels, 64, 64);
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        Self { png, bgra, local }
+    }
 }
 
 impl Author {
@@ -51,6 +66,14 @@ impl Author {
             return None;
         }
         Some(Self(email.to_lowercase()))
+    }
+
+    pub fn address(&self) -> &str {
+        &self.0
+    }
+
+    pub fn github_address(&self) -> bool {
+        self.0.ends_with("@users.noreply.github.com")
     }
 
     /// GitHub numeric IDs survive renames. A malformed noreply identity must
@@ -123,8 +146,8 @@ impl Files {
         fetch: impl FnOnce(&str) -> Option<Vec<u8>>,
     ) -> io::Result<Option<Picture>> {
         check_live(cancel)?;
-        match read_thumbnail(&self.local) {
-            Ok(png) => return Ok(Some(Picture { png, local: true })),
+        match read_thumbnail(&self.local, true) {
+            Ok(picture) => return Ok(Some(picture)),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             // A broken local override is never consent to contact a provider.
             Err(e) => return Err(e),
@@ -132,9 +155,7 @@ impl Files {
         if !online {
             return Ok(None);
         }
-        let cached = read_thumbnail(&self.cache)
-            .ok()
-            .map(|png| Picture { png, local: false });
+        let cached = read_thumbnail(&self.cache, false).ok();
         if !refresh
             && cached.is_some()
             && fs::metadata(&self.cache)
@@ -146,14 +167,14 @@ impl Files {
         check_live(cancel)?;
         let bytes = self.url.as_deref().and_then(fetch);
         check_live(cancel)?;
-        let Some(png) = bytes.and_then(|b| thumbnail(&b).ok()) else {
+        let Some(picture) = bytes.and_then(|b| thumbnail(&b, false).ok()) else {
             // A failed explicit refresh must be reported; UI keeps the existing image.
             return Ok(if refresh { None } else { cached });
         };
         check_live(cancel)?;
-        let _ = store_download(&self.cache, &png, cancel);
+        let _ = store_download(&self.cache, &picture.png, cancel);
         check_live(cancel)?;
-        Ok(Some(Picture { png, local: false }))
+        Ok(Some(picture))
     }
 
     #[cfg(test)]
@@ -176,12 +197,17 @@ impl Files {
         fs::File::open(path)?
             .take((LOCAL_LIMIT + 1) as u64)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > LOCAL_LIMIT || image::guess_format(&bytes).ok() != Some(ImageFormat::Png) {
+        self.set_local_bytes(&bytes)
+    }
+
+    /// Save a copy of a selected project picture, not a persistent link.
+    pub fn set_local_bytes(&self, bytes: &[u8]) -> io::Result<Picture> {
+        if bytes.len() > LOCAL_LIMIT || image::guess_format(bytes).ok() != Some(ImageFormat::Png) {
             return Err(ErrorKind::InvalidData.into());
         }
-        let png = thumbnail(&bytes)?;
-        save(&self.local, &png)?;
-        Ok(Picture { png, local: true })
+        let picture = thumbnail(bytes, true)?;
+        save(&self.local, &picture.png)?;
+        Ok(picture)
     }
 
     /// Forget this author's override. The originally selected file is never modified.
@@ -202,7 +228,7 @@ fn check_live(cancel: &AtomicBool) -> io::Result<()> {
 }
 
 // Revalidate files even when their names and timestamps look correct.
-fn read_thumbnail(path: &Path) -> io::Result<Vec<u8>> {
+fn read_thumbnail(path: &Path, local: bool) -> io::Result<Picture> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > THUMBNAIL_LIMIT as u64 {
         return Err(ErrorKind::InvalidData.into());
@@ -224,7 +250,7 @@ fn read_thumbnail(path: &Path) -> io::Result<Vec<u8>> {
     if image.width() != EDGE || image.height() != EDGE {
         return Err(ErrorKind::InvalidData.into());
     }
-    Ok(bytes)
+    Ok(Picture::prepare(bytes, &image.into_rgba8(), local))
 }
 
 // Only the download directory is managed. Never remove overrides or unrelated files.
@@ -306,7 +332,7 @@ pub fn clear_downloads() -> io::Result<()> {
 
 /// Decode only the first frame. Crop before resizing so a very wide source
 /// cannot force a huge intermediate allocation. The PNG contains no metadata.
-fn thumbnail(bytes: &[u8]) -> io::Result<Vec<u8>> {
+fn thumbnail(bytes: &[u8], local: bool) -> io::Result<Picture> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     let mut limits = Limits::default();
     limits.max_image_width = Some(4096);
@@ -321,12 +347,11 @@ fn thumbnail(bytes: &[u8]) -> io::Result<Vec<u8>> {
     }
     let square = image.crop_imm((w - edge) / 2, (h - edge) / 2, edge, edge);
     let mut png = Cursor::new(Vec::new());
-    square
-        .thumbnail_exact(EDGE, EDGE)
-        .into_rgba8()
+    let pixels = square.thumbnail_exact(EDGE, EDGE).into_rgba8();
+    pixels
         .write_to(&mut png, ImageFormat::Png)
         .map_err(|_| ErrorKind::InvalidData)?;
-    Ok(png.into_inner())
+    Ok(Picture::prepare(png.into_inner(), &pixels, local))
 }
 
 /// Commit a complete thumbnail atomically, leaving any previous portrait intact on error.
@@ -398,6 +423,12 @@ mod tests {
         assert!(files.resolve(true, false, |_| None).is_none());
         let first = files.resolve(true, false, |_| Some(png(10))).unwrap();
         assert!(!first.local);
+        assert_eq!(first.bgra.dimensions(), (64, 64));
+        assert_eq!(first.bgra.get_pixel(1, 1).0, [20, 10, 10, 255]);
+        assert_eq!(
+            read_thumbnail(&files.cache, false).unwrap().bgra,
+            first.bgra
+        );
         let portrait = image::load_from_memory(&first.png).unwrap();
         assert_eq!((portrait.width(), portrait.height()), (EDGE, EDGE));
         assert_eq!(files.resolve(true, false, blocked).unwrap().png, first.png);
@@ -428,7 +459,7 @@ mod tests {
         assert!(!files.cache.exists());
         save(&files.cache, b"bad").unwrap();
         let good = files.resolve(true, false, |_| Some(png(2))).unwrap();
-        assert_eq!(read_thumbnail(&files.cache).unwrap(), good.png);
+        assert_eq!(read_thumbnail(&files.cache, false).unwrap().png, good.png);
         save(&files.local, &vec![0; THUMBNAIL_LIMIT + 1]).unwrap();
         assert!(
             files

@@ -558,7 +558,7 @@ fn incoming_commits_come_from_local_refs_and_exclude_local_work() {
     git(&local, &["config", "push.default", "simple"]);
 
     let current = read();
-    assert_eq!((current.total, current.latest.len()), (0, 0));
+    assert_eq!((current.total, current.latest.len()), (Some(0), 0));
 
     let first = commit_file(&peer, "a.txt", "a\n", "first\tchange · ñ");
     commit_file(&peer, "b.txt", "b\n", "second change\n\nbody");
@@ -567,13 +567,13 @@ fn incoming_commits_come_from_local_refs_and_exclude_local_work() {
     let second = git(&peer, &["rev-parse", "HEAD"]);
     git(&peer, &["push", "origin", "main"]);
     // Opening a review must not contact the remote.
-    assert_eq!(read().total, 0);
+    assert_eq!(read().total, Some(0));
 
     git(&local, &["fetch", "origin"]);
     commit_file(&local, "local.txt", "local\n", "local work");
     assert!(preview_pull(&target).unwrap().is_known_diverged());
     let incoming = read();
-    assert_eq!(incoming.total, 2);
+    assert_eq!(incoming.total, Some(2));
     let rows: Vec<_> = incoming
         .latest
         .iter()
@@ -608,12 +608,12 @@ fn incoming_commits_distinguish_a_missing_tracking_ref_and_support_other_branche
         read_incoming(&target, &range).unwrap()
     };
     let dev = read("refs/heads/dev");
-    assert_eq!((dev.total, dev.latest.len()), (50, 50));
+    assert_eq!((dev.total, dev.latest.len()), (Some(50), 50));
 
     // An upstream in this repository has no tracking ref, but can be compared.
     assert_eq!(branch("refs/heads/offline").remote(), ".");
     let incoming = read("refs/heads/offline");
-    assert_eq!((incoming.total, incoming.latest.len()), (53, 50));
+    assert_eq!((incoming.total, incoming.latest.len()), (Some(53), 50));
     assert_eq!(incoming.latest[0].subject, "change 53");
     assert_eq!(incoming.latest[49].subject, "change 4");
     assert_eq!(incoming.latest[0].author, "Other Dev");

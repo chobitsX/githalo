@@ -15,7 +15,7 @@ use crate::git::{
 use crate::worktree::WorktreeTarget;
 
 mod remote;
-pub(crate) use remote::{check_batch_pull, check_direct, run_direct};
+pub(crate) use remote::{check_batch_pull, check_direct, read_progressive, run_direct};
 pub mod sync;
 pub mod tag_locations;
 

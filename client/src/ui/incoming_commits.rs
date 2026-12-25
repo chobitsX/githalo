@@ -1,10 +1,10 @@
-//! The incoming commits in both Pull reviews. The panel keeps its size while
+//! Local commit lists in the Pull and sidebar reviews. The panel keeps its size while
 //! reads finish or the branch changes, so the actions below it never move.
 use super::components::*;
 use super::overlay::{Dialog, Overlay};
 use super::scrollbar::ListScrollbar;
 use super::{DesktopView, history::mono_font};
-use githalo::branch_ops::IncomingCommits;
+use githalo::branch_ops::{IncomingCommits, RemoteOperation};
 use githalo::workspace::Incoming;
 use githalo::{tr, tr_format};
 use gpui::{
@@ -19,17 +19,17 @@ const MIN_ROWS: usize = 2;
 const MAX_ROWS: usize = 6;
 const PADDING: f32 = 4.;
 const HEADING_HEIGHT: f32 = 18.;
-const NOTE_HEIGHT: f32 = 16.;
+
 const GAP: f32 = 4.;
 /// Everything in the panel except its rows, with a border on both sides.
-const CHROME: f32 = HEADING_HEIGHT + NOTE_HEIGHT + 2. * (GAP + PADDING + 1.);
+const CHROME: f32 = HEADING_HEIGHT + GAP + 2. * (PADDING + 1.);
 
 #[derive(Clone, Copy)]
-pub(super) enum Placement<'a> {
+pub(super) enum Placement {
     /// Under the details, as a list of this many rows that scrolls by itself.
     Below(usize),
-    /// Last in the scrolling details of a short window, with every row.
-    Inline(&'a ScrollHandle),
+    /// A bounded viewport at the end of the details in short windows.
+    Inline,
 }
 
 /// Scroll position and loading delay for the branch being reviewed.
@@ -87,17 +87,32 @@ pub(super) fn panel_height(rows: usize) -> Pixels {
     px(CHROME + ROW_HEIGHT * rows as f32)
 }
 
-fn heading(commits: Option<&IncomingCommits>, known: u64) -> String {
-    match commits {
-        Some(commits) if commits.total > commits.latest.len() as u64 => tr_format!(
-            WorktreeIncomingCommitsTotalShowingLatest,
-            behind_count = commits.total,
-            count = commits.latest.len()
-        ),
-        Some(IncomingCommits { total: 0, .. }) => tr!(REVIEW_INCOMING_COMMITS).to_owned(),
-        Some(commits) => tr_format!(WorktreeIncomingCommits, behind_count = commits.total),
-        None if known > 0 => tr_format!(WorktreeIncomingCommits, behind_count = known),
-        None => tr!(REVIEW_INCOMING_COMMITS).to_owned(),
+fn heading(commits: Option<&IncomingCommits>, known: u64, op: RemoteOperation) -> String {
+    let pull = op == RemoteOperation::Pull;
+    if let Some(c) = commits {
+        let count = c.latest.len();
+        match c.total {
+            None if pull => return tr_format!(ReviewIncomingPage, count),
+            None => return tr_format!(ReviewOutgoingLatest, count),
+            Some(total) if total > count as u64 && pull => {
+                return tr_format!(
+                    WorktreeIncomingCommitsTotalShowingLatest,
+                    behind_count = total,
+                    count
+                );
+            }
+            Some(total) if total > count as u64 => {
+                return tr_format!(ReviewOutgoingPage, total, count);
+            }
+            _ => {}
+        }
+    }
+    let count = commits.and_then(|c| c.total).unwrap_or(known);
+    match (pull, count) {
+        (true, 0) => tr!(REVIEW_INCOMING_COMMITS).to_owned(),
+        (false, 0) => tr!(REVIEW_OUTGOING_COMMITS).to_owned(),
+        (true, _) => tr_format!(WorktreeIncomingCommits, behind_count = count),
+        (false, _) => tr_format!(ReviewOutgoingCount, count),
     }
 }
 
@@ -127,6 +142,7 @@ fn message(text: &str, detail: Option<&str>) -> AnyElement {
 fn commit_row(commits: &IncomingCommits, index: usize) -> Option<AnyElement> {
     let commit = commits.latest.get(index)?;
     let t = theme();
+    let oid = commit.oid.clone();
     let short = commit.oid.get(..8).unwrap_or(&commit.oid);
     Some(
         div()
@@ -144,6 +160,16 @@ fn commit_row(commits: &IncomingCommits, index: usize) -> Option<AnyElement> {
             .child(
                 div()
                     .flex_shrink_0()
+                    .id(("copy-sync-oid", index))
+                    .role(Role::Button)
+                    .aria_label(format!("{} {short}", tr!(SETTINGS_COPY_HASH)))
+                    .tooltip(tooltip(tr!(SETTINGS_COPY_HASH).to_owned()))
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(oid.clone()));
+                        cx.stop_propagation();
+                    })
                     .font_family(mono_font())
                     .text_color(rgb(t.link))
                     .child(short.to_owned()),
@@ -222,36 +248,48 @@ fn scroll_by_key(scroll: &ScrollHandle, key: &Keystroke) -> bool {
 pub(super) fn panel(
     state: Option<Incoming<'_>>,
     known: Option<u64>,
+    op: RemoteOperation,
     fetches: bool,
     list: &IncomingList,
-    placement: Placement<'_>,
+    cx: &mut Context<DesktopView>,
+    placement: Placement,
 ) -> Div {
     let commits = match state {
         Some(Incoming::Ready(commits)) => Some(commits),
         _ => None,
     };
     let count = commits.map_or(0, |commits| commits.latest.len());
-    // The keyboard moves whatever scrolls the rows.
-    let (rows, scroll, scrollable) = match placement {
-        Placement::Below(rows) => {
-            let scroll = list.scroll.0.borrow().base_handle.clone();
-            (rows, scroll, count > rows)
-        }
-        Placement::Inline(details) => (count.max(MIN_ROWS), details.clone(), count > 0),
+    let rows = match placement {
+        Placement::Below(n) => n,
+        Placement::Inline => 4,
     };
+    let scroll = list.scroll.0.borrow().base_handle.clone();
+    let scrollable = count > rows;
+    let pull = op == RemoteOperation::Pull;
     let body = match state {
-        Some(Incoming::Ready(commits)) if commits.latest.is_empty() => {
-            message(tr!(REVIEW_NO_INCOMING_COMMITS), None)
-        }
+        Some(Incoming::Ready(commits)) if commits.latest.is_empty() => message(
+            if pull {
+                tr!(REVIEW_NO_INCOMING_COMMITS)
+            } else {
+                tr!(REVIEW_NO_OUTGOING_COMMITS)
+            },
+            None,
+        ),
         Some(Incoming::Ready(commits)) => commit_rows(commits, list, rows),
         Some(Incoming::Unavailable) => message(tr!(REVIEW_INCOMING_NO_TRACKING_REF), None),
         Some(Incoming::Failed(reason)) => message(tr!(REVIEW_INCOMING_UNAVAILABLE), Some(reason)),
-        Some(Incoming::Loading) if list.slow => {
-            message(tr!(REVIEW_LOADING_INCOMING_COMMITS_ACTION), None)
-        }
+        Some(Incoming::Loading) if list.slow => message(
+            if pull {
+                tr!(REVIEW_LOADING_INCOMING_COMMITS_ACTION)
+            } else {
+                tr!(REVIEW_LOADING_OUTGOING)
+            },
+            None,
+        ),
         // The details above explain why there is no preview.
         None if known.is_some() => message(tr!(REVIEW_INCOMING_UNAVAILABLE), None),
-        Some(Incoming::Loading) | None => div().into_any_element(),
+        Some(Incoming::Loading) => div().into_any_element(),
+        None => message(tr!(SYNC_PICKER_CHOOSE), None),
     };
     let from_tracking_ref =
         fetches && matches!(state, Some(Incoming::Ready(_) | Incoming::Loading));
@@ -263,19 +301,62 @@ pub(super) fn panel(
         .h(panel_height(rows))
         .gap(px(GAP))
         .child(
-            elide(heading(commits.map(Arc::as_ref), known.unwrap_or(0)))
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
                 .h(px(HEADING_HEIGHT))
-                .line_height(px(HEADING_HEIGHT))
                 .flex_shrink_0()
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(t.muted)),
+                .child(
+                    elide(heading(commits.map(Arc::as_ref), known.unwrap_or(0), op))
+                        .line_height(px(HEADING_HEIGHT))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(t.muted)),
+                )
+                .child(div().flex_1())
+                .when(from_tracking_ref, |row| {
+                    let hint = if pull {
+                        tr!(REVIEW_TRACKING_HINT)
+                    } else {
+                        tr!(REVIEW_PUSH_TRACKING_HINT)
+                    };
+                    let detail = if pull {
+                        tr!(REVIEW_INCOMING_LOCAL_REF_NOTE)
+                    } else {
+                        hint
+                    };
+                    row.child(
+                        elide(hint)
+                            .id("sync-list-source")
+                            .tooltip(tooltip(detail.to_owned()))
+                            .text_size(px(11.))
+                            .text_color(rgb(t.subtle)),
+                    )
+                })
+                .when(matches!(state, Some(Incoming::Failed(_))), |row| {
+                    row.child(
+                        text_button("retry-sync-commits", tr!(COMMON_RETRY), false)
+                            .h(px(HEADING_HEIGHT))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.dispatch_daily(
+                                    githalo::workspace::DailyAction::RetrySyncCommits,
+                                    cx,
+                                )
+                            })),
+                    )
+                }),
         )
         .child(
             div()
                 .id("incoming-commits")
                 .role(Role::List)
-                .aria_label(tr!(REVIEW_INCOMING_COMMITS))
+                .aria_label(if pull {
+                    tr!(REVIEW_INCOMING_COMMITS)
+                } else {
+                    tr!(REVIEW_OUTGOING_COMMITS)
+                })
                 .h(px(ROW_HEIGHT * rows as f32 + 2. * (PADDING + 1.)))
                 .flex_shrink_0()
                 .overflow_hidden()
@@ -296,17 +377,6 @@ pub(super) fn panel(
                 })
                 .child(body),
         )
-        .child(
-            div()
-                .h(px(NOTE_HEIGHT))
-                .line_height(px(NOTE_HEIGHT))
-                .flex_shrink_0()
-                .text_size(px(11.))
-                .text_color(rgb(t.subtle))
-                .when(from_tracking_ref, |note| {
-                    note.child(elide(tr!(REVIEW_INCOMING_LOCAL_REF_NOTE)))
-                }),
-        )
 }
 
 #[cfg(test)]
@@ -316,7 +386,7 @@ mod tests {
 
     fn commits(total: u64, listed: usize) -> IncomingCommits {
         IncomingCommits {
-            total,
+            total: Some(total),
             latest: vec![
                 SyncCommitItem {
                     oid: "0".repeat(40),
@@ -330,6 +400,9 @@ mod tests {
 
     #[test]
     fn the_heading_keeps_the_known_count_until_the_list_arrives() {
+        let heading = |page: Option<&IncomingCommits>, known| {
+            super::heading(page, known, RemoteOperation::Pull)
+        };
         let pending = heading(None, 3);
         assert_eq!(pending, heading(Some(&commits(3, 3)), 0));
         assert!(pending.contains('3'));
@@ -339,11 +412,23 @@ mod tests {
     }
 
     #[test]
+    fn a_page_without_a_total_does_not_claim_there_are_only_fifty_commits() {
+        let mut page = commits(51, 50);
+        page.total = None;
+        for op in [RemoteOperation::Pull, RemoteOperation::Push] {
+            let label = heading(Some(&page), 0, op);
+            assert!(label.contains("50"));
+            assert_ne!(label, heading(Some(&commits(50, 50)), 0, op));
+        }
+    }
+
+    #[test]
     fn short_windows_keep_two_rows_and_tall_ones_stop_growing() {
-        assert_eq!(visible_rows(px(428.), px(320.)), 2);
+        assert_eq!(visible_rows(px(428.), px(320.)), 3);
         assert_eq!(visible_rows(px(620.), px(301.)), 5);
         assert_eq!(visible_rows(px(2000.), px(301.)), MAX_ROWS);
-        assert_eq!(visible_rows(px(620.), px(500.)), 2);
+        assert_eq!(visible_rows(px(620.), px(500.)), 3);
+        assert_eq!(visible_rows(px(460.), px(400.)), MIN_ROWS);
         assert_eq!(panel_height(4) - panel_height(3), px(ROW_HEIGHT));
     }
 }

@@ -20,6 +20,7 @@ use crate::worktree::{UpstreamConfig, WorktreeTarget};
 
 mod incoming;
 mod recovery;
+pub(crate) use incoming::read_progressive;
 pub use incoming::{INCOMING_LIMIT, IncomingCommits, IncomingRange, read_incoming};
 use recovery::fast_forward;
 

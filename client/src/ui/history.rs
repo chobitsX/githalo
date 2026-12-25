@@ -47,6 +47,7 @@ pub(super) mod context;
 mod dock;
 mod file_change;
 mod file_tabs;
+mod hosted;
 mod portraits;
 mod preview;
 mod ref_overflow;

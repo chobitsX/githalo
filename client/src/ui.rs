@@ -260,35 +260,57 @@ impl Render for HoveredHintBar {
     }
 }
 
-/// 串行后台偏好设置持久化通道：避免主线程磁盘阻塞，同时保证连续切换设置按序落盘。
-fn enqueue_save_preferences(prefs: AppPreferences, completion: Option<PreferencesSaveCompletion>) {
-    static TX: OnceLock<std::sync::mpsc::Sender<PreferencesSaveRequest>> = OnceLock::new();
-    let tx = TX.get_or_init(|| {
-        let (tx, rx) = std::sync::mpsc::channel::<PreferencesSaveRequest>();
-        let _ = std::thread::Builder::new()
-            .name("githalo-prefs-writer".into())
-            .spawn(move || {
-                let path = AppPreferences::default_path();
-                while let Ok((mut latest, completion)) = rx.recv() {
-                    let mut completions: Vec<_> = completion.into_iter().collect();
-                    // 合并同一时刻连续排队的设置写入，只落盘最新状态。
-                    while let Ok((next, completion)) = rx.try_recv() {
-                        latest = next;
-                        completions.extend(completion);
-                    }
-                    let result = latest.save(&path);
-                    for completion in completions {
-                        let _ = completion.try_send(result.clone());
-                    }
-                }
-            });
-        tx
-    });
-    let _ = tx.send((prefs, completion));
+type PreferencesSaveCompletion = async_channel::Sender<Result<(), String>>;
+struct PreferencesSaveRequest {
+    // A barrier joins the existing queue without rewriting preferences.
+    snapshot: Option<AppPreferences>,
+    completion: Option<PreferencesSaveCompletion>,
 }
 
-type PreferencesSaveCompletion = async_channel::Sender<Result<(), String>>;
-type PreferencesSaveRequest = (AppPreferences, Option<PreferencesSaveCompletion>);
+static PREFS_WRITER: OnceLock<std::sync::mpsc::Sender<PreferencesSaveRequest>> = OnceLock::new();
+
+fn write_preferences(rx: std::sync::mpsc::Receiver<PreferencesSaveRequest>, path: PathBuf) {
+    while let Ok(request) = rx.recv() {
+        let mut latest = request.snapshot;
+        let mut completions: Vec<_> = request.completion.into_iter().collect();
+        while let Ok(next) = rx.try_recv() {
+            if next.snapshot.is_some() {
+                latest = next.snapshot;
+            }
+            completions.extend(next.completion);
+        }
+        let result = latest.map_or(Ok(()), |prefs| prefs.save(&path));
+        for completion in completions {
+            let _ = completion.try_send(result.clone());
+        }
+    }
+}
+
+/// Keep disk writes off the UI thread and coalesce consecutive snapshots.
+fn enqueue_save_preferences(prefs: AppPreferences, completion: Option<PreferencesSaveCompletion>) {
+    let tx = PREFS_WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("githalo-prefs-writer".into())
+            .spawn(move || write_preferences(rx, AppPreferences::default_path()));
+        tx
+    });
+    let _ = tx.send(PreferencesSaveRequest {
+        snapshot: Some(prefs),
+        completion,
+    });
+}
+
+fn pending_preferences(
+    tx: &std::sync::mpsc::Sender<PreferencesSaveRequest>,
+) -> async_channel::Receiver<Result<(), String>> {
+    let (done, wait) = async_channel::bounded(1);
+    let _ = tx.send(PreferencesSaveRequest {
+        snapshot: None,
+        completion: Some(done),
+    });
+    wait
+}
 
 pub fn bind_keys(cx: &mut App) {
     text_field::bind_keys(cx);
@@ -553,6 +575,9 @@ pub struct DesktopView {
     commit_time_format: CommitTimeFormat,
     history_display: i18n::HistoryDisplay,
     local_avatar_repos: BTreeSet<i64>,
+    automatic_avatar_repos: BTreeSet<i64>,
+    automatic_avatar_default: bool,
+    avatar_projects: BTreeMap<i64, String>,
     portraits: history::Portraits,
     relative_time_ticker: Option<gpui::Task<()>>,
     pub(super) show_commit_details: bool,
@@ -851,14 +876,25 @@ impl DesktopView {
         .detach();
         cx.on_app_quit(|view, cx| {
             let finish = view.workspace.stop_auto_fetch();
-            cx.background_executor().spawn(async move { finish() })
+            // GPUI bounds the shutdown wait. Do not start a writer or
+            // enqueue another snapshot just because the app is closing.
+            let pending = PREFS_WRITER.get().map(pending_preferences);
+            cx.background_executor().spawn(async move {
+                finish();
+                if let Some(pending) = pending {
+                    let _ = pending.recv().await;
+                }
+            })
         })
         .detach();
         cx.observe_window_visibility(window, |view, visibility, _, cx| {
             // Occluded and minimized windows may not get another draw.
             if !visibility.is_visible() {
                 view.sync_hover.pause();
-            } else if view.sync_hover.busy() {
+                view.portraits.pause();
+            } else if view.workspace.ready || view.sync_hover.busy() {
+                // Data can arrive while the compositor has suspended frames.
+                // Present the current snapshot on reveal, even without focus.
                 cx.notify();
             }
         })
@@ -1050,6 +1086,9 @@ impl DesktopView {
             commit_time_format: prefs.commit_time_format,
             history_display: prefs.history_display,
             local_avatar_repos: prefs.local_avatar_repos,
+            automatic_avatar_repos: prefs.automatic_avatar_repos,
+            automatic_avatar_default: prefs.automatic_avatar_default,
+            avatar_projects: prefs.avatar_projects,
             portraits: history::Portraits::new(cx),
             relative_time_ticker: None,
             show_commit_details: prefs.show_commit_details,
@@ -1254,6 +1293,9 @@ impl DesktopView {
             history_display: self.history_display,
             history_first_parent: self.workspace.first_parent,
             local_avatar_repos: self.local_avatar_repos.clone(),
+            automatic_avatar_repos: self.automatic_avatar_repos.clone(),
+            automatic_avatar_default: self.automatic_avatar_default,
+            avatar_projects: self.avatar_projects.clone(),
             show_commit_details: self.show_commit_details,
             commit_refs_expanded: self.commit_refs_expanded,
             commit_details_position: self.commit_details_position,
@@ -3609,6 +3651,21 @@ impl DesktopView {
                         ))
                     }),
                 )
+                // Keep the quick action's original hit area. This sibling always
+                // opens a read-only review, regardless of the fast-forward policy.
+                .child(
+                    icon_button("preview-pull", Icon::Eye, tr!(REVIEW_OPEN_PULL_PREVIEW))
+                        .w(px(24.))
+                        .when(!writable, |b| b.opacity(0.45))
+                        .when(writable, |b| {
+                            b.cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    cx.stop_propagation();
+                                    view.prepare_remote(RemoteOperation::Pull, window, cx);
+                                }))
+                        }),
+                )
                 .child(vertical_rule())
                 .child(
                     seg(
@@ -4173,14 +4230,7 @@ impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "linux")]
         self.linux_window.update(window, cx);
-        let owner = self.active_worktree().map(|w| w.id);
-        let online = self.history_display.online_avatars
-            && self
-                .workspace
-                .selected
-                .is_some_and(|id| !self.local_avatar_repos.contains(&id.get()));
-        let offset = self.log_scroll.0.borrow().base_handle.offset().y;
-        self.portraits.begin_frame(owner, online, offset, cx);
+        self.sync_portrait_source(window.is_visible(), cx);
         self.images.begin_frame(window, cx);
         self.rendered_diff.set(None);
         self.tag_locations.begin_frame();
@@ -4545,10 +4595,50 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        CommitDetailsPosition, FullscreenDiffSource as Diff, MainPane, Panel, StashSubTab,
-        WindowCloseAction, format_sync_badge_count, should_reload_on_window_activation,
-        window_close_action,
+        AppPreferences, CommitDetailsPosition, FullscreenDiffSource as Diff, MainPane, Panel,
+        PreferencesSaveRequest, StashSubTab, WindowCloseAction, format_sync_badge_count,
+        pending_preferences, should_reload_on_window_activation, window_close_action,
+        write_preferences,
     };
+
+    #[test]
+    fn shutdown_waits_for_latest_avatar_choice_without_overwriting_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (saved, result) = async_channel::bounded(1);
+        let mut prefs = AppPreferences::default();
+        tx.send(PreferencesSaveRequest {
+            snapshot: Some(prefs.clone()),
+            completion: Some(saved),
+        })
+        .unwrap();
+        prefs.local_avatar_repos.insert(7);
+        tx.send(PreferencesSaveRequest {
+            snapshot: Some(prefs.clone()),
+            completion: None,
+        })
+        .unwrap();
+        let pending = pending_preferences(&tx);
+        assert!(pending.is_empty());
+        drop(tx);
+        write_preferences(rx, path.clone());
+        result.try_recv().unwrap().unwrap();
+        pending.try_recv().unwrap().unwrap();
+        assert_eq!(AppPreferences::load(&path), prefs);
+    }
+
+    #[test]
+    fn shutdown_without_a_save_does_not_create_a_preferences_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pending = pending_preferences(&tx);
+        drop(tx);
+        write_preferences(rx, path.clone());
+        pending.try_recv().unwrap().unwrap();
+        assert!(!path.exists());
+    }
 
     #[test]
     fn file_previews_cannot_select_copy_or_dismiss_background_diffs() {

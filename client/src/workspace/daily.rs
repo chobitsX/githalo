@@ -91,7 +91,9 @@ pub enum DailyAction {
         kind: RemoteOperation,
     },
     /// List what a branch is missing, even if it cannot be updated from here.
-    ReadIncoming {
+    RetrySyncCommits,
+    ReadSyncCommits {
+        kind: RemoteOperation,
         summary: Arc<branch_ops::sync::BranchSummary>,
         index: usize,
     },
@@ -646,7 +648,9 @@ impl Workspace {
         }
         self.daily.incoming_request = Some(range.clone());
         let review = self.daily.review_request;
+        self.daily.incoming_error = None;
         let owner = self.daily.incoming_read.start_token();
+        let events = self.runtime.events_sender();
         self.runtime.detail.run(move || {
             if owner.strong_count() == 0 {
                 return Event::Noop;
@@ -654,7 +658,18 @@ impl Workspace {
             let result = crate::git::auto_fetch::with_timeout(
                 owner.clone(),
                 std::time::Duration::from_secs(10),
-                || branch_ops::read_incoming(&target, &range),
+                || {
+                    branch_ops::read_progressive(&target, &range, |page| {
+                        if owner.strong_count() > 0 {
+                            let partial = DailyEvent::Incoming(
+                                review,
+                                range.clone(),
+                                Ok(Arc::new(page.clone())),
+                            );
+                            let _ = events.try_send(super::Update(event(partial)));
+                        }
+                    })
+                },
             );
             if owner.strong_count() == 0 {
                 return Event::Noop;
@@ -1061,12 +1076,25 @@ impl Workspace {
                 });
                 self.daily.direct_summary = Some(summary);
             }
-            DailyAction::ReadIncoming { summary, index } => {
+            DailyAction::RetrySyncCommits => {
+                if let Some((range, _)) = self.daily.incoming_error.take()
+                    && self.daily.incoming_request.as_ref() == Some(&range)
+                    && let Some(target) = self.current_target()
+                {
+                    self.daily.incoming_request = None;
+                    self.load_incoming(target, range);
+                }
+            }
+            DailyAction::ReadSyncCommits {
+                summary,
+                index,
+                kind,
+            } => {
                 if self.can_review_summary(&summary)
                     && let Some(range) = summary
                         .branches
                         .get(index)
-                        .and_then(|branch| branch.incoming_range())
+                        .and_then(|branch| branch.review_range(kind))
                 {
                     self.load_incoming(summary.target.clone(), range);
                 }
@@ -1454,7 +1482,10 @@ impl Workspace {
                     Err(error) => self.daily_error(error),
                 }
             }
-            DailyEvent::Incoming(tag, range, result) if tag == self.daily.review_request => {
+            DailyEvent::Incoming(tag, range, result)
+                if tag == self.daily.review_request
+                    && self.daily.incoming_request.as_ref() == Some(&range) =>
+            {
                 match result {
                     Ok(commits) => self.daily.incoming.put(range, commits),
                     Err(error) => {

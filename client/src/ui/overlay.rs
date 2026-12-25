@@ -147,10 +147,38 @@ pub(super) enum PendingDirtyAction {
 
 const FIRST_PARENT_HINT: (&str, usize) = ("history-first-parent", 0);
 
+/// Only the display popover has a parent page to return to. An author
+/// menu opens avatar preferences directly, at the position of that menu.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum HistoryPanel {
+    Columns,
+    AvatarsFromColumns,
+    AvatarsFromAuthor,
+    MoreFromAuthor,
+    MoreFromColumns,
+}
+
+impl HistoryPanel {
+    pub(super) fn parent(self) -> Option<Self> {
+        match self {
+            Self::MoreFromAuthor => Some(Self::AvatarsFromAuthor),
+            Self::MoreFromColumns => Some(Self::AvatarsFromColumns),
+            Self::AvatarsFromColumns => Some(Self::Columns),
+            Self::Columns | Self::AvatarsFromAuthor => None,
+        }
+    }
+}
+
 pub(super) enum Overlay {
+    AvatarPicker {
+        anchor: Point<Pixels>,
+        author: githalo::avatars::Author,
+        directory: std::sync::Arc<githalo::avatars::hosting::Directory>,
+        selected: Option<usize>,
+    },
     HistoryDisplay {
         anchor: Point<Pixels>,
-        avatar_settings: bool,
+        page: HistoryPanel,
     },
     CommitRefs(super::history::RefPopup),
     Menu {
@@ -1563,14 +1591,22 @@ impl DesktopView {
                 }),
             );
         let overlay = match self.overlay.as_ref()? {
-            Overlay::HistoryDisplay {
+            Overlay::AvatarPicker {
                 anchor,
-                avatar_settings,
+                author,
+                directory,
+                selected,
             } => div()
                 .absolute()
                 .inset_0()
                 .child(backdrop)
-                .child(self.history_display_panel(*anchor, *avatar_settings, window, cx))
+                .child(self.avatar_picker(*anchor, author, directory, *selected, window, cx))
+                .into_any_element(),
+            Overlay::HistoryDisplay { anchor, page } => div()
+                .absolute()
+                .inset_0()
+                .child(backdrop)
+                .child(self.history_display_panel(*anchor, *page, window, cx))
                 .into_any_element(),
             Overlay::CommitRefs(popup) => div()
                 .absolute()
