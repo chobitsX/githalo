@@ -1,9 +1,10 @@
 //! History presentation is separate from history loading and selection.
+use super::hosted::Access;
 use super::*;
 use crate::ui::{
     Dismiss,
     daily::check_indicator,
-    overlay::{Overlay, menu_item, popup_shadow},
+    overlay::{HistoryPanel, Overlay, menu_item, popup_shadow},
 };
 use githalo::i18n::HistoryDisplay;
 use gpui::{Anchor, Entity, Toggled, anchored};
@@ -79,7 +80,6 @@ enum Setting {
     Author,
     Time,
     Avatars,
-    OnlineAvatars,
     CompactRefs,
     Merges,
 }
@@ -91,7 +91,6 @@ impl Setting {
             Self::Author => tr!(COMMON_AUTHOR),
             Self::Time => tr!(LOG_WHEN),
             Self::Avatars => tr!(LOG_DISPLAY_AVATARS),
-            Self::OnlineAvatars => tr!(LOG_AVATAR_ONLINE),
             Self::CompactRefs => tr!(LOG_DISPLAY_COMPACT_REFS),
             Self::Merges => tr!(LOG_DISPLAY_MERGES),
         }
@@ -103,7 +102,6 @@ impl Setting {
             Self::Author => &mut options.author,
             Self::Time => &mut options.time,
             Self::Avatars => &mut options.avatars,
-            Self::OnlineAvatars => &mut options.online_avatars,
             Self::CompactRefs => &mut options.compact_refs,
             Self::Merges => &mut options.mark_merges,
         }
@@ -119,9 +117,50 @@ impl Setting {
     }
 }
 
+fn avatar_rule() -> Div {
+    div()
+        .mx(px(6.))
+        .my(px(3.))
+        .border_t_1()
+        .border_color(rgb(theme().border))
+}
+fn avatar_row(id: &'static str, label: &'static str) -> Stateful<Div> {
+    let t = theme();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .tab_index(0)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .h(rems(1.88))
+        .px(px(9.))
+        .rounded(px(5.))
+        .text_size(rems(0.76))
+        .text_color(rgb(t.muted))
+        .hover(|r| r.bg(rgb(t.hover)).text_color(rgb(t.text)))
+        .focus_visible(|r| r.bg(rgb(t.active)))
+        .child(elide(label).flex_1())
+}
+pub(super) fn service_label(service: githalo::avatars::hosting::Service) -> &'static str {
+    match service {
+        githalo::avatars::hosting::Service::GitHub => tr!(LOG_AVATAR_GITHUB),
+        githalo::avatars::hosting::Service::GitLab => tr!(LOG_AVATAR_GITLAB),
+    }
+}
 impl DesktopView {
     pub(super) fn history_display_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = matches!(self.overlay, Some(Overlay::HistoryDisplay { .. }));
+        let open = matches!(
+            self.overlay,
+            Some(Overlay::HistoryDisplay {
+                page: HistoryPanel::Columns
+                    | HistoryPanel::AvatarsFromColumns
+                    | HistoryPanel::MoreFromColumns,
+                ..
+            })
+        );
         let t = theme();
         div()
             .id("history-display")
@@ -159,35 +198,44 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_history_panel(anchor, HistoryPanel::Columns, window, cx);
+    }
+
+    pub(super) fn open_history_panel(
+        &mut self,
+        anchor: Point<Pixels>,
+        page: HistoryPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.set_hovered_hint(None, cx);
         self.remember_focus(window, cx);
-        self.overlay = Some(Overlay::HistoryDisplay {
-            anchor,
-            avatar_settings: false,
-        });
+        self.overlay = Some(Overlay::HistoryDisplay { anchor, page });
         self.overlay_focus.focus(window, cx);
         cx.notify();
     }
 
-    fn show_avatar_settings(&mut self, show: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(Overlay::HistoryDisplay {
-            avatar_settings, ..
-        }) = &mut self.overlay
-        {
-            *avatar_settings = show;
-            self.overlay_focus.focus(window, cx);
-            cx.notify();
+    fn leave_avatar_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Overlay::HistoryDisplay { page, .. }) = &mut self.overlay {
+            if let Some(parent) = page.parent() {
+                *page = parent;
+                self.overlay_focus.focus(window, cx);
+                cx.notify();
+            } else {
+                self.close_overlay(window, cx);
+            }
         }
     }
 
     pub(in crate::ui) fn history_display_panel(
         &self,
         anchor: Point<Pixels>,
-        avatar_settings: bool,
+        page: HistoryPanel,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme();
+        let avatar_settings = page != HistoryPanel::Columns;
         let panel = div()
             .id(if avatar_settings {
                 "avatar-settings-panel"
@@ -216,9 +264,10 @@ impl DesktopView {
         let panel = if avatar_settings {
             panel
                 .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
-                    view.show_avatar_settings(false, window, cx);
+                    cx.stop_propagation();
+                    view.leave_avatar_settings(window, cx);
                 }))
-                .child(self.avatar_settings_page(cx))
+                .child(self.avatar_settings_page(page, cx))
         } else {
             panel.child(self.history_display_page(cx))
         };
@@ -251,10 +300,13 @@ impl DesktopView {
                     cx.notify();
                 }
             }));
+        let source = self.avatar_source_label();
+        let hint = tr_format!(LogAvatarSettingsHint, source);
         let settings = div()
             .id("history-avatar-settings")
             .role(Role::Button)
-            .aria_label(tr!(LOG_AVATAR_SETTINGS))
+            .aria_label(hint.clone())
+            .tooltip(tooltip(hint))
             .tab_index(0)
             .cursor_pointer()
             .flex()
@@ -265,15 +317,20 @@ impl DesktopView {
             .px(px(6.))
             .rounded(px(5.))
             .text_size(rems(0.72))
-            .text_color(rgb(t.muted))
-            .hover(|s| s.bg(rgb(t.hover)).text_color(rgb(t.brand_text)))
+            .text_color(rgb(t.brand_text))
+            .bg(rgb(t.brand_bg))
+            .hover(|s| s.bg(rgb(t.active)))
             .focus_visible(|s| s.bg(rgb(t.active)))
-            .child(tr!(LOG_AVATAR_SETTINGS_LINK))
+            .child(source)
             .child(icon_sized(Icon::ChevronRight, t.subtle, 12.))
             .on_click(cx.listener(|view, e: &gpui::ClickEvent, window, cx| {
                 cx.stop_propagation();
-                if e.click_count() <= 1 {
-                    view.show_avatar_settings(true, window, cx);
+                if e.click_count() <= 1
+                    && let Some(Overlay::HistoryDisplay { page, .. }) = &mut view.overlay
+                {
+                    *page = HistoryPanel::AvatarsFromColumns;
+                    view.overlay_focus.focus(window, cx);
+                    cx.notify();
                 }
             }));
         let heading = |label| {
@@ -340,168 +397,291 @@ impl DesktopView {
             )
     }
 
-    fn avatar_settings_page(&self, cx: &mut Context<Self>) -> Div {
+    fn avatar_source_label(&self) -> &'static str {
+        if self.avatar_access().enabled() && !self.portraits.hosted.changed {
+            tr!(LOG_AVATAR_ONLINE_SHORT)
+        } else {
+            tr!(LOG_AVATAR_LOCAL_ONLY)
+        }
+    }
+
+    fn avatar_settings_page(&self, page: HistoryPanel, cx: &mut Context<Self>) -> Div {
         let t = theme();
+        let more = matches!(
+            page,
+            HistoryPanel::MoreFromAuthor | HistoryPanel::MoreFromColumns
+        );
+        let back = page.parent().is_some();
+        let label = if more {
+            tr!(LOG_AVATAR_MORE)
+        } else {
+            tr!(LOG_AVATAR_SETTINGS)
+        };
+        let action = if back {
+            icon_button(
+                "avatar-settings-back",
+                Icon::ChevronLeft,
+                if more {
+                    tr!(LOG_AVATAR_SETTINGS)
+                } else {
+                    tr!(LOG_AVATAR_BACK)
+                },
+            )
+        } else {
+            icon_button("avatar-settings-close", Icon::Close, tr!(COMMON_CLOSE))
+        }
+        .on_click(cx.listener(|view, _, window, cx| {
+            cx.stop_propagation();
+            view.leave_avatar_settings(window, cx);
+        }));
+        let title = div()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_size(rems(0.8))
+            .child(label);
+        let header = div().flex().items_center().gap(px(4.)).h(rems(1.9));
+        let header = if back {
+            header.child(action).child(title)
+        } else {
+            header
+                .pl(px(9.))
+                .child(title)
+                .child(div().flex_1())
+                .child(action)
+        };
+        let panel = div().child(header).child(avatar_rule());
+        if more {
+            return panel.child(self.avatar_more(cx));
+        }
+        let id = self.workspace.selected;
+        let checked = self.avatar_access().enabled() && !self.portraits.hosted.changed;
+        let can_toggle = id.is_some() && !self.portraits.clearing;
+        let help = if self.portraits.hosted.changed {
+            tr!(LOG_AVATAR_PROJECT_CHANGED)
+        } else {
+            tr!(LOG_AVATAR_SCOPE)
+        };
+        let toggle = div()
+            .id("online-avatars")
+            .role(Role::Switch)
+            .aria_toggled(if checked {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+            .aria_label(tr!(LOG_AVATAR_ONLINE))
+            .aria_description(help)
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(9.))
+            .py(px(7.))
+            .rounded(px(5.))
+            .when(!can_toggle, |r| r.opacity(0.6))
+            .when(can_toggle, |r| {
+                r.tab_index(0)
+                    .cursor_pointer()
+                    .hover(|r| r.bg(rgb(t.hover)))
+                    .focus_visible(|r| r.bg(rgb(t.active)))
+                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let Some(id) = id.filter(|id| Some(*id) == v.workspace.selected) else {
+                            return;
+                        };
+                        if e.click_count() > 1 || v.portraits.clearing {
+                            return;
+                        }
+                        v.avatar_projects.remove(&id.get());
+                        if checked {
+                            v.automatic_avatar_repos.remove(&id.get());
+                            v.local_avatar_repos.insert(id.get());
+                        } else {
+                            v.local_avatar_repos.remove(&id.get());
+                            v.automatic_avatar_repos.insert(id.get());
+                        }
+                        v.update_avatar_access(cx);
+                    }))
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(3.))
+                    .child(
+                        div()
+                            .text_size(rems(0.81))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(tr!(LOG_AVATAR_ONLINE)),
+                    )
+                    .child(
+                        div()
+                            .text_size(rems(0.69))
+                            .line_height(rems(1.02))
+                            .text_color(rgb(if self.portraits.hosted.changed {
+                                t.warning
+                            } else {
+                                t.muted
+                            }))
+                            .child(help),
+                    ),
+            )
+            .child(toggle_switch(checked));
+        panel.child(toggle).child(avatar_rule()).child(
+            avatar_row("avatar-more", tr!(LOG_AVATAR_MORE))
+                .child(
+                    elide(tr!(LOG_AVATAR_PRIVACY))
+                        .text_size(rems(0.68))
+                        .text_color(rgb(t.subtle)),
+                )
+                .child(icon_sized(Icon::ChevronRight, t.subtle, 13.))
+                .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
+                    cx.stop_propagation();
+                    if e.click_count() <= 1
+                        && let Some(Overlay::HistoryDisplay { page, .. }) = &mut v.overlay
+                    {
+                        *page = match page {
+                            HistoryPanel::AvatarsFromAuthor => HistoryPanel::MoreFromAuthor,
+                            HistoryPanel::AvatarsFromColumns => HistoryPanel::MoreFromColumns,
+                            _ => return,
+                        };
+                        v.overlay_focus.focus(w, cx);
+                        cx.notify();
+                    }
+                })),
+        )
+    }
+
+    fn avatar_more(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let access = self.avatar_access();
+        let id = self.workspace.selected;
+        let default = self.default_avatar_access();
+        let custom = id.is_some_and(|id| {
+            self.local_avatar_repos.contains(&id.get())
+                || self.automatic_avatar_repos.contains(&id.get())
+                || self.avatar_projects.contains_key(&id.get())
+        });
+        let enabled = access.enabled();
         let clearing = self.portraits.clearing;
         let clear_label = if clearing {
             tr!(LOG_AVATAR_CLEARING)
-        } else if self.history_display.online_avatars {
+        } else if default.enabled()
+            || !self.avatar_projects.is_empty()
+            || !self.automatic_avatar_repos.is_empty()
+        {
             tr!(LOG_AVATAR_CLEAR)
         } else {
             tr!(LOG_AVATAR_CLEAR_CACHE)
         };
-        let provider = |name: &'static str, detail: &'static str| {
+        let description = |s: &'static str| {
             div()
-                .flex()
-                .gap(px(6.))
-                .text_size(rems(0.72))
-                .line_height(rems(1.08))
-                .child(
-                    div()
-                        .w(rems(3.55))
-                        .flex_shrink_0()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(rgb(t.muted))
-                        .child(detail),
-                )
+                .px(px(9.))
+                .py(px(5.))
+                .text_size(rems(0.7))
+                .line_height(rems(1.06))
+                .text_color(rgb(t.muted))
+                .child(s)
         };
         div()
-            .child(
-                div()
-                    .id("avatar-settings-back")
-                    .role(Role::Button)
-                    .aria_label(tr!(LOG_AVATAR_BACK))
-                    .tab_index(0)
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .px(px(7.))
-                    .h(rems(1.95))
-                    .rounded(px(5.))
-                    .hover(|s| s.bg(rgb(t.hover)))
-                    .focus_visible(|s| s.bg(rgb(t.active)))
-                    .child(icon(Icon::ChevronLeft, t.muted))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(rems(0.8))
-                            .child(tr!(LOG_AVATAR_SETTINGS)),
-                    )
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        cx.stop_propagation();
-                        view.show_avatar_settings(false, window, cx);
-                    })),
-            )
-            .child(div().my(px(4.)).border_t_1().border_color(rgb(t.border)))
-            .child(self.history_option(Setting::OnlineAvatars, None, cx))
-            .child(
-                div()
-                    .pl(px(32.))
-                    .pr(px(9.))
-                    .pb(px(5.))
-                    .text_size(rems(0.69))
-                    .line_height(rems(1.03))
-                    .text_color(rgb(t.muted))
-                    .child(tr!(LOG_AVATAR_SCOPE)),
-            )
-            .when_some(self.workspace.selected, |panel, id| {
-                let local = self.local_avatar_repos.contains(&id.get());
-                panel.child(
-                    div()
-                        .id("local-avatar-repo")
-                        .role(Role::CheckBox)
-                        .aria_label(tr!(LOG_AVATAR_LOCAL_REPO))
-                        .aria_toggled(if local { Toggled::True } else { Toggled::False })
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(9.))
-                        .px(px(9.))
-                        .py(px(6.))
-                        .rounded(px(4.))
-                        .hover(|s| s.bg(rgb(t.hover)))
-                        .focus_visible(|s| s.bg(rgb(t.active)))
-                        .child(check_indicator(local))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(rems(0.79))
-                                .child(tr!(LOG_AVATAR_LOCAL_REPO)),
+            .when(
+                enabled != default.enabled() && !self.portraits.hosted.changed && !clearing,
+                |b| {
+                    b.child(
+                        avatar_row(
+                            "avatar-default",
+                            if enabled {
+                                tr!(LOG_AVATAR_DEFAULT_ON)
+                            } else {
+                                tr!(LOG_AVATAR_DEFAULT_OFF)
+                            },
                         )
-                        .on_click(cx.listener(move |view, e: &gpui::ClickEvent, _, cx| {
+                        .tooltip(tooltip(tr!(LOG_AVATAR_DEFAULT_HINT).into()))
+                        .on_click(cx.listener(
+                            move |v, e: &gpui::ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                if e.click_count() > 1
+                                    || v.workspace.selected != id
+                                    || v.portraits.clearing
+                                {
+                                    return;
+                                }
+                                v.history_display.online_avatars = enabled;
+                                v.automatic_avatar_default = enabled;
+                                v.save_preferences();
+                                cx.notify();
+                            },
+                        )),
+                    )
+                },
+            )
+            .when(custom && !clearing, |b| {
+                b.child(
+                    avatar_row("avatar-follow", tr!(LOG_AVATAR_RESET))
+                        .child(
+                            elide(if default.enabled() {
+                                tr!(LOG_AVATAR_ONLINE_SHORT)
+                            } else {
+                                tr!(LOG_AVATAR_LOCAL_ONLY)
+                            })
+                            .text_size(rems(0.69))
+                            .text_color(rgb(t.muted)),
+                        )
+                        .on_click(cx.listener(move |v, e: &gpui::ClickEvent, _, cx| {
                             cx.stop_propagation();
-                            if e.click_count() > 1 || view.workspace.selected != Some(id) {
+                            if e.click_count() > 1 || v.portraits.clearing {
                                 return;
                             }
-                            if !view.local_avatar_repos.remove(&id.get()) {
-                                view.local_avatar_repos.insert(id.get());
+                            let Some(id) = id.filter(|id| Some(*id) == v.workspace.selected) else {
+                                return;
+                            };
+                            v.avatar_projects.remove(&id.get());
+                            v.local_avatar_repos.remove(&id.get());
+                            v.automatic_avatar_repos.remove(&id.get());
+                            v.update_avatar_access(cx);
+                        })),
+                )
+            })
+            .when(self.portraits.hosted.failed, |b| {
+                b.child(
+                    avatar_row("retry-avatars", tr!(LOG_AVATAR_PROJECT_FAILED))
+                        .child(elide(tr!(COMMON_RETRY)).text_color(rgb(t.brand_text)))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            if v.workspace.selected == id && v.portraits.hosted.failed {
+                                v.portraits.hosted.retry();
+                                v.update_avatar_access(cx);
                             }
-                            view.portraits.invalidate(cx);
-                            view.save_preferences();
-                            cx.notify();
                         })),
                 )
             })
             .child(
                 div()
-                    .mx(px(9.))
-                    .mt(px(7.))
-                    .p(px(9.))
-                    .rounded(px(6.))
-                    .bg(rgb(t.card))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(rems(0.69))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(t.subtle))
-                            .child(tr!(LOG_AVATAR_PRIVACY)),
-                    )
-                    .child(provider(
-                        tr!(LOG_AVATAR_GITHUB),
-                        tr!(LOG_AVATAR_GITHUB_DATA),
-                    ))
-                    .child(provider(
-                        tr!(LOG_AVATAR_GRAVATAR),
-                        tr!(LOG_AVATAR_GRAVATAR_DATA),
-                    )),
-            )
-            .child(
-                div()
                     .px(px(9.))
-                    .pt(px(12.))
-                    .pb(px(5.))
-                    .child(
-                        command_button("avatar-clear", clear_label, false, !clearing)
-                            .text_size(rems(0.73))
-                            .w_full()
-                            .when(!clearing, |b| {
-                                b.on_click(cx.listener(|view, e: &gpui::ClickEvent, _, cx| {
-                                    if e.click_count() <= 1 {
-                                        view.disable_and_clear_avatars(cx)
-                                    }
-                                }))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .pt(px(5.))
-                            .text_size(rems(0.69))
-                            .line_height(rems(1.02))
-                            .text_color(rgb(t.subtle))
-                            .child(tr!(LOG_AVATAR_KEEP_LOCAL)),
-                    ),
+                    .pt(px(6.))
+                    .text_size(rems(0.7))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(t.subtle))
+                    .child(tr!(LOG_AVATAR_PRIVACY)),
+            )
+            .child(description(tr!(LOG_AVATAR_PRIVACY_NOTE)))
+            .when(matches!(access, Access::Project | Access::Email), |b| {
+                b.child(description(tr!(LOG_AVATAR_LEGACY)))
+            })
+            .child(
+                div().px(px(8.)).py(px(6.)).child(
+                    command_button("avatar-clear", clear_label, false, !clearing)
+                        .text_size(rems(0.72))
+                        .w_full()
+                        .tooltip(tooltip(tr!(LOG_AVATAR_KEEP_LOCAL).into()))
+                        .when(!clearing, |b| {
+                            b.on_click(cx.listener(|v, e: &gpui::ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                if e.click_count() <= 1 {
+                                    v.disable_and_clear_avatars(cx);
+                                }
+                            }))
+                        }),
+                ),
             )
     }
 
@@ -531,7 +711,6 @@ impl DesktopView {
                 _ => None,
             })
         };
-        let enabled = !matches!(setting, Setting::OnlineAvatars) || !self.portraits.clearing;
         div()
             .id(("history-option", setting as usize))
             .role(Role::CheckBox)
@@ -542,16 +721,8 @@ impl DesktopView {
                 Toggled::False
             })
             .when(hidden, |r| r.aria_description(tr!(LOG_DISPLAY_AUTO_HIDDEN)))
-            .when(matches!(setting, Setting::OnlineAvatars), |r| {
-                r.aria_description(tr_format!(
-                    LogAvatarOnlineDescription,
-                    scope = tr!(LOG_AVATAR_SCOPE),
-                    github = tr!(LOG_AVATAR_GITHUB_DATA),
-                    gravatar = tr!(LOG_AVATAR_GRAVATAR_DATA)
-                ))
-            })
-            .when(enabled, |row| row.tab_index(0).cursor_pointer())
-            .when(!enabled, |row| row.opacity(0.55))
+            .tab_index(0)
+            .cursor_pointer()
             .flex()
             .items_center()
             .gap(px(9.))
@@ -578,14 +749,8 @@ impl DesktopView {
                 if e.click_count() > 1 {
                     return;
                 }
-                if matches!(setting, Setting::OnlineAvatars) && view.portraits.clearing {
-                    return;
-                }
                 let value = setting.field(&mut view.history_display);
                 *value = !*value;
-                if matches!(setting, Setting::OnlineAvatars) {
-                    view.portraits.invalidate(cx);
-                }
                 view.save_preferences();
                 cx.notify();
             }))
@@ -818,6 +983,24 @@ impl DesktopView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_nested_avatar_preferences_return_to_columns() {
+        assert_eq!(
+            HistoryPanel::AvatarsFromColumns.parent(),
+            Some(HistoryPanel::Columns)
+        );
+        assert_eq!(
+            HistoryPanel::MoreFromColumns.parent(),
+            Some(HistoryPanel::AvatarsFromColumns)
+        );
+        assert_eq!(
+            HistoryPanel::MoreFromAuthor.parent(),
+            Some(HistoryPanel::AvatarsFromAuthor)
+        );
+        assert_eq!(HistoryPanel::Columns.parent(), None);
+        assert_eq!(HistoryPanel::AvatarsFromAuthor.parent(), None);
+    }
 
     #[test]
     fn resetting_visible_columns_does_not_change_online_avatar_consent() {
