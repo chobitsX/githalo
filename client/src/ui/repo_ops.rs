@@ -1621,6 +1621,7 @@ impl DesktopView {
                 let modes = [
                     MergeMode::Default,
                     MergeMode::NoFastForward,
+                    MergeMode::NoCommit,
                     MergeMode::FastForwardOnly,
                     MergeMode::Squash,
                 ];

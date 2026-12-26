@@ -1725,6 +1725,7 @@ merge-source-branch-moved-preview-merge-again = The source branch moved. Preview
 merge-squash-into-index-squash = Squash into the index (--squash)
 merge-standard-merge-allow-fast-forward = Standard merge (allow fast-forward)
 merge-state-changed-refresh-try-again = The merge state changed. Refresh and try again
+merge-without-committing-no-commit = Merge without committing (--no-ff --no-commit)
 
 ## Operation
 operation-aborted-merge-restored = Aborted merge and restored { $commit }
@@ -1761,6 +1762,7 @@ operation-merge-preview-expired-select-branch-again = The merge preview expired.
 operation-merge-state-changed-refresh-try-again = The merge state changed. Refresh and try again
 operation-merged-commit = Merged { $source } in commit { $commit }
 operation-merged-into = Merged { $base } into { $branch } ({ $commit })
+operation-merged-without-committing-review-complete-or-abort = Merged { $source } without committing. Review the changes in the Commit panel, then complete or abort the merge
 operation-performed-reset = Performed a { $value } reset to { $commit }
 operation-pruned-stale-worktree-records = Pruned stale worktree records
 operation-pushed-tag = Pushed tag { $name } to { $remote }
@@ -2101,7 +2103,7 @@ repository-aborting-clears-merge-head-attempts-restore-index = Aborting clears M
 repository-aborting-clears-revert-head-restores-index-working = Aborting clears REVERT_HEAD and restores the index and working tree to their state before the revert.
 repository-accept-theirs = Accept Theirs
 repository-accept-yours = Accept Yours
-repository-all-conflicts-are-resolved-staged-ready-complete = All conflicts are resolved and staged; ready to complete the merge commit
+repository-all-conflicts-are-resolved-staged-ready-complete = No conflicts remain; ready to complete the merge commit
 repository-all-conflicts-are-resolved-staged-ready-complete-repository = All conflicts are resolved and staged; ready to complete the revert commit
 repository-amend-commit = Amend Commit
 repository-amend-replaces-last-commit-included-changes-message = Amend replaces the last commit with the included changes and message (rewriting commit ID). Unselected staged changes remain in the index.

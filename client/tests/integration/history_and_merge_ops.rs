@@ -491,6 +491,106 @@ fn workspace_merge_conflict_and_tag_flow() {
 }
 
 #[test]
+fn merge_without_committing_keeps_parents_until_completed_or_aborted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    commit_file(&root, "base.txt", "base\n", "base");
+    git(&root, &["switch", "-c", "feat"]);
+    let feat_tip = commit_file(&root, "feat.txt", "feat\n", "feat commit");
+    git(&root, &["switch", "main"]);
+    let main_before = git(&root, &["rev-parse", "HEAD"]);
+
+    let merge = || {
+        let preview = merge_ops::preview(&target, OsStr::new("refs/heads/feat")).unwrap();
+        // Fast-forwardable, so a missing `--no-ff` would move the branch.
+        assert_eq!(preview.relation(), MergeRelation::FastForward);
+        assert_eq!(
+            merge_ops::execute(&preview, MergeMode::NoCommit).unwrap(),
+            MergeOutcome::Uncommitted
+        );
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]), main_before);
+        assert_eq!(git(&root, &["status", "--porcelain"]), "A  feat.txt");
+        let status = merge_ops::read_state(&target).unwrap().unwrap();
+        assert_eq!(status.merge_head(), feat_tip);
+        assert!(status.conflicts().is_empty());
+        assert!(!status.is_squash());
+        status
+    };
+
+    merge_ops::abort_merge(&merge()).unwrap();
+    assert_eq!(merge_ops::read_state(&target).unwrap(), None);
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), main_before);
+    assert!(git(&root, &["status", "--porcelain"]).is_empty());
+
+    let status = merge();
+    // Adjustments staged during review belong to the merge commit.
+    fs::write(root.join("feat.txt"), "reviewed\n").unwrap();
+    git(&root, &["add", "feat.txt"]);
+    let oid = merge_ops::commit_merge(&status, None).unwrap();
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%P", &oid]),
+        format!("{main_before} {feat_tip}")
+    );
+    assert_eq!(git(&root, &["show", "HEAD:feat.txt"]), "reviewed");
+    assert_eq!(merge_ops::read_state(&target).unwrap(), None);
+}
+
+#[test]
+fn workspace_merge_without_committing_offers_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root) = init_repo(&dir, "repo");
+    commit_file(&root, "base.txt", "base\n", "base");
+    git(&root, &["switch", "-c", "feat"]);
+    let feat_tip = commit_file(&root, "feat.txt", "feat\n", "feat commit");
+    git(&root, &["switch", "main"]);
+    let main_before = commit_file(&root, "main.txt", "main\n", "main commit");
+
+    let (mut ws, rx) = Workspace::new(dir.path().join("ws.sqlite3"));
+    wait_workspace(&mut ws, &rx, "ready", |w| w.ready);
+    ws.dispatch(Action::AddRepo {
+        path: root.clone(),
+        group: None,
+    });
+    wait_workspace(&mut ws, &rx, "register", |w| {
+        w.selected.is_some() && !w.history_loading && !w.repo_ops.loading
+    });
+    let id = ws.selected.unwrap();
+    let target = ws.repo(id).unwrap().target.clone();
+
+    ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::PrepareMerge {
+        target,
+        source_ref: "refs/heads/feat".into(),
+    })));
+    wait_workspace(&mut ws, &rx, "prepare merge", |w| {
+        !w.repo_ops.preparing && w.repo_ops.preview.is_some()
+    });
+    let preview_id = ws.repo_ops.preview_id;
+    ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::ExecuteMerge {
+        preview_id,
+        mode: MergeMode::NoCommit,
+    })));
+    wait_workspace(&mut ws, &rx, "uncommitted merge", |w| {
+        !w.writing(id) && !w.repo_ops.loading && w.repo_ops.merge_status.is_some()
+    });
+    assert_eq!(ws.daily.error, None);
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), main_before);
+
+    let status = ws.repo_ops.merge_status.clone().unwrap();
+    assert!(status.conflicts().is_empty());
+    ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::CommitMerge {
+        status,
+        message: None,
+    })));
+    wait_workspace(&mut ws, &rx, "commit merge", |w| {
+        !w.writing(id) && !w.repo_ops.loading && w.repo_ops.merge_status.is_none()
+    });
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%P"]),
+        format!("{main_before} {feat_tip}")
+    );
+}
+
+#[test]
 fn squash_merge_conflict_detect_commit_and_abort() {
     let setup = |dir: &tempfile::TempDir, name: &str| {
         let (target, root) = init_repo(dir, name);

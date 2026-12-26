@@ -1645,6 +1645,7 @@ merge-source-branch-moved-preview-merge-again = 待合并分支已指向新的�
 merge-squash-into-index-squash = 压缩合并到暂存区（--squash）
 merge-standard-merge-allow-fast-forward = 标准合并（允许快进）
 merge-state-changed-refresh-try-again = 进行中的合并状态已变化，请刷新后重试
+merge-without-committing-no-commit = 合并但不提交（--no-ff --no-commit）
 
 ## Operation
 operation-aborted-merge-restored = 已中止合并，恢复至 { $commit }
@@ -1681,6 +1682,7 @@ operation-merge-preview-expired-select-branch-again = 合并预览已过期，�
 operation-merge-state-changed-refresh-try-again = 合并状态已变化，请刷新后再试
 operation-merged-commit = 已合并 { $source }，合并提交 { $commit }
 operation-merged-into = 已将 { $base } 合并到 { $branch }（{ $commit }）
+operation-merged-without-committing-review-complete-or-abort = 已合并 { $source }，尚未提交。请在 Commit 面板检查改动，然后完成或中止合并
 operation-performed-reset = 已执行 { $value } Reset 至 { $commit }
 operation-pruned-stale-worktree-records = 已清理失效的关联工作树记录
 operation-pushed-tag = 已推送标签 { $name } 到 { $remote }
@@ -2021,7 +2023,7 @@ repository-aborting-clears-merge-head-attempts-restore-index = 中止将清除 M
 repository-aborting-clears-revert-head-restores-index-working = 中止将清除 REVERT_HEAD，并恢复 Revert 开始前的索引和工作区状态。
 repository-accept-theirs = 采用传入（Theirs）
 repository-accept-yours = 采用本地（Yours）
-repository-all-conflicts-are-resolved-staged-ready-complete = 所有冲突已解决并暂存，可以完成合并提交
+repository-all-conflicts-are-resolved-staged-ready-complete = 没有未解决的冲突，可以完成合并提交
 repository-all-conflicts-are-resolved-staged-ready-complete-repository = 冲突已解决并暂存，可以继续完成反向提交
 repository-amend-commit = 确认 Amend
 repository-amend-replaces-last-commit-included-changes-message = Amend 会用上述纳入变更与新提交说明替换最近一次提交（会改写本地提交 ID），未选中的已暂存内容会保留在暂存区。

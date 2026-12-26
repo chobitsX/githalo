@@ -29,6 +29,7 @@ pub enum MergeMode {
     #[default]
     Default,
     NoFastForward,
+    NoCommit,
     FastForwardOnly,
     Squash,
 }
@@ -38,6 +39,7 @@ impl MergeMode {
         match self {
             Self::Default => tr!(MERGE_STANDARD_MERGE_ALLOW_FAST_FORWARD),
             Self::NoFastForward => tr!(MERGE_ALWAYS_CREATE_MERGE_COMMIT_NO_FF),
+            Self::NoCommit => tr!(MERGE_WITHOUT_COMMITTING_NO_COMMIT),
             Self::FastForwardOnly => tr!(MERGE_FAST_FORWARD_ONLY_FF_ONLY),
             Self::Squash => tr!(MERGE_SQUASH_INTO_INDEX_SQUASH),
         }
@@ -159,6 +161,8 @@ pub enum MergeOutcome {
     Merged {
         new_head_oid: String,
     },
+    /// Applied to the index and worktree with `MERGE_HEAD` kept, awaiting `commit_merge` or `abort_merge`.
+    Uncommitted,
     Squashed,
     Stopped {
         status: Box<MergeStatus>,
@@ -298,6 +302,10 @@ pub fn execute(preview: &MergePreview, mode: MergeMode) -> Result<MergeOutcome, 
         MergeMode::NoFastForward => {
             command.arg("--no-ff");
         }
+        MergeMode::NoCommit => {
+            // `--no-commit` alone still moves the branch when a fast-forward is possible.
+            command.args(["--no-ff", "--no-commit"]);
+        }
         MergeMode::FastForwardOnly => {
             command.arg("--ff-only");
         }
@@ -311,6 +319,9 @@ pub fn execute(preview: &MergePreview, mode: MergeMode) -> Result<MergeOutcome, 
     if output.status.success() {
         if mode == MergeMode::Squash {
             return Ok(MergeOutcome::Squashed);
+        }
+        if mode == MergeMode::NoCommit {
+            return Ok(MergeOutcome::Uncommitted);
         }
         let head = checkout.head()?;
         let new_head_oid = head.oid.ok_or(tr!(COMMON_FAILED_READ_HEAD_AFTER_MERGING))?;

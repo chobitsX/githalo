@@ -897,6 +897,10 @@ impl Workspace {
                             source,
                             commit = short_oid(&new_head_oid)
                         ))),
+                        MergeOutcome::Uncommitted => Ok(Effect::Changed(tr_format!(
+                            OperationMergedWithoutCommittingReviewCompleteOrAbort,
+                            source
+                        ))),
                         MergeOutcome::Squashed => Ok(Effect::Changed(tr_format!(
                             OperationSquashedIntoIndexCommitChangesCommitPanel,
                             source
