@@ -31,10 +31,12 @@
   <img src="https://img.shields.io/badge/Rust-2024%20Edition-orange?logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/UI-GPUI%20(GPU%20Accelerated)-2ea043" alt="GPUI" />
   <img src="https://img.shields.io/badge/License-Apache--2.0-blue" alt="Apache-2.0 License" />
+  <img src="https://img.shields.io/badge/Tests-440%2B%20Passing-brightgreen" alt="440+ Tests Passing" />
+  <br />
   <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%26%20Intel-1f6feb?logo=apple" alt="macOS Apple Silicon & Intel" />
   <img src="https://img.shields.io/badge/Windows-x64%20%26%20WSL2-0078d4?logo=windows" alt="Windows x64 & WSL2" />
   <img src="https://img.shields.io/badge/Ubuntu-amd64-E95420?logo=ubuntu&logoColor=white" alt="Ubuntu amd64" />
-  <img src="https://img.shields.io/badge/Tests-440%2B%20Passing-brightgreen" alt="440+ Tests Passing" />
+  <a href="https://formulae.brew.sh/cask/githalo"><img src="https://img.shields.io/homebrew/cask/v/githalo?label=Homebrew&amp;logo=homebrew&amp;logoColor=FBB040&amp;color=B45309" alt="GitHalo version on Homebrew" /></a>
 </p>
 
 ---
