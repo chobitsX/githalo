@@ -1689,13 +1689,17 @@ impl DesktopView {
                                 || (item == MergeMode::NoFastForward
                                     && mode == MergeMode::NoCommit);
                             let allowed = merge_mode_available(relation, item);
-                            let label = match item {
-                                MergeMode::Default => tr!(MERGE_REVIEW_STANDARD),
-                                MergeMode::FastForwardOnly => tr!(MERGE_REVIEW_FF),
-                                MergeMode::NoFastForward | MergeMode::NoCommit => {
-                                    tr!(MERGE_REVIEW_PRESERVE)
+                            let (label, detail) = match item {
+                                MergeMode::Default => {
+                                    (tr!(MERGE_REVIEW_STANDARD), Some(tr!(MERGE_REVIEW_DEFAULT)))
                                 }
-                                MergeMode::Squash => tr!(MERGE_REVIEW_SQUASH),
+                                MergeMode::FastForwardOnly => {
+                                    (tr!(MERGE_REVIEW_FF), Some("--ff-only"))
+                                }
+                                MergeMode::NoFastForward | MergeMode::NoCommit => {
+                                    (tr!(MERGE_REVIEW_PRESERVE), None)
+                                }
+                                MergeMode::Squash => (tr!(MERGE_REVIEW_SQUASH), Some("--squash")),
                             };
                             let mut row = div()
                                 .id(("merge-mode", i))
@@ -1738,7 +1742,14 @@ impl DesktopView {
                                         .when(!selected, |d| d.border_1()),
                                 )
                                 .child(elide(label).flex_1());
-                            if item == MergeMode::NoFastForward {
+                            if let Some(detail) = detail {
+                                row = row.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(t.muted))
+                                        .child(detail),
+                                );
+                            } else {
                                 row = row.child(
                                     div().flex().items_center().gap(px(3.)).children(
                                         [
@@ -1768,16 +1779,6 @@ impl DesktopView {
                                                 })
                                             },
                                         ),
-                                    ),
-                                );
-                            } else if item != MergeMode::Default {
-                                row = row.child(
-                                    div().text_size(px(11.5)).text_color(rgb(t.muted)).child(
-                                        if item == MergeMode::Squash {
-                                            "--squash"
-                                        } else {
-                                            "--ff-only"
-                                        },
                                     ),
                                 );
                             }
