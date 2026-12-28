@@ -156,6 +156,9 @@ impl SettingsSection {
             ],
             Self::CodeAndDiff => &[
                 tr!(SETTINGS_CODE_FONT_FAMILY),
+                tr!(SETTINGS_FONT),
+                tr!(SETTINGS_FONT_SIZE),
+                tr!(SETTINGS_PRESETS),
                 tr!(COMMON_CODE_FONT_SIZE),
                 tr!(SETTINGS_LINE_HEIGHT),
                 tr!(SETTINGS_TAB_WIDTH),
@@ -243,9 +246,6 @@ impl DesktopView {
         }
         self.settings_section = section;
         self.settings_filter.update(cx, |s, cx| s.clear(w, cx));
-        if section == SettingsSection::CodeAndDiff {
-            self.ensure_monospace_fonts_cached(cx)
-        }
         if section == SettingsSection::General
             && self.git_probe_cache.is_none()
             && !self.git_probing
@@ -532,85 +532,6 @@ impl DesktopView {
                 )
                 .on_click(cx.listener(move |v, _, _, cx| v.set_branch_preference(value, cx)))
             }))
-    }
-
-    pub(super) fn font_picker(&self, cx: &mut Context<Self>) -> Div {
-        let count = self.monospace_fonts_cache.as_ref().map_or(0, Vec::len);
-        let t = theme();
-        div()
-            .flex()
-            .flex_col()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(t.border))
-            .bg(rgb(t.panel))
-            .overflow_hidden()
-            .child(
-                text_button(
-                    "settings-code-font-system",
-                    tr!(COMMON_SYSTEM_DEFAULT),
-                    self.code_font_family.trim().is_empty(),
-                )
-                .h(px(27.))
-                .text_size(px(12.))
-                .on_click(cx.listener(|v, _, _, cx| v.set_code_font_family(String::new(), cx))),
-            )
-            .when(self.fonts_loading, |d| {
-                d.child(
-                    elide(tr!(SETTINGS_FONT_LOADING))
-                        .text_color(rgb(t.muted))
-                        .p(px(6.)),
-                )
-            })
-            .when(count > 0, |d| {
-                d.child(
-                    uniform_list(
-                        "settings-code-font-list",
-                        count,
-                        cx.processor(|v, range: Range<usize>, _, cx| {
-                            let Some(fonts) = v.monospace_fonts_cache.as_deref() else {
-                                return Vec::new();
-                            };
-                            range
-                                .filter_map(|i| {
-                                    let name = fonts.get(i)?;
-                                    let active =
-                                        v.code_font_family.trim().eq_ignore_ascii_case(name);
-                                    let name = SharedString::from(name.clone());
-                                    Some(
-                                        div()
-                                            .id(("settings-code-font-opt", i))
-                                            .role(Role::Button)
-                                            .tab_index(0)
-                                            .aria_selected(active)
-                                            .aria_label(name.clone())
-                                            .h(px(28.))
-                                            .px(px(10.))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(12.))
-                                            .font_family(name.clone())
-                                            .bg(rgb(if active {
-                                                theme().active
-                                            } else {
-                                                theme().panel
-                                            }))
-                                            .hover(|s| s.bg(rgb(theme().hover)))
-                                            .focus_visible(|s| s.bg(rgb(theme().active)))
-                                            .child(elide(name.clone()))
-                                            .on_click(cx.listener(move |view, _, _, cx| {
-                                                view.set_code_font_family(name.to_string(), cx)
-                                            })),
-                                    )
-                                })
-                                .collect()
-                        }),
-                    )
-                    .w_full()
-                    .h(px(count.min(4) as f32 * 28.))
-                    .flex_shrink_0(),
-                )
-            })
     }
 }
 

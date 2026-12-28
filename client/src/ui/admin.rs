@@ -1,4 +1,7 @@
 mod preferences;
+mod typography;
+
+pub(super) use typography::{FontCatalog, TypographyMenu};
 
 use githalo::i18n::msg;
 use githalo::tr;
@@ -3380,12 +3383,8 @@ impl DesktopView {
     pub(super) fn open_settings_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_filter.update(cx, |s, cx| s.clear(window, cx));
         self.shortcut_filter.update(cx, |s, cx| s.clear(window, cx));
-        match self.settings_section {
-            SettingsSection::General => {
-                self.refresh_global_git_probe(cx);
-            }
-            SettingsSection::CodeAndDiff => self.ensure_monospace_fonts_cached(cx),
-            _ => {}
+        if self.settings_section == SettingsSection::General {
+            self.refresh_global_git_probe(cx);
         }
         self.advanced_downloads_open = false;
         self.mirror_probe = None;
@@ -5027,7 +5026,7 @@ impl DesktopView {
         }
     }
 
-    pub(super) fn settings_dialog(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn settings_dialog(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let active_section = self.settings_section;
         let proxy_applying =
             active_section == SettingsSection::NetworkProxy && self.proxy_settings_applying;
@@ -5241,7 +5240,9 @@ impl DesktopView {
 
         let body_content: AnyElement = match active_section {
             SettingsSection::Appearance => self.settings_appearance_pane(cx).into_any_element(),
-            SettingsSection::CodeAndDiff => self.settings_code_diff_pane(cx).into_any_element(),
+            SettingsSection::CodeAndDiff => {
+                self.settings_code_diff_pane(width, cx).into_any_element()
+            }
             SettingsSection::General => self.settings_general_pane(cx).into_any_element(),
             SettingsSection::NetworkProxy => self.settings_proxy_pane(cx).into_any_element(),
             SettingsSection::Updates => self.settings_updates_pane(cx).into_any_element(),
@@ -5554,563 +5555,13 @@ impl DesktopView {
             )
     }
 
-    fn settings_code_diff_pane(&self, cx: &mut Context<Self>) -> Div {
-        let t = theme();
-        let active_font = code_font();
-        let font_px = code_style::font_size_px();
-        let row_h = code_style::row_height_px();
-        let gutter_w = code_style::diff_gutter_num_width_px();
-        let tab_spaces = usize::from(self.code_tab_size);
-        let show_ws = self.diff_show_whitespace;
-        let ws_rgba = gpui::rgba(t.code_whitespace_rgba);
-        let trailing_rgba = gpui::rgba(t.code_trailing_ws_rgba);
-        let line_height_label = match self.code_line_height {
-            CodeLineHeight::Compact => tr!(SETTINGS_COMPACT_1_45),
-            CodeLineHeight::Default => tr!(SETTINGS_STANDARD_1_60),
-            CodeLineHeight::Relaxed => tr!(SETTINGS_RELAXED_1_75),
-        };
-        let font_summary = if self.code_font_family.trim().is_empty() {
-            tr!(SETTINGS_SYSTEM_MONO).to_owned()
-        } else {
-            self.code_font_family.clone()
-        };
-        let typo_modified = self.code_font_size != DEFAULT_CODE_FONT_SIZE
-            || self.code_line_height != CodeLineHeight::Default
-            || !self.code_font_family.trim().is_empty()
-            || self.code_tab_size != DEFAULT_TAB_SIZE;
-
-        let indent_text = if show_ws {
-            format!("→{}", "\u{00A0}".repeat(tab_spaces.saturating_sub(1)))
-        } else {
-            "\u{00A0}".repeat(tab_spaces)
-        };
-        let sp = if show_ws { "·" } else { "\u{00A0}" };
-
-        let preview_row = |line_no: &'static str,
-                           marker: &'static str,
-                           bg: u32,
-                           gutter_bg: u32,
-                           marker_fg: u32,
-                           content: Div| {
-            div()
-                .w_full()
-                .h(px(row_h))
-                .bg(rgb(bg))
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .w(px(gutter_w))
-                        .h_full()
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .bg(rgb(gutter_bg))
-                        .border_r_1()
-                        .border_color(rgb(t.border))
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .font_family(active_font.clone())
-                        .text_size(px((font_px - 1.5).max(9.0)))
-                        .text_color(rgb(t.subtle))
-                        .child(line_no),
-                )
-                .child(
-                    div()
-                        .w(px(18.))
-                        .h_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(active_font.clone())
-                        .text_size(px(font_px))
-                        .text_color(rgb(marker_fg))
-                        .child(marker),
-                )
-                .child(
-                    content
-                        .flex_1()
-                        .min_w_0()
-                        .pr(px(10.))
-                        .font_family(active_font.clone())
-                        .text_size(px(font_px))
-                        .whitespace_nowrap(),
-                )
-        };
-
-        let ws_span = |text: String| div().text_color(ws_rgba).whitespace_nowrap().child(text);
-        let code_span = |text: &'static str, fg: u32| div().text_color(rgb(fg)).child(text);
-        let emph_span = |text: &'static str, fg: u32, emph_bg: u32| {
-            div()
-                .rounded(px(2.))
-                .bg(rgb(emph_bg))
-                .text_color(rgb(fg))
-                .child(text)
-        };
-
-        let preview_box = div()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(rgb(t.border))
-            .bg(rgb(t.panel))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .child(preview_row(
-                "11",
-                " ",
-                t.panel,
-                t.diff_gutter_bg,
-                t.subtle,
-                div()
-                    .flex()
-                    .items_center()
-                    .child(code_span("pub", t.link))
-                    .child(ws_span(sp.to_owned()))
-                    .child(code_span("fn", t.link))
-                    .child(ws_span(sp.to_owned()))
-                    .child(code_span("render_diff(tab:", t.text))
-                    .child(ws_span(sp.to_owned()))
-                    .child(code_span("u8)", t.text))
-                    .child(ws_span(sp.to_owned()))
-                    .child(code_span("{", t.muted)),
-            ))
-            .child(preview_row(
-                "12",
-                "−",
-                t.diff_removed_bg,
-                t.diff_removed_gutter_bg,
-                t.diff_removed_fg,
-                div()
-                    .flex()
-                    .items_center()
-                    .child(ws_span(indent_text.clone()))
-                    .child(code_span("let", t.diff_removed_fg))
-                    .child(ws_span(sp.to_owned()))
-                    .child(code_span("gap", t.diff_removed_fg))
-                    .child(ws_span(sp.to_owned()))
-                    .child(code_span("=", t.diff_removed_fg))
-                    .child(ws_span(sp.to_owned()))
-                    .child(emph_span(
-                        "old_gap",
-                        t.diff_removed_fg,
-                        t.diff_removed_word_bg,
-                    ))
-                    .child(code_span("(tab);", t.diff_removed_fg)),
-            ))
-            .child(preview_row(
-                "12",
-                "+",
-                t.diff_added_bg,
-                t.diff_added_gutter_bg,
-                t.diff_added_fg,
-                div()
-                    .flex()
-                    .items_center()
-                    .child(ws_span(indent_text))
-                    .child(code_span("let", t.diff_added_fg))
-                    .child(ws_span(sp.to_owned()))
-                    .child(code_span("gap", t.diff_added_fg))
-                    .child(ws_span(sp.to_owned()))
-                    .child(code_span("=", t.diff_added_fg))
-                    .child(ws_span(sp.to_owned()))
-                    .child(emph_span(
-                        "line_height",
-                        t.diff_added_fg,
-                        t.diff_added_word_bg,
-                    ))
-                    .child(code_span("(tab);", t.diff_added_fg))
-                    .child(
-                        div()
-                            .when(show_ws, |s| s.bg(trailing_rgba).rounded(px(2.)))
-                            .text_color(ws_rgba)
-                            .whitespace_nowrap()
-                            .child(if show_ws { "··" } else { "\u{00A0}\u{00A0}" }),
-                    ),
-            ))
-            .child(preview_row(
-                "13",
-                " ",
-                t.panel,
-                t.diff_gutter_bg,
-                t.subtle,
-                div().flex().items_center().child(code_span("}", t.muted)),
-            ));
-
-        let size_presets = [12u16, 14, 16, 18];
-        let line_heights = [
-            (CodeLineHeight::Compact, tr!(SETTINGS_COMPACT_1_45)),
-            (CodeLineHeight::Default, tr!(SETTINGS_STANDARD_1_60)),
-            (CodeLineHeight::Relaxed, tr!(SETTINGS_RELAXED_1_75)),
-        ];
-        let tab_sizes = [2u8, 4, 8];
-
-        let font_shortcut_badge = if cfg!(target_os = "macos") {
-            "⌥⌘= / - / 0"
-        } else {
-            "Ctrl+Alt+= / - / 0"
-        };
-
+    fn settings_code_diff_pane(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_col()
-            .gap(px(18.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(settings_section_label(tr!(SETTINGS_LIVE_PREVIEW)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        elide(format!(
-                                            "{}px · {line_height_label} · Tab {tab_spaces} · {font_summary}",
-                                            self.code_font_size
-                                        ))
-                                        .text_size(px(11.))
-                                        .text_color(rgb(t.subtle)),
-                                    )
-                                    .child(
-                                        command_button(
-                                            "settings-code-reset",
-                                            tr!(SETTINGS_RESET),
-                                            false,
-                                            typo_modified,
-                                        )
-                                        .h(px(21.))
-                                        .text_size(px(11.))
-                                        .when(typo_modified, |btn| {
-                                            btn.on_click(cx.listener(|view, _, _, cx| {
-                                                view.reset_code_typography(cx);
-                                            }))
-                                        }),
-                                    ),
-                            ),
-                    )
-                    .child(preview_box),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(settings_section_label(tr!(SETTINGS_CODE_TYPOGRAPHY)))
-                    .child(
-                        settings_card()
-                            .child(
-                                div()
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(12.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.))
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(6.))
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(12.5))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(rgb(t.text))
-                                                                    .child(tr!(COMMON_CODE_FONT_SIZE)),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .px(px(5.))
-                                                                    .py(px(1.))
-                                                                    .rounded(px(4.))
-                                                                    .bg(rgb(t.panel))
-                                                                    .border_1()
-                                                                    .border_color(rgb(t.border))
-                                                                    .font_family(mono_font())
-                                                                    .text_size(px(10.))
-                                                                    .text_color(rgb(t.muted))
-                                                                    .child(font_shortcut_badge),
-                                                            ),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(rgb(t.subtle))
-                                                            .child(tr!(SETTINGS_APPLIES_ACROSS_DIFFS_BUILT_EDITOR_BLAME_CONFLICT_PREVIEWS)),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_shrink_0()
-                                                    .items_center()
-                                                    .gap(px(4.))
-                                                    .child(
-                                                        command_button(
-                                                            "settings-code-font-dec",
-                                                            "−",
-                                                            false,
-                                                            self.code_font_size > MIN_CODE_FONT_SIZE,
-                                                        )
-                                                        .aria_label(tr!(SETTINGS_DECREASE_CODE_FONT_SIZE))
-                                                        .when(
-                                                            self.code_font_size > MIN_CODE_FONT_SIZE,
-                                                            |b| {
-                                                                b.on_click(cx.listener(|v, _, _, cx| {
-                                                                    v.step_code_font_size(-1, cx);
-                                                                }))
-                                                            },
-                                                        ),
-                                                    )
-                                                    .child(
-                                                        text_button(
-                                                            "settings-code-font-reset",
-                                                            format!("{}px", self.code_font_size),
-                                                            false,
-                                                        )
-                                                        .tooltip(tooltip(
-                                                            tr!(SETTINGS_RESET_DEFAULT_13PX)
-                                                            .to_owned(),
-                                                        ))
-                                                        .on_click(cx.listener(|v, _, _, cx| {
-                                                            v.set_code_font_size(
-                                                                DEFAULT_CODE_FONT_SIZE,
-                                                                cx,
-                                                            );
-                                                        })),
-                                                    )
-                                                    .child(
-                                                        command_button(
-                                                            "settings-code-font-inc",
-                                                            "+",
-                                                            false,
-                                                            self.code_font_size < MAX_CODE_FONT_SIZE,
-                                                        )
-                                                        .aria_label(tr!(SETTINGS_INCREASE_CODE_FONT_SIZE))
-                                                        .when(
-                                                            self.code_font_size < MAX_CODE_FONT_SIZE,
-                                                            |b| {
-                                                                b.on_click(cx.listener(|v, _, _, cx| {
-                                                                    v.step_code_font_size(1, cx);
-                                                                }))
-                                                            },
-                                                        ),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(t.muted))
-                                                    .child(tr!(SETTINGS_PRESETS)),
-                                            )
-                                            .children(size_presets.into_iter().enumerate().map(
-                                                |(i, sz)| {
-                                                    let active = self.code_font_size == sz;
-                                                    text_button(
-                                                        ("settings-code-font-preset", i),
-                                                        format!("{sz}px"),
-                                                        active,
-                                                    )
-                                                    .h(px(22.))
-                                                    .px(px(8.))
-                                                    .text_size(px(11.))
-                                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                                        v.set_code_font_size(sz, cx);
-                                                    }))
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .border_t_1()
-                                    .border_color(rgb(t.border))
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(t.text))
-                                                    .child(tr!(SETTINGS_LINE_HEIGHT)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(t.subtle))
-                                                    .child(tr!(SETTINGS_CONTROLS_VERTICAL_RHYTHM_ACROSS_DIFF_EDITOR_ROWS)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .rounded(px(6.))
-                                            .bg(rgb(t.sidebar_bg))
-                                            .p(px(3.))
-                                            .children(line_heights.into_iter().enumerate().map(
-                                                |(i, (lh, label))| {
-                                                    text_button(
-                                                        ("settings-code-lh", i),
-                                                        label,
-                                                        self.code_line_height == lh,
-                                                    )
-                                                    .h(px(23.))
-                                                    .text_size(px(11.))
-                                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                                        v.set_code_line_height(lh, cx);
-                                                    }))
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .border_t_1()
-                                    .border_color(rgb(t.border))
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(2.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(rgb(t.text))
-                                                    .child(tr!(SETTINGS_TAB_WIDTH)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(t.subtle))
-                                                    .child(tr!(SETTINGS_VISUAL_TAB_STOP_WIDTH_DIFFS_DEFAULT_EDITOR_INDENT)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap(px(3.))
-                                            .rounded(px(6.))
-                                            .bg(rgb(t.sidebar_bg))
-                                            .p(px(3.))
-                                            .children(tab_sizes.into_iter().enumerate().map(
-                                                |(i, sz)| {
-                                                    let label = tr_format!(SettingsSpaces, sz);
-                                                    text_button(
-                                                        ("settings-code-tab", i),
-                                                        label,
-                                                        self.code_tab_size == sz,
-                                                    )
-                                                    .h(px(23.))
-                                                    .text_size(px(11.))
-                                                    .on_click(cx.listener(move |v, _, _, cx| {
-                                                        v.set_code_tab_size(sz, cx);
-                                                    }))
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .border_t_1()
-                                    .border_color(rgb(t.border))
-                                    .px(px(14.))
-                                    .py(px(11.))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(12.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(rgb(t.text))
-                                                            .child(tr!(SETTINGS_CODE_FONT_FAMILY)),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(rgb(t.subtle))
-                                                            .child(tr!(SETTINGS_INSTALLED_MONOSPACE_FONTS_DETECTED_SYSTEM)),
-                                                    ),
-                                            )
-                                            .child(pill(
-                                                font_summary,
-                                                t.panel,
-                                                t.border,
-                                                t.muted,
-                                            )),
-                                    )
-                                    .child(self.font_picker(cx)),
-                            ),
-                    ),
-            )
+            .gap(px(15.))
+            .child(self.typography_preview())
+            .child(self.typography_controls(width, cx))
             .child(
                 div()
                     .flex()
@@ -6119,17 +5570,19 @@ impl DesktopView {
                     .child(settings_section_label(tr!(SETTINGS_DIFF_VIEWER)))
                     .child(
                         settings_card()
-                            .child(settings_choice_row(
-                                tr!(SETTINGS_SIDE_SIDE_DIFF_DEFAULT),
-                                tr!(SETTINGS_COMPARE_OLD_NEW_SIDE_SIDE_INLINE_WORD_HIGHLIGHTS),
-                                [(DiffLayout::Auto, tr!(DIFF_AUTO)), (DiffLayout::Split, tr!(COMMON_SPLIT)), (DiffLayout::Unified, tr!(COMMON_UNIFIED_CHANGE))]
-                                  .into_iter().enumerate().map(|(i,(mode,label))| {
-                                      let active = self.diff_layout == mode;
-                                      text_button(("settings-diff-layout",i),label,active)
-                                         .aria_selected(active)
-                                         .on_click(cx.listener(move|view,_,_,cx| view.set_diff_layout(mode,cx)))
-                                  }),
-                            ))
+                            .child(
+                            div().id("settings-diff-mode-row").px(px(14.)).py(px(9.)).flex().items_center()
+                                .justify_between().gap(px(10.))
+                                .tooltip(tooltip(tr!(SETTINGS_COMPARE_OLD_NEW_SIDE_SIDE_INLINE_WORD_HIGHLIGHTS).to_owned()))
+                                .child(elide(tr!(SETTINGS_SIDE_SIDE_DIFF_DEFAULT)).text_size(px(12.5)).font_weight(FontWeight::MEDIUM))
+                                .child(div().flex().gap(px(3.)).rounded(px(6.)).p(px(2.)).bg(rgb(theme().sidebar_bg))
+                                    .children([(DiffLayout::Auto,tr!(DIFF_AUTO)),(DiffLayout::Split,tr!(COMMON_SPLIT)),(DiffLayout::Unified,tr!(COMMON_UNIFIED_CHANGE))]
+                                     .into_iter().enumerate().map(|(i,(mode,label))|{
+                                       let active = self.diff_layout==mode;
+                                       text_button(("settings-diff-layout",i),label,active).aria_selected(active)
+                                        .h(px(24.)).text_size(px(11.5))
+                                        .on_click(cx.listener(move |v,_,_,cx|v.set_diff_layout(mode,cx)))
+                                     }))))
                             .child(settings_toggle_row(
                                 "settings-toggle-ignore-ws",
                                 tr!(COMMON_IGNORE_WHITESPACE_CHANGES),

@@ -309,7 +309,6 @@ pub fn editor_gutter_width_px(digits: usize) -> f32 {
 pub fn filter_monospace_fonts(all_fonts: &[String]) -> Vec<String> {
     const KEYWORDS: &[&str] = &[
         "mono",
-        "code",
         "consol",
         "menlo",
         "monaco",
@@ -345,7 +344,12 @@ pub fn filter_monospace_fonts(all_fonts: &[String]) -> Vec<String> {
             continue;
         }
         let lower = name.to_ascii_lowercase();
-        if !KEYWORDS.iter().any(|kw| lower.contains(kw)) {
+        // “Unicode” also occurs in proportional families. Keep the code
+        // family heuristic without treating it as a match on its own.
+        let is_code_font = lower
+            .match_indices("code")
+            .any(|(at, _)| !lower[..at].ends_with("uni"));
+        if !is_code_font && !KEYWORDS.iter().any(|kw| lower.contains(kw)) {
             continue;
         }
         if seen.insert(lower) {
@@ -405,6 +409,8 @@ mod tests {
         let input = vec![
             ".SF NS Mono".to_owned(),
             "Helvetica Neue".to_owned(),
+            "Arial Unicode MS".to_owned(),
+            "Unicode Mono".to_owned(),
             "  Fira Code  ".to_owned(),
             "fira code".to_owned(),
             default_mono_font().to_owned(),
@@ -418,6 +424,8 @@ mod tests {
             Some(default_mono_font())
         );
         assert!(filtered.contains(&"Fira Code".to_owned()));
+        assert!(!filtered.contains(&"Arial Unicode MS".to_owned()));
+        assert!(filtered.contains(&"Unicode Mono".to_owned()));
         assert!(filtered.contains(&"Cascadia Mono".to_owned()));
         assert!(!filtered.iter().any(|f| f.contains("Helvetica")));
         assert!(!filtered.iter().any(|f| f.starts_with('.')));

@@ -326,6 +326,9 @@ pub fn bind_keys(cx: &mut App) {
     };
     cx.bind_keys([
         KeyBinding::new("escape", Dismiss, Some("GitClient")),
+        KeyBinding::new("up", PaletteUp, Some("TypographyMenu")),
+        KeyBinding::new("down", PaletteDown, Some("TypographyMenu")),
+        KeyBinding::new("enter", Confirm, Some("TypographyMenu")),
         KeyBinding::new("up", PaletteUp, Some("CommitRefList")),
         KeyBinding::new("down", PaletteDown, Some("CommitRefList")),
         KeyBinding::new("enter", Confirm, Some("CommitRefList")),
@@ -575,7 +578,7 @@ pub struct DesktopView {
     pub(super) editor_show_line_numbers: bool,
     pub(super) editor_show_git_markers: bool,
     pub(super) editor_show_inline_blame: bool,
-    pub(super) monospace_fonts_cache: Option<Vec<String>>,
+    monospace_fonts_cache: Option<Arc<admin::FontCatalog>>,
     fonts_loading: bool,
     pub(super) default_pull_strategy: PullStrategy,
     commit_time_format: CommitTimeFormat,
@@ -1676,30 +1679,6 @@ impl DesktopView {
         self.file_viewer_ui.invalidate_editor_layouts(cx);
         self.custom_tabs.invalidate_editor_layouts(cx);
         self.file_viewer_ui.remeasure_previews(cx);
-    }
-
-    pub(super) fn ensure_monospace_fonts_cached(&mut self, cx: &mut Context<Self>) {
-        if self.monospace_fonts_cache.is_some() || self.fonts_loading {
-            return;
-        }
-        self.fonts_loading = true;
-        let system = cx.text_system().clone();
-        let scan = cx.background_spawn(async move {
-            code_style::filter_monospace_fonts(&system.all_font_names())
-        });
-        cx.spawn(async move |weak, cx| {
-            let fonts = scan.await;
-            let _ = weak.update(cx, |view, cx| {
-                view.fonts_loading = false;
-                view.monospace_fonts_cache = Some(fonts);
-                if view.settings_section == admin::SettingsSection::CodeAndDiff
-                    && matches!(view.overlay, Some(Overlay::Dialog(Dialog::Settings)))
-                {
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     pub(super) fn set_code_font_size(&mut self, size: u16, cx: &mut Context<Self>) {

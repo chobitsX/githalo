@@ -191,6 +191,7 @@ pub(super) enum Overlay {
 
 pub(super) enum Dialog {
     Terminal(Box<super::terminal::Picker>),
+    Typography(Box<super::admin::TypographyMenu>),
     CrossHistory,
     GroupName {
         group: Option<GroupId>,
@@ -1333,7 +1334,8 @@ impl DesktopView {
     }
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.return_to_terminal_settings(window, cx) {
+        if self.dismiss_typography_menu(window, cx) || self.return_to_terminal_settings(window, cx)
+        {
             return;
         }
         self.close_popup_menu(cx);
@@ -1778,6 +1780,11 @@ impl DesktopView {
                     )
                     .into_any_element()
             }
+            Overlay::Dialog(dialog @ Dialog::Typography(_)) => centered()
+                .bg(rgba(theme().backdrop_rgba))
+                .child(self.dialog(dialog, window.viewport_size(), false, cx))
+                .child(backdrop)
+                .into_any_element(),
             Overlay::Dialog(dialog @ Dialog::Terminal(form)) if form.is_settings() => {
                 // Keep the settings subtree at the same element path so its scroll
                 // state survives discovery, the picker and dismissal. Only the
@@ -3476,7 +3483,7 @@ impl DesktopView {
                     .w((viewport_width - px(32.)).min(px(456.)))
                     .child(self.terminal_picker(form, viewport_height, cx));
             }
-            Dialog::Settings => {
+            Dialog::Settings | Dialog::Typography(_) => {
                 let dialog_w = (viewport_width - px(32.)).clamp(px(580.), px(856.));
                 let dialog_h = (viewport_height - px(40.)).clamp(px(360.), px(604.));
                 container = container
@@ -3488,7 +3495,7 @@ impl DesktopView {
                     .rounded(px(12.))
                     .border_color(rgb(theme().border_strong))
                     .overflow_hidden()
-                    .child(self.settings_dialog(cx));
+                    .child(self.settings_dialog(dialog_w, cx));
             }
             Dialog::About => {
                 container = container
