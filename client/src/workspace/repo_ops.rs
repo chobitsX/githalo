@@ -85,7 +85,8 @@ pub enum RepoOpAction {
     },
     CommitMerge {
         status: Arc<MergeStatus>,
-        message: Option<String>,
+        snapshot: Arc<ChangesSnapshot>,
+        message: String,
     },
     AbortMerge {
         status: Arc<MergeStatus>,
@@ -605,8 +606,40 @@ impl Workspace {
         self.repo_ops.preview_id = 0;
     }
 
+    /// Only live, fully validated rows can authorize a merge commit. In
+    /// particular an empty *valid* index diff is allowed for a merge.
+    pub fn merge_review_snapshot(
+        &self,
+        status: &Arc<MergeStatus>,
+    ) -> Option<&Arc<ChangesSnapshot>> {
+        let changes = self.daily.changes.as_ref()?;
+        (!self.repo_ops.loading
+            && !self.repo_ops.state_failed
+            && !self.daily.changes_loading
+            && !self.daily.awaiting_validation()
+            && !self.daily.changes_summary.has_conflicts
+            && !self.writing(status.worktree().id)
+            && status.conflicts().is_empty()
+            && self.current_merge_status(status)
+            && status.matches_snapshot(changes))
+        .then_some(changes)
+    }
+
+    pub(super) fn install_merge_review(&mut self, status: Box<MergeStatus>) {
+        // Drop any outstanding read from before the merge. The worker has
+        // already verified both heads and the checked-out worktree.
+        let request = self.next_id();
+        self.repo_ops.state_request = request;
+        self.latest_repo_op_states_request
+            .store(request, Ordering::Relaxed);
+        self.repo_ops.loading = false;
+        self.repo_ops.state_failed = false;
+        self.repo_ops.merge_status = Some(Arc::from(status));
+        self.browse.indicators.current.other_blocked = true;
+    }
+
     fn current_merge_status(&self, status: &Arc<MergeStatus>) -> bool {
-        self.current_target().as_ref() == Some(status.worktree())
+        self.active_target() == Some(status.worktree())
             && self
                 .repo_ops
                 .merge_status
@@ -897,10 +930,24 @@ impl Workspace {
                             source,
                             commit = short_oid(&new_head_oid)
                         ))),
+                        MergeOutcome::Uncommitted { status } => Ok(Effect::MergeReview {
+                            status,
+                            message: tr_format!(
+                                OperationMergedWithoutCommittingReviewCompleteOrAbort,
+                                source
+                            ),
+                        }),
                         MergeOutcome::Squashed => Ok(Effect::Changed(tr_format!(
                             OperationSquashedIntoIndexCommitChangesCommitPanel,
                             source
                         ))),
+                        MergeOutcome::Stopped { status, .. } if mode == MergeMode::NoCommit => {
+                            let message = tr_format!(
+                                RepositoryMergeConflictsFilesLeft,
+                                conflicts = status.conflicts().len()
+                            );
+                            Ok(Effect::MergeReview { status, message })
+                        }
                         MergeOutcome::Stopped { status, .. } => {
                             let names: Vec<_> = status
                                 .conflicts()
@@ -932,14 +979,21 @@ impl Workspace {
                     )))
                 });
             }
-            RepoOpAction::CommitMerge { status, message } => {
-                if self.repo_ops.loading || !self.current_merge_status(&status) {
+            RepoOpAction::CommitMerge {
+                status,
+                snapshot,
+                message,
+            } => {
+                if !self
+                    .merge_review_snapshot(&status)
+                    .is_some_and(|live| Arc::ptr_eq(&snapshot, live))
+                {
                     self.daily_error(tr!(OPERATION_MERGE_STATE_CHANGED_REFRESH_TRY_AGAIN));
                     return;
                 }
                 let target = status.worktree().clone();
                 self.write(target, move || {
-                    let oid = merge_ops::commit_merge(&status, message.as_deref())?;
+                    let oid = staging::commit_reviewed_merge(&status, &snapshot, &message)?;
                     Ok(Effect::Changed(tr_format!(
                         OperationCreatedMergeCommit,
                         commit = short_oid(&oid)

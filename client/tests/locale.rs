@@ -117,6 +117,8 @@ fn switch_languages_for_commit_previews_groups_and_access_errors() {
             ResetMode::Hard.label(),
             ResetMode::Keep.label(),
             MergeMode::Default.label(),
+            MergeMode::NoFastForward.label(),
+            MergeMode::NoCommit.label(),
             MergeMode::Squash.label(),
             cherry_pick::preview(&target, "bad").unwrap_err().as_str(),
             history_ops::preview_reset(&target, "bad")

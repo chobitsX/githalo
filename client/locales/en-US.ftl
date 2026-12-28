@@ -1703,7 +1703,7 @@ menu-zoom-out-reset-scale = Zoom In / Out / Reset Scale
 
 ## Merge
 merge-already-up-date-current-branch-contains-target-commit = Already up to date. The current branch contains the target commit
-merge-always-create-merge-commit-no-ff = Always create a merge commit (--no-ff)
+merge-always-create-merge-commit-no-ff = No fast-forward, auto-commit (--no-ff)
 merge-branches-have-diverged-three-way-merge-required = Branches have diverged. A three-way merge is required
 merge-cannot-merge-current-branch-into-itself = Cannot merge the current branch into itself
 merge-cannot-merge-into-branch-no-commits = Cannot merge into a branch with no commits
@@ -1722,9 +1722,39 @@ merge-invalid-source-reference-merge = Invalid source reference for merge
 merge-progress-worktree-complete-or-abort-first = A merge is in progress in this worktree. Complete or abort it first
 merge-resolve-stage-all-remaining-conflicts-before-committing-merge = Resolve and stage all remaining conflicts before committing the merge ({ $value })
 merge-source-branch-moved-preview-merge-again = The source branch moved. Preview the merge again
-merge-squash-into-index-squash = Squash into the index (--squash)
+merge-squash-into-index-squash = Squash merge (--squash)
 merge-standard-merge-allow-fast-forward = Standard merge (allow fast-forward)
 merge-state-changed-refresh-try-again = The merge state changed. Refresh and try again
+merge-without-committing-no-commit = No fast-forward, review then commit (--no-ff --no-commit)
+merge-review-subject = Merge branch '{ $source }'
+merge-review-changed = The index or working tree has changed. Review the updated files before committing.
+merge-review-message = Merge commit message
+merge-review-loading = Checking merge results…
+merge-review-refresh = Refresh to review the merge again
+merge-review-scope = Entire index · { $staged } staged
+merge-review-excluded = { $staged } staged · { $unstaged } unstaged changes excluded
+merge-review-action = Review merge
+merge-review-confirm-title = Commit only the staged changes?
+merge-review-confirm-body = The entire index ({ $staged } files) will be committed. The { $unstaged } unstaged changes will stay in the working tree.
+merge-review-back = Back to review
+merge-review-confirm = Commit staged changes
+merge-review-standard = Standard merge
+merge-review-default = Default
+merge-review-ff = Fast-forward only
+merge-review-preserve = No fast-forward
+merge-review-squash = Squash merge
+merge-review-immediate = Auto-commit
+merge-review-first = Review then commit
+merge-review-begin = Merge and review
+merge-review-commit-now = Merge and commit
+merge-review-up-to-date = This branch already contains the source commit.
+merge-review-hint = Updates the working tree and index. Review the result, stage any edits, then commit manually to preserve both parents.
+merge-review-direct-hint = Creates a merge commit even when a fast-forward is possible. Pauses on conflicts.
+merge-review-squash-hint = Stages the combined changes for a normal commit without recording a merge relationship.
+merge-review-ff-hint = Moves the current branch only if it can fast-forward. No merge commit is created.
+merge-review-standard-ff = A fast-forward is possible. Git uses your merge configuration, normally without a new commit.
+merge-review-standard-diverged = The branches have diverged. Git normally creates a merge commit or stops for conflicts.
+merge-review-flags = --no-ff --no-commit
 
 ## Operation
 operation-aborted-merge-restored = Aborted merge and restored { $commit }
@@ -1761,6 +1791,7 @@ operation-merge-preview-expired-select-branch-again = The merge preview expired.
 operation-merge-state-changed-refresh-try-again = The merge state changed. Refresh and try again
 operation-merged-commit = Merged { $source } in commit { $commit }
 operation-merged-into = Merged { $base } into { $branch } ({ $commit })
+operation-merged-without-committing-review-complete-or-abort = Merged { $source } without committing. Review the staged changes and merge message.
 operation-performed-reset = Performed a { $value } reset to { $commit }
 operation-pruned-stale-worktree-records = Pruned stale worktree records
 operation-pushed-tag = Pushed tag { $name } to { $remote }
@@ -2097,11 +2128,11 @@ repo-worktree-base-branch-no-sync-needed = This worktree is on the base branch. 
 repo-worktree-removed-but-branch-could-not-be-deleted = Worktree removed, but the branch could not be deleted
 
 ## Repository
-repository-aborting-clears-merge-head-attempts-restore-index = Aborting clears MERGE_HEAD and attempts to restore the index and working tree to their pre-merge state.
+repository-aborting-clears-merge-head-attempts-restore-index = Aborting attempts to restore the pre-merge state. Changes staged during review, including new files, may be lost. Back up anything you need first.
 repository-aborting-clears-revert-head-restores-index-working = Aborting clears REVERT_HEAD and restores the index and working tree to their state before the revert.
 repository-accept-theirs = Accept Theirs
 repository-accept-yours = Accept Yours
-repository-all-conflicts-are-resolved-staged-ready-complete = All conflicts are resolved and staged; ready to complete the merge commit
+repository-all-conflicts-are-resolved-staged-ready-complete = Review the staged changes and merge message before completing or aborting the merge.
 repository-all-conflicts-are-resolved-staged-ready-complete-repository = All conflicts are resolved and staged; ready to complete the revert commit
 repository-amend-commit = Amend Commit
 repository-amend-replaces-last-commit-included-changes-message = Amend replaces the last commit with the included changes and message (rewriting commit ID). Unselected staged changes remain in the index.
@@ -2161,8 +2192,8 @@ repository-merge-conflicts-files-left =
        *[other] Merge Conflicts · { $conflicts } files left
     }
 repository-merge-into = Merge into →
-repository-merge-ready = Merge Ready
-repository-merge-ready-commit = Merge ready to commit
+repository-merge-ready = Merge pending
+repository-merge-ready-commit = Review pending · Not committed
 repository-merge-result-unresolved = Merge result · { $remaining } unresolved
 repository-merge-strategy = Merge strategy
 repository-more-files = … and { $rest } more files

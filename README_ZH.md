@@ -150,7 +150,8 @@
 - **标签位置**　前台窗口显示展开的标签列表或提交详情中的标签时，GitHalo 会在后台核对所选远端。两处共用五分钟内的结果，刷新期间保留上次的图标。手动获取成功后也会复查当前仓库。电脑、云朵、带勾云朵和警告图标分别表示仅本地、仅远端、两端一致和同名差异，悬停可查看目标及核对时间。问号表示需要选择远端，或核对失败且没有上次结果。点击「标签」旁的刷新图标可重试。核对只读取远端引用，不会下载对象或修改标签。
 - **可视化交互式 Rebase 与中断恢复**：支持标准 Rebase（含 `--autostash`）与可视化交互式 Rebase（上下调序、`Pick / Reword / Squash / Fixup / Drop` 与改写提交说明）；冲突中断后显示持久进度横幅，重启应用仍可无缝 `Continue / Skip / Abort`。
 - **内置三方冲突解决器**：按操作语义（Merge / Rebase / Cherry-pick / Revert）清晰标注 `Base / Yours / Theirs`，支持一键采用本地、采用传入、保留双方，或在内置多行编辑器中直接修改并保存暂存。
-- **Merge、Cherry-pick、Reset 与 Revert**：合并支持快进 / `--no-ff` / `--ff-only` / `--squash`；Cherry-pick 支持 `-x` 与合并提交 `-m`；支持 Undo Commit（`--soft HEAD^`）、Reset（`Soft / Mixed / Hard / Keep`）与 Revert（含完整冲突恢复）。
+- **提交前检查**　在「非快进合并」中选择「先检查再提交」。GitHalo 使用 `--no-ff --no-commit` 更新工作区与暂存区，当前分支保持不动。检查变更、暂存需要的修改并编辑合并说明。完成时只提交整个暂存区，即使原本可以快进，也会保留两个父提交。中止前请备份要保留的修改，包括新暂存的文件。
+- **其他历史操作**　支持标准合并、仅快进和压缩合并，以及 Cherry-pick（`-x` 和 `-m`）、撤销提交（`--soft HEAD^`）、重置（Soft、Mixed、Hard、Keep）与 Revert。
 - **一体双仓搁置体系：Stash 与独立 Shelf** *（统一整合于 `Stash` 视图顶部的 `Stash | Shelf` 分段开关）*：
   - **Stash**：按已暂存、未暂存、未跟踪三层独立预览逐文件 Diff，支持 Apply（保留原记录）、Pop（恢复并移除）、Drop 以及从原基点恢复到新分支。
   - **Shelf**：独立补丁存储于 `<git-common-dir>/githalo-shelf/`，完全不触碰 `refs/stash`；支持按文件选择性搁置、补丁 Diff 预览、Unshelve（保留或移出）及删除。

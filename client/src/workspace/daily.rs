@@ -276,6 +276,10 @@ impl WriteRecord {
 
 pub(super) enum Effect {
     IndexChanged(String),
+    MergeReview {
+        status: Box<crate::merge_ops::MergeStatus>,
+        message: String,
+    },
     FileRestored {
         path: PathBuf,
         message: String,
@@ -1551,8 +1555,9 @@ impl Workspace {
         };
         let local_only = matches!(
             result,
-            Ok(Effect::IndexChanged(_) | Effect::FileRestored { .. })
+            Ok(Effect::IndexChanged(_) | Effect::FileRestored { .. } | Effect::MergeReview { .. })
         );
+        let mut merge_review = None;
         let mut restored = None;
         let mut conflicted = false;
         let mut pulled = None;
@@ -1587,6 +1592,10 @@ impl Workspace {
                     }),
                 }
             }
+            Effect::MergeReview { status, message } => {
+                merge_review = Some(status);
+                Ok(message)
+            }
             Effect::Conflicted(text) => {
                 conflicted = true;
                 Ok(text)
@@ -1618,8 +1627,10 @@ impl Workspace {
         record.result = Some(feedback.clone());
         self.bump_board_version();
         let current = self.current_target().as_ref() == Some(&target)
-            || self.owner_target().as_ref() == Some(&target);
-        let affected = if local_only {
+            || (merge_review.is_none() && self.owner_target().as_ref() == Some(&target));
+        let affected = if !current && merge_review.is_some() {
+            vec![target.id]
+        } else if local_only {
             Vec::new()
         } else if let Some((receipt, at)) = pulled {
             let common = self.known_common_dir(target.id);
@@ -1628,12 +1639,29 @@ impl Workspace {
             self.related_worktrees(&target)
         };
         if current {
-            if conflicted {
+            if conflicted || merge_review.is_some() {
                 self.repo_ops.conflict_attention_seq =
                     self.repo_ops.conflict_attention_seq.wrapping_add(1);
                 self.repo_ops.conflict_attention_target = Some(target.clone());
             }
-            if !local_only {
+            if let Some(status) = merge_review {
+                // HEAD and refs did not change. Invalidate the old selection
+                // immediately, but keep that worktree's rows for continuity.
+                self.install_merge_review(status);
+                self.close_change();
+                self.daily.display = self
+                    .daily
+                    .changes
+                    .take()
+                    .or_else(|| self.daily.display.take());
+                self.load_working_changes();
+                self.reload_open_project_files_silently();
+                if self.panel == Panel::ProjectFiles {
+                    self.refresh_tree_silently();
+                } else if self.active_project_file.is_some() {
+                    self.load_project_git_status();
+                }
+            } else if !local_only {
                 self.load_cherry_pick_state();
                 self.load_repo_op_states();
                 if self
@@ -1704,7 +1732,7 @@ impl Workspace {
                 }
                 Err(error) => self.daily_error(error),
             }
-        } else if self.selected.is_some_and(|id| affected.contains(&id)) {
+        } else if merge_review.is_none() && self.selected.is_some_and(|id| affected.contains(&id)) {
             self.load_history();
             self.load_working_changes();
             self.load_stashes();

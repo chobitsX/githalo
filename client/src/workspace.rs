@@ -1318,6 +1318,9 @@ impl Workspace {
                         self.resume_project_file();
                         self.refresh_tree_silently();
                     }
+                    // The merge completion event already started a current read.
+                    Panel::Commit
+                        if self.repo_ops.merge_status.is_some() && self.daily.changes_loading => {}
                     Panel::Commit => self.load_working_changes(),
                     Panel::Worktrees => self.load_worktrees(true),
                     Panel::Stash => {

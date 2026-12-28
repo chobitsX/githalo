@@ -228,6 +228,11 @@ pub(super) enum Dialog {
     Revert(RevertDialog),
     Merge(MergeDialog),
     AbortMerge(Arc<MergeStatus>),
+    ConfirmMergeCommit {
+        status: Arc<MergeStatus>,
+        snapshot: Arc<githalo::staging::ChangesSnapshot>,
+        message: String,
+    },
     AbortRevert(Arc<RevertStatus>),
     CreateTag(TagForm),
     DeleteTag(DeleteTagDialog),
@@ -3191,8 +3196,18 @@ impl DesktopView {
             Dialog::Merge(form) => {
                 container = container
                     .aria_label(tr!(DIALOG_CONFIRM_MERGE))
-                    .w(px(520.))
+                    .w((viewport_width - px(32.)).min(px(554.)))
                     .child(self.merge_dialog(form, viewport_height, cx));
+            }
+            Dialog::ConfirmMergeCommit {
+                status,
+                snapshot,
+                message,
+            } => {
+                container = container
+                    .aria_label(tr!(MERGE_REVIEW_CONFIRM_TITLE))
+                    .w((viewport_width - px(32.)).min(px(446.)))
+                    .child(self.confirm_staged_merge_dialog(status, snapshot, message, cx));
             }
             Dialog::AbortMerge(status) => {
                 container = container

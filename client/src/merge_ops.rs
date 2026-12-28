@@ -9,6 +9,7 @@ use std::{
     collections::BTreeSet,
     ffi::{OsStr, OsString},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     process::{Command, Output},
 };
@@ -29,6 +30,7 @@ pub enum MergeMode {
     #[default]
     Default,
     NoFastForward,
+    NoCommit,
     FastForwardOnly,
     Squash,
 }
@@ -38,6 +40,7 @@ impl MergeMode {
         match self {
             Self::Default => tr!(MERGE_STANDARD_MERGE_ALLOW_FAST_FORWARD),
             Self::NoFastForward => tr!(MERGE_ALWAYS_CREATE_MERGE_COMMIT_NO_FF),
+            Self::NoCommit => tr!(MERGE_WITHOUT_COMMITTING_NO_COMMIT),
             Self::FastForwardOnly => tr!(MERGE_FAST_FORWARD_ONLY_FF_ONLY),
             Self::Squash => tr!(MERGE_SQUASH_INTO_INDEX_SQUASH),
         }
@@ -92,7 +95,21 @@ impl MergeStatus {
     }
 
     pub fn merge_message(&self) -> &str {
+        self.merge_message.lines().next().unwrap_or_default()
+    }
+
+    /// The editable body is separate from the short banner label.
+    pub fn commit_message(&self) -> &str {
         &self.merge_message
+    }
+
+    pub fn matches_snapshot(&self, snapshot: &crate::staging::ChangesSnapshot) -> bool {
+        snapshot.worktree == self.worktree && snapshot.head == self.head
+    }
+
+    pub(crate) fn verify_for_commit(&self) -> Result<(), String> {
+        let checkout = Checkout::read(&self.worktree)?;
+        verify_status(&checkout, self)
     }
 
     pub fn conflicts(&self) -> &[PathBuf] {
@@ -158,6 +175,10 @@ pub enum MergeOutcome {
     },
     Merged {
         new_head_oid: String,
+    },
+    /// Applied to the index and worktree with `MERGE_HEAD` kept, awaiting `commit_merge` or `abort_merge`.
+    Uncommitted {
+        status: Box<MergeStatus>,
     },
     Squashed,
     Stopped {
@@ -298,6 +319,10 @@ pub fn execute(preview: &MergePreview, mode: MergeMode) -> Result<MergeOutcome, 
         MergeMode::NoFastForward => {
             command.arg("--no-ff");
         }
+        MergeMode::NoCommit => {
+            // `--no-commit` alone still moves the branch when a fast-forward is possible.
+            command.args(["--no-ff", "--no-commit"]);
+        }
         MergeMode::FastForwardOnly => {
             command.arg("--ff-only");
         }
@@ -305,9 +330,48 @@ pub fn execute(preview: &MergePreview, mode: MergeMode) -> Result<MergeOutcome, 
             command.arg("--squash");
         }
     }
-    command.arg(&preview.source_ref);
+    if mode == MergeMode::NoCommit {
+        // A fetch can move a tracking ref between the preflight and Git
+        // opening it. Keep the human-readable subject but merge the exact tip.
+        let source = &preview.source_display;
+        command
+            .arg("-m")
+            .arg(tr_format!(MergeReviewSubject, source));
+        command.arg("--").arg(&preview.source_oid);
+    } else {
+        command.arg(&preview.source_ref);
+    }
 
     let output = run(&mut command)?;
+    if mode == MergeMode::NoCommit {
+        let Some(status) = read_state(&preview.worktree)? else {
+            return if output.status.success() {
+                Err(STALE_MERGE.get().into())
+            } else {
+                Err(operation_failure(tr!(MERGE_FAILED), &output))
+            };
+        };
+        if status.identity != preview.identity
+            || status.head != preview.head
+            || status.merge_head != preview.source_oid
+            || status.is_squash
+        {
+            return Err(STALE_MERGE.get().into());
+        }
+        if !output.status.success() && status.conflicts.is_empty() {
+            return Err(operation_failure(tr!(MERGE_FAILED), &output));
+        }
+        return if status.conflicts.is_empty() {
+            Ok(MergeOutcome::Uncommitted {
+                status: Box::new(status),
+            })
+        } else {
+            Ok(MergeOutcome::Stopped {
+                status: Box::new(status),
+                details: command_details(&output),
+            })
+        };
+    }
     if output.status.success() {
         if mode == MergeMode::Squash {
             return Ok(MergeOutcome::Squashed);
@@ -623,12 +687,28 @@ fn verify_status(checkout: &Checkout, status: &MergeStatus) -> Result<(), String
 }
 
 fn read_merge_message(git_dir: &Path, filename: &str) -> Option<String> {
-    let text = fs::read_to_string(git_dir.join(filename)).ok()?;
-    let line = text
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))?;
-    Some(line.to_owned())
+    // A conflict list appended by Git can be huge. Never put it in the
+    // editable draft, and never silently offer a truncated commit message.
+    const MAX_MESSAGE: u64 = 64 * 1024;
+    let mut bytes = Vec::new();
+    fs::File::open(git_dir.join(filename))
+        .ok()?
+        .take(MAX_MESSAGE + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let body = text
+        .split_once("\n# Conflicts:\n")
+        .filter(|(_, list)| {
+            list.lines()
+                .all(|line| line.trim().is_empty() || line.starts_with('#'))
+        })
+        .map_or(text.as_ref(), |(body, _)| body);
+    if body.len() > MAX_MESSAGE as usize {
+        return Some(String::new());
+    }
+    let body = body.trim();
+    (!body.is_empty()).then(|| body.to_owned())
 }
 
 fn has_conflict_markers(path: &Path) -> Result<bool, String> {

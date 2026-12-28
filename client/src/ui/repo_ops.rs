@@ -395,7 +395,6 @@ impl DesktopView {
         let conflicts = status.conflicts();
         let has_conflicts = !conflicts.is_empty();
         let writable = self.daily_can_write() && !self.workspace.repo_ops.loading;
-        let can_commit = writable && !has_conflicts;
 
         let (accent, badge_bg, badge_border, badge_fg, badge_label, subtitle) = if has_conflicts {
             (
@@ -417,7 +416,6 @@ impl DesktopView {
             )
         };
         let target_branch = short_branch_label(status.branch_ref(), status.head_oid());
-        let commit_status = status.clone();
         let abort_status = status.clone();
         let resolve_status = status.clone();
 
@@ -482,24 +480,27 @@ impl DesktopView {
                                         .items_center()
                                         .gap(px(5.))
                                         .flex_shrink_0()
-                                        .when(has_conflicts, |row| {
-                                            row.child(
-                                                command_button(
-                                                    "open-merge-conflicts",
-                                                    tr!(COMMON_VIEW_CONFLICTS),
-                                                    false,
-                                                    true,
-                                                )
-                                                .on_click(cx.listener(|view, _, _, cx| {
+                                        .child(
+                                            text_button(
+                                                "review-merge",
+                                                if has_conflicts {
+                                                    tr!(COMMON_VIEW_CONFLICTS)
+                                                } else {
+                                                    tr!(MERGE_REVIEW_ACTION)
+                                                },
+                                                true,
+                                            )
+                                            .on_click(
+                                                cx.listener(|view, _, _, cx| {
                                                     view.sidebar_visible = true;
                                                     view.dispatch(
                                                         Action::ShowPanel(Panel::Commit),
                                                         cx,
                                                     );
                                                     view.refresh_app_menus(cx);
-                                                })),
-                                            )
-                                        })
+                                                }),
+                                            ),
+                                        )
                                         .child(
                                             icon_button(
                                                 "reload-merge-state",
@@ -513,30 +514,6 @@ impl DesktopView {
                                                         cx,
                                                     );
                                                 }),
-                                            ),
-                                        )
-                                        .child(
-                                            command_button(
-                                                "commit-merge",
-                                                tr!(REPOSITORY_COMPLETE_MERGE),
-                                                !has_conflicts,
-                                                can_commit,
-                                            )
-                                            .when(
-                                                can_commit,
-                                                |btn| {
-                                                    btn.on_click(cx.listener(
-                                                        move |view, _, _, cx| {
-                                                            view.dispatch_repo_op(
-                                                                RepoOpAction::CommitMerge {
-                                                                    status: commit_status.clone(),
-                                                                    message: None,
-                                                                },
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                },
                                             ),
                                         )
                                         .child(
@@ -890,72 +867,59 @@ impl DesktopView {
         let status = self.active_merge()?.clone();
         let conflicts = status.conflicts().len();
         let writable = self.daily_can_write() && !self.workspace.repo_ops.loading;
-        let can_commit = writable && conflicts == 0;
-        let commit_status = status.clone();
-        let abort_status = status.clone();
-        let (border, fg, summary) = if conflicts > 0 {
+        let t = theme();
+        let (color, label) = if conflicts > 0 {
             (
-                theme().danger_border,
-                theme().error,
+                t.error,
                 tr_format!(RepositoryMergeConflictsFilesLeft, conflicts),
             )
+        } else if self.workspace.daily.changes_loading || self.workspace.repo_ops.loading {
+            (t.muted, tr!(MERGE_REVIEW_LOADING).to_owned())
+        } else if self.workspace.daily.changes.is_none() || self.workspace.repo_ops.state_failed {
+            (t.error, tr!(MERGE_REVIEW_REFRESH).to_owned())
         } else {
-            (
-                theme().success_border,
-                theme().success,
-                tr!(REPOSITORY_MERGE_READY_COMMIT).to_owned(),
-            )
+            (t.brand_text, tr!(REPOSITORY_MERGE_READY_COMMIT).to_owned())
         };
+        let branch = short_branch_label(status.branch_ref(), status.head_oid());
+        let summary = format!("{} → {branch}", status.merge_message());
         Some(
             div()
                 .mx(px(7.))
                 .mt(px(6.))
                 .p(px(8.))
-                .rounded(px(6.))
+                .rounded(px(7.))
                 .border_1()
-                .border_color(rgb(border))
-                .bg(rgb(theme().card))
+                .border_color(rgb(t.border))
+                .bg(rgb(t.card))
                 .flex()
                 .flex_col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(fg))
-                        .child(summary),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(theme().muted))
-                        .child(status.merge_message().to_owned()),
-                )
+                .flex_shrink_0()
+                .gap(px(4.))
                 .child(
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(5.))
                         .child(
-                            command_button(
-                                "sidebar-commit-merge",
-                                tr!(REPOSITORY_COMPLETE_MERGE_REPOSITORY),
-                                conflicts == 0,
-                                can_commit,
+                            elide(label)
+                                .flex_1()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(color)),
+                        )
+                        .child(
+                            icon_button(
+                                "reload-merge-review",
+                                Icon::Reload,
+                                tr!(REPOSITORY_REFRESH_MERGE_STATE),
                             )
-                            .h(px(24.))
-                            .text_size(px(11.5))
-                            .when(can_commit, |btn| {
-                                btn.on_click(cx.listener(move |view, _, _, cx| {
-                                    view.dispatch_repo_op(
-                                        RepoOpAction::CommitMerge {
-                                            status: commit_status.clone(),
-                                            message: None,
-                                        },
-                                        cx,
-                                    );
-                                }))
-                            }),
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.dispatch_repo_op(RepoOpAction::ReloadStates, cx);
+                                v.dispatch_daily(
+                                    githalo::workspace::DailyAction::ReloadChanges,
+                                    cx,
+                                );
+                            })),
                         )
                         .child(
                             danger_button(
@@ -965,16 +929,19 @@ impl DesktopView {
                             )
                             .h(px(24.))
                             .text_size(px(11.5))
-                            .when(writable, |btn| {
-                                btn.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.open_confirmation(
-                                        Dialog::AbortMerge(abort_status.clone()),
-                                        window,
-                                        cx,
-                                    );
+                            .when(writable, |b| {
+                                b.on_click(cx.listener(move |v, _, w, cx| {
+                                    v.open_confirmation(Dialog::AbortMerge(status.clone()), w, cx);
                                 }))
                             }),
                         ),
+                )
+                .child(
+                    elide(summary.clone())
+                        .id("review-merge-summary")
+                        .text_size(px(11.5))
+                        .text_color(rgb(t.muted))
+                        .tooltip(tooltip(summary)),
                 ),
         )
     }
@@ -1600,118 +1567,236 @@ impl DesktopView {
             }
             _ => None,
         };
-        let ready = preview.is_some() && self.daily_can_write();
         let preview_id = state.preview_id;
         let mode = form.mode;
-
-        let body = match preview {
-            Some(preview) => {
-                let target_branch = branch_label(preview.branch_ref(), preview.head_oid());
-                let (rel_bg, rel_border, rel_fg) = match preview.relation() {
-                    MergeRelation::AlreadyUpToDate => {
-                        (theme().chrome, theme().border, theme().subtle)
-                    }
-                    MergeRelation::FastForward => {
-                        (theme().success_bg, theme().success_border, theme().success)
-                    }
-                    MergeRelation::ThreeWay => {
-                        (theme().accent_bg, theme().accent_border, theme().link)
-                    }
-                };
-                let modes = [
-                    MergeMode::Default,
-                    MergeMode::NoFastForward,
-                    MergeMode::FastForwardOnly,
-                    MergeMode::Squash,
-                ];
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(pill(
-                                preview.source_display().to_owned(),
-                                theme().success_bg,
-                                theme().success_border,
-                                theme().success,
-                            ))
-                            .child(
-                                div()
-                                    .text_color(rgb(theme().subtle))
-                                    .child(tr!(REPOSITORY_MERGE_INTO)),
-                            )
-                            .child(pill(
-                                target_branch,
-                                theme().accent_bg,
-                                theme().accent_border,
-                                theme().link,
-                            )),
-                    )
-                    .child(div().flex().items_center().gap(px(8.)).child(pill(
-                        preview.relation().label(),
-                        rel_bg,
-                        rel_border,
-                        rel_fg,
-                    )))
-                    .child(review_detail(
-                        tr!(REPOSITORY_SOURCE_COMMIT),
-                        format!(
-                            "{}  {}",
-                            short_oid(preview.source_oid()),
-                            preview.source_subject()
+        let relation = preview.map(|p| p.relation());
+        let ready =
+            relation.is_some_and(|r| merge_mode_available(r, mode)) && self.daily_can_write();
+        let target = preview
+            .map(|p| short_branch_label(p.branch_ref(), p.head_oid()))
+            .unwrap_or_default();
+        let source = preview
+            .map(|p| p.source_display().to_owned())
+            .unwrap_or_else(|| form.source_ref.to_string_lossy().into_owned());
+        let t = theme();
+        let heading = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.))
+            .child(dialog_heading(tr!(REPOSITORY_CONFIRM_BRANCH_MERGE)))
+            .child(
+                elide(
+                    form.target
+                        .root
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+                .id("merge-worktree-name")
+                .text_size(px(12.))
+                .text_color(rgb(t.muted))
+                .tooltip(tooltip(
+                    githalo::platform::display_path(&form.target.root)
+                        .display()
+                        .to_string(),
+                )),
+            );
+        let body = if let Some(preview) = preview {
+            let relation = preview.relation();
+            let subject = format!(
+                "{}  {}",
+                short_oid(preview.source_oid()),
+                preview.source_subject()
+            );
+            let modes = [
+                MergeMode::Default,
+                MergeMode::FastForwardOnly,
+                MergeMode::NoFastForward,
+                MergeMode::Squash,
+            ];
+            let enabled = relation != MergeRelation::AlreadyUpToDate;
+            let hint = match (relation, mode) {
+                (MergeRelation::AlreadyUpToDate, _) => tr!(MERGE_REVIEW_UP_TO_DATE),
+                (_, MergeMode::NoCommit) => tr!(MERGE_REVIEW_HINT),
+                (_, MergeMode::NoFastForward) => tr!(MERGE_REVIEW_DIRECT_HINT),
+                (_, MergeMode::Squash) => tr!(MERGE_REVIEW_SQUASH_HINT),
+                (_, MergeMode::FastForwardOnly) => tr!(MERGE_REVIEW_FF_HINT),
+                (MergeRelation::FastForward, _) => tr!(MERGE_REVIEW_STANDARD_FF),
+                _ => tr!(MERGE_REVIEW_STANDARD_DIVERGED),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .child(
+                            pill(source, t.brand_bg, t.brand_border, t.brand_text)
+                                .max_w(px(225.))
+                                .truncate(),
+                        )
+                        .child(div().text_color(rgb(t.muted)).child("→"))
+                        .child(
+                            pill(target, t.accent_bg, t.accent_border, t.link)
+                                .max_w(px(195.))
+                                .truncate(),
                         ),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(theme().muted))
-                                    .child(tr!(REPOSITORY_MERGE_STRATEGY)),
-                            )
-                            .children(modes.into_iter().enumerate().map(|(i, item)| {
-                                let selected = mode == item;
-                                div()
-                                    .id(("merge-mode", i))
-                                    .role(Role::Button)
-                                    .aria_label(item.label())
-                                    .aria_selected(selected)
-                                    .tab_index(0)
-                                    .px(px(9.))
-                                    .py(px(6.))
-                                    .rounded(px(5.))
-                                    .border_1()
-                                    .border_color(rgb(if selected {
-                                        theme().active_border
-                                    } else {
-                                        theme().border
-                                    }))
-                                    .bg(rgb(if selected {
-                                        theme().accent_bg
-                                    } else {
-                                        theme().panel
-                                    }))
-                                    .hover(|s| s.bg(rgb(theme().hover)))
-                                    .child(item.label())
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        if let Some(Overlay::Dialog(Dialog::Merge(form))) =
-                                            &mut view.overlay
-                                        {
-                                            form.mode = item;
-                                            cx.notify();
-                                        }
-                                    }))
-                            })),
-                    )
-            }
-            None => div().text_color(rgb(theme().subtle)).child(
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .min_w_0()
+                        .child(
+                            elide(subject.clone())
+                                .id("merge-source-commit")
+                                .flex_1()
+                                .text_color(rgb(t.muted))
+                                .text_size(px(12.))
+                                .tooltip(tooltip(subject)),
+                        )
+                        .child(
+                            elide(relation.label())
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.muted)),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(t.muted))
+                        .child(tr!(REPOSITORY_MERGE_STRATEGY)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .border_1()
+                        .border_color(rgb(t.border))
+                        .rounded(px(8.))
+                        .overflow_hidden()
+                        .children(modes.into_iter().enumerate().map(|(i, item)| {
+                            let selected = mode == item
+                                || (item == MergeMode::NoFastForward
+                                    && mode == MergeMode::NoCommit);
+                            let allowed = merge_mode_available(relation, item);
+                            let (label, detail) = match item {
+                                MergeMode::Default => {
+                                    (tr!(MERGE_REVIEW_STANDARD), Some(tr!(MERGE_REVIEW_DEFAULT)))
+                                }
+                                MergeMode::FastForwardOnly => {
+                                    (tr!(MERGE_REVIEW_FF), Some("--ff-only"))
+                                }
+                                MergeMode::NoFastForward | MergeMode::NoCommit => {
+                                    (tr!(MERGE_REVIEW_PRESERVE), None)
+                                }
+                                MergeMode::Squash => (tr!(MERGE_REVIEW_SQUASH), Some("--squash")),
+                            };
+                            let mut row = div()
+                                .id(("merge-mode", i))
+                                .role(Role::RadioButton)
+                                .aria_label(label)
+                                .aria_selected(selected)
+                                .w_full()
+                                .h(px(44.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(9.))
+                                .px(px(10.))
+                                .when(i > 0, |d| d.border_t_1().border_color(rgb(t.border)))
+                                .when(selected && allowed, |d| d.bg(rgb(t.brand_bg)))
+                                .when(!allowed, |d| d.opacity(0.5))
+                                .when(allowed, |d| {
+                                    d.tab_index(0)
+                                        .cursor_pointer()
+                                        .focus_visible(|s| s.bg(rgb(t.active)))
+                                        .when(!selected, |d| d.hover(|s| s.bg(rgb(t.hover))))
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if !selected {
+                                                v.set_merge_mode(item, cx);
+                                            }
+                                        }))
+                                })
+                                .child(
+                                    div()
+                                        .size(px(14.))
+                                        .flex_shrink_0()
+                                        .rounded_full()
+                                        .bg(rgb(t.panel))
+                                        .border_color(rgb(if selected {
+                                            t.brand
+                                        } else {
+                                            t.border_strong
+                                        }))
+                                        .when(selected, |d| d.border_4())
+                                        .when(!selected, |d| d.border_1()),
+                                )
+                                .child(elide(label).flex_1());
+                            if let Some(detail) = detail {
+                                row = row.child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgb(t.muted))
+                                        .child(detail),
+                                );
+                            } else {
+                                row = row.child(
+                                    div().flex().items_center().gap(px(3.)).children(
+                                        [
+                                            (MergeMode::NoFastForward, tr!(MERGE_REVIEW_IMMEDIATE)),
+                                            (MergeMode::NoCommit, tr!(MERGE_REVIEW_FIRST)),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(
+                                            |(idx, (option, text))| {
+                                                command_button(
+                                                    ("merge-timing", idx),
+                                                    text,
+                                                    mode == option,
+                                                    enabled,
+                                                )
+                                                .h(px(26.))
+                                                .px(px(9.))
+                                                .text_size(px(12.))
+                                                .aria_selected(mode == option)
+                                                .aria_description(option.label())
+                                                .when(enabled, |b| {
+                                                    b.on_click(cx.listener(move |v, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        v.set_merge_mode(option, cx);
+                                                    }))
+                                                })
+                                            },
+                                        ),
+                                    ),
+                                );
+                            }
+                            row
+                        })),
+                )
+                .child(
+                    div()
+                        .p(px(10.))
+                        .bg(rgb(t.card))
+                        .rounded(px(7.))
+                        .text_size(px(12.))
+                        .line_height(px(17.))
+                        .text_color(rgb(t.muted))
+                        .child(hint),
+                )
+        } else {
+            div().text_color(rgb(t.muted)).child(
                 if state.preparing {
                     tr!(REPOSITORY_LOADING_MERGE_PREVIEW_ACTION)
                 } else {
@@ -1721,56 +1806,71 @@ impl DesktopView {
                         .unwrap_or(tr!(COMMON_PREVIEW_CHANGED_SELECT_BRANCH_AGAIN))
                 }
                 .to_owned(),
-            ),
+            )
         };
-
+        let action = match mode {
+            MergeMode::NoCommit => tr!(MERGE_REVIEW_BEGIN),
+            MergeMode::NoFastForward => tr!(MERGE_REVIEW_COMMIT_NOW),
+            MergeMode::Squash => tr!(MERGE_REVIEW_SQUASH),
+            MergeMode::FastForwardOnly => tr!(MERGE_REVIEW_FF),
+            MergeMode::Default => tr!(REPOSITORY_CONFIRM_MERGE),
+        };
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
             .min_h_0()
-            .child(dialog_heading(tr!(REPOSITORY_CONFIRM_BRANCH_MERGE)))
+            .child(heading)
             .child(
                 div()
                     .id("merge-review-body")
                     .min_h_0()
-                    .max_h(viewport_height - px(146.))
+                    .h((viewport_height - px(164.)).clamp(px(112.), px(352.)))
                     .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(review_detail(
-                        tr!(COMMON_REPOSITORY),
-                        githalo::platform::display_path(&form.target.root)
-                            .display()
-                            .to_string(),
-                    ))
                     .child(body),
             )
             .child(
                 div()
+                    .border_t_1()
+                    .border_color(rgb(t.border))
+                    .pt(px(12.))
                     .flex()
                     .justify_end()
                     .items_center()
                     .gap(px(8.))
+                    .when(mode == MergeMode::NoCommit, |d| {
+                        d.child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(t.muted))
+                                .child(tr!(MERGE_REVIEW_FLAGS)),
+                        )
+                    })
+                    .child(div().flex_1())
                     .child(
-                        text_button("cancel-merge", tr!(COMMON_CANCEL), false).on_click(
-                            cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                        ),
+                        text_button("cancel-merge", tr!(COMMON_CANCEL), false)
+                            .on_click(cx.listener(|v, _, w, cx| v.close_overlay(w, cx))),
                     )
-                    .child(
-                        command_button("confirm-merge", tr!(REPOSITORY_CONFIRM_MERGE), true, ready)
-                            .when(ready, |btn| {
-                                btn.on_click(cx.listener(move |view, _, window, cx| {
-                                    view.dispatch_repo_op(
-                                        RepoOpAction::ExecuteMerge { preview_id, mode },
-                                        cx,
-                                    );
-                                    view.dismiss_overlay_after_submit(window, cx);
-                                }))
-                            }),
-                    ),
+                    .child(command_button("confirm-merge", action, true, ready).when(
+                        ready,
+                        |btn| {
+                            btn.on_click(cx.listener(move |v, _, w, cx| {
+                                v.dispatch_repo_op(
+                                    RepoOpAction::ExecuteMerge { preview_id, mode },
+                                    cx,
+                                );
+                                v.dismiss_overlay_after_submit(w, cx);
+                            }))
+                        },
+                    )),
             )
+    }
+
+    fn set_merge_mode(&mut self, mode: MergeMode, cx: &mut Context<Self>) {
+        if let Some(Overlay::Dialog(Dialog::Merge(form))) = &mut self.overlay {
+            form.mode = mode;
+            cx.notify();
+        }
     }
 
     pub(super) fn abort_merge_dialog(
@@ -3179,4 +3279,27 @@ fn short_branch_label(reference: Option<&std::ffi::OsStr>, oid: Option<&str>) ->
 
 fn short_oid(oid: &str) -> &str {
     oid.get(..8).unwrap_or(oid)
+}
+
+fn merge_mode_available(relation: MergeRelation, mode: MergeMode) -> bool {
+    relation != MergeRelation::AlreadyUpToDate
+        && !(relation == MergeRelation::ThreeWay && mode == MergeMode::FastForwardOnly)
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+    #[test]
+    fn merge_strategy_respects_the_previewed_relationship() {
+        use MergeMode::*;
+        use MergeRelation::*;
+        for mode in [Default, NoFastForward, NoCommit, FastForwardOnly, Squash] {
+            assert!(!merge_mode_available(AlreadyUpToDate, mode));
+            assert!(merge_mode_available(FastForward, mode));
+            assert_eq!(
+                merge_mode_available(ThreeWay, mode),
+                mode != FastForwardOnly
+            );
+        }
+    }
 }

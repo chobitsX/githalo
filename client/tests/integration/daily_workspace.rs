@@ -1155,9 +1155,13 @@ fn an_occupied_branch_lists_its_incoming_commits_without_authorizing_a_pull() {
     c.ws.dispatch(Action::RefreshGroup(None));
     c.wait(|w| {
         let row = w.repo(id).unwrap();
-        row.branch_summary
-            .as_ref()
-            .is_some_and(|s| s.totals.behind == 1 && w.can_review_summary(s))
+        // The previous summary can already be one commit behind before the worktree exists.
+        !row.loading
+            && !row.summary_pending()
+            && row
+                .branch_summary
+                .as_ref()
+                .is_some_and(|s| s.totals.behind == 1 && w.can_review_summary(s))
     });
     let summary = c.ws.repo(id).unwrap().branch_summary.clone().unwrap();
     let &[index] = summary.candidates(RemoteOperation::Pull) else {

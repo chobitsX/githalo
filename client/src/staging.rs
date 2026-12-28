@@ -7,6 +7,7 @@ mod patch;
 #[cfg(feature = "desktop")]
 pub use edit::WorkingEditSource;
 
+pub(crate) use commit::commit_reviewed_merge;
 pub use commit::{
     CommitOptions, CommitPreview, CommitScope, CommitSelection, amend_with_scope, commit,
     commit_with_options, prepare_commit, quick_commit_scope, quick_commit_staged,
