@@ -2798,7 +2798,7 @@ impl DesktopView {
         {
             self.workspace.daily.selection = None;
             self.workspace.daily.diff = None;
-            if self.workspace.panel != Panel::Commit {
+            if self.workspace.panel != Panel::Commit || !self.task_workspace_active {
                 self.task_workspace_active = true;
                 self.compact_history_details = false;
                 self.daily_ui.compact_composer_open = false;
@@ -2831,6 +2831,11 @@ impl DesktopView {
                                 .staged
                                 .iter()
                                 .find(|f| matches!(f.kind, ChangeKind::Conflicted(_)))
+                                .map(|f| (DiffSide::Staged, f))
+                        })
+                        .or_else(|| {
+                            self.active_merge()
+                                .and_then(|_| snapshot.staged.first())
                                 .map(|f| (DiffSide::Staged, f))
                         })
                         .or_else(|| snapshot.unstaged.first().map(|f| (DiffSide::Unstaged, f)))

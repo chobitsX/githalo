@@ -1,4 +1,5 @@
 mod edit;
+mod merge_review;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -642,6 +643,7 @@ pub(super) struct DailyUi {
     before_fullscreen: Option<WorkingViewport>,
     worktree: Option<WorktreeTarget>,
     drafts: BTreeMap<(WorktreeId, u64), Entity<TextField>>,
+    merge_drafts: BTreeMap<(WorktreeId, u64), merge_review::Draft>,
     recent_messages: Vec<String>,
     last_commit: Option<u64>,
     amend: bool,
@@ -700,6 +702,7 @@ impl Default for DailyUi {
         Self {
             worktree: None,
             drafts: BTreeMap::new(),
+            merge_drafts: BTreeMap::new(),
             recent_messages: Vec::new(),
             last_commit: None,
             amend: false,
@@ -866,6 +869,7 @@ impl DesktopView {
 
     pub(super) fn sync_daily_view(&mut self, cx: &mut Context<Self>) {
         self.sync_direct_action(cx);
+        self.sync_merge_draft(cx);
         if self.workspace.daily.display_changes().is_none() {
             *self.daily_ui.tree_cache.get_mut() = CommitTreeCache::default();
         }
@@ -887,6 +891,11 @@ impl DesktopView {
         self.daily_ui
             .inclusion_overrides
             .retain(|(id, revision), _| is_valid_daily_key(workspace, *id, *revision));
+        if !self.daily_ui.merge_drafts.is_empty() {
+            self.daily_ui
+                .merge_drafts
+                .retain(|(id, revision), _| is_valid_daily_key(workspace, *id, *revision));
+        }
         if let Some(receipt) = &self.workspace.last_commit
             && self.daily_ui.last_commit != Some(receipt.id)
         {
@@ -978,6 +987,7 @@ impl DesktopView {
             }
         }
         if self.workspace.panel == Panel::Commit
+            && self.active_merge().is_none()
             && let Some(worktree) = &self.daily_ui.worktree
         {
             let draft_height = self.daily_ui.draft_height;
@@ -1481,7 +1491,7 @@ impl DesktopView {
                 }
                 let head = snapshot.head.clone();
                 let options = self.commit_options();
-                let (scope, scope_summary) = if self.commit_staging_view {
+                let (scope, scope_summary) = if self.uses_staging_view() {
                     let n = snapshot.staged.len();
                     let summary = if n == 0 {
                         tr!(COMMIT_NO_STAGED_FILES_EDIT_LAST_COMMIT_MESSAGE_ONLY).to_owned()
@@ -1538,7 +1548,7 @@ impl DesktopView {
             return;
         };
         let options = self.commit_options();
-        if self.commit_staging_view {
+        if self.uses_staging_view() {
             if snapshot.staged.is_empty() {
                 return;
             }
@@ -1660,7 +1670,7 @@ impl DesktopView {
             .map(|snap| {
                 let checked_n = stats.checked_non_conflicted_count;
                 if checked_n > 0 {
-                    let tip = if self.commit_staging_view {
+                    let tip = if self.uses_staging_view() {
                         tr_format!(CommitRollbackStagedFiles, checked_n)
                     } else {
                         tr_format!(CommitRollbackCheckedFiles, checked_n)
@@ -1826,7 +1836,7 @@ impl DesktopView {
                         if let Some(snap) = view.workspace.daily.changes.as_ref() {
                             view.daily_ui.collapsed = collect_all_collapsible_keys(
                                 snap,
-                                view.commit_staging_view,
+                                view.uses_staging_view(),
                                 view.commit_group_by_dir,
                             );
                             view.daily_ui.collapsed_version =
@@ -1850,6 +1860,14 @@ impl DesktopView {
             );
 
         let changes = match state.display_changes() {
+            Some(snapshot)
+                if self.active_merge().is_some()
+                    && state.changes_loading
+                    && snapshot.staged.is_empty()
+                    && snapshot.unstaged.is_empty() =>
+            {
+                empty(tr!(MERGE_REVIEW_LOADING)).into_any_element()
+            }
             Some(snapshot) => self.working_files(snapshot, cx),
             None if state.changes_loading => {
                 empty(tr!(COMMIT_LOADING_WORKING_CHANGES_ACTION)).into_any_element()
@@ -1872,27 +1890,29 @@ impl DesktopView {
                     .items_center()
                     .justify_between()
                     .child(tr!(COMMON_CHANGED_FILES))
-                    .child(
-                        text_button(
-                            "commit-group-mode",
-                            if self.commit_staging_view {
-                                tr!(COMMIT_STAGE)
-                            } else {
-                                tr!(COMMIT_COMBINED_LIST)
-                            },
-                            false,
+                    .when(self.active_merge().is_none(), |header| {
+                        header.child(
+                            text_button(
+                                "commit-group-mode",
+                                if self.uses_staging_view() {
+                                    tr!(COMMIT_STAGE)
+                                } else {
+                                    tr!(COMMIT_COMBINED_LIST)
+                                },
+                                false,
+                            )
+                            .h(px(22.))
+                            .text_size(px(11.))
+                            .tooltip(tooltip(
+                                tr!(COMMIT_SWITCH_BETWEEN_STAGED_UNSTAGED_COMBINED_LIST).to_owned(),
+                            ))
+                            .on_click(cx.listener(|v, _, _, cx| {
+                                v.commit_staging_view = !v.commit_staging_view;
+                                v.save_preferences();
+                                cx.notify();
+                            })),
                         )
-                        .h(px(22.))
-                        .text_size(px(11.))
-                        .tooltip(tooltip(
-                            tr!(COMMIT_SWITCH_BETWEEN_STAGED_UNSTAGED_COMBINED_LIST).to_owned(),
-                        ))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.commit_staging_view = !v.commit_staging_view;
-                            v.save_preferences();
-                            cx.notify();
-                        })),
-                    ),
+                    }),
             )
             .child(toolbar)
             .children(self.commit_panel_ongoing_banner(cx))
@@ -1913,7 +1933,7 @@ impl DesktopView {
     pub(super) fn focus_commit_message(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.daily_ui.compact_composer_open =
             window.viewport_size().height < px(600. * self.ui_scale as f32 / 100.);
-        if let Some(draft) = self.draft() {
+        if let Some(draft) = self.merge_draft().or_else(|| self.draft()) {
             draft.focus_handle(cx).focus(window, cx);
         }
         cx.notify();
@@ -1937,7 +1957,7 @@ impl DesktopView {
                     .get(&draft_key(&diff.worktree))
                     .and_then(|paths| paths.get(&diff.file.path))
                     .copied();
-                hunk_scope_hint(diff.side, self.commit_staging_view, inclusion)
+                hunk_scope_hint(diff.side, self.uses_staging_view(), inclusion)
             })
     }
 
@@ -1951,13 +1971,16 @@ impl DesktopView {
             return self.render_working_edit(width, false, cx);
         }
         let compact = height < px(600. * self.ui_scale as f32 / 100.);
-        let count = self
-            .workspace
-            .daily
+        let state = &self.workspace.daily;
+        let count = state
             .changes
             .as_ref()
             .map_or(0, |s| self.cached_commit_tree(s, cx).1.checked_count);
-        let scope = if self.commit_staging_view {
+        let scope = if self.active_merge().is_some()
+            && (state.changes_loading || state.changes.is_none())
+        {
+            tr!(MERGE_REVIEW_LOADING).to_owned()
+        } else if self.uses_staging_view() {
             tr_format!(CommitStagedCount, count)
         } else {
             tr_format!(CommitCheckedCount, count)
@@ -2007,8 +2030,16 @@ impl DesktopView {
                             .text_color(rgb(theme().muted))
                     })
                     .child(
-                        text_button("compose-commit", tr!(COMMIT_COMPOSE_COMMIT_ACTION), true)
-                            .on_click(cx.listener(|v, _, w, cx| v.focus_commit_message(w, cx))),
+                        text_button(
+                            "compose-commit",
+                            if self.active_merge().is_some() {
+                                tr!(MERGE_REVIEW_ACTION)
+                            } else {
+                                tr!(COMMIT_COMPOSE_COMMIT_ACTION)
+                            },
+                            true,
+                        )
+                        .on_click(cx.listener(|v, _, w, cx| v.focus_commit_message(w, cx))),
                     ),
             )
         } else {
@@ -2017,6 +2048,9 @@ impl DesktopView {
     }
 
     fn commit_composer(&self, cx: &mut Context<Self>) -> Div {
+        if let Some(status) = self.active_merge() {
+            return self.merge_composer(status, cx);
+        }
         let Some(draft) = self.draft() else {
             return div();
         };
@@ -2056,7 +2090,7 @@ impl DesktopView {
             .next()
             .map_or(0, |line| line.chars().count());
 
-        let commit_btn_label = commit_button_label(amend, self.commit_staging_view, target_count);
+        let commit_btn_label = commit_button_label(amend, self.uses_staging_view(), target_count);
         let scope_hint = self.selected_hunk_hint();
         let status = if state.changes_loading && state.changes.is_none() {
             tr!(COMMIT_READING_CHANGES_ACTION).to_owned()
@@ -2071,7 +2105,7 @@ impl DesktopView {
                 hint.to_owned()
             }
         } else if target_count == 0 && !amend {
-            if self.commit_staging_view {
+            if self.uses_staging_view() {
                 tr!(COMMIT_STAGE_FILE_OR_HUNK_COMMIT).to_owned()
             } else {
                 tr!(COMMIT_CHECK_FILES_COMMIT).to_owned()
@@ -2080,7 +2114,7 @@ impl DesktopView {
             tr!(COMMIT_ENTER_COMMIT_MESSAGE).to_owned()
         } else if amend {
             if target_count > 0 {
-                if self.commit_staging_view {
+                if self.uses_staging_view() {
                     tr_format!(CommitWillAmendStagedFile, target_count)
                 } else {
                     tr_format!(CommitWillAmendCheckedFile, target_count)
@@ -2088,7 +2122,7 @@ impl DesktopView {
             } else {
                 tr!(COMMIT_WILL_UPDATE_LAST_COMMIT_MESSAGE_ONLY).to_owned()
             }
-        } else if self.commit_staging_view {
+        } else if self.uses_staging_view() {
             tr_format!(CommitStagedTargetCount, target_count)
         } else if partial_count > 0 {
             tr_format!(CommitCheckedPartial, target_count, partial_count)
@@ -2345,7 +2379,7 @@ impl DesktopView {
     ) -> Option<(githalo::staging::ChangesHead, Vec<(DiffSide, FileChange)>)> {
         let state = &self.workspace.daily;
         let snap = state.changes.as_ref()?;
-        if !self.commit_staging_view {
+        if !self.uses_staging_view() {
             let (include_full, include_staged_only) = self.collect_checked_commit_scope(snap);
             if !include_full.is_empty() || !include_staged_only.is_empty() {
                 let staged_map: BTreeMap<&Path, &FileChange> = snap
@@ -2423,7 +2457,7 @@ impl DesktopView {
         let Some(snap) = state.changes.as_ref() else {
             return Vec::new();
         };
-        if !self.commit_staging_view {
+        if !self.uses_staging_view() {
             let (mut include_full, include_staged_only) = self.collect_checked_commit_scope(snap);
             include_full.extend(include_staged_only);
             if !include_full.is_empty() {
@@ -2451,23 +2485,26 @@ impl DesktopView {
     ) -> (Rc<Vec<CommitTreeRow>>, CommitTreeStats) {
         let weak = Arc::downgrade(snapshot);
         let mut cache = self.daily_ui.tree_cache.borrow_mut();
-        let staging_view = self.commit_staging_view;
+        let staging_view = self.uses_staging_view();
         let group_by_dir = self.commit_group_by_dir;
         let collapsed_version = self.daily_ui.collapsed_version;
         let inclusion_version = self.daily_ui.inclusion_version;
-        let same = cache.snapshot.as_ref().is_some_and(|p| p.ptr_eq(&weak));
+        let same = cache.snapshot.as_ref().is_some_and(|p| p.ptr_eq(&weak))
+            && cache.staging_view == staging_view;
         if same
-            && cache.staging_view == staging_view
             && cache.group_by_dir == group_by_dir
             && cache.collapsed_version == collapsed_version
             && cache.inclusion_version == inclusion_version
         {
             return (cache.rows.clone().unwrap_or_default(), cache.stats);
         }
-        let overrides = self
-            .daily_ui
-            .inclusion_overrides
-            .get(&draft_key(&snapshot.worktree));
+        let overrides = if staging_view {
+            None
+        } else {
+            self.daily_ui
+                .inclusion_overrides
+                .get(&draft_key(&snapshot.worktree))
+        };
         cache.build = None;
         cache.snapshot = Some(weak);
         cache.staging_view = staging_view;
@@ -2498,7 +2535,7 @@ impl DesktopView {
                     if !same_arc(view.workspace.daily.display_changes(), Some(&input))
                         || view.daily_ui.collapsed_version != collapsed_version
                         || view.daily_ui.inclusion_version != inclusion_version
-                        || view.commit_staging_view != staging_view
+                        || view.uses_staging_view() != staging_view
                         || view.commit_group_by_dir != group_by_dir
                     {
                         return;
@@ -2630,7 +2667,7 @@ impl DesktopView {
         state: CheckState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let staging_view = self.commit_staging_view;
+        let staging_view = self.uses_staging_view();
         let key = collapse_key.to_owned();
         let snap_chk = snapshot.clone();
         let snap_ctx = snapshot.clone();
@@ -2714,7 +2751,7 @@ impl DesktopView {
                 MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
                     let paths =
-                        collect_group_paths(&snap_ctx, view.commit_staging_view, kind, None);
+                        collect_group_paths(&snap_ctx, view.uses_staging_view(), kind, None);
                     if !paths.is_empty() {
                         view.open_menu(
                             MenuKind::WorkingChange(WorkingChangeMenuTarget::Group {
@@ -2749,7 +2786,7 @@ impl DesktopView {
         state: CheckState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let staging_view = self.commit_staging_view;
+        let staging_view = self.uses_staging_view();
         let key = collapse_key.to_owned();
         let snap_chk = snapshot.clone();
         let snap_ctx = snapshot.clone();
@@ -2842,7 +2879,7 @@ impl DesktopView {
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
                     let paths = collect_group_paths(
                         &snap_ctx,
-                        view.commit_staging_view,
+                        view.uses_staging_view(),
                         group,
                         Some(&prefix_ctx),
                     );
@@ -2872,7 +2909,7 @@ impl DesktopView {
         show_parent_hint: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let staging_view = self.commit_staging_view;
+        let staging_view = self.uses_staging_view();
         let (mark, description, color) = change_status(&entry.display_kind);
         let file_name_str = entry
             .path
@@ -3115,7 +3152,7 @@ impl DesktopView {
                 let is_deleted = matches!(file.kind, ChangeKind::Deleted);
                 let is_conflicted = matches!(file.kind, ChangeKind::Conflicted(_));
 
-                if !self.commit_staging_view {
+                if !self.uses_staging_view() {
                     if !is_conflicted {
                         let s = snapshot.clone();
                         let p = path.clone();
@@ -3359,7 +3396,7 @@ impl DesktopView {
                 let has_staged = snapshot.staged.iter().any(|f| {
                     !matches!(f.kind, ChangeKind::Conflicted(_)) && path_set.contains(&f.path)
                 });
-                if !self.commit_staging_view {
+                if !self.uses_staging_view() {
                     if *state != CheckState::Checked {
                         let s = snapshot.clone();
                         let ps = paths.clone();
@@ -3526,23 +3563,26 @@ impl DesktopView {
 
     pub(super) fn commit_view_options_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let group_by_dir = self.commit_group_by_dir;
-        let staging_view = self.commit_staging_view;
-        vec![
-            menu_item(
-                "cv-group-dir",
-                if group_by_dir {
-                    tr!(COMMIT_GROUP_DIRECTORY)
-                } else {
-                    tr!(COMMIT_GROUP_DIRECTORY_COMMIT)
-                },
-                None,
-                cx,
-                move |view, _, window, cx| {
-                    view.commit_group_by_dir = !group_by_dir;
-                    view.save_preferences();
-                    view.close_overlay(window, cx);
-                },
-            ),
+        let staging_view = self.uses_staging_view();
+        let mut items = vec![menu_item(
+            "cv-group-dir",
+            if group_by_dir {
+                tr!(COMMIT_GROUP_DIRECTORY)
+            } else {
+                tr!(COMMIT_GROUP_DIRECTORY_COMMIT)
+            },
+            None,
+            cx,
+            move |view, _, window, cx| {
+                view.commit_group_by_dir = !group_by_dir;
+                view.save_preferences();
+                view.close_overlay(window, cx);
+            },
+        )];
+        if self.active_merge().is_some() {
+            return items;
+        }
+        items.extend([
             menu_rule(),
             menu_item(
                 "cv-mode-changes",
@@ -3574,7 +3614,8 @@ impl DesktopView {
                     view.close_overlay(window, cx);
                 },
             ),
-        ]
+        ]);
+        items
     }
 
     pub(super) fn commit_history_menu(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {

@@ -477,9 +477,13 @@ fn workspace_merge_conflict_and_tag_flow() {
     });
 
     let ready = ws.repo_ops.merge_status.clone().unwrap();
+    wait_workspace(&mut ws, &rx, "review resolved merge", |w| {
+        w.merge_review_snapshot(&ready).is_some()
+    });
     ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::CommitMerge {
+        snapshot: ws.merge_review_snapshot(&ready).unwrap().clone(),
+        message: ready.commit_message().into(),
         status: ready,
-        message: None,
     })));
     wait_workspace(&mut ws, &rx, "commit merge", |w| {
         !w.writing(id) && !w.repo_ops.loading && w.repo_ops.merge_status.is_none()
@@ -504,10 +508,10 @@ fn merge_without_committing_keeps_parents_until_completed_or_aborted() {
         let preview = merge_ops::preview(&target, OsStr::new("refs/heads/feat")).unwrap();
         // Fast-forwardable, so a missing `--no-ff` would move the branch.
         assert_eq!(preview.relation(), MergeRelation::FastForward);
-        assert_eq!(
+        assert!(matches!(
             merge_ops::execute(&preview, MergeMode::NoCommit).unwrap(),
-            MergeOutcome::Uncommitted
-        );
+            MergeOutcome::Uncommitted { .. }
+        ));
         assert_eq!(git(&root, &["rev-parse", "HEAD"]), main_before);
         assert_eq!(git(&root, &["status", "--porcelain"]), "A  feat.txt");
         let status = merge_ops::read_state(&target).unwrap().unwrap();
@@ -577,9 +581,13 @@ fn workspace_merge_without_committing_offers_completion() {
 
     let status = ws.repo_ops.merge_status.clone().unwrap();
     assert!(status.conflicts().is_empty());
+    wait_workspace(&mut ws, &rx, "review merge", |w| {
+        w.merge_review_snapshot(&status).is_some()
+    });
     ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::CommitMerge {
+        snapshot: ws.merge_review_snapshot(&status).unwrap().clone(),
+        message: "Review payments\n\nPreserve both parents".into(),
         status,
-        message: None,
     })));
     wait_workspace(&mut ws, &rx, "commit merge", |w| {
         !w.writing(id) && !w.repo_ops.loading && w.repo_ops.merge_status.is_none()
@@ -587,6 +595,10 @@ fn workspace_merge_without_committing_offers_completion() {
     assert_eq!(
         git(&root, &["log", "-1", "--format=%P"]),
         format!("{main_before} {feat_tip}")
+    );
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%B"]),
+        "Review payments\n\nPreserve both parents"
     );
 }
 
@@ -651,4 +663,221 @@ fn squash_merge_conflict_detect_commit_and_abort() {
         "main-1\n"
     );
     assert!(git(&root2, &["status", "--porcelain"]).is_empty());
+}
+#[test]
+fn merge_review_conflict_requires_resolution_and_abort_restores_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    commit_file(&root, "shared.txt", "base\n", "base");
+    git(&root, &["switch", "-c", "other"]);
+    commit_file(&root, "shared.txt", "theirs\n", "other");
+    git(&root, &["switch", "main"]);
+    let old = commit_file(&root, "shared.txt", "ours\n", "current");
+    let preview = merge_ops::preview(&target, OsStr::new("refs/heads/other")).unwrap();
+    let MergeOutcome::Stopped { status, .. } =
+        merge_ops::execute(&preview, MergeMode::NoCommit).unwrap()
+    else {
+        panic!("expected conflicts")
+    };
+    assert_eq!(status.conflicts(), &[PathBuf::from("shared.txt")]);
+    assert!(merge_ops::commit_merge(&status, None).is_err());
+    merge_ops::abort_merge(&status).unwrap();
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), old);
+    assert_eq!(
+        fs::read_to_string(root.join("shared.txt")).unwrap(),
+        "ours\n"
+    );
+    assert!(merge_ops::read_state(&target).unwrap().is_none());
+    git(&root, &["branch", "--force", "other", "main"]);
+    let preview = merge_ops::preview(&target, OsStr::new("refs/heads/other")).unwrap();
+    assert_eq!(
+        merge_ops::execute(&preview, MergeMode::NoCommit).unwrap(),
+        MergeOutcome::AlreadyUpToDate
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn merge_review_pins_source_even_if_the_ref_moves_after_preflight() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    commit_file(&root, "a", "base", "base");
+    git(&root, &["switch", "-c", "topic"]);
+    let approved = commit_file(&root, "b", "chosen", "approved");
+    git(&root, &["switch", "main"]);
+    let preview = merge_ops::preview(&target, OsStr::new("refs/heads/topic")).unwrap();
+    let wrapper = dir.path().join("moving-ref");
+    // A successful exit without an actual pending merge is not a review.
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+case " $* " in
+    *" merge --no-edit "*) exit 0 ;;
+esac
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    githalo::git_env::set_test_repo_override(&root, Some(&wrapper));
+    let skipped = merge_ops::execute(&preview, MergeMode::NoCommit);
+    githalo::git_env::set_test_repo_override(&root, None);
+    assert!(skipped.is_err());
+    assert!(merge_ops::read_state(&target).unwrap().is_none());
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+    *" merge --no-edit "*) git -C "$(dirname "$0")/repo" update-ref refs/heads/topic HEAD ;;
+esac
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    githalo::git_env::set_test_repo_override(&root, Some(&wrapper));
+    let result = merge_ops::execute(&preview, MergeMode::NoCommit);
+    githalo::git_env::set_test_repo_override(&root, None);
+    let MergeOutcome::Uncommitted { status } = result.unwrap() else {
+        panic!("expected paused merge")
+    };
+    assert_eq!(
+        git(&root, &["rev-parse", "topic"]),
+        preview.head_oid().unwrap()
+    );
+    assert_eq!(status.merge_head(), approved);
+    assert_eq!(git(&root, &["rev-parse", "MERGE_HEAD"]), approved);
+    merge_ops::abort_merge(&status).unwrap();
+    assert!(merge_ops::execute(&preview, MergeMode::NoCommit).is_err());
+}
+
+#[test]
+fn merge_review_revalidates_the_exact_index_and_preserves_working_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "repo");
+    let base = commit_file(&root, "a", "base", "base");
+    git(&root, &["switch", "-c", "topic"]);
+    let other = commit_file(&root, "b", "original", "topic");
+    git(&root, &["switch", "main"]);
+    let preview = merge_ops::preview(&target, OsStr::new("refs/heads/topic")).unwrap();
+    merge_ops::execute(&preview, MergeMode::NoCommit).unwrap();
+    fs::write(
+        root.join(".git/MERGE_MSG"),
+        "subject\n\nbody\n\n# Conflicts:\n#\\tb\n",
+    )
+    .unwrap();
+    let (mut ws, rx) = Workspace::new(dir.path().join("db"));
+    wait_workspace(&mut ws, &rx, "ready", |w| w.ready);
+    ws.dispatch(Action::AddRepo {
+        path: root.clone(),
+        group: None,
+    });
+    wait_workspace(&mut ws, &rx, "restore merge", |w| {
+        w.repo_ops
+            .merge_status
+            .as_ref()
+            .is_some_and(|s| w.merge_review_snapshot(s).is_some())
+    });
+    let status = ws.repo_ops.merge_status.clone().unwrap();
+    let id = status.worktree().id;
+    assert_eq!(status.merge_message(), "subject");
+    assert_eq!(status.commit_message(), "subject\n\nbody");
+    let old = ws.merge_review_snapshot(&status).unwrap().clone();
+    ws.dispatch(Action::Daily(
+        githalo::workspace::DailyAction::ReloadChanges,
+    ));
+    assert!(ws.merge_review_snapshot(&status).is_none());
+    let submit = |ws: &mut Workspace, snapshot| {
+        ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::CommitMerge {
+            status: status.clone(),
+            snapshot,
+            message: "final subject\n\nreviewed details".into(),
+        })))
+    };
+    submit(&mut ws, old.clone());
+    assert!(!ws.writing(id));
+    wait_workspace(&mut ws, &rx, "first reload", |w| {
+        w.merge_review_snapshot(&status).is_some()
+    });
+    // Same path and status letter, different object. A file-count comparison
+    // or a comparison of the two heads alone cannot detect this edit.
+    fs::write(root.join("b"), "new staged").unwrap();
+    git(&root, &["add", "b"]);
+    fs::write(root.join("b"), "keep unstaged").unwrap();
+    submit(&mut ws, old.clone());
+    assert!(ws.writing(id));
+    wait_workspace(&mut ws, &rx, "stale index", |w| {
+        !w.writing(id) && w.daily.error.is_some() && w.merge_review_snapshot(&status).is_some()
+    });
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(&root, &["rev-parse", "MERGE_HEAD"]), other);
+    let refreshed = ws.merge_review_snapshot(&status).unwrap().clone();
+    assert!(!std::sync::Arc::ptr_eq(&old, &refreshed));
+    submit(&mut ws, old);
+    assert!(!ws.writing(id));
+    submit(&mut ws, refreshed);
+    wait_workspace(&mut ws, &rx, "finish reviewed merge", |w| {
+        !w.writing(id) && !w.repo_ops.loading && w.repo_ops.merge_status.is_none()
+    });
+    assert_eq!(git(&root, &["show", "HEAD:b"]), "new staged");
+    assert_eq!(fs::read_to_string(root.join("b")).unwrap(), "keep unstaged");
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%B"]),
+        "final subject\n\nreviewed details"
+    );
+    assert_eq!(
+        git(&root, &["log", "-1", "--format=%P"]),
+        format!("{base} {other}")
+    );
+}
+
+#[test]
+fn merge_review_rejects_hook_changes_to_the_approved_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "guard");
+    let base = commit_file(&root, "a", "base", "base");
+    git(&root, &["switch", "-c", "topic"]);
+    let tip = commit_file(&root, "b", "reviewed", "topic");
+    git(&root, &["switch", "main"]);
+    let preview = merge_ops::preview(&target, OsStr::new("refs/heads/topic")).unwrap();
+    merge_ops::execute(&preview, MergeMode::NoCommit).unwrap();
+    git(&root, &["config", "core.hooksPath", ".git/hooks"]);
+    fs::create_dir_all(root.join(".git/hooks")).unwrap();
+    let hook = root.join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\nset -e\necho changed > b\ngit add b\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(hook, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (mut ws, rx) = Workspace::new(dir.path().join("test.sqlite3"));
+    wait_workspace(&mut ws, &rx, "ready", |w| w.ready);
+    ws.dispatch(Action::AddRepo {
+        path: root.clone(),
+        group: None,
+    });
+    wait_workspace(&mut ws, &rx, "read paused merge", |w| {
+        w.repo_ops
+            .merge_status
+            .as_ref()
+            .is_some_and(|m| w.merge_review_snapshot(m).is_some())
+    });
+    let status = ws.repo_ops.merge_status.clone().unwrap();
+    let id = status.worktree().id;
+    ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::CommitMerge {
+        snapshot: ws.merge_review_snapshot(&status).unwrap().clone(),
+        message: "approved".into(),
+        status,
+    })));
+    wait_workspace(&mut ws, &rx, "reject changed commit", |w| !w.writing(id));
+    assert!(ws.daily.error.is_some());
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), base);
+    assert_eq!(git(&root, &["rev-parse", "MERGE_HEAD"]), tip);
+    assert_eq!(git(&root, &["show", ":b"]), "reviewed");
+    assert_eq!(
+        fs::read_to_string(root.join("b")).unwrap().trim(),
+        "changed"
+    );
 }

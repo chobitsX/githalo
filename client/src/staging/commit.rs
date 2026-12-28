@@ -167,7 +167,28 @@ pub fn commit_with_options(
     )
 }
 
+/// Finish only the reviewed index. Reuse the ordinary transaction guard
+/// so hooks cannot replace the tree or parents after the user's approval.
+pub(crate) fn commit_reviewed_merge(
+    status: &crate::merge_ops::MergeStatus,
+    snapshot: &ChangesSnapshot,
+    message: &str,
+) -> Result<String, String> {
+    if !status.matches_snapshot(snapshot) || !status.conflicts().is_empty() {
+        return Err(tr!(MERGE_STATE_CHANGED_REFRESH_TRY_AGAIN).into());
+    }
+    execute_commit(
+        status.worktree(),
+        snapshot,
+        &CommitScope::AllStaged,
+        CommitMode::Merge(status),
+        message,
+        CommitOptions::default(),
+    )
+}
+
 enum CommitMode<'a> {
+    Merge(&'a crate::merge_ops::MergeStatus),
     New(&'a CommitPreview),
     Amend,
 }
@@ -191,11 +212,34 @@ fn execute_commit(
     let repo = Repo::open(worktree)?;
     repo.verify_identity(&snapshot.identity)?;
     let mut lock = repo.lock_index()?;
-    repo.ensure_ordinary_commit()?;
     let scratch = repo.scratch()?;
     let head = &snapshot.head;
     let amend = matches!(mode, CommitMode::Amend);
-    let plan = repo.commit_plan_with_mode(scratch.path(), snapshot, scope, amend)?;
+    let merge = if let CommitMode::Merge(status) = mode {
+        Some(status)
+    } else {
+        None
+    };
+    let plan = if let Some(status) = merge {
+        status.verify_for_commit()?;
+        // This path never accepts partial selection. Compare porcelain v2
+        // modes, object IDs and both file groups under the real index lock.
+        let index = scratch.path().join("merge-index");
+        repo.copy_index(&index)?;
+        if repo.changes(Some(&index))? != *snapshot {
+            return Err(tr!(MERGE_REVIEW_CHANGED).into());
+        }
+        CommitPlan {
+            tree: repo.write_tree(&index)?,
+            original: Entries::default(),
+            remaining_entries: Entries::default(),
+            commit_index: index.clone(),
+            remaining: index,
+        }
+    } else {
+        repo.ensure_ordinary_commit()?;
+        repo.commit_plan_with_mode(scratch.path(), snapshot, scope, amend)?
+    };
     if let CommitMode::New(preview) = mode
         && (plan.original != preview.expected_index
             || plan.tree != preview.expected_tree
@@ -205,7 +249,13 @@ fn execute_commit(
     }
     lock.prepare(&plan.remaining)?;
     repo.verify_current(head)?;
-    let (mut command, guard) = repo.guarded_commit_command(scratch.path(), head, &plan, amend)?;
+    let (mut command, guard) = repo.guarded_commit_command(
+        scratch.path(),
+        head,
+        &plan,
+        amend,
+        merge.filter(|s| !s.is_squash()).map(|s| s.merge_head()),
+    )?;
     command.args(["commit", "--file=-"]);
     if amend {
         command.arg("--amend");
@@ -216,7 +266,9 @@ fn execute_commit(
     if options.no_verify {
         command.arg("--no-verify");
     }
-    let task = if amend {
+    let task = if merge.is_some() {
+        tr!(MERGE_FAILED_COMPLETE_MERGE_COMMIT)
+    } else if amend {
         tr!(COMMIT_CHECK_AMEND_FAILED)
     } else {
         tr!(COMMIT_CHECK_COMMIT_FAILED)
@@ -748,6 +800,7 @@ impl Repo<'_> {
         head: &ChangesHead,
         plan: &CommitPlan,
         amend: bool,
+        second_parent: Option<&str>,
     ) -> Result<(Command, CommitGuard), String> {
         // Let this worktree's Git resolve relative paths, linked worktrees,
         // conditional configuration and platform-specific paths in one call.
@@ -763,7 +816,10 @@ impl Repo<'_> {
             root,
             &os_bytes(line(&resolved)?)?,
         ));
-        let parents = if amend {
+        let parents = if let Some(other) = second_parent {
+            let first = head.oid.as_deref().ok_or(STALE_CHECKOUT.get())?;
+            std::ffi::OsString::from(format!("{first} {other}"))
+        } else if amend {
             // An amend replaces HEAD and retains its parents, including zero
             // parents for a root commit and every parent of a merge.
             let oid = head.oid.as_deref().ok_or(STALE_CHECKOUT.get())?;
