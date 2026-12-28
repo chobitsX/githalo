@@ -563,7 +563,7 @@ pub struct Workspace {
     pub board_version: u64,
     // Unlike status updates, only catalog changes can add/remove or repair a tab.
     pub catalog_version: u64,
-    preferred_start: Vec<WorktreeId>,
+    preferred_start: Option<Vec<WorktreeId>>,
     pub groups: Vec<GroupView>,
     pub repos: Vec<RepoRow>,
     pub group_containers: BTreeMap<GroupId, GroupContainer>,
@@ -709,7 +709,7 @@ impl Workspace {
                 ready: false,
                 board_version: 0,
                 catalog_version: 0,
-                preferred_start: Vec::new(),
+                preferred_start: None,
                 groups: vec![],
                 repos: vec![],
                 group_containers: BTreeMap::new(),
@@ -821,10 +821,11 @@ impl Workspace {
     }
 
     /// Set before the registry response arrives. Do not briefly load an
-    /// unrelated repository before reactivating the last retained tab.
+    /// unrelated repository before reactivating the last tab. An empty list
+    /// explicitly requests the overview, even if the registry has entries.
     pub fn prefer_initial_tabs(&mut self, ids: Vec<WorktreeId>) {
         if !self.ready {
-            self.preferred_start = ids;
+            self.preferred_start = Some(ids);
         }
     }
 
@@ -2327,18 +2328,21 @@ impl Workspace {
             });
         }
         self.rebuild_auto_fetch_scope();
-        let startup = std::mem::take(&mut self.preferred_start);
+        let startup = self.preferred_start.take();
+        let restoring = startup.is_some();
         let id = self
             .selected
             .filter(|id| self.repo(*id).is_some())
-            .or_else(|| startup.into_iter().find(|id| self.repo(*id).is_some()))
-            .or_else(|| {
-                if self.browse.explicit_empty {
-                    None
-                } else {
-                    self.repos.first().map(|r| r.target.id)
-                }
+            .or_else(|| match startup {
+                Some(ids) => ids.into_iter().find(|id| self.repo(*id).is_some()),
+                None if self.browse.explicit_empty => None,
+                None => self.repos.first().map(|r| r.target.id),
             });
+        if restoring && id.is_none() {
+            // Keep refreshes from opening an unrelated row. With a brand-new
+            // registry the first repository added by the user can still open.
+            self.browse.explicit_empty = !self.repos.is_empty();
+        }
         let target_changed = previous != id.and_then(|id| self.repo(id)).map(|r| r.target.clone());
         if target_changed {
             self.active_linked = None;

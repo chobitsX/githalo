@@ -382,6 +382,43 @@ fn project_file_rename_reclassifies_spreadsheet_and_clears_stale_text_version() 
 }
 
 #[test]
+fn startup_only_opens_saved_tabs_and_respects_an_explicitly_empty_session() {
+    let directory = tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let database = root.join("workspace.sqlite3");
+    let first = clone_worktree(&root, Path::new(BUNDLE), "first", "local");
+    let second = clone_worktree(&root, Path::new(BUNDLE), "second", "upstream");
+    let mut registry = Registry::open(&database).unwrap();
+    let first_id = registry.register(&first, None).unwrap();
+    let second_id = registry.register(&second, None).unwrap();
+    drop(registry);
+
+    let missing = WorktreeId::new(999).unwrap();
+    let reopen = |tabs| {
+        let (mut workspace, updates) = Workspace::new(database.clone());
+        workspace.prefer_initial_tabs(tabs);
+        let mut harness = Harness { workspace, updates };
+        harness.wait("read the saved catalog", |w| w.catalog_version > 0);
+        harness
+    };
+    for (index, tabs) in [vec![], vec![missing]].into_iter().enumerate() {
+        let mut harness = reopen(tabs);
+        assert!(harness.workspace.selected.is_none());
+        assert!(!harness.workspace.history_loading);
+        harness.create_group(&format!("refresh {index}"));
+        assert!(harness.workspace.selected.is_none());
+        assert!(harness.workspace.commits.is_empty());
+        harness.workspace.dispatch(Action::Select(second_id));
+        assert_eq!(harness.workspace.selected, Some(second_id));
+    }
+
+    let mut harness = reopen(vec![missing, second_id, first_id]);
+    assert_eq!(harness.workspace.selected, Some(second_id));
+    harness.wait("load the restored worktree", settled);
+    assert_eq!(harness.workspace.selected_commit.as_deref(), Some(UPSTREAM));
+}
+
+#[test]
 fn selections_and_project_files_follow_the_worktree_and_groups_reopen() {
     let directory = tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();

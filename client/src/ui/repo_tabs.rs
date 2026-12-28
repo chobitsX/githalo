@@ -136,6 +136,43 @@ struct Rail {
     recency: Vec<WorktreeId>,
 }
 impl Rail {
+    fn from_preferences(prefs: &AppPreferences) -> Self {
+        let mut rail = Self {
+            ids: prefs
+                .open_tabs
+                .iter()
+                .copied()
+                .filter_map(WorktreeId::new)
+                .collect(),
+            preview: prefs.preview_tab.and_then(WorktreeId::new),
+            recency: prefs
+                .recent_repos
+                .iter()
+                .rev()
+                .copied()
+                .filter_map(WorktreeId::new)
+                .collect(),
+            ..Self::default()
+        };
+        rail.rebuild();
+        if let Some(active) = prefs.active_tab.and_then(WorktreeId::new)
+            && rail.positions.contains_key(&active)
+        {
+            rail.open(active, false);
+        }
+        rail
+    }
+
+    fn startup_order(&self) -> Vec<WorktreeId> {
+        // Older profiles only recorded pinned tabs and recent visits.
+        self.recency
+            .iter()
+            .rev()
+            .chain(&self.ids)
+            .copied()
+            .collect()
+    }
+
     fn rebuild(&mut self) {
         self.positions = self
             .ids
@@ -212,7 +249,7 @@ impl Slide {
 pub(super) struct RepoTabs {
     rail: Rail,
     views: BTreeMap<WorktreeId, Bookmark>,
-    startup: Option<Vec<WorktreeId>>,
+    startup: Option<Rail>,
     scroll: f32,
     slide: Option<Slide>,
     room: f32,
@@ -227,18 +264,17 @@ pub(super) struct RepoTabs {
     last_catalog: u64,
 }
 impl RepoTabs {
-    pub fn new(prefs: &AppPreferences, cx: &mut Context<DesktopView>) -> Self {
+    pub fn new(
+        prefs: &AppPreferences,
+        workspace: &mut Workspace,
+        cx: &mut Context<DesktopView>,
+    ) -> Self {
+        let startup = Rail::from_preferences(prefs);
+        workspace.prefer_initial_tabs(startup.startup_order());
         Self {
             rail: Rail::default(),
             views: Default::default(),
-            startup: Some(
-                prefs
-                    .open_tabs
-                    .iter()
-                    .copied()
-                    .filter_map(WorktreeId::new)
-                    .collect(),
-            ),
+            startup: Some(startup),
             scroll: 0.,
             slide: None,
             room: 0.,
@@ -250,20 +286,20 @@ impl RepoTabs {
             pending_file: None,
             drawer: false,
             narrow: false,
-            last_catalog: u64::MAX,
+            last_catalog: 0,
         }
     }
     pub fn ids(&self) -> &[WorktreeId] {
         &self.rail.ids
     }
-    pub fn pinned(&self) -> Vec<i64> {
-        self.startup
-            .as_ref()
-            .unwrap_or(&self.rail.ids)
-            .iter()
-            .filter(|&&id| Some(id) != self.rail.preview)
-            .map(|id| id.get())
-            .collect()
+    pub fn session(&self) -> (Vec<i64>, Option<i64>, Option<i64>) {
+        // A preferences write can precede the first successful registry read.
+        let rail = self.startup.as_ref().unwrap_or(&self.rail);
+        (
+            rail.ids.iter().map(|id| id.get()).collect(),
+            rail.recency.last().map(|id| id.get()),
+            rail.preview.map(|id| id.get()),
+        )
     }
     pub fn contains(&self, id: WorktreeId) -> bool {
         self.rail.positions.contains_key(&id)
@@ -334,35 +370,21 @@ impl Layout {
 }
 
 impl DesktopView {
-    pub(super) fn sync_catalog_tabs(&mut self) {
-        if !self.workspace.ready {
-            return;
-        }
-        if self.repo_tabs.last_catalog == self.workspace.catalog_version
-            && self.repo_tabs.startup.is_none()
-        {
-            return;
+    pub(super) fn sync_catalog_tabs(&mut self) -> bool {
+        // Both versions start at zero. A registry error can set ready
+        // without delivering a catalog, so keep the saved session until then.
+        if self.repo_tabs.last_catalog == self.workspace.catalog_version {
+            return false;
         }
         self.repo_tabs.last_catalog = self.workspace.catalog_version;
         let rail = &mut self.repo_tabs.rail;
         if let Some(saved) = self.repo_tabs.startup.take() {
-            rail.ids = saved
-                .into_iter()
-                .filter(|id| self.workspace.repo(*id).is_some())
-                .collect();
-            rail.rebuild();
-            rail.recency = self
-                .recent_repos
-                .iter()
-                .rev()
-                .copied()
-                .filter_map(WorktreeId::new)
-                .filter(|id| rail.positions.contains_key(id))
-                .collect();
+            *rail = saved;
         }
         let before = rail.ids.len();
         rail.ids.retain(|id| self.workspace.repo(*id).is_some());
-        if before != rail.ids.len() {
+        let mut changed = before != rail.ids.len();
+        if changed {
             rail.rebuild();
             self.repo_tabs.slide = None;
         }
@@ -372,11 +394,14 @@ impl DesktopView {
                 .is_some_and(|r| r.target == b.target)
         });
         if let Some(id) = self.workspace.selected
-            && !rail.positions.contains_key(&id)
-            && let Some(expired) = rail.open(id, false)
+            && rail.recency.last() != Some(&id)
         {
-            self.repo_tabs.views.remove(&expired);
+            if let Some(expired) = rail.open(id, false) {
+                self.repo_tabs.views.remove(&expired);
+            }
+            changed = true;
         }
+        changed
     }
     pub(super) fn retain_active_tab(&mut self) {
         if let Some(id) = self.workspace.selected
@@ -1227,6 +1252,39 @@ mod tests {
         let mut superseded = bookmark();
         assert!(PendingTabFile::take_ready(&mut superseded, &workspace).is_none());
         assert!(superseded.is_none());
+    }
+
+    #[test]
+    fn restored_preview_keeps_its_slot_and_active_tab_beats_recent_visits() {
+        let prefs = AppPreferences {
+            open_tabs: vec![3, 2, 1],
+            recent_repos: vec![4, 1, 3],
+            active_tab: Some(2),
+            preview_tab: Some(2),
+            ..Default::default()
+        };
+        let mut rail = Rail::from_preferences(&prefs);
+        assert_eq!(rail.ids, [id(3), id(2), id(1)]);
+        assert_eq!(rail.startup_order()[0], id(2));
+        assert_eq!(rail.last_other(id(2)), Some(id(1)));
+        assert_eq!(rail.open(id(4), false), Some(id(2)));
+        assert_eq!(rail.ids, [id(3), id(4), id(1)]);
+        assert_eq!(rail.preview, Some(id(4)));
+    }
+
+    #[test]
+    fn legacy_profiles_only_reopen_retained_tabs() {
+        let mut prefs = AppPreferences {
+            open_tabs: vec![1, 2],
+            recent_repos: vec![3, 2, 1],
+            ..Default::default()
+        };
+        let rail = Rail::from_preferences(&prefs);
+        assert_eq!(rail.preview, None);
+        assert_eq!(rail.startup_order()[0], id(2));
+        assert!(!rail.startup_order().contains(&id(3)));
+        prefs.open_tabs.clear();
+        assert!(Rail::from_preferences(&prefs).startup_order().is_empty());
     }
 
     #[test]

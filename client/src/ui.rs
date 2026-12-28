@@ -506,6 +506,8 @@ pub struct DesktopView {
     sidebar_list_state: ListState,
     recent_repos: Vec<i64>,
     repo_tabs: repo_tabs::RepoTabs,
+    window_placement: Option<i18n::WindowPlacement>,
+    placement_save: Option<gpui::Task<()>>,
     cross: cross_search::CrossSearch,
     adopt_nested_scroll: UniformListScrollHandle,
     overlay: Option<Overlay>,
@@ -769,15 +771,7 @@ impl DesktopView {
         window.set_rem_size(px(16. * (ui_scale as f32 / 100.)));
         code_style::apply_code_style(&prefs.code_style_snapshot());
         let (mut workspace, updates) = Workspace::new(database_path());
-        let initial = prefs
-            .recent_repos
-            .iter()
-            .filter(|id| prefs.open_tabs.contains(id))
-            .chain(prefs.open_tabs.iter())
-            .copied()
-            .filter_map(WorktreeId::new)
-            .collect();
-        workspace.prefer_initial_tabs(initial);
+        let repo_tabs = repo_tabs::RepoTabs::new(&prefs, &mut workspace, cx);
         workspace.first_parent = prefs.history_first_parent;
         workspace.show_changes_to_parents = prefs.show_changes_to_parents;
         workspace.diff_ignore_whitespace = prefs.diff_ignore_whitespace;
@@ -848,10 +842,10 @@ impl DesktopView {
                         if catalog != view.workspace.catalog_version {
                             order_changed |= view.prune_nested_order_holds();
                         }
-                        if order_changed {
+                        let tabs_changed = view.sync_catalog_tabs();
+                        if order_changed || tabs_changed {
                             view.save_preferences();
                         }
-                        view.sync_catalog_tabs();
                         view.restore_tab_file();
                         view.sync_history_view(cx);
                         view.sync_branches_panel(None, cx);
@@ -875,17 +869,32 @@ impl DesktopView {
             }
         })
         .detach();
-        cx.on_app_quit(|view, cx| {
-            let finish = view.workspace.stop_auto_fetch();
-            // GPUI bounds the shutdown wait. Do not start a writer or
-            // enqueue another snapshot just because the app is closing.
+        // The last window can be released before the app's quit observers
+        // run. The writer barrier must still drain any final queued snapshot.
+        let quitting = cx.weak_entity();
+        App::on_app_quit(cx, move |cx| {
+            let finish = quitting.update(cx, |view, cx| {
+                view.flush_window_placement();
+                let finish = view.workspace.stop_auto_fetch();
+                cx.background_executor().spawn(async move { finish() })
+            });
             let pending = PREFS_WRITER.get().map(pending_preferences);
-            cx.background_executor().spawn(async move {
-                finish();
+            async move {
+                if let Ok(finish) = finish {
+                    finish.await;
+                }
                 if let Some(pending) = pending {
                     let _ = pending.recv().await;
                 }
-            })
+            }
+        })
+        .detach();
+        cx.observe_window_bounds(window, |view, window, cx| {
+            view.track_window_placement(window, false, cx);
+        })
+        .detach();
+        cx.observe_window_display(window, |view, window, cx| {
+            view.track_window_placement(window, true, cx);
         })
         .detach();
         cx.observe_window_visibility(window, |view, visibility, _, cx| {
@@ -953,7 +962,6 @@ impl DesktopView {
         let hovered_hint_bar = cx.new(|_| HoveredHintBar::new());
         let mut branches_ui = branches::BranchesPanelUi::new(cx);
         branches_ui.width = Some(px(prefs.branch_pane_width as f32));
-        let repo_tabs = repo_tabs::RepoTabs::new(&prefs, cx);
         let file_viewer_ui = file_viewer::FileViewerUi::new(window, cx);
         let worktrees_ui = worktrees::WorktreesUi::new(cx);
         let focus = cx.focus_handle();
@@ -1014,6 +1022,8 @@ impl DesktopView {
             sidebar_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
             recent_repos: prefs.recent_repos,
             repo_tabs,
+            window_placement: prefs.window_placement,
+            placement_save: None,
             cross: cross_search::CrossSearch::new(cx),
             adopt_nested_scroll: UniformListScrollHandle::new(),
             overlay: None,
@@ -1186,6 +1196,7 @@ impl DesktopView {
         if let Some((update, settings)) = startup_proxy {
             view.apply_proxy_settings_in_background(update, settings, None, cx);
         }
+        view.track_window_placement(window, true, cx);
         view.refresh_app_menus(cx);
         view.restart_auto_update_loop(true, cx);
         view.restart_auto_fetch_loop(cx);
@@ -1270,11 +1281,65 @@ impl DesktopView {
         }
     }
 
+    fn track_window_placement(
+        &mut self,
+        window: &Window,
+        display_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let state = window.inner_window_bounds();
+        let bounds = state.get_bounds();
+        let width = f32::from(bounds.size.width).round() as u32;
+        let height = f32::from(bounds.size.height).round() as u32;
+        if width == 0 || height == 0 {
+            return;
+        }
+        // Enumerate displays only when the monitor changes, not on every
+        // resize. GPUI reports the normal restore frame for native fullscreen.
+        let display = if display_changed || self.window_placement.is_none() {
+            window
+                .display(cx)
+                .and_then(|d| d.uuid().ok())
+                .map(|id| id.as_u128())
+        } else {
+            self.window_placement.and_then(|p| p.display)
+        };
+        let placement = i18n::WindowPlacement {
+            display,
+            x: f32::from(bounds.origin.x).round() as i32,
+            y: f32::from(bounds.origin.y).round() as i32,
+            width,
+            height,
+            maximized: matches!(state, gpui::WindowBounds::Maximized(_)),
+        };
+        // Observing the default frame alone should not rewrite a new or
+        // unreadable profile. The next change will include the measured frame.
+        let Some(previous) = self.window_placement.replace(placement) else {
+            return;
+        };
+        if previous == placement {
+            return;
+        }
+        self.placement_save = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = view.update(cx, |view, _| view.flush_window_placement());
+        }));
+    }
+
+    fn flush_window_placement(&mut self) {
+        if self.placement_save.take().is_some() {
+            self.save_preferences();
+        }
+    }
+
     pub(super) fn save_preferences(&self) {
         self.save_preferences_with_completion(None);
     }
 
     fn save_preferences_with_completion(&self, completion: Option<PreferencesSaveCompletion>) {
+        let (open_tabs, active_tab, preview_tab) = self.repo_tabs.session();
         let prefs = AppPreferences {
             language: self.language_pref,
             theme: self.theme_pref,
@@ -1337,7 +1402,10 @@ impl DesktopView {
             last_update_check_epoch: self.last_update_check_epoch,
             skipped_update_version: self.skipped_update_version.clone(),
             recent_repos: self.recent_repos.clone(),
-            open_tabs: self.repo_tabs.pinned(),
+            open_tabs,
+            active_tab,
+            preview_tab,
+            window_placement: self.window_placement,
             remember_sidebar_width: self.remember_sidebar_width,
             show_repository_notes: self.show_repository_notes,
             sidebar_width: self.sidebar_width,
@@ -2122,6 +2190,7 @@ impl DesktopView {
             }
             WindowCloseAction::QuitApp => self.quit_app(cx),
             WindowCloseAction::CloseWindow => {
+                self.flush_window_placement();
                 self.destroy_popup_menu(cx);
                 return true;
             }

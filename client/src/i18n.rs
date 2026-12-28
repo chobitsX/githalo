@@ -524,6 +524,33 @@ pub const COMMIT_DETAILS_SPLIT_SCALE: u16 = 1_000;
 /// until the child is confirmed clean. The saved order itself is independent.
 pub type NestedOrderHolds = BTreeMap<i64, BTreeMap<i64, u64>>;
 
+/// Normal window frame in logical pixels. A display ID is only a hint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WindowPlacement {
+    pub display: Option<u128>,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub maximized: bool,
+}
+
+impl WindowPlacement {
+    fn parse(value: &str) -> Option<Self> {
+        let mut fields = value.trim().split(',');
+        let placement = Self {
+            x: fields.next()?.parse().ok()?,
+            y: fields.next()?.parse().ok()?,
+            width: fields.next()?.parse().ok()?,
+            height: fields.next()?.parse().ok()?,
+            maximized: fields.next()?.parse().ok()?,
+            display: u128::from_str_radix(fields.next()?, 16).ok(),
+        };
+        (fields.next().is_none() && placement.width > 0 && placement.height > 0)
+            .then_some(placement)
+    }
+}
+
 /// Persisted lightweight desktop preferences stored next to the workspace database.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPreferences {
@@ -619,8 +646,11 @@ pub struct AppPreferences {
     pub skipped_update_version: String,
     /// Most recently visited worktree IDs, newest first.
     pub recent_repos: Vec<i64>,
-    /// Only retained registrations, in visual order. Never persist draft contents here.
+    /// Registered worktrees in tab order, including the replaceable preview.
     pub open_tabs: Vec<i64>,
+    pub active_tab: Option<i64>,
+    pub preview_tab: Option<i64>,
+    pub window_placement: Option<WindowPlacement>,
     pub remember_sidebar_width: bool,
     pub show_repository_notes: bool,
     /// Last manually chosen repository sidebar width in logical pixels.
@@ -733,6 +763,9 @@ impl Default for AppPreferences {
             skipped_update_version: String::new(),
             recent_repos: Vec::new(),
             open_tabs: Vec::new(),
+            active_tab: None,
+            preview_tab: None,
+            window_placement: None,
             remember_sidebar_width: true,
             show_repository_notes: true,
             sidebar_width: None,
@@ -980,6 +1013,9 @@ impl AppPreferences {
                 "auto_fetch_background" => prefs.auto_fetch_background = parse_bool(value),
                 "auto_fetch_on_focus" => prefs.auto_fetch_on_focus = parse_bool(value),
                 "open_tabs" => prefs.open_tabs = parse_id_list(value),
+                "active_tab" => prefs.active_tab = value.trim().parse().ok(),
+                "preview_tab" => prefs.preview_tab = value.trim().parse().ok(),
+                "window_placement" => prefs.window_placement = WindowPlacement::parse(value),
                 "show_repository_notes" => prefs.show_repository_notes = parse_bool(value),
                 "remember_sidebar_width" => prefs.remember_sidebar_width = parse_bool(value),
                 "sidebar_width" => prefs.sidebar_width = parse_pane_width(value),
@@ -1103,6 +1139,8 @@ impl AppPreferences {
         if saved_online && !saved_matching {
             prefs.automatic_avatar_default = false;
         }
+        prefs.active_tab = prefs.active_tab.filter(|id| prefs.open_tabs.contains(id));
+        prefs.preview_tab = prefs.preview_tab.filter(|id| prefs.open_tabs.contains(id));
         let (source, url) = prefs.validated_update_source();
         prefs.update_mirror_url = url;
         prefs.update_download_source = source;
@@ -1256,6 +1294,22 @@ impl AppPreferences {
             "open_tabs={tabs}\nbranch_pane_width={}\nbranch_pane_height={}\nreduce_motion={}\n",
             self.branch_pane_width, self.branch_pane_height, self.reduce_motion
         ));
+        if let Some(id) = self.active_tab {
+            content.push_str(&format!("active_tab={id}\n"));
+        }
+        if let Some(id) = self.preview_tab {
+            content.push_str(&format!("preview_tab={id}\n"));
+        }
+        if let Some(placement) = self.window_placement {
+            let display = placement
+                .display
+                .map(|id| format!("{id:032x}"))
+                .unwrap_or_default();
+            content.push_str(&format!(
+                "window_placement={},{},{},{},{},{display}\n",
+                placement.x, placement.y, placement.width, placement.height, placement.maximized
+            ));
+        }
         if !self.avatar_projects.is_empty() {
             let projects = self
                 .avatar_projects
@@ -1671,6 +1725,16 @@ mod tests {
             automatic_avatar_default: true,
             avatar_projects: [(4, "a".repeat(64))].into_iter().collect(),
             open_tabs: vec![8, 12],
+            active_tab: Some(12),
+            preview_tab: Some(8),
+            window_placement: Some(WindowPlacement {
+                display: Some(u128::MAX),
+                x: -1280,
+                y: 42,
+                width: 1170,
+                height: 750,
+                maximized: true,
+            }),
             show_repository_notes: false,
             remember_sidebar_width: true,
             sidebar_width: Some(640),
@@ -1699,6 +1763,34 @@ mod tests {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn session_rejects_invalid_frames_and_references_to_closed_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        fs::write(&path, "preview_tab=4\nactive_tab=3\nopen_tabs=2,2,-1,4,bad\nwindow_placement=-30,10,1200,800,false,\n").unwrap();
+        let prefs = AppPreferences::load(&path);
+        assert_eq!(prefs.open_tabs, [2, 4]);
+        assert_eq!(prefs.active_tab, None);
+        assert_eq!(prefs.preview_tab, Some(4));
+        assert_eq!(prefs.window_placement.unwrap().display, None);
+        for bad in [
+            "1,2,3",
+            "1,2,0,300,false,",
+            "1,-2,500,-4,false,",
+            "NaN,3,4,5,true,",
+        ] {
+            assert!(WindowPlacement::parse(bad).is_none());
+        }
+        fs::write(
+            &path,
+            "open_tabs=\nactive_tab=2\npreview_tab=4\nrecent_repos=2,4\n",
+        )
+        .unwrap();
+        let prefs = AppPreferences::load(&path);
+        assert!(prefs.open_tabs.is_empty());
+        assert_eq!((prefs.active_tab, prefs.preview_tab), (None, None));
     }
 
     #[test]
