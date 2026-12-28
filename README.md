@@ -47,7 +47,9 @@
 | :---: | :---: | :---: | :---: | :---: |
 | Native macOS DMG<br /><sub>No Electron · No JVM</sub> | 17,500+ line diff<br /><sub>Instant open · Async highlight</sub> | 100-tab warm switch<br /><sub>First readable history frame</sub> | 30+ commit net diff<br /><sub>Batched CLI in ~15 ms</sub> | Native Git CLI<br /><sub>SSH · GPG · Hooks ready</sub> |
 
-> Open source and free (`Apache-2.0`). Signed &amp; notarized **macOS DMG (Apple Silicon &amp; Intel)**, **Windows x64 installer / portable ZIP (with native WSL2 routing)**, and **Ubuntu amd64 DEB**. See the [AppImage instructions](#linux-x86-64-appimage) for other Linux distributions. [Download from GitHub Releases →](https://github.com/chobitsX/githalo/releases/latest)
+> **macOS** · Install with [Homebrew](#macos) using `brew install --cask githalo` or download a signed and notarized DMG for Apple Silicon or Intel.
+>
+> [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest) also offers a **Windows x64 installer or portable ZIP** with WSL2 support, an **Ubuntu amd64 DEB** and an [AppImage for other Linux distributions](#linux-x86-64-appimage).
 
 ---
 
@@ -293,11 +295,17 @@ cargo test --release --locked --no-default-features --test integration first_rel
 
 ## Installation & Quick Start
 
-GitHalo requires **Git 2.43+** (needs `git fetch --porcelain`, `git show-ref --exists`, and `git merge-file --object-id` for partial hunk commits). Download a package from **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)**, launch GitHalo, and press `⌘O` / `Ctrl+O` to add a local repository.
+GitHalo requires **Git 2.43+** (needs `git fetch --porcelain`, `git show-ref --exists`, and `git merge-file --object-id` for partial hunk commits). Install via Homebrew on macOS or download a package from **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)**. Launch GitHalo and press `⌘O` / `Ctrl+O` to add a local repository.
 
 ### macOS
 
-Download the `.dmg` matching your Mac and drag **GitHalo.app** into `/Applications`:
+On macOS 13 or later, the [official Homebrew cask](https://formulae.brew.sh/cask/githalo) selects the right build for your Mac (Apple Silicon or Intel). Run this command in Terminal.
+
+```sh
+brew install --cask githalo
+```
+
+To install manually, download the `.dmg` for your Mac from [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest) and drag **GitHalo.app** into `/Applications`.
 
 - **Apple Silicon (M1 / M2 / M3 / M4+)**: `GitHalo-<version>-macos-arm64.dmg`
 - **Intel Mac (x86_64)**: `GitHalo-<version>-macos-x86_64.dmg`
@@ -399,8 +407,8 @@ Workspace registrations, group memberships, and fetch history are stored locally
 
 | Platform | Status | Notes |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | Verified | Desktop UI and 440+ automated regression tests verified on Apple Silicon |
-| **macOS (Intel x64)** | Prebuilt DMG | Dedicated signed & notarized `macos-x86_64.dmg` built via GPUI Metal backend |
+| **macOS (Apple Silicon)** | [Homebrew or DMG](#macos) | Desktop UI and 440+ automated regression tests verified on Apple Silicon |
+| **macOS (Intel x64)** | [Homebrew or DMG](#macos) | Dedicated signed & notarized `macos-x86_64.dmg` built via GPUI Metal backend |
 | **Ubuntu amd64** | Prebuilt DEB | [Installation instructions](#ubuntu-amd64) · Window controls tested in a virtual GNOME Wayland session |
 | **Other Linux distributions** | Experimental | [x86-64 AppImage](#linux-x86-64-appimage) or native Wayland / X11 builds from source |
 | **Windows (x64 & WSL2)** | Tested on Windows 11 | Native GPUI desktop client with WSL2 `wsl.exe` auto-routing, installer, and portable ZIP |
@@ -408,7 +416,7 @@ Workspace registrations, group memberships, and fetch history are stored locally
 **Upcoming Focus Areas**
 - Custom themes & user-defined color schemes
 - Git Submodules & Git LFS management
-- Additional Linux package formats and Homebrew Cask distribution
+- Additional Linux package formats
 
 ---
 

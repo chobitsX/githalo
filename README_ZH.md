@@ -47,7 +47,9 @@
 | :---: | :---: | :---: | :---: | :---: |
 | 原生安装包体积<br /><sub>无 Electron / 无 JVM</sub> | 17,500+ 行大文件 Diff<br /><sub>点击即开 · 后台异步高亮</sub> | 百仓标签热切换<br /><sub>首帧画出可读历史</sub> | 30+ 跨分支提交聚合<br /><sub>批量管线 ~15 ms 完成</sub> | 本机 Git CLI 兼容<br /><sub>SSH / GPG / Hooks 开箱即用</sub> |
 
-> 免费开源（Apache-2.0），现已提供 **macOS 签名公证 DMG（Apple Silicon & Intel）**、**Windows x64 安装程序 / 便携版（内置 WSL2 直连路由）** 与 **Ubuntu amd64 DEB**。其他 Linux 发行版可参考 [AppImage 使用说明](#linux-x86-64-appimage)。[前往 GitHub Releases 免费下载 →](https://github.com/chobitsX/githalo/releases/latest)
+> **macOS** · 已安装 [Homebrew](#macos) 的用户可在终端运行 `brew install --cask githalo`。Apple Silicon 和 Intel Mac 也可下载已签名并公证的 DMG。
+>
+> [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest) 还提供 **Windows x64 安装程序和便携 ZIP**（支持 WSL2）、**Ubuntu amd64 DEB** 及[适用于其他 Linux 发行版的 AppImage](#linux-x86-64-appimage)。
 
 ---
 
@@ -293,11 +295,17 @@ cargo test --release --locked --no-default-features --test integration first_rel
 
 ## 安装与快速开始
 
-运行 GitHalo 需要可用的 **Git 2.43+**（使用 `git fetch --porcelain`、`git show-ref --exists` 及局部块提交所需的 `git merge-file --object-id`）。前往 **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)** 下载对应平台安装包，首次启动后按 `⌘O` / `Ctrl+O` 即可添加本地仓库。
+运行 GitHalo 需要可用的 **Git 2.43+**（使用 `git fetch --porcelain`、`git show-ref --exists` 及局部块提交所需的 `git merge-file --object-id`）。macOS 可通过 Homebrew 安装，各平台安装包均可从 **[GitHub Releases](https://github.com/chobitsX/githalo/releases/latest)** 下载。首次启动后按 `⌘O` / `Ctrl+O` 即可添加本地仓库。
 
 ### macOS
 
-下载对应本机架构的 `.dmg` 安装包，将 **GitHalo.app** 拖入 `/Applications`：
+在 macOS 13 或更高版本上，[Homebrew 官方 Cask](https://formulae.brew.sh/cask/githalo) 会自动选择适用于 Apple Silicon 或 Intel 的安装包。在终端运行以下命令即可安装。
+
+```sh
+brew install --cask githalo
+```
+
+如需手动安装，请从 [GitHub Releases](https://github.com/chobitsX/githalo/releases/latest) 下载对应本机架构的 `.dmg`，将 **GitHalo.app** 拖入 `/Applications`。
 
 - **Apple Silicon（M1 / M2 / M3 / M4+）**：`GitHalo-<version>-macos-arm64.dmg`
 - **Intel Mac（x86_64）**：`GitHalo-<version>-macos-x86_64.dmg`
@@ -399,8 +407,8 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 
 | 平台 | 当前状态 | 说明 |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | 已实机验证 | 完整桌面交互与 440+ 项自动化测试回归验证 |
-| **macOS (Intel x64)** | 预编译 DMG | 独立签名并公证的 `macos-x86_64.dmg`，复用 GPUI Metal 后端 |
+| **macOS (Apple Silicon)** | [Homebrew 或 DMG](#macos) | 完整桌面交互与 440+ 项自动化测试回归验证 |
+| **macOS (Intel x64)** | [Homebrew 或 DMG](#macos) | 独立签名并公证的 `macos-x86_64.dmg`，复用 GPUI Metal 后端 |
 | **Ubuntu amd64** | 预编译 DEB | [安装说明](#ubuntu-amd64) · 已在虚拟 GNOME Wayland 会话验证窗口操作 |
 | **其他 Linux 发行版** | 实验性支持 | [x86-64 AppImage](#linux-x86-64-appimage) · 也可从源码构建 Wayland / X11 原生客户端 |
 | **Windows（x64 & WSL2）** | Windows 11 实机验证 | GPUI 原生桌面客户端，内置 WSL2 `wsl.exe` 自动路由，提供安装程序与便携 ZIP |
@@ -408,7 +416,7 @@ GITHALO_DB=/tmp/githalo-demo.sqlite3 ./client/target/release/githalo
 **后续规划**
 - 自定义主题与用户配色方案扩展
 - Git Submodules 与 Git LFS 专项工作流
-- 更多 Linux 安装包格式与 Homebrew Cask 分发
+- 更多 Linux 安装包格式
 
 ---
 
