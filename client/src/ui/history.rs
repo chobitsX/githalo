@@ -53,7 +53,7 @@ mod preview;
 mod ref_overflow;
 mod snapshot;
 mod tabs;
-pub(super) use columns::HashTarget;
+pub(super) use columns::{HashTarget, RefDrag};
 pub(super) use dock::HistoryDock;
 pub(super) use portraits::Portraits;
 pub(super) use ref_overflow::RefPopup;
@@ -1157,8 +1157,7 @@ impl DesktopView {
         let natural_width = graph
             .as_ref()
             .map_or(if linear { 16. } else { 18. }, |g| g.width);
-        let columns =
-            columns::Layout::new(width, natural_width, self.ui_scale, self.history_display);
+        let columns = columns::Layout::new(width, natural_width, self.ui_scale, self.log_display());
         self.history_details.columns.set(columns);
         // Filtering can unmount the hovered cell without sending a mouse-leave.
         if let Some(key @ ("log-hash", source)) = self.hovered_hint_bar.read(cx).row_owner
@@ -1200,6 +1199,9 @@ impl DesktopView {
                         .child(tr!(LOG_GRAPH)),
                 )
                 .child(elide(tr!(LOG_SUBJECT)).flex_1())
+                .when_some(columns.ref_column, |r, w| {
+                    r.child(self.ref_header(columns, w, cx))
+                })
                 .when_some(columns.author, |r, width| {
                     r.child(div().w(width).flex_shrink_0().child(tr!(COMMON_AUTHOR)))
                 })
@@ -1296,6 +1298,14 @@ impl DesktopView {
                         let oid = commit.oid.clone();
                         let context_oid = commit.oid.clone();
                         let exact_time = format_commit_exact_datetime(commit);
+                        let refs = ref_overflow::decorations(
+                            &view.workspace.commits,
+                            source,
+                            columns,
+                            &entity,
+                            window,
+                            cx,
+                        );
                         Some(
                             log_entry()
                                 .id(("commit", source))
@@ -1333,15 +1343,7 @@ impl DesktopView {
                                     columns,
                                     (&now, view.commit_time_format, exact_time),
                                     || view.portraits.picture(commit, 17., &entity, window),
-                                    |skip| {
-                                        ref_overflow::button(
-                                            &view.workspace.commits,
-                                            source,
-                                            skip,
-                                            &entity,
-                                            window,
-                                        )
-                                    },
+                                    refs,
                                 ))
                                 .when_some(columns.hash, |row, width| {
                                     row.child(columns::hash_cell(
@@ -1411,6 +1413,7 @@ impl DesktopView {
         };
         div()
             .key_context("CommitLog")
+            .on_scroll_wheel(cx.listener(|v, _, _, _| v.tooltip_scope.invalidate()))
             .track_focus(&self.log_focus)
             .on_action(cx.listener(|view, _: &LogSelectPrev, _, cx| {
                 view.move_commit_selection(-1, false, cx);
@@ -4185,9 +4188,10 @@ fn commit_columns(
     columns: columns::Layout,
     (now, time_format, exact_time): (&chrono::DateTime<chrono::Local>, CommitTimeFormat, String),
     avatar: impl FnOnce() -> Div,
-    overflow: impl FnOnce(usize) -> AnyElement,
+    refs: Option<AnyElement>,
 ) -> impl IntoElement {
     let subj_view = render_styled_subject(subject(commit));
+    let mut refs = refs;
 
     div()
         .flex()
@@ -4201,7 +4205,11 @@ fn commit_columns(
                 .flex_1()
                 .items_center()
                 .min_w_0()
-                .gap(px(5.))
+                .gap(px(if columns.left() && refs.is_some() {
+                    12.
+                } else {
+                    5.
+                }))
                 .when(columns.mark_merges && commit.parents.len() > 1, |row| {
                     row.child(
                         div()
@@ -4211,20 +4219,14 @@ fn commit_columns(
                             .child(icon(Icon::Merge, theme().remote_text)),
                     )
                 })
+                .when(columns.left(), |r| r.children(refs.take()))
                 .child(subj_view)
-                .when_some(columns.ref_limit(commit.refs.len()), |row, max_refs| {
-                    row.children(
-                        commit
-                            .refs
-                            .iter()
-                            .take(max_refs)
-                            .map(|r| ref_pill_compact(r).max_w(px(92.))),
-                    )
-                    .when(commit.refs.len() > max_refs, |row| {
-                        row.child(overflow(max_refs))
-                    })
+                .when(columns.ref_column.is_none(), |r| r.children(refs.take()))
+                .when_some(columns.ref_column.filter(|_| refs.is_none()), |r, w| {
+                    r.mr(w + px(8.))
                 }),
         )
+        .children(refs)
         .when_some(columns.author, |row, width| {
             row.child(
                 div()

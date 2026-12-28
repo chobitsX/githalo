@@ -44,63 +44,312 @@ fn heading(commit: &Commit, count: usize) -> String {
     tr_format!(LogFoldedRefs, count, oid = short_oid(&commit.oid))
 }
 
-pub(super) fn button(
+pub(super) fn decorations(
     page: &Arc<Vec<Commit>>,
     source: usize,
-    skip: usize,
+    layout: super::columns::Layout,
     entity: &Entity<DesktopView>,
-    window: &Window,
-) -> AnyElement {
-    let fold = Fold {
-        page: Arc::downgrade(page),
-        source,
-        skip,
-    };
-    let preview = fold.clone();
+    window: &mut Window,
+    cx: &gpui::App,
+) -> Option<AnyElement> {
     let commit = &page[source];
-    let count = commit.refs.len() - skip;
+    let count = commit.refs.len();
+    if count == 0 || !layout.has_ref_space() {
+        return None;
+    }
+    let width = layout.primary_width(count);
+    let skip = usize::from(width.is_some());
+    let first = width.map(|width| {
+        let r = &commit.refs[0];
+        let fold = Fold {
+            page: Arc::downgrade(page),
+            source,
+            skip: 0,
+        };
+        let label = gpui::SharedString::from(bounded_name(&r.name));
+        let button = primary(r, width, layout.left(), label.clone())
+            .id(("log-primary-ref", fold.page.as_ptr() as usize))
+            .aria_label(label)
+            .aria_description(kind_label(r.kind));
+        fold.button(button, true, entity, window, cx)
+    });
+    let more = (count > skip).then(|| {
+        let fold = Fold {
+            page: Arc::downgrade(page),
+            source,
+            skip,
+        };
+        let t = theme();
+        let button = div()
+            .id(("log-folded-refs", fold.page.as_ptr() as usize))
+            .aria_label(heading(commit, count - skip))
+            .child(
+                pill(
+                    format!("+{}", count - skip),
+                    t.card,
+                    t.border_strong,
+                    t.muted,
+                )
+                .hover(|s| {
+                    s.bg(rgb(t.active))
+                        .border_color(rgb(t.brand))
+                        .text_color(rgb(t.brand_text))
+                }),
+            );
+        fold.button(button, false, entity, window, cx)
+    });
+    // A single inline label needs no extra flex container on each visible row.
+    if layout.ref_column.is_none() && (first.is_none() || more.is_none()) {
+        return first.or(more);
+    }
+    Some(
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(5.))
+            .when_some(layout.ref_column, |row, w| row.w(w))
+            .children(first)
+            .children(more)
+            .into_any_element(),
+    )
+}
+
+// Bound shaping work before measuring. Leave the original name on the page
+// for copying. Do not scan the middle of a pathological packed ref.
+fn bounded_name(name: &str) -> String {
+    if name.len() <= 192 {
+        return name.to_owned();
+    }
+    let first = name.floor_char_boundary(64);
+    let last = name.ceil_char_boundary(name.len() - 120);
+    format!("{}…{}", &name[..first], &name[last..])
+}
+
+fn kind_label(kind: CommitRefKind) -> &'static str {
+    match kind {
+        CommitRefKind::Head => tr!(COMMON_CURRENT_BRANCH),
+        CommitRefKind::LocalBranch => tr!(REVIEW_LOCAL_BRANCH),
+        CommitRefKind::RemoteBranch => tr!(COMMON_REMOTE_BRANCH),
+        CommitRefKind::Tag => tr!(LOG_REF_KIND_TAG),
+    }
+}
+
+// Use complete path segments when a long local/remote name has a
+// distinguishing suffix. Both the scan and text shaping are bounded.
+fn left_name(label: gpui::SharedString, width: f32) -> gpui::SharedString {
+    let budget = ((width - 34.) / 6.4) as usize;
+    if label.len() <= budget || !label.is_ascii() {
+        return label;
+    }
+    if let Some((prefix, rest)) = label.split_once('/')
+        && let Some((_, leaf)) = rest.rsplit_once('/')
+    {
+        let available = budget.saturating_sub(prefix.len() + 3);
+        if leaf.len() <= available {
+            return format!("{prefix}/…/{leaf}").into();
+        }
+        if let Some((base, number)) = leaf.rsplit_once('-')
+            && !number.is_empty()
+            && number.bytes().all(|c| c.is_ascii_digit())
+            && let Some((_, last)) = base.rsplit_once('-')
+            && last.len() + number.len() < available
+        {
+            return format!("{prefix}/…/{last}-{number}").into();
+        }
+    }
+    label
+}
+
+fn primary(reference: &CommitRef, width: f32, left: bool, label: gpui::SharedString) -> Div {
     let t = theme();
-    // The parent row is keyed by source. Scope the hover timer to this page as
-    // well so that a refresh at the same list position cannot reuse its tooltip.
-    div()
-        .id(("log-folded-refs", fold.page.as_ptr() as usize))
-        .role(Role::Button)
-        .aria_label(heading(commit, count))
-        .tab_index(0)
-        .cursor_pointer()
-        .flex_shrink_0()
-        .rounded(px(4.))
-        .hover(|s| s.bg(rgb(t.active)))
-        .focus_visible(|s| s.bg(rgb(t.active)))
-        .child(
-            pill(format!("+{count}"), t.card, t.border_strong, t.muted).hover(|s| {
-                s.bg(rgb(t.active))
-                    .border_color(rgb(t.brand))
-                    .text_color(rgb(t.brand_text))
-            }),
-        )
-        .tooltip_show_delay(Duration::from_millis(280))
-        .tooltip(rich_tooltip(move |window| preview.preview(window)))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(
-            window.listener_for(entity, move |view, event: &gpui::ClickEvent, window, cx| {
-                cx.stop_propagation();
-                if view.overlay.is_some() || fold.refs(&view.workspace.commits).is_none() {
-                    return;
+    let (symbol, mark, bg, border, fg) = match reference.kind {
+        CommitRefKind::Head => (
+            Icon::HeadTag,
+            "● ",
+            t.brand_bg,
+            t.brand_border,
+            t.brand_text,
+        ),
+        CommitRefKind::LocalBranch => (Icon::Branch, "", t.accent_bg, t.accent_border, t.link),
+        CommitRefKind::RemoteBranch => {
+            (Icon::Globe, "", t.remote_bg, t.remote_border, t.remote_text)
+        }
+        CommitRefKind::Tag => (Icon::Tag, "⚑ ", t.warn_bg, t.warn_border, t.warning),
+    };
+    if left {
+        let (symbol, bg, border, fg) = if reference.kind == CommitRefKind::Head {
+            let fill = if githalo::theme::is_light() {
+                t.primary_bg
+            } else {
+                0x086451
+            };
+            (Icon::Branch, fill, fill, 0xffffff)
+        } else {
+            (symbol, bg, border, fg)
+        };
+        div()
+            .flex()
+            .items_center()
+            .h(rems(1.3125))
+            .px(rems(0.375))
+            .gap(rems(0.25))
+            .rounded(px(5.))
+            .border_1()
+            .border_color(rgb(border))
+            .bg(rgb(bg))
+            .child(icon_sized(symbol, fg, 12.5))
+            .child(
+                elide(left_name(label, width))
+                    .max_w(rems((width - 34.) / 16.))
+                    .text_ellipsis_middle()
+                    .text_size(rems(0.72))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(fg)),
+            )
+    } else {
+        let name = if mark.is_empty() {
+            label
+        } else {
+            format!("{mark}{label}").into()
+        };
+        pill(name, bg, border, fg)
+            .max_w(rems(width / 16.))
+            .overflow_hidden()
+            .whitespace_nowrap()
+            .text_ellipsis_middle()
+            .when(reference.kind == CommitRefKind::Head, |b| {
+                b.font_weight(FontWeight::MEDIUM)
+            })
+    }
+}
+
+impl Fold {
+    fn button(
+        self,
+        button: gpui::Stateful<Div>,
+        primary: bool,
+        entity: &Entity<DesktopView>,
+        window: &mut Window,
+        cx: &gpui::App,
+    ) -> AnyElement {
+        let preview = self.clone();
+        let t = theme();
+        let key = if primary {
+            "primary-ref-focus"
+        } else {
+            "more-ref-focus"
+        };
+        // The list owns these handles only while their rows are mounted.
+        let focus = window.with_global_id((key, self.source).into(), |id, w| {
+            w.with_element_state(id, |old: Option<gpui::FocusHandle>, _| {
+                let focus = old.unwrap_or_else(|| cx.focus_handle().tab_index(0).tab_stop(true));
+                (focus.clone(), focus)
+            })
+        });
+        let focused = window.last_input_was_keyboard() && focus.is_focused(window);
+        let mut button = button
+            .role(Role::Button)
+            .track_focus(&focus)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .rounded(px(4.))
+            .focus_visible(|s| s.border_color(rgb(t.brand)))
+            .tooltip_show_delay(Duration::from_millis(280))
+            .hoverable_tooltip(scoped_tooltip(move |w, view| {
+                let Some(view) = view else {
+                    return div();
+                };
+                if preview.refs(&view.workspace.commits).is_none() || view.ref_drag.is_some() {
+                    return div();
                 }
-                view.remember_focus(window, cx);
-                view.overlay = Some(Overlay::CommitRefs(RefPopup {
-                    fold: fold.clone(),
-                    anchor: event.position(),
-                    scroll: Default::default(),
-                    scrollbar: Default::default(),
-                    selected: None,
-                }));
-                view.overlay_focus.focus(window, cx);
-                cx.notify();
-            }),
-        )
-        .into_any_element()
+                view.ref_hint_visible.set(true);
+                let hint = preview.hint(w, primary);
+                if primary {
+                    // GPUI anchors one pixel from the pointer and can flip
+                    // above the source near the bottom edge.
+                    div().py(rems(1.1)).child(hint)
+                } else {
+                    hint
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if focused
+            && entity.read(cx).overlay.is_none()
+            && entity.read(cx).dismissed_ref_focus.as_ref() != Some(&focus)
+        {
+            let hint = self.hint(window, primary);
+            button = button
+                .relative()
+                .child(gpui::deferred(
+                    anchored()
+                        .anchor(gpui::Anchor::BottomLeft)
+                        .offset(gpui::point(px(0.), -window.rem_size() * 1.35))
+                        .snap_to_window_with_margin(px(6.))
+                        .child(hint),
+                ))
+                .on_action(
+                    window.listener_for(entity, move |v, _: &crate::ui::Dismiss, _, cx| {
+                        cx.stop_propagation();
+                        v.dismissed_ref_focus = Some(focus.clone());
+                        cx.notify();
+                    }),
+                );
+        }
+        button
+            .on_click(window.listener_for(
+                entity,
+                move |view, event: &gpui::ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    if view.overlay.is_some() || self.refs(&view.workspace.commits).is_none() {
+                        return;
+                    }
+                    view.remember_focus(window, cx);
+                    view.dismissed_ref_focus = window.focused(cx);
+                    view.overlay = Some(Overlay::CommitRefs(RefPopup {
+                        fold: self.clone(),
+                        anchor: event.position(),
+                        scroll: Default::default(),
+                        scrollbar: Default::default(),
+                        selected: Some(0),
+                    }));
+                    view.overlay_focus.focus(window, cx);
+                    cx.notify();
+                },
+            ))
+            .into_any_element()
+    }
+
+    fn hint(&self, window: &Window, primary: bool) -> Div {
+        if !primary {
+            return self.preview(window);
+        }
+        let Some(page) = self.page.upgrade() else {
+            return div();
+        };
+        let Some(first) = self.refs(&page).and_then(|rs| rs.first()) else {
+            return div();
+        };
+        let t = theme();
+        card()
+            .px(px(10.))
+            .py(px(7.))
+            .gap(px(3.))
+            .max_w((window.rem_size() * 30.).min(window.viewport_size().width - px(20.)))
+            .child(
+                div()
+                    .text_size(rems(0.71))
+                    .text_color(rgb(t.brand_text))
+                    .child(kind_label(first.kind)),
+            )
+            .child(
+                div()
+                    .text_size(rems(0.8))
+                    .line_height(rems(1.15))
+                    .text_color(rgb(t.text))
+                    .child(display_name(&first.name)),
+            )
+    }
 }
 
 // Keep pathological packed-ref names out of text shaping. Copy always
@@ -216,7 +465,11 @@ impl RefPopup {
             return div().into_any_element();
         };
         let count = refs.len();
-        let title = heading(&page[self.fold.source], count);
+        let title = if self.fold.skip == 0 {
+            tr_format!(LogRefList, oid = short_oid(&page[self.fold.source].oid))
+        } else {
+            heading(&page[self.fold.source], count)
+        };
         let viewport = window.viewport_size();
         let rem = window.rem_size();
         let row_height = rem * ROW_REMS;
@@ -430,8 +683,28 @@ mod tests {
     }
 
     #[test]
+    fn left_badges_preserve_the_identifying_suffix_and_short_names() {
+        let left_name = |name: &str, w| left_name(bounded_name(name).into(), w).to_string();
+        for n in [1842, 1843] {
+            let path = format!("feature/payment/checkout-refund-{n}");
+            assert_eq!(left_name(&path, 180.), format!("feature/…/refund-{n}"));
+        }
+        assert_eq!(left_name("main", 90.), "main");
+        assert_eq!(left_name("v0.10.20", 90.), "v0.10.20");
+        assert_eq!(
+            left_name("release/发布/版本-2", 130.),
+            "release/发布/版本-2"
+        );
+        let long = format!("feature/{}/end-448", "a".repeat(100_000));
+        let shown = left_name(&long, 140.);
+        assert!(shown.len() <= 192 && shown.ends_with("end-448"));
+    }
+
+    #[test]
     fn folded_refs_bound_text_without_splitting_utf8() {
         let long = format!("prefix/{}/末尾", "远端分支".repeat(300));
+        let row = bounded_name(&long);
+        assert!(row.len() <= 192 && row.starts_with("prefix/") && row.ends_with("/末尾"));
         let shown = display_name(&long);
         assert!(shown.len() <= 1024 && shown.starts_with("prefix/") && shown.ends_with("/末尾"));
         assert_eq!(display_name("发布/一"), "发布/一");

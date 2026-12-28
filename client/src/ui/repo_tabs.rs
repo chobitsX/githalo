@@ -696,6 +696,8 @@ impl DesktopView {
             return;
         }
         let old = self.workspace.selected;
+        self.finish_ref_drag(false, cx);
+        self.tooltip_scope.invalidate();
         if closing.as_ref().is_some_and(|t| old != Some(t.id)) {
             return;
         }
@@ -1179,6 +1181,17 @@ impl DesktopView {
                     }
                 },
             ));
+        }
+        if let Some(repo) = self.workspace.repo(id) {
+            let target = if self.workspace.selected == Some(id)
+                && let Some(active) = self.workspace.active_target()
+            {
+                super::terminal::Target::Active(active.clone(), PathBuf::new())
+            } else {
+                super::terminal::Target::Registered(repo.target.clone())
+            };
+            items.push(super::terminal::menu_item(target, cx));
+            items.push(overlay::menu_rule());
         }
         items.push(overlay::menu_item(
             "close-repo",

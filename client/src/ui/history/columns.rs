@@ -6,7 +6,9 @@ use crate::ui::{
     daily::check_indicator,
     overlay::{HistoryPanel, Overlay, menu_item, popup_shadow},
 };
-use githalo::i18n::HistoryDisplay;
+use githalo::i18n::{
+    DEFAULT_REF_WIDTH, HistoryDisplay, MAX_REF_WIDTH, MIN_REF_WIDTH, RefPlacement,
+};
 use gpui::{Anchor, Entity, Toggled, anchored};
 use std::time::Duration;
 
@@ -19,7 +21,10 @@ pub(super) struct Layout {
     pub avatars: bool,
     pub mark_merges: bool,
     subject_room: f32,
-    compact_refs: bool,
+    placement: RefPlacement,
+    scale: f32,
+    pub(super) ref_column: Option<Pixels>,
+    max_ref_width: u16,
 }
 
 impl Layout {
@@ -52,25 +57,278 @@ impl Layout {
             if display.avatars { 110. } else { 94. },
             214.,
         );
+        // Only the available pane determines the column, never the names or
+        // number of refs on a page. Preserve the requested width across zoom.
+        let max_ref_width = (((remaining - 8.) / scale - 160.).floor() as u16).min(MAX_REF_WIDTH);
+        let ref_column = (display.refs == RefPlacement::Column && max_ref_width >= MIN_REF_WIDTH)
+            .then(|| {
+                px(
+                    (f32::from(display.ref_width.clamp(MIN_REF_WIDTH, max_ref_width)) * scale)
+                        .floor(),
+                )
+            });
         Self {
             graph,
             hash,
             time,
             author,
             subject_room: remaining / scale,
-            compact_refs: display.compact_refs,
+            placement: display.refs,
+            scale,
+            ref_column,
+            max_ref_width,
             avatars: display.avatars,
             mark_merges: display.mark_merges,
         }
     }
 
-    pub(super) fn ref_limit(self, count: usize) -> Option<usize> {
-        if count == 0 || self.subject_room < 148. {
+    pub(super) fn left(self) -> bool {
+        self.placement == RefPlacement::Left
+    }
+
+    // All sizes below are logical pixels before UI scaling.
+    pub(super) fn primary_width(self, count: usize) -> Option<f32> {
+        if count == 0 || self.placement == RefPlacement::Count {
             return None;
         }
-        // A lone tag needs no overflow counter. Keep it readable at smaller widths.
-        let room = if count == 1 { 214. } else { 258. };
-        Some(usize::from(!self.compact_refs && self.subject_room >= room))
+        let room = self.subject_room;
+        let budget = if let Some(width) = self.ref_column {
+            f32::from(width) / self.scale
+        } else if self.left() {
+            (room * 0.38).min(218.).min(room - 160.)
+        } else {
+            (room * 0.42).min(264.).min(room - 140.)
+        };
+        // Reserve the folded count before sizing the label, including the
+        // gap and pill padding. A very large count may take the whole cell.
+        let counter = if count > 1 {
+            30. + 8. * (count - 1).ilog10() as f32
+        } else {
+            0.
+        };
+        let width = budget - counter;
+        (width >= if count == 1 { 72. } else { 84. }).then_some(width)
+    }
+
+    pub(super) fn has_ref_space(self) -> bool {
+        self.subject_room >= 108.
+    }
+}
+
+pub(in crate::ui) struct RefDrag {
+    origin: Pixels,
+    initial: u16,
+    current: u16,
+    max: u16,
+    scale: f32,
+    owner: Option<WorktreeId>,
+}
+
+impl RefDrag {
+    fn move_to(&mut self, x: Pixels) -> bool {
+        let width =
+            (f32::from(self.initial) + f32::from(self.origin - x) / self.scale).round() as u16;
+        let width = width.clamp(MIN_REF_WIDTH, self.max);
+        if self.current == width {
+            return false;
+        }
+        self.current = width;
+        true
+    }
+}
+
+impl DesktopView {
+    pub(super) fn log_display(&self) -> HistoryDisplay {
+        let mut settings = self.history_display;
+        if let Some(drag) = &self.ref_drag {
+            settings.ref_width = drag.current;
+        }
+        settings
+    }
+
+    pub(in crate::ui) fn move_ref_drag(&mut self, x: Pixels, cx: &mut Context<Self>) {
+        if let Some(drag) = &mut self.ref_drag
+            && drag.move_to(x)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::ui) fn finish_ref_drag(&mut self, save: bool, cx: &mut Context<Self>) -> bool {
+        let Some(drag) = self.ref_drag.take() else {
+            return false;
+        };
+        if save
+            && drag.initial != drag.current
+            && self.workspace.selected == drag.owner
+            && self.history_display.refs == RefPlacement::Column
+        {
+            self.history_display.ref_width = drag.current;
+            self.save_preferences();
+        }
+        self.tooltip_scope.invalidate();
+        cx.notify();
+        true
+    }
+
+    pub(super) fn ref_header(&self, layout: Layout, width: Pixels, cx: &mut Context<Self>) -> Div {
+        let initial = self
+            .history_display
+            .ref_width
+            .clamp(MIN_REF_WIDTH, layout.max_ref_width);
+        let dragging = self.ref_drag.is_some();
+        let hint = tr!(LOG_REF_RESIZE);
+        let grip = div()
+            .id("ref-width-grip")
+            .role(Role::Button)
+            .aria_label(hint)
+            .tab_index(0)
+            .cursor(CursorStyle::ResizeLeftRight)
+            .absolute()
+            .left(px(-9.))
+            .top_0()
+            .h_full()
+            .w(px(11.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(rgb(if dragging {
+                theme().brand
+            } else {
+                theme().border_strong
+            }))
+            .hover(|r| r.bg(rgb(theme().active)))
+            .focus_visible(|r| r.bg(rgb(theme().brand_border)))
+            .when(!dragging, |r| r.tooltip(tooltip(hint.to_owned())))
+            .child(div().h(px(15.)).w(px(2.)).bg(rgb(if dragging {
+                theme().brand
+            } else {
+                theme().border_strong
+            })))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |v, e: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    v.tooltip_scope.invalidate();
+                    if e.click_count >= 2 {
+                        v.ref_drag = None;
+                        v.history_display.ref_width = DEFAULT_REF_WIDTH;
+                        v.save_preferences();
+                    } else {
+                        v.ref_drag = Some(RefDrag {
+                            origin: e.position.x,
+                            initial,
+                            current: initial,
+                            max: layout.max_ref_width,
+                            scale: layout.scale,
+                            owner: v.workspace.selected,
+                        });
+                    }
+                    cx.notify();
+                }),
+            )
+            .on_key_down(cx.listener(move |v, e: &gpui::KeyDownEvent, _, cx| {
+                if e.keystroke.modifiers.modified() {
+                    return;
+                }
+                let width = match e.keystroke.key.as_str() {
+                    "left" => initial.saturating_add(8).min(layout.max_ref_width),
+                    "right" => initial.saturating_sub(8).max(MIN_REF_WIDTH),
+                    "enter" => DEFAULT_REF_WIDTH,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                if v.history_display.ref_width != width {
+                    v.history_display.ref_width = width;
+                    v.save_preferences();
+                    cx.notify();
+                }
+            }));
+        let label = if let Some(drag) = &self.ref_drag {
+            tr_format!(LogRefWidth, width = drag.current)
+        } else {
+            tr!(LOG_REF_DISPLAY).to_owned()
+        };
+        div()
+            .relative()
+            .w(width)
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .pl(px(4.))
+            .child(elide(label).flex_1())
+            .child(grip)
+    }
+
+    fn ref_options(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let option = |mode: RefPlacement, label: &'static str| {
+            let active = self.history_display.refs == mode;
+            div()
+                .id(("ref-placement", mode as usize))
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_selected(active)
+                .tab_index(0)
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .justify_center()
+                .h(rems(1.65))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .text_size(rems(0.74))
+                .bg(rgb(if active { t.active } else { t.card }))
+                .text_color(rgb(if active { t.brand_text } else { t.muted }))
+                .when(!active, |d| d.hover(|r| r.bg(rgb(t.hover))))
+                .focus_visible(|r| r.bg(rgb(t.brand_border)))
+                .child(elide(label))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if v.history_display.refs != mode {
+                        v.history_display.refs = mode;
+                        v.tooltip_scope.invalidate();
+                        v.save_preferences();
+                        cx.notify();
+                    }
+                }))
+        };
+        let row = || div().flex().gap(px(4.));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .mt(px(5.))
+            .p(px(6.))
+            .border_t_1()
+            .border_color(rgb(t.border))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(3.))
+                    .py(px(2.))
+                    .text_size(rems(0.69))
+                    .text_color(rgb(t.subtle))
+                    .child(tr!(LOG_REF_DISPLAY))
+                    .when(
+                        self.history_display.refs == RefPlacement::Column
+                            && self.history_details.columns.get().ref_column.is_none(),
+                        |d| d.child(tr!(LOG_DISPLAY_AUTO_HIDDEN)),
+                    ),
+            )
+            .child(
+                row()
+                    .child(option(RefPlacement::Left, tr!(LOG_REF_LEFT)))
+                    .child(option(RefPlacement::Right, tr!(LOG_REF_RIGHT))),
+            )
+            .child(
+                row()
+                    .child(option(RefPlacement::Column, tr!(LOG_REF_COLUMN)))
+                    .child(option(RefPlacement::Count, tr!(LOG_REF_COUNT))),
+            )
     }
 }
 
@@ -80,7 +338,6 @@ enum Setting {
     Author,
     Time,
     Avatars,
-    CompactRefs,
     Merges,
 }
 
@@ -91,7 +348,6 @@ impl Setting {
             Self::Author => tr!(COMMON_AUTHOR),
             Self::Time => tr!(LOG_WHEN),
             Self::Avatars => tr!(LOG_DISPLAY_AVATARS),
-            Self::CompactRefs => tr!(LOG_DISPLAY_COMPACT_REFS),
             Self::Merges => tr!(LOG_DISPLAY_MERGES),
         }
     }
@@ -102,7 +358,6 @@ impl Setting {
             Self::Author => &mut options.author,
             Self::Time => &mut options.time,
             Self::Avatars => &mut options.avatars,
-            Self::CompactRefs => &mut options.compact_refs,
             Self::Merges => &mut options.mark_merges,
         }
     }
@@ -376,8 +631,8 @@ impl DesktopView {
                     )
                     .child(settings),
             )
-            .child(self.history_option(Setting::CompactRefs, None, cx))
             .child(self.history_option(Setting::Merges, None, cx))
+            .child(self.ref_options(cx))
             .when(
                 self.history_display.hash && self.history_details.columns.get().hash.is_some(),
                 |page| {
@@ -1058,22 +1313,66 @@ mod tests {
         };
         let regular = Layout::new(px(625.), 44., 100, options);
         assert!(regular.author.is_some() && regular.time.is_some());
-        assert_eq!(regular.ref_limit(0), None);
-        assert_eq!(regular.ref_limit(1), Some(1));
-        assert_eq!(regular.ref_limit(5000), Some(0));
+        assert_eq!(regular.primary_width(0), None);
+        assert!(regular.primary_width(1).is_some());
+        assert!(regular.has_ref_space());
+        assert_eq!(regular.primary_width(5000), None);
         let medium = Layout::new(px(500.), 44., 100, options);
         assert!(medium.author.is_none() && medium.time.is_some());
         let narrow = Layout::new(px(332.), 44., 100, options);
         assert!(narrow.author.is_none() && narrow.time.is_none());
         let wide = Layout::new(px(980.), 44., 100, options);
         assert!(wide.author.is_some() && wide.time.is_some());
-        assert_eq!(wide.ref_limit(3), Some(1));
-        options.compact_refs = true;
+        assert!(wide.primary_width(3).is_some());
+        options.refs = RefPlacement::Count;
         options.time = false;
         options.hash = false;
         let custom = Layout::new(px(500.), 44., 100, options);
         assert!(custom.author.is_some() && custom.hash.is_none() && custom.time.is_none());
-        assert_eq!(custom.ref_limit(3), Some(0));
+        assert_eq!(custom.primary_width(3), None);
+    }
+
+    #[test]
+    fn ref_column_keeps_a_subject_and_recovers_user_width_across_zoom() {
+        let opts = HistoryDisplay {
+            refs: RefPlacement::Column,
+            ref_width: 304,
+            ..Default::default()
+        };
+        for zoom in githalo::i18n::UI_SCALE_PRESETS {
+            let scale = f32::from(zoom) / 100.;
+            for w in (260..1590).step_by(13) {
+                let layout = Layout::new(px(w as f32), 92., zoom, opts);
+                if let Some(width) = layout.ref_column {
+                    assert!(layout.subject_room - (f32::from(width) + 8.) / scale >= 159.99);
+                }
+                let inline = Layout::new(px(w as f32), 92., zoom, HistoryDisplay::default());
+                assert_eq!((layout.time, layout.author), (inline.time, inline.author));
+            }
+            let full = Layout::new(px(1800.), 60., zoom, opts);
+            assert_eq!(full.ref_column, Some(px((304. * scale).floor())));
+            assert!(full.primary_width(1).unwrap() > full.primary_width(5001).unwrap());
+            assert!(Layout::new(px(300.), 60., zoom, opts).ref_column.is_none());
+        }
+    }
+
+    #[test]
+    fn ref_drag_tracks_logical_pixels_and_stops_at_the_subject() {
+        let mut drag = RefDrag {
+            origin: px(520.),
+            initial: 192,
+            current: 192,
+            max: 260,
+            scale: 1.25,
+            owner: None,
+        };
+        assert!(!drag.move_to(px(520.)));
+        assert!(drag.move_to(px(480.)));
+        assert_eq!(drag.current, 224);
+        drag.move_to(px(0.));
+        assert_eq!(drag.current, 260);
+        drag.move_to(px(900.));
+        assert_eq!(drag.current, 128);
     }
 
     fn sample(oid: String) -> Commit {

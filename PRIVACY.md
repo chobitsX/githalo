@@ -12,6 +12,8 @@ GitHalo is an open-source desktop Git client and does not require a GitHalo acco
 
 GitHalo stores repository registrations, groups, recent repository references, preferences, and synchronization state locally. To restore your session, local preferences include open repository IDs, the active and preview tabs, window size and position, and a display identifier when available. On Windows, the default application data directory is `%LOCALAPPDATA%\githalo`. Repositories, commits, and Shelf patches remain in their respective local repository locations. Downloaded updates are stored in a local cache. The Windows installer also creates local installation logs.
 
+GitHalo checks known local locations for terminal applications on demand. On macOS, it also reads their icons locally. Choosing a default saves the system terminal choice or the application path in local preferences. Opening a terminal once leaves the default unchanged. GitHalo passes the requested directory to the terminal. The test button opens the active worktree.
+
 If you configure a custom proxy, its address, bypass rules, and repository-specific settings are saved in the local preferences file. Any username or password included in a proxy URL is saved with that URL; the preferences file is not encrypted. These settings are not uploaded to the project maintainers.
 
 ### 3. Network connections
@@ -55,6 +57,8 @@ GitHalo 是开源桌面 Git 客户端，无需注册 GitHalo 账号。为提供�
 ### 2. 本地存储
 
 GitHalo 在本地保存仓库登记、分组、最近访问记录、界面偏好和同步状态等数据。为恢复上次会话，本地偏好文件会记录已打开的仓库编号、当前标签和预览标签、窗口大小与位置，以及系统可提供的显示器标识。Windows 默认数据目录为 `%LOCALAPPDATA%\githalo`。Git 仓库、提交记录及 Shelf 补丁保存在相应的本地仓库位置；下载的更新包保存在本地缓存目录。Windows 安装器还会在本地生成安装日志。
+
+GitHalo 按需在本机常用位置查找终端程序，在 macOS 上还会读取应用图标。设置默认终端时，系统终端选项或所选程序路径保存在本地偏好文件中。仅本次打开不更改默认值。打开终端时，GitHalo 会将目标目录传给终端程序。设置中的测试按钮会打开当前工作树。
 
 如果用户配置自定义代理，代理地址、绕过规则及按仓库设置将保存在本地偏好文件中。代理 URL 中包含的用户名或密码会随该 URL 一同保存；偏好文件不加密。这些设置不会上传给项目维护者。
 

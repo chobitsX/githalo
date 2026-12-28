@@ -3,8 +3,6 @@ use githalo::tr;
 use githalo::tr_format;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-#[cfg(not(windows))]
-use std::process::{Command, Stdio};
 use std::time::Duration;
 
 use githalo::git;
@@ -549,19 +547,9 @@ impl DesktopView {
         }
 
         if !is_prunable {
-            let term_path = wt.path.clone();
-            items.push(menu_item(
-                "wt-menu-terminal",
-                tr!(WORKTREE_OPEN_TERMINAL),
-                None,
+            items.push(super::terminal::menu_item(
+                super::terminal::Target::Linked(owner.clone(), wt.path.clone()),
                 cx,
-                move |view, _, window, cx| {
-                    view.close_overlay(window, cx);
-                    if let Err(err) = open_in_terminal(&term_path) {
-                        view.notice = Some(err);
-                        cx.notify();
-                    }
-                },
             ));
 
             let reveal_path = wt.path.clone();
@@ -2293,54 +2281,4 @@ fn suggest_worktree_path(owner_root: &Path, branch_or_ref: &str) -> String {
         .join(format!("{repo_name}-{suffix}"))
         .to_string_lossy()
         .into_owned()
-}
-
-fn open_in_terminal(dir: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open")
-            .args(["-a", "Terminal"])
-            .arg(dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| tr_format!(WorktreeFailedLaunchTerminal, e))
-    }
-    #[cfg(target_os = "windows")]
-    {
-        githalo::platform::open_terminal(dir)
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        use std::ffi::{OsStr, OsString};
-
-        let dir = dir.as_os_str();
-        let mut xdg_dir = OsString::from("--dir=");
-        xdg_dir.push(dir);
-        let working_dir = &[OsStr::new("--working-directory"), dir];
-        let candidates: [(&str, &[&OsStr]); 7] = [
-            ("xdg-terminal-exec", &[&xdg_dir]),
-            ("ptyxis", working_dir),
-            ("x-terminal-emulator", working_dir),
-            ("gnome-terminal", working_dir),
-            ("konsole", &[OsStr::new("--workdir"), dir]),
-            ("alacritty", working_dir),
-            ("kitty", &[OsStr::new("--directory"), dir]),
-        ];
-        for (bin, args) in candidates {
-            if Command::new(bin)
-                .args(args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .is_ok()
-            {
-                return Ok(());
-            }
-        }
-        Err(tr!(WORKTREE_NO_SUPPORTED_TERMINAL_EMULATOR_FOUND).to_owned())
-    }
 }

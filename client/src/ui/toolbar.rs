@@ -31,6 +31,7 @@ pub(super) enum PickerKind {
 
 pub(super) struct ToolbarPicker {
     kind: PickerKind,
+    target: Option<githalo::worktree::WorktreeTarget>,
     input: Entity<TextField>,
     selected: usize,
     scroll: UniformListScrollHandle,
@@ -138,6 +139,7 @@ impl DesktopView {
         input.focus_handle(cx).focus(window, cx);
         self.overlay = Some(Overlay::Toolbar(ToolbarPicker {
             kind,
+            target: self.workspace.active_target().cloned(),
             input,
             selected: 0,
             scroll: UniformListScrollHandle::new(),
@@ -320,6 +322,8 @@ impl DesktopView {
             let mut menu = div()
                 .id("toolbar-action-groups")
                 .role(Role::Menu)
+                .max_h(viewport.height - rem * (TITLEBAR_HEIGHT + 3.5))
+                .overflow_y_scroll()
                 .aria_label(tr!(TOOLBAR_AVAILABLE_ACTIONS))
                 .flex()
                 .flex_col()
@@ -651,8 +655,18 @@ mod tests {
     #[test]
     fn action_menu_has_scoped_defaults_and_keeps_other_commands_searchable() {
         let defaults = actions::action_rows("", true, None);
-        assert!(matches!(defaults.as_slice(), [first, _, _, _, last]
-            if matches!(first.command(), ToolbarAction::NewBranch) && matches!(last.command(), ToolbarAction::OpenSettings)));
+        assert!(
+            matches!(defaults.as_slice(), [first, _, _, _, terminal, last]
+            if matches!(first.command(), ToolbarAction::NewBranch) && matches!(terminal.command(), ToolbarAction::OpenTerminal) && matches!(last.command(), ToolbarAction::OpenSettings))
+        );
+        for query in ["终端", "Terminal"] {
+            assert!(
+                actions::action_rows(query, true, None)
+                    .iter()
+                    .any(|e| matches!(e.command(), ToolbarAction::OpenTerminal))
+            );
+            assert!(actions::action_rows(query, false, None).is_empty());
+        }
         let empty_workspace = actions::action_rows("", false, None);
         assert!(matches!(empty_workspace.as_slice(), [first, _, _, last]
             if matches!(first.command(), ToolbarAction::AddLocalRepo) && matches!(last.command(), ToolbarAction::OpenSettings)));

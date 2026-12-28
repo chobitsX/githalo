@@ -190,6 +190,7 @@ pub(super) enum Overlay {
 }
 
 pub(super) enum Dialog {
+    Terminal(Box<super::terminal::Picker>),
     CrossHistory,
     GroupName {
         group: Option<GroupId>,
@@ -1332,8 +1333,14 @@ impl DesktopView {
     }
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.return_to_terminal_settings(window, cx) {
+            return;
+        }
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
+        if matches!(previous, Some(Overlay::Dialog(Dialog::Settings))) {
+            self.terminal.clear_test();
+        }
         if matches!(previous, Some(Overlay::Dialog(Dialog::BatchReview))) {
             self.leave_batch_dialog();
         }
@@ -1400,6 +1407,13 @@ impl DesktopView {
     }
 
     pub(super) fn advance_focus(&self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            &self.overlay,
+            Some(Overlay::Dialog(Dialog::Terminal(form))) if form.is_settings() && form.loading()
+        ) {
+            // The input shield has no tab stops until discovery finishes.
+            return;
+        }
         let step = |window: &mut Window, cx: &mut Context<Self>| {
             if reverse {
                 window.focus_prev(cx);
@@ -1630,6 +1644,14 @@ impl DesktopView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let centered = || {
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+        };
         let backdrop = div()
             .absolute()
             .inset_0()
@@ -1756,14 +1778,32 @@ impl DesktopView {
                     )
                     .into_any_element()
             }
-            Overlay::Dialog(dialog) => div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
+            Overlay::Dialog(dialog @ Dialog::Terminal(form)) if form.is_settings() => {
+                // Keep the settings subtree at the same element path so its scroll
+                // state survives discovery, the picker and dismissal. Only the
+                // top layer handles input. Dim just the panel, and only when ready.
+                let size = window.viewport_size();
+                let mut settings = self.dialog(&Dialog::Settings, size, false, cx);
+                let mut picker = centered().id("terminal-settings-layer").child(backdrop);
+                if form.loading() {
+                    picker = picker.track_focus(&self.overlay_focus);
+                } else {
+                    settings =
+                        settings.child(div().absolute().inset_0().bg(rgba(theme().backdrop_rgba)));
+                    picker = picker.child(self.dialog(dialog, size, true, cx));
+                }
+                centered()
+                    .bg(rgba(theme().backdrop_rgba))
+                    .child(settings)
+                    .child(picker)
+                    .into_any_element()
+            }
+            Overlay::Dialog(Dialog::Terminal(form)) if !form.show => {
+                backdrop.track_focus(&self.overlay_focus).into_any_element()
+            }
+            Overlay::Dialog(dialog) => centered()
                 .child(backdrop.bg(rgba(theme().backdrop_rgba)))
-                .child(self.dialog(dialog, window.viewport_size(), cx))
+                .child(self.dialog(dialog, window.viewport_size(), true, cx))
                 .into_any_element(),
         };
         Some(gpui::deferred(overlay).with_priority(2).into_any_element())
@@ -2316,18 +2356,22 @@ impl DesktopView {
                         },
                     ));
                 }
+                items.extend([menu_item(
+                    "repository-note",
+                    if self.workspace.repository_note(id).is_some() {
+                        tr!(REPOSITORY_NOTE_EDIT_ACTION)
+                    } else {
+                        tr!(REPOSITORY_NOTE_ADD_ACTION)
+                    },
+                    None,
+                    cx,
+                    move |view, _, window, cx| view.open_repository_note(id, window, cx),
+                )]);
+                items.push(super::terminal::menu_item(
+                    super::terminal::Target::Registered(repo.target.clone()),
+                    cx,
+                ));
                 items.extend([
-                    menu_item(
-                        "repository-note",
-                        if self.workspace.repository_note(id).is_some() {
-                            tr!(REPOSITORY_NOTE_EDIT_ACTION)
-                        } else {
-                            tr!(REPOSITORY_NOTE_ADD_ACTION)
-                        },
-                        None,
-                        cx,
-                        move |view, _, window, cx| view.open_repository_note(id, window, cx),
-                    ),
                     menu_item(
                         "copy-path",
                         tr!(COMMON_COPY_REPOSITORY_PATH),
@@ -2544,15 +2588,18 @@ impl DesktopView {
         &self,
         dialog: &Dialog,
         viewport_size: gpui::Size<Pixels>,
+        active: bool,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Stateful<gpui::Div> {
         let viewport_height = viewport_size.height;
         let viewport_width = viewport_size.width;
         let mut container = div()
             .id("dialog")
-            .role(Role::Dialog)
-            .track_focus(&self.overlay_focus)
-            .tab_group()
+            .when(active, |d| {
+                d.role(Role::Dialog)
+                    .track_focus(&self.overlay_focus)
+                    .tab_group()
+            })
             .occlude()
             .w(px(364.))
             .max_h((viewport_height - px(32.)).max(px(180.)))
@@ -3421,6 +3468,13 @@ impl DesktopView {
                     .aria_label(tr!(DIALOG_CREATE_PATCH))
                     .w((viewport_width - px(96.)).clamp(px(560.), px(780.)))
                     .child(self.create_patch_dialog(form, viewport_height, cx));
+            }
+            Dialog::Terminal(form) => {
+                container = container
+                    .aria_label(form.title())
+                    .on_key_down(cx.listener(Self::terminal_key))
+                    .w((viewport_width - px(32.)).min(px(456.)))
+                    .child(self.terminal_picker(form, viewport_height, cx));
             }
             Dialog::Settings => {
                 let dialog_w = (viewport_width - px(32.)).clamp(px(580.), px(856.));

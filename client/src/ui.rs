@@ -56,6 +56,7 @@ mod spreadsheet;
 mod stash;
 mod sync_review;
 mod tag_locations;
+mod terminal;
 mod text_field;
 mod toolbar;
 mod updater_ui;
@@ -139,6 +140,7 @@ actions!(
         FocusNext,
         FocusPrevious,
         OpenCommandPalette,
+        OpenTerminal,
         OpenCommit,
         TriggerPull,
         TriggerPush,
@@ -349,6 +351,7 @@ pub fn bind_keys(cx: &mut App) {
             OpenCommandPalette,
             Some("GitClient"),
         ),
+        KeyBinding::new("ctrl-`", OpenTerminal, Some("GitClient")),
         KeyBinding::new(&format!("{mod_key}-k"), OpenCommit, Some("GitClient")),
         KeyBinding::new(
             &format!("{mod_key}-shift-k"),
@@ -577,6 +580,9 @@ pub struct DesktopView {
     pub(super) default_pull_strategy: PullStrategy,
     commit_time_format: CommitTimeFormat,
     history_display: i18n::HistoryDisplay,
+    ref_drag: Option<history::RefDrag>,
+    ref_hint_visible: std::cell::Cell<bool>,
+    dismissed_ref_focus: Option<FocusHandle>,
     local_avatar_repos: BTreeSet<i64>,
     automatic_avatar_repos: BTreeSet<i64>,
     automatic_avatar_default: bool,
@@ -648,6 +654,7 @@ pub struct DesktopView {
     focus_fetch_delay: Option<gpui::Task<()>>,
     window_active: bool,
     auto_fetch_generation: u64,
+    terminal: terminal::TerminalState,
     pub(super) git_path: String,
     pub(super) repo_git_paths: BTreeMap<String, String>,
     pub(super) proxy_mode: githalo::proxy::GlobalProxyMode,
@@ -890,6 +897,7 @@ impl DesktopView {
         })
         .detach();
         cx.observe_window_bounds(window, |view, window, cx| {
+            view.finish_ref_drag(false, cx);
             view.track_window_placement(window, false, cx);
         })
         .detach();
@@ -1096,6 +1104,9 @@ impl DesktopView {
             default_pull_strategy: prefs.pull_strategy,
             commit_time_format: prefs.commit_time_format,
             history_display: prefs.history_display,
+            ref_drag: None,
+            ref_hint_visible: std::cell::Cell::new(false),
+            dismissed_ref_focus: None,
             local_avatar_repos: prefs.local_avatar_repos,
             automatic_avatar_repos: prefs.automatic_avatar_repos,
             automatic_avatar_default: prefs.automatic_avatar_default,
@@ -1168,6 +1179,7 @@ impl DesktopView {
             focus_fetch_delay: None,
             window_active: window.is_window_active(),
             auto_fetch_generation: 0,
+            terminal: terminal::TerminalState::new(prefs.terminal),
             git_path: prefs.git_path,
             repo_git_paths: prefs.repo_git_paths,
             proxy_mode: prefs.proxy_mode,
@@ -1420,6 +1432,7 @@ impl DesktopView {
             group_repo_order: self.group_repo_order.clone(),
             nested_repo_order: self.nested_repo_order.clone(),
             nested_order_holds: self.nested_order_holds.clone(),
+            terminal: self.terminal.preference.clone(),
             git_path: self.git_path.clone(),
             repo_git_paths: self.repo_git_paths.clone(),
             proxy_mode: self.proxy_mode,
@@ -1598,6 +1611,7 @@ impl DesktopView {
     pub(super) fn set_ui_scale(&mut self, scale: u16, window: &mut Window, cx: &mut Context<Self>) {
         let normalized = normalize_ui_scale(scale);
         if self.ui_scale != normalized {
+            self.finish_ref_drag(false, cx);
             self.ui_scale = normalized;
             window.set_rem_size(px(16. * (normalized as f32 / 100.)));
             self.sidebar_list_state.remeasure();
@@ -3922,6 +3936,7 @@ impl DesktopView {
     }
 
     fn finish_panel_resize(&mut self, cx: &mut Context<Self>) {
+        self.finish_ref_drag(true, cx);
         if self.branches_ui.drag.is_some() || self.branches_drawer_drag.is_some() {
             self.save_preferences();
         }
@@ -4199,6 +4214,7 @@ impl Render for DesktopView {
         #[cfg(target_os = "linux")]
         self.linux_window.update(window, cx);
         self.sync_portrait_source(window.is_visible(), cx);
+        self.ref_hint_visible.set(false);
         self.images.begin_frame(window, cx);
         self.rendered_diff.set(None);
         self.tag_locations.begin_frame();
@@ -4254,6 +4270,14 @@ impl Render for DesktopView {
             .text_size(rems(0.8125))
             .line_height(rems(1.22))
             .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
+                if view.ref_hint_visible.replace(false) {
+                    view.tooltip_scope.invalidate();
+                    cx.notify();
+                    return;
+                }
+                if view.finish_ref_drag(false, cx) {
+                    return;
+                }
                 if view.dismiss_cross_flyout(window, cx) {
                     return;
                 }
@@ -4343,9 +4367,11 @@ impl Render for DesktopView {
                 }
             }))
             .on_action(cx.listener(|view, _: &FocusNext, window, cx| {
+                view.dismissed_ref_focus = None;
                 view.advance_focus(false, window, cx);
             }))
             .on_action(cx.listener(|view, _: &FocusPrevious, window, cx| {
+                view.dismissed_ref_focus = None;
                 view.advance_focus(true, window, cx);
             }))
             .on_action(cx.listener(|view, _: &ShowSelectedDiff, _, cx| {
@@ -4367,6 +4393,20 @@ impl Render for DesktopView {
                 if view.overlay.is_none() && view.focus.is_focused(window) {
                     view.try_select_all_diff(cx);
                 }
+            }))
+            .on_action(cx.listener(|view, _: &OpenTerminal, window, cx| {
+                if view.overlay.is_some()
+                    || view.popup_menu_visible
+                    || view.path_prompt_open
+                    || window
+                        .context_stack()
+                        .iter()
+                        .any(|ctx| ctx.contains("TextField") || ctx.contains("CodeEditor"))
+                {
+                    cx.propagate();
+                    return;
+                }
+                view.open_active_terminal(window, cx);
             }))
             .on_action(cx.listener(|view, _: &OpenCommandPalette, window, cx| {
                 view.open_toolbar_picker(PickerKind::Actions, window, cx);
@@ -4418,6 +4458,7 @@ impl Render for DesktopView {
                 cx.listener(|view, event: &gpui::MouseMoveEvent, window, cx| {
                     #[cfg(target_os = "linux")]
                     view.linux_window.handle_drag(event, window);
+                    view.move_ref_drag(event.position.x, cx);
                     if let Some((origin, width)) = view.branches_ui.drag {
                         view.branches_ui.width = Some(width + event.position.x - origin);
                         cx.notify();

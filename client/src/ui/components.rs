@@ -471,6 +471,7 @@ pub(super) enum Icon {
     Search,
     Settings,
     Shelve,
+    Terminal,
     Stack,
     Star,
     StarFilled,
@@ -854,6 +855,12 @@ fn icon_canvas(kind: Icon, color: Option<u32>, base_stroke: f32) -> gpui::Canvas
                         (9.4, 12.4),
                         (5., 12.4),
                     ]);
+                    &[]
+                }
+                Icon::Terminal => {
+                    draw(&[(1.8, 3.), (14.2, 3.), (14.2, 13.), (1.8, 13.), (1.8, 3.)]);
+                    draw(&[(4., 5.6), (6.4, 8.), (4., 10.4)]);
+                    draw(&[(8.2, 10.4), (11.8, 10.4)]);
                     &[]
                 }
                 Icon::Shelve => {
@@ -1684,21 +1691,27 @@ struct Tooltip<F> {
     content: F,
 }
 
-impl<F: Fn(&Window) -> Div + 'static> Render for Tooltip<F> {
+impl<F: Fn(&Window, Option<&super::DesktopView>) -> Div + 'static> Render for Tooltip<F> {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Check at display time too: GPUI can keep an already visible view
         // alive when the menu occludes its source without a pointer move.
-        if let Some(root) = window.root::<super::DesktopView>().flatten()
-            && !root.read(cx).tooltip_scope.accepts(self.generation)
-        {
+        let root = window.root::<super::DesktopView>().flatten();
+        let view = root.as_ref().map(|root| root.read(cx));
+        if view.is_some_and(|view| !view.tooltip_scope.accepts(self.generation)) {
             return div();
         }
-        (self.content)(window)
+        (self.content)(window, view)
     }
 }
 
 pub(super) fn rich_tooltip(
     content: impl Fn(&Window) -> Div + Clone + 'static,
+) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
+    scoped_tooltip(move |w, _| content(w))
+}
+
+pub(super) fn scoped_tooltip(
+    content: impl Fn(&Window, Option<&super::DesktopView>) -> Div + Clone + 'static,
 ) -> impl Fn(&mut Window, &mut App) -> gpui::AnyView {
     let generation = TOOLTIP_GENERATION.get();
     move |_, cx| {

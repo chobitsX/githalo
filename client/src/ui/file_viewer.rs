@@ -3320,6 +3320,13 @@ impl DesktopView {
                         view.close_overlay(window, cx);
                     },
                 ));
+                items.push(super::terminal::menu_item(
+                    super::terminal::Target::Active(
+                        repo.clone(),
+                        path.parent().unwrap_or(Path::new("")).to_path_buf(),
+                    ),
+                    cx,
+                ));
                 items.push(menu_item(
                     "pf-reveal",
                     if cfg!(target_os = "macos") {
@@ -3455,6 +3462,10 @@ impl DesktopView {
                         view.close_overlay(window, cx);
                     },
                 ));
+                items.push(super::terminal::menu_item(
+                    super::terminal::Target::Active(repo.clone(), dir_path.clone()),
+                    cx,
+                ));
                 items.push(menu_item(
                     "pd-reveal",
                     if cfg!(target_os = "macos") {
@@ -3474,7 +3485,7 @@ impl DesktopView {
                 ));
             }
             ProjectEntryMenuTarget::Root => {
-                let abs_root = repo.root;
+                let abs_root = repo.root.clone();
                 let abs_str = abs_root.to_string_lossy().into_owned();
                 items.push(menu_item(
                     "pr-new-file",
@@ -3507,6 +3518,10 @@ impl DesktopView {
                     },
                 ));
                 items.push(menu_rule());
+                items.push(super::terminal::menu_item(
+                    super::terminal::Target::Active(repo.clone(), PathBuf::new()),
+                    cx,
+                ));
                 items.push(menu_item(
                     "pr-copy-root",
                     tr!(COMMON_COPY_REPOSITORY_PATH),

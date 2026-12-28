@@ -398,6 +398,31 @@ impl CommitTimeFormat {
     }
 }
 
+/// Position of direct refs on a single history row.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RefPlacement {
+    #[default]
+    Right,
+    Left,
+    Column,
+    Count,
+}
+
+impl RefPlacement {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Left => "left",
+            Self::Column => "column",
+            Self::Count => "count",
+        }
+    }
+}
+
+pub const DEFAULT_REF_WIDTH: u16 = 192;
+pub const MIN_REF_WIDTH: u16 = 128;
+pub const MAX_REF_WIDTH: u16 = 360;
+
 /// Saved choices for the history list. Temporary width constraints are never saved.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HistoryDisplay {
@@ -407,7 +432,8 @@ pub struct HistoryDisplay {
     pub avatars: bool,
     /// Default for repositories without an override, independent of column visibility.
     pub online_avatars: bool,
-    pub compact_refs: bool,
+    pub refs: RefPlacement,
+    pub ref_width: u16,
     pub mark_merges: bool,
 }
 
@@ -419,7 +445,8 @@ impl Default for HistoryDisplay {
             time: true,
             avatars: true,
             online_avatars: true,
-            compact_refs: false,
+            refs: RefPlacement::Right,
+            ref_width: DEFAULT_REF_WIDTH,
             mark_merges: false,
         }
     }
@@ -551,6 +578,26 @@ impl WindowPlacement {
     }
 }
 
+/// A deliberate choice of the platform terminal survives restart, even
+/// though it has no custom executable path.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum TerminalPreference {
+    #[default]
+    Ask,
+    System,
+    Program(String),
+}
+
+impl TerminalPreference {
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Ask => None,
+            Self::System => Some(""),
+            Self::Program(path) => Some(path),
+        }
+    }
+}
+
 /// Persisted lightweight desktop preferences stored next to the workspace database.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AppPreferences {
@@ -668,6 +715,8 @@ pub struct AppPreferences {
     pub nested_order_holds: NestedOrderHolds,
     /// 全局自定义 Git 可执行文件或安装目录路径（留空则使用系统 `PATH` 中的 `git`）。
     pub git_path: String,
+    /// Only a local application preference, never read from a repository.
+    pub terminal: TerminalPreference,
     /// 按项目根路径配置的独立 Git 覆盖映射（`repo_root -> git_path_or_dir`）。
     pub repo_git_paths: BTreeMap<String, String>,
     /// 全局网络代理模式。
@@ -778,6 +827,7 @@ impl Default for AppPreferences {
             nested_repo_order: BTreeMap::new(),
             nested_order_holds: BTreeMap::new(),
             git_path: String::new(),
+            terminal: TerminalPreference::Ask,
             repo_git_paths: BTreeMap::new(),
             proxy_mode: crate::proxy::GlobalProxyMode::System,
             proxy_url: String::new(),
@@ -826,7 +876,9 @@ impl AppPreferences {
         let mut saved_online = false;
         let mut saved_matching = false;
         let mut has_branches_drawer_key = false;
+        let mut use_system_terminal = false;
         let mut legacy_unified = false;
+        let mut placement = None;
         let mut layout = None;
         for line in content.lines() {
             let line = line.trim();
@@ -910,7 +962,30 @@ impl AppPreferences {
                     saved_online = true;
                     prefs.history_display.online_avatars = value.trim().eq_ignore_ascii_case("true")
                 }
-                "history_compact_refs" => prefs.history_display.compact_refs = parse_bool(value),
+                "history_compact_refs" if parse_bool(value) => {
+                    prefs.history_display.refs = RefPlacement::Count
+                }
+                "history_refs" => {
+                    placement = match value.trim() {
+                        "left" => Some(RefPlacement::Left),
+                        "column" => Some(RefPlacement::Column),
+                        "count" => Some(RefPlacement::Count),
+                        "right" => Some(RefPlacement::Right),
+                        _ => None,
+                    }
+                }
+                "history_ref_width" => {
+                    if let Ok(width) = value.trim().parse::<u16>() {
+                        prefs.history_display.ref_width = width.clamp(MIN_REF_WIDTH, MAX_REF_WIDTH);
+                    }
+                }
+                "terminal_path" => {
+                    let path = decode_pref_value(value.trim());
+                    if !path.is_empty() {
+                        prefs.terminal = TerminalPreference::Program(path);
+                    }
+                }
+                "terminal_use_system" => use_system_terminal = value.trim() == "true",
                 "history_mark_merges" => prefs.history_display.mark_merges = parse_bool(value),
                 "show_commit_details" => prefs.show_commit_details = parse_bool(value),
                 "commit_refs_expanded" => prefs.commit_refs_expanded = parse_bool(value),
@@ -1152,6 +1227,12 @@ impl AppPreferences {
         } else {
             DiffLayout::Auto
         });
+        if let Some(placement) = placement {
+            prefs.history_display.refs = placement;
+        }
+        if use_system_terminal && prefs.terminal == TerminalPreference::Ask {
+            prefs.terminal = TerminalPreference::System;
+        }
         if !has_branches_drawer_key {
             prefs.show_branches_drawer = true;
             prefs.show_branches_panel = false;
@@ -1234,7 +1315,18 @@ impl AppPreferences {
             encode_pref_value(&self.default_clone_dir),
         );
         let display = self.history_display;
+        content.push_str(&format!(
+            "history_refs={}\nhistory_ref_width={}\nterminal_path={}\n",
+            display.refs.key(),
+            display.ref_width.clamp(MIN_REF_WIDTH, MAX_REF_WIDTH),
+            encode_pref_value(self.terminal.path().unwrap_or_default())
+        ));
+
         for (key, value) in [
+            (
+                "terminal_use_system",
+                self.terminal == TerminalPreference::System,
+            ),
             ("show_repository_notes", self.show_repository_notes),
             ("commit_diff_in_history", self.commit_diff_in_history),
             ("history_first_parent", self.history_first_parent),
@@ -1244,7 +1336,7 @@ impl AppPreferences {
             ("history_show_avatars", display.avatars),
             ("history_online_avatars", display.online_avatars),
             ("automatic_avatar_default", self.automatic_avatar_default),
-            ("history_compact_refs", display.compact_refs),
+            ("history_compact_refs", display.refs == RefPlacement::Count),
             ("history_mark_merges", display.mark_merges),
         ] {
             content.push_str(&format!("{key}={value}\n"));
@@ -1676,7 +1768,8 @@ mod tests {
                 time: false,
                 avatars: false,
                 online_avatars: true,
-                compact_refs: true,
+                refs: RefPlacement::Column,
+                ref_width: 247,
                 mark_merges: true,
             },
             show_commit_details: false,
@@ -1747,6 +1840,7 @@ mod tests {
             nested_repo_order,
             nested_order_holds: BTreeMap::from([(101, BTreeMap::from([(42, 1)]))]),
             git_path: "/usr/local/git/bin".to_owned(),
+            terminal: TerminalPreference::Program("/Applications/My Terminal %.app".to_owned()),
             repo_git_paths,
             proxy_mode: crate::proxy::GlobalProxyMode::Custom,
             proxy_url: "socks5h://127.0.0.1:1080".to_owned(),
@@ -2050,6 +2144,73 @@ mod tests {
         assert!(loaded.editor_show_git_markers);
         assert!(!loaded.editor_show_inline_blame);
         assert!(loaded.branches_show_tags);
+    }
+
+    #[test]
+    fn terminal_preference_distinguishes_unset_system_and_legacy_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("preferences.ini");
+        for contents in ["", "terminal_path=\n", "terminal_use_system=bad\n"] {
+            fs::write(&file, contents).unwrap();
+            assert_eq!(
+                AppPreferences::load(&file).terminal,
+                TerminalPreference::Ask
+            );
+        }
+        fs::write(&file, "terminal_path=/a%20b/app\n").unwrap();
+        assert_eq!(
+            AppPreferences::load(&file).terminal,
+            TerminalPreference::Program("/a b/app".into())
+        );
+        for terminal in [
+            TerminalPreference::System,
+            TerminalPreference::Program("/Applications/My Terminal %.app".into()),
+            TerminalPreference::Ask,
+        ] {
+            let prefs = AppPreferences {
+                terminal,
+                ..Default::default()
+            };
+            prefs.save(&file).unwrap();
+            assert_eq!(AppPreferences::load(&file).terminal, prefs.terminal);
+        }
+    }
+
+    #[test]
+    fn history_reference_preferences_preserve_legacy_and_explicit_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.ini");
+        fs::write(&path, "history_compact_refs=true\nhistory_ref_width=1\n").unwrap();
+        let display = AppPreferences::load(&path).history_display;
+        assert_eq!(
+            (display.refs, display.ref_width),
+            (RefPlacement::Count, MIN_REF_WIDTH)
+        );
+        fs::write(
+            &path,
+            "history_refs=left\nhistory_compact_refs=true\nhistory_ref_width=999\n",
+        )
+        .unwrap();
+        let display = AppPreferences::load(&path).history_display;
+        assert_eq!(
+            (display.refs, display.ref_width),
+            (RefPlacement::Left, MAX_REF_WIDTH)
+        );
+        for mode in [
+            RefPlacement::Left,
+            RefPlacement::Column,
+            RefPlacement::Count,
+            RefPlacement::Right,
+        ] {
+            let mut prefs = AppPreferences::default();
+            prefs.history_display.refs = mode;
+            prefs.history_display.ref_width = 284;
+            prefs.save(&path).unwrap();
+            assert_eq!(
+                AppPreferences::load(&path).history_display,
+                prefs.history_display
+            );
+        }
     }
 
     #[test]

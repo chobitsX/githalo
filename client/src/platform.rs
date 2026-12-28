@@ -1,3 +1,4 @@
+pub mod terminal;
 #[cfg(windows)]
 use crate::tr_format;
 use std::borrow::Cow;

@@ -30,6 +30,7 @@ pub(super) enum ToolbarAction {
     ConfigureRepoProxy,
     ConfigureGlobalProxy,
     ManageWorktrees,
+    OpenTerminal,
     StashSave,
     ShelveChanges,
     ScanNested,
@@ -68,6 +69,16 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(cmd, ToolbarAction::OpenTerminal)
+            && let Some(crate::ui::Overlay::Toolbar(picker)) = &self.overlay
+            && picker.target.as_ref() != self.workspace.active_target()
+        {
+            self.close_overlay(window, cx);
+            self.notice =
+                Some(githalo::tr!(COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE).into());
+            cx.notify();
+            return;
+        }
         let keep = self.toolbar_picker_open(PickerKind::Repositories);
         self.close_overlay(window, cx);
         match cmd {
@@ -130,6 +141,7 @@ impl DesktopView {
             ToolbarAction::ConfigureGlobalProxy => {
                 self.open_proxy_dialog(None, false, window, cx);
             }
+            ToolbarAction::OpenTerminal => self.open_active_terminal(window, cx),
             ToolbarAction::ManageWorktrees => {
                 if self.active_worktree().is_some() {
                     self.sidebar_visible = true;
@@ -305,6 +317,12 @@ pub(super) fn action_rows(
             Icon::Branch,
             msg::ACTION_OPEN_WORKTREE_PANEL,
             key_label("⌘4", "Ctrl+4"),
+        );
+        add(
+            OpenTerminal,
+            Icon::Terminal,
+            msg::WORKTREE_OPEN_TERMINAL,
+            key_label("⌃`", "Ctrl+`"),
         );
     }
     if !has_repo || searching {

@@ -185,6 +185,9 @@ impl SettingsSection {
                 tr!(SETTINGS_GLOBAL_NETWORK_PROXY),
             ],
             Self::Workspace => &[
+                tr!(TERMINAL_SETTINGS),
+                tr!(TERMINAL_DEFAULT_TITLE),
+                tr!(WORKTREE_OPEN_TERMINAL),
                 tr!(SETTINGS_WORKSPACE_LAYOUT),
                 tr!(SETTINGS_LOCATION),
                 tr!(SETTINGS_COMMIT_TIME_FORMAT),
@@ -614,6 +617,21 @@ impl DesktopView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_preferences_are_searchable_under_workspace_only() {
+        for field in [
+            tr!(TERMINAL_SETTINGS),
+            tr!(TERMINAL_DEFAULT_TITLE),
+            tr!(WORKTREE_OPEN_TERMINAL),
+        ] {
+            let query = field.to_lowercase();
+            assert!(SettingsSection::Workspace.matches(tr!(SETTINGS_WORKSPACE), &query));
+            assert!(!SettingsSection::General.matches(tr!(SETTINGS_GIT), &query));
+        }
+        let layout = tr!(SETTINGS_WORKSPACE_LAYOUT).to_lowercase();
+        assert!(SettingsSection::Workspace.matches(tr!(SETTINGS_WORKSPACE), &layout));
+    }
 
     #[test]
     fn section_search_includes_options_and_empty_query_restores_navigation() {
