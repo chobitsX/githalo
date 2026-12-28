@@ -21,7 +21,9 @@ use gpui::{
 use super::components::*;
 use super::daily::check_indicator;
 use super::operations::review_detail;
-use super::overlay::{Dialog, MenuKind, Overlay, dialog_heading, menu_item, menu_rule};
+use super::overlay::{
+    Dialog, MenuKind, Overlay, branch_pair_menu_item, dialog_heading, menu_item, menu_rule,
+};
 use super::{
     Confirm, DeleteSelectedBranch, DesktopView, RenameSelectedBranch, TextField, text_field,
 };
@@ -2243,20 +2245,18 @@ impl DesktopView {
                     items.push(menu_rule());
                     let r_rebase = reference.clone();
                     let r_merge = reference.clone();
-                    items.push(menu_item(
+                    items.push(branch_pair_menu_item(
                         "bt-rebase-onto",
                         tr_format!(BranchMenuRebaseOnto, current_name, name),
-                        None,
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
                             view.open_rebase_dialog(r_rebase.clone(), window, cx);
                         },
                     ));
-                    items.push(menu_item(
+                    items.push(branch_pair_menu_item(
                         "bt-merge-into",
                         tr_format!(BranchMenuMergeInto, name, current_name),
-                        None,
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
@@ -2600,28 +2600,26 @@ impl DesktopView {
                     items.push(menu_rule());
                     let r_rebase = reference.clone();
                     let r_merge = reference.clone();
-                    items.push(menu_item(
+                    items.push(branch_pair_menu_item(
                         "bt-remote-rebase",
                         tr_format!(
                             BranchMenuRebaseOntoCurrentNameFullName,
                             current_name,
                             full_name
                         ),
-                        None,
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);
                             view.open_rebase_dialog(r_rebase.clone(), window, cx);
                         },
                     ));
-                    items.push(menu_item(
+                    items.push(branch_pair_menu_item(
                         "bt-remote-merge",
                         tr_format!(
                             BranchMenuMergeIntoFullNameCurrentName,
                             full_name,
                             current_name
                         ),
-                        None,
                         cx,
                         move |view, _, window, cx| {
                             view.close_overlay(window, cx);

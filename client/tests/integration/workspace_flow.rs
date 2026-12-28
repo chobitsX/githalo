@@ -5504,6 +5504,69 @@ fn cross_hash_retry_keeps_successes_and_recovers_a_missing_worktree() {
 }
 
 #[test]
+fn cross_hash_retry_checks_detached_prefixes_before_falling_back_to_fragments() {
+    use githalo::cross_history::{Query, Results, Stage};
+    use githalo::worktree::WorktreeTarget;
+    use std::sync::atomic::AtomicBool;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let restored = WorktreeTarget {
+        id: WorktreeId::new(1).unwrap(),
+        root: root.join("restored"),
+        path_revision: 1,
+    };
+    let cancel = AtomicBool::new(false);
+    let query = |term: &str| Query::parse("2000-01-01", "2000-01-01", term).unwrap();
+    let search_offline = |term| {
+        let failed = Results::default().search(vec![restored.clone()], query(term), 10, &cancel);
+        assert!(failed.failures.contains_key(&restored.id));
+        assert!(failed.hits.is_empty());
+        failed
+    };
+    let prefix = &LOCAL[..9];
+    let suffix = &LOCAL[31..];
+    let by_prefix = search_offline(prefix);
+    let by_suffix = search_offline(suffix);
+    // Retrying while still offline must leave the failure available for another attempt.
+    let failed = by_prefix.search(vec![restored.clone()], query(prefix), 10, &cancel);
+    assert!(failed.failures.contains_key(&restored.id));
+
+    let repo = init_plain_repo(&root, "restored");
+    git(
+        &repo,
+        &["fetch", "-q", "--no-tags", BUNDLE, "refs/heads/local"],
+    );
+    git(&repo, &["switch", "-q", "--detach", "FETCH_HEAD"]);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]).trim(), LOCAL);
+    assert!(git(&repo, &["for-each-ref"]).is_empty());
+    let retry = |failed: Results, term: &str| {
+        let mut stages = Vec::new();
+        let found = failed.search_progressive(
+            vec![restored.clone()],
+            query(term),
+            10,
+            &cancel,
+            false,
+            |p, _| stages.push(p.stage),
+        );
+        assert!(found.failures.is_empty());
+        assert_eq!(found.hash_count, 1);
+        assert_eq!(found.hits.len(), 1);
+        assert_eq!(found.hits[0].oid, LOCAL);
+        assert_eq!(found.hits[0].target.id, restored.id);
+        assert_eq!(found.fragment_search, term == suffix);
+        stages
+    };
+    assert_eq!(retry(failed, prefix), [Stage::Hashes, Stage::Messages]);
+    git(&repo, &["branch", "visible", "HEAD"]);
+    assert_eq!(
+        retry(by_suffix, suffix),
+        [Stage::Hashes, Stage::Fragments, Stage::Messages]
+    );
+}
+
+#[test]
 fn cross_hash_fragments_find_old_suffixes_and_infixes_without_widening_messages() {
     use githalo::cross_history::{Query, Results, Stage};
     use githalo::worktree::WorktreeTarget;
@@ -5542,6 +5605,60 @@ fn cross_hash_fragments_find_old_suffixes_and_infixes_without_widening_messages(
         assert!(result.failures.is_empty());
         assert_eq!(result.fragment_search, fragment);
     }
+}
+
+#[test]
+fn cross_location_refreshes_only_the_recovered_worktree_after_a_valid_jump() {
+    use githalo::workspace::ComparisonIssue;
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let db = root.join("registry.sqlite3");
+    let mut registry = Registry::open(&db).unwrap();
+    let id = registry.register(&root.join("restored"), None).unwrap();
+    let other = registry.register(&root.join("offline"), None).unwrap();
+    drop(registry);
+    let mut h = Harness::open(&db);
+    h.wait("initial offline status", settled);
+    let row = h.workspace.repo(id).unwrap();
+    assert_eq!(row.comparison_issue(), Some(ComparisonIssue::Unavailable));
+    let target = row.target.clone();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "restored", "local");
+    git(&repo, &["switch", "-q", "--detach", "HEAD"]);
+
+    let mut stale = target.clone();
+    stale.path_revision += 1;
+    assert!(
+        !h.workspace
+            .activate_search_result(&stale, Default::default(), LOCAL.into())
+    );
+    assert!(
+        !h.workspace
+            .activate_search_result(&target, Default::default(), "invalid".into())
+    );
+    assert!(!h.workspace.repo(id).unwrap().loading);
+
+    assert!(
+        h.workspace
+            .activate_search_result(&target, Default::default(), LOCAL.into())
+    );
+    assert!(h.workspace.repo(id).unwrap().loading);
+    assert!(!h.workspace.repo(other).unwrap().loading);
+    h.wait("open the result and refresh its local status", settled);
+    let row = h.workspace.repo(id).unwrap();
+    assert_eq!(row.comparison_issue(), Some(ComparisonIssue::Detached));
+    assert_eq!(row.branch, &LOCAL[..8]);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(LOCAL));
+    assert_eq!(
+        h.workspace.repo(other).unwrap().comparison_issue(),
+        Some(ComparisonIssue::Unavailable)
+    );
+
+    assert!(
+        h.workspace
+            .activate_search_result(&target, Default::default(), LOCAL.into())
+    );
+    assert!(!h.workspace.repo(id).unwrap().loading);
 }
 
 #[test]

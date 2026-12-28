@@ -124,8 +124,10 @@ branch-menu-loading-branches-action = Loading branches…
 branch-menu-local-branch-name = Local branch name
 branch-menu-manage-remote-remotes-action = Manage Remote '{ $name }' / Remotes…
 branch-menu-manage-remotes-action = Manage Remotes…
-branch-menu-merge-into = Merge '{ $name }' into '{ $current-name }'
-branch-menu-merge-into-full-name-current-name = Merge '{ $full-name }' into '{ $current-name }'
+branch-menu-merge-into = Merge '{ $name }'
+    into '{ $current-name }'
+branch-menu-merge-into-full-name-current-name = Merge '{ $full-name }'
+    into '{ $current-name }'
 branch-menu-navigate-branch-tip-log = Navigate to Branch Tip in Log
 branch-menu-navigate-log-branch-selection = Navigate Log on Branch Selection
 branch-menu-navigate-tag-log = Navigate to Tag in Log
@@ -145,9 +147,11 @@ branch-menu-push-ahead-full-name-ahead = Push { $full-name } ({ $ahead } ahead)
 branch-menu-push-ahead-without-checkout = Push { $full-name } ({ $ahead } ahead of { $up-desc }, without checkout)
 branch-menu-push-ahead-without-checkout-full-name-ahead = Push { $full-name } ({ $ahead } ahead, without checkout)
 branch-menu-push-manage-tags-action = Push / Manage Tags…
-branch-menu-rebase-onto = Rebase '{ $current-name }' onto '{ $name }'
+branch-menu-rebase-onto = Rebase '{ $current-name }'
+    onto '{ $name }'
 branch-menu-rebase-onto-branch-menu = Rebase onto
-branch-menu-rebase-onto-current-name-full-name = Rebase '{ $current-name }' onto '{ $full-name }'
+branch-menu-rebase-onto-current-name-full-name = Rebase '{ $current-name }'
+    onto '{ $full-name }'
 branch-menu-refresh-branches = Refresh Branches
 branch-menu-remote = Remote
 branch-menu-remove-favorites = Remove from Favorites

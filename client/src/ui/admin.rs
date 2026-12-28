@@ -546,6 +546,85 @@ pub(super) struct CompareRevisionsDialog {
     diff_cache: Rc<RefCell<CompareDiffLinesCache>>,
 }
 
+fn comparison_ref(
+    id: &'static str,
+    label: String,
+    bg: u32,
+    border: u32,
+    fg: u32,
+) -> gpui::Stateful<Div> {
+    let label = SharedString::from(label);
+    pill(label.clone(), bg, border, fg)
+        .min_w_0()
+        .flex_shrink(1.)
+        .truncate()
+        .text_ellipsis_middle()
+        .id(id)
+        .tooltip(shared_tooltip(label))
+}
+
+fn comparison_path_parts(path: &str) -> (&str, &str) {
+    match path.rfind(std::path::is_separator) {
+        Some(i) => path.split_at(i + 1),
+        None => ("", path),
+    }
+}
+
+fn comparison_file_row(
+    id: (&'static str, usize),
+    file: &ChangedFile,
+    selected: bool,
+) -> gpui::Stateful<Div> {
+    let t = theme();
+    let color = match file.status.as_bytes().first() {
+        Some(b'A') => t.success,
+        Some(b'D') => t.error,
+        Some(b'R' | b'C') => t.warning,
+        _ => t.link,
+    };
+    let path = SharedString::from(file.path.display().to_string());
+    let (directory, name) = comparison_path_parts(&path);
+    // Give the basename first claim on the available width. Only shorten it
+    // when it cannot fit even with the entire directory hidden.
+    let label = div()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .when(!directory.is_empty(), |row| {
+            row.child(elide(directory.to_owned()).text_ellipsis_middle())
+        })
+        .child(
+            elide(name.to_owned())
+                .flex_shrink_0()
+                .max_w_full()
+                .text_ellipsis_middle(),
+        );
+    div()
+        .id(id)
+        .tooltip(shared_tooltip(path))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .h(px(26.))
+        .px(px(6.))
+        .rounded(px(4.))
+        .when(selected, |r| r.bg(rgb(t.active)))
+        .hover(move |s| s.bg(rgb(if selected { t.active } else { t.hover })))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            div()
+                .w(px(18.))
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(rgb(color))
+                .child(file.status.clone()),
+        )
+        .child(label)
+}
+
 pub(super) struct TagsDialog {
     pub(super) target: WorktreeTarget,
     pub(super) highlight_tag: Option<String>,
@@ -2751,47 +2830,12 @@ impl DesktopView {
                             .filter_map(|idx| {
                                 let file = cmp.files.get(idx)?;
                                 let selected = cmp.selected_file.as_ref() == Some(file);
-                                let color = match file.status.as_bytes().first() {
-                                    Some(b'A') => theme().success,
-                                    Some(b'D') => theme().error,
-                                    Some(b'R' | b'C') => theme().warning,
-                                    _ => theme().link,
-                                };
                                 let click_target = target.clone();
                                 let click_from = from_oid.clone();
                                 let click_to = to_oid.clone();
                                 let click_file = file.clone();
                                 Some(
-                                    div()
-                                        .id(("compare-file", idx))
-                                        .tooltip(tooltip(file.path.display().to_string()))
-                                        .h(px(26.))
-                                        .px(px(6.))
-                                        .rounded(px(4.))
-                                        .when(selected, |r| r.bg(rgb(theme().active)))
-                                        .hover(move |s| {
-                                            s.bg(rgb(if selected {
-                                                theme().active
-                                            } else {
-                                                theme().hover
-                                            }))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .w(px(18.))
-                                                .flex_shrink_0()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(color))
-                                                .child(file.status.clone()),
-                                        )
-                                        .child(
-                                            elide(file.path.display().to_string())
-                                                .text_ellipsis_middle()
-                                                .flex_1(),
-                                        )
+                                    comparison_file_row(("compare-file", idx), file, selected)
                                         .on_click(window.listener_for(
                                             &entity,
                                             move |view, _, _, cx| {
@@ -2968,28 +3012,47 @@ impl DesktopView {
             .on_mouse_move(cx.listener(Self::move_column_resize))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(dialog_heading(if to_wt {
-                        tr!(SETTINGS_DIFF_WORKING_TREE)
-                    } else {
-                        tr!(SETTINGS_COMPARE_REVISIONS)
-                    }))
-                    .child(pill(
-                        from_short,
-                        theme().remote_bg,
-                        theme().remote_border,
-                        theme().remote_text,
-                    ))
-                    .child(div().text_color(rgb(theme().subtle)).child("→"))
-                    .child(pill(
-                        to_short,
-                        theme().accent_bg,
-                        theme().accent_border,
-                        theme().link,
-                    ))
-                    .child(div().flex_1())
+                    .child(
+                        dialog_heading(if to_wt {
+                            tr!(SETTINGS_DIFF_WORKING_TREE)
+                        } else {
+                            tr!(SETTINGS_COMPARE_REVISIONS)
+                        })
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(comparison_ref(
+                                "comparison-from",
+                                from_short,
+                                theme().remote_bg,
+                                theme().remote_border,
+                                theme().remote_text,
+                            ))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(theme().subtle))
+                                    .child("→"),
+                            )
+                            .child(comparison_ref(
+                                "comparison-to",
+                                to_short,
+                                theme().accent_bg,
+                                theme().accent_border,
+                                theme().link,
+                            )),
+                    )
                     .when_some(selected_compare_file, |bar, cmp_file| {
                         bar.child(
                             command_button(
@@ -3532,47 +3595,12 @@ impl DesktopView {
                     .filter_map(|idx| {
                         let file = list_files.get(idx)?;
                         let selected = current.selected_file.as_ref() == Some(file);
-                        let color = match file.status.as_bytes().first() {
-                            Some(b'A') => theme().success,
-                            Some(b'D') => theme().error,
-                            Some(b'R' | b'C') => theme().warning,
-                            _ => theme().link,
-                        };
                         let click_file = file.clone();
                         let click_target = target.clone();
                         let click_from_oid = from_oid.clone();
                         let click_to_oid = to_oid.clone();
                         Some(
-                            div()
-                                .id(("fullscreen-compare-file", idx))
-                                .tooltip(tooltip(file.path.display().to_string()))
-                                .h(px(26.))
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .when(selected, |row| row.bg(rgb(theme().active)))
-                                .hover(move |row| {
-                                    row.bg(rgb(if selected {
-                                        theme().active
-                                    } else {
-                                        theme().hover
-                                    }))
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .w(px(18.))
-                                        .flex_shrink_0()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(color))
-                                        .child(file.status.clone()),
-                                )
-                                .child(
-                                    elide(file.path.display().to_string())
-                                        .text_ellipsis_middle()
-                                        .flex_1(),
-                                )
+                            comparison_file_row(("fullscreen-compare-file", idx), file, selected)
                                 .on_click(window.listener_for(
                                     &entity,
                                     move |view, _, window, cx| {
@@ -7513,4 +7541,43 @@ fn proxy_info_banner(title: String, detail: Option<String>, bg: u32, border: u32
                     .text_color(rgb(theme().muted)),
             )
         })
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_refs_shrink_and_preserve_both_ends() {
+        let mut label = comparison_ref("ref", "feature/long".repeat(12), 0, 0, 0);
+        let style = label.style();
+        assert_eq!(style.flex_shrink, Some(1.));
+        assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+        assert!(matches!(
+            style.text.text_overflow,
+            Some(gpui::TextOverflow::TruncateMiddle(_))
+        ));
+    }
+
+    #[test]
+    fn comparison_rows_bound_the_directory_and_keep_the_filename() {
+        let dir = "src/Windows 目录/多层子目录/";
+        let name = "filename-测试对比.rs";
+        let path = format!("{dir}{name}");
+        assert_eq!(comparison_path_parts(&path), (dir, name));
+        assert_eq!(comparison_path_parts(name), ("", name));
+        #[cfg(windows)]
+        assert_eq!(comparison_path_parts(r"dir\中文.rs"), ("dir\\", "中文.rs"));
+        #[cfg(unix)]
+        assert_eq!(comparison_path_parts(r"dir\中文.rs"), ("", r"dir\中文.rs"));
+        let file = ChangedFile {
+            path: path.into(),
+            status: "M".into(),
+            previous_path: None,
+        };
+        let mut row = comparison_file_row(("file", 0), &file, true);
+        let style = row.style();
+        assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(style.size.width, Some(gpui::relative(1.).into()));
+    }
 }

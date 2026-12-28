@@ -170,10 +170,19 @@ impl Workspace {
         history: HistoryWindow,
         oid: String,
     ) -> bool {
-        if !crate::git::is_oid(oid.as_bytes())
-            || self.repo(target.id).is_none_or(|r| r.target != *target)
-        {
+        let Some(row) = self.repo(target.id) else {
             return false;
+        };
+        if row.target != *target || !crate::git::is_oid(oid.as_bytes()) {
+            return false;
+        }
+        // A search hit can outlive a failed sidebar read. Refresh just this
+        // worktree on navigation, leaving the search and preview read-only.
+        if matches!(
+            row.comparison_issue(),
+            Some(ComparisonIssue::Unavailable | ComparisonIssue::ReadFailed)
+        ) {
+            self.start_status(target.id);
         }
         if self.active_target() == Some(target) {
             self.dispatch(Action::ShowPanel(Panel::Repositories));
