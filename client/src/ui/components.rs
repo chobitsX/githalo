@@ -1419,6 +1419,44 @@ pub(super) fn pill(text: impl Into<SharedString>, bg: u32, border: u32, fg: u32)
         .child(text.into())
 }
 
+pub(super) fn diff_toggle_group() -> Div {
+    let t = theme();
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(t.border))
+        .bg(rgb(t.chrome))
+        .p(px(1.5))
+}
+
+pub(super) fn diff_toggle_option(
+    id: impl Into<ElementId>,
+    selected: bool,
+    enabled: bool,
+) -> Stateful<Div> {
+    let t = theme();
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_selected(selected)
+        .tab_index(0)
+        .h(rems(1.375))
+        .px(px(8.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .text_size(rems(0.75))
+        .bg(rgb(if selected { t.active } else { t.chrome }))
+        .text_color(rgb(if selected { t.brand_text } else { t.subtle }))
+        .when(selected, |s| s.font_weight(FontWeight::MEDIUM))
+        .when(enabled && !selected, |s| {
+            s.hover(move |s| s.text_color(rgb(t.text)))
+        })
+}
+
 pub(super) fn workspace_tab(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -1707,6 +1745,21 @@ pub(super) fn optional_icon(kind: Option<Icon>, color: u32) -> AnyElement {
 mod tests {
     use super::{ButtonAvailability, TOOLTIP_GENERATION, TooltipScope};
     use crate::ui::{MenuKind, Overlay};
+
+    #[test]
+    fn diff_toggle_reserves_the_active_fill_and_accent_for_the_selection() {
+        use super::{diff_toggle_option, theme};
+        use gpui::{FontWeight, Styled, rgb};
+
+        let t = theme();
+        let mut selected = diff_toggle_option("selected", true, true);
+        let mut other = diff_toggle_option("other", false, true);
+        assert_eq!(selected.style().background, Some(rgb(t.active).into()));
+        assert_eq!(selected.text_style().color, Some(rgb(t.brand_text).into()));
+        assert_eq!(selected.text_style().font_weight, Some(FontWeight::MEDIUM));
+        assert_eq!(other.style().background, Some(rgb(t.chrome).into()));
+        assert_eq!(other.text_style().color, Some(rgb(t.subtle).into()));
+    }
 
     #[test]
     fn menu_rejects_queued_hints_without_blocking_its_own_or_another_window() {

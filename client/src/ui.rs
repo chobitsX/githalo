@@ -1865,44 +1865,18 @@ impl DesktopView {
         show_auto: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let manual = !show_auto || self.diff_layout != DiffLayout::Auto;
-        div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(theme().border))
-            .bg(rgb(theme().chrome))
-            .p(px(1.5))
+        // In automatic mode the measured layout is not a second selection.
+        let auto = show_auto && self.diff_layout == DiffLayout::Auto;
+        diff_toggle_group()
             .when(show_auto, |d| {
-                let auto = self.diff_layout == DiffLayout::Auto;
                 d.child(
-                    div()
-                        .id((id, 2usize))
-                        .role(Role::Button)
-                        .tab_index(0)
+                    diff_toggle_option((id, 2usize), auto, true)
+                        .px(px(7.))
                         .aria_label(tr!(DIFF_AUTO_WIDTH))
-                        .aria_selected(auto)
                         .tooltip(tooltip(
                             tr!(SETTINGS_COMPARE_OLD_NEW_SIDE_SIDE_INLINE_WORD_HIGHLIGHTS)
                                 .to_owned(),
                         ))
-                        .h(rems(1.375))
-                        .px(px(7.))
-                        .rounded(px(4.))
-                        .flex()
-                        .items_center()
-                        .text_size(rems(0.75))
-                        .text_color(rgb(if auto {
-                            theme().brand_text
-                        } else {
-                            theme().subtle
-                        }))
-                        .when(auto, |b| {
-                            b.bg(rgb(theme().active)).font_weight(FontWeight::MEDIUM)
-                        })
-                        .hover(|s| s.text_color(rgb(theme().brand_text)))
                         .child(tr!(DIFF_AUTO))
                         .on_click(
                             cx.listener(|v, _, _, cx| v.set_diff_layout(DiffLayout::Auto, cx)),
@@ -1910,52 +1884,16 @@ impl DesktopView {
                 )
             })
             .child(
-                div()
-                    .id((id, 0usize))
-                    .role(Role::Button)
-                    .aria_selected(manual && split)
+                diff_toggle_option((id, 0usize), !auto && split, true)
                     .aria_label(tr!(WINDOW_SIDE_SIDE))
-                    .tab_index(0)
-                    .h(rems(1.375))
-                    .px(px(8.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .text_size(rems(0.75))
-                    .bg(rgb(if manual && split {
-                        theme().select_soft
-                    } else {
-                        theme().chrome
-                    }))
-                    .text_color(rgb(if split { theme().text } else { theme().subtle }))
-                    .when(manual && split, |s| s.font_weight(FontWeight::MEDIUM))
-                    .hover(|s| s.text_color(rgb(theme().text)))
                     .child(tr!(WINDOW_SPLIT))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.set_diff_side_by_side(true, cx);
                     })),
             )
             .child(
-                div()
-                    .id((id, 1usize))
-                    .role(Role::Button)
-                    .aria_selected(manual && !split)
+                diff_toggle_option((id, 1usize), !auto && !split, true)
                     .aria_label(tr!(WINDOW_UNIFIED_DIFF))
-                    .tab_index(0)
-                    .h(rems(1.375))
-                    .px(px(8.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .text_size(rems(0.75))
-                    .bg(rgb(if manual && !split {
-                        theme().select_soft
-                    } else {
-                        theme().chrome
-                    }))
-                    .text_color(rgb(if !split { theme().text } else { theme().subtle }))
-                    .when(manual && !split, |s| s.font_weight(FontWeight::MEDIUM))
-                    .hover(|s| s.text_color(rgb(theme().text)))
                     .child(tr!(COMMON_UNIFIED))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.set_diff_side_by_side(false, cx);
@@ -1974,52 +1912,17 @@ impl DesktopView {
     ) -> Div {
         use history::context::Mode;
         let mode = mode.into();
-        let full_context = matches!(mode, Mode::Full);
+        let full_selected = enabled && matches!(mode, Mode::Full);
         let expanded = matches!(mode, Mode::Expanded(_));
         let on_change = Rc::new(on_change);
         let on_full = on_change.clone();
         let on_changes = on_change;
-        let t = theme();
-        let mut group = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(t.border))
-            .bg(rgb(t.chrome))
-            .p(px(1.5))
-            .when(!enabled, |row| row.opacity(0.45));
-        let full_btn = div()
-            .id((id, 0usize))
-            .role(Role::Button)
-            .aria_selected(full_context && enabled)
+        let full_btn = diff_toggle_option((id, 0usize), full_selected, enabled)
             .aria_label(tr!(WINDOW_FULL_FILE))
-            .tab_index(0)
-            .h(rems(1.375))
-            .px(px(8.))
-            .rounded(px(4.))
-            .flex()
-            .items_center()
-            .text_size(rems(0.75))
-            .bg(rgb(if full_context && enabled {
-                t.brand_bg
-            } else {
-                t.chrome
-            }))
-            .text_color(rgb(if full_context && enabled {
-                t.brand_text
-            } else {
-                t.subtle
-            }))
-            .when(full_context && enabled, |s| {
-                s.font_weight(FontWeight::MEDIUM)
-            })
             .when(enabled, |btn| {
                 btn.tooltip(tooltip(
                     tr!(WINDOW_SHOW_FULL_FILE_CONTENTS_COMPLETE_CONTEXT).to_owned(),
                 ))
-                .hover(move |s| s.text_color(rgb(t.text)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     on_full(view, true, cx);
                 }))
@@ -2028,36 +1931,16 @@ impl DesktopView {
                 btn.when_some(disabled_tip, |b, tip| b.tooltip(tooltip(tip.to_owned())))
             })
             .child(tr!(WINDOW_FULL_FILE));
-        let changes_btn = div()
-            .id((id, 1usize))
-            .role(Role::Button)
-            .aria_selected(!expanded && (!full_context || !enabled))
+        // After expanding individual hunks the second button is a collapse action.
+        let changes_btn = diff_toggle_option((id, 1usize), !expanded && !full_selected, enabled)
             .aria_label(if expanded {
                 tr!(LOG_CONTEXT_COLLAPSE)
             } else {
                 tr!(WINDOW_CHANGES_ONLY)
             })
-            .tab_index(0)
-            .h(rems(1.375))
-            .px(px(8.))
-            .rounded(px(4.))
-            .flex()
-            .items_center()
-            .text_size(rems(0.75))
-            .bg(rgb(if !full_context || !enabled {
-                t.select_soft
-            } else {
-                t.chrome
-            }))
-            .text_color(rgb(if expanded {
-                t.brand_text
-            } else if !full_context || !enabled {
-                t.text
-            } else {
-                t.subtle
-            }))
-            .when(!full_context || !enabled, |s| {
-                s.font_weight(FontWeight::MEDIUM)
+            .when(expanded, |s| {
+                s.text_color(rgb(theme().brand_text))
+                    .font_weight(FontWeight::MEDIUM)
             })
             .when(enabled, |btn| {
                 btn.tooltip(tooltip(
@@ -2068,7 +1951,6 @@ impl DesktopView {
                     }
                     .to_owned(),
                 ))
-                .hover(move |s| s.text_color(rgb(t.text)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if let Mode::Expanded(tab) = mode {
                         view.collapse_context(tab, cx);
@@ -2082,8 +1964,10 @@ impl DesktopView {
             } else {
                 tr!(WINDOW_CHANGES)
             });
-        group = group.child(full_btn).child(changes_btn);
-        group
+        diff_toggle_group()
+            .when(!enabled, |row| row.opacity(0.45))
+            .child(full_btn)
+            .child(changes_btn)
     }
 
     pub(super) fn diff_whitespace_controls(
