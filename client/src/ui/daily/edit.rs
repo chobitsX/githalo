@@ -50,6 +50,7 @@ impl DesktopView {
 
     fn current_edit_source(&self, diff: &Arc<ChangeDiff>) -> bool {
         self.working_view_visible()
+            && !self.preview_only()
             && self.active_worktree() == Some(&diff.worktree)
             && self.daily_can_write()
             && !self.daily_ui.applying_block
