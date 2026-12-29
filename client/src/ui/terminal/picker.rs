@@ -116,9 +116,9 @@ impl DesktopView {
                 .when(!program.path.is_empty(), |r| {
                     r.tooltip(tooltip(program.path.clone()))
                 })
+                .map(|b| Control::row(b, selected, available))
                 .when(available, |r| {
                     r.cursor_pointer()
-                        .when(!selected, |r| r.hover(|s| s.bg(rgb(t.hover))))
                         .on_click(cx.listener(move |view, _, w, cx| {
                             if let Some(Overlay::Dialog(Dialog::Terminal(form))) = &mut view.overlay
                                 && !form.busy

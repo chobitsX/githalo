@@ -418,15 +418,9 @@ impl FilePanel<'_> {
                 .when(!enabled, |b| b.opacity(0.34))
                 .when(accent, |b| b.bg(rgb(t.active)))
                 .tooltip(tooltip(label.to_owned()))
+                .map(|b| Control::new(b, enabled, Tone::choice(accent)))
                 .when(enabled, |b| {
-                    b.tab_index(0)
-                        .cursor_pointer()
-                        .focus_visible(|s| s.border_1().border_color(rgb(t.brand)))
-                        .hover(move |s| s.bg(rgb(if accent { t.active_border } else { t.hover })))
-                        .active(|s| s.bg(rgb(t.active_border)))
-                        .on_click(
-                            cx.listener(move |v, _, w, cx| v.file_action(&owner, action, w, cx)),
-                        )
+                    b.on_click(cx.listener(move |v, _, w, cx| v.file_action(&owner, action, w, cx)))
                 })
                 .child(icon_sized(
                     icon,
@@ -520,14 +514,11 @@ impl FilePanel<'_> {
                                 .rounded(px(4.))
                                 .text_size(px(12.))
                                 .when(!enabled, |b| b.opacity(0.4))
+                                .map(|b| Control::new(b, enabled, Tone::Tool))
                                 .when(enabled, |b| {
-                                    b.cursor_pointer()
-                                        .tab_index(0)
-                                        .hover(|s| s.bg(rgb(t.hover)))
-                                        .active(|s| s.bg(rgb(t.active)))
-                                        .on_click(cx.listener(move |v, _, w, cx| {
-                                            v.file_action(&owner, Action::All(expand), w, cx)
-                                        }))
+                                    b.on_click(cx.listener(move |v, _, w, cx| {
+                                        v.file_action(&owner, Action::All(expand), w, cx)
+                                    }))
                                 })
                                 .child(icon_sized(icon, t.muted, 14.))
                                 .child(label),
@@ -682,10 +673,21 @@ impl FilePanel<'_> {
                         row.when(!p.busy, |b| {
                             b.cursor_pointer()
                                 .when(!active, |b| b.hover(|s| s.bg(rgb(theme().hover))))
-                                .active(|s| s.bg(rgb(theme().active_border)))
                                 .on_click(w.listener_for(&view, move |v, _, w, cx| {
                                     v.file_action(&owner, action, w, cx)
                                 }))
+                        })
+                        .map(|row| {
+                            Control::custom(
+                                row,
+                                !p.busy,
+                                rgb(if active {
+                                    theme().selected_pressed
+                                } else {
+                                    theme().control_pressed
+                                })
+                                .into(),
+                            )
                         })
                         .into_any_element(),
                     )

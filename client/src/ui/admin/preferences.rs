@@ -92,12 +92,7 @@ fn diagram(example: Example) -> impl IntoElement {
     .flex_shrink_0()
 }
 
-fn tile(
-    id: (&'static str, usize),
-    label: &'static str,
-    active: bool,
-    example: Example,
-) -> gpui::Stateful<Div> {
+fn tile(id: (&'static str, usize), label: &'static str, active: bool, example: Example) -> Control {
     let t = theme();
     div()
         .id(id)
@@ -118,6 +113,7 @@ fn tile(
         .text_color(rgb(if active { t.brand_text } else { t.text }))
         .hover(|s| s.border_color(rgb(t.brand)))
         .focus_visible(|s| s.border_color(rgb(t.link)))
+        .map(|b| Control::custom(b, true, rgb(theme().control_pressed).into()))
         .child(
             div()
                 .w_full()
@@ -357,13 +353,11 @@ impl DesktopView {
                     .rounded(px(6.))
                     .when(selected && enabled, |r| r.bg(rgb(t.brand_bg)))
                     .when(!enabled, |r| r.opacity(0.5))
+                    .map(|b| Control::new(b, enabled, Tone::choice(selected)))
                     .when(enabled, |r| {
-                        r.tab_index(0)
-                            .hover(move |s| s.bg(rgb(if selected { t.brand_bg } else { t.hover })))
-                            .focus_visible(|s| s.border_1().border_color(rgb(t.brand)))
-                            .on_click(
-                                cx.listener(move |v, _, _, cx| v.set_auto_fetch_scope(scope, cx)),
-                            )
+                        r.tab_index(0).on_click(
+                            cx.listener(move |v, _, _, cx| v.set_auto_fetch_scope(scope, cx)),
+                        )
                     })
                     .child(div().pt(px(2.)).child(radio_dot(selected)))
                     .child(
@@ -430,11 +424,10 @@ impl DesktopView {
             .items_center()
             .gap(px(12.))
             .when(!enabled, |r| r.opacity(0.5))
+            .map(|b| Control::row(b, false, enabled))
             .when(enabled, |r| {
                 r.tab_index(0)
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(t.hover)))
-                    .focus_visible(|s| s.bg(rgb(t.hover)))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.auto_fetch_background = !view.auto_fetch_background;
                         view.apply_auto_fetch_settings(cx);

@@ -477,6 +477,7 @@ impl DesktopView {
             .aria_label(row.name.clone())
             .aria_description(info.clone())
             .tooltip(tooltip(format!("{path}\n{info}")))
+            .map(|b| Control::row(b, row.included, editable))
             .when(editable, |r| {
                 r.role(Role::CheckBox)
                     .aria_toggled(if row.included {
@@ -486,8 +487,6 @@ impl DesktopView {
                     })
                     .cursor_pointer()
                     .tab_index(0)
-                    .hover(|s| s.bg(rgb(t.hover)))
-                    .focus_visible(|s| s.bg(rgb(t.active)))
                     .on_click(
                         window.listener_for(entity, move |v, e: &gpui::ClickEvent, _, cx| {
                             if e.click_count() <= 1 {

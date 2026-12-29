@@ -32,9 +32,24 @@ pub(crate) struct PanelHighlight {
     slide: Option<Slide>,
     bounds: Vec<Bounds<Pixels>>,
     hover: [HoverFade; 5],
+    pressed: Option<usize>,
 }
 
 impl PanelHighlight {
+    pub(in crate::ui) fn cancel_press(&mut self) {
+        self.pressed = None;
+    }
+
+    fn pressed_tab(&self, mouse: gpui::Point<Pixels>, hovered: bool) -> Option<usize> {
+        self.pressed.filter(|i| {
+            hovered
+                && self
+                    .bounds
+                    .get(i + 1)
+                    .is_some_and(|rect| rect.contains(&mouse))
+        })
+    }
+
     fn select(
         &mut self,
         panel: Panel,
@@ -76,6 +91,9 @@ pub(super) fn strip(
 ) -> Div {
     let index = tabs.iter().position(|(id, _)| *id == active).unwrap_or(0);
     let geometry = motion.clone();
+    let down = motion.clone();
+    let up = motion.clone();
+    let outside = motion.clone();
     let background = canvas(
         |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
         move |_, hitbox, window, cx| {
@@ -98,6 +116,7 @@ pub(super) fn strip(
                     .paint_quad(fill(area, rgb(color).opacity(alpha)).corner_radii(height * 0.36));
             };
             let mut running = state.slide.is_some();
+            let pressed = state.pressed_tab(mouse, hovered);
             let PanelHighlight { bounds, hover, .. } = &mut *state;
             for (i, (entry, rect)) in hover.iter_mut().zip(bounds.iter().skip(1)).enumerate() {
                 let opacity = entry.opacity(
@@ -108,11 +127,22 @@ pub(super) fn strip(
                     FADE,
                 );
                 if opacity > 0. {
-                    paint(*rect, theme().hover, opacity * 0.85);
+                    paint(*rect, theme().control_hover, opacity);
                 }
                 running |= entry.running();
             }
             paint(selected, theme().active, 1.);
+            if let Some(i) = pressed {
+                paint(
+                    bounds[i + 1],
+                    if i == index {
+                        theme().selected_pressed
+                    } else {
+                        theme().control_pressed
+                    },
+                    1.,
+                );
+            }
             if running {
                 window.request_animation_frame();
             }
@@ -126,6 +156,27 @@ pub(super) fn strip(
         .items_center()
         .gap(px(3.))
         .flex_shrink_0()
+        // The five tabs share a single animated capsule. Keep the visual
+        // press inside it without shrinking their full-height hit targets.
+        .on_mouse_down(MouseButton::Left, move |e, w, _| {
+            let mut state = down.borrow_mut();
+            state.pressed = state
+                .bounds
+                .iter()
+                .skip(1)
+                .position(|r| r.contains(&e.position));
+            w.refresh();
+        })
+        .capture_any_mouse_up(move |e, w, _| {
+            if e.button == MouseButton::Left && up.borrow_mut().pressed.take().is_some() {
+                w.refresh();
+            }
+        })
+        .on_mouse_up_out(MouseButton::Left, move |_, w, _| {
+            if outside.borrow_mut().pressed.take().is_some() {
+                w.refresh();
+            }
+        })
         .on_children_prepainted(move |bounds, _, _| geometry.borrow_mut().bounds = bounds)
         .child(background)
         .children(tabs.into_iter().map(|(_, tab)| tab))
@@ -137,6 +188,22 @@ mod tests {
 
     fn tab(x: f32, w: f32) -> Bounds<Pixels> {
         Bounds::new(point(px(x), px(80.)), size(px(w), px(40.)))
+    }
+
+    #[test]
+    fn panel_press_follows_only_the_original_hit_target_until_release() {
+        let mut state = PanelHighlight {
+            bounds: vec![tab(0., 150.), tab(0., 70.), tab(72., 78.)],
+            pressed: Some(1),
+            ..Default::default()
+        };
+        let target = state.bounds[2].center();
+        assert_eq!(state.pressed_tab(target, true), Some(1));
+        assert_eq!(state.pressed_tab(state.bounds[1].center(), true), None);
+        assert_eq!(state.pressed_tab(target, false), None);
+        assert_eq!(state.pressed_tab(target, true), Some(1));
+        state.cancel_press();
+        assert_eq!(state.pressed_tab(target, true), None);
     }
 
     #[test]

@@ -1720,26 +1720,30 @@ impl DesktopView {
                 ),
             )
             .child(
-                icon_button("commit-toolbar-rollback", Icon::Rollback, &rollback_tooltip)
-                    .size(px(24.))
-                    .when(!can_rollback, |b| b.opacity(0.35))
-                    .when(can_rollback, |b| {
-                        b.on_click(cx.listener(|view, _, window, cx| {
-                            if let Some((head, targets)) = view.collect_toolbar_rollback_targets() {
-                                view.open_rollback_files_dialog(head, targets, window, cx);
-                            }
-                        }))
-                    }),
+                available_icon_button(
+                    "commit-toolbar-rollback",
+                    Icon::Rollback,
+                    &rollback_tooltip,
+                    can_rollback,
+                )
+                .size(px(24.))
+                .when(can_rollback, |b| {
+                    b.on_click(cx.listener(|view, _, window, cx| {
+                        if let Some((head, targets)) = view.collect_toolbar_rollback_targets() {
+                            view.open_rollback_files_dialog(head, targets, window, cx);
+                        }
+                    }))
+                }),
             )
             .child(
-                icon_button(
+                available_icon_button(
                     "commit-toolbar-diff",
                     Icon::Compare,
                     tr!(COMMIT_SHOW_DIFF_SELECTED_FILE),
+                    has_selected_file,
                 )
                 .size(px(24.))
-                .when(!has_selected_file, |b| b.opacity(0.35))
-                .when(self.working_patch_open(), |b| b.bg(rgb(theme().active)))
+                .selected(has_selected_file && self.working_patch_open())
                 .when(has_selected_file, |b| {
                     b.on_click(cx.listener(|view, _, _, cx| {
                         let next = !view.working_patch_open();
@@ -1748,13 +1752,13 @@ impl DesktopView {
                 }),
             )
             .child(
-                icon_button(
+                available_icon_button(
                     "commit-toolbar-shelve",
                     Icon::Shelve,
                     tr!(COMMIT_SHELVE_CHECKED_SELECTED_CHANGES),
+                    can_shelve,
                 )
                 .size(px(24.))
-                .when(!can_shelve, |b| b.opacity(0.35))
                 .when(can_shelve, |b| {
                     b.on_click(cx.listener(|view, _, window, cx| {
                         let paths = view.collect_toolbar_shelve_paths();
@@ -1771,13 +1775,13 @@ impl DesktopView {
                     tr!(COMMIT_VIEW_OPTIONS),
                 )
                 .size(px(24.))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                        view.open_menu(MenuKind::CommitViewOptions, event.position, window, cx);
+                .menu_trigger(self.menu_open(&MenuKind::CommitViewOptions))
+                .on_click(cx.listener(
+                    |view, event: &gpui::ClickEvent, window, cx| {
                         cx.stop_propagation();
-                    }),
-                ),
+                        view.open_menu(MenuKind::CommitViewOptions, event.position(), window, cx)
+                    },
+                )),
             )
             .child(
                 div()
@@ -1787,13 +1791,13 @@ impl DesktopView {
                     .bg(rgb(theme().border)),
             )
             .child(
-                icon_button(
+                available_icon_button(
                     "commit-toolbar-expand-all",
                     Icon::ExpandAll,
                     tr!(COMMIT_EXPAND_ALL),
+                    has_changes,
                 )
                 .size(px(24.))
-                .when(!has_changes, |b| b.opacity(0.35))
                 .when(has_changes, |b| {
                     b.on_click(cx.listener(|view, _, _, cx| {
                         view.daily_ui.collapsed.clear();
@@ -1804,13 +1808,13 @@ impl DesktopView {
                 }),
             )
             .child(
-                icon_button(
+                available_icon_button(
                     "commit-toolbar-collapse-all",
                     Icon::CollapseAll,
                     tr!(COMMIT_COLLAPSE_ALL_DIRECTORIES),
+                    has_changes,
                 )
                 .size(px(24.))
-                .when(!has_changes, |b| b.opacity(0.35))
                 .when(has_changes, |b| {
                     b.on_click(cx.listener(|view, _, _, cx| {
                         if let Some(snap) = view.workspace.daily.changes.as_ref() {
@@ -2189,20 +2193,20 @@ impl DesktopView {
                             } else {
                                 theme().subtle
                             }))
+                            .map(|b| Control::row(b, false, has_head))
                             .when(has_head, |row| {
-                                row.hover(|s| s.bg(rgb(theme().hover)))
-                                    .on_click(cx.listener(|view, _, _, cx| {
-                                        view.daily_ui.amend = !view.daily_ui.amend;
-                                        if view.daily_ui.amend
-                                            && let Some(target) = view.active_worktree().cloned()
-                                        {
-                                            view.dispatch_repo_op(
-                                                RepoOpAction::LoadHeadMessage { target },
-                                                cx,
-                                            );
-                                        }
-                                        cx.notify();
-                                    }))
+                                row.on_click(cx.listener(|view, _, _, cx| {
+                                    view.daily_ui.amend = !view.daily_ui.amend;
+                                    if view.daily_ui.amend
+                                        && let Some(target) = view.active_worktree().cloned()
+                                    {
+                                        view.dispatch_repo_op(
+                                            RepoOpAction::LoadHeadMessage { target },
+                                            cx,
+                                        );
+                                    }
+                                    cx.notify();
+                                }))
                             })
                             .child(check_indicator(amend && has_head))
                             .child(tr!(COMMIT_AMEND_LAST_COMMIT_COMMIT))
@@ -2245,13 +2249,18 @@ impl DesktopView {
                             tr!(COMMIT_MESSAGE_HISTORY),
                         )
                         .size(px(22.))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                                view.open_menu(MenuKind::CommitHistory, event.position, window, cx);
+                        .menu_trigger(self.menu_open(&MenuKind::CommitHistory))
+                        .on_click(cx.listener(
+                            |view, event: &gpui::ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                            }),
-                        ),
+                                view.open_menu(
+                                    MenuKind::CommitHistory,
+                                    event.position(),
+                                    window,
+                                    cx,
+                                )
+                            },
+                        )),
                     ),
             )
             .when(self.commit_show_conventional, |box_div| {
@@ -2269,7 +2278,7 @@ impl DesktopView {
                             .border_color(rgb(theme().border))
                             .text_size(px(10.5))
                             .text_color(rgb(theme().muted))
-                            .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                            .map(Control::tool)
                             .child(kind_str)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.apply_conventional_prefix(kind_str, cx);
@@ -2335,13 +2344,18 @@ impl DesktopView {
                                 || self.commit_review_before,
                             |btn| btn.bg(rgb(theme().accent_bg)),
                         )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, event: &gpui::MouseDownEvent, window, cx| {
-                                view.open_menu(MenuKind::CommitOptions, event.position, window, cx);
+                        .menu_trigger(self.menu_open(&MenuKind::CommitOptions))
+                        .on_click(cx.listener(
+                            |view, event: &gpui::ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                            }),
-                        ),
+                                view.open_menu(
+                                    MenuKind::CommitOptions,
+                                    event.position(),
+                                    window,
+                                    cx,
+                                )
+                            },
+                        )),
                     ),
             );
 
@@ -2668,7 +2682,7 @@ impl DesktopView {
             .rounded(px(5.))
             .flex()
             .items_center()
-            .hover(|s| s.bg(rgb(theme().hover)))
+            .map(|b| Control::row(b, false, true))
             .child(icon(
                 if expanded {
                     Icon::ChevronDown
@@ -2790,7 +2804,7 @@ impl DesktopView {
             .rounded(px(5.))
             .flex()
             .items_center()
-            .hover(|s| s.bg(rgb(theme().hover)))
+            .map(|b| Control::row(b, false, true))
             .child(icon(
                 if expanded {
                     Icon::ChevronDown
@@ -2960,14 +2974,7 @@ impl DesktopView {
             .flex()
             .items_center()
             .when(selected, |r| r.bg(rgb(theme().active)))
-            .hover(move |r| {
-                r.bg(rgb(if selected {
-                    theme().active
-                } else {
-                    theme().hover
-                }))
-            })
-            .focus_visible(|r| r.bg(rgb(theme().active)))
+            .map(|b| Control::row(b, selected, true))
             .when(!staging_view, |row| {
                 let snap_chk = snapshot.clone();
                 let path_chk = file_path.clone();
@@ -3809,6 +3816,7 @@ impl DesktopView {
                             || self.workspace.daily.diff_full_context,
                         |b| b.bg(rgb(theme().brand_bg)),
                     )
+                    .menu_trigger(self.menu_open(&MenuKind::WorkingDiffView))
                     .on_click(cx.listener(
                         |view, e: &gpui::ClickEvent, window, cx| {
                             view.open_menu(MenuKind::WorkingDiffView, e.position(), window, cx)
@@ -4416,6 +4424,7 @@ impl DesktopView {
                     Icon::More,
                     tr!(COMMON_MORE_FILE_ACTIONS),
                 )
+                .menu_trigger(self.menu_open(&MenuKind::WorkingDiffActions))
                 .on_click(cx.listener(
                     |view, ev: &gpui::ClickEvent, window, cx| {
                         view.open_menu(MenuKind::WorkingDiffActions, ev.position(), window, cx)
@@ -5092,11 +5101,8 @@ impl DesktopView {
                 (githalo::code_style::font_size_px() * 0.92).clamp(11.0, 16.0)
             ))
             .whitespace_nowrap()
-            .when(!ignore_ws, |row| {
-                row.hover(move |r| r.bg(rgb(t.active)))
-                    .focus_visible(move |r| r.bg(rgb(t.active)))
-                    .child(check_indicator(selected))
-            })
+            .map(|b| Control::row(b, false, !ignore_ws))
+            .when(!ignore_ws, |row| row.child(check_indicator(selected)))
             .when(ignore_ws, |row| {
                 row.opacity(0.68).tooltip(tooltip(
                     tr!(COMMIT_HUNK_SELECTION_DISABLED_WHILE_IGNORE_WHITESPACE_ACTIVE).to_owned(),
@@ -5126,6 +5132,7 @@ impl DesktopView {
                             tr!(COMMON_CLICK_VIEW_FULL_FILE_COMPARISON_FULLSCREEN).to_owned(),
                         ))
                         .hover(move |s| s.bg(rgb(t.brand_bg)).border_color(rgb(t.brand_border)))
+                        .map(|b| Control::custom(b, true, rgb(theme().selected_pressed).into()))
                         .child(icon_sized(Icon::Maximize, t.brand_text, 10.))
                         .child(tr!(COMMON_FULL_FILE))
                         .on_click(cx.listener(move |view, _, window, cx| {

@@ -594,9 +594,8 @@ impl DesktopView {
                 )
             };
             let can_jump = edit.pending.is_none() && !edit.mapping.changes.is_empty();
-            icon_button(id, glyph, tip)
+            available_icon_button(id, glyph, tip, can_jump)
                 .size(px(22.))
-                .when(!can_jump, |b| b.opacity(0.4))
                 .when(can_jump, |b| {
                     b.cursor_pointer()
                         .on_click(cx.listener(move |v, _, w, cx| v.step_edit_change(next, w, cx)))

@@ -288,13 +288,7 @@ impl DesktopView {
                                                 row.bg(rgb(theme().brand_bg)).child(selection_bar())
                                             })
                                             .focus_visible(|row| row.bg(rgb(theme().active)))
-                                            .hover(move |s| {
-                                                s.bg(rgb(if is_selected {
-                                                    theme().active
-                                                } else {
-                                                    theme().hover
-                                                }))
-                                            })
+                                            .map(|b| Control::row(b, is_selected, true))
                                             .flex()
                                             .flex_col()
                                             .justify_center()
@@ -416,13 +410,7 @@ impl DesktopView {
                                             .px(px(7.))
                                             .rounded(px(4.))
                                             .when(is_open, |r| r.bg(rgb(theme().active)))
-                                            .hover(move |s| {
-                                                s.bg(rgb(if is_open {
-                                                    theme().active
-                                                } else {
-                                                    theme().hover
-                                                }))
-                                            })
+                                            .map(|b| Control::row(b, is_open, true))
                                             .flex()
                                             .items_center()
                                             .gap(px(6.))
@@ -654,6 +642,7 @@ impl DesktopView {
                             Icon::More,
                             tr!(SHELF_PANEL_MORE_SHELF_ACTIONS),
                         )
+                        .menu_trigger(self.menu_open(&MenuKind::ShelfActions))
                         .on_click(cx.listener(
                             |v, e: &gpui::ClickEvent, w, cx| {
                                 v.open_menu(MenuKind::ShelfActions, e.position(), w, cx)
@@ -696,10 +685,11 @@ impl DesktopView {
                     .child(self.diff_whitespace_controls("shelf-diff-ws", false, cx))
                     .child(self.diff_mode_toggle("shelf-diff-mode", cx))
                     .child(
-                        icon_button(
+                        available_icon_button(
                             "fullscreen-shelf-diff",
                             Icon::Maximize,
                             tr!(SHELF_PANEL_FULLSCREEN_PATCH_DIFF),
+                            state.selected_file.is_some(),
                         )
                         .size(px(23.))
                         .when(state.selected_file.is_some(), |btn| {
@@ -895,6 +885,7 @@ impl DesktopView {
                     tr!(SHELF_PANEL_MORE_SHELF_ACTIONS),
                 )
                 .size(px(23.))
+                .menu_trigger(self.menu_open(&MenuKind::ShelfActions))
                 .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
                     v.open_menu(MenuKind::ShelfActions, e.position(), w, cx)
                 })),
@@ -986,7 +977,7 @@ impl DesktopView {
                     .rounded(px(4.))
                     .px(px(4.))
                     .py(px(3.))
-                    .hover(|r| r.bg(rgb(theme().hover)))
+                    .map(|b| Control::row(b, false, true))
                     .child(check_indicator(form.keep_local))
                     .child(tr!(SHELF_PANEL_SAVE_PATCH_COPY_ONLY_KEEP_LOCAL_WORKING))
                     .on_click(cx.listener(|view, _, _, cx| {
@@ -1093,7 +1084,7 @@ impl DesktopView {
                         .rounded(px(4.))
                         .px(px(4.))
                         .py(px(3.))
-                        .hover(|r| r.bg(rgb(theme().hover)))
+                        .map(|b| Control::row(b, false, true))
                         .child(check_indicator(keep_entry))
                         .child(tr!(SHELF_PANEL_KEEP_SHELF_ENTRY_AFTER_RESTORING))
                         .on_click(cx.listener(|view, _, _, cx| {

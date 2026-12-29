@@ -336,8 +336,7 @@ impl DesktopView {
             .when(selected, |row| {
                 row.bg(rgb(t.brand_bg)).border_color(rgb(t.brand))
             })
-            .hover(move |s| s.bg(rgb(if selected { t.brand_bg } else { t.hover })))
-            .focus_visible(move |s| s.border_color(rgb(t.brand)))
+            .map(|b| Control::new(b, true, Tone::choice(selected)))
             .child(
                 div()
                     .flex()
@@ -428,14 +427,11 @@ impl DesktopView {
                 } else {
                     gpui::transparent_black()
                 })
+                .map(|b| Control::new(b, n > 0 && !active, Tone::choice(active)))
                 .when(n > 0 && !active, |tab| {
-                    tab.tab_index(0)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(rgb(t.hover)))
-                        .focus_visible(move |s| s.bg(rgb(t.active)))
-                        .on_click(
-                            cx.listener(move |view, _, _, cx| view.choose_sync_direction(op, cx)),
-                        )
+                    tab.tab_index(0).cursor_pointer().on_click(
+                        cx.listener(move |view, _, _, cx| view.choose_sync_direction(op, cx)),
+                    )
                 })
                 .child(text)
         };
@@ -848,8 +844,7 @@ fn sync_strategies(kind: &ReviewDialog, cx: &mut Context<DesktopView>) -> Div {
                 .px(px(8.))
                 .py(px(4.))
                 .when(selected, |b| b.bg(rgb(t.active)))
-                .hover(move |s| s.bg(rgb(t.hover)))
-                .focus_visible(move |s| s.border_color(rgb(t.brand)))
+                .map(|b| Control::new(b, true, Tone::choice(selected)))
                 .child(item.label())
                 .on_click(cx.listener(move |view, _, _, cx| {
                     if let Some(Overlay::Dialog(Dialog::GitReview {

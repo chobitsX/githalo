@@ -816,7 +816,7 @@ impl DesktopView {
                             .px(px(8.))
                             .py(px(5.))
                             .rounded(px(4.))
-                            .hover(|s| s.bg(rgb(theme().active)))
+                            .map(|b| Control::row(b, false, true))
                             .text_size(px(12.))
                             .child(name.clone())
                             .on_click(cx.listener(move |_, _, _, cx| {
@@ -1552,7 +1552,7 @@ impl DesktopView {
                             .rounded(px(4.))
                             .px(px(6.))
                             .py(px(4.))
-                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .map(|b| Control::row(b, false, true))
                             .child(check_indicator(push_after))
                             .child(tr!(REVIEW_PREVIEW_PUSH_AFTER_COMMITTING_COMMIT_PUSH))
                             .on_click(cx.listener(|view, _, _, cx| {
@@ -2267,7 +2267,7 @@ impl DesktopView {
                     .rounded(px(4.))
                     .px(px(6.))
                     .py(px(4.))
-                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .map(|b| Control::row(b, false, true))
                     .child(check_indicator(force))
                     .child(tr!(REVIEW_FORCE_PUSH_LEASE_FORCE_LEASE))
                     .on_click(cx.listener(|view, _, _, cx| {

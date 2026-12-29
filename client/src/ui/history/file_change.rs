@@ -305,7 +305,7 @@ impl Summary {
         }))
     }
 
-    fn toggle(&self, patch: &Rc<ParsedPatch>, cx: &mut Context<DesktopView>) -> Stateful<Div> {
+    fn toggle(&self, patch: &Rc<ParsedPatch>, cx: &mut Context<DesktopView>) -> Control {
         let t = theme();
         let mixed = !patch.lines.is_empty();
         let expanded = self.expanded.get();
@@ -331,8 +331,7 @@ impl Summary {
             .flex_shrink_0()
             .text_size(rems(0.71))
             .text_color(rgb(t.muted))
-            .hover(move |s| s.text_color(rgb(t.brand_text)).bg(rgb(t.hover)))
-            .focus_visible(move |s| s.bg(rgb(t.active)))
+            .map(Control::tool)
             .child(icon_sized(
                 if expanded {
                     Icon::ChevronDown

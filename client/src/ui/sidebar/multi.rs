@@ -201,7 +201,7 @@ impl DesktopView {
                     .rounded(px(5.))
                     .px(px(6.))
                     .py(px(4.))
-                    .hover(|s| s.bg(rgb(t.active)))
+                    .map(Control::tool)
                     .child(icon(Icon::MultiSelect, t.brand_text))
                     .child(
                         elide(label)
@@ -332,11 +332,10 @@ impl DesktopView {
             .rounded(px(5.))
             .when(checked, |b| b.bg(rgb(t.brand_bg)))
             .when(cursor, |b| b.bg(rgb(t.active)))
+            .map(|b| Control::row(b, cursor || checked, matched))
             .when(matched, |b| {
                 b.cursor_pointer()
                     .tab_index(0)
-                    .hover(|s| s.bg(rgb(t.hover)))
-                    .focus_visible(|s| s.bg(rgb(t.active)))
                     .on_click(
                         window.listener_for(entity, move |v, e: &gpui::ClickEvent, _, cx| {
                             cx.stop_propagation();

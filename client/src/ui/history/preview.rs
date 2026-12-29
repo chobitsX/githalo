@@ -119,8 +119,7 @@ impl DesktopView {
             .bg(rgb(theme().sidebar_bg))
             .border_b_1()
             .border_color(rgb(theme().border))
-            .hover(|s| s.bg(rgb(theme().hover)))
-            .focus_visible(|s| s.bg(rgb(theme().active)))
+            .map(Control::tool)
             .child(icon(
                 if expanded {
                     Icon::ChevronDown
@@ -242,8 +241,7 @@ impl DesktopView {
                     .h_full()
                     .flex_1()
                     .min_w_0()
-                    .hover(|s| s.bg(rgb(theme().hover)))
-                    .focus_visible(|s| s.bg(rgb(theme().active)))
+                    .map(Control::tool)
                     .child(icon(
                         if expanded {
                             Icon::ChevronDown
@@ -289,9 +287,8 @@ impl DesktopView {
                 ),
             ] {
                 bar = bar.child(
-                    icon_button(id, symbol, label)
+                    available_icon_button(id, symbol, label, enabled)
                         .size(px(22.))
-                        .when(!enabled, |b| b.opacity(0.35))
                         .when(enabled, |b| {
                             b.cursor_pointer()
                                 .on_click(cx.listener(move |view, _, window, cx| {

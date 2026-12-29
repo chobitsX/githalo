@@ -818,10 +818,10 @@ impl PopupMenuWindow {
                 if let Some(parent) = parent_weak.upgrade() {
                     let ns_to_hide = parent.update(cx, |view, cx| {
                         if view.popup_menu_seq == expected_seq {
-                            if view.popup_menu_visible {
+                            if view.popup_menu_kind.is_some() {
                                 view.suppress_activation_reload(Duration::from_millis(1500));
                             }
-                            view.popup_menu_visible = false;
+                            view.popup_menu_kind = None;
                             cx.notify();
                             view.popup_ns_window
                         } else {
@@ -848,11 +848,11 @@ impl PopupMenuWindow {
                                 .as_ref()
                                 .is_some_and(|h| gpui::AnyWindowHandle::from(*h) == this_handle)
                         {
-                            if view.popup_menu_visible {
+                            if view.popup_menu_kind.is_some() {
                                 view.suppress_activation_reload(Duration::from_millis(1500));
                             }
                             view.popup_menu = None;
-                            view.popup_menu_visible = false;
+                            view.popup_menu_kind = None;
                             cx.notify();
                         }
                     });
@@ -924,12 +924,12 @@ impl DesktopView {
     /// Hide the currently visible popup menu immediately (reusing the native panel on macOS for
     /// instant zero-ghosting re-opening).
     pub(super) fn close_popup_menu(&mut self, cx: &mut Context<Self>) {
-        if self.popup_menu_visible {
+        if self.popup_menu_kind.is_some() {
             self.suppress_activation_reload(Duration::from_millis(1500));
             cx.notify();
         }
         self.popup_menu_seq = self.popup_menu_seq.wrapping_add(1);
-        self.popup_menu_visible = false;
+        self.popup_menu_kind = None;
 
         #[cfg(target_os = "macos")]
         if let Some(raw) = self.popup_ns_window {
@@ -959,7 +959,7 @@ impl DesktopView {
     /// `QuitMode::LastWindowClosed` exits cleanly).
     pub(super) fn destroy_popup_menu(&mut self, cx: &mut Context<Self>) {
         self.popup_menu_seq = self.popup_menu_seq.wrapping_add(1);
-        self.popup_menu_visible = false;
+        self.popup_menu_kind = None;
         #[cfg(target_os = "macos")]
         if let Some(raw) = self.popup_ns_window.take() {
             mac_popup::hide_window(raw);
@@ -996,14 +996,14 @@ impl DesktopView {
             let _ = main_handle.update(cx, |_, main_window, cx| {
                 parent_entity.update(cx, |view, cx| {
                     run(view, &event, main_window, cx);
-                    if view.popup_menu_visible
+                    if view.popup_menu_kind.is_some()
                         && let Some(popup) = view.popup_menu
                     {
                         let _ = popup.update(cx, |_, _, cx| cx.notify());
                     }
                     // 当外部弹出菜单项打开主窗口对话框且并未切入异步目录选择器时，恢复主窗口前台激活态，
                     // 防止关闭 PopUp 窗口后焦点残留在即将销毁的临时窗口上。
-                    if !view.popup_menu_visible
+                    if view.popup_menu_kind.is_none()
                         && !view.path_prompt_open
                         && !main_window.is_window_active()
                     {
@@ -1064,7 +1064,7 @@ impl DesktopView {
                 } else {
                     return;
                 }
-                if view.popup_menu_visible
+                if view.popup_menu_kind.is_some()
                     && let Some(handle) = view.popup_menu
                 {
                     let _ = handle.update(cx, |_, _, cx| cx.notify());
@@ -1073,6 +1073,14 @@ impl DesktopView {
             });
         })
         .detach();
+    }
+
+    /// Match only the kind of a toolbar menu. Native popups are separate
+    /// windows, while the fallback and history scope live in the main overlay.
+    pub(super) fn menu_open(&self, kind: &MenuKind) -> bool {
+        let requested = std::mem::discriminant(kind);
+        self.popup_menu_kind == Some(requested)
+            || matches!(&self.overlay, Some(Overlay::Menu { kind, .. }) if std::mem::discriminant(kind)==requested)
     }
 
     pub(super) fn open_menu(
@@ -1093,7 +1101,7 @@ impl DesktopView {
         // This toolbar dropdown belongs to its button, not the pointer. Its
         // in-window anchor is clamped by the overlay even at narrow widths.
         if matches!(kind, MenuKind::HistoryScope) {
-            if self.popup_menu_visible {
+            if self.popup_menu_kind.is_some() {
                 self.close_popup_menu(cx);
             }
             self.overlay = Some(Overlay::Menu {
@@ -1118,7 +1126,7 @@ impl DesktopView {
             compute_popup_menu_bounds(parent_bounds.origin, anchor, menu_size, display_visible);
 
         if menu_fits_in_parent_window(parent_bounds.origin, viewport, popup_bounds) {
-            if self.popup_menu_visible {
+            if self.popup_menu_kind.is_some() {
                 self.close_popup_menu(cx);
             }
             let local_anchor = popup_bounds.origin - parent_bounds.origin;
@@ -1141,7 +1149,7 @@ impl DesktopView {
 
         let seq = self.popup_menu_seq.wrapping_add(1);
         self.popup_menu_seq = seq;
-        self.popup_menu_visible = true;
+        self.popup_menu_kind = Some(std::mem::discriminant(&kind));
         // The reused native panel does not redraw the parent on its own.
         cx.notify();
         let parent_entity = cx.entity().clone();
@@ -1240,7 +1248,7 @@ impl DesktopView {
                     parent_entity.update(cx, |view, cx| {
                         if view.popup_menu_seq == seq {
                             view.popup_menu = Some(handle);
-                            view.popup_menu_visible = true;
+                            view.popup_menu_kind = Some(std::mem::discriminant(&kind));
                             #[cfg(target_os = "macos")]
                             {
                                 view.popup_ns_window = captured_ns;
@@ -1264,7 +1272,7 @@ impl DesktopView {
                     let _ = main_handle.update(cx, |_, main_window, cx| {
                         parent_entity.update(cx, |view, cx| {
                             if view.popup_menu_seq == seq {
-                                view.popup_menu_visible = false;
+                                view.popup_menu_kind = None;
                                 view.overlay = Some(Overlay::Menu {
                                     kind,
                                     anchor: anchor + point(px(1.), px(9.)),
@@ -1280,9 +1288,10 @@ impl DesktopView {
     }
 
     pub(super) fn replace_menu(&mut self, kind: MenuKind, cx: &mut Context<Self>) {
-        if self.popup_menu_visible
+        if self.popup_menu_kind.is_some()
             && let Some(handle) = self.popup_menu
         {
+            self.popup_menu_kind = Some(std::mem::discriminant(&kind));
             let next_size = self.measure_menu_size(&kind, cx);
             let next_kind = kind;
             #[cfg(target_os = "macos")]
@@ -1479,8 +1488,8 @@ impl DesktopView {
             return;
         }
         let had_overlay = self.overlay.is_some();
-        let had_popup_window =
-            self.popup_menu_visible || (!cfg!(target_os = "macos") && self.popup_menu.is_some());
+        let had_popup_window = self.popup_menu_kind.is_some()
+            || (!cfg!(target_os = "macos") && self.popup_menu.is_some());
         let main_window_active = window.is_window_active();
         let main_handle = self.main_window.unwrap_or_else(|| window.window_handle());
         let launch_mode =
@@ -1518,7 +1527,7 @@ impl DesktopView {
                             .await;
                         let popup_closed = view
                             .read_with(cx, |v, _| {
-                                !v.popup_menu_visible
+                                v.popup_menu_kind.is_none()
                                     && (cfg!(target_os = "macos") || v.popup_menu.is_none())
                             })
                             .unwrap_or(true);
@@ -1857,7 +1866,7 @@ impl DesktopView {
                 .px(rems(0.6))
                 .rounded(px(5.))
                 .focus_visible(|s| s.bg(rgb(t.active)))
-                .hover(|s| s.bg(rgb(t.hover)))
+                .map(Control::menu)
                 .child(icon(glyph, color))
                 .child(elide(label).flex_1().text_size(rems(0.8)))
         };
@@ -2016,8 +2025,7 @@ impl DesktopView {
                 .text_size(rems(0.78125))
                 .line_height(rems(1.0625))
                 .text_color(rgb(ink))
-                .hover(|s| s.bg(rgb(t.hover)))
-                .focus_visible(|s| s.border_color(rgb(t.brand)))
+                .map(Control::menu)
                 .child(icon_sized(glyph, ink, 15. * scale))
                 .child(
                     div()
@@ -2716,12 +2724,17 @@ impl DesktopView {
                         .child(div().text_color(rgb(theme().muted)).child(message))
                         .child(
                             buttons.child(
-                                text_button("dialog-delete-group", tr!(DIALOG_DELETE_GROUP), false)
-                                    .text_color(rgb(theme().error))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                danger_button(
+                                    "dialog-delete-group",
+                                    tr!(DIALOG_DELETE_GROUP),
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    move |view, _, window, cx| {
                                         view.close_overlay(window, cx);
                                         view.dispatch(Action::DeleteGroup(id), cx);
-                                    })),
+                                    },
+                                )),
                             ),
                         );
                 } else {
@@ -2865,23 +2878,18 @@ impl DesktopView {
                                     false,
                                 )),
                         )
-                        .child(
-                            buttons.child(
-                                text_button("dialog-delete-group", confirm_label, false)
-                                    .bg(rgb(theme().danger_bg))
-                                    .border_color(rgb(theme().danger_border))
-                                    .text_color(rgb(theme().error))
-                                    .hover(|s| s.bg(rgb(theme().danger_hover)))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.close_overlay(window, cx);
-                                        if remove_repos {
-                                            view.dispatch(Action::DeleteGroupWithRepos(id), cx);
-                                        } else {
-                                            view.dispatch(Action::DeleteGroup(id), cx);
-                                        }
-                                    })),
+                        .child(buttons.child(
+                            danger_button("dialog-delete-group", confirm_label, true).on_click(
+                                cx.listener(move |view, _, window, cx| {
+                                    view.close_overlay(window, cx);
+                                    if remove_repos {
+                                        view.dispatch(Action::DeleteGroupWithRepos(id), cx);
+                                    } else {
+                                        view.dispatch(Action::DeleteGroup(id), cx);
+                                    }
+                                }),
                             ),
-                        );
+                        ));
                 }
             }
             Dialog::ClearGroup(group) => {
@@ -2948,19 +2956,14 @@ impl DesktopView {
                             .text_color(rgb(theme().muted))
                             .child(tr!(DIALOG_FILES_DISK_ARE_UNTOUCHED_YOU_CAN_ADD)),
                     )
-                    .child(
-                        buttons.child(
-                            text_button("dialog-clear-group", confirm_label, false)
-                                .bg(rgb(theme().danger_bg))
-                                .border_color(rgb(theme().danger_border))
-                                .text_color(rgb(theme().error))
-                                .hover(|s| s.bg(rgb(theme().danger_hover)))
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.close_overlay(window, cx);
-                                    view.dispatch(Action::ClearGroup(group), cx);
-                                })),
+                    .child(buttons.child(
+                        danger_button("dialog-clear-group", confirm_label, true).on_click(
+                            cx.listener(move |view, _, window, cx| {
+                                view.close_overlay(window, cx);
+                                view.dispatch(Action::ClearGroup(group), cx);
+                            }),
                         ),
-                    );
+                    ));
             }
             Dialog::RemoveRepository { id, remove_nested } => {
                 let id = *id;
@@ -3678,7 +3681,7 @@ fn menu_action_row(
     two_lines: bool,
     cx: &mut Context<DesktopView>,
     run: impl Fn(&mut DesktopView, &ClickEvent, &mut Window, &mut Context<DesktopView>) + 'static,
-) -> gpui::Stateful<gpui::Div> {
+) -> Control {
     let run = Rc::new(run);
     menu_entry(two_lines)
         .id(id)
@@ -3686,8 +3689,7 @@ fn menu_action_row(
         .aria_label(label)
         .tab_index(0)
         .rounded(px(4.))
-        .hover(|s| s.bg(rgb(theme().active)))
-        .focus_visible(|s| s.bg(rgb(theme().active)))
+        .map(Control::menu)
         .on_click(cx.listener(move |view, event, window, cx| {
             cx.stop_propagation();
             view.run_menu_action(event, window, cx, Rc::clone(&run));

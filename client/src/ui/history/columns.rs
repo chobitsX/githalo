@@ -282,8 +282,7 @@ impl DesktopView {
                 .text_size(rems(0.74))
                 .bg(rgb(if active { t.active } else { t.card }))
                 .text_color(rgb(if active { t.brand_text } else { t.muted }))
-                .when(!active, |d| d.hover(|r| r.bg(rgb(t.hover))))
-                .focus_visible(|r| r.bg(rgb(t.brand_border)))
+                .map(|b| Control::new(b, true, Tone::choice(active)))
                 .child(elide(label))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     if v.history_display.refs != mode {
@@ -379,7 +378,7 @@ fn avatar_rule() -> Div {
         .border_t_1()
         .border_color(rgb(theme().border))
 }
-fn avatar_row(id: &'static str, label: &'static str) -> Stateful<Div> {
+fn avatar_row(id: &'static str, label: &'static str) -> Control {
     let t = theme();
     div()
         .id(id)
@@ -395,8 +394,7 @@ fn avatar_row(id: &'static str, label: &'static str) -> Stateful<Div> {
         .rounded(px(5.))
         .text_size(rems(0.76))
         .text_color(rgb(t.muted))
-        .hover(|r| r.bg(rgb(t.hover)).text_color(rgb(t.text)))
-        .focus_visible(|r| r.bg(rgb(t.active)))
+        .map(|b| Control::row(b, false, true))
         .child(elide(label).flex_1())
 }
 pub(super) fn service_label(service: githalo::avatars::hosting::Service) -> &'static str {
@@ -436,8 +434,7 @@ impl DesktopView {
             .child(icon_sized(Icon::ChevronDown, t.subtle, 11.))
             .cursor_pointer()
             .when(open, |b| b.bg(rgb(t.active)))
-            .hover(|b| b.bg(rgb(t.hover)))
-            .focus_visible(|b| b.bg(rgb(t.active)))
+            .map(|b| Control::new(b, true, Tone::choice(open)))
             .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
                 let anchor = point(
                     window.viewport_size().width - px(8.),
@@ -574,8 +571,7 @@ impl DesktopView {
             .text_size(rems(0.72))
             .text_color(rgb(t.brand_text))
             .bg(rgb(t.brand_bg))
-            .hover(|s| s.bg(rgb(t.active)))
-            .focus_visible(|s| s.bg(rgb(t.active)))
+            .map(|b| Control::row(b, false, true))
             .child(source)
             .child(icon_sized(Icon::ChevronRight, t.subtle, 12.))
             .on_click(cx.listener(|view, e: &gpui::ClickEvent, window, cx| {
@@ -732,12 +728,10 @@ impl DesktopView {
             .py(px(7.))
             .rounded(px(5.))
             .when(!can_toggle, |r| r.opacity(0.6))
+            .map(|b| Control::row(b, false, can_toggle))
             .when(can_toggle, |r| {
-                r.tab_index(0)
-                    .cursor_pointer()
-                    .hover(|r| r.bg(rgb(t.hover)))
-                    .focus_visible(|r| r.bg(rgb(t.active)))
-                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, _, cx| {
+                r.tab_index(0).cursor_pointer().on_click(cx.listener(
+                    move |v, e: &gpui::ClickEvent, _, cx| {
                         cx.stop_propagation();
                         let Some(id) = id.filter(|id| Some(*id) == v.workspace.selected) else {
                             return;
@@ -754,7 +748,8 @@ impl DesktopView {
                             v.automatic_avatar_repos.insert(id.get());
                         }
                         v.update_avatar_access(cx);
-                    }))
+                    },
+                ))
             })
             .child(
                 div()
@@ -945,7 +940,7 @@ impl DesktopView {
         setting: Setting,
         sample: Option<&Commit>,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> Control {
         let t = theme();
         let layout = self.history_details.columns.get();
         let mut options = self.history_display;
@@ -984,8 +979,7 @@ impl DesktopView {
             .px(px(9.))
             .h(rems(1.9))
             .rounded(px(5.))
-            .hover(|s| s.bg(rgb(t.hover)))
-            .focus_visible(|s| s.bg(rgb(t.active)))
+            .map(|b| Control::row(b, false, true))
             .child(check_indicator(checked))
             .child(elide(label).flex_shrink_0().text_size(rems(0.79)))
             .child(div().flex_1())

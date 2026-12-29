@@ -499,7 +499,7 @@ impl DesktopView {
                         }
                         if missing
                             && v.overlay.is_none()
-                            && !v.popup_menu_visible
+                            && v.popup_menu_kind.is_none()
                             && target.resolve(&v.workspace).as_ref() == Some(&dir)
                         {
                             v.pick_terminal(Purpose::Open(target), true, window, cx);

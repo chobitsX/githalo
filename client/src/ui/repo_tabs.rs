@@ -1030,11 +1030,8 @@ impl DesktopView {
                     .gap(px(5.))
                     .text_color(rgb(color))
                     .when(active, |b| b.bg(bg).font_weight(FontWeight::SEMIBOLD))
-                    .when(!active, |b| {
-                        b.hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
-                    })
                     .tooltip(tooltip(tip))
-                    .focus_visible(|s| s.border_1().border_color(rgb(theme().brand)))
+                    .map(|b| Control::tab(b, active))
                     .when(layout.width >= 175., |row| {
                         row.child(icon(Icon::RepoBook, if active { t.brand } else { t.muted }))
                     })
@@ -1055,6 +1052,7 @@ impl DesktopView {
                             tr!(NAV_CLOSE),
                         )
                         .size(rems(1.25))
+                        .block_mouse_except_scroll()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(
                             move |view, _, window, cx| {

@@ -220,8 +220,8 @@ impl DesktopView {
             .justify_center()
             .size(rems(1.75))
             .rounded(px(5.))
-            .hover(|s| s.bg(rgb(theme().hover)))
-            .focus_visible(|s| s.bg(rgb(theme().hover)))
+            .map(|b| Control::new(b, true, Tone::Tool))
+            .menu_trigger(self.menu_open(&MenuKind::BranchPlacement))
             .child(placement_icon(state))
             .on_key_down(cx.listener(|v, key: &gpui::KeyDownEvent, w, cx| {
                 if key.keystroke.key == "down" {

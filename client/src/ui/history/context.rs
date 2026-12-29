@@ -219,12 +219,11 @@ impl Target {
                 ))
                 .child(if all { label.clone() } else { n.to_string() })
                 .when(busy.is_some(), |b| b.opacity(0.62))
+                .map(|b| Control::new(b, busy.is_none(), Tone::choice(false)))
                 .when(busy.is_none(), |b| {
                     b.cursor_pointer()
                         .tab_index(0)
                         .tooltip(tooltip(hint))
-                        .hover(|s| s.bg(rgb(t.active)))
-                        .focus_visible(|s| s.bg(rgb(t.active)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_, _, app| {
                             app.stop_propagation();
@@ -286,8 +285,7 @@ impl Target {
                             .h_full()
                             .flex_shrink_0()
                             .rounded(px(4.))
-                            .hover(|s| s.bg(rgb(t.brand_bg)))
-                            .focus_visible(|s| s.bg(rgb(t.active)))
+                            .map(Control::tool)
                             .child(icon_sized(Icon::Maximize, t.muted, 11.))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(move |_, w, cx| {

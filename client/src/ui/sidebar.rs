@@ -1569,6 +1569,7 @@ impl DesktopView {
                 .justify_center()
                 .size(rems(1.5))
                 .child(icon(Icon::HistoryClock, t.muted))
+                .map(|b| Control::new(b, false, Tone::Tool))
         } else {
             icon_button("cancel-batch-fetch", Icon::Close, cancel_hint).size(rems(1.5))
         };
@@ -1699,18 +1700,9 @@ impl DesktopView {
             } else {
                 tr!(SYNC_NO_REPOSITORIES_TO_FETCH)
             };
-            div()
-                .id("fetch-all-repositories")
-                .role(Role::Button)
+            available_icon_button("fetch-all-repositories", Icon::Fetch, hint, false)
                 .aria_label(tr!(MENU_FETCH_ALL_REPOSITORIES))
                 .aria_description(hint)
-                .tooltip(tooltip(hint.to_owned()))
-                .flex()
-                .flex_shrink_0()
-                .items_center()
-                .justify_center()
-                .child(icon(Icon::Fetch, theme().subtle))
-                .opacity(0.48)
         };
         let show_drawer_button = !drawer_shown && !self.show_branches_panel;
         let batch_controls = batch.as_ref().map(|progress| {
@@ -1792,6 +1784,7 @@ impl DesktopView {
                 )
                 .cursor_pointer()
                 .size(rems(1.5))
+                .menu_trigger(self.menu_open(&MenuKind::Add))
                 .on_click(cx.listener(
                     |view, event: &gpui::ClickEvent, window, cx| {
                         view.open_menu(MenuKind::Add, event.position(), window, cx);
@@ -1918,11 +1911,7 @@ impl DesktopView {
                         FontWeight::NORMAL
                     })
                     .text_color(rgb(text_fg))
-                    .hover(move |s| {
-                        s.bg(rgb(if active { active_bg } else { theme().hover }))
-                            .text_color(rgb(if active { active_fg } else { theme().text }))
-                    })
-                    .focus_visible(|s| s.border_color(rgb(theme().brand)))
+                    .map(|b| Control::tab(b, active))
                     .tooltip(tooltip(tip.clone()))
                     .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                         view.set_hovered_hint(hovered.then(|| tip.clone()), cx);
@@ -2537,8 +2526,7 @@ impl DesktopView {
             .gap(px(5.))
             .rounded(px(5.))
             .cursor_pointer()
-            .group_hover("repo-group-header", |s| s.bg(rgb(theme().hover)))
-            .focus_visible(|s| s.bg(rgb(theme().hover)))
+            .map(Control::menu)
             .child(icon(disclosure, theme().subtle))
             .child(group_body)
             .on_click(
@@ -2825,7 +2813,7 @@ impl DesktopView {
                     .text_size(px(10.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().primary_text))
-                    .hover(|s| s.bg(rgb(theme().primary_hover)))
+                    .map(|b| Control::new(b, true, Tone::Primary))
                     .child(tr!(SIDEBAR_ADOPT_ACTION))
                     .on_click(window.listener_for(entity, move |view, _, window, cx| {
                         cx.stop_propagation();
@@ -2844,7 +2832,7 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .map(Control::tool)
                     .tooltip(tooltip(tr!(SIDEBAR_IGNORE_THESE).to_owned()))
                     .child(icon(Icon::Close, theme().subtle))
                     .on_click(window.listener_for(entity, move |view, _, _, cx| {
@@ -2941,7 +2929,7 @@ impl DesktopView {
                         .text_size(rems(0.71))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme().brand_text))
-                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .map(Control::tool)
                         .on_hover(window.listener_for(
                             entity,
                             move |view, hovered: &bool, _, cx| {
@@ -2980,7 +2968,7 @@ impl DesktopView {
                         .items_center()
                         .text_size(rems(0.66))
                         .text_color(rgb(theme().muted))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .map(Control::tool)
                         .on_click(window.listener_for(entity, move |view, _, _, cx| {
                             view.nested_visible_limits.insert(parent_id, total_children);
                             view.nested_limits_version = view.nested_limits_version.wrapping_add(1);
@@ -3003,7 +2991,7 @@ impl DesktopView {
                         .items_center()
                         .text_size(rems(0.66))
                         .text_color(rgb(theme().subtle))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .map(Control::tool)
                         .on_click(window.listener_for(entity, move |view, _, _, cx| {
                             view.nested_visible_limits.remove(&parent_id);
                             view.nested_limits_version = view.nested_limits_version.wrapping_add(1);
@@ -3029,7 +3017,7 @@ impl DesktopView {
                 .gap(px(SIDEBAR_ICON_GAP))
                 .text_size(rems(0.71))
                 .text_color(rgb(theme().subtle))
-                .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                .map(Control::tool)
                 .on_click(window.listener_for(entity, move |view, _, _, cx| {
                     view.nested_visible_limits.remove(&parent_id);
                     view.nested_limits_version = view.nested_limits_version.wrapping_add(1);
@@ -3629,14 +3617,7 @@ impl DesktopView {
             .when(selected || activity.is_some(), |row| {
                 row.child(selection_bar().bg(rgb(activity.unwrap_or(theme().brand))))
             })
-            .hover(move |s| {
-                s.bg(rgb(if selected {
-                    theme().brand_bg
-                } else {
-                    theme().hover
-                }))
-            })
-            .focus_visible(|s| s.bg(rgb(theme().active)))
+            .map(|b| Control::row(b, selected, true))
             .on_mouse_down(
                 MouseButton::Left,
                 window.listener_for(entity, move |view, event, _, cx| {
@@ -3809,7 +3790,7 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .map(Control::tool)
                     .child(icon(arrow, theme().brand))
                     .on_click(window.listener_for(entity, move |view, _, _, cx| {
                         cx.stop_propagation();
@@ -4378,14 +4359,7 @@ impl DesktopView {
                                     .when(is_selected, |el| {
                                         el.bg(rgb(theme().active)).child(selection_bar())
                                     })
-                                    .hover(move |s| {
-                                        s.bg(rgb(if is_selected {
-                                            theme().active
-                                        } else {
-                                            theme().hover
-                                        }))
-                                    })
-                                    .focus_visible(|s| s.bg(rgb(theme().hover)))
+                                    .map(|b| Control::row(b, is_selected, true))
                                     .child(optional_icon(
                                         folder.then_some(if expanded {
                                             Icon::ChevronDown

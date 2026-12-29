@@ -490,8 +490,6 @@ fn ctx_item(
         let on_click = Rc::new(on_click);
         row = row
             .tab_index(0)
-            .hover(|s| s.bg(rgb(theme().active)))
-            .focus_visible(|s| s.bg(rgb(theme().active)))
             .on_click(cx.listener(move |view, event, window, cx| {
                 cx.stop_propagation();
                 view.run_menu_action(event, window, cx, Rc::clone(&on_click));
@@ -499,7 +497,7 @@ fn ctx_item(
     } else {
         row = row.opacity(0.62);
     }
-    row.into_any_element()
+    Control::row(row, false, enabled).into_any_element()
 }
 
 impl DesktopView {

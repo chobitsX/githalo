@@ -502,13 +502,13 @@ impl Render for Workbook {
                                             };
                                             let enabled =
                                                 index < self.names.len() && index != self.index;
-                                            icon_button(
+                                            available_icon_button(
                                                 ("sheet-nav", usize::from(next)),
                                                 icon,
                                                 label,
+                                                enabled,
                                             )
                                             .size(px(22.))
-                                            .when(!enabled, |b| b.opacity(0.4))
                                             .when(
                                                 enabled,
                                                 |b| {
@@ -550,8 +550,7 @@ impl Render for Workbook {
                                             b.bg(rgb(t.brand_bg))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                         })
-                                        .when(!active, |b| b.hover(|s| s.bg(rgb(t.hover))))
-                                        .focus_visible(|s| s.bg(rgb(t.active)))
+                                        .map(|b| Control::new(b, true, Tone::choice(active)))
                                         .child(n.clone())
                                         .flex_shrink_0()
                                         .aria_selected(active)

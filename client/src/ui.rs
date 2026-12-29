@@ -522,7 +522,7 @@ pub struct DesktopView {
     main_window: Option<gpui::AnyWindowHandle>,
     installed_menu: std::cell::Cell<Option<app_menu::AppMenuState>>,
     popup_menu: Option<gpui::WindowHandle<overlay::PopupMenuWindow>>,
-    popup_menu_visible: bool,
+    popup_menu_kind: Option<std::mem::Discriminant<MenuKind>>,
     popup_menu_seq: u64,
     #[cfg(target_os = "macos")]
     popup_ns_window: Option<usize>,
@@ -845,7 +845,7 @@ impl DesktopView {
                         }
                         if branches_pending
                             && !view.workspace.daily.branches_loading
-                            && view.popup_menu_visible
+                            && view.popup_menu_kind.is_some()
                             && let Some(handle) = view.popup_menu
                         {
                             let _ = handle.update(cx, |_, _, cx| cx.notify());
@@ -923,8 +923,11 @@ impl DesktopView {
         .detach();
         cx.observe_window_activation(window, |view, window, cx| {
             let active = window.is_window_active();
+            if !active {
+                view.panel_highlight.borrow_mut().cancel_press();
+            }
             let internal = view.path_prompt_open
-                || view.popup_menu_visible
+                || view.popup_menu_kind.is_some()
                 || (view.auto_fetch_on_focus
                     && !active
                     && cx
@@ -938,7 +941,7 @@ impl DesktopView {
                     view.last_activation_reload,
                     view.suppress_activation_reload_until,
                     view.path_prompt_open,
-                    view.popup_menu_visible,
+                    view.popup_menu_kind.is_some(),
                 );
                 if should_reload {
                     view.last_activation_reload = Some(now);
@@ -1043,7 +1046,7 @@ impl DesktopView {
             main_window: Some(window.window_handle()),
             installed_menu: Default::default(),
             popup_menu: None,
-            popup_menu_visible: false,
+            popup_menu_kind: None,
             popup_menu_seq: 0,
             #[cfg(target_os = "macos")]
             popup_ns_window: None,
@@ -2038,42 +2041,19 @@ impl DesktopView {
         allow_ignore_ws: bool,
         cx: &mut Context<Self>,
     ) -> Div {
-        let t = theme();
         let ignore_on = self.diff_ignore_whitespace;
         let show_on = self.diff_show_whitespace;
-        let mut group = div()
-            .flex()
-            .flex_shrink_0()
-            .items_center()
-            .rounded(px(6.))
-            .border_1()
-            .border_color(rgb(t.border))
-            .bg(rgb(t.chrome))
-            .p(px(1.5))
-            .gap(px(1.5));
+        let mut group = diff_toggle_group().gap(px(1.5));
 
         if allow_ignore_ws {
             group = group.child(
-                div()
-                    .id((id, 0usize))
-                    .role(Role::Button)
-                    .aria_selected(ignore_on)
-                    .aria_label(tr!(WINDOW_IGNORE_WHITESPACE_CHANGES))
-                    .tab_index(0)
-                    .h(rems(1.375))
+                diff_toggle_option((id, 0usize), ignore_on, true)
                     .px(px(7.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .text_size(rems(0.75))
-                    .bg(rgb(if ignore_on { t.brand_bg } else { t.chrome }))
-                    .text_color(rgb(if ignore_on { t.brand_text } else { t.subtle }))
-                    .when(ignore_on, |s| s.font_weight(FontWeight::MEDIUM))
+                    .aria_label(tr!(WINDOW_IGNORE_WHITESPACE_CHANGES))
                     .tooltip(tooltip(
                         tr!(WINDOW_IGNORE_ALL_WHITESPACE_INDENTATION_CHANGES_IGNORE_ALL_SPACE)
                             .to_owned(),
                     ))
-                    .hover(move |s| s.text_color(rgb(t.text)))
                     .child(tr!(WINDOW_IGNORE_WS))
                     .on_click(cx.listener(|view, _, _, cx| {
                         view.set_diff_ignore_whitespace(!view.diff_ignore_whitespace, cx);
@@ -2082,25 +2062,12 @@ impl DesktopView {
         }
 
         group.child(
-            div()
-                .id((id, 1usize))
-                .role(Role::Button)
-                .aria_selected(show_on)
-                .aria_label(tr!(COMMON_SHOW_WHITESPACE_CHARACTERS))
-                .tab_index(0)
-                .h(rems(1.375))
+            diff_toggle_option((id, 1usize), show_on, true)
                 .px(px(7.))
-                .rounded(px(4.))
-                .flex()
-                .items_center()
-                .text_size(rems(0.75))
-                .bg(rgb(if show_on { t.brand_bg } else { t.chrome }))
-                .text_color(rgb(if show_on { t.brand_text } else { t.subtle }))
-                .when(show_on, |s| s.font_weight(FontWeight::MEDIUM))
+                .aria_label(tr!(COMMON_SHOW_WHITESPACE_CHARACTERS))
                 .tooltip(tooltip(
                     tr!(WINDOW_VISUALIZE_SPACES_TABS_TRAILING_WHITESPACE).to_owned(),
                 ))
-                .hover(move |s| s.text_color(rgb(t.text)))
                 .child(tr!(WINDOW_WS))
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.set_diff_show_whitespace(!view.diff_show_whitespace, cx);
@@ -2239,7 +2206,7 @@ impl DesktopView {
             .overflow_hidden()
     }
 
-    fn fullscreen_back_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
+    fn fullscreen_back_button(&self, cx: &mut Context<Self>) -> Control {
         let t = theme();
         div()
             .id("exit-fullscreen-diff")
@@ -2263,8 +2230,7 @@ impl DesktopView {
             .text_size(px(11.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(t.text))
-            .hover(move |s| s.bg(rgb(t.hover)))
-            .focus_visible(move |s| s.border_color(rgb(t.brand)))
+            .map(|b| Control::new(b, true, Tone::Tool))
             .child(icon_sized(Icon::ChevronLeft, t.muted, 13.))
             .child(tr!(WINDOW_BACK))
             .on_click(cx.listener(|view, _, window, cx| {
@@ -3349,17 +3315,13 @@ impl DesktopView {
         let active_branch = self.workspace.active_branch();
         let branch = selected.map(|_| {
             let current = active_branch.unwrap_or("—");
+            let open = self.menu_open(&MenuKind::Branches);
             div()
                 .id("current-branch")
                 .role(Role::Button)
                 .aria_label(format!("{} {current}", tr!(WINDOW_LOCAL_BRANCH)))
-                .aria_expanded(matches!(
-                    self.overlay,
-                    Some(Overlay::Menu {
-                        kind: MenuKind::Branches,
-                        ..
-                    })
-                ))
+                .aria_expanded(open)
+                .when(open, |b| b.bg(rgb(theme().control_hover)))
                 .flex()
                 .items_center()
                 .gap(px(5.))
@@ -3370,15 +3332,19 @@ impl DesktopView {
                 .rounded(px(6.))
                 .child(icon(Icon::Branch, theme().brand))
                 .child(elide(current).font_weight(FontWeight::MEDIUM))
-                .child(icon(Icon::ChevronDown, theme().subtle))
+                .child(icon(
+                    if open {
+                        Icon::ChevronUp
+                    } else {
+                        Icon::ChevronDown
+                    },
+                    theme().subtle,
+                ))
+                .map(|b| Control::new(b, writable, Tone::Tool))
                 .when(writable, |button| {
-                    button
-                        .tab_index(0)
-                        .hover(|button| button.bg(rgb(theme().hover)))
-                        .focus_visible(|button| button.bg(rgb(theme().hover)))
-                        .on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
-                            view.open_branches(event.position(), window, cx);
-                        }))
+                    button.on_click(cx.listener(|view, event: &gpui::ClickEvent, window, cx| {
+                        view.open_branches(event.position(), window, cx);
+                    }))
                 })
         });
 
@@ -3621,14 +3587,14 @@ impl DesktopView {
                         .h(rems(1.5))
                         .child(div().h(px(13.)).w(px(1.)).bg(rgb(theme().border_strong)))
                         .child(
-                            icon_button(
+                            available_icon_button(
                                 "preview-pull",
                                 Icon::ChevronDown,
                                 tr!(REVIEW_OPEN_PULL_PREVIEW),
+                                writable,
                             )
                             .w(px(24.))
                             .h(rems(1.5))
-                            .when(!writable, |b| b.opacity(0.45))
                             .when(writable, |b| {
                                 b.cursor_pointer()
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -3713,8 +3679,7 @@ impl DesktopView {
                             .min_w(px(96.))
                             .max_w(px(260.))
                             .rounded(px(6.))
-                            .hover(|s| s.bg(rgb(theme().hover)))
-                            .focus_visible(|s| s.bg(rgb(theme().hover)))
+                            .map(|b| Control::new(b, true, Tone::Tool))
                             .child(icon(
                                 if has_nested {
                                     Icon::Stack
@@ -3723,7 +3688,7 @@ impl DesktopView {
                                 },
                                 theme().muted,
                             ))
-                            .when(repo_picker_open, |b| b.bg(rgb(theme().hover)))
+                            .when(repo_picker_open, |b| b.bg(rgb(theme().control_hover)))
                             .child(elide(title).font_weight(FontWeight::MEDIUM))
                             .child(icon(
                                 if repo_picker_open {
@@ -3817,7 +3782,7 @@ impl DesktopView {
                                     .bg(rgb(theme().brand)),
                             )
                     })
-                    .when(more_open, |b| b.bg(rgb(theme().hover)))
+                    .when(more_open, |b| b.bg(rgb(theme().control_hover)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.toggle_toolbar_picker(PickerKind::Actions, window, cx);
@@ -4221,7 +4186,7 @@ impl Render for DesktopView {
             self.close_overlay(window, cx);
         }
         self.tooltip_scope
-            .sync(self.overlay.as_ref(), self.popup_menu_visible);
+            .sync(self.overlay.as_ref(), self.popup_menu_kind.is_some());
         self.ensure_project_file_editors(window, cx);
         self.ensure_branches_loaded_if_visible(cx);
         let fallback_path = self
@@ -4286,7 +4251,7 @@ impl Render for DesktopView {
                 }
                 let pane = view.main_pane();
                 let inline = pane.inline_preview(view.history_details.preview_position());
-                if view.popup_menu_visible {
+                if view.popup_menu_kind.is_some() {
                     view.close_popup_menu(cx);
                     view.focus.focus(window, cx);
                 } else if view.overlay.is_some() {
@@ -4399,7 +4364,7 @@ impl Render for DesktopView {
             }))
             .on_action(cx.listener(|view, _: &OpenTerminal, window, cx| {
                 if view.overlay.is_some()
-                    || view.popup_menu_visible
+                    || view.popup_menu_kind.is_some()
                     || view.path_prompt_open
                     || window
                         .context_stack()
@@ -4498,7 +4463,7 @@ impl Render for DesktopView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|view, _, _, cx| {
-                    if view.popup_menu_visible {
+                    if view.popup_menu_kind.is_some() {
                         view.close_popup_menu(cx);
                     }
                 }),

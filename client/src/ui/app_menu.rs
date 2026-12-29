@@ -550,7 +550,7 @@ impl DesktopView {
             }
         }))
         .on_action(cx.listener(|view, _: &CloseActiveTab, window, cx| {
-            if view.popup_menu_visible {
+            if view.popup_menu_kind.is_some() {
                 view.close_popup_menu(cx);
             } else if view.overlay.is_some() {
                 view.close_overlay(window, cx);

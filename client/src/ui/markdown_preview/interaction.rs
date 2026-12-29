@@ -345,7 +345,7 @@ impl MarkdownPreview {
                     .py(px(5.))
                     .text_size(rems(0.84))
                     .text_color(rgb(t.text))
-                    .hover(|s| s.bg(rgb(t.hover)))
+                    .map(Control::menu)
                     .child(label)
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if v.interaction.menu.is_some() {

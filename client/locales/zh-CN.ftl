@@ -95,6 +95,7 @@ branch-menu-cleared-branch-filter-locate-target-commit = 已清除分支筛选�
 branch-menu-collapse-all-directories = 折叠全部目录
 branch-menu-compare = 与 '{ $current-name }' 比较
 branch-menu-compare-current-branch = 与当前分支比较
+branch-menu-compare-select-target = 选择其他分支或标签，再与当前分支比较
 branch-menu-compare-current-head = 与当前 HEAD 比较
 branch-menu-copy-branch-name = 复制分支名
 branch-menu-copy-tag-name = 复制标签名

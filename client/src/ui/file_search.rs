@@ -510,19 +510,13 @@ impl DesktopView {
                         )),
                 )
             });
-        if self.accepts_file_row(rows) {
+        let available = self.accepts_file_row(rows);
+        if available {
             let open_rows = Arc::clone(rows);
             let reveal_rows = Arc::clone(rows);
             let menu_rows = Arc::clone(rows);
             let target = path.clone();
             row = row
-                .hover(move |s| {
-                    s.bg(rgb(if selected {
-                        theme().active
-                    } else {
-                        theme().hover
-                    }))
-                })
                 .on_click(window.listener_for(
                     entity,
                     move |view, event: &gpui::ClickEvent, window, cx| {
@@ -590,7 +584,7 @@ impl DesktopView {
         } else {
             row = row.child(div().size(rems(1.35)).flex_shrink_0());
         }
-        row.into_any_element()
+        Control::row(row, selected, available).into_any_element()
     }
 }
 

@@ -940,13 +940,19 @@ impl DesktopView {
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().child(form.dest_input.clone()))
                     .child(
-                        text_button("clone-browse-dest", tr!(SETTINGS_BROWSE_ACTION), false)
-                            .when(!enabled, |btn| btn.opacity(0.5))
-                            .on_click(cx.listener(|view, _, _, cx| {
+                        command_button(
+                            "clone-browse-dest",
+                            tr!(SETTINGS_BROWSE_ACTION),
+                            false,
+                            enabled,
+                        )
+                        .when(enabled, |b| {
+                            b.on_click(cx.listener(|view, _, _, cx| {
                                 if !view.workspace.repo_ops.admin_busy {
                                     view.browse_clone_destination(cx);
                                 }
-                            })),
+                            }))
+                        }),
                     ),
             )
             .when(!has_default_dir, |col| {
@@ -1204,13 +1210,19 @@ impl DesktopView {
                     .gap(px(6.))
                     .child(div().flex_1().min_w_0().child(form.dir_input.clone()))
                     .child(
-                        text_button("init-browse-dir", tr!(SETTINGS_BROWSE_ACTION), false)
-                            .when(!enabled, |btn| btn.opacity(0.5))
-                            .on_click(cx.listener(|view, _, _, cx| {
+                        command_button(
+                            "init-browse-dir",
+                            tr!(SETTINGS_BROWSE_ACTION),
+                            false,
+                            enabled,
+                        )
+                        .when(enabled, |b| {
+                            b.on_click(cx.listener(|view, _, _, cx| {
                                 if !view.workspace.repo_ops.admin_busy {
                                     view.browse_init_directory(cx);
                                 }
-                            })),
+                            }))
+                        }),
                     ),
             )
             .child(
@@ -2269,13 +2281,7 @@ impl DesktopView {
                                             .bg(rgb(if is_selected { t.active } else { t.panel }))
                                             .border_b_1()
                                             .border_color(rgb(t.border))
-                                            .hover(move |s| {
-                                                s.bg(rgb(if is_selected {
-                                                    t.active
-                                                } else {
-                                                    t.hover
-                                                }))
-                                            })
+                                            .map(|b|Control::row(b, is_selected, true))
                                             .on_click(move |_, _, cx| {
                                                 let _ = sel_view.update(cx, |view, cx| {
                                                     if let Some(Overlay::Dialog(
@@ -4980,14 +4986,7 @@ impl DesktopView {
                                 theme().muted
                             }))
                             .when(selected, |item| item.font_weight(FontWeight::SEMIBOLD))
-                            .hover(move |s| {
-                                s.bg(rgb(if selected {
-                                    theme().active
-                                } else {
-                                    theme().hover
-                                }))
-                                .text_color(rgb(theme().text))
-                            })
+                            .map(|b| Control::row(b, selected, true))
                             .child(icon(
                                 ico,
                                 if selected {
@@ -5028,7 +5027,7 @@ impl DesktopView {
                             .rounded(px(4.))
                             .text_size(px(11.))
                             .text_color(rgb(theme().muted))
-                            .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                            .map(Control::tool)
                             .child(tr!(SETTINGS_ABOUT))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.open_confirmation(Dialog::About, window, cx);
@@ -5097,7 +5096,7 @@ impl DesktopView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .map(Control::tool)
                             .child(icon(Icon::Close, theme().muted))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 view.close_overlay(window, cx);
@@ -5311,12 +5310,10 @@ impl DesktopView {
                                             text_button(("settings-lang", i), label, false)
                                                 .px(px(7.))
                                                 .text_size(px(12.))
+                                                .selected(self.language_pref == value)
                                                 .when(self.language_pref == value, |b| {
-                                                    b.bg(rgb(theme().active))
-                                                        .border_color(rgb(theme().active_border))
-                                                        .text_color(rgb(theme().brand_text))
+                                                    b.border_color(rgb(theme().active_border))
                                                 })
-                                                .aria_selected(self.language_pref == value)
                                                 .on_click(cx.listener(move |v, _, _, cx| {
                                                     v.set_language(value, cx)
                                                 }))
@@ -5511,13 +5508,7 @@ impl DesktopView {
                                     } else {
                                         theme().card
                                     }))
-                                    .hover(move |s| {
-                                        s.bg(rgb(if selected {
-                                            theme().brand_bg
-                                        } else {
-                                            theme().hover
-                                        }))
-                                    })
+                                    .map(|b| Control::new(b, true, Tone::choice(selected)))
                                     .flex()
                                     .items_start()
                                     .gap(px(10.))
@@ -6413,7 +6404,7 @@ impl DesktopView {
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .map(|b| Control::row(b, false, true))
                     .child(
                         div()
                             .flex_1()
@@ -7004,7 +6995,7 @@ fn keycap(label: &'static str) -> Div {
 fn settings_choice_row(
     title: &'static str,
     description: &'static str,
-    buttons: impl IntoIterator<Item = gpui::Stateful<Div>>,
+    buttons: impl IntoIterator<Item = Control>,
 ) -> Div {
     div()
         .border_t_1()
@@ -7058,7 +7049,7 @@ fn settings_toggle_row(
     checked: bool,
     with_top_divider: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
-) -> gpui::Stateful<Div> {
+) -> Control {
     let description = description.into();
     div()
         .id(id)
@@ -7112,13 +7103,14 @@ fn settings_toggle_row(
         )
         .child(toggle_switch(checked))
         .on_click(on_click)
+        .map(|b| Control::custom(b, true, rgb(theme().control_pressed).into()))
 }
 
 pub(super) fn segmented_option_tab(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     active: bool,
-) -> gpui::Stateful<Div> {
+) -> Control {
     let t = theme();
     let label = label.into();
     div()
@@ -7145,7 +7137,7 @@ pub(super) fn segmented_option_tab(
             FontWeight::MEDIUM
         })
         .text_color(rgb(if active { t.brand_text } else { t.muted }))
-        .when(!active, |tab| tab.hover(move |s| s.bg(rgb(t.hover))))
+        .map(|b| Control::new(b, true, Tone::choice(active)))
         .child(label)
 }
 

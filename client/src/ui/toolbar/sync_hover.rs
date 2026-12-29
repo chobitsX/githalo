@@ -1,6 +1,6 @@
 //! Titlebar feedback. The three buttons share one clock and keep stable hit targets.
 use super::{DesktopView, theme};
-use crate::ui::components::{Icon, icon};
+use crate::ui::components::{Control, Icon, icon};
 use crate::ui::hover_fade::{HoverFade, ease_out};
 use githalo::worktree::WorktreeId;
 use gpui::{
@@ -159,7 +159,7 @@ impl SyncAction {
         opacity: f32,
         enabled: bool,
         cx: &Context<DesktopView>,
-    ) -> Stateful<Div> {
+    ) -> Control {
         let t = theme();
         button
             .on_hover(cx.listener(move |view, over: &bool, window, cx| {
@@ -170,24 +170,21 @@ impl SyncAction {
                 }
             }))
             .when(enabled, |b| {
-                b.tab_index(0)
-                    .cursor_pointer()
-                    .when(opacity > 0., |b| {
-                        let (top, bottom) = if githalo::theme::is_light() {
-                            (t.panel, t.active)
-                        } else {
-                            (t.hover, t.brand_bg)
-                        };
-                        b.bg(linear_gradient(
-                            180.,
-                            linear_color_stop(rgb(top), 0.),
-                            linear_color_stop(rgb(bottom), 1.),
-                        )
-                        .opacity(opacity * 0.80))
-                    })
-                    .focus_visible(move |s| s.bg(rgb(t.active)).text_color(rgb(t.brand_text)))
-                    .active(move |s| s.bg(rgb(t.active_border).opacity(0.42)))
+                b.tab_index(0).cursor_pointer().when(opacity > 0., |b| {
+                    let (top, bottom) = if githalo::theme::is_light() {
+                        (t.panel, t.active)
+                    } else {
+                        (t.hover, t.brand_bg)
+                    };
+                    b.bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgb(top), 0.),
+                        linear_color_stop(rgb(bottom), 1.),
+                    )
+                    .opacity(opacity * 0.80))
+                })
             })
+            .map(|b| Control::custom(b, enabled, rgb(t.active_border).opacity(0.42).into()))
     }
 
     /// Only the leading glyph changes. Label position, button bounds and

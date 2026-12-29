@@ -1239,7 +1239,7 @@ impl DesktopView {
                                     } else {
                                         theme().panel
                                     }))
-                                    .hover(|s| s.bg(rgb(theme().hover)))
+                                    .map(|b| Control::new(b, true, Tone::choice(selected)))
                                     .text_color(rgb(if is_hard && selected {
                                         theme().error
                                     } else {
@@ -1716,11 +1716,11 @@ impl DesktopView {
                                 .when(i > 0, |d| d.border_t_1().border_color(rgb(t.border)))
                                 .when(selected && allowed, |d| d.bg(rgb(t.brand_bg)))
                                 .when(!allowed, |d| d.opacity(0.5))
+                                .map(|b| Control::new(b, allowed, Tone::choice(selected)))
                                 .when(allowed, |d| {
                                     d.tab_index(0)
                                         .cursor_pointer()
                                         .focus_visible(|s| s.bg(rgb(t.active)))
-                                        .when(!selected, |d| d.hover(|s| s.bg(rgb(t.hover))))
                                         .on_click(cx.listener(move |v, _, _, cx| {
                                             if !selected {
                                                 v.set_merge_mode(item, cx);
@@ -2314,7 +2314,7 @@ impl DesktopView {
                     .rounded(px(4.))
                     .px(px(4.))
                     .py(px(3.))
-                    .hover(|row| row.bg(rgb(theme().hover)))
+                    .map(|b| Control::row(b, false, true))
                     .child(check_indicator(force))
                     .child(
                         div()

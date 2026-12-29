@@ -1547,7 +1547,7 @@ impl DesktopView {
                                 } else {
                                     theme().panel
                                 }))
-                                .hover(|s| s.bg(rgb(theme().hover)))
+                                .map(|b| Control::row(b, false, true))
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.5))
@@ -1690,7 +1690,7 @@ impl DesktopView {
                                     .bg(rgb(theme().panel))
                                     .border_1()
                                     .border_color(rgb(theme().border))
-                                    .hover(|row| row.bg(rgb(theme().hover)))
+                                    .map(|b|Control::row(b, false, true))
                                     .child(check_indicator(autostash))
                                     .child(
                                         div()
@@ -1866,13 +1866,7 @@ fn render_worktree_row(
             theme().sidebar_bg
         }))
         .focus_visible(|s| s.border_1().border_color(rgb(theme().brand)))
-        .hover(move |s| {
-            s.bg(rgb(if is_active {
-                theme().active
-            } else {
-                theme().hover
-            }))
-        })
+        .map(|b| Control::row(b, is_active, true))
         .flex()
         .flex_col()
         .justify_center()

@@ -1829,13 +1829,7 @@ impl DesktopView {
                                             theme().subtle
                                         }))
                                         .when(active, |s| s.font_weight(FontWeight::MEDIUM))
-                                        .hover(|s| {
-                                            if active {
-                                                s
-                                            } else {
-                                                s.text_color(rgb(theme().text))
-                                            }
-                                        })
+                                        .map(|b| Control::new(b, true, Tone::choice(active)))
                                         .child(label)
                                         .on_click(cx.listener(move |view, _, window, cx| {
                                             view.set_markdown_view_mode(mode, window, cx);
@@ -1849,11 +1843,8 @@ impl DesktopView {
                         icon_text_button("md-toggle-toc", Icon::ListTree, toc_label, false, true)
                             .h(px(23.))
                             .text_size(px(11.5))
-                            .when(toc_on, |btn| {
-                                btn.bg(rgb(theme().active))
-                                    .border_color(rgb(theme().active_border))
-                                    .text_color(rgb(theme().brand_text))
-                            })
+                            .selected(toc_on)
+                            .when(toc_on, |b| b.border_color(rgb(theme().active_border)))
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.toggle_markdown_toc(cx);
                             })),
@@ -1923,9 +1914,7 @@ impl DesktopView {
                         tr!(EDITOR_FIND_REPLACE_F),
                     )
                     .size(px(24.))
-                    .when(self.file_viewer_ui.find_bar_open, |b| {
-                        b.bg(rgb(theme().active))
-                    })
+                    .selected(self.file_viewer_ui.find_bar_open)
                     .on_click(cx.listener(|view, _, window, cx| {
                         if view.file_viewer_ui.find_bar_open {
                             view.dismiss_editor_bars(window, cx);
@@ -1953,11 +1942,11 @@ impl DesktopView {
                     })),
             )
             .child(
-                icon_button("editor-tools", Icon::More, tr!(COMMON_MORE_FILE_ACTIONS)).on_click(
-                    cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
+                icon_button("editor-tools", Icon::More, tr!(COMMON_MORE_FILE_ACTIONS))
+                    .menu_trigger(self.menu_open(&MenuKind::EditorTools))
+                    .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
                         v.open_menu(MenuKind::EditorTools, e.position(), w, cx)
-                    }),
-                ),
+                    })),
             );
 
         let (find_bar, goto_bar) =
@@ -2240,7 +2229,7 @@ impl DesktopView {
                             .px(px(5.))
                             .rounded(px(3.))
                             .text_color(rgb(theme().editor_bookmark_color))
-                            .hover(|s| s.bg(rgb(theme().hover)))
+                            .map(Control::tool)
                             .child(format!("★ {bm_count}"))
                             .on_click(cx.listener(|view, _, window, cx| {
                                 if let Some(ed) = view.active_editor() {
@@ -2264,7 +2253,7 @@ impl DesktopView {
                         .px(px(5.))
                         .rounded(px(3.))
                         .text_color(rgb(theme().muted))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .map(Control::tool)
                         .child(format!("Ln {ln}, Col {col}"))
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_editor_goto_bar(window, cx);
@@ -2277,11 +2266,12 @@ impl DesktopView {
                         .flex_shrink_0()
                         .px(px(5.))
                         .rounded(px(3.))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .map(Control::tool)
                         .child(match &open.content {
                             Some(ProjectFileContent::Text { encoding, .. }) => encoding.label(),
                             _ => "",
                         })
+                        .menu_trigger(self.menu_open(&MenuKind::EditorTools))
                         .on_click(cx.listener(|view, e: &gpui::ClickEvent, w, cx| {
                             view.open_menu(MenuKind::EditorTools, e.position(), w, cx)
                         })),
@@ -2298,7 +2288,7 @@ impl DesktopView {
                         } else {
                             theme().subtle
                         }))
-                        .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
+                        .map(Control::tool)
                         .child(if wrap_on {
                             tr!(EDITOR_WRAP)
                         } else {

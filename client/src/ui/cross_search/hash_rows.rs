@@ -234,7 +234,7 @@ impl DesktopView {
                                 .border_color(rgb(t.border))
                                 .tooltip(tooltip(tip))
                                 .when(selected, |d| d.bg(rgb(t.active)).child(selection_bar()))
-                                .when(active && !selected, |d| d.hover(|h| h.bg(rgb(t.hover))))
+                                .map(|b| Control::row(b, selected, active))
                                 .when(!active, |d| d.opacity(0.65))
                                 .child(repo)
                                 .child(content)

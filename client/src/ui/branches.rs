@@ -1419,7 +1419,7 @@ impl DesktopView {
                        tint: Option<u32>| {
             let enabled = availability.enabled();
             let color = if availability == ButtonAvailability::Disabled {
-                theme().subtle
+                theme().disabled_icon
             } else if let Some(c) = tint {
                 c
             } else if active {
@@ -1445,16 +1445,10 @@ impl DesktopView {
                 .justify_center()
                 .rounded(px(4.))
                 .when(active && enabled, |b| b.bg(rgb(theme().brand_bg)))
-                .when(enabled, |b| {
-                    b.tab_index(0).hover(move |s| {
-                        s.bg(rgb(if active {
-                            theme().brand_bg
-                        } else {
-                            theme().hover
-                        }))
-                    })
-                })
-                .child(icon(kind, color))
+                .text_color(rgb(color))
+                .map(|b| Control::new(b, enabled, Tone::choice(active)))
+                .when(tint.is_some(), |b| b.child(icon(kind, color)))
+                .when(tint.is_none(), |b| b.child(control_icon(kind)))
         };
 
         div()
@@ -1508,7 +1502,14 @@ impl DesktopView {
                 hdr_btn(
                     "branches-compare",
                     Icon::Compare,
-                    tr!(BRANCH_MENU_COMPARE_CURRENT_BRANCH),
+                    if compare == ButtonAvailability::Disabled
+                        && compare_target.is_none()
+                        && head_oid.is_some()
+                    {
+                        tr!(BRANCH_MENU_COMPARE_SELECT_TARGET)
+                    } else {
+                        tr!(BRANCH_MENU_COMPARE_CURRENT_BRANCH)
+                    },
                     compare,
                     false,
                     None,
@@ -1572,6 +1573,7 @@ impl DesktopView {
                     false,
                     None,
                 )
+                .menu_trigger(self.menu_open(&MenuKind::BranchTreeSettings))
                 .on_click(cx.listener(
                     |view, event: &gpui::ClickEvent, window, cx| {
                         view.open_menu(MenuKind::BranchTreeSettings, event.position(), window, cx);
@@ -1664,7 +1666,7 @@ impl DesktopView {
                         .id("clear-only-favs")
                         .px(px(4.))
                         .rounded(px(3.))
-                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .map(Control::tool)
                         .child("×")
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.branches_only_favorites = false;
@@ -3200,8 +3202,7 @@ fn menu_item_shortcut(
         .items_center()
         .justify_between()
         .gap(px(14.))
-        .hover(|s| s.bg(rgb(theme().active)))
-        .focus_visible(|s| s.bg(rgb(theme().active)))
+        .map(Control::menu)
         .child(elide(label))
         .child(
             div()
@@ -3254,13 +3255,7 @@ fn render_branch_row(
         .items_center()
         .gap(px(5.))
         .when(is_selected, |el| el.bg(rgb(theme().active)))
-        .hover(move |s| {
-            s.bg(rgb(if is_selected {
-                theme().active
-            } else {
-                theme().hover
-            }))
-        });
+        .map(|b| Control::row(b, is_selected, true));
 
     match row {
         BranchTreeRow::Head { branch_label, .. } => {

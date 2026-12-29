@@ -344,10 +344,9 @@ impl DesktopView {
                     .text_size(px(11.))
                     .aria_label(tip)
                     .tooltip(tooltip(tip.to_owned()))
-                    .when(c.zoom.get() == scale, |d| {
-                        d.bg(rgb(t.brand_bg))
-                            .text_color(rgb(t.brand_text))
-                            .border_color(rgb(t.brand_border))
+                    .selected(c.zoom.get() == scale)
+                    .when(c.zoom.get() == scale, |b| {
+                        b.border_color(rgb(t.brand_border))
                     })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         c.reset(scale);

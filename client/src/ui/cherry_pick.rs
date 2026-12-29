@@ -795,7 +795,7 @@ impl DesktopView {
                     .px(px(6.))
                     .py(px(4.))
                     .rounded(px(4.))
-                    .hover(|s| s.bg(rgb(theme().hover)))
+                    .map(|b| Control::row(b, false, true))
                     .child(check_indicator(form.append_source))
                     .child(div().text_size(px(12.)).child(tr!(
                         CHERRY_PICK_DIALOG_APPEND_SOURCE_COMMIT_REFERENCE_GIT_CHERRY_PICK_X
@@ -1654,8 +1654,7 @@ impl DesktopView {
                     .rounded(px(4.))
                     .px(px(4.))
                     .py(px(3.))
-                    .hover(|row| row.bg(rgb(theme().hover)))
-                    .focus_visible(|row| row.bg(rgb(theme().hover)))
+                    .map(|b| Control::row(b, false, true))
                     .child(check_indicator(form.append_source))
                     .child(tr!(
                         CHERRY_PICK_DIALOG_APPEND_SOURCE_COMMIT_COMMIT_MESSAGE_X

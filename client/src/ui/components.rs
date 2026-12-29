@@ -1,3 +1,6 @@
+mod control;
+pub(super) use control::{Control, Tone};
+
 use githalo::theme as app_theme;
 use gpui::{
     AnyElement, App, Bounds, Context, CursorStyle, Div, ElementId, FontWeight, Hsla, PathBuilder,
@@ -26,6 +29,11 @@ pub(super) struct ThemePalette {
 
     // 悬停与选中态
     pub hover: u32,
+    pub row_hover: u32,
+    pub control_hover: u32,
+    pub control_pressed: u32,
+    pub selected_pressed: u32,
+    pub disabled_icon: u32,
     pub select_soft: u32,
     pub active: u32,
     pub active_border: u32,
@@ -39,6 +47,7 @@ pub(super) struct ThemePalette {
     // 主操作按钮
     pub primary_bg: u32,
     pub primary_hover: u32,
+    pub primary_pressed: u32,
     pub primary_border: u32,
     pub primary_text: u32,
 
@@ -63,6 +72,7 @@ pub(super) struct ThemePalette {
     pub danger_bg: u32,
     pub danger_border: u32,
     pub danger_hover: u32,
+    pub danger_pressed: u32,
 
     // 浮层遮罩与阴影 (RGBA)
     pub backdrop_rgba: u32,
@@ -158,6 +168,11 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     ignored_fg: 0xb2c2db,
 
     hover: 0x242e38,
+    row_hover: 0x242e38,
+    control_hover: 0x293745,
+    control_pressed: 0x3b4e61,
+    selected_pressed: 0x24534d,
+    disabled_icon: 0x748293,
     select_soft: 0x232c35,
     active: 0x183b38,
     active_border: 0x39786c,
@@ -169,6 +184,7 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
 
     primary_bg: 0x5ad8bb,
     primary_hover: 0x74e3ca,
+    primary_pressed: 0x3cbfa2,
     primary_border: 0x60d6bd,
     primary_text: 0x0d2925,
 
@@ -192,6 +208,7 @@ pub(super) const DARK_PALETTE: ThemePalette = ThemePalette {
     danger_bg: 0x341d22,
     danger_border: 0x6e363f,
     danger_hover: 0x4a272e,
+    danger_pressed: 0x632e38,
 
     backdrop_rgba: 0x03091486,
     shadow_rgba: 0x00000070,
@@ -292,6 +309,11 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     ignored_fg: 0x4e6382,
 
     hover: 0xe9eff5,
+    row_hover: 0xe2ebf4,
+    control_hover: 0xd8e3ee,
+    control_pressed: 0xc1d2e3,
+    selected_pressed: 0xc3e9de,
+    disabled_icon: 0x8694a5,
     select_soft: 0xebf0f5,
     active: 0xddf4ed,
     active_border: 0x86cfbc,
@@ -303,6 +325,7 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
 
     primary_bg: 0x007965,
     primary_hover: 0x006853,
+    primary_pressed: 0x005647,
     primary_border: 0x006957,
     primary_text: 0xffffff,
 
@@ -326,6 +349,7 @@ pub(super) const LIGHT_PALETTE: ThemePalette = ThemePalette {
     danger_bg: 0xfdebec,
     danger_border: 0xf1adb3,
     danger_hover: 0xfad4d8,
+    danger_pressed: 0xf5bfc4,
 
     backdrop_rgba: 0x23304450,
     shadow_rgba: 0x0f1e3338,
@@ -1160,18 +1184,21 @@ pub(super) fn elide(text: impl Into<SharedString>) -> Div {
     div().min_w_0().truncate().child(text.into())
 }
 
-pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> Stateful<Div> {
+pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> Control {
+    available_icon_button(id, kind, label, true)
+}
+
+pub(super) fn available_icon_button(
+    id: impl Into<ElementId>,
+    kind: Icon,
+    label: &str,
+    enabled: bool,
+) -> Control {
     let t = theme();
-    let accent_hover = matches!(
-        kind,
-        Icon::Fetch | Icon::MovePanelLeft | Icon::MovePanelRight
-    );
-    div()
+    let button = div()
         .id(id)
         .role(Role::Button)
         .aria_label(label.to_owned())
-        .tab_index(0)
-        .focus_visible(move |s| s.bg(rgb(t.active)).border_1().border_color(rgb(t.brand)))
         .tooltip(tooltip(label.to_owned()))
         .size(rems(1.6875))
         .flex()
@@ -1179,22 +1206,20 @@ pub(super) fn icon_button(id: impl Into<ElementId>, kind: Icon, label: &str) -> 
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .when(accent_hover, |button| button.text_color(rgb(t.muted)))
-        .hover(move |s| {
-            if accent_hover {
-                s.bg(rgb(t.brand_bg)).text_color(rgb(t.brand_text))
-            } else {
-                s.bg(rgb(t.hover))
-            }
-        })
-        .child(icon_canvas(kind, (!accent_hover).then_some(t.muted), 1.25).size(rems(1.0)))
+        .text_color(rgb(if enabled { t.muted } else { t.disabled_icon }))
+        .child(control_icon(kind));
+    Control::new(button, enabled, Tone::Tool)
+}
+
+pub(super) fn control_icon(kind: Icon) -> impl IntoElement {
+    icon_canvas(kind, None, 1.25).size(rems(1.0))
 }
 
 pub(super) fn text_button(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     primary: bool,
-) -> Stateful<Div> {
+) -> Control {
     command_button(id, text, primary, true)
 }
 
@@ -1203,7 +1228,7 @@ pub(super) fn command_button(
     text: impl Into<SharedString>,
     primary: bool,
     availability: impl Into<ButtonAvailability>,
-) -> Stateful<Div> {
+) -> Control {
     action_button(id.into(), None, text.into(), primary, availability.into())
 }
 
@@ -1255,7 +1280,7 @@ pub(super) fn icon_text_button(
     text: impl Into<SharedString>,
     primary: bool,
     availability: impl Into<ButtonAvailability>,
-) -> Stateful<Div> {
+) -> Control {
     action_button(
         id.into(),
         Some(leading_icon),
@@ -1271,7 +1296,7 @@ fn action_button(
     text: SharedString,
     primary: bool,
     availability: ButtonAvailability,
-) -> Stateful<Div> {
+) -> Control {
     let dimmed = availability == ButtonAvailability::Disabled;
     let t = theme();
     let has_icon = leading_icon.is_some();
@@ -1313,24 +1338,25 @@ fn action_button(
             t.text
         }))
         .when(primary && !dimmed, |b| b.font_weight(FontWeight::MEDIUM))
-        .when(availability.enabled(), |button| {
-            button
-                .tab_index(0)
-                .hover(move |s| s.bg(rgb(if primary { t.primary_hover } else { t.hover })))
-                .focus_visible(move |s| s.border_color(rgb(t.brand)))
-        })
         .map(|button| availability.describe(button))
         .when_some(leading_icon, |button, kind| {
             button.child(icon(kind, ico_color))
         })
         .child(text)
+        .map(|b| {
+            Control::new(
+                b,
+                availability.enabled(),
+                if primary { Tone::Primary } else { Tone::Tool },
+            )
+        })
 }
 
 pub(super) fn danger_button(
     id: impl Into<ElementId>,
     text: impl Into<SharedString>,
     enabled: bool,
-) -> Stateful<Div> {
+) -> Control {
     let t = theme();
     let text = text.into();
     div()
@@ -1349,13 +1375,8 @@ pub(super) fn danger_button(
         .border_color(rgb(if enabled { t.danger_border } else { t.border }))
         .bg(rgb(if enabled { t.danger_bg } else { t.card }))
         .text_color(rgb(if enabled { t.error } else { t.subtle }))
-        .when(enabled, |button| {
-            button
-                .tab_index(0)
-                .hover(move |s| s.bg(rgb(t.danger_hover)))
-                .focus_visible(move |s| s.border_color(rgb(t.error)))
-        })
         .child(text)
+        .map(|b| Control::new(b, enabled, Tone::Danger))
 }
 
 pub(super) fn vertical_splitter(
@@ -1443,13 +1464,12 @@ pub(super) fn diff_toggle_option(
     id: impl Into<ElementId>,
     selected: bool,
     enabled: bool,
-) -> Stateful<Div> {
+) -> Control {
     let t = theme();
     div()
         .id(id)
         .role(Role::Button)
         .aria_selected(selected)
-        .tab_index(0)
         .h(rems(1.375))
         .px(px(8.))
         .rounded(px(4.))
@@ -1459,23 +1479,20 @@ pub(super) fn diff_toggle_option(
         .bg(rgb(if selected { t.active } else { t.chrome }))
         .text_color(rgb(if selected { t.brand_text } else { t.subtle }))
         .when(selected, |s| s.font_weight(FontWeight::MEDIUM))
-        .when(enabled && !selected, |s| {
-            s.hover(move |s| s.text_color(rgb(t.text)))
-        })
+        .map(|b| Control::new(b, enabled, Tone::choice(selected)))
 }
 
 pub(super) fn workspace_tab(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     active: bool,
-) -> Stateful<Div> {
+) -> Control {
     let t = theme();
     div()
         .id(id)
         .role(Role::Tab)
         .aria_label(label.into())
         .aria_selected(active)
-        .tab_index(0)
         .flex()
         .flex_shrink_0()
         .items_center()
@@ -1492,21 +1509,17 @@ pub(super) fn workspace_tab(
         .bg(rgb(if active { t.panel } else { t.sidebar_bg }))
         .text_color(rgb(if active { t.text } else { t.muted }))
         .when(active, |tab| tab.font_weight(FontWeight::MEDIUM))
-        .hover(move |tab| {
-            tab.bg(rgb(if active { t.panel } else { t.hover }))
-                .text_color(rgb(t.text))
-        })
-        .focus_visible(move |tab| tab.border_color(rgb(t.brand)))
+        .tab_index(0)
+        .map(|b| Control::tab(b, active))
 }
 
-pub(super) fn workspace_tab_close(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
+pub(super) fn workspace_tab_close(id: impl Into<ElementId>, label: &'static str) -> Control {
     let t = theme();
     div()
         .id(id)
         .role(Role::Button)
         .aria_label(label)
         .tooltip(tooltip(label.to_owned()))
-        .tab_index(0)
         .size(rems(1.1875))
         .flex()
         .flex_shrink_0()
@@ -1514,8 +1527,8 @@ pub(super) fn workspace_tab_close(id: impl Into<ElementId>, label: &'static str)
         .justify_center()
         .rounded(px(4.))
         .text_color(rgb(t.muted))
-        .hover(move |s| s.bg(rgb(t.active)).text_color(rgb(t.brand_text)))
-        .focus_visible(move |s| s.bg(rgb(t.active)).border_1().border_color(rgb(t.brand)))
+        .block_mouse_except_scroll()
+        .map(|b| Control::new(b, true, Tone::Tool))
         .child(icon_canvas(Icon::Close, None, 1.5).size(rems(0.875)))
 }
 

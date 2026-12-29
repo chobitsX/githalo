@@ -265,7 +265,7 @@ fn header() -> Div {
         .border_b_1()
         .border_color(rgb(t.border))
 }
-fn row(id: &'static str, index: usize, selected: bool) -> gpui::Stateful<Div> {
+fn row(id: &'static str, index: usize, selected: bool) -> Control {
     let t = theme();
     div()
         .id((id, index))
@@ -278,7 +278,7 @@ fn row(id: &'static str, index: usize, selected: bool) -> gpui::Stateful<Div> {
         .border_l_2()
         .border_color(rgb(if selected { t.brand } else { t.panel }))
         .when(selected, |b| b.bg(rgb(t.active)))
-        .when(!selected, |b| b.hover(|s| s.bg(rgb(t.hover))))
+        .map(|b| Control::row(b, selected, true))
 }
 
 impl BranchComparison {
@@ -322,9 +322,8 @@ impl BranchComparison {
                 ),
             ] {
                 title = title.child(
-                    icon_button(id, glyph, label)
+                    available_icon_button(id, glyph, label, enabled && !pending)
                         .size(px(22.))
-                        .when(!enabled || pending, |b| b.opacity(0.4))
                         .when(enabled && !pending, |b| {
                             b.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
                                 if let Some(c) = v.comparison_mut() {
@@ -593,7 +592,7 @@ impl DesktopView {
                             .border_color(rgb(if active { t.brand } else { t.panel }))
                             .text_color(rgb(if active { t.brand_text } else { t.muted }))
                             .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
-                            .hover(|b| b.bg(rgb(t.hover)))
+                            .map(|b| Control::new(b, true, Tone::choice(active)))
                             .child(label)
                             .on_click(cx.listener(move |v, _, _, cx| {
                                 if let Some(c) = v.comparison_mut() {

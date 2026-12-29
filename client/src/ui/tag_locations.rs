@@ -793,7 +793,7 @@ impl DesktopView {
 // virtualized row is mounted and let the keyboard use the same information.
 #[derive(gpui::IntoElement)]
 struct FocusTag {
-    row: gpui::Stateful<Div>,
+    row: Control,
     key: gpui::ElementId,
     text: String,
 }
@@ -819,12 +819,7 @@ impl gpui::RenderOnce for FocusTag {
     }
 }
 
-pub(super) fn keyboard_hint(
-    row: gpui::Stateful<Div>,
-    index: usize,
-    detail: bool,
-    text: String,
-) -> AnyElement {
+pub(super) fn keyboard_hint(row: Control, index: usize, detail: bool, text: String) -> AnyElement {
     FocusTag {
         row,
         text,

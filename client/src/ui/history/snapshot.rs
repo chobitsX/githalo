@@ -510,11 +510,8 @@ impl DesktopView {
                         .text_color(rgb(theme().brand_text))
                         .font_weight(FontWeight::SEMIBOLD)
                 })
-                .when(!active, |s| {
-                    s.text_color(rgb(theme().muted))
-                        .hover(|s| s.bg(rgb(theme().hover)))
-                })
-                .focus_visible(|s| s.border_1().border_color(rgb(theme().brand)))
+                .when(!active, |s| s.text_color(rgb(theme().muted)))
+                .map(|b| Control::new(b, true, Tone::choice(active)))
                 .child(label)
                 .when(
                     !mode
@@ -801,17 +798,16 @@ impl DesktopView {
                     )
                 },
             )
+            .map(|b| Control::row(b, false, clickable))
             .when(clickable, |s| {
-                s.hover(|s| s.bg(rgb(theme().hover)))
-                    .focus_visible(|s| s.bg(rgb(theme().hover)))
-                    .on_click(
-                        cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                            if event.click_count() <= 1 {
-                                view.focus.focus(window, cx);
-                                view.snapshot_entry(&oid, &parent, local, cx);
-                            }
-                        }),
-                    )
+                s.on_click(
+                    cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+                        if event.click_count() <= 1 {
+                            view.focus.focus(window, cx);
+                            view.snapshot_entry(&oid, &parent, local, cx);
+                        }
+                    }),
+                )
             });
         Some(row.into_any_element())
     }

@@ -976,9 +976,7 @@ impl DesktopView {
                                     .when(selected, |row| {
                                         row.bg(rgb(t.brand_bg)).child(selection_bar())
                                     })
-                                    .when(!selected && active, |row| {
-                                        row.hover(|st| st.bg(rgb(theme().hover)))
-                                    })
+                                    .map(|b| Control::row(b, selected, active))
                                     .when(!active, |row| row.opacity(0.7))
                                     .child(
                                         div()
@@ -1348,7 +1346,7 @@ impl DesktopView {
                                                 .pl(px(5. + entry.depth as f32 * 15.))
                                                 .pr(px(6.))
                                                 .rounded(px(4.))
-                                                .hover(|st| st.bg(rgb(theme().hover)))
+                                                .map(Control::menu)
                                                 .child(
                                                     div()
                                                         .w(px(17.))

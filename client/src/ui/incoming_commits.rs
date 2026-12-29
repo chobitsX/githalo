@@ -239,7 +239,6 @@ fn commit_row(
         let id = commit.oid.clone();
         row = row
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(t.hover)))
             .child(icon(Icon::ChevronRight, t.muted))
             .on_click(move |_, w, cx| {
                 let _ = weak.update(cx, |v, cx| {
@@ -253,7 +252,11 @@ fn commit_row(
                 cx.stop_propagation();
             });
     }
-    Some(row.into_any_element())
+    Some(if source.is_some() {
+        Control::menu(row).into_any_element()
+    } else {
+        row.into_any_element()
+    })
 }
 
 fn commit_rows(

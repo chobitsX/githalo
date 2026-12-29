@@ -663,9 +663,7 @@ impl DesktopView {
                                             .gap(px(8.))
                                             .px(px(8.))
                                             .rounded(px(4.))
-                                            .when(ready, |row| {
-                                                row.hover(|s| s.bg(rgb(theme().hover)))
-                                            })
+                                            .map(|b| Control::row(b, checked, ready))
                                             .child(super::daily::check_indicator(checked))
                                             .when_some(form.refresh(), |row, review| {
                                                 let missing = review.is_missing(&repo.root);

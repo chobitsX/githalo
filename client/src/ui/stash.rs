@@ -11,8 +11,8 @@ use githalo::stash::{
 use githalo::workspace::{Action, Panel, ShelfAction, StashAction};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, Context, Div, Entity, Focusable, FontWeight, Pixels, Role, ScrollStrategy,
-    Stateful, Toggled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, Div, Entity, Focusable, FontWeight, Pixels, Role, ScrollStrategy, Toggled,
+    UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
 use super::components::*;
@@ -299,14 +299,7 @@ impl DesktopView {
                 }))
                 .text_color(rgb(if active { theme().text } else { theme().muted }))
                 .when(active, |b| b.font_weight(FontWeight::SEMIBOLD))
-                .hover(move |s| {
-                    s.bg(rgb(if active {
-                        theme().select_soft
-                    } else {
-                        theme().hover
-                    }))
-                    .text_color(rgb(theme().text))
-                })
+                .map(|b| Control::new(b, true, Tone::choice(active)))
                 .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                     view.set_hovered_hint(hovered.then(|| tip.to_owned()), cx);
                 }))
@@ -506,14 +499,7 @@ impl DesktopView {
                     .bg(rgb(theme().brand_bg))
                     .child(selection_bar())
             })
-            .hover(move |row| {
-                row.bg(rgb(if selected {
-                    theme().active
-                } else {
-                    theme().hover
-                }))
-            })
-            .focus_visible(|row| row.bg(rgb(theme().active)))
+            .map(|b| Control::row(b, selected, true))
             .child(elide(clean_title).font_weight(FontWeight::MEDIUM))
             .child(
                 elide(format!("{selector}  ·  {time}"))
@@ -648,11 +634,13 @@ impl DesktopView {
                         }),
                     )
                     .child(
-                        icon_button(
+                        available_icon_button(
                             "stash-more",
                             Icon::More,
                             tr!(STASH_PANEL_MORE_STASH_ACTIONS),
+                            !self.stash_ui.holding,
                         )
+                        .menu_trigger(self.menu_open(&MenuKind::StashActions))
                         .on_click(cx.listener(
                             |v, e: &gpui::ClickEvent, w, cx| {
                                 if v.stash_ui.holding {
@@ -705,10 +693,11 @@ impl DesktopView {
                             .child(self.diff_mode_toggle("stash-diff-mode", cx))
                     })
                     .child(
-                        icon_button(
+                        available_icon_button(
                             "fullscreen-stash-diff",
                             Icon::Maximize,
                             tr!(COMMON_FULLSCREEN_FULL_FILE_DIFF),
+                            self.stash_ui.file.is_some(),
                         )
                         .size(px(23.))
                         .when(self.stash_ui.file.is_some(), |btn| {
@@ -930,6 +919,7 @@ impl DesktopView {
                         tr!(STASH_PANEL_MORE_STASH_ACTIONS),
                     )
                     .size(px(23.))
+                    .menu_trigger(self.menu_open(&MenuKind::StashActions))
                     .on_click(cx.listener(|v, e: &gpui::ClickEvent, w, cx| {
                         v.open_menu(MenuKind::StashActions, e.position(), w, cx)
                     })),
@@ -1071,14 +1061,7 @@ impl DesktopView {
                     .bg(rgb(theme().brand_bg))
                     .child(selection_bar())
             })
-            .hover(move |row| {
-                row.bg(rgb(if selected {
-                    theme().active
-                } else {
-                    theme().hover
-                }))
-            })
-            .focus_visible(|row| row.bg(rgb(theme().active)))
+            .map(|b| Control::row(b, selected, true))
             .child(icon(Icon::File, theme().muted))
             .child(elide(path).flex_1())
             .child(
@@ -1427,7 +1410,7 @@ fn stash_dialog_body() -> Div {
     div().flex().flex_col().gap(px(9.))
 }
 
-fn stash_option(id: &'static str, label: &'static str, checked: bool) -> Stateful<Div> {
+fn stash_option(id: &'static str, label: &'static str, checked: bool) -> Control {
     div()
         .id(id)
         .role(Role::CheckBox)
@@ -1444,8 +1427,7 @@ fn stash_option(id: &'static str, label: &'static str, checked: bool) -> Statefu
         .rounded(px(3.))
         .px(px(4.))
         .py(px(3.))
-        .hover(|row| row.bg(rgb(theme().hover)))
-        .focus_visible(|row| row.bg(rgb(theme().hover)))
+        .map(|b| Control::row(b, false, true))
         .child(check_indicator(checked))
         .child(label)
 }

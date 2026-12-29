@@ -457,15 +457,12 @@ impl DesktopView {
                                                         .items_center()
                                                         .justify_center()
                                                         .when(active, |b| b.bg(rgb(t.brand_bg)))
-                                                        .hover(move |s| {
-                                                            s.bg(rgb(if active {
-                                                                t.brand_bg
-                                                            } else {
-                                                                t.hover
-                                                            }))
-                                                        })
-                                                        .focus_visible(move |s| {
-                                                            s.border_color(rgb(t.brand))
+                                                        .map(|b| {
+                                                            Control::new(
+                                                                b,
+                                                                true,
+                                                                Tone::choice(active),
+                                                            )
                                                         })
                                                         .child(icon(
                                                             kind,
@@ -1066,6 +1063,7 @@ impl DesktopView {
                         }))
                         .hover(|s| s.bg(rgb(theme().hover)))
                         .focus_visible(|s| s.bg(rgb(theme().hover)))
+                        .map(|b| Control::custom(b, true, rgb(theme().control_pressed).into()))
                         .text_size(rems(0.72))
                         .child(elide(badge))
                         .child(icon_sized(
@@ -1325,14 +1323,7 @@ impl DesktopView {
                                 .when(selected, |row| {
                                     row.bg(rgb(theme().active)).child(selection_bar())
                                 })
-                                .hover(move |s| {
-                                    s.bg(rgb(if selected {
-                                        theme().active
-                                    } else {
-                                        theme().hover
-                                    }))
-                                })
-                                .focus_visible(|s| s.bg(rgb(theme().active)))
+                                .map(|b| Control::row(b, selected, true))
                                 .child(graph::cell(
                                     graph.clone(),
                                     source,
@@ -1968,7 +1959,7 @@ impl DesktopView {
             .when(expanded, |h| {
                 h.border_b_1().border_color(rgb(theme().border))
             })
-            .hover(|s| s.bg(rgb(theme().hover)))
+            .map(Control::tool)
             .child(icon(
                 if expanded {
                     Icon::ChevronDown
@@ -2150,7 +2141,7 @@ impl DesktopView {
                                             .font_family(mono_font())
                                             .text_size(px(10.5))
                                             .text_color(rgb(theme().link))
-                                            .hover(|s| s.bg(rgb(theme().hover)))
+                                            .map(Control::tool)
                                             .child(short)
                                             .on_click(window.listener_for(
                                                 &entity,
@@ -2178,10 +2169,7 @@ impl DesktopView {
                                             .rounded(px(4.))
                                             .text_size(px(10.5))
                                             .text_color(rgb(theme().subtle))
-                                            .hover(|s| {
-                                                s.bg(rgb(theme().hover))
-                                                    .text_color(rgb(theme().text))
-                                            })
+                                            .map(Control::tool)
                                             .child(tr!(LOG_ONLY))
                                             .on_click(window.listener_for(
                                                 &entity,
@@ -2342,7 +2330,7 @@ impl DesktopView {
             .tab_stop(!self.history_details.holding)
             .mt(px(4.))
             .bg(rgb(theme().card))
-            .hover(|style| style.bg(rgb(theme().hover)))
+            .map(|b| Control::row(b, false, true))
             .child(icon(
                 if expanded {
                     Icon::ChevronDown
@@ -2386,8 +2374,7 @@ impl DesktopView {
             .aria_expanded(expanded)
             .tab_index(0)
             .tab_stop(!self.history_details.holding)
-            .hover(|style| style.bg(rgb(theme().hover)))
-            .focus_visible(|s| s.bg(rgb(theme().hover)))
+            .map(|b| Control::row(b, false, true))
             .child(icon(
                 if expanded {
                     Icon::ChevronDown
@@ -2484,14 +2471,7 @@ impl DesktopView {
             .when(selected, |row| {
                 row.bg(rgb(theme().active)).child(selection_bar())
             })
-            .hover(move |s| {
-                s.bg(rgb(if selected {
-                    theme().active
-                } else {
-                    theme().hover
-                }))
-            })
-            .focus_visible(|s| s.bg(rgb(theme().active)))
+            .map(|b| Control::row(b, selected, !self.history_details.holding))
             .child(optional_icon(None, theme().subtle))
             .child(file_type_icon(&path))
             .child(
@@ -2769,6 +2749,7 @@ impl DesktopView {
                     .text_color(rgb(theme().link))
                     .tooltip(tooltip(oid.clone()))
                     .hover(|s| s.bg(rgb(theme().accent_bg)))
+                    .map(|b| Control::custom(b, true, rgb(theme().control_pressed).into()))
                     .child(div().font_family(mono_font()).child(short_oid))
                     .child(icon_sized(Icon::Copy, theme().subtle, 12.))
                     .when(!self.history_details.holding, |b| {
@@ -2952,7 +2933,7 @@ impl DesktopView {
                         .rounded(px(4.))
                         .text_size(rems(0.73))
                         .text_color(rgb(theme().muted))
-                        .hover(|s| s.bg(rgb(theme().hover)))
+                        .map(Control::tool)
                         .child(icon(
                             if expanded {
                                 Icon::ChevronDown
@@ -3208,7 +3189,12 @@ impl DesktopView {
                 view.dispatch(Action::SetBranchFilter(next), cx);
             }));
         if has_marker {
-            super::tag_locations::keyboard_hint(pill, index, true, aria)
+            super::tag_locations::keyboard_hint(
+                Control::custom(pill, true, rgb(theme().selected_pressed).into()),
+                index,
+                true,
+                aria,
+            )
         } else {
             pill.into_any_element()
         }
@@ -5740,7 +5726,14 @@ fn diff_block_action_button(
                 callback(block_index, append, window, cx);
             });
     }
-    btn.into_any_element()
+    let destructive = matches!(tone, DiffActionTone::Revert)
+        || matches!(tone, DiffActionTone::ApplyToLocal) && block_kind == DiffBlockKind::Added;
+    let pressed = if destructive {
+        t.danger_pressed
+    } else {
+        t.selected_pressed
+    };
+    Control::custom(btn, !disabled, rgb(pressed).into()).into_any_element()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -7640,6 +7633,7 @@ impl SplitDiffRow {
                                     .border_color(rgb(t.brand_border))
                                     .text_color(rgb(t.brand_text))
                             })
+                            .map(|b| Control::custom(b, true, rgb(theme().selected_pressed).into()))
                             .child(icon_sized(Icon::Maximize, t.brand_text, 10.5))
                             .child(elide(display))
                             .on_click(move |_, window, cx| cb(line, window, cx))
@@ -8808,6 +8802,7 @@ impl DiffLine {
                             tr!(COMMON_CLICK_VIEW_FULL_FILE_COMPARISON_FULLSCREEN).to_owned(),
                         ))
                         .hover(move |s| s.bg(rgb(t.brand_bg)).border_color(rgb(t.brand_border)))
+                        .map(|b| Control::custom(b, true, rgb(theme().selected_pressed).into()))
                         .child(icon_sized(Icon::Maximize, t.brand_text, 10.))
                         .child(tr!(COMMON_FULL_FILE))
                         .on_click(move |_, window, cx| cb(target_line, window, cx)),

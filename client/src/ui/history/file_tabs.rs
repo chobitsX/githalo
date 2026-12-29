@@ -94,13 +94,7 @@ impl DesktopView {
                         } else {
                             theme().sidebar_bg
                         }))
-                        .hover(move |tab| {
-                            tab.bg(rgb(if is_active {
-                                theme().panel
-                            } else {
-                                theme().hover
-                            }))
-                        })
+                        .map(|b| Control::tab(b, is_active))
                         .child(file_type_icon(&open.path))
                         .child(
                             elide(label)
@@ -117,23 +111,19 @@ impl DesktopView {
                                 })),
                         )
                         .child(
-                            div()
-                                .id(("close-project-file-tab", idx))
-                                .role(Role::Button)
-                                .aria_label(tr!(LOG_CLOSE_FILE_TAB))
-                                .size(px(16.))
-                                .rounded(px(3.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.))
-                                .text_color(rgb(theme().subtle))
-                                .hover(|s| s.bg(rgb(theme().hover)).text_color(rgb(theme().text)))
-                                .child("×")
-                                .on_click(cx.listener(move |view, _, window, cx| {
+                            workspace_tab_close(
+                                ("close-project-file-tab", idx),
+                                tr!(LOG_CLOSE_FILE_TAB),
+                            )
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation()
+                            })
+                            .on_click(cx.listener(
+                                move |view, _, window, cx| {
                                     cx.stop_propagation();
                                     view.request_close_project_file(p_close.clone(), window, cx);
-                                })),
+                                },
+                            )),
                         )
                         .on_click(cx.listener(
                             move |view, event: &gpui::ClickEvent, window, cx| {

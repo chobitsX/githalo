@@ -95,6 +95,7 @@ branch-menu-cleared-branch-filter-locate-target-commit = Cleared branch filter t
 branch-menu-collapse-all-directories = Collapse All Directories
 branch-menu-compare = Compare with '{ $current-name }'
 branch-menu-compare-current-branch = Compare with Current Branch
+branch-menu-compare-select-target = Select another branch or a tag to compare with the current branch
 branch-menu-compare-current-head = Compare with Current HEAD
 branch-menu-copy-branch-name = Copy Branch Name
 branch-menu-copy-tag-name = Copy Tag Name
