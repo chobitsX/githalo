@@ -1,6 +1,8 @@
 mod directories;
+mod drag;
 mod group_status;
 use directories::Item;
+use drag::{DragRepoBadge, DropAnchor, Landing};
 use githalo::workspace::DirectoryScope;
 mod multi;
 mod order;
@@ -26,7 +28,7 @@ use githalo::workspace::{
 use githalo::worktree::WorktreeId;
 use gpui::{
     AnyElement, Context, Div, ExternalDragPayload, ExternalPaths, FileDragPaths, Focusable,
-    FontWeight, MouseButton, Pixels, Render, Role, Window, div, prelude::*, px, rems, rgb,
+    FontWeight, MouseButton, Pixels, Role, Window, div, prelude::*, px, rems, rgb,
     transparent_black,
 };
 
@@ -205,6 +207,8 @@ struct ProjectTreeCache {
 pub(super) struct SidebarBoardCache {
     key: Option<SidebarCacheKey>,
     rows: Vec<SidebarRow>,
+    pending_drop: Option<DropAnchor>,
+    landing: Option<Landing>,
     // Header and menu share the same filtered targets without growing every list row.
     summaries: std::collections::HashMap<Option<GroupId>, GroupSummary>,
     mode_revision: Option<(u64, u64)>,
@@ -400,28 +404,6 @@ fn outbound_repo_drag_payload(path: &Path, verified_dir: bool) -> Option<Externa
     )])))
 }
 
-struct DragRepoBadge(String, gpui::Point<Pixels>);
-
-impl Render for DragRepoBadge {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // GPUI anchors the drag view at the source row's origin. Offset the
-        // label past the pointer so neither the target name nor its edge is hidden.
-        div().pl(self.1.x + px(18.)).pt(self.1.y + px(14.)).child(
-            div()
-                .max_w(px(240.))
-                .px(px(10.))
-                .py(px(5.))
-                .rounded(px(6.))
-                .bg(rgb(theme().brand_bg))
-                .border_1()
-                .border_color(rgb(theme().brand))
-                .text_size(px(12.))
-                .text_color(rgb(theme().text))
-                .child(elide(self.0.clone())),
-        )
-    }
-}
-
 #[derive(Clone, Copy)]
 struct TabBadgeStyle {
     bg: u32,
@@ -565,6 +547,8 @@ fn tab_badge(
 
 impl DesktopView {
     pub(super) fn sync_sidebar_board_cache(&mut self, cx: &Context<Self>) {
+        // A landing is consumed by the first layout after the catalog reply.
+        self.sidebar_board_cache.landing = None;
         let raw_query = self.repo_filter.read(cx).text().to_owned();
         let mut next_key = SidebarCacheKey {
             inspection: self.sidebar_board_cache.inspection,
@@ -585,6 +569,10 @@ impl DesktopView {
             self.workspace.catalog_version,
             self.workspace.directory_revision,
         );
+        let catalog_changed = self
+            .sidebar_board_cache
+            .mode_revision
+            .is_some_and(|(catalog, _)| catalog != revision.0);
         if self.sidebar_board_cache.mode_revision != Some(revision) {
             self.sidebar_board_cache.group_modes = self
                 .workspace
@@ -1010,7 +998,23 @@ impl DesktopView {
             rows.push(SidebarRow::BackgroundDirtyScanning);
         }
 
+        let drop = if filter_changed || !self.board_visible() || cx.has_active_drag() {
+            self.sidebar_board_cache.pending_drop = None;
+            None
+        } else if catalog_changed {
+            self.sidebar_board_cache.pending_drop.take()
+        } else {
+            None
+        };
         let old_rows = &self.sidebar_board_cache.rows;
+        let stable_top = drop.and_then(|_| {
+            drag::stable_top(
+                old_rows,
+                &rows,
+                self.sidebar_list_state.logical_scroll_top(),
+            )
+        });
+        let landing = drop.and_then(|anchor| anchor.resolve(self, &rows, stable_top));
         // Check the previous measurements before splicing. Keep the header
         // and pointer stationary when the row and its explanation already fit.
         let reveal = inspected_row.filter(|&ix| {
@@ -1061,15 +1065,20 @@ impl DesktopView {
             }
             // A splice that includes the viewport start resets it to the first
             // changed row. Keep the visible slot and fractional offset on reorders.
-            let keep_position = self
-                .sidebar_board_cache
-                .key
-                .as_ref()
-                .is_some_and(|previous| previous.repo_order_version != next_key.repo_order_version);
+            let keep_position = drop.is_some()
+                || self
+                    .sidebar_board_cache
+                    .key
+                    .as_ref()
+                    .is_some_and(|previous| {
+                        previous.repo_order_version != next_key.repo_order_version
+                    });
             let scroll = self.sidebar_list_state.logical_scroll_top();
             self.sidebar_list_state
                 .splice(prefix..(old_len - suffix), new_len - prefix - suffix);
-            if keep_position
+            if let Some(top) = stable_top {
+                self.sidebar_list_state.scroll_to(top);
+            } else if keep_position
                 && (prefix..old_len - suffix).contains(&scroll.item_ix)
                 && scroll.item_ix < new_len
             {
@@ -1104,7 +1113,12 @@ impl DesktopView {
             }
             self.sidebar_board_cache.search.hits.clear();
         }
-        if let Some(ix) = reveal {
+        if let Some(landing) = landing {
+            // Anchor by index before layout. The row pins its measured position
+            // in prepaint, even if the splice discarded all old size hints.
+            self.sidebar_list_state.scroll_to(landing.top);
+            self.sidebar_board_cache.landing = Some(landing);
+        } else if let Some(ix) = reveal {
             let show_header = ix > 0
                 && matches!(
                     rows[ix - 1],
@@ -2202,7 +2216,7 @@ impl DesktopView {
             _ => 0,
         };
         let content = self.render_sidebar_row_content(ix, row, cursor, entity, window);
-        if depth > 0 {
+        let row = if depth > 0 {
             div()
                 .w_full()
                 .min_w_0()
@@ -2211,6 +2225,15 @@ impl DesktopView {
                 .into_any_element()
         } else {
             content
+        };
+        if let Some(landing) = self
+            .sidebar_board_cache
+            .landing
+            .filter(|pin| pin.index == ix)
+        {
+            landing.pin(row)
+        } else {
+            row
         }
     }
 
@@ -2340,8 +2363,8 @@ impl DesktopView {
                 ))
                 .on_drop::<DraggedRepo>(window.listener_for(
                     entity,
-                    move |view, dragged: &DraggedRepo, _, cx| {
-                        view.drop_repo_to_group(dragged, group, cx);
+                    move |view, dragged: &DraggedRepo, w, cx| {
+                        view.drop_repo_to_group(dragged, group, w, cx);
                     },
                 ))
                 .into_any_element()
@@ -2467,12 +2490,15 @@ impl DesktopView {
             .gap(px(5.))
             .when_some(id, |row, id| {
                 // GPUI takes the drag cursor from the base style, before hover.
+                let owner = entity.downgrade();
                 row.cursor_grabbing().hover(|s| s.cursor_grab()).on_drag(
                     DraggedGroup {
                         id,
                         name: group_title.clone(),
                     },
-                    |group, offset, _, cx| cx.new(|_| DragRepoBadge(group.name.clone(), offset)),
+                    move |group, offset, w, cx| {
+                        DragRepoBadge::start(&owner, &group.name, offset, w, cx)
+                    },
                 )
             })
             .child(
@@ -2631,14 +2657,14 @@ impl DesktopView {
             ))
             .on_drop::<DraggedRepo>(window.listener_for(
                 entity,
-                move |view, dragged: &DraggedRepo, _, cx| {
+                move |view, dragged: &DraggedRepo, w, cx| {
                     if dragged.nested_parent.is_some() {
                         return;
                     }
                     if dragged.from == id {
                         view.reorder_group_repo(id, dragged.id, None, cx);
                     } else {
-                        view.drop_repo_to_group(dragged, id, cx);
+                        view.drop_repo_to_group(dragged, id, w, cx);
                     }
                 },
             ))
@@ -2871,8 +2897,8 @@ impl DesktopView {
         ))
         .on_drop::<DraggedRepo>(window.listener_for(
             entity,
-            move |view, dragged: &DraggedRepo, _, cx| {
-                view.drop_repo_to_group(dragged, group, cx);
+            move |view, dragged: &DraggedRepo, w, cx| {
+                view.drop_repo_to_group(dragged, group, w, cx);
             },
         ))
         .into_any_element()
@@ -3037,8 +3063,8 @@ impl DesktopView {
             ))
             .on_drop::<DraggedRepo>(window.listener_for(
                 entity,
-                move |view, dragged: &DraggedRepo, _, cx| {
-                    view.drop_repo_to_group(dragged, group, cx);
+                move |view, dragged: &DraggedRepo, w, cx| {
+                    view.drop_repo_to_group(dragged, group, w, cx);
                 },
             ))
             .into_any_element()
@@ -3073,11 +3099,13 @@ impl DesktopView {
         &mut self,
         dragged: &DraggedRepo,
         target: Option<GroupId>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         if dragged.nested_parent.is_some() || dragged.from == target {
             return;
         }
+        self.sidebar_board_cache.pending_drop = DropAnchor::capture(self, dragged, target, window);
         self.notice = None;
         match (dragged.from, target) {
             (Some(from), Some(to)) => {
@@ -3472,6 +3500,7 @@ impl DesktopView {
         let midpoint = inspected.then(|| Rc::new(std::cell::Cell::new(None)));
         let preview_midpoint = midpoint.clone();
         let drop_midpoint = midpoint.clone();
+        let owner = entity.downgrade();
         let list = self.sidebar_list_state.clone();
         let scope = directories::scope_for(group, nested_parent);
         let folder = directories::folder_key(&self.workspace, group, scope, id);
@@ -3580,7 +3609,7 @@ impl DesktopView {
                         // Top-level repo dropped onto another top-level repo
                         (None, None) => {
                             if dragged.from != group {
-                                view.drop_repo_to_group(dragged, group, cx);
+                                view.drop_repo_to_group(dragged, group, window, cx);
                             }
                             if can_reorder(dragged) {
                                 view.reorder_group_repo(group, dragged.id, Some((id, edge)), cx);
@@ -3588,7 +3617,7 @@ impl DesktopView {
                         }
                         // Top-level repo dropped onto a nested child row -> move to its group
                         (None, Some(_)) => {
-                            view.drop_repo_to_group(dragged, group, cx);
+                            view.drop_repo_to_group(dragged, group, window, cx);
                         }
                     }
                 },
@@ -3619,7 +3648,9 @@ impl DesktopView {
                             Some(ComparisonIssue::Unavailable | ComparisonIssue::ReadFailed)
                         ),
                 },
-                |dragged, offset, _, cx| cx.new(|_| DragRepoBadge(dragged.name.clone(), offset)),
+                move |dragged, offset, w, cx| {
+                    DragRepoBadge::start(&owner, &dragged.name, offset, w, cx)
+                },
             )
             .external_drag_payload(|dragged: &DraggedRepo, _, _| {
                 outbound_repo_drag_payload(&dragged.path, dragged.verified_dir)
