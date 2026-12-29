@@ -1001,6 +1001,8 @@ diff-preview-truncated = Large diff. Showing only the first 512 KiB
 
 ## Editor
 editor-add-bookmark-f3 = Add Bookmark (F3)
+editor-diff-line = Line { $start }
+editor-diff-range = Lines { $start }–{ $end }
 editor-added-lines = Added Lines
 editor-annotate-git-blame = ✓ Annotate with Git Blame
 editor-annotate-git-blame-detail = Annotate with Git Blame
@@ -4148,6 +4150,9 @@ working-edit-red-read-only = Removed lines are read-only
 
 ## Branch comparison
 compare-no-ancestor = No common ancestor found. Compare the branch tips or fetch more history.
+compare-locate-file = Reveal Current File
+compare-folder-actions = Folder Actions
+compare-current-inside = Contains the current file
 compare-title = Branch comparison
 compare-full = View full comparison
 compare-back = Back to preview

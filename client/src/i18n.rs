@@ -474,8 +474,9 @@ impl DiffLayout {
         match self {
             Self::Split => true,
             Self::Unified => false,
-            // Leave room for line numbers and about 36 monospace columns per side.
-            Self::Auto => width >= (108. + 44. * f32::from(font_size)) * f32::from(scale) / 100.,
+            // Two gutters and the ruler, then about 21 monospace columns on each side.
+            // Longer lines already share a horizontal scroll position.
+            Self::Auto => width >= (112. + 26. * f32::from(font_size)) * f32::from(scale) / 100.,
         }
     }
 }
@@ -2351,8 +2352,14 @@ mod tests {
                 layout != DiffLayout::Unified
             );
         }
-        assert!(!DiffLayout::Auto.split_for(700., 120, 13));
-        assert!(!DiffLayout::Auto.split_for(700., 100, 18));
+        for width in [450., 510., 602., 788.] {
+            assert!(DiffLayout::Auto.split_for(width, 100, 13));
+        }
+        assert!(!DiffLayout::Auto.split_for(449., 100, 13));
+        assert!(!DiffLayout::Auto.split_for(510., 120, 13));
+        assert!(!DiffLayout::Auto.split_for(510., 100, 18));
+        assert!(DiffLayout::Auto.split_for(700., 120, 13));
+        assert!(DiffLayout::Auto.split_for(700., 100, 18));
     }
 
     #[test]

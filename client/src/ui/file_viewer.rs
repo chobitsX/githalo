@@ -386,8 +386,33 @@ pub(super) struct DeleteProjectEntryDialog {
 }
 
 pub(super) struct GutterHunkPreviewDialog {
-    pub(super) path: PathBuf,
-    pub(super) hunk: GutterDiffHunk,
+    path: PathBuf,
+    hunk: std::sync::Arc<GutterDiffHunk>,
+    preview: Option<Box<super::history::ReadOnlyDiff>>,
+}
+
+const MAX_PREVIEW_LINES: usize = 200;
+
+// Make a bounded, display-only patch. Rollback and copy always use the
+// original hunk, including any lines omitted from this preview.
+fn gutter_preview_patch(hunk: &GutterDiffHunk, path: &Path) -> super::history::PatchData {
+    let old = hunk.old_lines.len().min(MAX_PREVIEW_LINES);
+    let new = hunk.new_lines.len().min(MAX_PREVIEW_LINES);
+    let mut text = format!(
+        "@@ -{},{} +{},{} @@\n",
+        hunk.old_start,
+        old,
+        hunk.new_start + usize::from(new != 0),
+        new
+    );
+    for (prefix, lines) in [('-', &hunk.old_lines[..old]), ('+', &hunk.new_lines[..new])] {
+        for line in lines {
+            text.push(prefix);
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    super::history::PatchData::parse(&text, Some(path), githalo::code_style::tab_size())
 }
 
 #[cfg(windows)]
@@ -1475,11 +1500,50 @@ impl DesktopView {
         else {
             return;
         };
+        self.preview_hunk(path, hunk, window, cx);
+    }
+
+    fn preview_hunk(
+        &mut self,
+        path: PathBuf,
+        hunk: GutterDiffHunk,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let hunk = std::sync::Arc::new(hunk);
+        let owner = std::sync::Arc::downgrade(&hunk);
         self.open_confirmation(
-            Dialog::GutterHunkPreview(GutterHunkPreviewDialog { path, hunk }),
+            Dialog::GutterHunkPreview(GutterHunkPreviewDialog {
+                path: path.clone(),
+                hunk,
+                preview: None,
+            }),
             window,
             cx,
         );
+        cx.spawn(async move |view, cx| {
+            let build = owner.clone();
+            let data = cx
+                .background_executor()
+                .spawn(async move {
+                    build
+                        .upgrade()
+                        .map(|hunk| gutter_preview_patch(&hunk, &path))
+                })
+                .await;
+            let Some(data) = data else {
+                return;
+            };
+            let _ = view.update(cx, |v, cx| {
+                if let Some(Overlay::Dialog(Dialog::GutterHunkPreview(dialog))) = &mut v.overlay
+                    && owner.ptr_eq(&std::sync::Arc::downgrade(&dialog.hunk))
+                {
+                    dialog.preview = Some(Box::new(super::history::ReadOnlyDiff::new(data, cx)));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn rollback_gutter_hunk(
@@ -2880,14 +2944,7 @@ impl DesktopView {
                 None,
                 cx,
                 move |view, _, window, cx| {
-                    view.open_confirmation(
-                        Dialog::GutterHunkPreview(GutterHunkPreviewDialog {
-                            path: p_diff.clone(),
-                            hunk: hunk.clone(),
-                        }),
-                        window,
-                        cx,
-                    );
+                    view.preview_hunk(p_diff.clone(), hunk.clone(), window, cx);
                 },
             ));
             if !is_read_only {
@@ -2968,6 +3025,7 @@ impl DesktopView {
     pub(super) fn gutter_hunk_preview_dialog(
         &self,
         dialog: &GutterHunkPreviewDialog,
+        area: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Div {
         let kind_label = match dialog.hunk.kind {
@@ -2975,16 +3033,17 @@ impl DesktopView {
             GutterDiffKind::Modified => tr!(EDITOR_MODIFIED_LINES),
             GutterDiffKind::DeletedAbove => tr!(EDITOR_DELETED_LINES_ABOVE),
         };
+        let start = dialog.hunk.new_start + 1;
         let range_label = if dialog.hunk.new_count <= 1 {
-            format!("Line {}", dialog.hunk.new_start + 1)
+            tr_format!(EditorDiffLine, start)
         } else {
-            format!(
-                "Lines {}-{}",
-                dialog.hunk.new_start + 1,
-                dialog.hunk.new_start + dialog.hunk.new_count
+            tr_format!(
+                EditorDiffRange,
+                start,
+                end = dialog.hunk.new_start + dialog.hunk.new_count
             )
         };
-        let old_code = dialog.hunk.old_lines.join("\n");
+        let old_source = dialog.hunk.clone();
         let has_old = !dialog.hunk.old_lines.is_empty();
         let is_read_only = self
             .file_viewer_ui
@@ -2993,7 +3052,6 @@ impl DesktopView {
             .is_some_and(|e| e.read(cx).is_read_only());
         let path_rb = dialog.path.clone();
         let hunk_rb = dialog.hunk.clone();
-        const MAX_PREVIEW_LINES: usize = 200;
         let old_omitted = dialog
             .hunk
             .old_lines
@@ -3017,66 +3075,39 @@ impl DesktopView {
             .child(
                 div()
                     .id("gutter-hunk-diff-body")
-                    .max_h(px(340.))
-                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .h((area.height - px(256.)).clamp(px(118.), px(340.)))
                     .rounded(px(5.))
                     .border_1()
                     .border_color(rgb(theme().border))
                     .bg(rgb(theme().panel))
-                    .py(px(4.))
-                    .font_family(super::history::code_font())
-                    .text_size(px(githalo::code_style::font_size_px()))
-                    .children(
-                        dialog
-                            .hunk
-                            .old_lines
-                            .iter()
-                            .take(MAX_PREVIEW_LINES)
-                            .enumerate()
-                            .map(|(i, line)| {
-                                div()
-                                    .id(("hunk-old", i))
-                                    .px(px(8.))
-                                    .py(px(1.))
-                                    .bg(rgb(theme().diff_removed_bg))
-                                    .text_color(rgb(theme().diff_removed_fg))
-                                    .whitespace_nowrap()
-                                    .child(format!("- {line}"))
-                            }),
-                    )
+                    .child(match &dialog.preview {
+                        Some(diff) => diff.render(
+                            self,
+                            "gutter-preview-lines",
+                            area.width,
+                            (tr!(IMAGE_DIFF_BEFORE), tr!(IMAGE_DIFF_AFTER)),
+                            cx,
+                        ),
+                        None => empty(tr!(LOG_LOADING_DIFF_ACTION)).into_any_element(),
+                    })
                     .when(old_omitted > 0, |body| {
                         body.child(
                             div()
                                 .px(px(8.))
-                                .py(px(2.))
                                 .text_size(px(11.))
                                 .text_color(rgb(theme().subtle))
                                 .child(tr_format!(EditorMoreRemovedLinesOmitted, old_omitted)),
                         )
                     })
-                    .children(
-                        dialog
-                            .hunk
-                            .new_lines
-                            .iter()
-                            .take(MAX_PREVIEW_LINES)
-                            .enumerate()
-                            .map(|(i, line)| {
-                                div()
-                                    .id(("hunk-new", i))
-                                    .px(px(8.))
-                                    .py(px(1.))
-                                    .bg(rgb(theme().diff_added_bg))
-                                    .text_color(rgb(theme().diff_added_fg))
-                                    .whitespace_nowrap()
-                                    .child(format!("+ {line}"))
-                            }),
-                    )
                     .when(new_omitted > 0, |body| {
                         body.child(
                             div()
                                 .px(px(8.))
-                                .py(px(2.))
                                 .text_size(px(11.))
                                 .text_color(rgb(theme().subtle))
                                 .child(tr_format!(EditorMoreAddedLinesOmitted, new_omitted)),
@@ -3094,7 +3125,7 @@ impl DesktopView {
                             text_button("copy-hunk-old", tr!(EDITOR_COPY_OLD_CODE), false)
                                 .on_click(cx.listener(move |view, _, window, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
-                                        old_code.clone(),
+                                        old_source.old_lines.join("\n"),
                                     ));
                                     view.notice = Some(tr!(EDITOR_COPIED_OLD_LINES).to_owned());
                                     view.close_overlay(window, cx);
@@ -3820,5 +3851,26 @@ mod browser_tests {
         assert_eq!(url.scheme(), "file");
         assert!(url.fragment().is_none() && url.query().is_none());
         assert_eq!(url.to_file_path().unwrap(), path);
+    }
+}
+
+#[cfg(test)]
+mod gutter_preview_tests {
+    use super::*;
+    #[test]
+    fn gutter_diff_preserves_offsets_and_only_limits_display() {
+        let hunk = GutterDiffHunk {
+            old_start: 20,
+            new_start: 29,
+            new_count: 256,
+            kind: GutterDiffKind::Modified,
+            old_lines: vec!["old".into()],
+            new_lines: vec!["new".into(); 256],
+        };
+        let patch = gutter_preview_patch(&hunk, Path::new("lib.rs")).finish().0;
+        assert_eq!(patch.lines.len(), 1 + 1 + MAX_PREVIEW_LINES);
+        assert_eq!(patch.row_for_new_line(30, true, true), Some(1));
+        assert_eq!(hunk.new_lines.len(), 256);
+        assert_eq!(hunk.old_lines, ["old"]);
     }
 }

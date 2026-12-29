@@ -949,6 +949,8 @@ diff-preview-truncated = 差异较大，仅预览前 512 KiB
 
 ## Editor
 editor-add-bookmark-f3 = 添加行书签 (F3)
+editor-diff-line = 第 { $start } 行
+editor-diff-range = 第 { $start } 至 { $end } 行
 editor-added-lines = 新增代码行
 editor-annotate-git-blame = ✓ 行内 Git Blame 归属
 editor-annotate-git-blame-detail = 逐行归属（Git Blame）
@@ -3944,6 +3946,9 @@ working-edit-red-read-only = 红色删除行只读
 
 ## Branch comparison
 compare-no-ancestor = 未找到共同祖先。请比较两端快照，或获取更多历史记录。
+compare-locate-file = 定位当前文件
+compare-folder-actions = 目录操作
+compare-current-inside = 包含当前文件
 compare-title = 分支比较
 compare-full = 查看完整比较
 compare-back = 返回拉取预览
