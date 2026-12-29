@@ -487,6 +487,60 @@ impl DesktopView {
             .when(!busy && matches!(f.patch, Some(Patch::Error(_))), |h| {
                 h.child(f.navigator.retry(cx))
             })
+            .when(!busy && !matches!(f.range, DiffRange::Tree(_)), |h| {
+                let range = f.range.clone();
+                let files = f.list.clone();
+                let labels = if let DiffRange::Between(a, b) = &range {
+                    // A one-sided comparison can begin at the merge base.
+                    // Don't label that commit with the name of a different tip.
+                    let label = |oid: &str| {
+                        if oid == c.pair.range.base() {
+                            c.pair.local.clone()
+                        } else if oid == c.pair.range.tip() {
+                            c.pair.other.clone()
+                        } else {
+                            oid.chars().take(8).collect()
+                        }
+                    };
+                    Some((label(a), label(b)))
+                } else {
+                    None
+                };
+                let target = c.pair.target.clone();
+                h.child(
+                    icon_button(
+                        "branch-archive",
+                        Icon::DownloadTray,
+                        tr!(ARCHIVE_CHANGES_MENU),
+                    )
+                    .size(px(22.))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        if !v.comparison_mut().is_some_and(|c| {
+                            c.listing.is_none()
+                                && c.reading.is_none()
+                                && c.files.as_ref().is_some_and(|f| f.range == range)
+                        }) {
+                            return;
+                        }
+                        let (base, tip) = match &range {
+                            DiffRange::Between(a, b) => (Some(a.clone()), b.clone()),
+                            DiffRange::Commit(id) => (None, id.clone()),
+                            DiffRange::Tree(_) => return,
+                        };
+                        v.open_archive(
+                            target.clone(),
+                            crate::ui::archive::Source::Comparison {
+                                base,
+                                tip,
+                                labels: labels.clone(),
+                                files: files.clone(),
+                            },
+                            w,
+                            cx,
+                        );
+                    })),
+                )
+            })
             .when(!matches!(f.range, DiffRange::Commit(_)), |h| {
                 if busy || matches!(f.patch, Some(Patch::Error(_))) {
                     return h.child(

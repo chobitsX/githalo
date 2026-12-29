@@ -5440,7 +5440,7 @@ pub(super) fn check_indicator(selected: bool) -> Div {
     })
 }
 
-fn tri_check_indicator(state: CheckState) -> Div {
+pub(super) fn tri_check_indicator(state: CheckState) -> Div {
     let t = theme();
     let (bg, border, fg, glyph) = match state {
         CheckState::Checked => (

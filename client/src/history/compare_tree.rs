@@ -250,6 +250,30 @@ impl CompareFileTree {
         }
     }
 
+    /// File order and subtree spans do not change when a directory folds.
+    /// This lets callers aggregate selections without walking visible rows.
+    pub fn file_order(&self) -> &[usize] {
+        &self.order
+    }
+
+    pub fn directory_spans(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.folders
+            .iter()
+            .map(|folder| folder.files.end - folder.file_count..folder.files.end)
+    }
+
+    pub fn ancestors_of_file(&self, source: usize) -> impl Iterator<Item = usize> + '_ {
+        let mut current = self.positions.get(source).map_or(0, |p| p.0);
+        std::iter::from_fn(move || {
+            if current == 0 {
+                return None;
+            }
+            let id = current;
+            current = self.folders[id].parent;
+            Some(id)
+        })
+    }
+
     pub fn is_grouped(&self) -> bool {
         self.grouped
     }

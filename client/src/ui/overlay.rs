@@ -273,6 +273,7 @@ pub(super) enum Dialog {
     GetFromRevision(GetFromRevisionDialog),
     RestoreFile(super::change_menu::RestoreDialog),
     CreatePatch(CreatePatchDialog),
+    Archive(Box<super::archive::Form>),
     Settings,
     About,
     Shortcuts,
@@ -1369,7 +1370,9 @@ impl DesktopView {
     }
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dismiss_typography_menu(window, cx) || self.return_to_terminal_settings(window, cx)
+        if self.restore_archive_origin(window, cx)
+            || self.dismiss_typography_menu(window, cx)
+            || self.return_to_terminal_settings(window, cx)
         {
             return;
         }
@@ -3526,6 +3529,13 @@ impl DesktopView {
                     .aria_label(tr!(SNAPSHOT_RESTORE))
                     .w((viewport_width - px(32.)).min(px(476.)))
                     .child(self.restore_file_dialog(form, cx));
+            }
+            Dialog::Archive(form) => {
+                container = container
+                    .aria_label(tr!(ARCHIVE_TITLE))
+                    .w((viewport_width - px(32.)).min(px(584.)))
+                    .p(px(0.))
+                    .child(form.picker.clone());
             }
             Dialog::CreatePatch(form) => {
                 container = container

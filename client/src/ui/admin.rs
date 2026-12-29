@@ -2972,6 +2972,33 @@ impl DesktopView {
                                 theme().link,
                             )),
                     )
+                    .when_some(data.filter(|c| !to_wt && !c.files.is_empty()), |bar, c| {
+                        let target = dialog.target.clone();
+                        let from = dialog.from_oid.clone();
+                        let to = dialog.to_oid.clone();
+                        let labels = (dialog.from_label.is_some() || dialog.to_label.is_some()).then(|| dialog.labels());
+                        let files = c.files.clone();
+                        let on_export = cx.listener(move |v, _: &gpui::ClickEvent, w, cx| {
+                            if matches!(&v.overlay, Some(Overlay::Dialog(Dialog::CompareRevisions(d)))
+                                if !d.to_working_tree && d.target == target && d.from_oid == from && d.to_oid == to)
+                            {
+                                let source = super::archive::Source::Comparison {
+                                    base: Some(from.clone()),
+                                    tip: to.clone(),
+                                    labels: labels.clone(),
+                                    files: files.clone(),
+                                };
+                                v.open_archive(target.clone(), source, w, cx);
+                            }
+                        });
+                        if available < px(740.) {
+                            bar.child(icon_button("revision-archive", Icon::DownloadTray, tr!(ARCHIVE_CHANGES_MENU))
+                                .size(px(23.)).on_click(on_export))
+                        } else {
+                            bar.child(command_button("revision-archive", tr!(ARCHIVE_CHANGES_MENU), false, true)
+                                .h(px(23.)).on_click(on_export))
+                        }
+                    })
                     .when_some(selected_compare_file, |bar, cmp_file| {
                         bar.child(
                             command_button(

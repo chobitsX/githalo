@@ -416,6 +416,25 @@ impl DesktopView {
                     },
                 ));
             }
+            let tip = commit.oid.clone();
+            let subject = commit.subject.clone();
+            items.push(menu_item(
+                "context-archive",
+                tr!(ARCHIVE_MENU),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    view.open_archive(
+                        target.clone(),
+                        super::archive::Source::Commit {
+                            tip: tip.clone(),
+                            subject: subject.clone(),
+                        },
+                        window,
+                        cx,
+                    );
+                },
+            ));
             items.push(menu_rule());
         }
         let copy_oid = commit.oid.clone();

@@ -27,8 +27,15 @@ impl DesktopView {
         {
             return (self.workspace.active_target() == Some(&c.pair.target)).then_some(c);
         }
-        let Some(Overlay::Dialog(Dialog::BranchCompare(c))) = &mut self.overlay else {
-            return None;
+        let c = match &mut self.overlay {
+            Some(Overlay::Dialog(Dialog::BranchCompare(c))) => c,
+            Some(Overlay::Dialog(Dialog::Archive(form))) => {
+                let Some(Dialog::BranchCompare(c)) = &mut form.origin else {
+                    return None;
+                };
+                c
+            }
+            _ => return None,
         };
         (self.workspace.active_target() == Some(&c.pair.target)).then_some(c)
     }

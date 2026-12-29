@@ -7,6 +7,7 @@ mod navigator;
 mod render;
 use githalo::history::compare_tree::{CompareFileRow, CompareFileTree};
 pub(super) use navigator::{FileNavigator, FilePanel};
+pub(super) use render::with_vertical_scrollbar;
 
 #[cfg(test)]
 pub(super) use render::{compare_dir_row, compare_tree_file_row};
@@ -528,6 +529,16 @@ impl BranchComparison {
 }
 
 impl DesktopView {
+    pub(super) fn comparison_file_focus(&self) -> Option<gpui::FocusHandle> {
+        match &self.overlay {
+            Some(Overlay::Dialog(Dialog::BranchCompare(c))) => {
+                Some(c.files.as_ref()?.navigator.focus.clone())
+            }
+            Some(Overlay::Dialog(Dialog::CompareRevisions(d))) => Some(d.navigator.focus.clone()),
+            _ => None,
+        }
+    }
+
     fn comparison_mut(&mut self) -> Option<&mut BranchComparison> {
         let Some(Overlay::Dialog(Dialog::BranchCompare(c))) = &mut self.overlay else {
             return None;

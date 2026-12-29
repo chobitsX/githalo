@@ -21,6 +21,7 @@ macro_rules! primary_key {
 
 mod admin;
 mod app_menu;
+mod archive;
 mod batch;
 mod branch_compare;
 mod branches;
@@ -535,6 +536,7 @@ pub struct DesktopView {
     cross: cross_search::CrossSearch,
     adopt_nested_scroll: UniformListScrollHandle,
     overlay: Option<Overlay>,
+    archive_job: Option<archive::Job>,
     tooltip_scope: TooltipScope,
     main_window: Option<gpui::AnyWindowHandle>,
     installed_menu: std::cell::Cell<Option<app_menu::AppMenuState>>,
@@ -1060,6 +1062,7 @@ impl DesktopView {
             cross: cross_search::CrossSearch::new(cx),
             adopt_nested_scroll: UniformListScrollHandle::new(),
             overlay: None,
+            archive_job: None,
             tooltip_scope: TooltipScope::default(),
             main_window: Some(window.window_handle()),
             installed_menu: Default::default(),
@@ -4253,7 +4256,7 @@ impl Render for DesktopView {
             .text_size(rems(0.8125))
             .line_height(rems(1.22))
             .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
-                if view.dismiss_compare_menu(cx) {
+                if view.escape_archive(window, cx) || view.dismiss_compare_menu(cx) {
                     return;
                 }
                 if view.ref_hint_visible.replace(false) {
@@ -4531,7 +4534,10 @@ impl Render for DesktopView {
         });
         #[cfg(target_os = "linux")]
         let root = self.linux_window.with_resize_handles(root);
-        root.children(self.render_overlay(window, cx))
+        root.children(self.render_overlay(window, cx)).children(
+            self.archive_toast(cx)
+                .map(|toast| gpui::deferred(toast).with_priority(3)),
+        )
     }
 }
 
