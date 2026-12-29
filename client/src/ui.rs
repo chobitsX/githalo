@@ -157,6 +157,12 @@ actions!(
         LogExtendPrev,
         LogExtendNext,
         LogSelectAll,
+        SelectAllChanges,
+        ChangePrev,
+        ChangeNext,
+        ChangeExtendPrev,
+        ChangeExtendNext,
+        ClearChangeSelection,
         LogCopyHashes,
         LogCopyShortHashes,
         ShowSelectedDiff,
@@ -379,11 +385,21 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f2", RenameSelectedBranch, Some("BranchesTree")),
         KeyBinding::new("backspace", DeleteSelectedBranch, Some("BranchesTree")),
         KeyBinding::new("delete", DeleteSelectedBranch, Some("BranchesTree")),
+        KeyBinding::new("up", ChangePrev, Some("CommitFiles")),
+        KeyBinding::new("down", ChangeNext, Some("CommitFiles")),
+        KeyBinding::new("shift-up", ChangeExtendPrev, Some("CommitFiles")),
+        KeyBinding::new("shift-down", ChangeExtendNext, Some("CommitFiles")),
+        KeyBinding::new("escape", ClearChangeSelection, Some("CommitFiles")),
         KeyBinding::new("up", LogSelectPrev, Some("CommitLog")),
         KeyBinding::new("down", LogSelectNext, Some("CommitLog")),
         KeyBinding::new("shift-up", LogExtendPrev, Some("CommitLog")),
         KeyBinding::new("shift-down", LogExtendNext, Some("CommitLog")),
         KeyBinding::new(&format!("{mod_key}-a"), LogSelectAll, Some("CommitLog")),
+        KeyBinding::new(
+            &format!("{mod_key}-a"),
+            SelectAllChanges,
+            Some("CommitFiles"),
+        ),
         KeyBinding::new(&format!("{mod_key}-c"), LogCopyHashes, Some("CommitLog")),
         KeyBinding::new(
             &format!("{mod_key}-shift-c"),
@@ -497,6 +513,7 @@ pub struct DesktopView {
     focus: FocusHandle,
     overlay_focus: FocusHandle,
     log_focus: FocusHandle,
+    commit_files_focus: FocusHandle,
     search: Entity<TextField>,
     repo_filter: Entity<TextField>,
     repo_filter_mode: sidebar::RepoFilterMode,
@@ -1018,6 +1035,7 @@ impl DesktopView {
             focus,
             overlay_focus: cx.focus_handle(),
             log_focus: cx.focus_handle(),
+            commit_files_focus: cx.focus_handle(),
             search,
             repo_filter,
             repo_filter_mode: sidebar::RepoFilterMode::All,
@@ -4344,6 +4362,8 @@ impl Render for DesktopView {
                     view.daily_ui.compact_composer_open = false;
                     view.focus.focus(window, cx);
                     cx.notify();
+                } else if pane == MainPane::Working && view.dismiss_batch_selection(cx) {
+                    view.commit_files_focus.focus(window, cx);
                 } else if pane == MainPane::Working {
                     view.task_workspace_active = false;
                     view.dispatch_daily(DailyAction::CloseChange, cx);

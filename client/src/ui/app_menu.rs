@@ -466,6 +466,7 @@ impl DesktopView {
         }
     }
 
+    /// Attach native menu actions to the root, routing editing commands to the focused view.
     pub(super) fn attach_menu_actions(
         &self,
         root: Stateful<Div>,
@@ -585,7 +586,7 @@ impl DesktopView {
                 cx.notify();
             }
         }))
-        // Edit menu routing (smart dispatch between CodeEditor, CommitLog, and TextField)
+        // Route edit commands to the focused control.
         .on_action(cx.listener(|view, _: &MenuUndo, window, cx| {
             if view.code_editor_is_focused(window, cx) {
                 window.dispatch_action(Box::new(code_editor::Undo), cx);
@@ -629,6 +630,8 @@ impl DesktopView {
                 window.dispatch_action(Box::new(code_editor::SelectAll), cx);
             } else if view.log_focus.is_focused(window) {
                 window.dispatch_action(Box::new(super::LogSelectAll), cx);
+            } else if view.commit_files_focus.is_focused(window) {
+                window.dispatch_action(Box::new(super::SelectAllChanges), cx);
             } else if view.focus.is_focused(window) && view.try_select_all_diff(cx) {
             } else {
                 window.dispatch_action(Box::new(text_field::SelectAll), cx);
