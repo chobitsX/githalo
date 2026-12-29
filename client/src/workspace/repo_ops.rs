@@ -308,6 +308,7 @@ pub enum RepoOpAction {
         reference: OsString,
         upstream: Option<String>,
     },
+    ApplyPatch(Arc<history_ops::patch::Review>),
     ApplySelectedFileChanges {
         target: WorktreeTarget,
         oids: Vec<String>,
@@ -2087,6 +2088,31 @@ impl Workspace {
                     };
                     Ok(Effect::Changed(msg))
                 });
+            }
+            RepoOpAction::ApplyPatch(review) => {
+                let target = review.target().clone();
+                if self.current_target().as_ref() != Some(&target)
+                    && !self.repo(target.id).is_some_and(|r| r.target == target)
+                {
+                    self.daily_error(tr!(COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE));
+                    return;
+                }
+                let result = self.enqueue_write(
+                    target,
+                    super::WriteKind::Other,
+                    tr!(PATCH_APPLYING).into(),
+                    move |_| {
+                        let message = review.apply()?;
+                        Ok(if review.is_mail() {
+                            Effect::Changed(message)
+                        } else {
+                            Effect::IndexChanged(message)
+                        })
+                    },
+                );
+                if let Err(e) = result {
+                    self.daily_error(e)
+                }
             }
             RepoOpAction::ApplySelectedFileChanges {
                 target,

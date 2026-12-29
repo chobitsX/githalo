@@ -5070,7 +5070,9 @@ impl DesktopView {
             SettingsSection::General => self.settings_general_pane(cx).into_any_element(),
             SettingsSection::NetworkProxy => self.settings_proxy_pane(cx).into_any_element(),
             SettingsSection::Updates => self.settings_updates_pane(cx).into_any_element(),
-            SettingsSection::Workspace => self.settings_workspace_pane(cx).into_any_element(),
+            SettingsSection::Workspace => {
+                self.settings_workspace_pane(width, cx).into_any_element()
+            }
             SettingsSection::Shortcuts => self.settings_shortcuts_pane(cx).into_any_element(),
         };
 
@@ -5596,131 +5598,6 @@ impl DesktopView {
             .child(self.auto_fetch_settings(cx))
             .child(self.settings_default_clone_dir_section(cx))
             .child(self.settings_git_paths_section(cx))
-    }
-
-    fn terminal_settings(&self, cx: &mut Context<Self>) -> Div {
-        use super::terminal::TestFeedback;
-
-        let t = theme();
-        let current = self.terminal.preference.path();
-        let testing = matches!(self.terminal.feedback, Some(TestFeedback::Running));
-        let can_test = !testing && self.workspace.active_target().is_some() && current.is_some();
-        let discovering = matches!(
-            &self.overlay,
-            Some(Overlay::Dialog(Dialog::Terminal(form))) if form.is_settings() && form.show && form.loading()
-        );
-        let status = match &self.terminal.feedback {
-            _ if discovering => Some((tr!(TERMINAL_SELECTING), t.muted, None)),
-            Some(TestFeedback::Running) => Some((tr!(SETTINGS_TESTING_ACTION), t.muted, None)),
-            Some(TestFeedback::Started) => Some((tr!(TERMINAL_STARTED), t.brand_text, None)),
-            Some(TestFeedback::Failed(message)) => {
-                Some((tr!(TERMINAL_TEST_FAILED), t.error, Some(message)))
-            }
-            None => None,
-        };
-        let configured = match current {
-            None => tr!(TERMINAL_ASK_HINT).to_owned(),
-            Some("") => tr!(TERMINAL_AUTOMATIC).to_owned(),
-            Some(path) => path.to_owned(),
-        };
-        let buttons = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .child(icon(Icon::Terminal, t.brand_text))
-            .child(
-                elide(tr!(TERMINAL_DEFAULT_TITLE))
-                    .flex_shrink_0()
-                    .font_weight(FontWeight::MEDIUM),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .when_some(status, |row, (label, color, detail)| {
-                        row.child(
-                            elide(label)
-                                .id("terminal-test-status")
-                                .role(Role::Status)
-                                .aria_label(label)
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
-                                .text_color(rgb(color))
-                                .when_some(detail, |status, message| {
-                                    status
-                                        .aria_description(message.clone())
-                                        .tooltip(tooltip(message.clone()))
-                                }),
-                        )
-                    }),
-            )
-            .child(
-                text_button("terminal-custom", tr!(TERMINAL_CHANGE), false)
-                    .on_click(cx.listener(|v, _, w, cx| v.edit_terminal(w, cx))),
-            );
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(settings_section_label(tr!(TERMINAL_SETTINGS)))
-            .child(
-                settings_card().child(
-                    div()
-                        .p(px(13.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.))
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .line_height(px(16.))
-                                .text_color(rgb(t.muted))
-                                .child(tr!(TERMINAL_HELP)),
-                        )
-                        .child(buttons)
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    elide(configured.clone())
-                                        .id("terminal-path")
-                                        .min_w_0()
-                                        .flex_1()
-                                        .text_ellipsis_middle()
-                                        .text_size(px(12.))
-                                        .tooltip(tooltip(configured)),
-                                )
-                                .child(
-                                    command_button(
-                                        "terminal-test",
-                                        tr!(TERMINAL_TEST),
-                                        false,
-                                        can_test,
-                                    )
-                                    .when(can_test, |b| {
-                                        b.on_click(
-                                            cx.listener(|v, _, w, cx| v.test_terminal(w, cx)),
-                                        )
-                                    }),
-                                ),
-                        )
-                        .when(cfg!(windows), |d| {
-                            d.child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(rgb(t.subtle))
-                                    .child(tr!(TERMINAL_WSL)),
-                            )
-                        }),
-                ),
-            )
     }
 
     fn browse_default_clone_dir(&mut self, cx: &mut Context<Self>) {
@@ -6668,14 +6545,14 @@ impl DesktopView {
             .child(self.advanced_download_settings(cx))
     }
 
-    fn settings_workspace_pane(&self, cx: &mut Context<Self>) -> Div {
+    fn settings_workspace_pane(&self, width: Pixels, cx: &mut Context<Self>) -> Div {
         let show_details = self.show_commit_details;
 
         div()
             .flex()
             .flex_col()
             .gap(px(20.))
-            .child(self.terminal_settings(cx))
+            .child(self.terminal_settings(width, cx))
             .child(
                 div()
                     .flex()
@@ -6951,7 +6828,7 @@ impl DesktopView {
     }
 }
 
-fn settings_section_label(title: &'static str) -> Div {
+pub(super) fn settings_section_label(title: &'static str) -> Div {
     div()
         .px(px(2.))
         .text_size(px(12.5))
@@ -6960,7 +6837,7 @@ fn settings_section_label(title: &'static str) -> Div {
         .child(title)
 }
 
-fn settings_card() -> Div {
+pub(super) fn settings_card() -> Div {
     div()
         .rounded(px(10.))
         .border_1()

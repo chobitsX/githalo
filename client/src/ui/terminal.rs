@@ -6,7 +6,12 @@ use gpui::PathPromptOptions;
 use std::path::Component;
 
 mod apps;
+mod editor;
 mod picker;
+mod settings;
+pub(super) use editor::Editor;
+use githalo::i18n::TerminalProfiles;
+use githalo::platform::terminal::{LaunchOptions, Launcher, OpenMode};
 
 use apps::Program;
 use githalo::i18n::TerminalPreference;
@@ -20,16 +25,19 @@ pub(super) enum TestFeedback {
 #[derive(Default)]
 pub(super) struct TerminalState {
     pub preference: TerminalPreference,
+    pub profiles: TerminalProfiles,
+    program: Option<Program>,
     pub feedback: Option<TestFeedback>,
     cache: Option<(Instant, Vec<Program>)>,
-    pending: BTreeSet<(String, PathBuf)>,
+    pending: BTreeSet<(String, PathBuf, Arc<LaunchOptions>)>,
     generation: u64,
 }
 
 impl TerminalState {
-    pub fn new(preference: TerminalPreference) -> Self {
+    pub fn new(preference: TerminalPreference, profiles: TerminalProfiles) -> Self {
         Self {
             preference,
+            profiles,
             ..Self::default()
         }
     }
@@ -208,10 +216,15 @@ impl DesktopView {
     }
 
     pub(super) fn test_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(t) = self.workspace.active_target()
-            && let Some(path) = self.terminal.preference.path()
-        {
-            self.launch_terminal(t.root.clone(), path.to_owned(), Launch::Test, window, cx);
+        if let Some(t) = self.workspace.active_target() {
+            let program = if self.wsl_terminal_active() {
+                Some("")
+            } else {
+                self.terminal.preference.path()
+            };
+            if let Some(path) = program {
+                self.launch_terminal(t.root.clone(), path.to_owned(), Launch::Test, window, cx);
+            }
         }
     }
 
@@ -321,11 +334,10 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(Overlay::Dialog(Dialog::Terminal(form))) = &self.overlay else {
-            return false;
-        };
-        if !form.is_settings() {
-            return false;
+        match &self.overlay {
+            Some(Overlay::Dialog(Dialog::Terminal(form))) if form.is_settings() => {}
+            Some(Overlay::Dialog(Dialog::TerminalOptions(_))) => {}
+            _ => return false,
         }
         self.overlay = Some(Overlay::Dialog(Dialog::Settings));
         self.overlay_focus.focus(window, cx);
@@ -334,7 +346,7 @@ impl DesktopView {
     }
 
     fn set_terminal(&mut self, pref: TerminalPreference, cx: &mut Context<Self>) {
-        self.terminal.feedback = None;
+        self.terminal.clear_test();
         if self.terminal.preference != pref {
             if let TerminalPreference::Program(path) = &pref
                 && self
@@ -405,7 +417,8 @@ impl DesktopView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let request = (program.clone(), dir.clone());
+        let options = Arc::new(self.terminal.profiles.options(&program));
+        let request = (program.clone(), dir.clone(), options.clone());
         if !self.terminal.pending.insert(request.clone()) {
             if let Some(Overlay::Dialog(Dialog::Terminal(form))) = &mut self.overlay {
                 form.busy = false;
@@ -422,11 +435,12 @@ impl DesktopView {
         cx.notify();
         let executor = cx.background_executor().clone();
         let task = cx.background_spawn(async move {
-            let mut child = terminal::launch(&executable, &path).map_err(|reason| {
-                let missing =
-                    !executable.as_os_str().is_empty() && !terminal::valid_program(&executable);
-                (reason, missing)
-            })?;
+            let mut child =
+                terminal::launch_with_options(&executable, &path, &options).map_err(|reason| {
+                    let missing =
+                        !executable.as_os_str().is_empty() && !terminal::valid_program(&executable);
+                    (reason, missing)
+                })?;
             // Wait briefly for launcher errors, never for a shell session.
             for _ in 0..6 {
                 executor.timer(Duration::from_millis(30)).await;
@@ -619,7 +633,7 @@ mod tests {
 
     #[test]
     fn closing_settings_discards_in_flight_tests_but_keeps_the_preference() {
-        let mut state = TerminalState::new(TerminalPreference::System);
+        let mut state = TerminalState::new(TerminalPreference::System, TerminalProfiles::default());
         let request = state.next_id();
         state.feedback = Some(TestFeedback::Running);
         state.clear_test();
@@ -646,7 +660,7 @@ mod tests {
 
     #[test]
     fn terminal_cache_expires_without_forgetting_the_preference() {
-        let mut state = TerminalState::new(TerminalPreference::System);
+        let mut state = TerminalState::new(TerminalPreference::System, TerminalProfiles::default());
         state.cache = Some((Instant::now(), vec![app("")]));
         assert!(state.cached().is_some());
         state.cache = Some((Instant::now() - Duration::from_secs(61), vec![app("")]));

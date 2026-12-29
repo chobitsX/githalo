@@ -191,6 +191,7 @@ pub(super) enum Overlay {
 
 pub(super) enum Dialog {
     Terminal(Box<super::terminal::Picker>),
+    TerminalOptions(Entity<super::terminal::Editor>),
     Typography(Box<super::admin::TypographyMenu>),
     CrossHistory,
     GroupName {
@@ -274,6 +275,8 @@ pub(super) enum Dialog {
     RestoreFile(super::change_menu::RestoreDialog),
     CreatePatch(CreatePatchDialog),
     Archive(Box<super::archive::Form>),
+    ExportPatch(Box<super::patch::Export>),
+    ImportPatch(Box<super::patch::Import>),
     Settings,
     About,
     Shortcuts,
@@ -1823,14 +1826,17 @@ impl DesktopView {
                 .child(self.dialog(dialog, window.viewport_size(), false, cx))
                 .child(backdrop)
                 .into_any_element(),
-            Overlay::Dialog(dialog @ Dialog::Terminal(form)) if form.is_settings() => {
+            Overlay::Dialog(dialog)
+                if matches!(dialog, Dialog::Terminal(form) if form.is_settings())
+                    || matches!(dialog, Dialog::TerminalOptions(_)) =>
+            {
                 // Keep the settings subtree at the same element path so its scroll
                 // state survives discovery, the picker and dismissal. Only the
                 // top layer handles input. Dim just the panel, and only when ready.
                 let size = window.viewport_size();
                 let mut settings = self.dialog(&Dialog::Settings, size, false, cx);
                 let mut picker = centered().id("terminal-settings-layer").child(backdrop);
-                if form.loading() {
+                if matches!(dialog,Dialog::Terminal(form) if form.loading()) {
                     picker = picker.track_focus(&self.overlay_focus);
                 } else {
                     settings =
@@ -3530,6 +3536,20 @@ impl DesktopView {
                     .w((viewport_width - px(32.)).min(px(476.)))
                     .child(self.restore_file_dialog(form, cx));
             }
+            Dialog::ExportPatch(form) => {
+                container = container
+                    .aria_label(tr!(PATCH_EXPORT_TITLE))
+                    .w((viewport_width - px(32.)).min(px(574.)))
+                    .child(self.export_patch_dialog(form, viewport_height, cx));
+            }
+            Dialog::ImportPatch(form) => {
+                let width = (viewport_width - px(36.)).min(px(1192.));
+                container = container
+                    .aria_label(tr!(PATCH_IMPORT_TITLE))
+                    .w(width)
+                    .on_key_down(cx.listener(Self::patch_keys))
+                    .child(self.import_patch_dialog(form, width - px(34.), viewport_height, cx));
+            }
             Dialog::Archive(form) => {
                 container = container
                     .aria_label(tr!(ARCHIVE_TITLE))
@@ -3542,6 +3562,13 @@ impl DesktopView {
                     .aria_label(tr!(DIALOG_CREATE_PATCH))
                     .w((viewport_width - px(96.)).clamp(px(560.), px(780.)))
                     .child(self.create_patch_dialog(form, viewport_height, cx));
+            }
+            Dialog::TerminalOptions(editor) => {
+                container = container
+                    .aria_label(editor.read(cx).title())
+                    .w((viewport_width - px(32.)).min(px(536.)))
+                    .p(px(0.))
+                    .child(editor.clone());
             }
             Dialog::Terminal(form) => {
                 container = container

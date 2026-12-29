@@ -579,6 +579,9 @@ impl WindowPlacement {
     }
 }
 
+mod terminal;
+pub use terminal::TerminalProfiles;
+
 /// A deliberate choice of the platform terminal survives restart, even
 /// though it has no custom executable path.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -718,6 +721,7 @@ pub struct AppPreferences {
     pub git_path: String,
     /// Only a local application preference, never read from a repository.
     pub terminal: TerminalPreference,
+    pub terminal_profiles: TerminalProfiles,
     /// 按项目根路径配置的独立 Git 覆盖映射（`repo_root -> git_path_or_dir`）。
     pub repo_git_paths: BTreeMap<String, String>,
     /// 全局网络代理模式。
@@ -829,6 +833,7 @@ impl Default for AppPreferences {
             nested_order_holds: BTreeMap::new(),
             git_path: String::new(),
             terminal: TerminalPreference::Ask,
+            terminal_profiles: TerminalProfiles::default(),
             repo_git_paths: BTreeMap::new(),
             proxy_mode: crate::proxy::GlobalProxyMode::System,
             proxy_url: String::new(),
@@ -985,6 +990,9 @@ impl AppPreferences {
                     if !path.is_empty() {
                         prefs.terminal = TerminalPreference::Program(path);
                     }
+                }
+                "terminal_options" => {
+                    prefs.terminal_profiles.parse_line(value);
                 }
                 "terminal_use_system" => use_system_terminal = value.trim() == "true",
                 "history_mark_merges" => prefs.history_display.mark_merges = parse_bool(value),
@@ -1322,6 +1330,7 @@ impl AppPreferences {
             display.ref_width.clamp(MIN_REF_WIDTH, MAX_REF_WIDTH),
             encode_pref_value(self.terminal.path().unwrap_or_default())
         ));
+        self.terminal_profiles.append_to(&mut content);
 
         for (key, value) in [
             (
@@ -1842,6 +1851,7 @@ mod tests {
             nested_order_holds: BTreeMap::from([(101, BTreeMap::from([(42, 1)]))]),
             git_path: "/usr/local/git/bin".to_owned(),
             terminal: TerminalPreference::Program("/Applications/My Terminal %.app".to_owned()),
+            terminal_profiles: TerminalProfiles::default(),
             repo_git_paths,
             proxy_mode: crate::proxy::GlobalProxyMode::Custom,
             proxy_url: "socks5h://127.0.0.1:1080".to_owned(),

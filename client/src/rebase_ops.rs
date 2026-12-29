@@ -201,6 +201,10 @@ pub fn read_state(target: &WorktreeTarget) -> Result<Option<RebaseStatus>, Strin
     let Some((dir, is_merge_backend)) = checkout.rebase_dir() else {
         return Ok(None);
     };
+    // git am also uses rebase-apply, but cannot be resumed as a rebase.
+    if !is_merge_backend && dir.join("applying").exists() {
+        return Ok(None);
+    }
     let head = checkout.head()?;
     let head_name = read_trimmed(&dir.join("head-name"))
         .map(|s| s.strip_prefix("refs/heads/").unwrap_or(&s).to_owned())

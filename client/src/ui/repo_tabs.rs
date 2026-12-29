@@ -1021,6 +1021,27 @@ impl DesktopView {
                     .items_center()
                     .rounded_t(px(6.))
                     .id(("repo-tab", id.get() as usize))
+                    .drag_over::<gpui::ExternalPaths>(|style, paths, _, _| {
+                        if paths
+                            .paths()
+                            .first()
+                            .is_some_and(|p| githalo::history_ops::patch::supported(p))
+                        {
+                            style.bg(rgb(theme().brand_bg))
+                        } else {
+                            style
+                        }
+                    })
+                    .on_drop::<gpui::ExternalPaths>(cx.listener(move |v, paths, window, cx| {
+                        let target = if v.workspace.selected == Some(id) {
+                            v.active_worktree().cloned()
+                        } else {
+                            v.workspace.repo(id).map(|row| row.target.clone())
+                        };
+                        if let Some(target) = target {
+                            v.route_patch_drop(paths, Some(target), window, cx);
+                        }
+                    }))
                     .role(Role::Tab)
                     .aria_label(name.clone())
                     .aria_selected(active)

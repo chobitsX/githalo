@@ -650,8 +650,8 @@ mod tests {
     fn action_menu_has_scoped_defaults_and_keeps_other_commands_searchable() {
         let defaults = actions::action_rows("", true, None);
         assert!(
-            matches!(defaults.as_slice(), [first, _, _, _, terminal, last]
-            if matches!(first.command(), ToolbarAction::NewBranch) && matches!(terminal.command(), ToolbarAction::OpenTerminal) && matches!(last.command(), ToolbarAction::OpenSettings))
+            matches!(defaults.as_slice(), [first, _, _, _, patch, terminal, last]
+            if matches!(first.command(), ToolbarAction::NewBranch) && matches!(patch.command(), ToolbarAction::ApplyPatch) && matches!(terminal.command(), ToolbarAction::OpenTerminal) && matches!(last.command(), ToolbarAction::OpenSettings))
         );
         for query in ["终端", "Terminal"] {
             assert!(

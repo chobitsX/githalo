@@ -1007,6 +1007,10 @@ impl TextField {
     }
 }
 
+pub(super) fn single_line_height(window: &Window) -> Pixels {
+    rems(1.625).to_pixels(window.rem_size()).max(px(24.))
+}
+
 impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
@@ -1075,7 +1079,7 @@ impl Render for TextField {
             if self.multiline {
                 line_height * 4. + px(12.)
             } else {
-                rems(1.625).to_pixels(window.rem_size()).max(px(24.))
+                single_line_height(window)
             }
         });
         let canvas_height = if self.multiline {

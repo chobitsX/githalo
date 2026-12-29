@@ -46,6 +46,7 @@ mod navigation;
 mod nested;
 mod operations;
 mod overlay;
+mod patch;
 mod rebase;
 mod repo_ops;
 mod repo_tabs;
@@ -1207,7 +1208,7 @@ impl DesktopView {
             focus_fetch_delay: None,
             window_active: window.is_window_active(),
             auto_fetch_generation: 0,
-            terminal: terminal::TerminalState::new(prefs.terminal),
+            terminal: terminal::TerminalState::new(prefs.terminal, prefs.terminal_profiles),
             git_path: prefs.git_path,
             repo_git_paths: prefs.repo_git_paths,
             proxy_mode: prefs.proxy_mode,
@@ -1461,6 +1462,7 @@ impl DesktopView {
             nested_repo_order: self.nested_repo_order.clone(),
             nested_order_holds: self.nested_order_holds.clone(),
             terminal: self.terminal.preference.clone(),
+            terminal_profiles: self.terminal.profiles.clone(),
             git_path: self.git_path.clone(),
             repo_git_paths: self.repo_git_paths.clone(),
             proxy_mode: self.proxy_mode,
@@ -3823,8 +3825,8 @@ impl DesktopView {
             .bg(rgb(theme().panel))
             .p(rems(1.5))
             .drag_over::<gpui::ExternalPaths>(|s, _, _, _| s.bg(rgb(theme().brand_bg)))
-            .on_drop::<gpui::ExternalPaths>(cx.listener(|v, paths: &gpui::ExternalPaths, _, cx| {
-                v.drop_external_paths(paths, None, cx)
+            .on_drop::<gpui::ExternalPaths>(cx.listener(|v, paths: &gpui::ExternalPaths, w, cx| {
+                v.drop_external_paths(paths, None, None, w, cx)
             }))
             .child(app_mark(76.))
             .child(
@@ -4200,6 +4202,11 @@ impl Render for DesktopView {
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);
+        if self.settings_section == admin::SettingsSection::Workspace
+            && matches!(self.overlay, Some(Overlay::Dialog(Dialog::Settings)))
+        {
+            self.sync_terminal_program(cx);
+        }
         self.show_direct_issue(window, cx);
         if let Some(Overlay::CommitRefs(popup)) = &self.overlay
             && !popup.is_current(&self.workspace.commits)
@@ -4236,6 +4243,9 @@ impl Render for DesktopView {
         let sidebar_counts = self.sidebar_badge_counts();
         let root = div()
             .id("main-window")
+            .on_drop::<gpui::ExternalPaths>(cx.listener(|v, paths, w, cx| {
+                v.route_patch_drop(paths, None, w, cx);
+            }))
             // Also cover local menus (for example Markdown) that never set
             // DesktopView::overlay and consume the right click themselves.
             .capture_any_mouse_down(cx.listener(|view, event: &gpui::MouseDownEvent, _, cx| {

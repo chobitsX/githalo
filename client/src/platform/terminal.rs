@@ -1,6 +1,8 @@
 //! Launch a terminal with a directory, never a command string. All filesystem
 //! checks and process creation here must run off the UI thread.
+mod options;
 use crate::tr;
+pub use options::*;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Stdio;
@@ -90,38 +92,37 @@ pub fn valid_program(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn bundle_command(app: &Path, dir: &Path) -> Command {
+fn bundle_command(app: &Path, dir: &Path, mode: OpenMode) -> Command {
     let mut cmd = Command::new("/usr/bin/open");
     cmd.arg("-a").arg(app);
-    if app
-        .file_name()
-        .is_some_and(|n| n.eq_ignore_ascii_case("Warp.app"))
-    {
-        // Warp accepts a new-window URI. Keep query delimiters inside the path.
+    if Launcher::for_program(app) == Launcher::Warp {
+        // Warp routes the request. Querying open windows here would race
+        // startup, require extra permissions and add another round trip.
+        let action = if mode == OpenMode::Tab {
+            "new_tab"
+        } else {
+            "new_window"
+        };
         use std::os::unix::ffi::OsStrExt;
         let path = url::form_urlencoded::byte_serialize(dir.as_os_str().as_bytes())
             .collect::<String>()
             .replace('+', "%20");
-        cmd.arg(format!("warp://action/new_window?path={path}"));
+        cmd.arg(format!("warp://action/{action}?path={path}"));
     } else {
         cmd.arg(dir);
     }
     cmd
 }
 
-fn executable_command(program: &Path, dir: &Path) -> Command {
+fn executable_command(program: &Path, dir: &Path, options: &LaunchOptions) -> Command {
+    let launcher = Launcher::for_program(program);
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
         cmd.current_dir(super::shell_path(dir));
-        if program
-            .file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("wt.exe"))
-        {
-            cmd.args(["-d", "."]);
-        } else {
+        if !matches!(launcher, Launcher::WindowsTerminal | Launcher::WezTerm) {
             cmd.creation_flags(CREATE_NEW_CONSOLE);
         }
     }
@@ -138,21 +139,16 @@ fn executable_command(program: &Path, dir: &Path) -> Command {
                 arg.push(dir);
                 cmd.arg(arg);
             }
-            Some("ptyxis" | "gnome-terminal" | "alacritty") => {
+            Some("ptyxis" | "alacritty") => {
                 cmd.arg("--working-directory").arg(dir);
-            }
-            Some("konsole") => {
-                cmd.arg("--workdir").arg(dir);
             }
             Some("kitty") => {
                 cmd.arg("--directory").arg(dir);
             }
-            Some("wezterm") => {
-                cmd.args(["start", "--cwd"]).arg(dir);
-            }
             _ => {}
         }
     }
+    options.configure(&mut cmd, launcher, dir);
     cmd
 }
 
@@ -165,6 +161,14 @@ fn start(mut cmd: Command) -> std::io::Result<Child> {
 }
 
 pub fn launch(program: &Path, dir: &Path) -> Result<Child, String> {
+    launch_with_options(program, dir, &LaunchOptions::defaults(program))
+}
+
+pub fn launch_with_options(
+    program: &Path,
+    dir: &Path,
+    options: &LaunchOptions,
+) -> Result<Child, String> {
     if !dir.is_absolute() || !super::filesystem_path(dir).is_dir() {
         return Err(tr!(TERMINAL_MISSING_DIRECTORY).to_owned());
     }
@@ -173,22 +177,26 @@ pub fn launch(program: &Path, dir: &Path) -> Result<Child, String> {
         return start(super::terminal_command(dir)).map_err(|e| e.to_string());
     }
     if !program.as_os_str().is_empty() {
+        options
+            .validate(Launcher::for_program(program))
+            .map_err(str::to_owned)?;
         if !valid_program(program) {
             return Err(tr!(TERMINAL_INVALID).to_owned());
         }
         #[cfg(target_os = "macos")]
         if program.is_dir() {
-            return start(bundle_command(program, dir)).map_err(|e| e.to_string());
+            return start(bundle_command(program, dir, options.mode)).map_err(|e| e.to_string());
         }
-        return start(executable_command(program, dir)).map_err(|e| e.to_string());
+        return start(executable_command(program, dir, options)).map_err(|e| e.to_string());
     }
     #[cfg(target_os = "macos")]
-    return start(bundle_command(Path::new("Terminal"), dir)).map_err(|e| e.to_string());
+    return start(bundle_command(Path::new("Terminal"), dir, OpenMode::Native))
+        .map_err(|e| e.to_string());
     #[cfg(windows)]
     return start(super::terminal_command(dir)).map_err(|e| e.to_string());
     #[cfg(target_os = "linux")]
     for name in LINUX_TERMINALS {
-        if let Ok(child) = start(executable_command(Path::new(name), dir)) {
+        if let Ok(child) = start(executable_command(Path::new(name), dir, options)) {
             return Ok(child);
         }
     }
@@ -210,13 +218,42 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn warp_receives_a_single_encoded_directory() {
+        let warp = Path::new("/Applications/Warp.app");
+        assert_eq!(LaunchOptions::defaults(warp).mode, OpenMode::Tab);
         let path = Path::new("/tmp/订单 4 & B+?%#");
-        let command = bundle_command(Path::new("/Applications/Warp.app"), path);
-        let arg = command.get_args().last().unwrap().to_str().unwrap();
-        let uri = url::Url::parse(arg).unwrap();
-        assert_eq!(uri.query_pairs().count(), 1);
-        assert_eq!(uri.query_pairs().next().unwrap().1, path.to_str().unwrap());
-        assert!(uri.fragment().is_none());
+        for (mode, action) in [
+            (OpenMode::Tab, "/new_tab"),
+            (OpenMode::Window, "/new_window"),
+        ] {
+            let command = bundle_command(warp, path, mode);
+            assert_eq!(command.get_args().len(), 3);
+            let arg = command.get_args().last().unwrap().to_str().unwrap();
+            let uri = url::Url::parse(arg).unwrap();
+            assert_eq!(uri.path(), action);
+            assert_eq!(uri.query_pairs().count(), 1);
+            assert_eq!(uri.query_pairs().next().unwrap().1, path.to_str().unwrap());
+            assert!(uri.fragment().is_none());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_argv_keeps_spaces_and_directory_boundaries() {
+        let dir = Path::new("/tmp/订单 & '50% $HOME; [test]");
+        let program = Path::new("/usr/local/bin/team-terminal");
+        let mut opts = LaunchOptions::defaults(program);
+        opts.arguments = vec![
+            Argument::Literal("--profile".into()),
+            Argument::Literal("My profile".into()),
+            Argument::Directory,
+        ];
+        let cmd = executable_command(program, dir, &opts);
+        assert_eq!(cmd.get_current_dir(), Some(dir));
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["--profile", "My profile", dir.to_str().unwrap()]
+        );
+        assert!(cmd.get_envs().next().is_none());
     }
 
     #[cfg(unix)]
@@ -226,21 +263,33 @@ mod tests {
         let dir = tmp.path().join("订单 & '50% $HOME; [test]");
         std::fs::create_dir(&dir).unwrap();
         let dir = dir.canonicalize().unwrap();
-        let out = executable_command(Path::new("/bin/pwd"), &dir)
-            .output()
-            .unwrap();
+        let out = executable_command(
+            Path::new("/bin/pwd"),
+            &dir,
+            &LaunchOptions::defaults(Path::new("/bin/pwd")),
+        )
+        .output()
+        .unwrap();
         assert!(out.status.success());
         assert_eq!(
             String::from_utf8(out.stdout).unwrap().trim_end(),
             dir.to_str().unwrap()
         );
-        let cmd = executable_command(Path::new("/usr/bin/kitty"), &dir);
+        let cmd = executable_command(
+            Path::new("/usr/bin/kitty"),
+            &dir,
+            &LaunchOptions::defaults(Path::new("/usr/bin/kitty")),
+        );
         assert_eq!(cmd.get_args().last(), Some(dir.as_os_str()));
         #[cfg(target_os = "macos")]
         assert_eq!(
-            bundle_command(Path::new("/Applications/Selected App.app"), &dir)
-                .get_args()
-                .last(),
+            bundle_command(
+                Path::new("/Applications/Selected App.app"),
+                &dir,
+                OpenMode::Native
+            )
+            .get_args()
+            .last(),
             Some(dir.as_os_str())
         );
     }

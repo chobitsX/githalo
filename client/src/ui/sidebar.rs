@@ -2017,8 +2017,8 @@ impl DesktopView {
                     .bg(rgb(theme().brand_bg))
                     .border_color(rgb(theme().brand))
             })
-            .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, _, cx| {
-                view.drop_external_paths(paths, None, cx);
+            .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, w, cx| {
+                view.drop_external_paths(paths, None, None, w, cx);
             }))
             .when(has_rows, |list_container| {
                 let state = self.sidebar_list_state.clone();
@@ -2334,8 +2334,8 @@ impl DesktopView {
                 ))
                 .on_drop::<ExternalPaths>(window.listener_for(
                     entity,
-                    move |view, paths: &ExternalPaths, _, cx| {
-                        view.drop_external_paths(paths, group, cx);
+                    move |view, paths: &ExternalPaths, w, cx| {
+                        view.drop_external_paths(paths, group, None, w, cx);
                     },
                 ))
                 .on_drop::<DraggedRepo>(window.listener_for(
@@ -2625,8 +2625,8 @@ impl DesktopView {
             })
             .on_drop::<ExternalPaths>(window.listener_for(
                 entity,
-                move |view, paths: &ExternalPaths, _, cx| {
-                    view.drop_external_paths(paths, id, cx);
+                move |view, paths: &ExternalPaths, w, cx| {
+                    view.drop_external_paths(paths, id, None, w, cx);
                 },
             ))
             .on_drop::<DraggedRepo>(window.listener_for(
@@ -2865,8 +2865,8 @@ impl DesktopView {
         )
         .on_drop::<ExternalPaths>(window.listener_for(
             entity,
-            move |view, paths: &ExternalPaths, _, cx| {
-                view.drop_external_paths(paths, group, cx);
+            move |view, paths: &ExternalPaths, w, cx| {
+                view.drop_external_paths(paths, group, None, w, cx);
             },
         ))
         .on_drop::<DraggedRepo>(window.listener_for(
@@ -3031,8 +3031,8 @@ impl DesktopView {
         nested_tree_row_shell(metrics, px(2.), controls)
             .on_drop::<ExternalPaths>(window.listener_for(
                 entity,
-                move |view, paths: &ExternalPaths, _, cx| {
-                    view.drop_external_paths(paths, group, cx);
+                move |view, paths: &ExternalPaths, w, cx| {
+                    view.drop_external_paths(paths, group, None, w, cx);
                 },
             ))
             .on_drop::<DraggedRepo>(window.listener_for(
@@ -3048,8 +3048,19 @@ impl DesktopView {
         &mut self,
         paths: &ExternalPaths,
         group: Option<GroupId>,
+        row: Option<WorktreeId>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target = row
+            .and_then(|id| self.workspace.repo(id))
+            .map(|r| r.target.clone());
+        if row.is_some() && target.is_none() {
+            return;
+        }
+        if self.route_patch_drop(paths, target, window, cx) {
+            return;
+        }
         let paths = paths.paths().to_vec();
         if paths.is_empty() {
             return;
@@ -3532,8 +3543,8 @@ impl DesktopView {
             })
             .on_drop::<ExternalPaths>(window.listener_for(
                 entity,
-                move |view, paths: &ExternalPaths, _, cx| {
-                    view.drop_external_paths(paths, group, cx);
+                move |view, paths: &ExternalPaths, w, cx| {
+                    view.drop_external_paths(paths, group, Some(id), w, cx);
                 },
             ))
             .on_drop::<DraggedRepo>(window.listener_for(

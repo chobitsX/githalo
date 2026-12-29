@@ -352,6 +352,19 @@ impl Workspace {
             .map(|r| r.serial)
     }
 
+    /// Only the exact operation that was confirmed may update a review window.
+    pub fn write_result(
+        &self,
+        target: &WorktreeTarget,
+        serial: u64,
+    ) -> Option<&Result<String, String>> {
+        self.writes
+            .get(&target.id)
+            .filter(|r| &r.target == target && r.serial == serial)?
+            .result
+            .as_ref()
+    }
+
     pub fn active_write(&self, id: WorktreeId) -> Option<&ActiveWrite> {
         self.writes
             .get(&id)

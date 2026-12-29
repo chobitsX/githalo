@@ -70,15 +70,33 @@ fn snapshot_uses_pinned_tree_and_ignores_dirty_files_and_export_ignore() {
         .unwrap()
         .read_to_end(&mut buf)
         .unwrap();
-    assert_eq!(
-        buf,
-        Command::new("git")
-            .current_dir(root)
-            .args(["show", &format!("{TIP}:src/main.rs")])
-            .output()
-            .unwrap()
-            .stdout
-    );
+    // Git archives honor attributes and core.autocrlf, unlike a raw blob read.
+    // Compare the exact bytes Git archives on this platform, including CRLF.
+    let reference = Command::new("git")
+        .current_dir(root)
+        .args([
+            "-c",
+            "filter.sample.smudge=",
+            "archive",
+            "--format=tar",
+            TIP,
+            "--",
+            "src/main.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(reference.status.success());
+    let mut tar = tar::Archive::new(reference.stdout.as_slice());
+    let mut expected = Vec::new();
+    tar.entries()
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|e| e.path_bytes().as_ref() == b"src/main.rs")
+        .unwrap()
+        .read_to_end(&mut expected)
+        .unwrap();
+    assert!(!expected.is_empty());
+    assert_eq!(buf, expected);
     assert!(z.by_name("快照/Cargo.toml").is_err());
     assert_eq!(fs::read(root.join("src/main.rs")).unwrap(), b"dirty");
 }

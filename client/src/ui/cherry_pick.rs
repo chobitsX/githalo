@@ -160,10 +160,9 @@ impl DesktopView {
     pub(super) fn commit_menu_items(&self, oid: &str, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(commit) = self
             .workspace
-            .commits
-            .iter()
-            .find(|commit| commit.oid == oid)
-            .cloned()
+            .commit_position(oid)
+            .and_then(|i| self.workspace.commits.get(i))
+            .filter(|commit| commit.oid == oid)
         else {
             return Vec::new();
         };
@@ -416,6 +415,11 @@ impl DesktopView {
                     },
                 ));
             }
+            items.push(super::patch::export::export_item(
+                target.clone(),
+                std::iter::once(commit),
+                cx,
+            ));
             let tip = commit.oid.clone();
             let subject = commit.subject.clone();
             items.push(menu_item(
@@ -526,10 +530,9 @@ impl DesktopView {
             .iter()
             .filter_map(|oid| {
                 self.workspace
-                    .commits
-                    .iter()
-                    .find(|commit| &commit.oid == oid)
-                    .cloned()
+                    .commit_position(oid)
+                    .and_then(|i| self.workspace.commits.get(i))
+                    .filter(|commit| &commit.oid == oid)
             })
             .collect();
         if selected.len() < 2 {
@@ -616,6 +619,16 @@ impl DesktopView {
             ));
         }
         items.push(menu_rule());
+        if let Some(target) = self.active_worktree()
+            && selected.len() == oids_newest_first.len()
+        {
+            items.push(super::patch::export::export_item(
+                target.clone(),
+                selected.iter().copied(),
+                cx,
+            ));
+            items.push(menu_rule());
+        }
         let all_oids = selected
             .iter()
             .map(|c| c.oid.as_str())

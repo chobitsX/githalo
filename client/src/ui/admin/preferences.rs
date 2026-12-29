@@ -186,6 +186,11 @@ impl SettingsSection {
             Self::Workspace => &[
                 tr!(TERMINAL_SETTINGS),
                 tr!(TERMINAL_DEFAULT_TITLE),
+                tr!(TERMINAL_OPEN_MODE),
+                tr!(TERMINAL_TAB),
+                tr!(TERMINAL_WINDOW),
+                tr!(TERMINAL_ARGS),
+                tr!(TERMINAL_PROFILE_TITLE),
                 tr!(WORKTREE_OPEN_TERMINAL),
                 tr!(SETTINGS_WORKSPACE_LAYOUT),
                 tr!(SETTINGS_LOCATION),
@@ -537,6 +542,10 @@ mod tests {
         for field in [
             tr!(TERMINAL_SETTINGS),
             tr!(TERMINAL_DEFAULT_TITLE),
+            tr!(TERMINAL_OPEN_MODE),
+            tr!(TERMINAL_TAB),
+            tr!(TERMINAL_ARGS),
+            tr!(TERMINAL_PROFILE_TITLE),
             tr!(WORKTREE_OPEN_TERMINAL),
         ] {
             let query = field.to_lowercase();

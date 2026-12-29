@@ -31,6 +31,7 @@ pub(super) enum ToolbarAction {
     ConfigureGlobalProxy,
     ManageWorktrees,
     OpenTerminal,
+    ApplyPatch,
     StashSave,
     ShelveChanges,
     ScanNested,
@@ -69,7 +70,7 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(cmd, ToolbarAction::OpenTerminal)
+        if matches!(cmd, ToolbarAction::OpenTerminal | ToolbarAction::ApplyPatch)
             && let Some(crate::ui::Overlay::Toolbar(picker)) = &self.overlay
             && picker.target.as_ref() != self.workspace.active_target()
         {
@@ -142,6 +143,7 @@ impl DesktopView {
                 self.open_proxy_dialog(None, false, window, cx);
             }
             ToolbarAction::OpenTerminal => self.open_active_terminal(window, cx),
+            ToolbarAction::ApplyPatch => self.choose_patch(window, cx),
             ToolbarAction::ManageWorktrees => {
                 if self.active_worktree().is_some() {
                     self.sidebar_visible = true;
@@ -318,6 +320,7 @@ pub(super) fn action_rows(
             msg::ACTION_OPEN_WORKTREE_PANEL,
             key_label("⌘4", "Ctrl+4"),
         );
+        add(ApplyPatch, Icon::DownloadTray, msg::PATCH_IMPORT_MENU, "");
         add(
             OpenTerminal,
             Icon::Terminal,
