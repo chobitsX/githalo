@@ -4,9 +4,12 @@ use std::ffi::OsStr;
 
 fn fixture() -> (tempfile::TempDir, WorktreeTarget) {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().canonicalize().unwrap().join("test & café");
+    // A canonical Windows path can have a verbatim prefix that git clone
+    // cannot use as a destination. Resolve the worktree only after cloning.
+    let folder = "test & café";
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/git/fixtures/sync.bundle");
     let out = Command::new("git")
+        .current_dir(dir.path())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", dir.path().join("empty"))
         .args([
@@ -14,16 +17,23 @@ fn fixture() -> (tempfile::TempDir, WorktreeTarget) {
             "protocol.file.allow=always",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.autocrlf=false",
             "clone",
             "-q",
             "-b",
             "base",
         ])
-        .arg(path)
-        .arg(&root)
+        .arg(crate::platform::git_path(&path))
+        .arg(folder)
         .output()
         .unwrap();
-    assert!(out.status.success());
+    assert!(
+        out.status.success(),
+        "fixture clone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let root = git::discover(&dir.path().join(folder)).unwrap();
     let t = WorktreeTarget {
         id: WorktreeId::new(1).unwrap(),
         root,
