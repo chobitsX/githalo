@@ -404,56 +404,28 @@ pub fn apply_diff_block_to_index(
     lock.install(&index)
 }
 
-/// Atomically stage all matching unstaged files in `paths` into the index.
+/// Publish the selection as a single index transaction.
 pub fn batch_stage_paths(
     worktree: &WorktreeTarget,
     snapshot: &ChangesSnapshot,
     paths: &[PathBuf],
 ) -> Result<usize, String> {
-    if worktree != &snapshot.worktree {
-        return Err(STALE_CHECKOUT.get().into());
-    }
-    let targets: BTreeSet<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    if targets.is_empty() {
-        return Ok(0);
-    }
-    let mut to_stage: Vec<&FileChange> = snapshot
-        .unstaged
-        .iter()
-        .filter(|file| {
-            !matches!(file.kind, ChangeKind::Conflicted(_)) && targets.contains(file.path.as_path())
-        })
-        .collect();
-    if to_stage.is_empty() {
-        return Ok(0);
-    }
-    // Deletions first so a removed file can make room for a new directory entry.
-    to_stage.sort_by_key(|file| !matches!(file.kind, ChangeKind::Deleted));
-
-    let repo = Repo::open(worktree)?;
-    repo.verify_identity(&snapshot.identity)?;
-    let lock = repo.lock_index()?;
-    let scratch = repo.scratch()?;
-    let index = scratch.path().join("index");
-    repo.copy_index(&index)?;
-    let before = repo.entries(Some(&index))?;
-    let mut allowed: BTreeSet<&Path> = BTreeSet::new();
-    for file in &to_stage {
-        allowed.extend(file.operation_paths());
-        repo.stage_file(&index, file)?;
-    }
-    let after = repo.entries(Some(&index))?;
-    check_changed_paths(&before, &after, allowed)?;
-    repo.verify_current(&snapshot.head)?;
-    lock.install(&index)?;
-    Ok(to_stage.len())
+    batch_index(worktree, snapshot, paths, DiffSide::Unstaged)
 }
 
-/// Atomically unstage all matching staged files in `paths` back to `HEAD`.
 pub fn batch_unstage_paths(
     worktree: &WorktreeTarget,
     snapshot: &ChangesSnapshot,
     paths: &[PathBuf],
+) -> Result<usize, String> {
+    batch_index(worktree, snapshot, paths, DiffSide::Staged)
+}
+
+fn batch_index(
+    worktree: &WorktreeTarget,
+    snapshot: &ChangesSnapshot,
+    paths: &[PathBuf],
+    side: DiffSide,
 ) -> Result<usize, String> {
     if worktree != &snapshot.worktree {
         return Err(STALE_CHECKOUT.get().into());
@@ -462,35 +434,92 @@ pub fn batch_unstage_paths(
     if targets.is_empty() {
         return Ok(0);
     }
-    let to_unstage: Vec<&FileChange> = snapshot
-        .staged
-        .iter()
-        .filter(|file| {
-            !matches!(file.kind, ChangeKind::Conflicted(_)) && targets.contains(file.path.as_path())
-        })
-        .collect();
-    if to_unstage.is_empty() {
+    let selected = |file: &&FileChange| {
+        !matches!(file.kind, ChangeKind::Conflicted(_)) && targets.contains(file.path.as_path())
+    };
+    let files: Vec<_> = snapshot.files(side).iter().filter(selected).collect();
+    if files.is_empty() {
         return Ok(0);
     }
-
+    let allowed: BTreeSet<_> = files
+        .iter()
+        .flat_map(|file| file.operation_paths())
+        .collect();
     let repo = Repo::open(worktree)?;
     repo.verify_identity(&snapshot.identity)?;
     let lock = repo.lock_index()?;
     let scratch = repo.scratch()?;
     let index = scratch.path().join("index");
     repo.copy_index(&index)?;
-    let before = repo.entries(Some(&index))?;
-    let mut op_paths: BTreeSet<&Path> = BTreeSet::new();
-    for file in &to_unstage {
-        op_paths.extend(file.operation_paths());
+
+    // Another client may have changed just the index without moving HEAD.
+    // Compare both sides of a rename and reject the whole stale request.
+    let include_untracked = files
+        .iter()
+        .any(|f| matches!(f.kind, ChangeKind::Untracked));
+    let current = repo.read_changes(Some(&index), include_untracked, [])?;
+    check_head(&snapshot.head, &current.head)?;
+    let affected =
+        |record: &&StagedRecord| record.file.operation_paths().any(|p| allowed.contains(p));
+    if !snapshot
+        .staged_records
+        .iter()
+        .filter(affected)
+        .eq(current.staged_records.iter().filter(affected))
+        || !files
+            .iter()
+            .copied()
+            .eq(current.files(side).iter().filter(selected))
+    {
+        return Err(STALE_INDEX.get().into());
     }
-    let head = repo.tree_entries(snapshot.head.oid.as_deref(), &op_paths)?;
-    repo.set_paths(&index, &head, &op_paths)?;
-    let after = repo.entries(Some(&index))?;
-    check_changed_paths(&before, &after, op_paths)?;
+    match side {
+        DiffSide::Unstaged => {
+            // Delete first, including file-to-directory transitions. One
+            // update-index for all removals and one literal, NUL-delimited
+            // pathspec for the remaining files, regardless of argument limits.
+            let mut removals = BTreeSet::new();
+            let mut input = Vec::new();
+            for file in &files {
+                if matches!(file.kind, ChangeKind::Deleted) {
+                    removals.insert(file.path.as_path());
+                } else {
+                    for path in file.operation_paths() {
+                        input.extend_from_slice(crate::platform::git_path(path).as_encoded_bytes());
+                        input.push(0);
+                    }
+                }
+            }
+            if !removals.is_empty() {
+                repo.set_paths(&index, &Entries::new(), &removals)?;
+            }
+            // set_paths validates its entire candidate. Only git add needs a
+            // further comparison, against the index after explicit removals.
+            if !input.is_empty() {
+                let before = repo.entries(Some(&index))?;
+                checked_input(
+                    repo.command(Some(&index)).args([
+                        "add",
+                        "-A",
+                        "--pathspec-from-file=-",
+                        "--pathspec-file-nul",
+                    ]),
+                    &input,
+                    tr!(STAGING_FAILED_STAGE_SELECTED_FILES),
+                )?;
+                let after = repo.entries(Some(&index))?;
+                check_changed_paths(&before, &after, allowed)?;
+            }
+        }
+        DiffSide::Staged => {
+            let head = repo.tree_entries(snapshot.head.oid.as_deref(), &allowed)?;
+            repo.set_paths(&index, &head, &allowed)?;
+        }
+    }
+
     repo.verify_current(&snapshot.head)?;
     lock.install(&index)?;
-    Ok(to_unstage.len())
+    Ok(files.len())
 }
 
 /// Append one or more worktree-relative paths to the repository root `.gitignore` (deduplicated).
@@ -898,13 +927,27 @@ impl<'a> Repo<'a> {
         let Some(tree) = tree else {
             return Ok(Entries::new());
         };
-        let data = checked(
-            self.command(None)
-                .args(["ls-tree", "-r", "-z", tree, "--"])
-                .args(paths),
-            tr!(STAGING_FAILED_READ_FILES_COMMIT),
-        )?;
-        parse_entries(&data, true)
+        // ls-tree lacks --pathspec-from-file. Leave room for Windows
+        // argument quoting, the executable and any platform wrapper.
+        let mut out = Entries::new();
+        let mut remaining = paths.iter().copied().peekable();
+        while remaining.peek().is_some() {
+            let mut cmd = self.command(None);
+            cmd.args(["ls-tree", "-r", "-z", tree, "--"]);
+            let mut bytes = 0;
+            while let Some(path) = remaining.peek() {
+                let cost = path.as_os_str().len() + 3;
+                if bytes != 0 && bytes + cost > 12 * 1024 {
+                    break;
+                }
+                bytes += cost;
+                cmd.arg(path);
+                remaining.next();
+            }
+            let data = checked(&mut cmd, tr!(STAGING_FAILED_READ_FILES_COMMIT))?;
+            out.extend(parse_entries(&data, true)?);
+        }
+        Ok(out)
     }
 
     fn set_paths(
@@ -1434,6 +1477,108 @@ mod tests {
             args,
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    fn batch_fixture() -> (TempDir, WorktreeTarget) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        run_git(&root, &["init", "-b", "main"]);
+        run_git(&root, &["config", "user.name", "GitHalo Tester"]);
+        run_git(&root, &["config", "user.email", "test@example.invalid"]);
+        for name in ["a", "b", "unrelated", "old"] {
+            fs::write(root.join(name), name).unwrap();
+        }
+        run_git(&root, &["add", "."]);
+        run_git(&root, &["commit", "-qm", "baseline"]);
+        (
+            dir,
+            WorktreeTarget {
+                id: WorktreeId::new(1).unwrap(),
+                root,
+                path_revision: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn stale_batch_rejects_index_replacement_without_publishing_other_paths() {
+        let (_dir, target) = batch_fixture();
+        for name in ["a", "b"] {
+            fs::write(target.root.join(name), "staged").unwrap();
+        }
+        run_git(&target.root, &["add", "a", "b"]);
+        fs::write(target.root.join("a"), "working").unwrap();
+        let shown = changes(&target).unwrap();
+        run_git(&target.root, &["add", "a"]);
+        fs::write(target.root.join("a"), "edited again").unwrap();
+        let before = changes(&target).unwrap();
+        assert!(batch_unstage_paths(&target, &shown, &["a".into(), "b".into()]).is_err());
+        assert!(batch_stage_paths(&target, &shown, &["a".into()]).is_err());
+        assert_eq!(changes(&target).unwrap(), before);
+        assert_eq!(
+            fs::read_to_string(target.root.join("a")).unwrap(),
+            "edited again"
+        );
+    }
+
+    #[test]
+    fn batch_pathspec_is_literal_and_round_trips_deletions_and_renames() {
+        let (_dir, target) = batch_fixture();
+        let root = &target.root;
+        fs::rename(root.join("old"), root.join("renamed")).unwrap();
+        fs::write(root.join("file[1]"), "brackets").unwrap();
+        fs::write(root.join("file1"), "leave alone").unwrap();
+        fs::write(root.join("- option"), "space").unwrap();
+        fs::remove_file(root.join("a")).unwrap();
+        fs::create_dir(root.join("a")).unwrap();
+        fs::write(root.join("a/new"), "child").unwrap();
+        let paths = ["a", "a/new", "old", "renamed", "file[1]", "- option"].map(PathBuf::from);
+        let shown = changes(&target).unwrap();
+        fs::write(root.join("unrelated"), "keep").unwrap();
+        run_git(root, &["add", "unrelated"]);
+        let expected = changes(&target).unwrap();
+        let count = batch_stage_paths(&target, &shown, &paths).unwrap();
+        assert_eq!(count, paths.len());
+        let staged = changes(&target).unwrap();
+        assert_eq!(staged.unstaged.len(), 1);
+        assert_eq!(staged.unstaged[0].path, Path::new("file1"));
+        let pick = staged
+            .staged
+            .iter()
+            .filter(|f| f.path != Path::new("unrelated"))
+            .map(|f| f.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            batch_unstage_paths(&target, &staged, &pick).unwrap(),
+            pick.len()
+        );
+        assert_eq!(changes(&target).unwrap(), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn batch_handles_newlines_and_non_unicode_names() {
+        let (_dir, target) = batch_fixture();
+        let paths = [PathBuf::from("a\nb"), {
+            // APFS rejects invalid UTF-8 before Git can see it.
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::ffi::OsStringExt;
+                PathBuf::from(OsString::from_vec(b"bad-\xff".to_vec()))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                PathBuf::from("文件\t名称")
+            }
+        }];
+        for path in &paths {
+            fs::write(target.root.join(path), "content").unwrap();
+        }
+        let snap = changes(&target).unwrap();
+        assert_eq!(batch_stage_paths(&target, &snap, &paths).unwrap(), 2);
+        let staged = changes(&target).unwrap();
+        assert_eq!(batch_unstage_paths(&target, &staged, &paths).unwrap(), 2);
+        assert_eq!(changes(&target).unwrap(), snap);
     }
 
     #[test]

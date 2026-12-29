@@ -158,6 +158,11 @@ actions!(
         LogExtendNext,
         LogSelectAll,
         SelectAllChanges,
+        ChangePrev,
+        ChangeNext,
+        ChangeExtendPrev,
+        ChangeExtendNext,
+        ClearChangeSelection,
         LogCopyHashes,
         LogCopyShortHashes,
         ShowSelectedDiff,
@@ -380,6 +385,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("f2", RenameSelectedBranch, Some("BranchesTree")),
         KeyBinding::new("backspace", DeleteSelectedBranch, Some("BranchesTree")),
         KeyBinding::new("delete", DeleteSelectedBranch, Some("BranchesTree")),
+        KeyBinding::new("up", ChangePrev, Some("CommitFiles")),
+        KeyBinding::new("down", ChangeNext, Some("CommitFiles")),
+        KeyBinding::new("shift-up", ChangeExtendPrev, Some("CommitFiles")),
+        KeyBinding::new("shift-down", ChangeExtendNext, Some("CommitFiles")),
+        KeyBinding::new("escape", ClearChangeSelection, Some("CommitFiles")),
         KeyBinding::new("up", LogSelectPrev, Some("CommitLog")),
         KeyBinding::new("down", LogSelectNext, Some("CommitLog")),
         KeyBinding::new("shift-up", LogExtendPrev, Some("CommitLog")),
@@ -4352,6 +4362,8 @@ impl Render for DesktopView {
                     view.daily_ui.compact_composer_open = false;
                     view.focus.focus(window, cx);
                     cx.notify();
+                } else if pane == MainPane::Working && view.dismiss_batch_selection(cx) {
+                    view.commit_files_focus.focus(window, cx);
                 } else if pane == MainPane::Working {
                     view.task_workspace_active = false;
                     view.dispatch_daily(DailyAction::CloseChange, cx);
