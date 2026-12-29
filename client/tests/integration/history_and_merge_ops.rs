@@ -881,3 +881,90 @@ fn merge_review_rejects_hook_changes_to_the_approved_tree() {
         "changed"
     );
 }
+
+#[test]
+fn comparison_lists_and_previews_follow_the_latest_range_and_disk_version() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_, root) = init_repo(&dir, "repo");
+    let base = commit_file(&root, "README.md", "base\n", "base");
+    let first = commit_file(&root, "src/a.rs", "alpha\n", "first");
+    let last = commit_file(&root, "src/b.rs", "beta\n", "second");
+    let (mut ws, rx) = Workspace::new(dir.path().join("ws.sqlite3"));
+    wait_workspace(&mut ws, &rx, "ready", |w| w.ready);
+    ws.dispatch(Action::AddRepo {
+        path: root.clone(),
+        group: None,
+    });
+    wait_workspace(&mut ws, &rx, "register", |w| {
+        w.selected.is_some() && !w.history_loading && !w.repo_ops.loading
+    });
+    let target = ws.active_target().unwrap().clone();
+    for to_oid in [first, last.clone()] {
+        ws.dispatch(Action::RepoOp(Box::new(
+            RepoOpAction::LoadCompareRevisions {
+                target: target.clone(),
+                from_oid: base.clone(),
+                to_oid,
+            },
+        )));
+    }
+    wait_workspace(&mut ws, &rx, "compare files", |w| {
+        !w.repo_ops.compare_loading
+    });
+    let data = ws.repo_ops.compare.as_ref().unwrap();
+    assert_eq!(data.to_oid, last);
+    assert_eq!(data.tree.len(), 3);
+    assert_eq!(data.tree.row_for_file(1), Some(2));
+    let files = data.files.clone();
+    for index in [0, 1, 0] {
+        ws.dispatch(Action::RepoOp(Box::new(RepoOpAction::LoadCompareDiff {
+            target: target.clone(),
+            from_oid: base.clone(),
+            to_oid: last.clone(),
+            file: files[index].clone(),
+        })));
+    }
+    wait_workspace(&mut ws, &rx, "comparison diff", |w| {
+        !w.repo_ops.compare_diff_loading
+    });
+    let data = ws.repo_ops.compare.as_ref().unwrap();
+    assert_eq!(data.selected_file.as_ref(), Some(&files[0]));
+    assert!(data.diff.as_ref().unwrap().contains("+alpha"));
+    assert!(!data.diff_failed);
+    ws.dispatch(Action::RepoOp(Box::new(
+        RepoOpAction::LoadCompareWorkingTree {
+            target: target.clone(),
+            from_oid: base.clone(),
+        },
+    )));
+    wait_workspace(&mut ws, &rx, "working tree", |w| {
+        !w.repo_ops.compare_loading
+    });
+    let data = ws.repo_ops.compare.as_ref().unwrap();
+    assert!(data.to_working_tree && data.diff.is_none());
+    assert_eq!(data.tree.row_for_file(0), Some(1));
+    for text in ["disk one", "disk two"] {
+        fs::write(root.join("src/a.rs"), format!("{text}\n")).unwrap();
+        ws.dispatch(Action::RepoOp(Box::new(
+            RepoOpAction::LoadCompareWorkingTreeDiff {
+                target: target.clone(),
+                from_oid: base.clone(),
+                file: files[0].clone(),
+            },
+        )));
+        wait_workspace(&mut ws, &rx, "fresh disk diff", |w| {
+            !w.repo_ops.compare_diff_loading
+        });
+        assert!(
+            ws.repo_ops
+                .compare
+                .as_ref()
+                .unwrap()
+                .diff
+                .as_ref()
+                .unwrap()
+                .contains(text)
+        );
+    }
+    assert_eq!(git(&root, &["rev-parse", "HEAD"]), last);
+}

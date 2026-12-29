@@ -597,6 +597,7 @@ impl DesktopView {
                     });
                 },
             );
+            patch.sync_layout(&self.shelf_ui.diff_scroll, self.diff_side_by_side, true);
             render_patch_view_with_options(
                 "shelf-patch-lines",
                 patch,
@@ -917,6 +918,7 @@ impl DesktopView {
         } else if state.diff_loading || self.shelf_ui.patch_loader.pending() {
             empty(tr!(SHELF_PANEL_LOADING_SHELF_PATCH_ACTION)).into_any_element()
         } else if let Some((_, patch)) = self.shelf_ui.patch.clone() {
+            patch.sync_layout(&self.shelf_ui.diff_scroll, self.diff_side_by_side, true);
             render_patch_view_with_options(
                 "fullscreen-shelf-patch-lines",
                 patch,

@@ -390,18 +390,21 @@ fn read_resolved(
     let file = fs::File::open(real)
         .map_err(|e| tr_format!(FileFailedOpen, relative = relative.display(), e))?;
     let mut buf = Vec::new();
-    let read_cap = (MAX_PREVIEW_BYTES as u64).saturating_add(1);
+    // A UTF-8 scalar beginning at the last preview byte may need three more
+    // bytes to distinguish a split character from genuinely invalid input.
+    let read_cap = (MAX_PREVIEW_BYTES + 3) as u64;
     file.take(read_cap)
         .read_to_end(&mut buf)
         .map_err(|e| tr_format!(FileFailedReadRelativeE, relative = relative.display(), e))?;
     let truncated = buf.len() > MAX_PREVIEW_BYTES;
-    if truncated {
-        buf.truncate(MAX_PREVIEW_BYTES);
-    }
     let Some(encoding) = detect_text_encoding(&buf, encoding_override) else {
         return Ok((ProjectFileContent::Binary { total_bytes }, None));
     };
-    let content = decode_text(&buf, encoding);
+    let preview = match encoding {
+        TextEncoding::Utf8 | TextEncoding::Utf8Bom => utf8_preview(&buf),
+        _ => &buf[..buf.len().min(MAX_PREVIEW_BYTES)],
+    };
+    let content = decode_text(preview, encoding);
     Ok((
         ProjectFileContent::Text {
             content,
@@ -411,6 +414,30 @@ fn read_resolved(
         },
         Some(encoding),
     ))
+}
+
+/// Remove only a verified UTF-8 scalar straddling the preview boundary.
+/// Other encodings and binary detection always use the original byte limit.
+fn utf8_preview(bytes: &[u8]) -> &[u8] {
+    let Some((preview, tail)) = bytes.split_at_checked(MAX_PREVIEW_BYTES) else {
+        return bytes;
+    };
+    if !matches!(tail.first(), Some(0x80..=0xbf)) {
+        return preview;
+    }
+    let mut start = MAX_PREVIEW_BYTES - 1;
+    while start > MAX_PREVIEW_BYTES - 3 && matches!(preview[start], 0x80..=0xbf) {
+        start -= 1;
+    }
+    // At most six bytes. A later invalid character is outside the preview.
+    if bytes[start..]
+        .utf8_chunks()
+        .next()
+        .is_some_and(|chunk| start + chunk.valid().len() > MAX_PREVIEW_BYTES)
+    {
+        return &preview[..start];
+    }
+    preview
 }
 
 fn detect_text_encoding(
@@ -433,7 +460,7 @@ fn detect_text_encoding(
     // ASCII encoded as UTF-16 is also valid UTF-8 with interleaved NULs.
     // Resolve this ambiguity before accepting UTF-8 or declaring a binary file.
     if probe.contains(&0) {
-        if explicit.is_some() || !bytes.len().is_multiple_of(2) {
+        if explicit.is_some() || !bytes.len().min(MAX_PREVIEW_BYTES).is_multiple_of(2) {
             return None;
         }
         return bomless_utf16(probe);
@@ -441,7 +468,7 @@ fn detect_text_encoding(
     if explicit.is_some() {
         return explicit;
     }
-    if std::str::from_utf8(bytes).is_ok() {
+    if std::str::from_utf8(utf8_preview(bytes)).is_ok() {
         return Some(TextEncoding::Utf8);
     }
     // GB18030 is a strict superset of GBK. It decodes ordinary GBK files
@@ -1239,6 +1266,84 @@ mod tests {
                 ..
             } if content == source
         ));
+    }
+
+    #[test]
+    fn utf8_preview_stops_before_a_split_character_without_changing_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.txt");
+        for (ch, split, bom) in [
+            ('é', 1, false),
+            ('界', 1, false),
+            ('界', 2, false),
+            ('🙂', 1, false),
+            ('🙂', 2, false),
+            ('🙂', 3, true),
+            ('界', 3, false),
+        ] {
+            let mut bytes = if bom { vec![0xef, 0xbb, 0xbf] } else { vec![] };
+            let start = bytes.len();
+            bytes.extend_from_slice("中文示例\n".as_bytes());
+            bytes.resize(MAX_PREVIEW_BYTES - split, b'.');
+            bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+            bytes.extend_from_slice("后文".as_bytes());
+            fs::write(&path, &bytes).unwrap();
+            let end = if split == ch.len_utf8() {
+                MAX_PREVIEW_BYTES
+            } else {
+                MAX_PREVIEW_BYTES - split
+            };
+            let expected = if bom {
+                TextEncoding::Utf8Bom
+            } else {
+                TextEncoding::Utf8
+            };
+            for manual in [None, Some(expected)] {
+                let (preview, detected) =
+                    read_resolved(&path, Path::new("preview.txt"), manual).unwrap();
+                assert_eq!(detected, Some(expected), "{ch} split at {split}");
+                assert_eq!(FileVersion::for_editor(&preview), None);
+                let ProjectFileContent::Text {
+                    content,
+                    truncated: true,
+                    total_bytes,
+                    ..
+                } = preview
+                else {
+                    panic!("expected a truncated text preview")
+                };
+                assert_eq!(total_bytes, bytes.len() as u64);
+                assert!(
+                    content.as_bytes() == &bytes[start..end],
+                    "{ch} split at {split}"
+                );
+            }
+            assert!(
+                fs::read(&path).unwrap() == bytes,
+                "preview changed the file"
+            );
+        }
+    }
+
+    #[test]
+    fn utf8_preview_does_not_hide_invalid_or_incomplete_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("other.txt");
+        let mut bytes = vec![b'.'; MAX_PREVIEW_BYTES - 1];
+        // An incomplete sequence at the real EOF, then an invalid continuation past the cap.
+        bytes.push(0xe7);
+        for suffix in [&[][..], b"abc"] {
+            bytes.extend_from_slice(suffix);
+            fs::write(&path, &bytes).unwrap();
+            let (_, detected) = read_resolved(&path, Path::new("other.txt"), None).unwrap();
+            assert_eq!(detected, Some(TextEncoding::Gb18030));
+        }
+        // A valid character at the cutoff does not excuse an invalid byte earlier in the file.
+        bytes[0] = 0xff;
+        bytes[MAX_PREVIEW_BYTES..][..2].copy_from_slice(&[0x95, 0x8c]);
+        fs::write(&path, &bytes).unwrap();
+        let (_, detected) = read_resolved(&path, Path::new("other.txt"), None).unwrap();
+        assert_eq!(detected, Some(TextEncoding::Gb18030));
     }
 
     #[test]

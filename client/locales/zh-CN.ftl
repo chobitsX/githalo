@@ -124,8 +124,10 @@ branch-menu-loading-branches-action = 正在读取分支…
 branch-menu-local-branch-name = 本地分支名称
 branch-menu-manage-remote-remotes-action = 管理远端 '{ $name }' / Remotes…
 branch-menu-manage-remotes-action = 管理远端仓库（Remotes）…
-branch-menu-merge-into = 将 '{ $name }' 合并到 '{ $current-name }'…
-branch-menu-merge-into-full-name-current-name = 将 '{ $full-name }' 合并到 '{ $current-name }'…
+branch-menu-merge-into = 将 '{ $name }'
+    合并到 '{ $current-name }'…
+branch-menu-merge-into-full-name-current-name = 将 '{ $full-name }'
+    合并到 '{ $current-name }'…
 branch-menu-navigate-branch-tip-log = 在日志中定位此分支尖端
 branch-menu-navigate-log-branch-selection = 点击分支时跳转至提交
 branch-menu-navigate-tag-log = 在日志中定位此标签
@@ -145,9 +147,11 @@ branch-menu-push-ahead-full-name-ahead = 推送当前分支 { $full-name }（领
 branch-menu-push-ahead-without-checkout = 推送 { $full-name }（领先 { $up-desc } { $ahead } 个提交，不切换工作区）
 branch-menu-push-ahead-without-checkout-full-name-ahead = 推送 { $full-name }（领先 { $ahead } 个提交，不切换工作区）
 branch-menu-push-manage-tags-action = 推送 / 管理标签…
-branch-menu-rebase-onto = 将 '{ $current-name }' Rebase 到 '{ $name }'…
+branch-menu-rebase-onto = 将 '{ $current-name }'
+    Rebase 到 '{ $name }'…
 branch-menu-rebase-onto-branch-menu = 变基到基底
-branch-menu-rebase-onto-current-name-full-name = 将 '{ $current-name }' Rebase 到 '{ $full-name }'…
+branch-menu-rebase-onto-current-name-full-name = 将 '{ $current-name }'
+    Rebase 到 '{ $full-name }'…
 branch-menu-refresh-branches = 刷新分支列表
 branch-menu-remote = 远端分支
 branch-menu-remove-favorites = 取消收藏 ★
@@ -945,6 +949,8 @@ diff-preview-truncated = 差异较大，仅预览前 512 KiB
 
 ## Editor
 editor-add-bookmark-f3 = 添加行书签 (F3)
+editor-diff-line = 第 { $start } 行
+editor-diff-range = 第 { $start } 至 { $end } 行
 editor-added-lines = 新增代码行
 editor-annotate-git-blame = ✓ 行内 Git Blame 归属
 editor-annotate-git-blame-detail = 逐行归属（Git Blame）
@@ -3940,6 +3946,9 @@ working-edit-red-read-only = 红色删除行只读
 
 ## Branch comparison
 compare-no-ancestor = 未找到共同祖先。请比较两端快照，或获取更多历史记录。
+compare-locate-file = 定位当前文件
+compare-folder-actions = 目录操作
+compare-current-inside = 包含当前文件
 compare-title = 分支比较
 compare-full = 查看完整比较
 compare-back = 返回拉取预览

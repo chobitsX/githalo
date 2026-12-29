@@ -308,7 +308,7 @@ impl DesktopView {
     ) -> Option<(PathBuf, String, ChangedFile)> {
         let active = self.active_worktree()?;
         if let Some(id) = tab {
-            let entry = self.custom_tabs.active().filter(|tab| tab.id == id)?;
+            let entry = self.custom_tabs.displayed().filter(|tab| tab.id == id)?;
             let CustomMainTabKind::Diff {
                 source,
                 patch: Some(current),
@@ -372,7 +372,7 @@ impl DesktopView {
     /// expansion. Use the closest changed block as a stable scroll anchor.
     pub(in crate::ui) fn collapse_context(&mut self, tab: Option<u64>, cx: &mut Context<Self>) {
         let (patch, scroll, split) = if let Some(id) = tab {
-            let Some(entry) = self.custom_tabs.active().filter(|tab| tab.id == id) else {
+            let Some(entry) = self.custom_tabs.displayed().filter(|tab| tab.id == id) else {
                 return;
             };
             let CustomMainTabKind::Diff {

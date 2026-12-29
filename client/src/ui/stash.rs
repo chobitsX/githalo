@@ -1125,6 +1125,7 @@ impl DesktopView {
                     },
                 ) as ExpandOmittedFn
             });
+        patch.sync_layout(&self.stash_ui.diff_scroll, self.diff_side_by_side, true);
         render_patch_view_with_options(
             "stash-patch-lines",
             patch,

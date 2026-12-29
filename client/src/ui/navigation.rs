@@ -372,6 +372,15 @@ impl DesktopView {
             )
     }
 
+    /// The revision dialog has 16px padding and a 1px border on both sides.
+    pub(super) fn revision_width(viewport: Pixels) -> Pixels {
+        (viewport - px(48.)).min(px(1080.))
+    }
+
+    pub(super) fn comparison_widths(&self, available: Pixels) -> (Pixels, Pixels) {
+        comparison_panes(available, self.comparison_file_column_width)
+    }
+
     pub(super) fn move_column_resize(
         &mut self,
         event: &gpui::MouseMoveEvent,
@@ -384,7 +393,16 @@ impl DesktopView {
             return;
         }
         if self.comparison_file_column_drag.is_some() {
-            let max = (window.viewport_size().width - px(360.)).max(px(160.));
+            let viewport = window.viewport_size().width;
+            let available = if matches!(
+                self.overlay,
+                Some(super::Overlay::Dialog(super::Dialog::CompareRevisions(_)))
+            ) {
+                Self::revision_width(viewport) - px(34.)
+            } else {
+                viewport
+            };
+            let max = comparison_panes(available, available).0;
             let next = self
                 .comparison_file_column_drag
                 .as_ref()
@@ -732,5 +750,22 @@ mod tests {
             assert_eq!(p.next(false).next(false).next(false), p);
             assert_eq!(p.next(false).next(true), p)
         }
+    }
+}
+
+fn comparison_panes(available: Pixels, preferred: Pixels) -> (Pixels, Pixels) {
+    let files = preferred.clamp(px(160.), (available - px(360.)).max(px(160.)));
+    (files, (available - files - px(8.)).max(px(0.)))
+}
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+    #[test]
+    fn automatic_diff_uses_the_inner_width_and_keeps_room_for_the_preview() {
+        let inner = DesktopView::revision_width(px(1310.)) - px(34.);
+        assert_eq!(comparison_panes(inner, px(240.)), (px(240.), px(798.)));
+        assert_eq!(comparison_panes(inner, px(900.)), (px(686.), px(352.)));
+        assert_eq!(comparison_panes(px(800.), px(390.)), (px(390.), px(402.)));
+        assert_eq!(comparison_panes(px(800.), px(160.)), (px(160.), px(632.)));
     }
 }

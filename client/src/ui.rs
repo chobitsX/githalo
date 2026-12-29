@@ -125,9 +125,10 @@ pub(super) struct ComparisonSidebar {
     pub(super) to_label: String,
     pub(super) to_working_tree: bool,
     pub(super) files: Arc<[ChangedFile]>,
-    pub(super) files_scroll: UniformListScrollHandle,
-    pub(super) selected_file: Option<ChangedFile>,
+    tree: Box<githalo::history::compare_tree::CompareFileTree>,
+    navigator: branch_compare::FileNavigator,
     pub(super) tab_id: u64,
+    origin: branch_compare::ComparisonOrigin,
 }
 
 actions!(
@@ -548,7 +549,7 @@ pub struct DesktopView {
     history_dock: history::HistoryDock,
     images: image_diff::Images,
     custom_tabs: change_menu::CustomTabsUi,
-    comparison_sidebar: Option<ComparisonSidebar>,
+    comparison_sidebar: Option<Box<ComparisonSidebar>>,
     comparison_file_column_width: Pixels,
     comparison_file_column_drag: Option<navigation::ColumnDrag>,
     branches_ui: branches::BranchesPanelUi,
@@ -2346,13 +2347,10 @@ impl DesktopView {
         if let (Some(src), Some(false)) = (source, restore) {
             self.set_fullscreen_source_full_context(src, false, cx);
         }
-        if let Some(FullscreenDiffSource::CustomTab(tab_id)) = source
-            && self
-                .comparison_sidebar
-                .as_ref()
-                .is_some_and(|sidebar| sidebar.tab_id == tab_id)
+        if let Some(FullscreenDiffSource::CustomTab(id)) = source
+            && self.resume_comparison(id, window, cx)
         {
-            self.comparison_sidebar = None;
+            return;
         }
         self.focus.focus(window, cx);
         cx.notify();
@@ -2460,9 +2458,7 @@ impl DesktopView {
 
     fn custom_diff_patch_by_id(&self, tab_id: u64) -> Option<Rc<history::ParsedPatch>> {
         self.custom_tabs
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
+            .find(tab_id)
             .and_then(|tab| match &tab.kind {
                 change_menu::CustomMainTabKind::Diff { patch, .. } => patch.clone(),
                 change_menu::CustomMainTabKind::RepoVersion { .. } => None,
@@ -2495,6 +2491,14 @@ impl DesktopView {
         let Some(patch) = self.resolve_active_diff_patch() else {
             return false;
         };
+        self.copy_patch_selection(&patch, cx)
+    }
+
+    fn copy_patch_selection(
+        &mut self,
+        patch: &history::ParsedPatch,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Some(text) = patch.selected_text() {
             self.copy_diff_text_to_clipboard(text, cx);
             return true;
@@ -2521,6 +2525,14 @@ impl DesktopView {
         } else {
             self.diff_side_by_side
         };
+        Self::select_patch_text(&patch, split, cx)
+    }
+
+    fn select_patch_text(
+        patch: &history::ParsedPatch,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let preferred_side = if !split {
             history::DiffSelectionSide::Unified
         } else {
@@ -2626,12 +2638,8 @@ impl DesktopView {
         if let Some((patch, job)) = self.history_details.rehighlight_patch() {
             self.schedule_patch_highlight(&patch, Some(job), cx);
         }
-        let (working_job, review_job) = self.daily_ui.rehighlight_patches();
-        if let (Some(patch), Some(job)) = (self.daily_ui.working_patch_ref(), working_job) {
-            self.schedule_patch_highlight(patch, Some(job), cx);
-        }
-        if let Some((patch, job)) = review_job {
-            self.schedule_patch_highlight(&patch, Some(job), cx);
+        if let Some(patch) = self.daily_ui.working_patch_ref() {
+            self.schedule_patch_highlight(patch, patch.prepare_rehighlight(), cx);
         }
         if let Some((patch, job)) = self.stash_ui.rehighlight_patch() {
             self.schedule_patch_highlight(&patch, Some(job), cx);
@@ -2930,6 +2938,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         self.commit_diff_expanded = false;
+        self.discard_comparison(cx);
         self.fullscreen_diff = None;
         self.fullscreen_restore_full_context = None;
         self.fullscreen_pending_line = None;
@@ -4224,10 +4233,17 @@ impl Render for DesktopView {
         });
         let viewport = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
-        let diff_width = if self.fullscreen_diff.is_some() {
-            viewport
-        } else {
-            self.task_layout(self.main_content_width(viewport)).1
+        let diff_width = match self.fullscreen_diff {
+            Some(FullscreenDiffSource::CustomTab(id))
+                if self
+                    .comparison_sidebar
+                    .as_ref()
+                    .is_some_and(|side| side.tab_id == id) =>
+            {
+                self.comparison_widths(viewport).1
+            }
+            Some(_) => viewport,
+            None => self.task_layout(self.main_content_width(viewport)).1,
         };
         self.diff_side_by_side = self.split_for_width(diff_width);
         self.sync_working_edit(cx);
@@ -4254,6 +4270,9 @@ impl Render for DesktopView {
             .text_size(rems(0.8125))
             .line_height(rems(1.22))
             .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
+                if view.dismiss_compare_menu(cx) {
+                    return;
+                }
                 if view.ref_hint_visible.replace(false) {
                     view.tooltip_scope.invalidate();
                     cx.notify();

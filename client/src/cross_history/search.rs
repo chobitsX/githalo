@@ -39,31 +39,65 @@ impl Results {
         }
     }
 
-    fn merge_hashes(&mut self, hits: Vec<Hit>) {
+    fn discard_fragments(&mut self, limit: usize) {
+        self.hits.drain(..self.hash_count);
+        self.hash_count = 0;
+        self.hash_limited = false;
+        self.fragment_search = false;
+        self.fragment_limited = false;
+        if !self.fragment_messages.is_empty() {
+            self.hits.append(&mut self.fragment_messages);
+            self.rank_messages(limit);
+        }
+    }
+
+    fn merge_hashes(&mut self, mut hits: Vec<Hit>) {
         if hits.is_empty() {
             return;
         }
+        let room = MAX_HITS - self.hash_count;
+        self.hash_limited |= hits.len() > room;
+        hits.truncate(room);
         // A failed ID pass may have yielded a message match. Retrying it
         // promotes that row instead of duplicating the worktree/commit pair.
         if self.hits.len() > self.hash_count {
             let new: BTreeSet<_> = hits.iter().map(|h| (h.target.id, h.oid.as_str())).collect();
-            self.hits
-                .retain(|h| !new.contains(&(h.target.id, h.oid.as_str())));
+            self.hits.retain(|h| {
+                let promoted = new.contains(&(h.target.id, h.oid.as_str()));
+                if promoted && self.fragment_search {
+                    self.fragment_messages.push(h.clone());
+                }
+                !promoted
+            });
         }
-        let room = MAX_HITS - self.hash_count;
-        self.hash_limited |= hits.len() > room;
         let insert = self.hash_count;
-        self.hash_count += hits.len().min(room);
+        self.hash_count += hits.len();
         self.hits
-            .splice(insert..insert, hits.into_iter().take(room).map(Arc::new));
+            .splice(insert..insert, hits.into_iter().map(Arc::new));
     }
 
-    fn merge_messages(&mut self, hits: Vec<Hit>, limited: bool, limit: usize) {
+    fn merge_messages(
+        &mut self,
+        hits: Vec<Hit>,
+        limited: bool,
+        limit: usize,
+        excluded: Option<&BTreeSet<String>>,
+    ) {
         self.limited |= limited;
         if hits.is_empty() {
             return;
         }
-        self.hits.extend(hits.into_iter().map(Arc::new));
+        for hit in hits {
+            if !excluded.is_some_and(|ids| ids.contains(&hit.oid)) {
+                self.hits.push(Arc::new(hit));
+            } else if self.fragment_search && !self.hash_failures.is_empty() {
+                self.fragment_messages.push(Arc::new(hit));
+            }
+        }
+        self.rank_messages(limit);
+    }
+
+    fn rank_messages(&mut self, limit: usize) {
         let messages = &mut self.hits[self.hash_count..];
         messages.sort_unstable_by(|a, b| by_time(a, b));
         self.limited |= messages.len() > limit;
@@ -96,6 +130,9 @@ impl Results {
         let mut seen = BTreeSet::new();
         let targets: Vec<_> = targets.into_iter().filter(|t| seen.insert(t.id)).collect();
         let retry = !reuse_hashes && !self.failures.is_empty();
+        // Snapshot the failed ID lookups: a successful prefix miss clears its
+        // error but still needs the fragment pass if no repository has a prefix.
+        let retry_ids: BTreeSet<_> = self.hash_failures.keys().copied().collect();
         let mut last = None;
         let mut sent_first = false;
         for stage in [Stage::Hashes, Stage::Fragments, Stage::Messages] {
@@ -106,30 +143,25 @@ impl Results {
             if hashes && (prefix.is_none() || reuse_hashes) {
                 continue;
             }
-            if stage == Stage::Hashes && retry && self.fragment_search {
-                continue;
-            }
             if stage == Stage::Fragments {
                 // Full object IDs should never trigger a history walk on a miss.
-                if retry && !self.fragment_search
-                    || !retry
-                        && (self.hash_count != 0
-                            || !prefix
-                                .as_ref()
-                                .is_some_and(|s| matches!(s.len(),7..=39|41..=63)))
+                if (self.hash_count != 0 && !self.fragment_search)
+                    || !prefix
+                        .as_ref()
+                        .is_some_and(|s| matches!(s.len(),7..=39|41..=63))
                 {
                     continue;
                 }
                 self.fragment_search = true;
-                // A failed prefix lookup is still a failure. Only retry it on request.
             }
             let skipped = |id: &WorktreeId| {
-                if !retry && stage == Stage::Fragments && self.hash_failures.contains_key(id) {
+                // A failed prefix lookup must not be masked by a successful history walk.
+                if stage == Stage::Fragments && self.hash_failures.contains_key(id) {
                     return true;
                 }
                 retry
                     && if hashes {
-                        !self.hash_failures.contains_key(id)
+                        !retry_ids.contains(id)
                     } else {
                         !self.message_failures.contains_key(id)
                     }
@@ -170,12 +202,6 @@ impl Results {
                                     cancel,
                                     limit + excluded.map_or(0, BTreeSet::len),
                                 )
-                                .map(|(mut hits, cut)| {
-                                    if let Some(ids) = excluded {
-                                        hits.retain(|h| !ids.contains(&h.oid));
-                                    }
-                                    (hits, cut)
-                                })
                             };
                             if tx.send((id, result)).is_err() {
                                 break;
@@ -196,10 +222,13 @@ impl Results {
                     failures.remove(&id);
                     match result {
                         Ok((hits, cut)) if hashes => {
+                            if stage == Stage::Hashes && self.fragment_search && !hits.is_empty() {
+                                self.discard_fragments(limit);
+                            }
                             self.fragment_limited |= cut;
                             self.merge_hashes(hits)
                         }
-                        Ok((hits, cut)) => self.merge_messages(hits, cut, limit),
+                        Ok((hits, cut)) => self.merge_messages(hits, cut, limit, direct.get(&id)),
                         Err(e) => {
                             failures.insert(id, e);
                         }
@@ -260,7 +289,12 @@ mod tests {
         let second = "1234567bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         r.merge_hashes(vec![hit(1, first, 1), hit(1, second, 1)]);
         r.merge_hashes(vec![hit(2, first, 1)]);
-        r.merge_messages(vec![hit(2, "recent", 10), hit(1, "newest", 11)], false, 1);
+        r.merge_messages(
+            vec![hit(2, "recent", 10), hit(1, "newest", 11)],
+            false,
+            1,
+            None,
+        );
         assert_eq!(r.hash_count, 3);
         assert!(r.limited);
         assert_eq!(r.hits.len(), 4);
@@ -271,11 +305,41 @@ mod tests {
     #[test]
     fn retry_promotes_a_message_only_in_the_same_worktree() {
         let mut r = Results::default();
-        r.merge_messages(vec![hit(1, "a", 1), hit(2, "a", 1)], false, 3);
+        r.merge_messages(vec![hit(1, "a", 1), hit(2, "a", 1)], false, 3, None);
         r.merge_hashes(vec![hit(2, "a", 1)]);
         assert_eq!(r.hash_count, 1);
         assert_eq!(r.hits.len(), 2);
         assert_eq!(r.hits[0].target.id.get(), 2);
         assert_eq!(r.hits[1].target.id.get(), 1);
+    }
+
+    #[test]
+    fn recovered_prefix_replaces_fallback_rows_and_preserves_messages() {
+        let mut r = Results {
+            fragment_search: true,
+            fragment_limited: true,
+            hash_limited: true,
+            ..Results::default()
+        };
+        r.hash_failures
+            .insert(WorktreeId::new(2).unwrap(), "offline".into());
+        r.merge_hashes(vec![hit(1, "abc1234567", 1), hit(1, "def1234567", 4)]);
+        let excluded = BTreeSet::from(["abc1234567".into(), "def1234567".into()]);
+        r.merge_messages(
+            vec![hit(1, "message", 2), hit(1, "def1234567", 4)],
+            false,
+            10,
+            Some(&excluded),
+        );
+        assert_eq!(r.hits.len(), 3);
+        assert!(r.hashes_only().fragment_messages.is_empty());
+        r.discard_fragments(10);
+        r.merge_hashes(vec![hit(2, "1234567abc", 3)]);
+        assert!(!r.fragment_search && !r.fragment_limited && !r.hash_limited);
+        assert_eq!(r.hash_count, 1);
+        assert_eq!(r.hits.len(), 3);
+        assert_eq!(r.hits[0].oid, "1234567abc");
+        assert_eq!(r.hits[1].oid, "def1234567");
+        assert_eq!(r.hits[2].oid, "message");
     }
 }

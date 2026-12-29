@@ -48,8 +48,12 @@ use gpui::{
     StyledText, Toggled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
+use super::branch_compare::{FileNavigator, FilePanel};
+#[cfg(test)]
+use super::branch_compare::{compare_dir_row, compare_tree_file_row};
 use super::components::*;
 use super::file_icons::file_type_icon;
+use super::history::{PatchData, ReadOnlyDiff};
 use super::history::{code_font, mono_font};
 use super::operations::review_detail;
 use super::overlay::{Dialog, Overlay, dialog_heading};
@@ -423,115 +427,128 @@ pub(super) struct FileInspectDialog {
     pub(super) cache: Rc<RefCell<Option<Rc<FileInspectViewCache>>>>,
 }
 
-#[derive(Clone, Copy)]
-enum CompareDiffLineKind {
-    Hunk,
-    Add,
-    Del,
-    Meta,
-    Context,
-}
-
-struct CompareDiffLine {
-    kind: CompareDiffLineKind,
-    text: SharedString,
+enum ComparisonPreview {
+    Text(ReadOnlyDiff),
+    Image(githalo::image_diff::Request),
+    Error(Arc<str>),
 }
 
 #[derive(Default)]
-pub(super) struct CompareLines {
-    rows: Vec<CompareDiffLine>,
-    longest: usize,
-}
-impl CompareLines {
-    pub(super) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-}
-
-pub(super) fn compare_lines(diff: &str) -> CompareLines {
-    let mut longest = 0;
-    let mut max_width = 0;
-    let rows = diff
-        .lines()
-        .enumerate()
-        .map(|(index, line)| {
-            let kind = if line.starts_with("@@") {
-                CompareDiffLineKind::Hunk
-            } else if line.starts_with('+') && !line.starts_with("+++") {
-                CompareDiffLineKind::Add
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                CompareDiffLineKind::Del
-            } else if line.starts_with("diff ")
-                || line.starts_with("index ")
-                || line.starts_with("---")
-                || line.starts_with("+++")
-            {
-                CompareDiffLineKind::Meta
-            } else {
-                CompareDiffLineKind::Context
-            };
-            let text = if line.is_empty() {
-                SharedString::from(" ")
-            } else {
-                SharedString::from(format_blame_display_line(line))
-            };
-            if text.len() > max_width {
-                max_width = text.len();
-                longest = index;
-            }
-            CompareDiffLine { kind, text }
-        })
-        .collect();
-    CompareLines { rows, longest }
+struct CompareDiffCache {
+    request: Option<u64>,
+    ready: bool,
+    slow: bool,
+    delay: Option<gpui::Task<()>>,
+    parsing: Option<gpui::Task<()>>,
+    shown: Option<(ChangedFile, ComparisonPreview)>,
 }
 
-pub(super) fn compare_diff_list(
-    cached_lines: Rc<CompareLines>,
-    scroll: &UniformListScrollHandle,
-) -> AnyElement {
-    let line_count = cached_lines.rows.len();
-    let longest = cached_lines.longest;
-    if line_count == 0 {
-        return empty(tr!(COMMON_NO_TEXT_DIFF_FILE)).into_any_element();
+impl CompareDiffCache {
+    fn publish(&mut self, file: ChangedFile, mut preview: ComparisonPreview) {
+        if let (Some((old, ComparisonPreview::Text(previous))), ComparisonPreview::Text(next)) =
+            (&self.shown, &mut preview)
+            && old == &file
+        {
+            next.scroll = previous.scroll.clone();
+        }
+        self.shown = Some((file, preview));
+        self.ready = true;
+        self.slow = false;
+        self.delay = None;
+        self.parsing = None;
     }
-    uniform_list("compare-diff-lines", line_count, move |range, _, _| {
-        let t = theme();
-        range
-            .filter_map(|idx| {
-                let line = cached_lines.rows.get(idx)?;
-                let (bg, fg) = match line.kind {
-                    CompareDiffLineKind::Hunk => (Some(t.accent_bg), t.link),
-                    CompareDiffLineKind::Add => (Some(t.success_bg), t.success),
-                    CompareDiffLineKind::Del => (Some(t.danger_bg), t.error),
-                    CompareDiffLineKind::Meta => (None, t.subtle),
-                    CompareDiffLineKind::Context => (None, t.text),
+
+    // This cache belongs to one dialog. It never selects a file or authorizes
+    // opening a fullscreen comparison while a later request is pending.
+    fn sync(
+        slot: &Rc<RefCell<Self>>,
+        state: &githalo::workspace::RepoOpsState,
+        cx: &mut Context<DesktopView>,
+    ) {
+        let Some(data) = &state.compare else {
+            return;
+        };
+        let Some(file) = &data.selected_file else {
+            return;
+        };
+        let request = state.comparison_request();
+        let mut cache = slot.borrow_mut();
+        if cache.request != Some(request) {
+            cache.request = Some(request);
+            cache.parsing = None;
+            cache.ready = false;
+            cache.slow = false;
+            let weak = Rc::downgrade(slot);
+            cache.delay = Some(cx.spawn(async move |view, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(160))
+                    .await;
+                let Some(slot) = weak.upgrade() else {
+                    return;
                 };
-                Some(
-                    div()
-                        .h(px(githalo::code_style::row_height_px()))
-                        .px(px(6.))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .when_some(bg, |row, color| row.bg(rgb(color)))
-                        .text_color(rgb(fg))
-                        .child(line.text.clone())
-                        .into_any_element(),
-                )
-            })
-            .collect()
-    })
-    .with_width_from_item(Some(longest))
-    .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
-    .track_scroll(scroll)
-    .size_full()
-    .into_any_element()
-}
-
-#[derive(Default)]
-struct CompareDiffLinesCache {
-    source: Option<std::sync::Weak<str>>,
-    pending: Option<gpui::Task<()>>,
-    lines: Rc<CompareLines>,
+                let _ = view.update(cx, |v, cx| {
+                    let mut cache = slot.borrow_mut();
+                    if cache.request == Some(request)
+                        && v.workspace.repo_ops.comparison_request() == request
+                        && !cache.ready
+                    {
+                        cache.slow = true;
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        if cache.ready || cache.parsing.is_some() || state.compare_diff_loading {
+            return;
+        }
+        let file = file.clone();
+        if let Some(diff) = &data.diff {
+            if data.diff_failed {
+                cache.publish(file, ComparisonPreview::Error(diff.clone()));
+                return;
+            }
+            let weak = Rc::downgrade(slot);
+            let text = diff.clone();
+            let tab = code_style::tab_size();
+            cache.parsing = Some(cx.spawn(async move |view, cx| {
+                let (file, data) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let data = PatchData::parse_preview(&text, &file, tab);
+                        (file, data)
+                    })
+                    .await;
+                let Some(slot) = weak.upgrade() else {
+                    return;
+                };
+                let _ = view.update(cx, |v, cx| {
+                    let mut cache = slot.borrow_mut();
+                    if cache.request == Some(request)
+                        && v.workspace.repo_ops.comparison_request() == request
+                    {
+                        cache.publish(file, ComparisonPreview::Text(ReadOnlyDiff::new(data, cx)));
+                        cx.notify();
+                    }
+                });
+            }));
+        } else {
+            use githalo::image_diff::{Request, Version};
+            let (after, generation) = if data.to_working_tree {
+                (Version::Worktree, request)
+            } else {
+                (Version::Commit(data.to_oid.clone()), 0)
+            };
+            if let Some(image) = Request::between(
+                &data.target,
+                &file,
+                Some(Version::Commit(data.from_oid.clone())),
+                after,
+                generation,
+            ) {
+                cache.publish(file, ComparisonPreview::Image(image));
+            }
+        }
+    }
 }
 
 pub(super) struct CompareRevisionsDialog {
@@ -541,9 +558,50 @@ pub(super) struct CompareRevisionsDialog {
     pub(super) from_label: Option<String>,
     pub(super) to_label: Option<String>,
     pub(super) to_working_tree: bool,
-    pub(super) files_scroll: UniformListScrollHandle,
-    pub(super) diff_scroll: UniformListScrollHandle,
-    diff_cache: Rc<RefCell<CompareDiffLinesCache>>,
+    pub(in crate::ui) navigator: FileNavigator,
+    diff_cache: Rc<RefCell<CompareDiffCache>>,
+}
+
+impl CompareRevisionsDialog {
+    pub(in crate::ui) fn labels(&self) -> (String, String) {
+        let short = |s: &str| s.get(..8).unwrap_or(s).to_owned();
+        (
+            self.from_label
+                .clone()
+                .unwrap_or_else(|| short(&self.from_oid)),
+            self.to_label.clone().unwrap_or_else(|| {
+                if self.to_working_tree {
+                    tr!(SETTINGS_WORKING_TREE).to_owned()
+                } else {
+                    short(&self.to_oid)
+                }
+            }),
+        )
+    }
+}
+
+fn comparison_ref(
+    id: &'static str,
+    label: String,
+    bg: u32,
+    border: u32,
+    fg: u32,
+) -> gpui::Stateful<Div> {
+    let label = SharedString::from(label);
+    pill(label.clone(), bg, border, fg)
+        .min_w_0()
+        .flex_shrink(1.)
+        .truncate()
+        .text_ellipsis_middle()
+        .id(id)
+        .tooltip(shared_tooltip(label))
+}
+
+pub(super) fn comparison_path_parts(path: &str) -> (&str, &str) {
+    match path.rfind(std::path::is_separator) {
+        Some(i) => path.split_at(i + 1),
+        None => ("", path),
+    }
 }
 
 pub(super) struct TagsDialog {
@@ -1551,8 +1609,7 @@ impl DesktopView {
                 from_label,
                 to_label,
                 to_working_tree: false,
-                files_scroll: UniformListScrollHandle::new(),
-                diff_scroll: UniformListScrollHandle::new(),
+                navigator: FileNavigator::new(cx),
                 diff_cache: Default::default(),
             }),
             window,
@@ -1586,8 +1643,7 @@ impl DesktopView {
                 from_label: Some(from_label),
                 to_label: Some(tr!(SETTINGS_WORKING_TREE).to_owned()),
                 to_working_tree: true,
-                files_scroll: UniformListScrollHandle::new(),
-                diff_scroll: UniformListScrollHandle::new(),
+                navigator: FileNavigator::new(cx),
                 diff_cache: Default::default(),
             }),
             window,
@@ -2692,6 +2748,7 @@ impl DesktopView {
     pub(super) fn compare_revisions_dialog(
         &self,
         dialog: &CompareRevisionsDialog,
+        available: Pixels,
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -2703,223 +2760,121 @@ impl DesktopView {
                 && c.to_working_tree == dialog.to_working_tree
         });
         let body_h = (viewport_height * 0.56).clamp(px(220.), px(480.));
-        let from_short = dialog.from_label.clone().unwrap_or_else(|| {
-            dialog
-                .from_oid
-                .get(..8)
-                .unwrap_or(&dialog.from_oid)
-                .to_owned()
-        });
-        let to_short = dialog.to_label.clone().unwrap_or_else(|| {
-            if dialog.to_working_tree {
-                tr!(SETTINGS_WORKING_TREE).to_owned()
-            } else {
-                dialog.to_oid.get(..8).unwrap_or(&dialog.to_oid).to_owned()
-            }
-        });
+        let (from_short, to_short) = dialog.labels();
         let to_wt = dialog.to_working_tree;
 
         let body: AnyElement = match data {
             Some(data) => {
-                let left_content: AnyElement = if data.files.is_empty() {
-                    empty(if to_wt {
+                let (width, preview) = self.comparison_widths(available);
+                let code_width = preview - px(2.);
+                let left = FilePanel {
+                    nav: &dialog.navigator,
+                    tree: &data.tree,
+                    files: &data.files,
+                    busy: false,
+                    branch: false,
+                }
+                .render(
+                    width,
+                    if to_wt {
                         tr!(SETTINGS_NO_DIFFERENCES_WORKING_TREE)
                     } else {
                         tr!(SETTINGS_NO_FILE_DIFFERENCES_BETWEEN_REVISIONS)
-                    })
-                    .into_any_element()
-                } else {
-                    let file_count = data.files.len();
-                    let weak_view = cx.weak_entity();
-                    let target = dialog.target.clone();
-                    let from_oid = dialog.from_oid.clone();
-                    let to_oid = dialog.to_oid.clone();
-                    uniform_list("compare-file-list", file_count, move |range, window, cx| {
-                        let Some(entity) = weak_view.upgrade() else {
-                            return Vec::new();
-                        };
-                        let view = entity.read(cx);
-                        let Some(cmp) = view.workspace.repo_ops.compare.as_ref().filter(|c| {
-                            c.target == target
-                                && c.from_oid == from_oid
-                                && c.to_oid == to_oid
-                                && c.to_working_tree == to_wt
-                        }) else {
-                            return Vec::new();
-                        };
-                        range
-                            .filter_map(|idx| {
-                                let file = cmp.files.get(idx)?;
-                                let selected = cmp.selected_file.as_ref() == Some(file);
-                                let color = match file.status.as_bytes().first() {
-                                    Some(b'A') => theme().success,
-                                    Some(b'D') => theme().error,
-                                    Some(b'R' | b'C') => theme().warning,
-                                    _ => theme().link,
-                                };
-                                let click_target = target.clone();
-                                let click_from = from_oid.clone();
-                                let click_to = to_oid.clone();
-                                let click_file = file.clone();
-                                Some(
-                                    div()
-                                        .id(("compare-file", idx))
-                                        .tooltip(tooltip(file.path.display().to_string()))
-                                        .h(px(26.))
-                                        .px(px(6.))
-                                        .rounded(px(4.))
-                                        .when(selected, |r| r.bg(rgb(theme().active)))
-                                        .hover(move |s| {
-                                            s.bg(rgb(if selected {
-                                                theme().active
-                                            } else {
-                                                theme().hover
-                                            }))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .w(px(18.))
-                                                .flex_shrink_0()
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(color))
-                                                .child(file.status.clone()),
-                                        )
-                                        .child(
-                                            elide(file.path.display().to_string())
-                                                .text_ellipsis_middle()
-                                                .flex_1(),
-                                        )
-                                        .on_click(window.listener_for(
-                                            &entity,
-                                            move |view, _, _, cx| {
-                                                if to_wt {
-                                                    view.dispatch_repo_op(
-                                                        RepoOpAction::LoadCompareWorkingTreeDiff {
-                                                            target: click_target.clone(),
-                                                            from_oid: click_from.clone(),
-                                                            file: click_file.clone(),
-                                                        },
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    view.dispatch_repo_op(
-                                                        RepoOpAction::LoadCompareDiff {
-                                                            target: click_target.clone(),
-                                                            from_oid: click_from.clone(),
-                                                            to_oid: click_to.clone(),
-                                                            file: click_file.clone(),
-                                                        },
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        ))
-                                        .into_any_element(),
-                                )
-                            })
-                            .collect()
-                    })
-                    .track_scroll(&dialog.files_scroll)
-                    .size_full()
-                    .into_any_element()
-                };
-
-                let left = div()
-                    .w(self.comparison_file_column_width.max(px(160.)))
-                    .h(body_h)
-                    .flex_shrink_0()
-                    .rounded(px(6.))
-                    .bg(rgb(theme().panel))
-                    .border_1()
-                    .border_color(rgb(theme().border))
-                    .p(px(5.))
-                    .child(left_content);
-
-                let images = data.selected_file.as_ref().and_then(|file| {
-                    use githalo::image_diff::{Request, Version};
-                    let (after, generation) = if data.to_working_tree {
-                        (Version::Worktree, state.comparison_request())
-                    } else {
-                        (Version::Commit(data.to_oid.clone()), 0)
-                    };
-                    Request::between(
-                        &data.target,
-                        file,
-                        Some(Version::Commit(data.from_oid.clone())),
-                        after,
-                        generation,
-                    )
-                });
-                let right_content: AnyElement = if let Some(request) = &images {
-                    self.image_preview(request, true, cx)
-                } else if state.compare_diff_loading && data.diff.is_none() {
-                    div()
-                        .p(px(4.))
-                        .text_color(rgb(theme().subtle))
-                        .child(tr!(SETTINGS_LOADING_DIFF_ACTION))
-                        .into_any_element()
-                } else if let Some(diff) = &data.diff {
-                    let source = Arc::downgrade(diff);
-                    let mut cache = dialog.diff_cache.borrow_mut();
-                    if !cache.source.as_ref().is_some_and(|s| s.ptr_eq(&source)) {
-                        cache.source = Some(source.clone());
-                        cache.pending = None;
-                        if diff.len() <= 96 * 1024 {
-                            cache.lines = Rc::new(compare_lines(diff));
-                        } else {
-                            cache.lines = Rc::default();
-                            let slot = Rc::downgrade(&dialog.diff_cache);
-                            let text = diff.clone();
-                            let task = cx
-                                .background_executor()
-                                .spawn(async move { compare_lines(&text) });
-                            cache.pending = Some(cx.spawn(async move |view, cx| {
-                                let lines = task.await;
-                                let Some(slot) = slot.upgrade() else {
-                                    return;
-                                };
-                                let _ = view.update(cx, |_, cx| {
-                                    let mut current = slot.borrow_mut();
-                                    if current.source.as_ref().is_some_and(|s| s.ptr_eq(&source)) {
-                                        current.lines = Rc::new(lines);
-                                        current.pending = None;
-                                        cx.notify();
-                                    }
-                                });
-                            }));
-                        }
+                    },
+                    cx,
+                )
+                .w(width)
+                .h(body_h)
+                .flex_shrink_0();
+                CompareDiffCache::sync(&dialog.diff_cache, state, cx);
+                let cache = dialog.diff_cache.borrow();
+                let header_path = cache
+                    .shown
+                    .as_ref()
+                    .map(|(file, _)| file)
+                    .or(data.selected_file.as_ref())
+                    .map(|f| f.path.display().to_string());
+                let content = match &cache.shown {
+                    Some((_, ComparisonPreview::Text(diff))) => diff.render(
+                        self,
+                        "revision-preview-lines",
+                        code_width,
+                        (&from_short, &to_short),
+                        cx,
+                    ),
+                    Some((_, ComparisonPreview::Image(image))) => {
+                        self.image_preview(image, true, cx)
                     }
-                    let cached_lines = cache.lines.clone();
-                    if cache.pending.is_some() {
+                    Some((_, ComparisonPreview::Error(error))) => empty(error.to_string())
+                        .text_color(rgb(theme().error))
+                        .into_any_element(),
+                    None if data.selected_file.is_none() => {
+                        empty(tr!(SETTINGS_SELECT_FILE_LEFT_INSPECT_DIFF)).into_any_element()
+                    }
+                    None if cache.slow => {
                         empty(tr!(SETTINGS_LOADING_DIFF_ACTION)).into_any_element()
-                    } else {
-                        compare_diff_list(cached_lines, &dialog.diff_scroll)
                     }
-                } else {
-                    div()
-                        .p(px(4.))
-                        .text_color(rgb(theme().subtle))
-                        .child(tr!(SETTINGS_SELECT_FILE_LEFT_INSPECT_DIFF))
-                        .into_any_element()
+                    None => div().into_any_element(),
                 };
-
                 let right = div()
                     .flex_1()
                     .min_w_0()
-                    .when(images.is_some(), |d| d.flex().flex_col())
+                    .flex()
+                    .flex_col()
                     .h(body_h)
                     .rounded(px(6.))
+                    .overflow_hidden()
                     .bg(rgb(theme().panel))
                     .border_1()
                     .border_color(rgb(theme().border))
-                    .p(px(6.))
-                    .font_family(super::history::code_font())
-                    .text_size(px(githalo::code_style::font_size_px()))
-                    .line_height(px(githalo::code_style::row_height_px()))
-                    .child(right_content);
+                    .when_some(header_path, |r, path| {
+                        r.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(6.))
+                                .h(px(32.))
+                                .px(px(8.))
+                                .bg(rgb(theme().sidebar_bg))
+                                .border_b_1()
+                                .border_color(rgb(theme().border))
+                                .text_size(px(12.))
+                                .child(
+                                    elide(path.clone())
+                                        .id("revision-preview-file")
+                                        .tooltip(tooltip(path))
+                                        .text_ellipsis_middle()
+                                        .flex_1(),
+                                )
+                                .when(
+                                    code_width >= px(430. * self.ui_scale as f32 / 100.)
+                                        && matches!(
+                                            cache.shown,
+                                            Some((_, ComparisonPreview::Text(_)))
+                                        ),
+                                    |h| {
+                                        h.child(self.diff_mode_toggle_for(
+                                            "revision-preview-layout",
+                                            self.split_for_width(code_width),
+                                            true,
+                                            cx,
+                                        ))
+                                    },
+                                )
+                                .when(cache.ready && data.diff_failed, |h| {
+                                    h.child(dialog.navigator.retry(cx))
+                                })
+                                .when(cache.slow && cache.shown.is_some(), |h| {
+                                    h.child(
+                                        div()
+                                            .text_color(rgb(theme().link))
+                                            .child(tr!(COMPARE_LOADING)),
+                                    )
+                                }),
+                        )
+                    })
+                    .child(content);
 
                 let sash = vertical_splitter(
                     "compare-files-sash",
@@ -2957,9 +2912,11 @@ impl DesktopView {
         let fs_target = dialog.target.clone();
         let fs_from = dialog.from_oid.clone();
         let fs_to = dialog.to_oid.clone();
-        let fs_from_label = from_short.clone();
-        let fs_to_label = to_short.clone();
-        let comparison_files_scroll = dialog.files_scroll.clone();
+        let list_request = state.compare_list_request();
+        let request = state.comparison_request();
+        let ready = dialog.diff_cache.borrow().ready
+            && !state.compare_diff_loading
+            && data.is_some_and(|d| !d.diff_failed);
 
         div()
             .flex()
@@ -2968,96 +2925,82 @@ impl DesktopView {
             .on_mouse_move(cx.listener(Self::move_column_resize))
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(7.))
-                    .child(dialog_heading(if to_wt {
-                        tr!(SETTINGS_DIFF_WORKING_TREE)
-                    } else {
-                        tr!(SETTINGS_COMPARE_REVISIONS)
-                    }))
-                    .child(pill(
-                        from_short,
-                        theme().remote_bg,
-                        theme().remote_border,
-                        theme().remote_text,
-                    ))
-                    .child(div().text_color(rgb(theme().subtle)).child("→"))
-                    .child(pill(
-                        to_short,
-                        theme().accent_bg,
-                        theme().accent_border,
-                        theme().link,
-                    ))
-                    .child(div().flex_1())
+                    .child(
+                        dialog_heading(if to_wt {
+                            tr!(SETTINGS_DIFF_WORKING_TREE)
+                        } else {
+                            tr!(SETTINGS_COMPARE_REVISIONS)
+                        })
+                        .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(comparison_ref(
+                                "comparison-from",
+                                from_short,
+                                theme().remote_bg,
+                                theme().remote_border,
+                                theme().remote_text,
+                            ))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(rgb(theme().subtle))
+                                    .child("→"),
+                            )
+                            .child(comparison_ref(
+                                "comparison-to",
+                                to_short,
+                                theme().accent_bg,
+                                theme().accent_border,
+                                theme().link,
+                            )),
+                    )
                     .when_some(selected_compare_file, |bar, cmp_file| {
                         bar.child(
                             command_button(
                                 "compare-revisions-fullscreen",
                                 tr!(SETTINGS_FULLSCREEN_FULL_FILE),
                                 true,
-                                true,
+                                ready,
                             )
                             .h(px(23.))
-                            .on_click(cx.listener(
-                                move |view, _, window, cx| {
-                                    let Some(data) = view.workspace.repo_ops.compare.as_ref()
+                            .when(ready, |button| {
+                                button.on_click(cx.listener(move |view, _, window, cx| {
+                                    let Some(Overlay::Dialog(Dialog::CompareRevisions(d))) =
+                                        &mut view.overlay
                                     else {
                                         return;
                                     };
-                                    view.comparison_sidebar = Some(super::ComparisonSidebar {
-                                        target: fs_target.clone(),
-                                        from_oid: fs_from.clone(),
-                                        to_oid: fs_to.clone(),
-                                        from_label: fs_from_label.clone(),
-                                        to_label: fs_to_label.clone(),
-                                        to_working_tree: to_wt,
-                                        files: data.files.clone().into(),
-                                        files_scroll: comparison_files_scroll.clone(),
-                                        selected_file: Some(cmp_file.clone()),
-                                        tab_id: 0,
-                                    });
-                                    view.close_overlay(window, cx);
-                                    if to_wt {
-                                        view.open_local_compare_tab(
-                                            fs_target.clone(),
-                                            vec![fs_from.clone()],
-                                            cmp_file.clone(),
-                                            false,
-                                            None,
-                                            cx,
-                                        );
-                                        if let Some(tab_id) = view.custom_tabs.active_id {
-                                            if let Some(sidebar) = &mut view.comparison_sidebar {
-                                                sidebar.tab_id = tab_id;
-                                            }
-                                            view.enter_fullscreen_diff(
-                                                super::FullscreenDiffSource::CustomTab(tab_id),
-                                                true,
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    } else {
-                                        view.open_compare_revisions_fullscreen_tab(
-                                            fs_target.clone(),
-                                            fs_from.clone(),
-                                            fs_to.clone(),
-                                            fs_from_label.clone(),
-                                            fs_to_label.clone(),
-                                            cmp_file.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                        if let Some(tab_id) = view.custom_tabs.active_id
-                                            && let Some(sidebar) = &mut view.comparison_sidebar
-                                        {
-                                            sidebar.tab_id = tab_id;
-                                        }
+                                    let state = &mut view.workspace.repo_ops;
+                                    if state.compare_list_request() != list_request
+                                        || state.comparison_request() != request
+                                        || state.compare_diff_loading
+                                        || !d.diff_cache.borrow().ready
+                                        || !state.compare.as_ref().is_some_and(|data| {
+                                            data.target == fs_target
+                                                && data.from_oid == fs_from
+                                                && data.to_oid == fs_to
+                                                && data.to_working_tree == to_wt
+                                                && !data.diff_failed
+                                                && data.selected_file.as_ref() == Some(&cmp_file)
+                                        })
+                                    {
+                                        return;
                                     }
-                                },
-                            )),
+                                    view.expand_compare_file(window, cx);
+                                }))
+                            }),
                         )
                     }),
             )
@@ -3502,118 +3445,26 @@ impl DesktopView {
         else {
             return div().into_any_element();
         };
-        let files = sidebar.files.clone();
-        let list_files = files.clone();
-        let target = sidebar.target.clone();
-        let from_oid = sidebar.from_oid.clone();
-        let to_oid = sidebar.to_oid.clone();
-        let to_working_tree = sidebar.to_working_tree;
-        let width = self
-            .comparison_file_column_width
-            .max(px(160.))
-            .min((viewport_width - px(360.)).max(px(160.)));
-        let weak_view = cx.weak_entity();
-        let list = uniform_list(
-            ("fullscreen-compare-files", tab_id),
-            list_files.len(),
-            move |range, window, cx| {
-                let Some(entity) = weak_view.upgrade() else {
-                    return Vec::new();
-                };
-                let view = entity.read(cx);
-                let Some(current) = view
-                    .comparison_sidebar
-                    .as_ref()
-                    .filter(|sidebar| sidebar.tab_id == tab_id)
-                else {
-                    return Vec::new();
-                };
-                range
-                    .filter_map(|idx| {
-                        let file = list_files.get(idx)?;
-                        let selected = current.selected_file.as_ref() == Some(file);
-                        let color = match file.status.as_bytes().first() {
-                            Some(b'A') => theme().success,
-                            Some(b'D') => theme().error,
-                            Some(b'R' | b'C') => theme().warning,
-                            _ => theme().link,
-                        };
-                        let click_file = file.clone();
-                        let click_target = target.clone();
-                        let click_from_oid = from_oid.clone();
-                        let click_to_oid = to_oid.clone();
-                        Some(
-                            div()
-                                .id(("fullscreen-compare-file", idx))
-                                .tooltip(tooltip(file.path.display().to_string()))
-                                .h(px(26.))
-                                .px(px(6.))
-                                .rounded(px(4.))
-                                .when(selected, |row| row.bg(rgb(theme().active)))
-                                .hover(move |row| {
-                                    row.bg(rgb(if selected {
-                                        theme().active
-                                    } else {
-                                        theme().hover
-                                    }))
-                                })
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .w(px(18.))
-                                        .flex_shrink_0()
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(color))
-                                        .child(file.status.clone()),
-                                )
-                                .child(
-                                    elide(file.path.display().to_string())
-                                        .text_ellipsis_middle()
-                                        .flex_1(),
-                                )
-                                .on_click(window.listener_for(
-                                    &entity,
-                                    move |view, _, window, cx| {
-                                        view.select_fullscreen_comparison_file(
-                                            click_target.clone(),
-                                            click_from_oid.clone(),
-                                            click_to_oid.clone(),
-                                            to_working_tree,
-                                            click_file.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .into_any_element(),
-                        )
-                    })
-                    .collect()
-            },
-        )
-        .track_scroll(&sidebar.files_scroll)
-        .size_full();
-        let list_panel = div()
-            .w(width)
-            .h_full()
-            .flex_shrink_0()
-            .rounded(px(6.))
-            .bg(rgb(theme().panel))
-            .border_1()
-            .border_color(rgb(theme().border))
-            .p(px(5.))
-            .child(if files.is_empty() {
-                empty(if to_working_tree {
-                    tr!(SETTINGS_NO_DIFFERENCES_WORKING_TREE)
-                } else {
-                    tr!(SETTINGS_NO_FILE_DIFFERENCES_BETWEEN_REVISIONS)
-                })
-                .into_any_element()
+        let width = self.comparison_widths(viewport_width).0;
+        let list_panel = FilePanel {
+            nav: &sidebar.navigator,
+            tree: &sidebar.tree,
+            files: &sidebar.files,
+            busy: false,
+            branch: false,
+        }
+        .render(
+            width,
+            if sidebar.to_working_tree {
+                tr!(SETTINGS_NO_DIFFERENCES_WORKING_TREE)
             } else {
-                list.into_any_element()
-            });
+                tr!(SETTINGS_NO_FILE_DIFFERENCES_BETWEEN_REVISIONS)
+            },
+            cx,
+        )
+        .w(width)
+        .h_full()
+        .flex_shrink_0();
         let sash = vertical_splitter(
             "fullscreen-compare-files-sash",
             px(8.),
@@ -3634,59 +3485,6 @@ impl DesktopView {
             .child(list_panel)
             .child(sash)
             .into_any_element()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn select_fullscreen_comparison_file(
-        &mut self,
-        target: WorktreeTarget,
-        from_oid: String,
-        to_oid: String,
-        to_working_tree: bool,
-        file: ChangedFile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(sidebar) = &mut self.comparison_sidebar {
-            sidebar.selected_file = Some(file.clone());
-        }
-        if to_working_tree {
-            self.open_local_compare_tab(target, vec![from_oid], file, false, None, cx);
-            if let Some(tab_id) = self.custom_tabs.active_id {
-                if let Some(sidebar) = &mut self.comparison_sidebar {
-                    sidebar.tab_id = tab_id;
-                }
-                self.enter_fullscreen_diff(
-                    super::FullscreenDiffSource::CustomTab(tab_id),
-                    true,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-        } else {
-            self.open_compare_revisions_fullscreen_tab(
-                target,
-                from_oid,
-                to_oid,
-                self.comparison_sidebar
-                    .as_ref()
-                    .map(|sidebar| sidebar.from_label.clone())
-                    .unwrap_or_default(),
-                self.comparison_sidebar
-                    .as_ref()
-                    .map(|sidebar| sidebar.to_label.clone())
-                    .unwrap_or_default(),
-                file,
-                window,
-                cx,
-            );
-            if let Some(tab_id) = self.custom_tabs.active_id
-                && let Some(sidebar) = &mut self.comparison_sidebar
-            {
-                sidebar.tab_id = tab_id;
-            }
-        }
     }
 
     pub(super) fn clear_global_git_path(&mut self, cx: &mut Context<Self>) {
@@ -7513,4 +7311,68 @@ fn proxy_info_banner(title: String, detail: Option<String>, bg: u32, border: u32
                     .text_color(rgb(theme().muted)),
             )
         })
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_refs_shrink_and_preserve_both_ends() {
+        let mut label = comparison_ref("ref", "feature/long".repeat(12), 0, 0, 0);
+        let style = label.style();
+        assert_eq!(style.flex_shrink, Some(1.));
+        assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+        assert!(matches!(
+            style.text.text_overflow,
+            Some(gpui::TextOverflow::TruncateMiddle(_))
+        ));
+    }
+
+    #[test]
+    fn comparison_rows_bound_the_directory_and_keep_the_filename() {
+        let dir = "src/Windows 目录/多层子目录/";
+        let name = "filename-测试对比.rs";
+        let path = format!("{dir}{name}");
+        assert_eq!(comparison_path_parts(&path), (dir, name));
+        assert_eq!(comparison_path_parts(name), ("", name));
+        #[cfg(windows)]
+        assert_eq!(comparison_path_parts(r"dir\中文.rs"), ("dir\\", "中文.rs"));
+        #[cfg(unix)]
+        assert_eq!(comparison_path_parts(r"dir\中文.rs"), ("", r"dir\中文.rs"));
+        let file = ChangedFile {
+            path: path.into(),
+            status: "M".into(),
+            previous_path: None,
+        };
+        let mut row = compare_tree_file_row(
+            ("file", 0usize),
+            &file,
+            0,
+            false,
+            true,
+            true,
+            26.,
+            true,
+            px(160.),
+        );
+        let style = row.style();
+        assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(style.size.width, Some(gpui::relative(1.).into()));
+        let mut dir_row = compare_dir_row(
+            ("dir", 0usize),
+            "src/Windows 目录",
+            "src/Windows 目录",
+            0,
+            true,
+            1,
+            26.,
+            true,
+            px(160.),
+            true,
+        );
+        let dir_style = dir_row.style();
+        assert_eq!(dir_style.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(dir_style.size.width, Some(gpui::relative(1.).into()));
+    }
 }

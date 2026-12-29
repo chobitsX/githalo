@@ -13,8 +13,8 @@ use githalo::branch_ops::{
 use githalo::workspace::{DailyAction, DailyReview, Incoming, RepoOpAction, ReviewKind};
 use githalo::worktree::WorktreeTarget;
 use gpui::{
-    AnyElement, Context, Div, Entity, Focusable, FontWeight, ListHorizontalSizingBehavior, Pixels,
-    Point, Role, SharedString, Toggled, Window, div, prelude::*, px, rems, rgb, uniform_list,
+    AnyElement, Context, Div, Entity, Focusable, FontWeight, Pixels, Point, Role, SharedString,
+    Toggled, Window, div, prelude::*, px, rems, rgb, uniform_list,
 };
 
 use super::components::*;
@@ -1455,9 +1455,10 @@ impl DesktopView {
         kind: &ReviewDialog,
         target: &WorktreeTarget,
         remote: Option<&RemoteReviewState>,
-        viewport_height: Pixels,
+        viewport: gpui::Size<Pixels>,
         cx: &mut Context<Self>,
     ) -> Div {
+        let viewport_height = viewport.height;
         let daily = &self.workspace.daily;
         if let Some(state) = remote {
             self.populate_remote_choices(state, kind, target);
@@ -1488,12 +1489,26 @@ impl DesktopView {
                 None,
             ) => {
                 let push_after = matches!(kind, ReviewDialog::Commit { push_after: true });
-                let files = preview
-                    .files
-                    .iter()
-                    .map(path_label)
-                    .collect::<Vec<_>>()
-                    .join("\n");
+                let files = preview.clone();
+                let count = files.files.len();
+                let file_list = uniform_list("commit-preview-files", count, move |range, _, _| {
+                    range
+                        .filter_map(|index| {
+                            let label = path_label(files.files.get(index)?);
+                            Some(
+                                elide(label.clone())
+                                    .id(("commit-preview-path", index))
+                                    .tooltip(tooltip(label))
+                                    .text_ellipsis_middle()
+                                    .h(rems(1.4))
+                                    .into_any_element(),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .h(rems(1.4 * count.min(4) as f32))
+                .min_w_0()
+                .flex_1();
                 div()
                     .flex()
                     .flex_col()
@@ -1510,7 +1525,16 @@ impl DesktopView {
                     .when(self.commit_no_verify, |pane| {
                         pane.child(super::daily::skipped_checks_notice())
                     })
-                    .child(review_detail(tr!(COMMON_CHANGED_FILES), files))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .min_w_0()
+                            .flex_shrink_0()
+                            .child(review_label(tr!(COMMON_CHANGED_FILES)))
+                            .child(file_list),
+                    )
                     .child(
                         div()
                             .id("commit-push-after-toggle")
@@ -1555,30 +1579,24 @@ impl DesktopView {
                             .as_ref()
                             .filter(|(id, _)| id == review_id)
                             .map(|(_, patch)| {
-                                let patch = patch.clone();
-                                let count = patch.lines.len();
-                                let longest = patch.longest;
-                                uniform_list("commit-preview-lines", count, move |range, _, _| {
-                                    let syntax_guard = patch.borrow_syntax();
-                                    range
-                                        .filter_map(|index| {
-                                            let line = patch.lines.get(index)?;
-                                            let spans = syntax_guard
-                                                .as_ref()
-                                                .map_or(&[][..], |s| s.unified_at(index));
-                                            Some(line.row(spans))
-                                        })
-                                        .collect::<Vec<_>>()
-                                })
-                                .with_width_from_item(longest)
-                                .with_horizontal_sizing_behavior(
-                                    ListHorizontalSizingBehavior::Unconstrained,
-                                )
-                                .h((viewport_height * 0.35).clamp(px(100.), px(270.)))
-                                .bg(rgb(theme().panel))
-                                .rounded(px(4.))
-                                .border_1()
-                                .border_color(rgb(theme().border))
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .flex_shrink_0()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .h((viewport_height * 0.35).clamp(px(100.), px(270.)))
+                                    .bg(rgb(theme().panel))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(theme().border))
+                                    .child(patch.render(
+                                        self,
+                                        "commit-preview-lines",
+                                        viewport.width - px(2.),
+                                        (tr!(IMAGE_DIFF_BEFORE), tr!(IMAGE_DIFF_AFTER)),
+                                        cx,
+                                    ))
                             }),
                     )
             }

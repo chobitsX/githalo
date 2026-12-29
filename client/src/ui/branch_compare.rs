@@ -1,11 +1,20 @@
 //! A read-only comparison, scoped to the exact two commits the user opened.
 //! The review (and its scroll/strategy) stays parked, never authorizing reads
 //! as writes. Dismissing the comparison drops its pending task handles.
+mod fullscreen;
+pub(super) use fullscreen::ComparisonOrigin;
+mod navigator;
 mod render;
+use githalo::history::compare_tree::{CompareFileRow, CompareFileTree};
+pub(super) use navigator::{FileNavigator, FilePanel};
 
-use super::admin::{CompareLines, compare_lines};
+#[cfg(test)]
+pub(super) use render::{compare_dir_row, compare_tree_file_row};
+
 use super::components::*;
+use super::history::{PatchData, ReadOnlyDiff};
 use super::overlay::{Dialog, Overlay};
+use super::scrollbar::ListScrollbar;
 use super::{ComparisonSidebar, DesktopView};
 use githalo::branch_ops::{
     INCOMING_LIMIT, IncomingCommits, IncomingRange, RemotePreview, sync::BranchDelta,
@@ -17,7 +26,7 @@ use githalo::workspace::Incoming;
 use githalo::worktree::WorktreeTarget;
 use gpui::{Context, Div, Task, UniformListScrollHandle, Window, div, prelude::*, px, rgb};
 use std::path::Path;
-use std::rc::Rc;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -155,6 +164,7 @@ struct Page {
     error: Option<String>,
     task: Option<Task<()>>,
     scroll: UniformListScrollHandle,
+    scrollbar: ListScrollbar,
 }
 
 // Resolve the merge base only on demand. In particular a commit remains
@@ -200,14 +210,14 @@ impl DiffRange {
 }
 
 enum Patch {
-    Lines(Rc<CompareLines>),
+    Text(ReadOnlyDiff),
     Image(Request),
     Error(String),
 }
 impl Patch {
-    fn text(result: Result<CompareLines, String>) -> Self {
+    fn text(result: Result<PatchData, String>, cx: &mut Context<DesktopView>) -> Self {
         match result {
-            Ok(lines) => Self::Lines(Rc::new(lines)),
+            Ok(data) => Self::Text(ReadOnlyDiff::new(data, cx)),
             Err(e) => Self::Error(e),
         }
     }
@@ -216,16 +226,16 @@ impl Patch {
 struct Files {
     range: DiffRange,
     list: Arc<[ChangedFile]>,
-    scroll: UniformListScrollHandle,
-    selected: usize,
+    tree: Box<CompareFileTree>,
+    navigator: FileNavigator,
     shown: usize,
     patch: Option<Patch>,
-    diff_scroll: UniformListScrollHandle,
 }
 
 pub(super) struct BranchComparison {
     pair: BranchPair,
     ignore_whitespace: bool,
+    files_grouped: bool,
     preview: Option<Box<Dialog>>,
     scope: Scope,
     commit: Option<String>,
@@ -235,6 +245,7 @@ pub(super) struct BranchComparison {
     error: Option<String>,
     listing: Option<Task<()>>,
     reading: Option<Task<()>>,
+    hint_delay: Option<Task<()>>,
 }
 
 impl BranchComparison {
@@ -257,7 +268,9 @@ impl BranchComparison {
                 .spawn(async move { range.page(&target, offset) })
                 .await;
             let _ = view.update(cx, |v, cx| {
-                let Some(c) = v.comparison_mut() else { return };
+                let Some(c) = v.comparison_for_page() else {
+                    return;
+                };
                 let page = &mut c.pages[index];
                 page.task = None;
                 match result {
@@ -271,10 +284,25 @@ impl BranchComparison {
                         page.offset = offset;
                         page.more = more;
                         page.scroll = UniformListScrollHandle::new();
+                        page.scrollbar = ListScrollbar::default();
                     }
                     Err(e) => page.error = Some(e),
                 }
                 cx.notify();
+            });
+        }));
+    }
+
+    fn defer_progress(&mut self, cx: &mut Context<DesktopView>) {
+        self.hint_delay = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let _ = view.update(cx, |v, cx| {
+                if let Some(c) = v.comparison_mut() {
+                    c.hint_delay = None;
+                    cx.notify();
+                }
             });
         }));
     }
@@ -296,12 +324,14 @@ impl BranchComparison {
         {
             self.load_page(i, 0, cx);
         }
+        self.defer_progress(cx);
         self.scope = scope;
         self.commit = commit.clone();
         self.error = None;
         self.reading = None;
         let pair = self.pair.clone();
         let ancestor = self.ancestor.clone();
+        let grouped = self.files_grouped;
         let warm = self.files.is_some();
         let debounce = warm || self.listing.is_some();
         let options = DiffQueryOptions {
@@ -315,6 +345,9 @@ impl BranchComparison {
                     .timer(Duration::from_millis(28))
                     .await;
             }
+            // Replacing the foreground task drops this token even if Git is still running.
+            let token = Arc::new(());
+            let owner = Arc::downgrade(&token);
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -344,35 +377,63 @@ impl BranchComparison {
                         }
                     };
                     let files = diff.files(&pair.target.root)?;
+                    let current = || owner.strong_count() != 0;
+                    let tree = Box::new(CompareFileTree::new_while(&files, grouped, &current));
+                    let first = tree.first_file_index().unwrap_or(0);
                     // Keep a readable selection together until both parts are ready.
                     // Cold opens can publish the file list independently.
                     let patch = files
-                        .first()
-                        .filter(|f| warm && !githalo::image_diff::supports_change(f))
+                        .get(first)
+                        .filter(|f| warm && current() && !githalo::image_diff::supports_change(f))
                         .map(|file| {
-                            diff.patch(&pair.target.root, file, options)
-                                .map(|d| compare_lines(&d))
+                            diff.patch(&pair.target.root, file, options).map(|d| {
+                                PatchData::parse_preview(&d, file, githalo::code_style::tab_size())
+                            })
                         });
-                    Ok::<_, String>((ancestor, diff, Arc::<[ChangedFile]>::from(files), patch))
+                    Ok::<_, String>((
+                        ancestor,
+                        diff,
+                        Arc::<[ChangedFile]>::from(files),
+                        tree,
+                        first,
+                        patch,
+                    ))
                 })
                 .await;
+            drop(token);
             let _ = view.update(cx, |v, cx| {
                 let ignore = v.diff_ignore_whitespace;
                 let Some(c) = v.comparison_mut() else { return };
                 c.listing = None;
+                c.hint_delay = None;
+                if let Some(old) = c.files.take()
+                    && old.list.len() > 4096
+                {
+                    let files = old.list;
+                    cx.background_executor()
+                        .spawn(async move { drop(files) })
+                        .detach();
+                }
                 match result {
-                    Ok((ancestor, range, list, patch)) => {
+                    Ok((ancestor, range, list, mut tree, mut first, mut patch)) => {
+                        if tree.is_grouped() != c.files_grouped {
+                            tree.set_grouped(c.files_grouped, None);
+                            let next = tree.first_file_index().unwrap_or(0);
+                            if next != first {
+                                first = next;
+                                patch = None;
+                            }
+                        }
                         c.ancestor = ancestor;
                         c.files = Some(Files {
                             range,
                             list,
-                            selected: 0,
-                            shown: 0,
-                            patch: patch.map(Patch::text),
-                            scroll: UniformListScrollHandle::new(),
-                            diff_scroll: UniformListScrollHandle::new(),
+                            tree,
+                            navigator: FileNavigator::new(cx),
+                            shown: first,
+                            patch: patch.map(|result| Patch::text(result, cx)),
                         });
-                        c.select_file(0, ignore, cx);
+                        c.select_file(first, ignore, false, cx);
                     }
                     Err(e) => {
                         c.error = Some(e);
@@ -389,6 +450,7 @@ impl BranchComparison {
         &mut self,
         index: usize,
         ignore_whitespace: bool,
+        refresh: bool,
         cx: &mut Context<DesktopView>,
     ) {
         if self.listing.is_some() {
@@ -398,10 +460,16 @@ impl BranchComparison {
         let Some(file) = f.list.get(index).cloned() else {
             return;
         };
-        f.selected = index;
+        let initial = f.navigator.selected.is_none();
+        f.navigator.selected = Some(index);
         let replacing = self.reading.take().is_some();
         cx.notify();
-        if f.shown == index && f.patch.is_some() {
+        self.hint_delay = None;
+        if !refresh
+            && f.shown == index
+            && f.patch.is_some()
+            && (initial || !matches!(f.patch, Some(Patch::Error(_))))
+        {
             return;
         }
         let revision = if matches!(f.range, DiffRange::Tree(_)) {
@@ -422,6 +490,7 @@ impl BranchComparison {
             full_context: false,
             ignore_whitespace,
         };
+        self.defer_progress(cx);
         self.reading = Some(cx.spawn(async move |view, cx| {
             if warm {
                 cx.background_executor()
@@ -431,21 +500,27 @@ impl BranchComparison {
             let patch = cx
                 .background_executor()
                 .spawn(async move {
-                    range
-                        .patch(&root, &file, options)
-                        .map(|diff| compare_lines(&diff))
+                    range.patch(&root, &file, options).map(|diff| {
+                        PatchData::parse_preview(&diff, &file, githalo::code_style::tab_size())
+                    })
                 })
                 .await;
             let _ = view.update(cx, |v, cx| {
                 let Some(c) = v.comparison_mut() else { return };
                 let Some(f) = &mut c.files else { return };
-                if f.selected != index {
+                if f.navigator.selected != Some(index) {
                     return;
                 }
                 c.reading = None;
+                c.hint_delay = None;
+                let mut next = Patch::text(patch, cx);
+                if f.shown == index
+                    && let (Some(Patch::Text(old)), Patch::Text(new)) = (&f.patch, &mut next)
+                {
+                    new.scroll = old.scroll.clone();
+                }
                 f.shown = index;
-                f.patch = Some(Patch::text(patch));
-                f.diff_scroll = UniformListScrollHandle::new();
+                f.patch = Some(next);
                 cx.notify();
             });
         }));
@@ -584,6 +659,7 @@ impl DesktopView {
         let mut state = Box::new(BranchComparison {
             pair,
             ignore_whitespace: self.diff_ignore_whitespace,
+            files_grouped: true,
             preview,
             scope: Scope::Other,
             commit: None,
@@ -593,45 +669,9 @@ impl DesktopView {
             error: None,
             listing: None,
             reading: None,
+            hint_delay: None,
         });
         state.select(scope, commit, cx);
         self.open_confirmation(Dialog::BranchCompare(state), w, cx);
-    }
-
-    fn expand_compare_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(c) = self.comparison_mut() else {
-            return;
-        };
-        if c.listing.is_some() || c.reading.is_some() {
-            return;
-        }
-        let Some(f) = &c.files else { return };
-        let Some(file) = f.list.get(f.selected).cloned() else {
-            return;
-        };
-        let (from, to, tree) = match &f.range {
-            DiffRange::Between(a, b) => (a.clone(), b.clone(), false),
-            DiffRange::Tree(a) => (a.clone(), String::new(), true),
-            DiffRange::Commit(_) => return,
-        };
-        let target = c.pair.target.clone();
-        self.comparison_sidebar = Some(ComparisonSidebar {
-            target: target.clone(),
-            from_oid: from.clone(),
-            to_oid: to.clone(),
-            from_label: from[..8].to_owned(),
-            to_label: if tree {
-                tr!(SETTINGS_WORKING_TREE).into()
-            } else {
-                to[..8].to_owned()
-            },
-            to_working_tree: tree,
-            files: f.list.clone(),
-            files_scroll: f.scroll.clone(),
-            selected_file: Some(file.clone()),
-            tab_id: 0,
-        });
-        self.close_overlay(w, cx);
-        self.select_fullscreen_comparison_file(target, from, to, tree, file, w, cx);
     }
 }

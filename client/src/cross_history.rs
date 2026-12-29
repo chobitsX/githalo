@@ -109,6 +109,9 @@ pub struct Results {
     pub hash_limited: bool,
     pub fragment_search: bool,
     pub fragment_limited: bool,
+    // Message matches temporarily hidden by ID fragments. A recovered prefix
+    // can displace the fragments without rescanning successful repositories.
+    fragment_messages: Vec<Arc<Hit>>,
     hash_failures: BTreeMap<WorktreeId, String>,
     message_failures: BTreeMap<WorktreeId, String>,
     pub failures: BTreeMap<WorktreeId, String>,

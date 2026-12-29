@@ -286,6 +286,7 @@ pub(super) enum Dialog {
 }
 
 const MENU_PADDING: f32 = 4.;
+const MENU_ENTRY_PADDING: f32 = 8.;
 const MENU_MARGIN: f32 = 8.;
 const MENU_ROW: f32 = 27.;
 const MENU_TWO_LINES: f32 = 45.;
@@ -327,7 +328,7 @@ pub(super) fn menu_entry(has_subtitle: bool) -> gpui::Div {
     .flex()
     .flex_col()
     .justify_center()
-    .px(px(8.))
+    .px(px(MENU_ENTRY_PADDING))
 }
 
 pub(super) fn menu_label(label: impl Into<SharedString>, subtitle: Option<String>) -> AnyElement {
@@ -381,6 +382,7 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
 
 const BRANCH_TREE_MENU_MIN_WIDTH: f32 = 320.;
 const BRANCH_TREE_MENU_MAX_WIDTH: f32 = 720.;
+const BRANCH_LABEL_WIDTH_MARGIN: f32 = 1.35;
 
 /// Long branch names are included in several branch actions, such as merge and rebase.
 /// Reserve enough width for those labels while keeping a hard upper bound so a malformed or
@@ -411,18 +413,37 @@ fn branch_tree_menu_width_px(target: &BranchMenuTarget) -> f32 {
 }
 
 fn branch_tree_menu_width_for_names(primary: &str, secondary: Option<&str>) -> f32 {
-    // The longest labels contain both the target and current branch (for example,
-    // "Merge A into B").
-    // A conservative character estimate avoids measuring text in the render path and covers
-    // proportional Latin text as well as wider CJK glyphs.
-    let character_width = |name: &str| {
-        name.chars().fold(0.0_f32, |width, ch| {
-            width + if ch.is_ascii() { 7.5 } else { 14. }
-        })
-    };
-    let text_width = character_width(primary) + secondary.map_or(0., character_width);
-    (220.0_f32 + text_width * 1.35_f32)
+    let text_width = branch_label_width(primary) + secondary.map_or(0., branch_label_width);
+    (220. + text_width * BRANCH_LABEL_WIDTH_MARGIN)
         .clamp(BRANCH_TREE_MENU_MIN_WIDTH, BRANCH_TREE_MENU_MAX_WIDTH)
+}
+
+// Bound the estimate even for generated refs. Avoid shaping text while building a menu.
+fn branch_label_width(text: &str) -> f32 {
+    let mut width = 0.;
+    for ch in text.chars() {
+        // In the system UI font, wide Latin letters can be as wide as CJK.
+        width += if ch.is_ascii() && !matches!(ch, 'M' | 'W' | 'm' | 'w' | '@' | '%') {
+            7.5
+        } else {
+            14.
+        };
+        if width >= BRANCH_TREE_MENU_MAX_WIDTH {
+            break;
+        }
+    }
+    width
+}
+
+fn branch_pair_lines(label: &str) -> Option<(&str, &str)> {
+    // The translations mark a natural break between refs. Git refs cannot contain LF.
+    let padding = 2. * (MENU_ENTRY_PADDING + MENU_PADDING + 1.);
+    if branch_label_width(label) * BRANCH_LABEL_WIDTH_MARGIN + padding > BRANCH_TREE_MENU_MAX_WIDTH
+    {
+        label.split_once('\n')
+    } else {
+        None
+    }
 }
 
 /// Compute screen-space bounds for an independent floating popup menu window.
@@ -3124,14 +3145,21 @@ impl DesktopView {
                 picker: None,
                 remote,
             } => {
+                let width = (viewport_width - px(48.)).min(px(
+                    if matches!(kind, ReviewDialog::Commit { .. }) {
+                        960.
+                    } else {
+                        640.
+                    },
+                ));
                 container = container
                     .aria_label(tr!(DIALOG_CONFIRM_GIT_OPERATION))
-                    .w((viewport_width - px(48.)).min(px(640.)))
+                    .w(width)
                     .child(self.git_review_dialog(
                         kind,
                         target,
                         remote.as_deref(),
-                        viewport_height,
+                        gpui::size(width - px(34.), viewport_height),
                         cx,
                     ));
             }
@@ -3282,10 +3310,15 @@ impl DesktopView {
                     .child(self.delete_project_entry_dialog(dialog, cx));
             }
             Dialog::GutterHunkPreview(dialog) => {
+                let width = (viewport_width - px(48.)).min(px(960.));
                 container = container
                     .aria_label(tr!(COMMON_LINE_CHANGE_DIFF))
-                    .w((viewport_width - px(48.)).min(px(640.)))
-                    .child(self.gutter_hunk_preview_dialog(dialog, cx));
+                    .w(width)
+                    .child(self.gutter_hunk_preview_dialog(
+                        dialog,
+                        gpui::size(width - px(36.), viewport_height),
+                        cx,
+                    ));
             }
             Dialog::ResolveConflict(dialog) => {
                 container = container
@@ -3417,10 +3450,16 @@ impl DesktopView {
                     ));
             }
             Dialog::CompareRevisions(dialog) => {
+                let width = Self::revision_width(viewport_width);
                 container = container
                     .aria_label(tr!(DIALOG_COMPARE_REVISIONS))
-                    .w((viewport_width - px(48.)).min(px(1080.)))
-                    .child(self.compare_revisions_dialog(dialog, viewport_height, cx));
+                    .w(width)
+                    .child(self.compare_revisions_dialog(
+                        dialog,
+                        width - px(34.),
+                        viewport_height,
+                        cx,
+                    ));
             }
             Dialog::Tags(dialog) => {
                 container = container
@@ -3603,15 +3642,7 @@ pub(super) fn menu_item(
     run: impl Fn(&mut DesktopView, &ClickEvent, &mut Window, &mut Context<DesktopView>) + 'static,
 ) -> AnyElement {
     let label = label.into();
-    let run = Rc::new(run);
-    menu_entry(subtitle.is_some())
-        .id(id)
-        .role(Role::MenuItem)
-        .aria_label(label.clone())
-        .tab_index(0)
-        .rounded(px(4.))
-        .hover(|s| s.bg(rgb(theme().active)))
-        .focus_visible(|s| s.bg(rgb(theme().active)))
+    menu_action_row(id, label.clone(), subtitle.is_some(), cx, run)
         .child(elide(label))
         .when_some(subtitle, |item, subtitle| {
             item.aria_description(subtitle.clone()).child(
@@ -3620,11 +3651,47 @@ pub(super) fn menu_item(
                     .text_size(rems(0.6875)),
             )
         })
+        .into_any_element()
+}
+
+pub(super) fn branch_pair_menu_item(
+    id: &'static str,
+    label: String,
+    cx: &mut Context<DesktopView>,
+    run: impl Fn(&mut DesktopView, &ClickEvent, &mut Window, &mut Context<DesktopView>) + 'static,
+) -> AnyElement {
+    let full = SharedString::from(label.replace('\n', " "));
+    if let Some((first, second)) = branch_pair_lines(&label) {
+        menu_action_row(id, full, true, cx, run)
+            .child(elide(first.to_owned()).text_ellipsis_middle())
+            .child(elide(second.to_owned()).text_ellipsis_middle())
+            .tooltip(tooltip(label))
+            .into_any_element()
+    } else {
+        menu_item(id, full, None, cx, run)
+    }
+}
+
+fn menu_action_row(
+    id: impl Into<gpui::ElementId>,
+    label: SharedString,
+    two_lines: bool,
+    cx: &mut Context<DesktopView>,
+    run: impl Fn(&mut DesktopView, &ClickEvent, &mut Window, &mut Context<DesktopView>) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let run = Rc::new(run);
+    menu_entry(two_lines)
+        .id(id)
+        .role(Role::MenuItem)
+        .aria_label(label)
+        .tab_index(0)
+        .rounded(px(4.))
+        .hover(|s| s.bg(rgb(theme().active)))
+        .focus_visible(|s| s.bg(rgb(theme().active)))
         .on_click(cx.listener(move |view, event, window, cx| {
             cx.stop_propagation();
             view.run_menu_action(event, window, cx, Rc::clone(&run));
         }))
-        .into_any_element()
 }
 
 fn add_worktree(group: Option<GroupId>, cx: &mut Context<DesktopView>) -> AnyElement {
@@ -3871,9 +3938,10 @@ mod tests {
     #[ignore = "requires an interactive Windows desktop and native folder dialogs"]
     fn native_repo_picker_survives_popup_dismissal() {
         use std::sync::Mutex;
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
         use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow,
+            GW_OWNER, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowThreadProcessId,
+            PostMessageW, WM_CLOSE,
         };
 
         let profile = tempfile::tempdir().unwrap();
@@ -3886,6 +3954,25 @@ mod tests {
             .with_quit_mode(gpui::QuitMode::Explicit)
             .run(move |cx| {
                 let background = cx.background_executor().clone();
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(100.), px(100.)),
+                        size(px(740.), px(500.)),
+                    ))),
+                    ..Default::default()
+                };
+                let handle = cx
+                    .open_window(options, |window, cx| {
+                        cx.new(|cx| {
+                            DesktopView::new(
+                                window,
+                                githalo::i18n::AppPreferences::default(),
+                                None,
+                                cx,
+                            )
+                        })
+                    })
+                    .unwrap();
                 cx.spawn(async move |cx| {
                     for (label, kind, floating) in [
                         ("sidebar inline menu", MenuKind::Add, false),
@@ -3893,27 +3980,6 @@ mod tests {
                         ("sidebar floating menu", MenuKind::Add, true),
                         ("group floating menu", MenuKind::Group(None), true),
                     ] {
-                        let handle = cx
-                            .update(|cx| {
-                                let options = WindowOptions {
-                                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                                        point(px(100.), px(100.)),
-                                        size(px(740.), px(500.)),
-                                    ))),
-                                    ..Default::default()
-                                };
-                                cx.open_window(options, |window, cx| {
-                                    cx.new(|cx| {
-                                        DesktopView::new(
-                                            window,
-                                            githalo::i18n::AppPreferences::default(),
-                                            None,
-                                            cx,
-                                        )
-                                    })
-                                })
-                            })
-                            .unwrap();
                         handle
                             .update(cx, |_, window, _| window.activate_window())
                             .unwrap();
@@ -3969,20 +4035,48 @@ mod tests {
                             String::from_utf16_lossy(&class[..class_len]),
                             foreground as usize,
                         );
-                        recorded.lock().unwrap().push((
-                            label,
-                            menu_was_ready,
-                            prompt_pending && is_native_dialog && owner == main_hwnd,
-                        ));
-                        // Closing our test owner also cancels its native dialog.
-                        handle
-                            .update(cx, |view, window, cx| {
-                                view.destroy_popup_menu(cx);
-                                window.remove_window();
-                            })
-                            .unwrap();
-                        background.timer(Duration::from_millis(300)).await;
+                        // Cancel only a picker owned by this test. Wait for its native
+                        // loop to finish before opening the next menu on the same window.
+                        let mut pid = 0;
+                        unsafe { GetWindowThreadProcessId(foreground, &mut pid) };
+                        let owned = main_hwnd != 0
+                            && pid == std::process::id()
+                            && prompt_pending
+                            && is_native_dialog
+                            && owner == main_hwnd;
+                        let mut cancelled = false;
+                        if owned && unsafe { PostMessageW(foreground, WM_CLOSE, 0, 0) } != 0 {
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while Instant::now() < deadline {
+                                background.timer(Duration::from_millis(25)).await;
+                                let outcome = handle
+                                    .update(cx, |view, _, _| {
+                                        (!view.path_prompt_open).then_some(
+                                            view.notice.is_none()
+                                                && view.workspace.repos.is_empty(),
+                                        )
+                                    })
+                                    .unwrap();
+                                if let Some(ok) = outcome {
+                                    cancelled = ok;
+                                    break;
+                                }
+                            }
+                        }
+                        recorded
+                            .lock()
+                            .unwrap()
+                            .push((label, menu_was_ready, owned, cancelled));
+                        if !cancelled {
+                            break;
+                        }
                     }
+                    handle
+                        .update(cx, |view, window, cx| {
+                            view.destroy_popup_menu(cx);
+                            window.remove_window();
+                        })
+                        .unwrap();
                     cx.update(|cx| cx.quit());
                 })
                 .detach();
@@ -3994,8 +4088,7 @@ mod tests {
             }
         }
         let results = results.lock().unwrap();
-        assert_eq!(results.len(), 4);
-        for (label, menu_was_ready, dialog_survived) in results.iter() {
+        for (label, menu_was_ready, dialog_survived, cancelled) in results.iter() {
             assert!(
                 menu_was_ready,
                 "{label}: menu was not ready before selecting"
@@ -4004,7 +4097,9 @@ mod tests {
                 dialog_survived,
                 "{label}: native picker lost its main-window owner"
             );
+            assert!(cancelled, "{label}: native picker did not cancel cleanly");
         }
+        assert_eq!(results.len(), 4);
     }
 
     #[test]
@@ -4077,6 +4172,59 @@ mod tests {
         let both = branch_tree_menu_width_for_names(target, Some(current));
         assert!(both > target_only);
         assert!(both <= 720.);
+    }
+
+    #[test]
+    fn branch_pair_actions_keep_short_names_inline_and_split_long_names_in_both_locales() {
+        use githalo::i18n::Locale;
+        for locale in [Locale::EnUs, Locale::ZhCn] {
+            for (current_name, name, two_lines) in [
+                ("main", "topic", false),
+                (
+                    "feature/WWWWWWWWWWWWWWWWWWWW",
+                    "fix/MMMMMMMMMMMMMMMMMMMM",
+                    true,
+                ),
+                (
+                    "feature-windows-user-interface-check-current-branch-name-issue-56",
+                    "第二个超长名称用于验证比较和合并菜单能否看清楚-issue56-目标分支",
+                    true,
+                ),
+            ] {
+                let full_name = format!("origin/{name}");
+                for (label, source, target) in [
+                    (
+                        tr_format!(in locale, BranchMenuRebaseOnto, current_name, name),
+                        current_name,
+                        name,
+                    ),
+                    (
+                        tr_format!(in locale, BranchMenuMergeInto, name, current_name),
+                        name,
+                        current_name,
+                    ),
+                    (
+                        tr_format!(in locale, BranchMenuRebaseOntoCurrentNameFullName, current_name, full_name),
+                        current_name,
+                        full_name.as_str(),
+                    ),
+                    (
+                        tr_format!(in locale, BranchMenuMergeIntoFullNameCurrentName, full_name, current_name),
+                        full_name.as_str(),
+                        current_name,
+                    ),
+                ] {
+                    let lines = branch_pair_lines(&label);
+                    assert_eq!(lines.is_some(), two_lines, "{label}");
+                    if let Some((first, second)) = lines {
+                        assert!(first.contains(source) && second.contains(target), "{label}");
+                    }
+                    let (_, height) = with_menu_layout(125, || menu_entry(lines.is_some()));
+                    let row = if two_lines { MENU_TWO_LINES } else { MENU_ROW };
+                    assert_eq!(height, px((row * 1.25).round() + 2. * (MENU_PADDING + 1.)));
+                }
+            }
+        }
     }
 
     #[test]

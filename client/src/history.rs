@@ -1,3 +1,4 @@
+pub mod compare_tree;
 pub mod context;
 use crate::tr;
 use crate::tr_format;
