@@ -3637,6 +3637,12 @@ impl DesktopView {
                 }))
             })
             .focus_visible(|s| s.bg(rgb(theme().active)))
+            .on_mouse_down(
+                MouseButton::Left,
+                window.listener_for(entity, move |view, event, _, cx| {
+                    view.prepare_tab_press(id, event, cx);
+                }),
+            )
             .on_click(window.listener_for(
                 entity,
                 move |view, event: &gpui::ClickEvent, window, cx| {

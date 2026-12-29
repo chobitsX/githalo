@@ -5,6 +5,11 @@ use std::collections::HashMap;
 
 pub(super) type CommitIndex = HashMap<String, usize>;
 
+// Keep the former eight 1 MiB pages' budget, but let small repositories
+// share it. Weigh a page on the worker, never during a tab switch.
+const MAX_PAGE_BYTES: usize = 1024 * 1024;
+const HISTORY_CACHE_BYTES: usize = 8 * MAX_PAGE_BYTES;
+
 #[derive(Clone)]
 pub struct HistoryWindow {
     pub filter: Option<String>,
@@ -23,7 +28,7 @@ impl Default for HistoryWindow {
 }
 
 impl HistoryWindow {
-    fn read(&self, root: &std::path::Path, first_parent: bool) -> Result<Page, String> {
+    pub(super) fn read(&self, root: &std::path::Path, first_parent: bool) -> Result<Page, String> {
         let mut page = Page::new(crate::history::history_window(
             root,
             self.limit,
@@ -107,7 +112,7 @@ pub(super) struct Page {
     pub selected: Option<String>,
     // One-shot selection guidance. Never cache the user's temporary switch.
     pub replacement: Option<(String, String)>,
-    cacheable: bool,
+    bytes: usize,
 }
 
 impl Page {
@@ -118,9 +123,10 @@ impl Page {
             .enumerate()
             .map(|(i, c)| (c.oid.clone(), i))
             .collect();
-        let cacheable = !commits.is_empty()
-            && commits.len() <= 1000
-            && commits
+        let bytes = if commits.is_empty() || commits.len() > 1000 {
+            0
+        } else {
+            commits
                 .iter()
                 .map(|c| {
                     size_of::<Commit>()
@@ -139,14 +145,14 @@ impl Page {
                             .sum::<usize>()
                 })
                 .sum::<usize>()
-                <= 1024 * 1024;
+        };
         Self {
             window: None,
             commits: Arc::new(commits),
             index: Arc::new(index),
             selected: None,
             replacement: None,
-            cacheable,
+            bytes,
         }
     }
 }
@@ -267,10 +273,22 @@ impl Location {
     }
 }
 
+// A primary press can start the first HEAD read before the click is delivered.
+// It cannot change the visible tab. The click must claim the exact request.
+pub(super) struct HistoryPress {
+    pub target: WorktreeTarget,
+    pub first_parent: bool,
+    pub started: Instant,
+    pub request: u64,
+    pub latest: Arc<AtomicU64>,
+    pub ready: Option<Page>,
+}
+
 #[derive(Default)]
 pub(super) struct BrowseCache {
     pub indicators: super::indicators::IndicatorCache,
-    pages: Recent<(WorktreeTarget, Option<String>, bool), Page, 8>,
+    pages: Recent<(WorktreeTarget, Option<String>, bool), Page, 128>,
+    pub press: Option<HistoryPress>,
     pub wanted: Option<String>,
     /// Side-branch commit and the mainline row chosen in its place.
     pub walk_return: Option<(String, String)>,
@@ -291,6 +309,28 @@ pub(super) struct BrowseCache {
 }
 
 impl BrowseCache {
+    pub fn has_head_page(&self, target: &WorktreeTarget, first_parent: bool) -> bool {
+        self.pages
+            .peek(&(target.clone(), Some("HEAD".into()), first_parent))
+            .is_some()
+    }
+
+    pub fn finish_press(&mut self, tag: u64, result: Result<Page, String>) {
+        if let Some(press) = &mut self.press
+            && press.request == tag
+        {
+            // Never keep an error, an unborn branch or an oversized result
+            // from a press that might turn into a drag.
+            if let Ok(page) = result
+                && (1..=MAX_PAGE_BYTES).contains(&page.bytes)
+            {
+                press.ready = Some(page);
+            } else {
+                self.press = None;
+            }
+        }
+    }
+
     pub fn page(
         &mut self,
         target: &WorktreeTarget,
@@ -310,9 +350,18 @@ impl BrowseCache {
         page: &Page,
     ) {
         let target = (target, filter, first_parent);
-        self.pages.take(&target);
-        if page.cacheable {
-            self.pages.put(target, page.clone());
+        if !(1..=MAX_PAGE_BYTES).contains(&page.bytes) {
+            self.pages.take(&target);
+            return;
+        }
+        self.pages.put(target, page.clone());
+        // Bounded by the page count, independent of the registry and log sizes.
+        let mut bytes = 0;
+        if let Some(cut) = self.pages.0.iter().position(|(_, page)| {
+            bytes += page.bytes;
+            bytes > HISTORY_CACHE_BYTES
+        }) {
+            self.pages.0.truncate(cut);
         }
     }
 
@@ -394,6 +443,33 @@ mod tests {
         assert!(cache.get(&"b").is_none());
         assert_eq!(cache.get(&"c").copied(), Some(3));
         assert_eq!(cache.get(&"a").copied(), Some(4));
+    }
+
+    #[test]
+    fn small_history_pages_share_the_budget_and_eviction_respects_recency() {
+        let mut cache = BrowseCache::default();
+        let repo = |id| WorktreeTarget {
+            id: WorktreeId::new(id).unwrap(),
+            root: id.to_string().into(),
+            path_revision: 1,
+        };
+        let head = Some("HEAD".to_owned());
+        let mut page = Page::new(Vec::new());
+        // Model sixteen half-size pages without allocating the payloads.
+        page.bytes = MAX_PAGE_BYTES / 2;
+        for id in 1..=16 {
+            cache.store_page(repo(id), head.clone(), false, &page);
+        }
+        assert!(cache.page(&repo(1), &head, false).is_some());
+        page.bytes = MAX_PAGE_BYTES;
+        cache.store_page(repo(17), head.clone(), false, &page);
+        assert!(cache.has_head_page(&repo(1), false));
+        assert!(!cache.has_head_page(&repo(2), false));
+        assert!(!cache.has_head_page(&repo(3), false));
+        assert!(cache.has_head_page(&repo(4), false));
+        page.bytes += 1;
+        cache.store_page(repo(17), head, false, &page);
+        assert!(!cache.has_head_page(&repo(17), false));
     }
 
     #[test]

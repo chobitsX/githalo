@@ -1,4 +1,4 @@
-use super::browse_cache::{DetailKey, Details, Location, Page};
+use super::browse_cache::{DetailKey, Details, HistoryPress, Location, Page};
 use super::*;
 use crate::project_files::{EditorFile, FileVersion, ProjectFileSave};
 use crate::tr;
@@ -225,6 +225,69 @@ impl Workspace {
         }
     }
 
+    /// Start only the visible log, not the rest of the tab's background reads.
+    /// A drag, a cancelled click or a different tab must not change selection.
+    pub fn prepare_tab_history(&mut self, id: WorktreeId) {
+        if let Some(old) = self.browse.press.take() {
+            old.latest.store(0, Ordering::Relaxed);
+        }
+        if self.selected == Some(id) || self.writing(id) {
+            return;
+        }
+        let Some(target) = self.repo(id).map(|r| r.target.clone()) else {
+            return;
+        };
+        let first_parent = self.first_parent;
+        if self.browse.has_head_page(&target, first_parent) {
+            return;
+        }
+        let request = self.next_id();
+        let latest = Arc::new(AtomicU64::new(request));
+        self.browse.press = Some(HistoryPress {
+            target: target.clone(),
+            first_parent,
+            started: Instant::now(),
+            request,
+            latest: latest.clone(),
+            ready: None,
+        });
+        self.runtime.detail.read_latest(latest, request, move || {
+            Event::History(
+                request,
+                HistoryWindow::default().read(&target.root, first_parent),
+            )
+        });
+    }
+
+    fn start_tab_history(&mut self) {
+        self.restore_history();
+        if let Some(press) = self.browse.press.take() {
+            if self.commits.is_empty()
+                && self.panel == Panel::Repositories
+                && self.active_target() == Some(&press.target)
+                && self.first_parent == press.first_parent
+                && self.branch_filter.as_deref() == Some("HEAD")
+                && self.browse.offset == 0
+                && self.history_limit == history::RECENT_LIMIT
+                && self.browse.locating.is_none()
+                && !self.writing(press.target.id)
+                && press.started.elapsed() < Duration::from_millis(350)
+            {
+                // Adopt the same worker and its cancellation token even if
+                // mouse-up came before the result. No second log is queued.
+                self.history_request = press.request;
+                self.latest_history_request = press.latest;
+                self.history_loading = true;
+                if let Some(page) = press.ready {
+                    self.apply_history(Ok(page));
+                }
+                return;
+            }
+            press.latest.store(0, Ordering::Relaxed);
+        }
+        self.load_history();
+    }
+
     pub fn activate_bookmark(
         &mut self,
         target: Option<&WorktreeTarget>,
@@ -399,8 +462,7 @@ impl Workspace {
         self.shelves = ShelfState::default();
         if self.selected.is_some() {
             self.probe_refresh(true);
-            self.restore_history();
-            self.load_history();
+            self.start_tab_history();
             self.load_branches();
             self.load_cherry_pick_state();
             self.load_repo_op_states();
@@ -2213,6 +2275,111 @@ impl Workspace {
 mod tests {
     use super::*;
 
+    fn commit(ch: char) -> Commit {
+        Commit {
+            oid: ch.to_string().repeat(40),
+            parents: Vec::new(),
+            subject: String::new(),
+            author: String::new(),
+            author_email: String::new(),
+            date: String::new(),
+            timestamp: None,
+            refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pressed_history_is_invisible_until_the_matching_tab_opens() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let target = |n| WorktreeTarget {
+            id: WorktreeId::new(n).unwrap(),
+            root: temp.path().join(n.to_string()),
+            path_revision: 1,
+        };
+        let (a, b, c) = (target(1), target(2), target(3));
+        ws.repos = vec![
+            RepoRow::new(a.clone()),
+            RepoRow::new(b.clone()),
+            RepoRow::new(c.clone()),
+        ];
+        ws.selected = Some(a.id);
+        ws.apply_history(Ok(Page::new(vec![commit('a')])));
+        let page_a = ws.commits.clone();
+
+        ws.prepare_tab_history(b.id);
+        let tag = ws.browse.press.as_ref().unwrap().request;
+        let page_b = Page::new(vec![commit('b')]);
+        assert!(!ws.apply_to_view(Update(Event::History(tag, Ok(page_b.clone())))));
+        assert_eq!(ws.selected, Some(a.id));
+        assert!(Arc::ptr_eq(&ws.commits, &page_a));
+        ws.activate_bookmark(
+            Some(&b),
+            Panel::Repositories,
+            HistoryWindow::default(),
+            None,
+        );
+        assert!(Arc::ptr_eq(&ws.commits, &page_b.commits));
+        assert!(!ws.history_loading);
+
+        // A warm page still needs its regular activation check, not a press read.
+        ws.prepare_tab_history(a.id);
+        assert!(ws.browse.press.is_none());
+        ws.dispatch(Action::Select(a.id));
+        assert!(Arc::ptr_eq(&ws.commits, &page_a) && ws.history_loading);
+
+        // An early release uses the same request. A later switch supersedes it.
+        ws.prepare_tab_history(c.id);
+        let tag = ws.browse.press.as_ref().unwrap().request;
+        ws.dispatch(Action::Select(c.id));
+        assert_eq!(ws.history_request, tag);
+        assert!(ws.commits.is_empty() && ws.history_loading);
+        ws.dispatch(Action::Select(b.id));
+        assert!(!ws.apply_to_view(Update(Event::History(
+            tag,
+            Ok(Page::new(vec![commit('c')]))
+        ))));
+        assert!(Arc::ptr_eq(&ws.commits, &page_b.commits));
+    }
+
+    #[test]
+    fn pressed_history_expires_and_cannot_cross_paths_or_filters() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        let mut target = WorktreeTarget {
+            id,
+            root: temp.path().join("repo"),
+            path_revision: 1,
+        };
+        ws.repos.push(RepoRow::new(target.clone()));
+        for case in ["expired", "filter", "path", "error"] {
+            ws.prepare_tab_history(id);
+            let press = ws.browse.press.as_mut().unwrap();
+            let tag = press.request;
+            let mut window = HistoryWindow::default();
+            match case {
+                "expired" => press.started -= Duration::from_secs(2),
+                "filter" => window.filter = None,
+                "path" => {
+                    target.path_revision += 1;
+                    ws.repos[0] = RepoRow::new(target.clone());
+                }
+                _ => {}
+            }
+            let result = if case == "error" {
+                Err("unavailable".to_owned())
+            } else {
+                Ok(Page::new(vec![commit('a')]))
+            };
+            assert!(!ws.apply_to_view(Update(Event::History(tag, result))));
+            ws.activate_bookmark(Some(&target), Panel::Repositories, window, None);
+            assert_ne!(ws.history_request, tag);
+            assert!(ws.commits.is_empty() && ws.history_loading && !ws.history_failed);
+            ws.activate_bookmark(None, Panel::Repositories, HistoryWindow::default(), None);
+        }
+    }
+
     #[test]
     fn history_retry_distinguishes_failure_from_empty_and_ignores_stale_results() {
         let temp = tempfile::tempdir().unwrap();
@@ -2248,16 +2415,6 @@ mod tests {
             path_revision: 1,
         }));
         ws.selected = Some(id);
-        let commit = |ch: char| Commit {
-            oid: ch.to_string().repeat(40),
-            parents: Vec::new(),
-            subject: String::new(),
-            author: String::new(),
-            author_email: String::new(),
-            date: String::new(),
-            timestamp: None,
-            refs: Vec::new(),
-        };
         let target = ws.browse_target().unwrap();
         let filter = ws.branch_filter.clone();
         ws.apply_history(Ok(Page::new(vec![commit('a'), commit('b')])));

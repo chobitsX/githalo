@@ -537,6 +537,31 @@ impl DesktopView {
             );
         }
     }
+    pub(super) fn prepare_tab_press(
+        &mut self,
+        id: WorktreeId,
+        event: &gpui::MouseDownEvent,
+        cx: &App,
+    ) {
+        let m = event.modifiers;
+        if m.platform
+            || m.control
+            || m.shift
+            || m.alt
+            || self.workspace.selected == Some(id)
+            || self.repo_tabs.location(id).is_some_and(|b| {
+                b.view.panel != Panel::Repositories
+                    || b.view.history.filter.as_deref() != Some("HEAD")
+                    || b.view.history.offset != 0
+                    || b.view.history.limit != githalo::history::RECENT_LIMIT
+            })
+            || self.file_viewer_ui.has_dirty_editors(cx)
+        {
+            return;
+        }
+        self.workspace.prepare_tab_history(id);
+    }
+
     pub(super) fn request_tab(
         &mut self,
         id: WorktreeId,
@@ -1036,6 +1061,12 @@ impl DesktopView {
                                 view.close_repo_tab(id, false, window, cx)
                             },
                         )),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, event, _, cx| {
+                            view.prepare_tab_press(id, event, cx)
+                        }),
                     )
                     .on_click(
                         cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {

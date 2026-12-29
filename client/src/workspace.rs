@@ -2065,6 +2065,7 @@ impl Workspace {
                 comparison,
             } => self.apply_time(target, config, tracking, at, comparison),
             Event::History(tag, data) if tag == self.history_request => self.apply_history(data),
+            Event::History(tag, data) => self.browse.finish_press(tag, data),
             Event::Changes(tag, data) if tag == self.changes_request => self.apply_changes(data),
             Event::Neighbors(tag, data) => self.apply_neighbors(tag, data),
             Event::CommitRefs(tag, data) if tag == self.commit_refs_request => {
