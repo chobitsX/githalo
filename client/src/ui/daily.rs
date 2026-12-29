@@ -599,6 +599,11 @@ fn collect_all_collapsible_keys(
 
 #[derive(Clone)]
 pub(super) enum WorkingChangeMenuTarget {
+    Selection {
+        snapshot: Arc<ChangesSnapshot>,
+        stage: bool,
+        paths: Rc<BTreeSet<PathBuf>>,
+    },
     File {
         side: DiffSide,
         file: FileChange,
@@ -615,8 +620,42 @@ pub(super) enum WorkingChangeMenuTarget {
     },
 }
 
+/// Selection belongs to one visible tree and one side of the Git index.
+/// The active diff remains independent, including when the last row is deselected.
+struct FileSelection {
+    side: DiffSide,
+    anchor: usize,
+    paths: Rc<BTreeSet<PathBuf>>,
+}
+
+impl FileSelection {
+    /// Add visible, non-conflicted files from the given rows on the anchor's side.
+    fn include(&mut self, rows: &[CommitTreeRow]) {
+        let paths = Rc::make_mut(&mut self.paths);
+        paths.extend(rows.iter().filter_map(|row| match row {
+            CommitTreeRow::File { entry, .. }
+                if entry.preferred_side == self.side
+                    && !matches!(entry.display_kind, ChangeKind::Conflicted(_)) =>
+            {
+                Some(entry.path.clone())
+            }
+            _ => None,
+        }));
+    }
+}
+
+/// Format the shared button and context menu label for a batch of at least two files.
+fn selection_label(stage: bool, count: usize) -> String {
+    if stage {
+        tr_format!(CommitStageSelection, count)
+    } else {
+        tr_format!(CommitUnstageSelection, count)
+    }
+}
+
 #[derive(Default)]
 struct CommitTreeCache {
+    selection: Option<FileSelection>,
     build: Option<gpui::Task<()>>,
     snapshot: Option<Weak<ChangesSnapshot>>,
     staging_view: bool,
@@ -625,6 +664,46 @@ struct CommitTreeCache {
     inclusion_version: u64,
     rows: Option<Rc<Vec<CommitTreeRow>>>,
     stats: CommitTreeStats,
+}
+
+impl CommitTreeCache {
+    /// Apply a click at a visible row. Shift extends from the last non-range click,
+    /// and the platform modifier toggles a file or adds a range to the selection.
+    fn select_file(&mut self, index: usize, shift: bool, toggle: bool) {
+        let Some(rows) = &self.rows else { return };
+        let Some(CommitTreeRow::File { entry, .. }) = rows.get(index) else {
+            return;
+        };
+        if matches!(entry.display_kind, ChangeKind::Conflicted(_)) {
+            self.selection = None;
+            return;
+        }
+        if self
+            .selection
+            .as_ref()
+            .is_some_and(|s| s.side != entry.preferred_side)
+        {
+            self.selection = None;
+        }
+        let selection = self.selection.get_or_insert_with(|| FileSelection {
+            side: entry.preferred_side,
+            anchor: index,
+            paths: Rc::default(),
+        });
+        if !toggle {
+            selection.paths = Rc::default();
+        }
+        if shift {
+            let anchor = selection.anchor;
+            selection.include(&rows[anchor.min(index)..=anchor.max(index)]);
+        } else {
+            selection.anchor = index;
+            let paths = Rc::make_mut(&mut selection.paths);
+            if !paths.remove(&entry.path) {
+                paths.insert(entry.path.clone());
+            }
+        }
+    }
 }
 
 const MAX_WORKING_UNDO_TOTAL_BYTES: usize = 16 * 1024 * 1024;
@@ -2458,6 +2537,8 @@ impl DesktopView {
         Vec::new()
     }
 
+    /// Return visible rows and counts for this snapshot, scheduling large rebuilds via `cx`.
+    /// Reset the selection when the snapshot, view or visible row order changes.
     fn cached_commit_tree(
         &self,
         snapshot: &Arc<ChangesSnapshot>,
@@ -2485,6 +2566,8 @@ impl DesktopView {
                 .inclusion_overrides
                 .get(&draft_key(&snapshot.worktree))
         };
+        // Row indices and visible ranges are valid only for this exact tree.
+        cache.selection = None;
         cache.build = None;
         cache.snapshot = Some(weak);
         cache.staging_view = staging_view;
@@ -2521,6 +2604,7 @@ impl DesktopView {
                         return;
                     }
                     let cache = view.daily_ui.tree_cache.get_mut();
+                    cache.selection = None;
                     cache.rows = Some(Rc::new(rows));
                     cache.stats = stats;
                     cache.build = None;
@@ -2541,6 +2625,7 @@ impl DesktopView {
         (cache.rows.clone().unwrap_or_default(), cache.stats)
     }
 
+    /// Render the snapshot's tree and scope select-all to the focused staging list.
     fn working_files(&self, snapshot: &Arc<ChangesSnapshot>, cx: &mut Context<Self>) -> AnyElement {
         let (rows, _) = self.cached_commit_tree(snapshot, cx);
         if rows.is_empty() && self.daily_ui.tree_cache.borrow().build.is_some() {
@@ -2553,6 +2638,17 @@ impl DesktopView {
         let snapshot = snapshot.clone();
         div()
             .id("commit-changes")
+            .when(self.uses_staging_view(), |tree| {
+                tree.key_context("CommitFiles")
+                    .track_focus(&self.commit_files_focus)
+                    .on_action(cx.listener(|view, _: &super::SelectAllChanges, _, cx| {
+                        let cache = view.daily_ui.tree_cache.get_mut();
+                        if let (Some(selection), Some(rows)) = (&mut cache.selection, &cache.rows) {
+                            selection.include(rows);
+                            cx.notify();
+                        }
+                    }))
+            })
             .role(Role::Tree)
             .aria_label(tr!(COMMIT_WORKING_CHANGES_TREE))
             .flex_1()
@@ -2880,6 +2976,8 @@ impl DesktopView {
             .into_any_element()
     }
 
+    /// Render one visible file at its tree index and indentation. Use the current
+    /// snapshot and selection for staging, keeping diff and editor actions single-file.
     fn render_commit_file_row(
         &self,
         snapshot: &Arc<ChangesSnapshot>,
@@ -2917,14 +3015,24 @@ impl DesktopView {
             .flatten();
         let side = entry.preferred_side;
         let file_path = entry.path.clone();
-        let selected =
-            self.workspace
+        let cache = self.daily_ui.tree_cache.borrow();
+        let selection = cache.selection.as_ref().filter(|_| staging_view);
+        let selected = match selection {
+            Some(s) => s.side == side && s.paths.contains(&file_path),
+            None => self
+                .workspace
                 .daily
                 .selection
                 .as_ref()
                 .is_some_and(|(cur_side, cur_path)| {
                     *cur_path == file_path && (!staging_view || *cur_side == side)
-                });
+                }),
+        };
+        let batch = selection
+            .filter(|s| selected && s.paths.len() > 1)
+            .map(|s| s.paths.clone());
+        let menu_batch = batch.clone();
+        let menu_snapshot = snapshot.clone();
         let snap_click = snapshot.clone();
         let path_click = file_path.clone();
         let state = entry.state;
@@ -3048,20 +3156,23 @@ impl DesktopView {
                     row.child(div().w(px(20.)).flex_shrink_0())
                 } else {
                     let is_stage = entry.staged.is_none();
-                    let tip = if is_stage {
-                        tr!(COMMIT_STAGE_FILE)
-                    } else {
-                        tr!(COMMIT_UNSTAGE_FILE)
+                    let tip = match &batch {
+                        Some(paths) => selection_label(is_stage, paths.len()),
+                        None if is_stage => tr!(COMMIT_STAGE_FILE).to_owned(),
+                        None => tr!(COMMIT_UNSTAGE_FILE).to_owned(),
                     };
                     let snap_btn = snapshot.clone();
                     let path_btn = file_path.clone();
                     row.child(
-                        stage_action_button(("commit-file-stage-btn", row_idx), is_stage, tip)
+                        stage_action_button(("commit-file-stage-btn", row_idx), is_stage, &tip)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 cx.stop_propagation();
                                 view.dispatch_stage_action(
                                     snap_btn.clone(),
-                                    vec![path_btn.clone()],
+                                    match &batch {
+                                        Some(paths) => paths.iter().cloned().collect(),
+                                        None => vec![path_btn.clone()],
+                                    },
                                     is_stage,
                                     cx,
                                 );
@@ -3071,7 +3182,19 @@ impl DesktopView {
             })
             .on_click(
                 cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                    if event.click_count() >= 2 && !is_deleted {
+                    let mods = event.modifiers();
+                    if staging_view {
+                        view.commit_files_focus.focus(window, cx);
+                        view.daily_ui.tree_cache.get_mut().select_file(
+                            row_idx,
+                            mods.shift,
+                            mods.secondary(),
+                        );
+                    }
+                    if event.click_count() >= 2
+                        && !is_deleted
+                        && !(staging_view && (mods.shift || mods.secondary()))
+                    {
                         view.open_project_file_tab(path_click.clone(), true, window, cx);
                         return;
                     }
@@ -3089,25 +3212,30 @@ impl DesktopView {
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
-                    view.open_menu(
-                        MenuKind::WorkingChange(WorkingChangeMenuTarget::File {
+                    let target = if let Some(paths) = &menu_batch {
+                        WorkingChangeMenuTarget::Selection {
+                            snapshot: menu_snapshot.clone(),
+                            stage: side == DiffSide::Unstaged,
+                            paths: paths.clone(),
+                        }
+                    } else {
+                        WorkingChangeMenuTarget::File {
                             side,
                             file: ctx_file.clone(),
                             is_staged: ctx_is_staged,
                             is_unstaged: ctx_is_unstaged,
                             is_untracked: ctx_is_untracked,
                             check_state: state,
-                        }),
-                        event.position,
-                        window,
-                        cx,
-                    );
+                        }
+                    };
+                    view.open_menu(MenuKind::WorkingChange(target), event.position, window, cx);
                     cx.stop_propagation();
                 }),
             )
             .into_any_element()
     }
 
+    /// Build actions for the clicked target. A batch menu expires with its snapshot.
     pub(super) fn working_change_menu_items(
         &self,
         target: &WorkingChangeMenuTarget,
@@ -3120,6 +3248,32 @@ impl DesktopView {
         let mut items = Vec::new();
 
         match target {
+            WorkingChangeMenuTarget::Selection {
+                snapshot: original,
+                stage,
+                paths,
+            } => {
+                if !Arc::ptr_eq(original, &snapshot) {
+                    return items;
+                }
+                let stage = *stage;
+                let paths = paths.clone();
+                items.push(menu_item(
+                    "wc-stage-selection",
+                    selection_label(stage, paths.len()),
+                    None,
+                    cx,
+                    move |view, _, window, cx| {
+                        view.close_overlay(window, cx);
+                        view.dispatch_stage_action(
+                            snapshot.clone(),
+                            paths.iter().cloned().collect(),
+                            stage,
+                            cx,
+                        );
+                    },
+                ));
+            }
             WorkingChangeMenuTarget::File {
                 side,
                 file,
@@ -5481,6 +5635,116 @@ mod tests {
             effective_merged_check_state(true, true, Some(PathInclusion::Exclude)),
             CheckState::Unchecked
         );
+    }
+
+    #[test]
+    fn staging_selection_follows_visible_files_and_stays_on_one_side() {
+        let (_dir, target) = init_test_repo();
+        let mut snapshot = staging::changes(&target).unwrap();
+        snapshot.staged = vec![file("a", ChangeKind::Added)];
+        snapshot.unstaged = vec![
+            file("a", ChangeKind::Modified),
+            file("b", ChangeKind::Deleted),
+            file("conflict", ChangeKind::Conflicted("UU".into())),
+            file("dir/c", ChangeKind::Untracked),
+            file("hidden/d", ChangeKind::Modified),
+        ];
+        let collapsed = HashSet::from(["d:g:unstaged:hidden".to_owned()]);
+        let (rows, _) = build_commit_tree_rows(&snapshot, true, true, &collapsed, None);
+        let rows = Rc::new(rows);
+        let index = |side, path: &str| {
+            rows.iter()
+                .position(|row| match row {
+                    CommitTreeRow::File { entry, .. } => {
+                        entry.preferred_side == side && entry.path == Path::new(path)
+                    }
+                    _ => false,
+                })
+                .unwrap()
+        };
+        let mut tree = CommitTreeCache {
+            rows: Some(rows.clone()),
+            ..Default::default()
+        };
+        let a = index(DiffSide::Unstaged, "a");
+        let b = index(DiffSide::Unstaged, "b");
+        let c = index(DiffSide::Unstaged, "dir/c");
+        let selected = |tree: &CommitTreeCache| tree.selection.as_ref().unwrap().paths.clone();
+        let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<BTreeSet<_>>();
+
+        tree.select_file(a, false, false);
+        tree.select_file(c, false, true);
+        assert_eq!(*selected(&tree), paths(&["a", "dir/c"]));
+        tree.select_file(a, false, true);
+        assert_eq!(*selected(&tree), paths(&["dir/c"]));
+        let first = a.min(b).min(c);
+        let last = a.max(b).max(c);
+        tree.select_file(last, false, false);
+        tree.select_file(first, true, false);
+        assert_eq!(*selected(&tree), paths(&["a", "b", "dir/c"]));
+        tree.select_file(a, false, false);
+        tree.selection.as_mut().unwrap().include(&rows);
+        assert_eq!(*selected(&tree), paths(&["a", "b", "dir/c"]));
+        tree.select_file(index(DiffSide::Staged, "a"), true, false);
+        assert_eq!(*selected(&tree), paths(&["a"]));
+        assert_eq!(tree.selection.as_ref().unwrap().side, DiffSide::Staged);
+        tree.select_file(b, false, true);
+        assert_eq!(*selected(&tree), paths(&["b"]));
+        tree.select_file(b, false, true);
+        assert!(selected(&tree).is_empty());
+    }
+
+    #[test]
+    fn batch_selection_round_trips_only_picked_files_in_the_index() {
+        let (_dir, target) = init_test_repo();
+        for name in ["a", "b", "c"] {
+            std::fs::write(target.root.join(name), "base").unwrap();
+        }
+        run_test_git(&target.root, &["add", "."]);
+        run_test_git(&target.root, &["commit", "-qm", "init"]);
+        std::fs::write(target.root.join("b"), "staged").unwrap();
+        run_test_git(&target.root, &["add", "b"]);
+        for name in ["a", "b", "c"] {
+            std::fs::write(target.root.join(name), "working").unwrap();
+        }
+        let pick = |snapshot: &ChangesSnapshot, side| {
+            let (rows, _) = build_commit_tree_rows(snapshot, true, false, &HashSet::new(), None);
+            let rows = Rc::new(rows);
+            let mut tree = CommitTreeCache {
+                rows: Some(rows.clone()),
+                ..Default::default()
+            };
+            for (index, row) in rows.iter().enumerate() {
+                if let CommitTreeRow::File { entry, .. } = row
+                    && entry.preferred_side == side
+                    && entry.path != Path::new("b")
+                {
+                    tree.select_file(index, false, true);
+                }
+            }
+            tree.selection
+                .unwrap()
+                .paths
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let before = staging::changes(&target).unwrap();
+        let paths = pick(&before, DiffSide::Unstaged);
+        assert_eq!(
+            staging::batch_stage_paths(&target, &before, &paths).unwrap(),
+            2
+        );
+        let staged = staging::changes(&target).unwrap();
+        assert_eq!(staged.unstaged, [file("b", ChangeKind::Modified)]);
+        let paths = pick(&staged, DiffSide::Staged);
+        assert_eq!(
+            staging::batch_unstage_paths(&target, &staged, &paths).unwrap(),
+            2
+        );
+        let after = staging::changes(&target).unwrap();
+        assert_eq!(after.staged, before.staged);
+        assert_eq!(after.unstaged, before.unstaged);
     }
 
     #[test]
