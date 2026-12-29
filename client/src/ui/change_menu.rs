@@ -1360,11 +1360,11 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         let key = format!(
-            "cmp:{}:{}:{}:{}",
+            "cmp:{}:{}:{}:{:?}",
             target.id.get(),
             from_oid,
             to_oid,
-            file.path.display()
+            file.path.as_os_str()
         );
         if let Some(existing) = self.custom_tabs.tabs.iter().find(|t| t.key == key) {
             let id = existing.id;
@@ -1645,11 +1645,11 @@ impl DesktopView {
         let primary = oids.first().map(|s| short_hash(s)).unwrap_or("commit");
         let mode_key = if use_before { "before" } else { "after" };
         let key = format!(
-            "local:{mode_key}:{}:{}:{}:{}",
+            "local:{mode_key}:{}:{}:{}:{:?}",
             target.id.get(),
             oids.join(","),
             parent_oid.as_deref().unwrap_or(""),
-            file.path.display()
+            file.path.as_os_str()
         );
         if let Some(existing) = self.custom_tabs.tabs.iter().find(|t| t.key == key) {
             let id = existing.id;

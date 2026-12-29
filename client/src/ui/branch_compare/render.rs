@@ -63,109 +63,10 @@ fn status_color(status: &str) -> u32 {
     }
 }
 
-type HeaderAction = Rc<dyn Fn(&mut DesktopView, &mut Context<DesktopView>)>;
-type GroupedAction = Rc<dyn Fn(&mut DesktopView, bool, &mut Context<DesktopView>)>;
-
-pub(in crate::ui) struct CompareFileHeaderActions {
-    pub(in crate::ui) id_prefix: &'static str,
-    pub(in crate::ui) file_count: usize,
-    pub(in crate::ui) busy: bool,
-    pub(in crate::ui) on_expand_all: HeaderAction,
-    pub(in crate::ui) on_collapse_all: HeaderAction,
-    pub(in crate::ui) on_set_grouped: GroupedAction,
-}
-
-pub(in crate::ui) fn compare_file_header(
-    tree: &CompareFileTree,
-    actions: CompareFileHeaderActions,
-    cx: &mut Context<DesktopView>,
-) -> Div {
-    let t = theme();
-    let prefix = actions.id_prefix;
-    let grouped = tree.is_grouped();
-    let has_dirs = tree.has_directories();
-    let can_expand = !actions.busy && tree.can_expand_all();
-    let can_collapse = !actions.busy && tree.can_collapse_all();
-    let on_expand = actions.on_expand_all;
-    let on_collapse = actions.on_collapse_all;
-    let on_group = actions.on_set_grouped.clone();
-    let on_flat = actions.on_set_grouped;
-
-    header()
-        .px(px(7.))
-        .gap(px(4.))
-        .child(icon(Icon::Folder, t.muted))
-        .child(elide(tr!(COMMON_CHANGED_FILES)).min_w_0())
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_color(rgb(t.subtle))
-                .child(actions.file_count.to_string()),
-        )
-        .child(div().flex_1().min_w_0())
-        .when(grouped && has_dirs, |bar| {
-            bar.child(
-                icon_button((prefix, 1usize), Icon::ExpandAll, tr!(COMMIT_EXPAND_ALL))
-                    .size(px(20.))
-                    .when(!can_expand, |b| b.opacity(0.35))
-                    .when(can_expand, |b| {
-                        b.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
-                            on_expand(v, cx);
-                        }))
-                    }),
-            )
-            .child(
-                icon_button(
-                    (prefix, 2usize),
-                    Icon::CollapseAll,
-                    tr!(COMMIT_COLLAPSE_ALL_DIRECTORIES),
-                )
-                .size(px(20.))
-                .when(!can_collapse, |b| b.opacity(0.35))
-                .when(can_collapse, |b| {
-                    b.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
-                        on_collapse(v, cx);
-                    }))
-                }),
-            )
-        })
-        .when(has_dirs, |bar| {
-            bar.child(
-                diff_toggle_group()
-                    .child(
-                        diff_toggle_option((prefix, 3usize), grouped, !actions.busy)
-                            .h(px(20.))
-                            .px(px(4.))
-                            .aria_label(tr!(SIDEBAR_VIEW_FOLDERS))
-                            .tooltip(tooltip(tr!(SIDEBAR_VIEW_FOLDERS).to_owned()))
-                            .child(icon(
-                                Icon::FolderHierarchy,
-                                if grouped { t.brand_text } else { t.subtle },
-                            ))
-                            .when(!actions.busy, |b| {
-                                b.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
-                                    on_group(v, true, cx);
-                                }))
-                            }),
-                    )
-                    .child(
-                        diff_toggle_option((prefix, 4usize), !grouped, !actions.busy)
-                            .h(px(20.))
-                            .px(px(4.))
-                            .aria_label(tr!(SIDEBAR_VIEW_FLAT))
-                            .tooltip(tooltip(tr!(SIDEBAR_VIEW_FLAT).to_owned()))
-                            .child(icon(
-                                Icon::FlatList,
-                                if !grouped { t.brand_text } else { t.subtle },
-                            ))
-                            .when(!actions.busy, |b| {
-                                b.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
-                                    on_flat(v, false, cx);
-                                }))
-                            }),
-                    ),
-            )
-        })
+fn indent(depth: usize, width: Pixels) -> f32 {
+    // At the minimum width, reserve enough room for a useful part of the file name.
+    let budget = (f32::from(width) - 145.).clamp(13., 146.);
+    (5. + if width < px(208.) { 8. } else { 14. } * depth.min(10) as f32).min(budget)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -178,16 +79,22 @@ pub(in crate::ui) fn compare_dir_row(
     file_count: usize,
     row_height: f32,
     rounded_row: bool,
+    width: Pixels,
+    contains_current: bool,
 ) -> gpui::Stateful<Div> {
     let t = theme();
-    let indent = 6. + 14. * depth.min(10) as f32;
+    let indent = indent(depth, width);
     div()
         .id(id)
         .role(Role::TreeItem)
         .aria_label(label.to_owned())
         .aria_level(depth + 1)
         .aria_expanded(expanded)
-        .tooltip(shared_tooltip(SharedString::from(path.to_owned())))
+        .tooltip(shared_tooltip(SharedString::from(if contains_current {
+            format!("{} · {}", path, tr!(COMPARE_CURRENT_INSIDE))
+        } else {
+            path.to_owned()
+        })))
         .flex()
         .items_center()
         .w_full()
@@ -197,10 +104,12 @@ pub(in crate::ui) fn compare_dir_row(
         .pl(px(indent))
         .pr(px(6.))
         .gap(px(5.))
-        .cursor_pointer()
         .when(rounded_row, |r| r.rounded(px(4.)))
-        .when(!rounded_row, |r| r.border_l_2().border_color(rgb(t.panel)))
-        .hover(move |s| s.bg(rgb(t.hover)))
+        .border_l_2()
+        .border_color(rgb(if contains_current { t.brand } else { t.panel }))
+        .when(contains_current, |r| {
+            r.aria_description(tr!(COMPARE_CURRENT_INSIDE))
+        })
         .child(icon(
             if expanded {
                 Icon::ChevronDown
@@ -215,7 +124,11 @@ pub(in crate::ui) fn compare_dir_row(
                 .text_ellipsis_middle()
                 .flex_1()
                 .text_size(px(12.))
-                .text_color(rgb(t.text)),
+                .text_color(rgb(if contains_current {
+                    t.brand_text
+                } else {
+                    t.text
+                })),
         )
         .child(
             div()
@@ -236,6 +149,7 @@ pub(in crate::ui) fn compare_tree_file_row(
     selected: bool,
     row_height: f32,
     rounded_row: bool,
+    width: Pixels,
 ) -> gpui::Stateful<Div> {
     let t = theme();
     let tip = compare_file_tooltip(file);
@@ -256,27 +170,23 @@ pub(in crate::ui) fn compare_tree_file_row(
         .overflow_hidden()
         .h(px(row_height))
         .pr(px(6.))
-        .cursor_pointer()
-        .when(rounded_row, |r| {
-            r.rounded(px(4.))
-                .when(selected, |r| r.bg(rgb(t.active)))
-                .hover(move |s| s.bg(rgb(if selected { t.active } else { t.hover })))
-        })
+        .when(rounded_row, |r| r.rounded(px(4.)))
         .when(!rounded_row, |r| {
             r.border_l_2()
                 .border_color(rgb(if selected { t.brand } else { t.panel }))
-                .when(selected, |b| b.bg(rgb(t.active)))
-                .when(!selected, |b| b.hover(move |s| s.bg(rgb(t.hover))))
-        });
+        })
+        .when(selected, |b| b.bg(rgb(t.active)));
 
     let content = if grouped {
-        let indent = 6. + 14. * depth.min(10) as f32;
+        let indent = indent(depth, width);
         let name = compare_file_label(file);
         base.aria_level(depth + 1)
             .aria_label(name.clone())
             .pl(px(indent))
             .gap(px(5.))
-            .when(has_directories, |r| r.child(optional_icon(None, t.subtle)))
+            .when(has_directories && width >= px(208.), |r| {
+                r.child(optional_icon(None, t.subtle))
+            })
             .child(file_type_icon(&file.path))
             .child(
                 elide(name)
@@ -299,20 +209,22 @@ pub(in crate::ui) fn compare_tree_file_row(
                     .min_w_0()
                     .overflow_hidden()
                     .text_size(px(12.))
-                    .when(!directory.is_empty(), |r| {
-                        r.child(
-                            elide(directory.to_owned())
-                                .text_ellipsis_middle()
-                                .text_color(rgb(t.muted)),
-                        )
-                    })
+                    .gap(px(6.))
                     .child(
                         elide(name.to_owned())
                             .flex_shrink_0()
                             .max_w_full()
                             .text_ellipsis_middle()
                             .text_color(rgb(t.text)),
-                    ),
+                    )
+                    .when(!directory.is_empty(), |r| {
+                        r.child(
+                            elide(directory.to_owned())
+                                .text_size(px(11.))
+                                .text_ellipsis_middle()
+                                .text_color(rgb(t.muted)),
+                        )
+                    }),
             )
     };
 
@@ -325,7 +237,7 @@ pub(in crate::ui) fn compare_tree_file_row(
     )
 }
 
-fn panel() -> Div {
+pub(super) fn panel() -> Div {
     let t = theme();
     div()
         .flex()
@@ -540,122 +452,6 @@ impl BranchComparison {
             .when(pending, |b| b.opacity(0.6)),
         )
     }
-
-    fn file_panel(&self, f: &Files, cx: &mut Context<DesktopView>) -> Div {
-        let list = f.list.clone();
-        let rows = f.tree.rows_arc();
-        let grouped = f.tree.is_grouped();
-        let has_dirs = f.tree.has_directories();
-        let selected = f.selected;
-        let weak = cx.weak_entity();
-        let busy = self.listing.is_some();
-        let header_bar = compare_file_header(
-            &f.tree,
-            CompareFileHeaderActions {
-                id_prefix: "branch-compare-files-header",
-                file_count: list.len(),
-                busy,
-                on_expand_all: Rc::new(|v, cx| {
-                    if let Some(c) = v.comparison_mut() {
-                        c.expand_all_file_dirs(cx);
-                    }
-                }),
-                on_collapse_all: Rc::new(|v, cx| {
-                    if let Some(c) = v.comparison_mut() {
-                        c.collapse_all_file_dirs(cx);
-                    }
-                }),
-                on_set_grouped: Rc::new(|v, grouped, cx| {
-                    if let Some(c) = v.comparison_mut() {
-                        c.set_files_grouped(grouped, cx);
-                    }
-                }),
-            },
-            cx,
-        );
-        let row_count = rows.len();
-        panel().child(header_bar).child(
-            with_vertical_scrollbar(
-                uniform_list("branch-compare-files", row_count, move |range, w, _| {
-                    let Some(entity) = weak.upgrade() else {
-                        return Vec::new();
-                    };
-                    range
-                        .filter_map(|i| match rows.get(i)? {
-                            CompareFileRow::Directory {
-                                path,
-                                label,
-                                depth,
-                                expanded,
-                                file_count,
-                            } => {
-                                let dir_path = path.clone();
-                                Some(
-                                    compare_dir_row(
-                                        ("branch-compare-dir", i),
-                                        path,
-                                        label,
-                                        *depth,
-                                        *expanded,
-                                        *file_count,
-                                        28.,
-                                        false,
-                                    )
-                                    .when(!busy, |b| {
-                                        b.on_click(w.listener_for(&entity, move |v, _, _, cx| {
-                                            if let Some(c) = v.comparison_mut() {
-                                                c.toggle_file_dir(&dir_path, cx);
-                                            }
-                                        }))
-                                    })
-                                    .into_any_element(),
-                                )
-                            }
-                            CompareFileRow::File {
-                                source_index,
-                                depth,
-                            } => {
-                                let source_index = *source_index;
-                                let file = list.get(source_index)?;
-                                Some(
-                                    compare_tree_file_row(
-                                        ("branch-compare-file", source_index),
-                                        file,
-                                        *depth,
-                                        grouped,
-                                        has_dirs,
-                                        source_index == selected,
-                                        28.,
-                                        false,
-                                    )
-                                    .when(!busy, |b| {
-                                        b.on_click(w.listener_for(&entity, move |v, _, _, cx| {
-                                            let ignore = v.diff_ignore_whitespace;
-                                            if let Some(c) = v.comparison_mut() {
-                                                c.select_file(source_index, ignore, cx);
-                                            }
-                                        }))
-                                    })
-                                    .into_any_element(),
-                                )
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .track_scroll(&f.scroll)
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .h_full(),
-                &f.scroll,
-                &f.files_scrollbar,
-                "branch-compare-files-scrollbar",
-            )
-            .id("branch-compare-files-container")
-            .role(if grouped { Role::Tree } else { Role::List })
-            .aria_label(tr!(COMMON_CHANGED_FILES)),
-        )
-    }
 }
 
 impl DesktopView {
@@ -671,7 +467,21 @@ impl DesktopView {
                     .id("compare-file-path")
                     .tooltip(tooltip(file)),
             )
-            .when(!busy && !matches!(f.range, DiffRange::Commit(_)), |h| {
+            .when(!busy && matches!(f.patch, Some(Patch::Error(_))), |h| {
+                h.child(f.navigator.retry(cx))
+            })
+            .when(!matches!(f.range, DiffRange::Commit(_)), |h| {
+                if busy || matches!(f.patch, Some(Patch::Error(_))) {
+                    return h.child(
+                        div()
+                            .size(px(22.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.4)
+                            .child(icon(Icon::Maximize, t.muted)),
+                    );
+                }
                 h.child(
                     icon_button(
                         "expand-compare",
@@ -684,7 +494,7 @@ impl DesktopView {
                 )
             });
         let patch: AnyElement = match &f.patch {
-            Some(Patch::Image(req)) if !busy => self.image_preview(req, true, cx),
+            Some(Patch::Image(req)) => self.image_preview(req, true, cx),
             Some(Patch::Lines(lines)) if !lines.is_empty() => div()
                 .flex_1()
                 .min_h_0()
@@ -700,6 +510,7 @@ impl DesktopView {
                 .into_any_element(),
             Some(Patch::Lines(_)) => empty(tr!(COMMON_NO_TEXT_DIFF_FILE)).into_any_element(),
             Some(Patch::Error(e)) => empty(e.clone()).text_color(rgb(t.error)).into_any_element(),
+            _ if c.hint_delay.is_some() => div().into_any_element(),
             _ => empty(tr!(SETTINGS_LOADING_DIFF_ACTION)).into_any_element(),
         };
         panel().child(title).child(patch)
@@ -778,7 +589,7 @@ impl DesktopView {
                             }))
                     }),
             );
-        let pending = c.listing.is_some() || c.reading.is_some();
+        let pending = c.hint_delay.is_none() && (c.listing.is_some() || c.reading.is_some());
         let hint = if let Some(f) = c.files.as_ref().filter(|_| c.listing.is_some()) {
             match &f.range {
                 DiffRange::Tree(id) => format!("{} → {}", &id[..8], tr!(SETTINGS_WORKING_TREE)),
@@ -808,12 +619,31 @@ impl DesktopView {
         let commits = c.scope.direction().map(|i| c.commits(i, cx));
         let master = div().flex().gap(px(7.)).min_w_0().min_h_0();
         let body = if let Some(f) = c.files.as_ref().filter(|f| !f.list.is_empty()) {
-            let files = c
-                .file_panel(f, cx)
-                .when(c.listing.is_some(), |b| b.opacity(0.58));
+            let file_width = if narrow {
+                if commits.is_some() {
+                    (width - px(7.)) * 0.5
+                } else {
+                    width
+                }
+            } else {
+                width * 0.235
+            };
+            let files = FilePanel {
+                nav: &f.navigator,
+                tree: &f.tree,
+                files: &f.list,
+                busy: c.listing.is_some(),
+                branch: true,
+            }
+            .render(
+                file_width,
+                tr!(SETTINGS_NO_FILE_DIFFERENCES_BETWEEN_REVISIONS),
+                cx,
+            )
+            .when(pending && c.listing.is_some(), |b| b.opacity(0.78));
             let diff = self
                 .branch_patch(c, f, cx)
-                .when(pending && f.patch.is_some(), |b| b.opacity(0.58));
+                .when(pending && f.patch.is_some(), |b| b.opacity(0.78));
             if narrow {
                 master
                     .flex_col()

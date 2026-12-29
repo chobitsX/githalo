@@ -353,7 +353,9 @@ pub struct CompareRevisionsData {
     pub from_oid: String,
     pub to_oid: String,
     pub to_working_tree: bool,
-    pub files: Vec<ChangedFile>,
+    pub files: Arc<[ChangedFile]>,
+    pub tree: Box<history::compare_tree::CompareFileTree>,
+    pub diff_failed: bool,
     pub selected_file: Option<ChangedFile>,
     pub diff: Option<Arc<str>>,
 }
@@ -417,6 +419,7 @@ pub struct RepoOpsState {
     inspect_request: u64,
     inspections: super::browse_cache::Recent<(String, PathBuf), Arc<FileInspectData>, 3>,
     inspect_read: LatestRead,
+    compare_list_read: LatestRead,
     compare_read: LatestRead,
     compare_patch: Option<PatchKey>,
     compare_request: u64,
@@ -667,6 +670,54 @@ impl Workspace {
                 .rebase_status
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, status))
+    }
+
+    fn load_comparison(&mut self, target: WorktreeTarget, from_oid: String, to: Option<String>) {
+        if self.current_target().as_ref() != Some(&target) {
+            return;
+        }
+        let request = self.next_id();
+        self.repo_ops.compare_request = request;
+        self.repo_ops.compare_read.cancel();
+        self.repo_ops.compare_patch = None;
+        self.repo_ops.compare_diff_request = self.next_id();
+        self.repo_ops.compare_diff_loading = false;
+        self.repo_ops.compare_loading = true;
+        let previous = self.repo_ops.compare.take();
+        let current = self.repo_ops.compare_list_read.start();
+        self.runtime.detail.run(move || {
+            // Dropping many owned Git paths can also be expensive.
+            drop(previous);
+            if !current() {
+                return Event::Noop;
+            }
+            let files = match &to {
+                Some(to_oid) => history::compare_revisions(&target.root, &from_oid, to_oid),
+                None => history::compare_with_working_tree(&target.root, &from_oid),
+            };
+            if !current() {
+                return Event::Noop;
+            }
+            let result = files.map(|files| {
+                Box::new(CompareRevisionsData {
+                    target,
+                    from_oid,
+                    to_working_tree: to.is_none(),
+                    to_oid: to.unwrap_or_default(),
+                    tree: Box::new(history::compare_tree::CompareFileTree::new_while(
+                        &files, true, &current,
+                    )),
+                    files: files.into(),
+                    selected_file: None,
+                    diff_failed: false,
+                    diff: None,
+                })
+            });
+            if !current() {
+                return Event::Noop;
+            }
+            event(RepoOpEvent::CompareRevisions(request, result))
+        });
     }
 
     pub(super) fn dispatch_repo_op(&mut self, action: RepoOpAction) {
@@ -1863,33 +1914,7 @@ impl Workspace {
                 from_oid,
                 to_oid,
             } => {
-                if self.current_target().as_ref() != Some(&target) {
-                    return;
-                }
-                let request = self.next_id();
-                self.repo_ops.compare_request = request;
-                // Invalidate any in-flight diff read belonging to the previous comparison context.
-                self.repo_ops.compare_read.cancel();
-                self.repo_ops.compare_patch = None;
-                self.repo_ops.compare_diff_request = self.next_id();
-                self.repo_ops.compare_diff_loading = false;
-                self.repo_ops.compare_loading = true;
-                self.repo_ops.compare = None;
-                self.runtime.detail.run(move || {
-                    let result =
-                        history::compare_revisions(&target.root, &from_oid, &to_oid).map(|files| {
-                            Box::new(CompareRevisionsData {
-                                target,
-                                from_oid,
-                                to_oid,
-                                to_working_tree: false,
-                                files,
-                                selected_file: None,
-                                diff: None,
-                            })
-                        });
-                    event(RepoOpEvent::CompareRevisions(request, result))
-                });
+                self.load_comparison(target, from_oid, Some(to_oid));
             }
             RepoOpAction::LoadCompareDiff {
                 target,
@@ -1926,6 +1951,7 @@ impl Workspace {
                     return;
                 };
                 compare.selected_file = Some(file.clone());
+                compare.diff_failed = false;
                 compare.diff = None;
                 #[cfg(feature = "desktop")]
                 if crate::image_diff::supports_change(&file) {
@@ -1959,33 +1985,7 @@ impl Workspace {
                 });
             }
             RepoOpAction::LoadCompareWorkingTree { target, from_oid } => {
-                if self.current_target().as_ref() != Some(&target) {
-                    return;
-                }
-                let request = self.next_id();
-                self.repo_ops.compare_request = request;
-                // Invalidate any in-flight diff read belonging to the previous comparison context.
-                self.repo_ops.compare_read.cancel();
-                self.repo_ops.compare_patch = None;
-                self.repo_ops.compare_diff_request = self.next_id();
-                self.repo_ops.compare_diff_loading = false;
-                self.repo_ops.compare_loading = true;
-                self.repo_ops.compare = None;
-                self.runtime.detail.run(move || {
-                    let result =
-                        history::compare_with_working_tree(&target.root, &from_oid).map(|files| {
-                            Box::new(CompareRevisionsData {
-                                target,
-                                from_oid,
-                                to_oid: String::new(),
-                                to_working_tree: true,
-                                files,
-                                selected_file: None,
-                                diff: None,
-                            })
-                        });
-                    event(RepoOpEvent::CompareRevisions(request, result))
-                });
+                self.load_comparison(target, from_oid, None);
             }
             RepoOpAction::LoadCompareWorkingTreeDiff {
                 target,
@@ -2012,6 +2012,7 @@ impl Workspace {
                 }
                 if let Some(compare) = self.repo_ops.compare.as_mut() {
                     compare.selected_file = Some(file.clone());
+                    compare.diff_failed = false;
                     compare.diff = None;
                 }
                 #[cfg(feature = "desktop")]
@@ -2498,6 +2499,7 @@ impl Workspace {
                 if let Some(compare) = &mut self.repo_ops.compare {
                     compare.selected_file = Some(file);
                     let key = self.repo_ops.compare_patch.take();
+                    compare.diff_failed = result.is_err();
                     compare.diff = Some(match result {
                         Ok(text) => {
                             let diff: Arc<str> = text.into();

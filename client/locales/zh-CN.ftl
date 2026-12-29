@@ -3944,6 +3944,9 @@ working-edit-red-read-only = 红色删除行只读
 
 ## Branch comparison
 compare-no-ancestor = 未找到共同祖先。请比较两端快照，或获取更多历史记录。
+compare-locate-file = 定位当前文件
+compare-folder-actions = 目录操作
+compare-current-inside = 包含当前文件
 compare-title = 分支比较
 compare-full = 查看完整比较
 compare-back = 返回拉取预览

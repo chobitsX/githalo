@@ -4148,6 +4148,9 @@ working-edit-red-read-only = Removed lines are read-only
 
 ## Branch comparison
 compare-no-ancestor = No common ancestor found. Compare the branch tips or fetch more history.
+compare-locate-file = Reveal Current File
+compare-folder-actions = Folder Actions
+compare-current-inside = Contains the current file
 compare-title = Branch comparison
 compare-full = View full comparison
 compare-back = Back to preview

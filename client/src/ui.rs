@@ -125,10 +125,8 @@ pub(super) struct ComparisonSidebar {
     pub(super) to_label: String,
     pub(super) to_working_tree: bool,
     pub(super) files: Arc<[ChangedFile]>,
-    tree: branch_compare::CompareFileTree,
-    pub(super) files_scroll: UniformListScrollHandle,
-    files_scrollbar: scrollbar::ListScrollbar,
-    pub(super) selected_file: Option<ChangedFile>,
+    tree: Box<githalo::history::compare_tree::CompareFileTree>,
+    navigator: branch_compare::FileNavigator,
     pub(super) tab_id: u64,
 }
 
@@ -4256,6 +4254,9 @@ impl Render for DesktopView {
             .text_size(rems(0.8125))
             .line_height(rems(1.22))
             .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
+                if view.dismiss_compare_menu(cx) {
+                    return;
+                }
                 if view.ref_hint_visible.replace(false) {
                     view.tooltip_scope.invalidate();
                     cx.notify();
