@@ -817,6 +817,7 @@ impl DesktopView {
         self.main_tabs.reveal();
         self.set_hovered_hint(None, cx);
         self.commit_diff_expanded = false;
+        self.discard_comparison(cx);
         self.fullscreen_diff = None;
         self.fullscreen_restore_full_context = None;
         self.fullscreen_pending_line = None;

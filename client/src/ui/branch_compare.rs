@@ -1,6 +1,8 @@
 //! A read-only comparison, scoped to the exact two commits the user opened.
 //! The review (and its scroll/strategy) stays parked, never authorizing reads
 //! as writes. Dismissing the comparison drops its pending task handles.
+mod fullscreen;
+pub(super) use fullscreen::ComparisonOrigin;
 mod navigator;
 mod render;
 use githalo::history::compare_tree::{CompareFileRow, CompareFileTree};
@@ -266,7 +268,9 @@ impl BranchComparison {
                 .spawn(async move { range.page(&target, offset) })
                 .await;
             let _ = view.update(cx, |v, cx| {
-                let Some(c) = v.comparison_mut() else { return };
+                let Some(c) = v.comparison_for_page() else {
+                    return;
+                };
                 let page = &mut c.pages[index];
                 page.task = None;
                 match result {
@@ -429,7 +433,7 @@ impl BranchComparison {
                             shown: first,
                             patch: patch.map(|result| Patch::text(result, cx)),
                         });
-                        c.select_file(first, ignore, cx);
+                        c.select_file(first, ignore, false, cx);
                     }
                     Err(e) => {
                         c.error = Some(e);
@@ -446,6 +450,7 @@ impl BranchComparison {
         &mut self,
         index: usize,
         ignore_whitespace: bool,
+        refresh: bool,
         cx: &mut Context<DesktopView>,
     ) {
         if self.listing.is_some() {
@@ -460,7 +465,8 @@ impl BranchComparison {
         let replacing = self.reading.take().is_some();
         cx.notify();
         self.hint_delay = None;
-        if f.shown == index
+        if !refresh
+            && f.shown == index
             && f.patch.is_some()
             && (initial || !matches!(f.patch, Some(Patch::Error(_))))
         {
@@ -507,8 +513,14 @@ impl BranchComparison {
                 }
                 c.reading = None;
                 c.hint_delay = None;
+                let mut next = Patch::text(patch, cx);
+                if f.shown == index
+                    && let (Some(Patch::Text(old)), Patch::Text(new)) = (&f.patch, &mut next)
+                {
+                    new.scroll = old.scroll.clone();
+                }
                 f.shown = index;
-                f.patch = Some(Patch::text(patch, cx));
+                f.patch = Some(next);
                 cx.notify();
             });
         }));
@@ -661,46 +673,5 @@ impl DesktopView {
         });
         state.select(scope, commit, cx);
         self.open_confirmation(Dialog::BranchCompare(state), w, cx);
-    }
-
-    fn expand_compare_file(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(c) = self.comparison_mut() else {
-            return;
-        };
-        if c.listing.is_some() || c.reading.is_some() {
-            return;
-        }
-        let Some(f) = &c.files else { return };
-        let Some(file) = f.navigator.selected.and_then(|i| f.list.get(i)).cloned() else {
-            return;
-        };
-        let (from, to, tree_flag) = match &f.range {
-            DiffRange::Between(a, b) => (a.clone(), b.clone(), false),
-            DiffRange::Tree(a) => (a.clone(), String::new(), true),
-            DiffRange::Commit(_) => return,
-        };
-        let target = c.pair.target.clone();
-        let Some(mut f) = c.files.take() else {
-            return;
-        };
-        f.navigator.prepare_fullscreen(&mut f.tree);
-        self.comparison_sidebar = Some(ComparisonSidebar {
-            target: target.clone(),
-            from_oid: from.clone(),
-            to_oid: to.clone(),
-            from_label: from[..8].to_owned(),
-            to_label: if tree_flag {
-                tr!(SETTINGS_WORKING_TREE).into()
-            } else {
-                to[..8].to_owned()
-            },
-            to_working_tree: tree_flag,
-            files: f.list,
-            tree: f.tree,
-            navigator: f.navigator,
-            tab_id: 0,
-        });
-        self.close_overlay(w, cx);
-        self.select_fullscreen_comparison_file(file, w, cx);
     }
 }

@@ -128,6 +128,7 @@ pub(super) struct ComparisonSidebar {
     tree: Box<githalo::history::compare_tree::CompareFileTree>,
     navigator: branch_compare::FileNavigator,
     pub(super) tab_id: u64,
+    origin: branch_compare::ComparisonOrigin,
 }
 
 actions!(
@@ -548,7 +549,7 @@ pub struct DesktopView {
     history_dock: history::HistoryDock,
     images: image_diff::Images,
     custom_tabs: change_menu::CustomTabsUi,
-    comparison_sidebar: Option<ComparisonSidebar>,
+    comparison_sidebar: Option<Box<ComparisonSidebar>>,
     comparison_file_column_width: Pixels,
     comparison_file_column_drag: Option<navigation::ColumnDrag>,
     branches_ui: branches::BranchesPanelUi,
@@ -2346,13 +2347,10 @@ impl DesktopView {
         if let (Some(src), Some(false)) = (source, restore) {
             self.set_fullscreen_source_full_context(src, false, cx);
         }
-        if let Some(FullscreenDiffSource::CustomTab(tab_id)) = source
-            && self
-                .comparison_sidebar
-                .as_ref()
-                .is_some_and(|sidebar| sidebar.tab_id == tab_id)
+        if let Some(FullscreenDiffSource::CustomTab(id)) = source
+            && self.resume_comparison(id, window, cx)
         {
-            self.comparison_sidebar = None;
+            return;
         }
         self.focus.focus(window, cx);
         cx.notify();
@@ -2460,9 +2458,7 @@ impl DesktopView {
 
     fn custom_diff_patch_by_id(&self, tab_id: u64) -> Option<Rc<history::ParsedPatch>> {
         self.custom_tabs
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
+            .find(tab_id)
             .and_then(|tab| match &tab.kind {
                 change_menu::CustomMainTabKind::Diff { patch, .. } => patch.clone(),
                 change_menu::CustomMainTabKind::RepoVersion { .. } => None,
@@ -2942,6 +2938,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) {
         self.commit_diff_expanded = false;
+        self.discard_comparison(cx);
         self.fullscreen_diff = None;
         self.fullscreen_restore_full_context = None;
         self.fullscreen_pending_line = None;

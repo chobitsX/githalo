@@ -452,10 +452,17 @@ impl CompareFileTree {
         self.collapsed_count = if expanded { 0 } else { self.folders.len() - 1 };
     }
     pub fn reveal(&mut self, source: usize) -> Option<usize> {
+        self.reveal_with(source, |_| {})
+    }
+
+    /// Report just the ancestors opened by this reveal so a temporary view
+    /// can restore them without copying the whole directory index.
+    pub fn reveal_with(&mut self, source: usize, mut opened: impl FnMut(usize)) -> Option<usize> {
         if self.grouped {
             let mut id = self.positions.get(source)?.0;
             while id != 0 {
                 if self.counts(id).collapsed {
+                    opened(id);
                     self.toggle_dir(id);
                 }
                 id = self.folders[id].parent;
@@ -667,6 +674,34 @@ mod tests {
             }
             check(&tree);
         }
+    }
+
+    #[test]
+    fn fullscreen_reveal_can_restore_exactly_the_folders_it_opened() {
+        let files = [
+            "src/app/main.rs",
+            "src/app/ui/row.rs",
+            "src/tools/a.rs",
+            "doc/en.md",
+        ]
+        .map(file);
+        let mut tree = CompareFileTree::new(&files, true);
+        tree.set_all_expanded(false);
+        tree.toggle_dir(dir(&tree, "doc"));
+        let before = tree.len();
+        let mut opened = Vec::new();
+        assert!(tree.reveal_with(1, |id| opened.push(id)).is_some());
+        assert_eq!(opened.len(), 3);
+        assert!(tree.row_for_file(2).is_none());
+        for id in opened.into_iter().rev() {
+            tree.toggle_dir(id);
+        }
+        assert_eq!(tree.len(), before);
+        assert_eq!(tree.hidden_in(1), Some(dir(&tree, "src")));
+        assert!(tree.row_for_file(3).is_some());
+        tree.toggle_dir(dir(&tree, "src"));
+        assert_eq!(tree.hidden_in(1), Some(dir(&tree, "src/app")));
+        check(&tree);
     }
 
     #[test]

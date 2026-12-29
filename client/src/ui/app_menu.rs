@@ -554,6 +554,8 @@ impl DesktopView {
                 view.close_popup_menu(cx);
             } else if view.overlay.is_some() {
                 view.close_overlay(window, cx);
+            } else if view.fullscreen_diff.is_some() {
+                view.exit_fullscreen_diff(window, cx);
             } else if let Some(active_id) = view.custom_tabs.active_id {
                 view.close_custom_tab(active_id, window, cx);
             } else if view.working_patch_open() {

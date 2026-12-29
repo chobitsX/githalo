@@ -562,6 +562,24 @@ pub(super) struct CompareRevisionsDialog {
     diff_cache: Rc<RefCell<CompareDiffCache>>,
 }
 
+impl CompareRevisionsDialog {
+    pub(in crate::ui) fn labels(&self) -> (String, String) {
+        let short = |s: &str| s.get(..8).unwrap_or(s).to_owned();
+        (
+            self.from_label
+                .clone()
+                .unwrap_or_else(|| short(&self.from_oid)),
+            self.to_label.clone().unwrap_or_else(|| {
+                if self.to_working_tree {
+                    tr!(SETTINGS_WORKING_TREE).to_owned()
+                } else {
+                    short(&self.to_oid)
+                }
+            }),
+        )
+    }
+}
+
 fn comparison_ref(
     id: &'static str,
     label: String,
@@ -2742,20 +2760,7 @@ impl DesktopView {
                 && c.to_working_tree == dialog.to_working_tree
         });
         let body_h = (viewport_height * 0.56).clamp(px(220.), px(480.));
-        let from_short = dialog.from_label.clone().unwrap_or_else(|| {
-            dialog
-                .from_oid
-                .get(..8)
-                .unwrap_or(&dialog.from_oid)
-                .to_owned()
-        });
-        let to_short = dialog.to_label.clone().unwrap_or_else(|| {
-            if dialog.to_working_tree {
-                tr!(SETTINGS_WORKING_TREE).to_owned()
-            } else {
-                dialog.to_oid.get(..8).unwrap_or(&dialog.to_oid).to_owned()
-            }
-        });
+        let (from_short, to_short) = dialog.labels();
         let to_wt = dialog.to_working_tree;
 
         let body: AnyElement = match data {
@@ -2907,8 +2912,6 @@ impl DesktopView {
         let fs_target = dialog.target.clone();
         let fs_from = dialog.from_oid.clone();
         let fs_to = dialog.to_oid.clone();
-        let fs_from_label = from_short.clone();
-        let fs_to_label = to_short.clone();
         let list_request = state.compare_list_request();
         let request = state.comparison_request();
         let ready = dialog.diff_cache.borrow().ready
@@ -2995,30 +2998,7 @@ impl DesktopView {
                                     {
                                         return;
                                     }
-                                    let Some(mut data) = state.compare.take() else {
-                                        return;
-                                    };
-                                    let mut navigator =
-                                        std::mem::replace(&mut d.navigator, FileNavigator::new(cx));
-                                    navigator.prepare_fullscreen(&mut data.tree);
-                                    view.comparison_sidebar = Some(super::ComparisonSidebar {
-                                        target: data.target,
-                                        from_oid: data.from_oid,
-                                        to_oid: data.to_oid,
-                                        from_label: fs_from_label.clone(),
-                                        to_label: fs_to_label.clone(),
-                                        to_working_tree: to_wt,
-                                        files: data.files,
-                                        tree: data.tree,
-                                        navigator,
-                                        tab_id: 0,
-                                    });
-                                    view.close_overlay(window, cx);
-                                    view.select_fullscreen_comparison_file(
-                                        cmp_file.clone(),
-                                        window,
-                                        cx,
-                                    );
+                                    view.expand_compare_file(window, cx);
                                 }))
                             }),
                         )
@@ -3505,52 +3485,6 @@ impl DesktopView {
             .child(list_panel)
             .child(sash)
             .into_any_element()
-    }
-
-    pub(super) fn select_fullscreen_comparison_file(
-        &mut self,
-        file: ChangedFile,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(sidebar) = self.comparison_sidebar.as_ref() else {
-            return;
-        };
-        let target = sidebar.target.clone();
-        let from_oid = sidebar.from_oid.clone();
-        let to_oid = sidebar.to_oid.clone();
-        let to_working_tree = sidebar.to_working_tree;
-        if to_working_tree {
-            self.open_local_compare_tab(target, vec![from_oid], file, false, None, cx);
-            if let Some(tab_id) = self.custom_tabs.active_id {
-                if let Some(sidebar) = &mut self.comparison_sidebar {
-                    sidebar.tab_id = tab_id;
-                }
-                self.enter_fullscreen_diff(
-                    super::FullscreenDiffSource::CustomTab(tab_id),
-                    true,
-                    None,
-                    window,
-                    cx,
-                );
-            }
-        } else {
-            self.open_compare_revisions_fullscreen_tab(
-                target,
-                from_oid,
-                to_oid,
-                sidebar.from_label.clone(),
-                sidebar.to_label.clone(),
-                file,
-                window,
-                cx,
-            );
-            if let Some(tab_id) = self.custom_tabs.active_id
-                && let Some(sidebar) = &mut self.comparison_sidebar
-            {
-                sidebar.tab_id = tab_id;
-            }
-        }
     }
 
     pub(super) fn clear_global_git_path(&mut self, cx: &mut Context<Self>) {

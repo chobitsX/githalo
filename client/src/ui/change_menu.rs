@@ -162,6 +162,10 @@ impl CustomMainTab {
 pub(super) struct CustomTabsUi {
     pub(super) tabs: Vec<CustomMainTab>,
     pub(super) active_id: Option<u64>,
+    // A comparison dialog borrows the fullscreen renderer, not a document slot.
+    // Its reads use their own monotonically allocated IDs, even for the same path.
+    comparison: Option<Box<CustomMainTab>>,
+    comparison_read: Option<gpui::Task<()>>,
     next_id: u64,
     // An ID, not a retained document. Closing/evicting a tab releases its editor.
     previous_snapshot: Option<u64>,
@@ -170,6 +174,8 @@ pub(super) struct CustomTabsUi {
 impl CustomTabsUi {
     pub(super) fn clear(&mut self) {
         self.tabs.clear();
+        self.comparison_read = None;
+        self.comparison = None;
         self.active_id = None;
         self.previous_snapshot = None;
     }
@@ -232,8 +238,55 @@ impl CustomTabsUi {
         self.tabs.iter().find(|t| t.id == id)
     }
 
+    pub(super) fn find(&self, id: u64) -> Option<&CustomMainTab> {
+        self.comparison
+            .as_deref()
+            .filter(|t| t.id == id)
+            .or_else(|| self.tabs.iter().find(|t| t.id == id))
+    }
+
     pub(super) fn find_mut(&mut self, id: u64) -> Option<&mut CustomMainTab> {
-        self.tabs.iter_mut().find(|t| t.id == id)
+        self.comparison
+            .as_deref_mut()
+            .filter(|t| t.id == id)
+            .or_else(|| self.tabs.iter_mut().find(|t| t.id == id))
+    }
+
+    pub(super) fn displayed(&self) -> Option<&CustomMainTab> {
+        self.comparison.as_deref().or_else(|| self.active())
+    }
+
+    pub(super) fn finish_comparison(&mut self) {
+        let Some(tab) = self.comparison.take() else {
+            return;
+        };
+        // A local block write must keep its completion target and undo history.
+        // Browsing, including a still loading preview, never creates a document.
+        let keep = matches!(&tab.kind,
+            CustomMainTabKind::Diff { undo_stack, applying_block, .. }
+                if *applying_block || !undo_stack.is_empty());
+        if let Some(read) = self.comparison_read.take()
+            && keep
+        {
+            read.detach();
+        }
+        if keep {
+            self.push_tab(*tab);
+        }
+    }
+
+    fn track_diff_read(&mut self, id: u64, job: gpui::Task<()>) {
+        if self.comparison.as_ref().is_some_and(|t| t.id == id) {
+            // Replacing the handle cancels publication of any previous read.
+            self.comparison_read = Some(job);
+        } else {
+            job.detach();
+        }
+    }
+
+    fn show_comparison(&mut self, tab: CustomMainTab) {
+        self.finish_comparison();
+        self.comparison = Some(Box::new(tab));
     }
 
     pub(super) fn close(&mut self, id: u64) {
@@ -254,7 +307,7 @@ impl CustomTabsUi {
         view_cx: &mut Context<DesktopView>,
     ) -> Vec<(Rc<ParsedPatch>, Option<super::history::DiffSyntaxJob>)> {
         let mut jobs = Vec::new();
-        for tab in &mut self.tabs {
+        for tab in self.tabs.iter_mut().chain(self.comparison.as_deref_mut()) {
             match &mut tab.kind {
                 CustomMainTabKind::Diff { patch, .. } => {
                     if let Some(rc) = patch.clone()
@@ -1347,57 +1400,65 @@ impl DesktopView {
         self.load_commit_diff_tab_async(id, target, oids, file, parent_oid, cx);
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn open_compare_revisions_fullscreen_tab(
+    pub(super) fn select_fullscreen_comparison_file(
         &mut self,
-        target: WorktreeTarget,
-        from_oid: String,
-        to_oid: String,
-        from_label: String,
-        to_label: String,
         file: ChangedFile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let key = format!(
-            "cmp:{}:{}:{}:{:?}",
-            target.id.get(),
-            from_oid,
-            to_oid,
-            file.path.as_os_str()
-        );
-        if let Some(existing) = self.custom_tabs.tabs.iter().find(|t| t.key == key) {
-            let id = existing.id;
-            self.deactivate_other_main_panes(cx);
-            self.custom_tabs.active_id = Some(id);
-            self.enter_fullscreen_diff(FullscreenDiffSource::CustomTab(id), true, None, window, cx);
+        let Some(side) = self.comparison_sidebar.as_mut() else {
             return;
-        }
-
-        let name = file_name(&file.path);
-        let title = format!("{name} ({from_label}→{to_label})");
-        let tooltip = format!("Diff {} · {from_label} → {to_label}", file.path.display());
-        let left_path = file
-            .previous_path
-            .as_deref()
-            .unwrap_or(&file.path)
-            .display()
-            .to_string();
-        let left_label = format!("{from_label}  {left_path}");
-        let right_label = format!("{to_label}  {}", file.path.display());
-        let badge = format!("{from_label} → {to_label}");
-
+        };
         let id = self.custom_tabs.alloc_id();
-        let tab = CustomMainTab {
+        side.tab_id = id;
+        let from = &side.from_label;
+        let to = &side.to_label;
+        let before = file.previous_path.as_deref().unwrap_or(&file.path);
+        let key = if side.to_working_tree {
+            format!(
+                "local:after:{}:{}::{:?}",
+                side.target.id.get(),
+                side.from_oid,
+                file.path.as_os_str()
+            )
+        } else {
+            format!(
+                "cmp:{}:{}:{}:{:?}",
+                side.target.id.get(),
+                side.from_oid,
+                side.to_oid,
+                file.path.as_os_str()
+            )
+        };
+        let source = if side.to_working_tree {
+            DiffTabSource::LocalCompare {
+                target: side.target.clone(),
+                oids: vec![side.from_oid.clone()],
+                file: file.clone(),
+                use_before: false,
+                parent_oid: None,
+                local_path: file.path.clone(),
+                left_oid: Some(side.from_oid.clone()),
+            }
+        } else {
+            DiffTabSource::CommitFile {
+                contiguous: true,
+                target: side.target.clone(),
+                oids: vec![side.to_oid.clone()],
+                file: file.clone(),
+                parent_oid: Some(side.from_oid.clone()),
+            }
+        };
+        self.custom_tabs.show_comparison(CustomMainTab {
             id,
             key,
-            title,
-            tooltip,
+            title: format!("{} ({from}→{to})", file_name(&file.path)),
+            tooltip: format!("{from} → {to}  {}", file.path.display()),
             kind: CustomMainTabKind::Diff {
                 path: file.path.clone(),
-                left_label,
-                right_label,
-                badge,
+                left_label: format!("{from}  {}", before.display()),
+                right_label: format!("{to}  {}", file.path.display()),
+                badge: format!("{from} → {to}"),
                 loading: true,
                 applying_block: false,
                 error: None,
@@ -1413,36 +1474,23 @@ impl DesktopView {
                 diff_block_idx: 0,
                 scroll: UniformListScrollHandle::new(),
                 undo_stack: Vec::new(),
-                source: Box::new(DiffTabSource::CommitFile {
-                    contiguous: true,
-                    target: target.clone(),
-                    oids: vec![to_oid.clone()],
-                    file: file.clone(),
-                    parent_oid: Some(from_oid.clone()),
-                }),
+                source: Box::new(source),
             },
-        };
-        self.custom_tabs.push_tab(tab);
-        self.deactivate_other_main_panes(cx);
-        self.custom_tabs.active_id = Some(id);
-        self.load_commit_diff_tab_async(id, target, vec![to_oid], file, Some(from_oid), cx);
+        });
+        self.refresh_custom_diff_tab(id, cx);
         self.enter_fullscreen_diff(FullscreenDiffSource::CustomTab(id), true, None, window, cx);
     }
 
     pub(super) fn custom_diff_tab_full_context(&self, tab_id: u64) -> bool {
-        self.custom_tabs
-            .tabs
-            .iter()
-            .find(|t| t.id == tab_id)
-            .is_some_and(|t| {
-                matches!(
-                    t.kind,
-                    CustomMainTabKind::Diff {
-                        full_context: true,
-                        ..
-                    }
-                )
-            })
+        self.custom_tabs.find(tab_id).is_some_and(|t| {
+            matches!(
+                t.kind,
+                CustomMainTabKind::Diff {
+                    full_context: true,
+                    ..
+                }
+            )
+        })
     }
 
     pub(super) fn set_custom_diff_full_context(
@@ -1470,7 +1518,7 @@ impl DesktopView {
         tab_id: u64,
         target_line: usize,
     ) {
-        if let Some(tab) = self.custom_tabs.tabs.iter().find(|t| t.id == tab_id)
+        if let Some(tab) = self.custom_tabs.find(tab_id)
             && let CustomMainTabKind::Diff {
                 loading: false,
                 patch: Some(patch),
@@ -1547,7 +1595,7 @@ impl DesktopView {
             }
         );
         let ignore_whitespace = self.diff_ignore_whitespace;
-        cx.spawn(async move |this, cx| {
+        let job = cx.spawn(async move |this, cx| {
             let root = target.root.clone();
             let options = history::DiffQueryOptions {
                 full_context,
@@ -1626,11 +1674,11 @@ impl DesktopView {
                 }
                 if matched_request {
                     view.apply_pending_fullscreen_scroll(FullscreenDiffSource::CustomTab(tab_id));
+                    cx.notify();
                 }
-                cx.notify();
             });
-        })
-        .detach();
+        });
+        self.custom_tabs.track_diff_read(tab_id, job);
     }
 
     pub(super) fn open_local_compare_tab(
@@ -1748,7 +1796,7 @@ impl DesktopView {
             return;
         };
         let ignore_whitespace = self.diff_ignore_whitespace;
-        cx.spawn(async move |this, cx| {
+        let job = cx.spawn(async move |this, cx| {
             let root = target.root.clone();
             let options = history::DiffQueryOptions {
                 full_context,
@@ -1909,11 +1957,11 @@ impl DesktopView {
                 }
                 if matched_request {
                     view.apply_pending_fullscreen_scroll(FullscreenDiffSource::CustomTab(tab_id));
+                    cx.notify();
                 }
-                cx.notify();
             });
-        })
-        .detach();
+        });
+        self.custom_tabs.track_diff_read(tab_id, job);
     }
 
     pub(super) fn refresh_custom_diff_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
@@ -1963,6 +2011,7 @@ impl DesktopView {
             .custom_tabs
             .tabs
             .iter()
+            .chain(self.custom_tabs.comparison.as_deref())
             .filter_map(|tab| matches!(tab.kind, CustomMainTabKind::Diff { .. }).then_some(tab.id))
             .collect();
         for id in ids {
@@ -1972,7 +2021,12 @@ impl DesktopView {
 
     pub(super) fn rebuild_custom_diff_patches_for_tab_size(&mut self, cx: &mut Context<Self>) {
         let tab_size = githalo::code_style::tab_size();
-        for tab in &self.custom_tabs.tabs {
+        for tab in self
+            .custom_tabs
+            .tabs
+            .iter()
+            .chain(self.custom_tabs.comparison.as_deref())
+        {
             let CustomMainTabKind::Diff {
                 path,
                 raw_diff: Some(text),
@@ -3139,7 +3193,7 @@ impl DesktopView {
         viewport_width: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
-        let Some(tab) = self.custom_tabs.tabs.iter().find(|t| t.id == tab_id) else {
+        let Some(tab) = self.custom_tabs.find(tab_id) else {
             return div()
                 .flex()
                 .flex_col()
@@ -3328,6 +3382,8 @@ impl DesktopView {
                         .h(px(23.))
                         .on_click(cx.listener(
                             move |view, _, window, cx| {
+                                // Opening an editor is explicit navigation, not Back.
+                                view.discard_comparison(cx);
                                 view.exit_fullscreen_diff(window, cx);
                                 view.custom_tabs.active_id = None;
                                 view.open_project_file_tab(edit_p.clone(), true, window, cx);
@@ -4196,6 +4252,51 @@ mod snapshot_tab_tests {
             *snapshot = None;
         }
         assert!(file.snapshot_path(&worktree(), commit).is_none());
+    }
+
+    #[test]
+    fn fullscreen_file_browsing_round_trip_never_replaces_or_evicts_documents() {
+        let mut tabs = CustomTabsUi::default();
+        let target = worktree();
+        for _ in 0..MAX_CUSTOM_TABS {
+            let id = tabs.alloc_id();
+            tabs.push_tab(tab(id, &target));
+        }
+        tabs.activate_document(3);
+        let before: Vec<_> = tabs.tabs.iter().map(|t| t.id).collect();
+        let mut last = None;
+        for _ in 0..2 {
+            for _ in 0..=MAX_CUSTOM_TABS {
+                let id = tabs.alloc_id();
+                let mut preview = tab(id, &target);
+                preview.key = tabs.active().unwrap().key.clone();
+                tabs.show_comparison(preview);
+                assert_eq!(tabs.displayed().unwrap().id, id);
+                assert_eq!(tabs.active().unwrap().id, 3);
+                if let Some(prev) = last {
+                    assert!(tabs.find_mut(prev).is_none());
+                }
+                last = Some(id);
+            }
+            tabs.finish_comparison();
+            assert!(tabs.find_mut(last.unwrap()).is_none());
+            assert_eq!(tabs.displayed().unwrap().id, 3);
+            assert!(tabs.tabs.iter().map(|t| t.id).eq(before.iter().copied()));
+        }
+        tabs.clear();
+        assert!(tabs.displayed().is_none());
+    }
+
+    #[test]
+    fn fullscreen_before_first_document_returns_to_no_document() {
+        let mut tabs = CustomTabsUi::default();
+        let id = tabs.alloc_id();
+        tabs.show_comparison(tab(id, &worktree()));
+        assert!(tabs.active().is_none());
+        assert_eq!(tabs.displayed().unwrap().id, id);
+        tabs.finish_comparison();
+        assert!(tabs.displayed().is_none());
+        assert!(tabs.tabs.is_empty());
     }
 
     #[test]

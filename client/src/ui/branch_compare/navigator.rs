@@ -13,8 +13,9 @@ pub(in crate::ui) struct FileNavigator {
     cursor: Option<usize>,
     scroll: UniformListScrollHandle,
     scrollbar: ListScrollbar,
-    focus: FocusHandle,
+    pub(super) focus: FocusHandle,
     menu: bool,
+    pub(super) tree_changed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -51,16 +52,46 @@ impl FileNavigator {
             scrollbar: ListScrollbar::default(),
             focus: cx.focus_handle(),
             menu: false,
+            tree_changed: false,
         }
     }
 
-    pub(in crate::ui) fn prepare_fullscreen(&mut self, tree: &mut CompareFileTree) {
-        self.scroll = UniformListScrollHandle::new();
-        self.scrollbar = ListScrollbar::default();
+    pub(super) fn for_fullscreen(
+        index: usize,
+        tree: &mut CompareFileTree,
+        opened: &mut Vec<usize>,
+        cx: &mut Context<DesktopView>,
+    ) -> Self {
+        let mut nav = Self::new(cx);
+        nav.selected = Some(index);
+        if let Some(row) = tree.reveal_with(index, |id| opened.push(id)) {
+            nav.scroll.scroll_to_item(row, ScrollStrategy::Center);
+        }
+        nav
+    }
+
+    pub(super) fn resume(
+        &mut self,
+        tree: &mut CompareFileTree,
+        index: usize,
+        changed: bool,
+        opened: &[usize],
+    ) {
         self.menu = false;
+        if !changed && self.selected == Some(index) {
+            for &id in opened.iter().rev() {
+                tree.toggle_dir(id);
+            }
+            return;
+        }
         self.cursor = None;
-        if let Some(row) = self.selected.and_then(|index| tree.reveal(index)) {
-            self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+        let target = if self.selected == Some(index) {
+            self.selected_row(tree)
+        } else {
+            tree.reveal(index)
+        };
+        if let Some(row) = target {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
     }
 
@@ -129,6 +160,10 @@ impl FileNavigator {
         } else {
             action
         };
+        self.tree_changed |= matches!(
+            action,
+            Action::Toggle(_) | Action::All(_) | Action::Group(_)
+        );
         match action {
             Action::Pick(index) => {
                 self.cursor = None;
@@ -225,6 +260,51 @@ impl DesktopView {
         }
     }
 
+    pub(super) fn select_revision_file(
+        &mut self,
+        index: usize,
+        force: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(Overlay::Dialog(Dialog::CompareRevisions(d))) = &mut self.overlay else {
+            return;
+        };
+        let state = &self.workspace.repo_ops;
+        let Some(data) = state.compare.as_ref() else {
+            return;
+        };
+        let Some(file) = data.files.get(index).cloned() else {
+            return;
+        };
+        let same = d.navigator.selected.replace(index) == Some(index);
+        // Working-tree reads can change without any change to HEAD.
+        if !force
+            && !needs_read(
+                same,
+                data.diff_failed,
+                data.to_working_tree,
+                state.compare_diff_loading,
+            )
+        {
+            return;
+        }
+        let action = if data.to_working_tree {
+            RepoOpAction::LoadCompareWorkingTreeDiff {
+                target: data.target.clone(),
+                from_oid: data.from_oid.clone(),
+                file,
+            }
+        } else {
+            RepoOpAction::LoadCompareDiff {
+                target: data.target.clone(),
+                from_oid: data.from_oid.clone(),
+                to_oid: data.to_oid.clone(),
+                file,
+            }
+        };
+        self.dispatch_repo_op(action, cx);
+    }
+
     fn file_action(
         &mut self,
         owner: &FocusHandle,
@@ -252,7 +332,7 @@ impl DesktopView {
                     c.files_grouped = grouped;
                 }
                 if let Some(index) = f.navigator.apply(&mut f.tree, action) {
-                    c.select_file(index, ignore, cx);
+                    c.select_file(index, ignore, false, cx);
                 }
             }
             Some(Overlay::Dialog(Dialog::CompareRevisions(d))) => {
@@ -266,34 +346,8 @@ impl DesktopView {
                 {
                     return;
                 }
-                if let Some(index) = d.navigator.apply(&mut data.tree, action)
-                    && let Some(file) = data.files.get(index).cloned()
-                {
-                    let same = d.navigator.selected == Some(index);
-                    d.navigator.selected = Some(index);
-                    // Working-tree reads can change without any change to HEAD.
-                    if needs_read(
-                        same,
-                        data.diff_failed,
-                        data.to_working_tree,
-                        self.workspace.repo_ops.compare_diff_loading,
-                    ) {
-                        let action = if data.to_working_tree {
-                            RepoOpAction::LoadCompareWorkingTreeDiff {
-                                target: data.target.clone(),
-                                from_oid: data.from_oid.clone(),
-                                file,
-                            }
-                        } else {
-                            RepoOpAction::LoadCompareDiff {
-                                target: data.target.clone(),
-                                from_oid: data.from_oid.clone(),
-                                to_oid: data.to_oid.clone(),
-                                file,
-                            }
-                        };
-                        self.dispatch_repo_op(action, cx);
-                    }
+                if let Some(index) = d.navigator.apply(&mut data.tree, action) {
+                    self.select_revision_file(index, false, cx);
                 }
             }
             None => {
