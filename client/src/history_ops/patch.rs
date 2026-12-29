@@ -1,6 +1,8 @@
 //! Exchange standard Git mailboxes, without interpreting any message as a command.
 //! All Git, file and parsing work here belongs on a worker thread.
+mod mail;
 mod parse;
+mod unified;
 use super::{ChangesHead, Checkout, WorktreeIdentity, WorktreeTarget, git, is_oid, tr, tr_format};
 use crate::wsl::GitCommandExt as _;
 use std::{
@@ -72,10 +74,15 @@ pub fn export(
         return Err(invalid());
     }
     let repo = Checkout::read(target)?;
+    let metadata = mail::originals(&repo, newest, cancel)?;
+    let commits = mail::commits(newest, &metadata)?;
+    let keep = commits.iter().any(mail::Original::needs_keep);
     let mut cmd = repo.command();
     cmd.args([
         "-c",
         "format.useAutoBase=false",
+        "-c",
+        "i18n.logOutputEncoding=UTF-8",
         "format-patch",
         "--stdout",
         "--root",
@@ -100,15 +107,22 @@ pub fn export(
         "--full-index",
         "--src-prefix=a/",
         "--dst-prefix=b/",
-        "--subject-prefix=PATCH",
-        if newest.len() > 1 {
-            "--numbered"
-        } else {
-            "--no-numbered"
-        },
-    ])
-    .args(newest)
-    .arg("--");
+    ]);
+    if keep {
+        // git am accepts a single subject policy for the whole series.
+        cmd.args(["--no-numbered", "--keep-subject", "--add-header"])
+            .arg(mail::KEEP);
+    } else {
+        cmd.args([
+            "--subject-prefix=PATCH",
+            if newest.len() > 1 {
+                "--numbered"
+            } else {
+                "--no-numbered"
+            },
+        ]);
+    }
+    cmd.args(newest).arg("--");
     let start = Instant::now();
     let bytes = git::read_process::read_bounded(cmd, None, MAX_BYTES, &|| {
         !cancel.load(Ordering::Acquire) && start.elapsed() < TIMEOUT
@@ -119,22 +133,31 @@ pub fn export(
     }
     let mut expected = newest.iter().rev();
     let mut has_diff = false;
-    let mut messages = 0;
-    for line in bytes.split(|c| *c == b'\n') {
-        if let Some(id) = parse::envelope(line) {
-            if (messages > 0 && !has_diff) || expected.next().map(|s| s.as_bytes()) != Some(id) {
+    let mut starts = Vec::with_capacity(newest.len() + 1);
+    let mut pos = 0;
+    for line in bytes.split_inclusive(|c| *c == b'\n') {
+        if let Some(id) = parse::envelope(line.strip_suffix(b"\n").unwrap_or(line)) {
+            if (pos > 0 && !has_diff) || expected.next().map(|s| s.as_bytes()) != Some(id) {
                 return Err(tr!(PATCH_SKIPPED).to_owned());
             }
-            messages += 1;
+            starts.push(pos);
             has_diff = false;
         } else if line.starts_with(b"diff --git ") {
             has_diff = true
         }
+        pos += line.len();
     }
-    if expected.next().is_some() || !has_diff {
+    if expected.next().is_some() || !has_diff || starts.first() != Some(&0) {
         return Err(tr!(PATCH_SKIPPED).to_owned());
     }
-    Ok(bytes)
+    starts.push(bytes.len());
+    mail::protect_export(&repo, &commits, &starts, bytes, keep, cancel)
+}
+
+/// Only inspect the first message's bounded headers. Export always uses
+/// the same subject mode for all commits in the file.
+pub fn requires_keep(bytes: &[u8]) -> bool {
+    mail::keep_subject(bytes).unwrap_or(false)
 }
 
 pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<(), String> {
@@ -169,7 +192,19 @@ pub struct Message {
     pub author: String,
     pub date: String,
     pub body: String,
+    /// Some when both a forwarded mail and quoted commit text are plausible.
+    pub literal_text: Option<bool>,
     pub files: Vec<FileChange>,
+}
+#[derive(Debug)]
+struct Mailbox {
+    bytes: Vec<u8>,
+    keep: bool,
+}
+struct Parsed {
+    diffs: Vec<u8>,
+    messages: Vec<Message>,
+    mailbox: Option<Mailbox>,
 }
 #[derive(Debug)]
 pub struct Review {
@@ -177,9 +212,9 @@ pub struct Review {
     identity: WorktreeIdentity,
     head: ChangesHead,
     paths: Vec<PathBuf>,
-    source: Vec<u8>,
+    fingerprints: Vec<[u8; 32]>,
     diffs: Vec<u8>,
-    mail: bool,
+    mailbox: Option<Mailbox>,
     messages: Vec<Message>,
     count: usize,
 }
@@ -192,7 +227,7 @@ impl Review {
         &self.messages
     }
     pub fn is_mail(&self) -> bool {
-        self.mail
+        self.mailbox.is_some()
     }
     pub fn file_count(&self) -> usize {
         self.count
@@ -228,19 +263,56 @@ impl Review {
         if paths.windows(2).any(|p| p[0] == p[1]) {
             return Err(invalid());
         }
+        Self::load(target, paths, None, &[false; MAX_COMMITS], cancel)
+    }
+
+    /// Re-read on a worker. A choice belongs to one message in these exact
+    /// files, never to a different series dropped at the same paths.
+    pub fn reload(&self, toggle: Option<usize>, cancel: &AtomicBool) -> Result<Self, String> {
+        let mut choices = [false; MAX_COMMITS];
+        for (ix, m) in self.messages.iter().enumerate() {
+            choices[ix] = m.literal_text == Some(true);
+        }
+        if let Some(ix) = toggle {
+            if self.messages.get(ix).and_then(|m| m.literal_text).is_none() {
+                return Err(invalid());
+            }
+            choices[ix] = !choices[ix];
+        }
+        Self::load(
+            self.target.clone(),
+            self.paths.clone(),
+            Some(self),
+            &choices,
+            cancel,
+        )
+    }
+
+    fn load(
+        target: WorktreeTarget,
+        paths: Vec<PathBuf>,
+        previous: Option<&Self>,
+        choices: &[bool; MAX_COMMITS],
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
         let repo = Checkout::read(&target)?;
         let head = repo.head()?;
-        let (source, mail) = parse::source(&paths, cancel)?;
-        let (diffs, messages) = parse::parse(&repo, &source, mail, cancel)?;
+        let source = parse::source(&paths, previous, cancel)?;
+        let fingerprints = source.fingerprints.clone();
+        let Parsed {
+            diffs,
+            messages,
+            mailbox,
+        } = parse::parse(&repo, source, choices, cancel)?;
         let count = messages.iter().map(|m| m.files.len()).sum();
         Ok(Self {
             target,
             identity: repo.identity,
             head,
             paths,
-            source,
+            fingerprints,
             diffs,
-            mail,
+            mailbox,
             messages,
             count,
         })
@@ -254,7 +326,7 @@ impl Review {
             return Err(crate::i18n::WORKTREE_CHANGED.get().into());
         }
         repo.ensure_idle()?;
-        if self.mail {
+        if self.is_mail() {
             let mut status = repo.command();
             status.args([
                 "status",
@@ -275,7 +347,7 @@ impl Review {
         }
         let mut cmd = repo.command();
         cmd.args(["apply", "--check", "--whitespace=nowarn"]);
-        if self.mail {
+        if self.is_mail() {
             cmd.arg("--index");
         }
         run_input(cmd, &self.diffs, Some(cancel))?;
@@ -285,9 +357,7 @@ impl Review {
     /// Called only by the serialized workspace writer after explicit review.
     pub(crate) fn apply(&self) -> Result<String, String> {
         let cancel = AtomicBool::new(false);
-        if parse::source(&self.paths, &cancel)?.0 != self.source {
-            return Err(tr!(PATCH_CHANGED).into());
-        }
+        parse::verify_sources(&self.paths, &self.fingerprints)?;
         self.check(&cancel)?;
         let repo = Checkout::read(&self.target)?;
         if repo.identity != self.identity {
@@ -296,18 +366,23 @@ impl Review {
         repo.ensure_idle()?;
         repo.verify_head(&self.head)?;
         let mut cmd = repo.write_command();
-        if self.mail {
+        if let Some(mailbox) = &self.mailbox {
             cmd.args([
                 "am",
                 "--quiet",
                 "--patch-format=mbox",
                 "--no-3way",
-                "--keep-non-patch",
+                if mailbox.keep {
+                    "--keep"
+                } else {
+                    "--keep-non-patch"
+                },
                 "--no-scissors",
-                "--no-keep-cr",
+                "--no-message-id",
+                "--keep-cr",
                 "--whitespace=nowarn",
             ]);
-            if let Err(detail) = run_input(cmd, &self.source, None) {
+            if let Err(detail) = run_input(cmd, &mailbox.bytes, None) {
                 if self.identity.git_dir.join("rebase-apply/applying").exists() {
                     return Err(tr_format!(PatchInterrupted, detail));
                 }

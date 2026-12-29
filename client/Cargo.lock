@@ -1945,6 +1945,7 @@ name = "githalo"
 version = "0.10.22"
 dependencies = [
  "async-channel",
+ "base64 0.22.1",
  "bincode",
  "calamine",
  "chrono",

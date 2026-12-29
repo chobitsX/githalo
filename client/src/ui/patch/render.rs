@@ -34,7 +34,7 @@ fn strip() -> Div {
         .border_b_1()
         .border_color(rgb(theme().border))
 }
-fn details(data: &Review, at: Selection, cx: &mut Context<DesktopView>) -> Div {
+fn details(data: &Review, at: Selection, can_toggle: bool, cx: &mut Context<DesktopView>) -> Div {
     let t = theme();
     let m = &data.messages()[at.message];
     let title = if data.is_mail() {
@@ -88,7 +88,10 @@ fn details(data: &Review, at: Selection, cx: &mut Context<DesktopView>) -> Div {
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .child(elide(title).font_weight(FontWeight::MEDIUM))
+                .child(
+                    elide(title.lines().next().unwrap_or("").to_owned())
+                        .font_weight(FontWeight::MEDIUM),
+                )
                 .child(
                     elide(if data.is_mail() {
                         format!("{}  ·  {}", m.author, m.date)
@@ -99,6 +102,20 @@ fn details(data: &Review, at: Selection, cx: &mut Context<DesktopView>) -> Div {
                     .text_color(rgb(t.muted)),
                 ),
         )
+        .when_some(m.literal_text, |row, literal| {
+            let action = if literal {
+                tr!(PATCH_READ_AS_MAIL)
+            } else {
+                tr!(PATCH_READ_AS_TEXT)
+            };
+            row.child(
+                command_button("patch-read-as", action, false, can_toggle)
+                    .tooltip(tooltip(tr!(PATCH_AMBIGUOUS_TEXT).to_owned()))
+                    .when(can_toggle, |b| {
+                        b.on_click(cx.listener(move |v, _, w, cx| v.toggle_patch_text(at, w, cx)))
+                    }),
+            )
+        })
         .child(
             elide(tr_format!(CommonFiles, count = m.files.len()))
                 .flex_shrink_0()
@@ -394,7 +411,8 @@ impl DesktopView {
                 Some((_, Preview::Large)) => empty(tr!(PATCH_LARGE)).into_any_element(),
                 None => empty(tr!(SETTINGS_LOADING_DIFF_ACTION)).into_any_element(),
             };
-            body = body.child(details(data, at, cx)).child(
+            let can_toggle = !f.refreshing && f.submitted.is_none() && f.pending.is_none();
+            body = body.child(details(data, at, can_toggle, cx)).child(
                 line()
                     .items_stretch()
                     .gap(px(10.))

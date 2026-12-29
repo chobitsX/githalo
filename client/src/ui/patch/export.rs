@@ -13,6 +13,7 @@ pub(in crate::ui) struct Export {
     entries: Arc<[Entry]>,
     work: Owner,
     bytes: Option<Arc<[u8]>>,
+    keep_subject: bool,
     error: Option<String>,
     saving: bool,
     replace: Option<PathBuf>,
@@ -64,6 +65,7 @@ pub(in crate::ui) fn export_item<'a>(
                 entries: entries.clone(),
                 work: Owner::default(),
                 bytes: None,
+                keep_subject: false,
                 error: issue.clone(),
                 saving: false,
                 replace: None,
@@ -82,16 +84,21 @@ pub(in crate::ui) fn export_item<'a>(
                 let cancel = token.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(
-                        async move { patch::export(&target, &ids, &cancel).map(Arc::<[u8]>::from) },
-                    )
+                    .spawn(async move {
+                        let bytes = patch::export(&target, &ids, &cancel)?;
+                        let keep = patch::requires_keep(&bytes);
+                        Ok::<_, String>((Arc::<[u8]>::from(bytes), keep))
+                    })
                     .await;
                 let _ = weak.update(cx, |v, cx| {
                     if let Some(Overlay::Dialog(Dialog::ExportPatch(f))) = &mut v.overlay
                         && f.work.owns(&token)
                     {
                         match result {
-                            Ok(bytes) => f.bytes = Some(bytes),
+                            Ok((bytes, keep)) => {
+                                f.keep_subject = keep;
+                                f.bytes = Some(bytes);
+                            }
                             Err(e) => f.error = Some(e),
                         }
                         cx.notify();
@@ -311,7 +318,11 @@ impl DesktopView {
                     .text_size(px(12.))
                     .line_height(px(18.))
                     .text_color(rgb(t.muted))
-                    .child(tr!(PATCH_EXPORT_HINT)),
+                    .child(if f.keep_subject {
+                        tr!(PATCH_EXPORT_KEEP_HINT)
+                    } else {
+                        tr!(PATCH_EXPORT_HINT)
+                    }),
             )
             .child(
                 render::line()

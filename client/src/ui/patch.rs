@@ -279,6 +279,31 @@ impl DesktopView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.read_patch(target, paths, None, w, cx);
+    }
+
+    fn toggle_patch_text(&mut self, at: Selection, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(Overlay::Dialog(Dialog::ImportPatch(f))) = &self.overlay else {
+            return;
+        };
+        if f.submitted.is_some()
+            || f.refreshing
+            || f.pending.is_some()
+            || f.rows.get(f.selected) != Some(&at)
+        {
+            return;
+        }
+        self.read_patch(f.target.clone(), f.paths.clone(), Some(at.message), w, cx);
+    }
+
+    fn read_patch(
+        &mut self,
+        target: WorktreeTarget,
+        paths: Arc<[PathBuf]>,
+        toggle: Option<usize>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let dirty = self.file_viewer_ui.has_dirty_editors(cx);
         let mut previous = None;
         let mut form = Import::new(target.clone(), paths.clone());
@@ -298,6 +323,7 @@ impl DesktopView {
             form.scroll = old.scroll.clone();
             form.refreshing = true;
         }
+        let snapshot = form.review.clone();
         let work = form.work.0.clone();
         self.open_confirmation(Dialog::ImportPatch(Box::new(form)), w, cx);
         cx.spawn(async move |weak, cx| {
@@ -305,7 +331,10 @@ impl DesktopView {
             let parsed = cx
                 .background_executor()
                 .spawn(async move {
-                    let review = Arc::new(Review::open(target, paths.to_vec(), &cancel)?);
+                    let review = Arc::new(match snapshot {
+                        Some(snapshot) => snapshot.reload(toggle, &cancel)?,
+                        None => Review::open(target, paths.to_vec(), &cancel)?,
+                    });
                     let rows = review
                         .messages()
                         .iter()
