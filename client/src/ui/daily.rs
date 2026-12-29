@@ -667,27 +667,10 @@ pub(super) struct DailyUi {
     pub(super) draft_height: Pixels,
     pub(super) compact_composer_open: bool,
     pub(super) draft_drag: Option<(Pixels, Pixels)>,
-    pub(super) review_patch: Option<(u64, Rc<ParsedPatch>)>,
+    pub(super) review_patch: Option<(u64, super::history::ReadOnlyDiff)>,
 }
 
 impl DailyUi {
-    pub(super) fn rehighlight_patches(
-        &self,
-    ) -> (
-        Option<super::history::DiffSyntaxJob>,
-        Option<(Rc<ParsedPatch>, super::history::DiffSyntaxJob)>,
-    ) {
-        let working_job = self
-            .patch
-            .as_ref()
-            .and_then(|p| p.patch.prepare_rehighlight());
-        let review_job = self.review_patch.as_ref().and_then(|(_, p)| {
-            let job = p.prepare_rehighlight()?;
-            Some((p.clone(), job))
-        });
-        (working_job, review_job)
-    }
-
     pub(super) fn working_patch_ref(&self) -> Option<&ParsedPatch> {
         self.patch.as_ref().map(|p| p.patch.as_ref())
     }
@@ -1116,7 +1099,7 @@ impl DesktopView {
             self.daily_ui.review_loader.cancel();
         }
         let review_stale = match (self.daily_ui.review_patch.as_ref(), review) {
-            (Some((id, patch)), Some(rev)) => *id != rev.id || patch.tab_size != current_tab,
+            (Some((id, patch)), Some(rev)) => *id != rev.id || patch.patch.tab_size != current_tab,
             (None, Some(rev)) => matches!(rev.kind, ReviewKind::Commit { .. }),
             (Some(_), None) => true,
             (None, None) => false,
@@ -1132,10 +1115,7 @@ impl DesktopView {
                         DesktopView::sync_daily_view,
                         cx,
                     )?;
-                    let (patch, job) = data.finish();
-                    let patch = Rc::new(patch);
-                    self.schedule_patch_highlight(&patch, job, cx);
-                    Some((review.id, patch))
+                    Some((review.id, super::history::ReadOnlyDiff::new(data, cx)))
                 }
                 ReviewKind::Remote(_) => None,
             });
@@ -4881,6 +4861,11 @@ impl DesktopView {
     }
 
     fn working_patch_rows(&self, patch: &WorkingPatch, cx: &mut Context<Self>) -> AnyElement {
+        patch.patch.sync_layout(
+            &self.daily_ui.patch_scroll,
+            self.diff_side_by_side,
+            patch.diff.full_context,
+        );
         let block_actions = self.working_diff_block_actions(patch, cx);
         if self.diff_side_by_side {
             let full_context = patch.diff.full_context;

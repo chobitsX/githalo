@@ -3145,14 +3145,21 @@ impl DesktopView {
                 picker: None,
                 remote,
             } => {
+                let width = (viewport_width - px(48.)).min(px(
+                    if matches!(kind, ReviewDialog::Commit { .. }) {
+                        960.
+                    } else {
+                        640.
+                    },
+                ));
                 container = container
                     .aria_label(tr!(DIALOG_CONFIRM_GIT_OPERATION))
-                    .w((viewport_width - px(48.)).min(px(640.)))
+                    .w(width)
                     .child(self.git_review_dialog(
                         kind,
                         target,
                         remote.as_deref(),
-                        viewport_height,
+                        gpui::size(width - px(34.), viewport_height),
                         cx,
                     ));
             }
@@ -3303,10 +3310,15 @@ impl DesktopView {
                     .child(self.delete_project_entry_dialog(dialog, cx));
             }
             Dialog::GutterHunkPreview(dialog) => {
+                let width = (viewport_width - px(48.)).min(px(960.));
                 container = container
                     .aria_label(tr!(COMMON_LINE_CHANGE_DIFF))
-                    .w((viewport_width - px(48.)).min(px(640.)))
-                    .child(self.gutter_hunk_preview_dialog(dialog, cx));
+                    .w(width)
+                    .child(self.gutter_hunk_preview_dialog(
+                        dialog,
+                        gpui::size(width - px(36.), viewport_height),
+                        cx,
+                    ));
             }
             Dialog::ResolveConflict(dialog) => {
                 container = container
@@ -3438,10 +3450,16 @@ impl DesktopView {
                     ));
             }
             Dialog::CompareRevisions(dialog) => {
+                let width = Self::revision_width(viewport_width);
                 container = container
                     .aria_label(tr!(DIALOG_COMPARE_REVISIONS))
-                    .w((viewport_width - px(48.)).min(px(1080.)))
-                    .child(self.compare_revisions_dialog(dialog, viewport_height, cx));
+                    .w(width)
+                    .child(self.compare_revisions_dialog(
+                        dialog,
+                        width - px(34.),
+                        viewport_height,
+                        cx,
+                    ));
             }
             Dialog::Tags(dialog) => {
                 container = container

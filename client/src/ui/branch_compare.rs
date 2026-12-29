@@ -5,12 +5,12 @@ mod navigator;
 mod render;
 use githalo::history::compare_tree::{CompareFileRow, CompareFileTree};
 pub(super) use navigator::{FileNavigator, FilePanel};
-pub(super) use render::with_vertical_scrollbar;
+
 #[cfg(test)]
 pub(super) use render::{compare_dir_row, compare_tree_file_row};
 
-use super::admin::{CompareLines, compare_lines};
 use super::components::*;
+use super::history::{PatchData, ReadOnlyDiff};
 use super::overlay::{Dialog, Overlay};
 use super::scrollbar::ListScrollbar;
 use super::{ComparisonSidebar, DesktopView};
@@ -24,7 +24,7 @@ use githalo::workspace::Incoming;
 use githalo::worktree::WorktreeTarget;
 use gpui::{Context, Div, Task, UniformListScrollHandle, Window, div, prelude::*, px, rgb};
 use std::path::Path;
-use std::rc::Rc;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -208,14 +208,14 @@ impl DiffRange {
 }
 
 enum Patch {
-    Lines(Rc<CompareLines>),
+    Text(ReadOnlyDiff),
     Image(Request),
     Error(String),
 }
 impl Patch {
-    fn text(result: Result<CompareLines, String>) -> Self {
+    fn text(result: Result<PatchData, String>, cx: &mut Context<DesktopView>) -> Self {
         match result {
-            Ok(lines) => Self::Lines(Rc::new(lines)),
+            Ok(data) => Self::Text(ReadOnlyDiff::new(data, cx)),
             Err(e) => Self::Error(e),
         }
     }
@@ -228,8 +228,6 @@ struct Files {
     navigator: FileNavigator,
     shown: usize,
     patch: Option<Patch>,
-    diff_scroll: UniformListScrollHandle,
-    diff_scrollbar: ListScrollbar,
 }
 
 pub(super) struct BranchComparison {
@@ -384,8 +382,9 @@ impl BranchComparison {
                         .get(first)
                         .filter(|f| warm && current() && !githalo::image_diff::supports_change(f))
                         .map(|file| {
-                            diff.patch(&pair.target.root, file, options)
-                                .map(|d| compare_lines(&d))
+                            diff.patch(&pair.target.root, file, options).map(|d| {
+                                PatchData::parse_preview(&d, file, githalo::code_style::tab_size())
+                            })
                         });
                     Ok::<_, String>((
                         ancestor,
@@ -428,9 +427,7 @@ impl BranchComparison {
                             tree,
                             navigator: FileNavigator::new(cx),
                             shown: first,
-                            patch: patch.map(Patch::text),
-                            diff_scroll: UniformListScrollHandle::new(),
-                            diff_scrollbar: ListScrollbar::default(),
+                            patch: patch.map(|result| Patch::text(result, cx)),
                         });
                         c.select_file(first, ignore, cx);
                     }
@@ -497,9 +494,9 @@ impl BranchComparison {
             let patch = cx
                 .background_executor()
                 .spawn(async move {
-                    range
-                        .patch(&root, &file, options)
-                        .map(|diff| compare_lines(&diff))
+                    range.patch(&root, &file, options).map(|diff| {
+                        PatchData::parse_preview(&diff, &file, githalo::code_style::tab_size())
+                    })
                 })
                 .await;
             let _ = view.update(cx, |v, cx| {
@@ -511,9 +508,7 @@ impl BranchComparison {
                 c.reading = None;
                 c.hint_delay = None;
                 f.shown = index;
-                f.patch = Some(Patch::text(patch));
-                f.diff_scroll = UniformListScrollHandle::new();
-                f.diff_scrollbar = ListScrollbar::default();
+                f.patch = Some(Patch::text(patch, cx));
                 cx.notify();
             });
         }));

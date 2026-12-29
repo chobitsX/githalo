@@ -53,12 +53,10 @@ struct Preview {
     requested_file: Option<usize>,
     files: Vec<ChangedFile>,
     file: usize,
-    lines: Vec<String>,
-    widest: Option<usize>,
+    patch: Option<history::ReadOnlyDiff>,
     error: Option<String>,
     read: Option<Read>,
     files_scroll: UniformListScrollHandle,
-    diff_scroll: UniformListScrollHandle,
 }
 pub(super) struct CrossSearch {
     term: Entity<TextField>,
@@ -92,23 +90,19 @@ pub(super) struct CrossSearch {
     scroll: UniformListScrollHandle,
     scope_scroll: UniformListScrollHandle,
 }
-// Keep file mode and binary metadata. For a normal text patch the file
-// column already identifies the path, so start at the first hunk.
-fn preview_lines(mut lines: Vec<String>) -> (Vec<String>, Option<usize>) {
-    if matches!(lines.first(),Some(s) if s.starts_with("diff --git "))
-        && lines.get(1).is_some_and(|s| s.starts_with("index "))
-        && lines.get(2).is_some_and(|s| s.starts_with("--- "))
-        && lines.get(3).is_some_and(|s| s.starts_with("+++ "))
-        && lines.get(4).is_some_and(|s| s.starts_with("@@ "))
-    {
-        lines.drain(..4);
-    }
-    let widest = lines
-        .iter()
-        .enumerate()
-        .max_by_key(|(_, s)| s.len())
-        .map(|(i, _)| i);
-    (lines, widest)
+// Keep the search backend's byte, row and cancellation limits. Build both
+// layouts in the same background read, before publishing the file selection.
+fn search_patch(
+    hit: &Hit,
+    file: &ChangedFile,
+    token: &AtomicBool,
+) -> Result<history::PatchData, String> {
+    let lines = cross_history::patch(hit, file, token)?;
+    Ok(history::PatchData::parse_preview(
+        &lines.join("\n"),
+        file,
+        githalo::code_style::tab_size(),
+    ))
 }
 
 impl Preview {
@@ -309,7 +303,7 @@ impl DesktopView {
         self.cross.term.focus_handle(cx).focus(window, cx);
         if self.cross.usable()
             && self.cross.hit().is_some()
-            && (self.cross.preview.lines.is_empty() || self.cross.holds_previous())
+            && (self.cross.preview.patch.is_none() || self.cross.holds_previous())
         {
             self.select_hit(self.cross.selected, cx);
         }
@@ -426,7 +420,7 @@ impl DesktopView {
             let result = cross_history::files(&hit, &token).map(|files| {
                 let patch = files
                     .first()
-                    .map(|file| cross_history::patch(&hit, file, &token).map(preview_lines))
+                    .map(|file| search_patch(&hit, file, &token))
                     .transpose();
                 (files, patch)
             });
@@ -446,7 +440,9 @@ impl DesktopView {
                     Ok((files, patch)) => {
                         ready.files = files;
                         match patch {
-                            Ok(lines) => (ready.lines, ready.widest) = lines.unwrap_or_default(),
+                            Ok(data) => {
+                                ready.patch = data.map(|data| history::ReadOnlyDiff::new(data, cx))
+                            }
                             Err(err) => ready.error = Some(err),
                         }
                     }
@@ -477,7 +473,7 @@ impl DesktopView {
         let delay = cx.background_executor().timer(Duration::from_millis(32));
         let task = cx.background_spawn(async move {
             delay.await;
-            cross_history::patch(&hit, &file, &token).map(preview_lines)
+            search_patch(&hit, &file, &token)
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
@@ -489,11 +485,9 @@ impl DesktopView {
                 state.read = None;
                 state.file = index;
                 state.requested_file = None;
-                state.lines.clear();
-                state.widest = None;
-                state.diff_scroll = Default::default();
+                state.patch = None;
                 match result {
-                    Ok(lines) => (state.lines, state.widest) = lines,
+                    Ok(data) => state.patch = Some(history::ReadOnlyDiff::new(data, cx)),
                     Err(e) => state.error = Some(e),
                 }
                 cx.notify();
@@ -1076,9 +1070,10 @@ impl DesktopView {
         let preview = &s.preview;
         let scale = self.ui_scale as f32 / 100.;
         let tiny = height < px(480. * scale);
+        let pane_width = (width * if width < px(925. * scale) { 0.48 } else { 0.44 })
+            .clamp(px(232.), px(556. * scale));
         let mut pane = div()
-            .w((width * if width < px(925. * scale) { 0.48 } else { 0.44 })
-                .clamp(px(232.), px(556. * scale)))
+            .w(pane_width)
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -1239,43 +1234,6 @@ impl DesktopView {
                 .flex_shrink_0(),
             );
         }
-        let list = uniform_list(
-            "cross-patch",
-            preview.lines.len(),
-            cx.processor(|view, range: Range<usize>, _, _| {
-                let t = theme();
-                range
-                    .filter_map(|i| {
-                        let line = view.cross.preview.lines.get(i)?;
-                        let (bg, fg) = match line.as_bytes().first() {
-                            Some(b'+') => (t.diff_added_bg, t.diff_added_fg),
-                            Some(b'-') => (t.diff_removed_bg, t.diff_removed_fg),
-                            Some(b'@') => (t.diff_hunk_bg, t.link),
-                            _ => (t.panel, t.muted),
-                        };
-                        Some(
-                            div()
-                                .id(("cross-line", i))
-                                .font_family(history::code_font())
-                                .whitespace_nowrap()
-                                .overflow_hidden()
-                                .h(rems(1.35))
-                                .px(px(6.))
-                                .bg(rgb(bg))
-                                .text_color(rgb(fg))
-                                .text_size(rems(0.74))
-                                .child(line.clone())
-                                .into_any_element(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
-        .with_width_from_item(preview.widest)
-        .track_scroll(&preview.diff_scroll)
-        .min_h_0()
-        .flex_1();
         pane.child(
             div()
                 .flex_1()
@@ -1285,7 +1243,7 @@ impl DesktopView {
                 .flex_col()
                 .border_t_1()
                 .border_color(rgb(t.border))
-                .when(preview.read.is_some() && preview.lines.is_empty(), |d| {
+                .when(preview.read.is_some() && preview.patch.is_none(), |d| {
                     d.child(empty(tr!(CROSS_LOADING)))
                 })
                 .when_some(preview.error.as_ref(), |d, e| {
@@ -1305,7 +1263,15 @@ impl DesktopView {
                     preview.read.is_none() && preview.files.is_empty() && preview.error.is_none(),
                     |d| d.child(empty(tr!(CROSS_EMPTY_FILES))),
                 )
-                .when(!preview.lines.is_empty(), |d| d.child(list)),
+                .when_some(preview.patch.as_ref(), |d, patch| {
+                    d.child(patch.render(
+                        self,
+                        "cross-patch",
+                        pane_width - px(1.),
+                        (tr!(IMAGE_DIFF_BEFORE), h.oid.get(..8).unwrap_or(&h.oid)),
+                        cx,
+                    ))
+                }),
         )
     }
 }

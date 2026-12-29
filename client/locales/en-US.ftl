@@ -1001,6 +1001,8 @@ diff-preview-truncated = Large diff. Showing only the first 512 KiB
 
 ## Editor
 editor-add-bookmark-f3 = Add Bookmark (F3)
+editor-diff-line = Line { $start }
+editor-diff-range = Lines { $start }–{ $end }
 editor-added-lines = Added Lines
 editor-annotate-git-blame = ✓ Annotate with Git Blame
 editor-annotate-git-blame-detail = Annotate with Git Blame

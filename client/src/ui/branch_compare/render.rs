@@ -1,7 +1,7 @@
 use super::*;
-use crate::ui::admin::{compare_diff_list, comparison_path_parts};
+use crate::ui::admin::comparison_path_parts;
 use crate::ui::file_icons::{file_type_icon, folder_type_icon};
-use crate::ui::history::{code_font, mono_font};
+use crate::ui::history::mono_font;
 use crate::ui::overlay::dialog_heading;
 use crate::ui::scrollbar::ListScrollbar;
 use gpui::{AnyElement, ElementId, FontWeight, Pixels, Role, SharedString, uniform_list};
@@ -455,7 +455,13 @@ impl BranchComparison {
 }
 
 impl DesktopView {
-    fn branch_patch(&self, c: &BranchComparison, f: &Files, cx: &mut Context<Self>) -> Div {
+    fn branch_patch(
+        &self,
+        c: &BranchComparison,
+        f: &Files,
+        code_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let t = theme();
         let file = f.list[f.shown].path.display().to_string();
         let busy = c.listing.is_some() || c.reading.is_some();
@@ -466,6 +472,18 @@ impl DesktopView {
                     .flex_1()
                     .id("compare-file-path")
                     .tooltip(tooltip(file)),
+            )
+            .when(
+                code_width >= px(456. * self.ui_scale as f32 / 100.)
+                    && matches!(f.patch, Some(Patch::Text(_))),
+                |h| {
+                    h.child(self.diff_mode_toggle_for(
+                        "branch-preview-layout",
+                        self.split_for_width(code_width),
+                        true,
+                        cx,
+                    ))
+                },
             )
             .when(!busy && matches!(f.patch, Some(Patch::Error(_))), |h| {
                 h.child(f.navigator.retry(cx))
@@ -495,20 +513,15 @@ impl DesktopView {
             });
         let patch: AnyElement = match &f.patch {
             Some(Patch::Image(req)) => self.image_preview(req, true, cx),
-            Some(Patch::Lines(lines)) if !lines.is_empty() => div()
-                .flex_1()
-                .min_h_0()
-                .overflow_hidden()
-                .font_family(code_font())
-                .text_size(px(githalo::code_style::font_size_px()))
-                .line_height(px(githalo::code_style::row_height_px()))
-                .child(compare_diff_list(
-                    lines.clone(),
-                    &f.diff_scroll,
-                    &f.diff_scrollbar,
-                ))
-                .into_any_element(),
-            Some(Patch::Lines(_)) => empty(tr!(COMMON_NO_TEXT_DIFF_FILE)).into_any_element(),
+            Some(Patch::Text(diff)) => {
+                // While the next range is loading, label the content actually on screen.
+                let labels = match &f.range {
+                    DiffRange::Between(a, b) => (&a[..8], &b[..8]),
+                    DiffRange::Commit(id) => (tr!(IMAGE_DIFF_BEFORE), &id[..8]),
+                    DiffRange::Tree(id) => (&id[..8], tr!(SETTINGS_WORKING_TREE)),
+                };
+                diff.render(self, "branch-preview-lines", code_width, labels, cx)
+            }
             Some(Patch::Error(e)) => empty(e.clone()).text_color(rgb(t.error)).into_any_element(),
             _ if c.hint_delay.is_some() => div().into_any_element(),
             _ => empty(tr!(SETTINGS_LOADING_DIFF_ACTION)).into_any_element(),
@@ -641,8 +654,15 @@ impl DesktopView {
                 cx,
             )
             .when(pending && c.listing.is_some(), |b| b.opacity(0.78));
+            let code_width = if narrow {
+                width
+            } else if commits.is_some() {
+                width - file_width - width * 0.265 - px(14.)
+            } else {
+                width - file_width - px(7.)
+            };
             let diff = self
-                .branch_patch(c, f, cx)
+                .branch_patch(c, f, code_width - px(2.), cx)
                 .when(pending && f.patch.is_some(), |b| b.opacity(0.78));
             if narrow {
                 master

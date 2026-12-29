@@ -3091,6 +3091,7 @@ impl DesktopView {
             } else {
                 None
             };
+            parsed.sync_layout(scroll, self.diff_side_by_side, true);
             parsed.with_file_summary(cx, |cx| {
                 let mut host = self.diff_selection_host(cx);
                 if !full_context && !loading && can_full_context && !can_apply_blocks {

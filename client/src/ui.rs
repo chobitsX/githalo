@@ -2495,6 +2495,14 @@ impl DesktopView {
         let Some(patch) = self.resolve_active_diff_patch() else {
             return false;
         };
+        self.copy_patch_selection(&patch, cx)
+    }
+
+    fn copy_patch_selection(
+        &mut self,
+        patch: &history::ParsedPatch,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if let Some(text) = patch.selected_text() {
             self.copy_diff_text_to_clipboard(text, cx);
             return true;
@@ -2521,6 +2529,14 @@ impl DesktopView {
         } else {
             self.diff_side_by_side
         };
+        Self::select_patch_text(&patch, split, cx)
+    }
+
+    fn select_patch_text(
+        patch: &history::ParsedPatch,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let preferred_side = if !split {
             history::DiffSelectionSide::Unified
         } else {
@@ -2626,12 +2642,8 @@ impl DesktopView {
         if let Some((patch, job)) = self.history_details.rehighlight_patch() {
             self.schedule_patch_highlight(&patch, Some(job), cx);
         }
-        let (working_job, review_job) = self.daily_ui.rehighlight_patches();
-        if let (Some(patch), Some(job)) = (self.daily_ui.working_patch_ref(), working_job) {
-            self.schedule_patch_highlight(patch, Some(job), cx);
-        }
-        if let Some((patch, job)) = review_job {
-            self.schedule_patch_highlight(&patch, Some(job), cx);
+        if let Some(patch) = self.daily_ui.working_patch_ref() {
+            self.schedule_patch_highlight(patch, patch.prepare_rehighlight(), cx);
         }
         if let Some((patch, job)) = self.stash_ui.rehighlight_patch() {
             self.schedule_patch_highlight(&patch, Some(job), cx);
@@ -4224,10 +4236,17 @@ impl Render for DesktopView {
         });
         let viewport = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
-        let diff_width = if self.fullscreen_diff.is_some() {
-            viewport
-        } else {
-            self.task_layout(self.main_content_width(viewport)).1
+        let diff_width = match self.fullscreen_diff {
+            Some(FullscreenDiffSource::CustomTab(id))
+                if self
+                    .comparison_sidebar
+                    .as_ref()
+                    .is_some_and(|side| side.tab_id == id) =>
+            {
+                self.comparison_widths(viewport).1
+            }
+            Some(_) => viewport,
+            None => self.task_layout(self.main_content_width(viewport)).1,
         };
         self.diff_side_by_side = self.split_for_width(diff_width);
         self.sync_working_edit(cx);

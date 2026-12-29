@@ -48,15 +48,15 @@ use gpui::{
     StyledText, Toggled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
-use super::branch_compare::{FileNavigator, FilePanel, with_vertical_scrollbar};
+use super::branch_compare::{FileNavigator, FilePanel};
 #[cfg(test)]
 use super::branch_compare::{compare_dir_row, compare_tree_file_row};
 use super::components::*;
 use super::file_icons::file_type_icon;
+use super::history::{PatchData, ReadOnlyDiff};
 use super::history::{code_font, mono_font};
 use super::operations::review_detail;
 use super::overlay::{Dialog, Overlay, dialog_heading};
-use super::scrollbar::ListScrollbar;
 use super::{Confirm, DesktopView, TextField, text_field};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -427,116 +427,8 @@ pub(super) struct FileInspectDialog {
     pub(super) cache: Rc<RefCell<Option<Rc<FileInspectViewCache>>>>,
 }
 
-#[derive(Clone, Copy)]
-enum CompareDiffLineKind {
-    Hunk,
-    Add,
-    Del,
-    Meta,
-    Context,
-}
-
-struct CompareDiffLine {
-    kind: CompareDiffLineKind,
-    text: SharedString,
-}
-
-#[derive(Default)]
-pub(super) struct CompareLines {
-    rows: Vec<CompareDiffLine>,
-    longest: usize,
-}
-impl CompareLines {
-    pub(super) fn is_empty(&self) -> bool {
-        self.rows.is_empty()
-    }
-}
-
-pub(super) fn compare_lines(diff: &str) -> CompareLines {
-    let mut longest = 0;
-    let mut max_width = 0;
-    let rows = diff
-        .lines()
-        .enumerate()
-        .map(|(index, line)| {
-            let kind = if line.starts_with("@@") {
-                CompareDiffLineKind::Hunk
-            } else if line.starts_with('+') && !line.starts_with("+++") {
-                CompareDiffLineKind::Add
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                CompareDiffLineKind::Del
-            } else if line.starts_with("diff ")
-                || line.starts_with("index ")
-                || line.starts_with("---")
-                || line.starts_with("+++")
-            {
-                CompareDiffLineKind::Meta
-            } else {
-                CompareDiffLineKind::Context
-            };
-            let text = if line.is_empty() {
-                SharedString::from(" ")
-            } else {
-                SharedString::from(format_blame_display_line(line))
-            };
-            if text.len() > max_width {
-                max_width = text.len();
-                longest = index;
-            }
-            CompareDiffLine { kind, text }
-        })
-        .collect();
-    CompareLines { rows, longest }
-}
-
-pub(super) fn compare_diff_list(
-    cached_lines: Rc<CompareLines>,
-    scroll: &UniformListScrollHandle,
-    scrollbar: &ListScrollbar,
-) -> AnyElement {
-    let line_count = cached_lines.rows.len();
-    let longest = cached_lines.longest;
-    if line_count == 0 {
-        return empty(tr!(COMMON_NO_TEXT_DIFF_FILE)).into_any_element();
-    }
-    let list = uniform_list("compare-diff-lines", line_count, move |range, _, _| {
-        let t = theme();
-        range
-            .filter_map(|idx| {
-                let line = cached_lines.rows.get(idx)?;
-                let (bg, fg) = match line.kind {
-                    CompareDiffLineKind::Hunk => (Some(t.accent_bg), t.link),
-                    CompareDiffLineKind::Add => (Some(t.success_bg), t.success),
-                    CompareDiffLineKind::Del => (Some(t.danger_bg), t.error),
-                    CompareDiffLineKind::Meta => (None, t.subtle),
-                    CompareDiffLineKind::Context => (None, t.text),
-                };
-                Some(
-                    div()
-                        .h(px(githalo::code_style::row_height_px()))
-                        .px(px(6.))
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .when_some(bg, |row, color| row.bg(rgb(color)))
-                        .text_color(rgb(fg))
-                        .child(line.text.clone())
-                        .into_any_element(),
-                )
-            })
-            .collect()
-    })
-    .with_width_from_item(Some(longest))
-    .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
-    .track_scroll(scroll)
-    .flex_1()
-    .min_h_0()
-    .min_w_0()
-    .h_full();
-    with_vertical_scrollbar(list, scroll, scrollbar, "compare-diff-scrollbar").into_any_element()
-}
-
 enum ComparisonPreview {
-    Text(Rc<CompareLines>),
+    Text(ReadOnlyDiff),
     Image(githalo::image_diff::Request),
     Error(Arc<str>),
 }
@@ -549,15 +441,15 @@ struct CompareDiffCache {
     delay: Option<gpui::Task<()>>,
     parsing: Option<gpui::Task<()>>,
     shown: Option<(ChangedFile, ComparisonPreview)>,
-    scroll: UniformListScrollHandle,
-    scrollbar: ListScrollbar,
 }
 
 impl CompareDiffCache {
-    fn publish(&mut self, file: ChangedFile, preview: ComparisonPreview) {
-        if self.shown.as_ref().is_none_or(|(old, _)| old != &file) {
-            self.scroll = UniformListScrollHandle::new();
-            self.scrollbar = ListScrollbar::default();
+    fn publish(&mut self, file: ChangedFile, mut preview: ComparisonPreview) {
+        if let (Some((old, ComparisonPreview::Text(previous))), ComparisonPreview::Text(next)) =
+            (&self.shown, &mut preview)
+            && old == &file
+        {
+            next.scroll = previous.scroll.clone();
         }
         self.shown = Some((file, preview));
         self.ready = true;
@@ -617,10 +509,14 @@ impl CompareDiffCache {
             }
             let weak = Rc::downgrade(slot);
             let text = diff.clone();
+            let tab = code_style::tab_size();
             cache.parsing = Some(cx.spawn(async move |view, cx| {
-                let lines = cx
+                let (file, data) = cx
                     .background_executor()
-                    .spawn(async move { compare_lines(&text) })
+                    .spawn(async move {
+                        let data = PatchData::parse_preview(&text, &file, tab);
+                        (file, data)
+                    })
                     .await;
                 let Some(slot) = weak.upgrade() else {
                     return;
@@ -630,7 +526,7 @@ impl CompareDiffCache {
                     if cache.request == Some(request)
                         && v.workspace.repo_ops.comparison_request() == request
                     {
-                        cache.publish(file, ComparisonPreview::Text(Rc::new(lines)));
+                        cache.publish(file, ComparisonPreview::Text(ReadOnlyDiff::new(data, cx)));
                         cx.notify();
                     }
                 });
@@ -2834,6 +2730,7 @@ impl DesktopView {
     pub(super) fn compare_revisions_dialog(
         &self,
         dialog: &CompareRevisionsDialog,
+        available: Pixels,
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -2863,7 +2760,8 @@ impl DesktopView {
 
         let body: AnyElement = match data {
             Some(data) => {
-                let width = self.comparison_file_column_width.max(px(160.));
+                let (width, preview) = self.comparison_widths(available);
+                let code_width = preview - px(2.);
                 let left = FilePanel {
                     nav: &dialog.navigator,
                     tree: &data.tree,
@@ -2892,9 +2790,13 @@ impl DesktopView {
                     .or(data.selected_file.as_ref())
                     .map(|f| f.path.display().to_string());
                 let content = match &cache.shown {
-                    Some((_, ComparisonPreview::Text(lines))) => {
-                        compare_diff_list(lines.clone(), &cache.scroll, &cache.scrollbar)
-                    }
+                    Some((_, ComparisonPreview::Text(diff))) => diff.render(
+                        self,
+                        "revision-preview-lines",
+                        code_width,
+                        (&from_short, &to_short),
+                        cx,
+                    ),
                     Some((_, ComparisonPreview::Image(image))) => {
                         self.image_preview(image, true, cx)
                     }
@@ -2940,6 +2842,21 @@ impl DesktopView {
                                         .text_ellipsis_middle()
                                         .flex_1(),
                                 )
+                                .when(
+                                    code_width >= px(430. * self.ui_scale as f32 / 100.)
+                                        && matches!(
+                                            cache.shown,
+                                            Some((_, ComparisonPreview::Text(_)))
+                                        ),
+                                    |h| {
+                                        h.child(self.diff_mode_toggle_for(
+                                            "revision-preview-layout",
+                                            self.split_for_width(code_width),
+                                            true,
+                                            cx,
+                                        ))
+                                    },
+                                )
                                 .when(cache.ready && data.diff_failed, |h| {
                                     h.child(dialog.navigator.retry(cx))
                                 })
@@ -2952,20 +2869,7 @@ impl DesktopView {
                                 }),
                         )
                     })
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .p(px(4.))
-                            .font_family(super::history::code_font())
-                            .text_size(px(githalo::code_style::font_size_px()))
-                            .line_height(px(githalo::code_style::row_height_px()))
-                            .child(content),
-                    );
+                    .child(content);
 
                 let sash = vertical_splitter(
                     "compare-files-sash",
@@ -3561,10 +3465,7 @@ impl DesktopView {
         else {
             return div().into_any_element();
         };
-        let width = self
-            .comparison_file_column_width
-            .max(px(160.))
-            .min((viewport_width - px(360.)).max(px(160.)));
+        let width = self.comparison_widths(viewport_width).0;
         let list_panel = FilePanel {
             nav: &sidebar.navigator,
             tree: &sidebar.tree,

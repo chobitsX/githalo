@@ -50,6 +50,8 @@ mod file_tabs;
 mod hosted;
 mod portraits;
 mod preview;
+mod read_only;
+pub(super) use read_only::ReadOnlyDiff;
 mod ref_overflow;
 mod snapshot;
 mod tabs;
@@ -5835,7 +5837,8 @@ impl SplitHScroll {
             return false;
         }
         let content = content_raw.max(pane);
-        let thumb_w = ((pane / content) * track_width).clamp(32.0, track_width);
+        let thumb_w =
+            ((pane / content) * track_width).clamp(32.0_f32.min(track_width), track_width);
         let travel = (track_width - thumb_w).max(1.0);
         let thumb_left = track_left + (s.offset_x / max) * travel;
         let thumb_right = thumb_left + thumb_w;
@@ -6498,6 +6501,7 @@ impl PatchData {
                 visible_diff_blocks: Rc::new(visible_diff_blocks),
                 tab_size,
                 syntax_template,
+                last_split: Cell::new(None),
                 h_scroll: SplitHScroll::new(max_cols),
                 v_scroll: ListScrollbar::default(),
                 selection: DiffSelection::default(),
@@ -6623,6 +6627,7 @@ pub(super) struct ParsedPatch {
     pub(super) diff_blocks: Rc<Vec<DiffBlockMark>>,
     /// Precomputed block ranges mapped into `visible_split_rows` indices.
     pub(super) visible_diff_blocks: Rc<Vec<DiffBlockMark>>,
+    last_split: Cell<Option<bool>>,
     pub(super) h_scroll: SplitHScroll,
     pub(super) v_scroll: ListScrollbar,
     pub(super) selection: DiffSelection,
@@ -6638,8 +6643,40 @@ pub(super) struct ParsedPatch {
 // Compute during parsing. Each jump examines at most one chunk.
 const LINE_CHUNK: usize = 64;
 struct PatchLineIndex {
+    // Line numbers restart at each file in a commit preview.
+    // Materialize the exact row correspondence only for those patches.
+    multi: Option<LayoutRows>,
     split: LineIndex,
     unified: LineIndex,
+}
+struct LayoutRows {
+    unified_to_split: Vec<usize>,
+    split_to_unified: Vec<usize>,
+}
+impl LayoutRows {
+    fn new(lines: usize, meta: &[SplitSyntaxRowMeta]) -> Self {
+        let mut unified_to_split = vec![usize::MAX; lines];
+        let mut split_to_unified = Vec::with_capacity(meta.len());
+        for (raw, row) in meta.iter().enumerate() {
+            for i in [row.left_unified, row.right_unified].into_iter().flatten() {
+                unified_to_split[i] = raw;
+            }
+            split_to_unified.push(row.right_unified.or(row.left_unified).unwrap_or(0));
+        }
+        // File headers omitted from the split list follow the next displayed row.
+        let mut next = meta.len().saturating_sub(1);
+        for row in unified_to_split.iter_mut().rev() {
+            if *row == usize::MAX {
+                *row = next;
+            } else {
+                next = *row;
+            }
+        }
+        Self {
+            unified_to_split,
+            split_to_unified,
+        }
+    }
 }
 struct LineIndex(Vec<usize>);
 impl LineIndex {
@@ -6681,17 +6718,68 @@ pub(super) fn first_visible_diff_row(scroll: &gpui::UniformListScrollHandle) -> 
 }
 
 impl ParsedPatch {
+    // The history dock switches between two handles and restores its own position.
+    // Other views keep a single handle on resize. Preserve a source row, not a
+    // numerical offset into a different list, and respect pending jump requests.
+    pub(super) fn sync_layout(
+        &self,
+        scroll: &gpui::UniformListScrollHandle,
+        split: bool,
+        visible: bool,
+    ) {
+        let Some(previous) = self.last_split.replace(Some(split)) else {
+            return;
+        };
+        if previous == split || scroll.0.borrow().deferred_scroll_to_item.is_some() {
+            return;
+        }
+        let top = first_visible_diff_row(scroll);
+        if let Some(row) = self.map_layout(top, previous, split, visible) {
+            scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
+        }
+    }
+
     fn map_layout_row(&self, top: usize, from_split: bool, to_split: bool) -> Option<usize> {
+        self.map_layout(top, from_split, to_split, true)
+    }
+
+    fn map_layout(
+        &self,
+        top: usize,
+        from_split: bool,
+        to_split: bool,
+        visible: bool,
+    ) -> Option<usize> {
         if top == 0 || from_split == to_split {
             return Some(top);
         }
+        if let Some(rows) = &self.line_index.multi {
+            if from_split {
+                let raw = if visible {
+                    *self.visible_split_rows.get(top)?
+                } else {
+                    top
+                };
+                return rows.split_to_unified.get(raw).copied();
+            }
+            let raw = *rows.unified_to_split.get(top)?;
+            return Some(if visible {
+                self.visible_split_rows.partition_point(|&i| i < raw)
+            } else {
+                raw
+            });
+        }
         let line = if from_split {
-            let raw = *self.visible_split_rows.get(top)?;
+            let raw = if visible {
+                *self.visible_split_rows.get(top)?
+            } else {
+                top
+            };
             split_number(self.split_rows.get(raw)?).or_else(|| self.change_line_at(raw, true))
         } else {
             unified_number(self.lines.get(top)?).or_else(|| self.change_line_at(top, false))
         }?;
-        self.row_for_new_line(line, to_split, true)
+        self.row_for_new_line(line, to_split, visible)
     }
 
     pub(super) fn row_for_new_line(
@@ -7887,7 +7975,7 @@ pub(super) fn split_horizontal_scrollbar_with_center(
                     },
                     move |bounds, _, window, _| {
                         let track_w = f32::from(bounds.size.width).max(1.0);
-                        let thumb_w = (ratio * track_w).clamp(32.0, track_w);
+                        let thumb_w = (ratio * track_w).clamp(32.0_f32.min(track_w), track_w);
                         let travel = (track_w - thumb_w).max(0.0);
                         let x = f32::from(bounds.left()) + progress * travel;
                         let y = f32::from(bounds.top())
@@ -8018,9 +8106,19 @@ pub(super) fn diff_overview_ruler(
             let t = theme();
             let track_h = f32::from(bounds.size.height).max(1.);
             let total = total_rows as f32;
-            for block in visible_blocks.iter() {
+            if track_h <= 0.0 {
+                return;
+            }
+            let mut blocks = visible_blocks.as_slice();
+            while let Some((block, rest)) = blocks.split_first() {
+                blocks = rest;
                 let y_start = (block.start_row as f32 / total) * track_h;
                 let y_end = ((block.end_row + 1) as f32 / total) * track_h;
+                if blocks.len() > track_h as usize && track_h > 0. {
+                    let next = ((y_start.floor() + 1.) * total / track_h).ceil() as usize;
+                    let n = blocks.partition_point(|b| b.end_row < next);
+                    blocks = &blocks[n..];
+                }
                 let bar_h = (y_end - y_start).max(3.5);
                 let color = match block.kind {
                     DiffBlockKind::Modified => t.diff_ruler_modified,
@@ -8039,7 +8137,8 @@ pub(super) fn diff_overview_ruler(
         move |rel| {
             let rows = total_rows;
             let target_row = ((rel * rows as f32) as usize).min(rows.saturating_sub(1));
-            click_blocks
+            let next = click_blocks.partition_point(|b| b.end_row < target_row);
+            click_blocks[next.saturating_sub(1)..(next + 1).min(click_blocks.len())]
                 .iter()
                 .min_by_key(|b| {
                     if target_row >= b.start_row && target_row <= b.end_row {
@@ -8608,27 +8707,6 @@ pub(super) fn paint_whitespace_markers(
 }
 
 impl DiffLine {
-    pub(super) fn row(&self, syntax: &[SyntaxSpan]) -> Div {
-        self.row_with_actions(syntax, None, None)
-    }
-
-    pub(super) fn row_with_actions(
-        &self,
-        syntax: &[SyntaxSpan],
-        block_start: Option<(usize, DiffBlockKind)>,
-        actions: Option<&DiffBlockActions>,
-    ) -> Div {
-        self.row_with_options(
-            syntax,
-            block_start,
-            actions,
-            0,
-            None,
-            None,
-            UnifiedGutter::Both,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn row_with_options(
         &self,
@@ -9003,6 +9081,12 @@ impl PatchData {
         } else {
             diff
         };
+        let multiple_files = initial_path.is_none()
+            && diff
+                .lines()
+                .filter(|l| l.starts_with("diff --git "))
+                .nth(1)
+                .is_some();
         let normalized_tab = code_style::normalize_tab_size(tab_size);
         let tab_width = usize::from(normalized_tab);
         let mut longest = None;
@@ -9142,7 +9226,7 @@ impl PatchData {
                     split_syntax_meta.push(SplitSyntaxRowMeta {
                         path: current_path.clone(),
                         hunk_id: current_hunk_id,
-                        left_unified: None,
+                        left_unified: Some(index),
                         right_unified: None,
                     });
                     DiffLineTone::Hunk
@@ -9235,7 +9319,9 @@ impl PatchData {
                             current_path = Some(detected);
                             current_hunk_id += 1;
                         }
-                        if !line.starts_with("diff --git ")
+                        // A commit review can contain several files. Preserve file
+                        // boundaries when there is no dedicated file header.
+                        if (multiple_files || !line.starts_with("diff --git "))
                             && !line.starts_with("index ")
                             && !line.starts_with("--- ")
                             && !line.starts_with("+++ ")
@@ -9248,7 +9334,7 @@ impl PatchData {
                             split_syntax_meta.push(SplitSyntaxRowMeta {
                                 path: current_path.clone(),
                                 hunk_id: current_hunk_id,
-                                left_unified: None,
+                                left_unified: Some(index),
                                 right_unified: None,
                             });
                         }
@@ -9298,6 +9384,7 @@ impl PatchData {
             context: None,
             summary: None,
             line_index: PatchLineIndex {
+                multi: multiple_files.then(|| LayoutRows::new(lines.len(), &split_syntax_meta)),
                 split: LineIndex::build(&split_rows, split_number),
                 unified: LineIndex::build(&lines, unified_number),
             },

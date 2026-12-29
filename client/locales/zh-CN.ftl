@@ -949,6 +949,8 @@ diff-preview-truncated = 差异较大，仅预览前 512 KiB
 
 ## Editor
 editor-add-bookmark-f3 = 添加行书签 (F3)
+editor-diff-line = 第 { $start } 行
+editor-diff-range = 第 { $start } 至 { $end } 行
 editor-added-lines = 新增代码行
 editor-annotate-git-blame = ✓ 行内 Git Blame 归属
 editor-annotate-git-blame-detail = 逐行归属（Git Blame）
