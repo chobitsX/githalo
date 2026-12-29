@@ -45,9 +45,9 @@
   <img src="docs/screenshots/zh-dashboard.png" alt="GitHalo 深色主题主界面：多仓分组同步看板、嵌套子仓库树、斜体预览/常驻仓库标签与抗锯齿提交图谱" width="100%" />
 </p>
 
-| **~12.9 MiB** | **~52 ms** | **7.1 ms** | **~100×** | **100%** |
+| **~16.2 MiB** | **~52 ms** | **7.1 ms** | **~100×** | **100%** |
 | :---: | :---: | :---: | :---: | :---: |
-| 原生安装包体积<br /><sub>无 Electron / 无 JVM</sub> | 17,500+ 行大文件 Diff<br /><sub>点击即开 · 后台异步高亮</sub> | 百仓标签热切换<br /><sub>首帧画出可读历史</sub> | 30+ 跨分支提交聚合<br /><sub>批量管线 ~15 ms 完成</sub> | 本机 Git CLI 兼容<br /><sub>SSH / GPG / Hooks 开箱即用</sub> |
+| Apple Silicon DMG<br /><sub>无 Electron / 无 JVM</sub> | 17,500+ 行大文件 Diff<br /><sub>点击即开 · 后台异步高亮</sub> | 百仓标签热切换<br /><sub>首帧画出可读历史</sub> | 30+ 跨分支提交聚合<br /><sub>批量管线 ~15 ms 完成</sub> | 本机 Git CLI 兼容<br /><sub>SSH / GPG / Hooks 开箱即用</sub> |
 
 > **macOS** · 已安装 [Homebrew](#macos) 的用户可在终端运行 `brew install --cask githalo`。Apple Silicon 和 Intel Mac 也可下载已签名并公证的 DMG。
 >
@@ -260,7 +260,7 @@
 
 ### 渲染、大文件 Diff 与数据层实测样本（macOS Apple Silicon）
 
-- **原生轻量安装包**：Apple Silicon 签名公证 `.dmg` 仅 **~12.9 MiB**（Windows x64 安装程序 **~10.5 MiB**、Ubuntu amd64 `.deb` **~14.9 MiB**，以 v0.10.2 为准），无需 Electron 或 JVM 运行时。
+- **[v0.10.21](https://github.com/chobitsX/githalo/releases/tag/v0.10.21) 安装包体积** · macOS 的两款 DMG 均已签名并公证，Apple Silicon 版为 **16.2 MiB**，Intel 版为 **17.4 MiB**。Windows x64 安装程序为 **12.2 MiB**，Ubuntu amd64 `.deb` 为 **16.8 MiB**。
 - **万行级大文件多变动 Diff 秒开（主线程 0 ms 阻塞）**：打开真实工程中 **17,500+ 行 / 30 个 Hunk** 的重度改动 JS 文件时，点击即刻虚拟化呈现正文与词级差异，全量后台 `syntect` 语法贴色仅需 **~52 ms**，配合新旧流分离、按 Hunk 重置与熔断保护，超大改动或压缩代码也能丝滑滚动。
 - **跨分支多选提交约百倍提速**：选中 **30+ 条跨分支提交**聚合变更文件与 Diff，经单进程 `git log --stdin` + `git diff-tree --stdin` 批量管线仅需 **~15 ms**（相比逐条调用 90+ 子进程的 ~1.6 s 提速约 **100 倍**）。
 - **抗锯齿贝塞尔提交图谱提速约 11 倍**：设备像素对齐的双段贝塞尔曲线后台预栅格化缓存复用，常见跨度单帧 CPU 绘制中位数由 **318.6 µs 降至 28.0 µs**。
