@@ -1,8 +1,329 @@
 use super::*;
-use crate::ui::admin::compare_diff_list;
+use crate::ui::admin::{compare_diff_list, comparison_path_parts};
+use crate::ui::file_icons::{file_type_icon, folder_type_icon};
 use crate::ui::history::{code_font, mono_font};
 use crate::ui::overlay::dialog_heading;
-use gpui::{AnyElement, FontWeight, Pixels, Role, uniform_list};
+use crate::ui::scrollbar::ListScrollbar;
+use gpui::{AnyElement, ElementId, FontWeight, Pixels, Role, SharedString, uniform_list};
+
+const SCROLLBAR_WIDTH: f32 = 12.;
+
+pub(in crate::ui) fn with_vertical_scrollbar(
+    list: impl IntoElement,
+    scroll: &UniformListScrollHandle,
+    scrollbar: &ListScrollbar,
+    id: impl Into<ElementId>,
+) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .w_full()
+        .h_full()
+        .child(list)
+        .child(scrollbar.render(
+            div().id(id).w(px(SCROLLBAR_WIDTH)).h_full().flex_shrink_0(),
+            scroll.clone(),
+            |_, _| {},
+            |_| None,
+        ))
+}
+
+fn file_leaf_name(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn compare_file_label(file: &ChangedFile) -> String {
+    let name = file_leaf_name(&file.path);
+    match &file.previous_path {
+        Some(old) if old.file_name() != file.path.file_name() => {
+            format!("{} → {name}", file_leaf_name(old))
+        }
+        _ => name,
+    }
+}
+
+fn compare_file_tooltip(file: &ChangedFile) -> SharedString {
+    match &file.previous_path {
+        Some(old) => SharedString::from(format!("{} → {}", old.display(), file.path.display())),
+        None => SharedString::from(file.path.display().to_string()),
+    }
+}
+
+fn status_color(status: &str) -> u32 {
+    let t = theme();
+    match status.as_bytes().first() {
+        Some(b'A') => t.success,
+        Some(b'D') => t.error,
+        Some(b'R' | b'C') => t.warning,
+        _ => t.link,
+    }
+}
+
+type HeaderAction = Rc<dyn Fn(&mut DesktopView, &mut Context<DesktopView>)>;
+type GroupedAction = Rc<dyn Fn(&mut DesktopView, bool, &mut Context<DesktopView>)>;
+
+pub(in crate::ui) struct CompareFileHeaderActions {
+    pub(in crate::ui) id_prefix: &'static str,
+    pub(in crate::ui) file_count: usize,
+    pub(in crate::ui) busy: bool,
+    pub(in crate::ui) on_expand_all: HeaderAction,
+    pub(in crate::ui) on_collapse_all: HeaderAction,
+    pub(in crate::ui) on_set_grouped: GroupedAction,
+}
+
+pub(in crate::ui) fn compare_file_header(
+    tree: &CompareFileTree,
+    actions: CompareFileHeaderActions,
+    cx: &mut Context<DesktopView>,
+) -> Div {
+    let t = theme();
+    let prefix = actions.id_prefix;
+    let grouped = tree.is_grouped();
+    let has_dirs = tree.has_directories();
+    let can_expand = !actions.busy && tree.can_expand_all();
+    let can_collapse = !actions.busy && tree.can_collapse_all();
+    let on_expand = actions.on_expand_all;
+    let on_collapse = actions.on_collapse_all;
+    let on_group = actions.on_set_grouped.clone();
+    let on_flat = actions.on_set_grouped;
+
+    header()
+        .px(px(7.))
+        .gap(px(4.))
+        .child(icon(Icon::Folder, t.muted))
+        .child(elide(tr!(COMMON_CHANGED_FILES)).min_w_0())
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(rgb(t.subtle))
+                .child(actions.file_count.to_string()),
+        )
+        .child(div().flex_1().min_w_0())
+        .when(grouped && has_dirs, |bar| {
+            bar.child(
+                icon_button((prefix, 1usize), Icon::ExpandAll, tr!(COMMIT_EXPAND_ALL))
+                    .size(px(20.))
+                    .when(!can_expand, |b| b.opacity(0.35))
+                    .when(can_expand, |b| {
+                        b.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                            on_expand(v, cx);
+                        }))
+                    }),
+            )
+            .child(
+                icon_button(
+                    (prefix, 2usize),
+                    Icon::CollapseAll,
+                    tr!(COMMIT_COLLAPSE_ALL_DIRECTORIES),
+                )
+                .size(px(20.))
+                .when(!can_collapse, |b| b.opacity(0.35))
+                .when(can_collapse, |b| {
+                    b.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                        on_collapse(v, cx);
+                    }))
+                }),
+            )
+        })
+        .when(has_dirs, |bar| {
+            bar.child(
+                diff_toggle_group()
+                    .child(
+                        diff_toggle_option((prefix, 3usize), grouped, !actions.busy)
+                            .h(px(20.))
+                            .px(px(4.))
+                            .aria_label(tr!(SIDEBAR_VIEW_FOLDERS))
+                            .tooltip(tooltip(tr!(SIDEBAR_VIEW_FOLDERS).to_owned()))
+                            .child(icon(
+                                Icon::FolderHierarchy,
+                                if grouped { t.brand_text } else { t.subtle },
+                            ))
+                            .when(!actions.busy, |b| {
+                                b.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                                    on_group(v, true, cx);
+                                }))
+                            }),
+                    )
+                    .child(
+                        diff_toggle_option((prefix, 4usize), !grouped, !actions.busy)
+                            .h(px(20.))
+                            .px(px(4.))
+                            .aria_label(tr!(SIDEBAR_VIEW_FLAT))
+                            .tooltip(tooltip(tr!(SIDEBAR_VIEW_FLAT).to_owned()))
+                            .child(icon(
+                                Icon::FlatList,
+                                if !grouped { t.brand_text } else { t.subtle },
+                            ))
+                            .when(!actions.busy, |b| {
+                                b.cursor_pointer().on_click(cx.listener(move |v, _, _, cx| {
+                                    on_flat(v, false, cx);
+                                }))
+                            }),
+                    ),
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn compare_dir_row(
+    id: impl Into<ElementId>,
+    path: &str,
+    label: &str,
+    depth: usize,
+    expanded: bool,
+    file_count: usize,
+    row_height: f32,
+    rounded_row: bool,
+) -> gpui::Stateful<Div> {
+    let t = theme();
+    let indent = 6. + 14. * depth.min(10) as f32;
+    div()
+        .id(id)
+        .role(Role::TreeItem)
+        .aria_label(label.to_owned())
+        .aria_level(depth + 1)
+        .aria_expanded(expanded)
+        .tooltip(shared_tooltip(SharedString::from(path.to_owned())))
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .h(px(row_height))
+        .pl(px(indent))
+        .pr(px(6.))
+        .gap(px(5.))
+        .cursor_pointer()
+        .when(rounded_row, |r| r.rounded(px(4.)))
+        .when(!rounded_row, |r| r.border_l_2().border_color(rgb(t.panel)))
+        .hover(move |s| s.bg(rgb(t.hover)))
+        .child(icon(
+            if expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            },
+            t.subtle,
+        ))
+        .child(folder_type_icon(label, expanded))
+        .child(
+            elide(label.to_owned())
+                .text_ellipsis_middle()
+                .flex_1()
+                .text_size(px(12.))
+                .text_color(rgb(t.text)),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(10.5))
+                .text_color(rgb(t.subtle))
+                .child(file_count.to_string()),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::ui) fn compare_tree_file_row(
+    id: impl Into<ElementId>,
+    file: &ChangedFile,
+    depth: usize,
+    grouped: bool,
+    has_directories: bool,
+    selected: bool,
+    row_height: f32,
+    rounded_row: bool,
+) -> gpui::Stateful<Div> {
+    let t = theme();
+    let tip = compare_file_tooltip(file);
+    let badge_color = status_color(&file.status);
+    let base = div()
+        .id(id)
+        .role(if grouped {
+            Role::TreeItem
+        } else {
+            Role::ListItem
+        })
+        .aria_selected(selected)
+        .tooltip(shared_tooltip(tip))
+        .flex()
+        .items_center()
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .h(px(row_height))
+        .pr(px(6.))
+        .cursor_pointer()
+        .when(rounded_row, |r| {
+            r.rounded(px(4.))
+                .when(selected, |r| r.bg(rgb(t.active)))
+                .hover(move |s| s.bg(rgb(if selected { t.active } else { t.hover })))
+        })
+        .when(!rounded_row, |r| {
+            r.border_l_2()
+                .border_color(rgb(if selected { t.brand } else { t.panel }))
+                .when(selected, |b| b.bg(rgb(t.active)))
+                .when(!selected, |b| b.hover(move |s| s.bg(rgb(t.hover))))
+        });
+
+    let content = if grouped {
+        let indent = 6. + 14. * depth.min(10) as f32;
+        let name = compare_file_label(file);
+        base.aria_level(depth + 1)
+            .aria_label(name.clone())
+            .pl(px(indent))
+            .gap(px(5.))
+            .when(has_directories, |r| r.child(optional_icon(None, t.subtle)))
+            .child(file_type_icon(&file.path))
+            .child(
+                elide(name)
+                    .text_ellipsis_middle()
+                    .flex_1()
+                    .text_size(px(12.))
+                    .text_color(rgb(t.text)),
+            )
+    } else {
+        let full = file.path.display().to_string();
+        let (directory, name) = comparison_path_parts(&full);
+        base.aria_label(full.clone())
+            .pl(px(8.))
+            .gap(px(6.))
+            .child(file_type_icon(&file.path))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_size(px(12.))
+                    .when(!directory.is_empty(), |r| {
+                        r.child(
+                            elide(directory.to_owned())
+                                .text_ellipsis_middle()
+                                .text_color(rgb(t.muted)),
+                        )
+                    })
+                    .child(
+                        elide(name.to_owned())
+                            .flex_shrink_0()
+                            .max_w_full()
+                            .text_ellipsis_middle()
+                            .text_color(rgb(t.text)),
+                    ),
+            )
+    };
+
+    content.child(
+        div()
+            .flex_shrink_0()
+            .text_size(px(10.5))
+            .text_color(rgb(badge_color))
+            .child(file.status.clone()),
+    )
+}
 
 fn panel() -> Div {
     let t = theme();
@@ -148,126 +469,57 @@ impl BranchComparison {
         let selected = self.commit.clone();
         let weak = cx.weak_entity();
         body.child(
-            uniform_list("compare-commits", data.latest.len(), move |range, w, _| {
-                let Some(entity) = weak.upgrade() else {
-                    return Vec::new();
-                };
-                range
-                    .filter_map(|i| {
-                        let item = data.latest.get(i)?;
-                        let oid = item.oid.clone();
-                        let active = selected.as_ref() == Some(&oid);
-                        let t = theme();
-                        Some(
-                            row("compare-commit", i, active)
-                                .h(px(51.))
-                                .border_b_1()
-                                .border_color(rgb(if active { t.brand } else { t.border }))
-                                .tooltip(tooltip(format!(
-                                    "{}\n{} · {}",
-                                    item.subject, item.author, oid
-                                )))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.))
-                                        .line_height(px(17.))
-                                        .child(elide(item.subject.clone()).text_size(px(12.)))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(7.))
-                                                .text_size(px(11.))
-                                                .child(
-                                                    div()
-                                                        .font_family(mono_font())
-                                                        .text_color(rgb(t.link))
-                                                        .child(oid[..8].to_owned()),
-                                                )
-                                                .child(
-                                                    elide(item.author.clone())
-                                                        .text_color(rgb(t.muted)),
-                                                ),
-                                        ),
-                                )
-                                .when(!pending, |b| {
-                                    b.on_click(w.listener_for(&entity, move |v, _, _, cx| {
-                                        if let Some(c) = v.comparison_mut() {
-                                            c.select(scope, Some(oid.clone()), cx)
-                                        }
-                                    }))
-                                })
-                                .into_any_element(),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .track_scroll(&page.scroll)
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .when(pending, |b| b.opacity(0.6)),
-        )
-    }
-
-    fn file_panel(&self, f: &Files, cx: &mut Context<DesktopView>) -> Div {
-        let t = theme();
-        let list = f.list.clone();
-        let selected = f.selected;
-        let weak = cx.weak_entity();
-        let busy = self.listing.is_some();
-        panel()
-            .child(
-                header()
-                    .child(icon(Icon::Folder, t.muted))
-                    .child(elide(tr!(COMMON_CHANGED_FILES)))
-                    .child(
-                        div()
-                            .text_color(rgb(t.subtle))
-                            .child(list.len().to_string()),
-                    ),
-            )
-            .child(
-                uniform_list("branch-compare-files", list.len(), move |range, w, _| {
+            with_vertical_scrollbar(
+                uniform_list("compare-commits", data.latest.len(), move |range, w, _| {
                     let Some(entity) = weak.upgrade() else {
                         return Vec::new();
                     };
                     range
                         .filter_map(|i| {
-                            let file = list.get(i)?;
+                            let item = data.latest.get(i)?;
+                            let oid = item.oid.clone();
+                            let active = selected.as_ref() == Some(&oid);
                             let t = theme();
-                            let color = match file.status.as_bytes().first() {
-                                Some(b'A') => t.success,
-                                Some(b'D') => t.error,
-                                Some(b'R' | b'C') => t.warning,
-                                _ => t.link,
-                            };
-                            let name = file.path.display().to_string();
                             Some(
-                                row("branch-compare-file", i, i == selected)
-                                    .h(px(28.))
-                                    .tooltip(tooltip(name.clone()))
-                                    .child(
-                                        elide(name)
-                                            .text_ellipsis_middle()
-                                            .flex_1()
-                                            .text_size(px(12.)),
-                                    )
+                                row("compare-commit", i, active)
+                                    .h(px(51.))
+                                    .border_b_1()
+                                    .border_color(rgb(if active { t.brand } else { t.border }))
+                                    .tooltip(tooltip(format!(
+                                        "{}\n{} · {}",
+                                        item.subject, item.author, oid
+                                    )))
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .text_color(rgb(color))
-                                            .child(file.status.clone()),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(3.))
+                                            .line_height(px(17.))
+                                            .child(elide(item.subject.clone()).text_size(px(12.)))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.))
+                                                    .text_size(px(11.))
+                                                    .child(
+                                                        div()
+                                                            .font_family(mono_font())
+                                                            .text_color(rgb(t.link))
+                                                            .child(oid[..8].to_owned()),
+                                                    )
+                                                    .child(
+                                                        elide(item.author.clone())
+                                                            .text_color(rgb(t.muted)),
+                                                    ),
+                                            ),
                                     )
-                                    .when(!busy, |b| {
+                                    .when(!pending, |b| {
                                         b.on_click(w.listener_for(&entity, move |v, _, _, cx| {
-                                            let ignore = v.diff_ignore_whitespace;
                                             if let Some(c) = v.comparison_mut() {
-                                                c.select_file(i, ignore, cx);
+                                                c.select(scope, Some(oid.clone()), cx)
                                             }
                                         }))
                                     })
@@ -276,11 +528,133 @@ impl BranchComparison {
                         })
                         .collect::<Vec<_>>()
                 })
+                .track_scroll(&page.scroll)
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .h_full(),
+                &page.scroll,
+                &page.scrollbar,
+                ("compare-commits-scrollbar", index),
+            )
+            .when(pending, |b| b.opacity(0.6)),
+        )
+    }
+
+    fn file_panel(&self, f: &Files, cx: &mut Context<DesktopView>) -> Div {
+        let list = f.list.clone();
+        let rows = f.tree.rows_arc();
+        let grouped = f.tree.is_grouped();
+        let has_dirs = f.tree.has_directories();
+        let selected = f.selected;
+        let weak = cx.weak_entity();
+        let busy = self.listing.is_some();
+        let header_bar = compare_file_header(
+            &f.tree,
+            CompareFileHeaderActions {
+                id_prefix: "branch-compare-files-header",
+                file_count: list.len(),
+                busy,
+                on_expand_all: Rc::new(|v, cx| {
+                    if let Some(c) = v.comparison_mut() {
+                        c.expand_all_file_dirs(cx);
+                    }
+                }),
+                on_collapse_all: Rc::new(|v, cx| {
+                    if let Some(c) = v.comparison_mut() {
+                        c.collapse_all_file_dirs(cx);
+                    }
+                }),
+                on_set_grouped: Rc::new(|v, grouped, cx| {
+                    if let Some(c) = v.comparison_mut() {
+                        c.set_files_grouped(grouped, cx);
+                    }
+                }),
+            },
+            cx,
+        );
+        let row_count = rows.len();
+        panel().child(header_bar).child(
+            with_vertical_scrollbar(
+                uniform_list("branch-compare-files", row_count, move |range, w, _| {
+                    let Some(entity) = weak.upgrade() else {
+                        return Vec::new();
+                    };
+                    range
+                        .filter_map(|i| match rows.get(i)? {
+                            CompareFileRow::Directory {
+                                path,
+                                label,
+                                depth,
+                                expanded,
+                                file_count,
+                            } => {
+                                let dir_path = path.clone();
+                                Some(
+                                    compare_dir_row(
+                                        ("branch-compare-dir", i),
+                                        path,
+                                        label,
+                                        *depth,
+                                        *expanded,
+                                        *file_count,
+                                        28.,
+                                        false,
+                                    )
+                                    .when(!busy, |b| {
+                                        b.on_click(w.listener_for(&entity, move |v, _, _, cx| {
+                                            if let Some(c) = v.comparison_mut() {
+                                                c.toggle_file_dir(&dir_path, cx);
+                                            }
+                                        }))
+                                    })
+                                    .into_any_element(),
+                                )
+                            }
+                            CompareFileRow::File {
+                                source_index,
+                                depth,
+                            } => {
+                                let source_index = *source_index;
+                                let file = list.get(source_index)?;
+                                Some(
+                                    compare_tree_file_row(
+                                        ("branch-compare-file", source_index),
+                                        file,
+                                        *depth,
+                                        grouped,
+                                        has_dirs,
+                                        source_index == selected,
+                                        28.,
+                                        false,
+                                    )
+                                    .when(!busy, |b| {
+                                        b.on_click(w.listener_for(&entity, move |v, _, _, cx| {
+                                            let ignore = v.diff_ignore_whitespace;
+                                            if let Some(c) = v.comparison_mut() {
+                                                c.select_file(source_index, ignore, cx);
+                                            }
+                                        }))
+                                    })
+                                    .into_any_element(),
+                                )
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                })
                 .track_scroll(&f.scroll)
                 .flex_1()
                 .min_h_0()
-                .w_full(),
+                .min_w_0()
+                .h_full(),
+                &f.scroll,
+                &f.files_scrollbar,
+                "branch-compare-files-scrollbar",
             )
+            .id("branch-compare-files-container")
+            .role(if grouped { Role::Tree } else { Role::List })
+            .aria_label(tr!(COMMON_CHANGED_FILES)),
+        )
     }
 }
 
@@ -318,7 +692,11 @@ impl DesktopView {
                 .font_family(code_font())
                 .text_size(px(githalo::code_style::font_size_px()))
                 .line_height(px(githalo::code_style::row_height_px()))
-                .child(compare_diff_list(lines.clone(), &f.diff_scroll))
+                .child(compare_diff_list(
+                    lines.clone(),
+                    &f.diff_scroll,
+                    &f.diff_scrollbar,
+                ))
                 .into_any_element(),
             Some(Patch::Lines(_)) => empty(tr!(COMMON_NO_TEXT_DIFF_FILE)).into_any_element(),
             Some(Patch::Error(e)) => empty(e.clone()).text_color(rgb(t.error)).into_any_element(),

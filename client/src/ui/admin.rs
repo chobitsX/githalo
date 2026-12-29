@@ -48,11 +48,16 @@ use gpui::{
     StyledText, Toggled, UniformListScrollHandle, Window, div, prelude::*, px, rgb, uniform_list,
 };
 
+use super::branch_compare::{
+    CompareFileRow, CompareFileTree, compare_dir_row, compare_file_header, compare_tree_file_row,
+    with_vertical_scrollbar,
+};
 use super::components::*;
 use super::file_icons::file_type_icon;
 use super::history::{code_font, mono_font};
 use super::operations::review_detail;
 use super::overlay::{Dialog, Overlay, dialog_heading};
+use super::scrollbar::ListScrollbar;
 use super::{Confirm, DesktopView, TextField, text_field};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -488,13 +493,14 @@ pub(super) fn compare_lines(diff: &str) -> CompareLines {
 pub(super) fn compare_diff_list(
     cached_lines: Rc<CompareLines>,
     scroll: &UniformListScrollHandle,
+    scrollbar: &ListScrollbar,
 ) -> AnyElement {
     let line_count = cached_lines.rows.len();
     let longest = cached_lines.longest;
     if line_count == 0 {
         return empty(tr!(COMMON_NO_TEXT_DIFF_FILE)).into_any_element();
     }
-    uniform_list("compare-diff-lines", line_count, move |range, _, _| {
+    let list = uniform_list("compare-diff-lines", line_count, move |range, _, _| {
         let t = theme();
         range
             .filter_map(|idx| {
@@ -523,8 +529,11 @@ pub(super) fn compare_diff_list(
     .with_width_from_item(Some(longest))
     .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
     .track_scroll(scroll)
-    .size_full()
-    .into_any_element()
+    .flex_1()
+    .min_h_0()
+    .min_w_0()
+    .h_full();
+    with_vertical_scrollbar(list, scroll, scrollbar, "compare-diff-scrollbar").into_any_element()
 }
 
 #[derive(Default)]
@@ -532,6 +541,22 @@ struct CompareDiffLinesCache {
     source: Option<std::sync::Weak<str>>,
     pending: Option<gpui::Task<()>>,
     lines: Rc<CompareLines>,
+}
+
+struct CompareDialogTreeCache {
+    request: Option<u64>,
+    grouped: bool,
+    tree: CompareFileTree,
+}
+
+impl Default for CompareDialogTreeCache {
+    fn default() -> Self {
+        Self {
+            request: None,
+            grouped: true,
+            tree: CompareFileTree::default(),
+        }
+    }
 }
 
 pub(super) struct CompareRevisionsDialog {
@@ -542,8 +567,11 @@ pub(super) struct CompareRevisionsDialog {
     pub(super) to_label: Option<String>,
     pub(super) to_working_tree: bool,
     pub(super) files_scroll: UniformListScrollHandle,
+    pub(super) files_scrollbar: ListScrollbar,
     pub(super) diff_scroll: UniformListScrollHandle,
+    pub(super) diff_scrollbar: ListScrollbar,
     diff_cache: Rc<RefCell<CompareDiffLinesCache>>,
+    tree_cache: Rc<RefCell<CompareDialogTreeCache>>,
 }
 
 fn comparison_ref(
@@ -563,66 +591,11 @@ fn comparison_ref(
         .tooltip(shared_tooltip(label))
 }
 
-fn comparison_path_parts(path: &str) -> (&str, &str) {
+pub(super) fn comparison_path_parts(path: &str) -> (&str, &str) {
     match path.rfind(std::path::is_separator) {
         Some(i) => path.split_at(i + 1),
         None => ("", path),
     }
-}
-
-fn comparison_file_row(
-    id: (&'static str, usize),
-    file: &ChangedFile,
-    selected: bool,
-) -> gpui::Stateful<Div> {
-    let t = theme();
-    let color = match file.status.as_bytes().first() {
-        Some(b'A') => t.success,
-        Some(b'D') => t.error,
-        Some(b'R' | b'C') => t.warning,
-        _ => t.link,
-    };
-    let path = SharedString::from(file.path.display().to_string());
-    let (directory, name) = comparison_path_parts(&path);
-    // Give the basename first claim on the available width. Only shorten it
-    // when it cannot fit even with the entire directory hidden.
-    let label = div()
-        .flex()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .when(!directory.is_empty(), |row| {
-            row.child(elide(directory.to_owned()).text_ellipsis_middle())
-        })
-        .child(
-            elide(name.to_owned())
-                .flex_shrink_0()
-                .max_w_full()
-                .text_ellipsis_middle(),
-        );
-    div()
-        .id(id)
-        .tooltip(shared_tooltip(path))
-        .w_full()
-        .min_w_0()
-        .overflow_hidden()
-        .h(px(26.))
-        .px(px(6.))
-        .rounded(px(4.))
-        .when(selected, |r| r.bg(rgb(t.active)))
-        .hover(move |s| s.bg(rgb(if selected { t.active } else { t.hover })))
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .child(
-            div()
-                .w(px(18.))
-                .flex_shrink_0()
-                .text_size(px(10.5))
-                .text_color(rgb(color))
-                .child(file.status.clone()),
-        )
-        .child(label)
 }
 
 pub(super) struct TagsDialog {
@@ -1631,8 +1604,11 @@ impl DesktopView {
                 to_label,
                 to_working_tree: false,
                 files_scroll: UniformListScrollHandle::new(),
+                files_scrollbar: ListScrollbar::default(),
                 diff_scroll: UniformListScrollHandle::new(),
+                diff_scrollbar: ListScrollbar::default(),
                 diff_cache: Default::default(),
+                tree_cache: Default::default(),
             }),
             window,
             cx,
@@ -1666,8 +1642,11 @@ impl DesktopView {
                 to_label: Some(tr!(SETTINGS_WORKING_TREE).to_owned()),
                 to_working_tree: true,
                 files_scroll: UniformListScrollHandle::new(),
+                files_scrollbar: ListScrollbar::default(),
                 diff_scroll: UniformListScrollHandle::new(),
+                diff_scrollbar: ListScrollbar::default(),
                 diff_cache: Default::default(),
+                tree_cache: Default::default(),
             }),
             window,
             cx,
@@ -2800,6 +2779,67 @@ impl DesktopView {
 
         let body: AnyElement = match data {
             Some(data) => {
+                let list_request = state.compare_list_request();
+                let tree = {
+                    let mut cache = dialog.tree_cache.borrow_mut();
+                    if cache.request != Some(list_request) {
+                        cache.request = Some(list_request);
+                        cache.tree = CompareFileTree::new(&data.files, cache.grouped);
+                    }
+                    cache.tree.clone()
+                };
+                let left_header = compare_file_header(
+                    &tree,
+                    super::branch_compare::CompareFileHeaderActions {
+                        id_prefix: "compare-dialog-files-header",
+                        file_count: data.files.len(),
+                        busy: false,
+                        on_expand_all: Rc::new(|view, cx| {
+                            if let Some(Overlay::Dialog(Dialog::CompareRevisions(d))) =
+                                &view.overlay
+                                && d.tree_cache.borrow_mut().tree.expand_all()
+                            {
+                                cx.notify();
+                            }
+                        }),
+                        on_collapse_all: Rc::new(|view, cx| {
+                            if let Some(Overlay::Dialog(Dialog::CompareRevisions(d))) =
+                                &view.overlay
+                                && d.tree_cache.borrow_mut().tree.collapse_all()
+                            {
+                                cx.notify();
+                            }
+                        }),
+                        on_set_grouped: Rc::new(|view, grouped, cx| {
+                            let selected_index =
+                                view.workspace.repo_ops.compare.as_ref().and_then(|data| {
+                                    data.selected_file
+                                        .as_ref()
+                                        .and_then(|sel| data.files.iter().position(|f| f == sel))
+                                });
+                            if let Some(Overlay::Dialog(Dialog::CompareRevisions(d))) =
+                                &mut view.overlay
+                            {
+                                let (changed, target_row) = {
+                                    let mut cache = d.tree_cache.borrow_mut();
+                                    cache.grouped = grouped;
+                                    let changed = cache.tree.set_grouped(grouped);
+                                    let target_row =
+                                        selected_index.and_then(|idx| cache.tree.row_for_file(idx));
+                                    (changed, target_row)
+                                };
+                                if changed {
+                                    d.files_scrollbar = ListScrollbar::default();
+                                    if let Some(row) = target_row {
+                                        d.files_scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+                                    }
+                                    cx.notify();
+                                }
+                            }
+                        }),
+                    },
+                    cx,
+                );
                 let left_content: AnyElement = if data.files.is_empty() {
                     empty(if to_wt {
                         tr!(SETTINGS_NO_DIFFERENCES_WORKING_TREE)
@@ -2808,78 +2848,160 @@ impl DesktopView {
                     })
                     .into_any_element()
                 } else {
-                    let file_count = data.files.len();
+                    let rows = tree.rows_arc();
+                    let row_count = rows.len();
+                    let grouped = tree.is_grouped();
+                    let has_dirs = tree.has_directories();
                     let weak_view = cx.weak_entity();
                     let target = dialog.target.clone();
                     let from_oid = dialog.from_oid.clone();
                     let to_oid = dialog.to_oid.clone();
-                    uniform_list("compare-file-list", file_count, move |range, window, cx| {
-                        let Some(entity) = weak_view.upgrade() else {
-                            return Vec::new();
-                        };
-                        let view = entity.read(cx);
-                        let Some(cmp) = view.workspace.repo_ops.compare.as_ref().filter(|c| {
-                            c.target == target
-                                && c.from_oid == from_oid
-                                && c.to_oid == to_oid
-                                && c.to_working_tree == to_wt
-                        }) else {
-                            return Vec::new();
-                        };
-                        range
-                            .filter_map(|idx| {
-                                let file = cmp.files.get(idx)?;
-                                let selected = cmp.selected_file.as_ref() == Some(file);
-                                let click_target = target.clone();
-                                let click_from = from_oid.clone();
-                                let click_to = to_oid.clone();
-                                let click_file = file.clone();
-                                Some(
-                                    comparison_file_row(("compare-file", idx), file, selected)
-                                        .on_click(window.listener_for(
-                                            &entity,
-                                            move |view, _, _, cx| {
-                                                if to_wt {
-                                                    view.dispatch_repo_op(
-                                                        RepoOpAction::LoadCompareWorkingTreeDiff {
-                                                            target: click_target.clone(),
-                                                            from_oid: click_from.clone(),
-                                                            file: click_file.clone(),
-                                                        },
-                                                        cx,
-                                                    );
-                                                } else {
-                                                    view.dispatch_repo_op(
-                                                        RepoOpAction::LoadCompareDiff {
-                                                            target: click_target.clone(),
-                                                            from_oid: click_from.clone(),
-                                                            to_oid: click_to.clone(),
-                                                            file: click_file.clone(),
-                                                        },
-                                                        cx,
-                                                    );
-                                                }
-                                            },
-                                        ))
-                                        .into_any_element(),
-                                )
-                            })
-                            .collect()
-                    })
-                    .track_scroll(&dialog.files_scroll)
-                    .size_full()
+                    let list =
+                        uniform_list("compare-file-list", row_count, move |range, window, cx| {
+                            let Some(entity) = weak_view.upgrade() else {
+                                return Vec::new();
+                            };
+                            let view = entity.read(cx);
+                            let Some(cmp) = view.workspace.repo_ops.compare.as_ref().filter(|c| {
+                                c.target == target
+                                    && c.from_oid == from_oid
+                                    && c.to_oid == to_oid
+                                    && c.to_working_tree == to_wt
+                            }) else {
+                                return Vec::new();
+                            };
+                            range
+                                .filter_map(|idx| match rows.get(idx)? {
+                                    CompareFileRow::Directory {
+                                        path,
+                                        label,
+                                        depth,
+                                        expanded,
+                                        file_count,
+                                    } => {
+                                        let dir_path = path.clone();
+                                        Some(
+                                            compare_dir_row(
+                                                ("compare-dir", idx),
+                                                path,
+                                                label,
+                                                *depth,
+                                                *expanded,
+                                                *file_count,
+                                                26.,
+                                                true,
+                                            )
+                                            .on_click(window.listener_for(
+                                                &entity,
+                                                move |view, _, _, cx| {
+                                                    if let Some(Overlay::Dialog(
+                                                        Dialog::CompareRevisions(d),
+                                                    )) = &view.overlay
+                                                    {
+                                                        d.tree_cache
+                                                            .borrow_mut()
+                                                            .tree
+                                                            .toggle_dir(&dir_path);
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .into_any_element(),
+                                        )
+                                    }
+                                    CompareFileRow::File {
+                                        source_index,
+                                        depth,
+                                    } => {
+                                        let source_index = *source_index;
+                                        let file = cmp.files.get(source_index)?;
+                                        let selected = cmp.selected_file.as_ref() == Some(file);
+                                        let click_target = target.clone();
+                                        let click_from = from_oid.clone();
+                                        let click_to = to_oid.clone();
+                                        let click_file = file.clone();
+                                        Some(
+                                            compare_tree_file_row(
+                                                ("compare-file", source_index),
+                                                file,
+                                                *depth,
+                                                grouped,
+                                                has_dirs,
+                                                selected,
+                                                26.,
+                                                true,
+                                            )
+                                            .on_click(window.listener_for(
+                                                &entity,
+                                                move |view, _, _, cx| {
+                                                    if let Some(Overlay::Dialog(
+                                                        Dialog::CompareRevisions(d),
+                                                    )) = &mut view.overlay
+                                                    {
+                                                        d.diff_scroll =
+                                                            UniformListScrollHandle::new();
+                                                        d.diff_scrollbar = ListScrollbar::default();
+                                                    }
+                                                    if to_wt {
+                                                        view.dispatch_repo_op(
+                                                            RepoOpAction::LoadCompareWorkingTreeDiff {
+                                                                target: click_target.clone(),
+                                                                from_oid: click_from.clone(),
+                                                                file: click_file.clone(),
+                                                            },
+                                                            cx,
+                                                        );
+                                                    } else {
+                                                        view.dispatch_repo_op(
+                                                            RepoOpAction::LoadCompareDiff {
+                                                                target: click_target.clone(),
+                                                                from_oid: click_from.clone(),
+                                                                to_oid: click_to.clone(),
+                                                                file: click_file.clone(),
+                                                            },
+                                                            cx,
+                                                        );
+                                                    }
+                                                },
+                                            ))
+                                            .into_any_element(),
+                                        )
+                                    }
+                                })
+                                .collect()
+                        })
+                        .track_scroll(&dialog.files_scroll)
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .h_full()
+                        .pl(px(4.))
+                        .py(px(4.));
+                    with_vertical_scrollbar(
+                        list,
+                        &dialog.files_scroll,
+                        &dialog.files_scrollbar,
+                        "compare-files-scrollbar",
+                    )
+                    .id("compare-dialog-files-container")
+                    .role(if grouped { Role::Tree } else { Role::List })
+                    .aria_label(tr!(COMMON_CHANGED_FILES))
                     .into_any_element()
                 };
 
                 let left = div()
                     .w(self.comparison_file_column_width.max(px(160.)))
                     .h(body_h)
+                    .flex()
+                    .flex_col()
+                    .min_h_0()
+                    .overflow_hidden()
                     .flex_shrink_0()
                     .rounded(px(6.))
                     .bg(rgb(theme().panel))
                     .border_1()
                     .border_color(rgb(theme().border))
-                    .p(px(5.))
+                    .child(left_header)
                     .child(left_content);
 
                 let images = data.selected_file.as_ref().and_then(|file| {
@@ -2940,7 +3062,7 @@ impl DesktopView {
                     if cache.pending.is_some() {
                         empty(tr!(SETTINGS_LOADING_DIFF_ACTION)).into_any_element()
                     } else {
-                        compare_diff_list(cached_lines, &dialog.diff_scroll)
+                        compare_diff_list(cached_lines, &dialog.diff_scroll, &dialog.diff_scrollbar)
                     }
                 } else {
                     div()
@@ -3003,7 +3125,7 @@ impl DesktopView {
         let fs_to = dialog.to_oid.clone();
         let fs_from_label = from_short.clone();
         let fs_to_label = to_short.clone();
-        let comparison_files_scroll = dialog.files_scroll.clone();
+        let fs_tree_cache = dialog.tree_cache.clone();
 
         div()
             .flex()
@@ -3068,6 +3190,23 @@ impl DesktopView {
                                     else {
                                         return;
                                     };
+                                    let mut tree = {
+                                        let cache = fs_tree_cache.borrow();
+                                        if cache.request
+                                            == Some(view.workspace.repo_ops.compare_list_request())
+                                        {
+                                            cache.tree.clone()
+                                        } else {
+                                            CompareFileTree::new(&data.files, cache.grouped)
+                                        }
+                                    };
+                                    let files: Arc<[ChangedFile]> = data.files.clone().into();
+                                    let files_scroll = UniformListScrollHandle::new();
+                                    if let Some(index) = files.iter().position(|f| f == &cmp_file)
+                                        && let Some(row) = tree.reveal(index, &cmp_file.path)
+                                    {
+                                        files_scroll.scroll_to_item(row, ScrollStrategy::Center);
+                                    }
                                     view.comparison_sidebar = Some(super::ComparisonSidebar {
                                         target: fs_target.clone(),
                                         from_oid: fs_from.clone(),
@@ -3075,8 +3214,10 @@ impl DesktopView {
                                         from_label: fs_from_label.clone(),
                                         to_label: fs_to_label.clone(),
                                         to_working_tree: to_wt,
-                                        files: data.files.clone().into(),
-                                        files_scroll: comparison_files_scroll.clone(),
+                                        files,
+                                        tree,
+                                        files_scroll,
+                                        files_scrollbar: ListScrollbar::default(),
                                         selected_file: Some(cmp_file.clone()),
                                         tab_id: 0,
                                     });
@@ -3567,6 +3708,10 @@ impl DesktopView {
         };
         let files = sidebar.files.clone();
         let list_files = files.clone();
+        let rows = sidebar.tree.rows_arc();
+        let row_count = rows.len();
+        let grouped = sidebar.tree.is_grouped();
+        let has_dirs = sidebar.tree.has_directories();
         let target = sidebar.target.clone();
         let from_oid = sidebar.from_oid.clone();
         let to_oid = sidebar.to_oid.clone();
@@ -3575,10 +3720,58 @@ impl DesktopView {
             .comparison_file_column_width
             .max(px(160.))
             .min((viewport_width - px(360.)).max(px(160.)));
+        let header_bar = compare_file_header(
+            &sidebar.tree,
+            super::branch_compare::CompareFileHeaderActions {
+                id_prefix: "fullscreen-compare-files-header",
+                file_count: files.len(),
+                busy: false,
+                on_expand_all: Rc::new(move |view, cx| {
+                    if let Some(sidebar) = view
+                        .comparison_sidebar
+                        .as_mut()
+                        .filter(|s| s.tab_id == tab_id)
+                        && sidebar.tree.expand_all()
+                    {
+                        cx.notify();
+                    }
+                }),
+                on_collapse_all: Rc::new(move |view, cx| {
+                    if let Some(sidebar) = view
+                        .comparison_sidebar
+                        .as_mut()
+                        .filter(|s| s.tab_id == tab_id)
+                        && sidebar.tree.collapse_all()
+                    {
+                        cx.notify();
+                    }
+                }),
+                on_set_grouped: Rc::new(move |view, grouped, cx| {
+                    if let Some(sidebar) = view
+                        .comparison_sidebar
+                        .as_mut()
+                        .filter(|s| s.tab_id == tab_id)
+                        && sidebar.tree.set_grouped(grouped)
+                    {
+                        sidebar.files_scrollbar = ListScrollbar::default();
+                        if let Some(selected) = sidebar.selected_file.as_ref()
+                            && let Some(index) = sidebar.files.iter().position(|f| f == selected)
+                            && let Some(row) = sidebar.tree.row_for_file(index)
+                        {
+                            sidebar
+                                .files_scroll
+                                .scroll_to_item(row, ScrollStrategy::Nearest);
+                        }
+                        cx.notify();
+                    }
+                }),
+            },
+            cx,
+        );
         let weak_view = cx.weak_entity();
         let list = uniform_list(
             ("fullscreen-compare-files", tab_id),
-            list_files.len(),
+            row_count,
             move |range, window, cx| {
                 let Some(entity) = weak_view.upgrade() else {
                     return Vec::new();
@@ -3592,15 +3785,61 @@ impl DesktopView {
                     return Vec::new();
                 };
                 range
-                    .filter_map(|idx| {
-                        let file = list_files.get(idx)?;
-                        let selected = current.selected_file.as_ref() == Some(file);
-                        let click_file = file.clone();
-                        let click_target = target.clone();
-                        let click_from_oid = from_oid.clone();
-                        let click_to_oid = to_oid.clone();
-                        Some(
-                            comparison_file_row(("fullscreen-compare-file", idx), file, selected)
+                    .filter_map(|idx| match rows.get(idx)? {
+                        CompareFileRow::Directory {
+                            path,
+                            label,
+                            depth,
+                            expanded,
+                            file_count,
+                        } => {
+                            let dir_path = path.clone();
+                            Some(
+                                compare_dir_row(
+                                    ("fullscreen-compare-dir", idx),
+                                    path,
+                                    label,
+                                    *depth,
+                                    *expanded,
+                                    *file_count,
+                                    26.,
+                                    true,
+                                )
+                                .on_click(window.listener_for(&entity, move |view, _, _, cx| {
+                                    if let Some(sidebar) = view
+                                        .comparison_sidebar
+                                        .as_mut()
+                                        .filter(|s| s.tab_id == tab_id)
+                                    {
+                                        sidebar.tree.toggle_dir(&dir_path);
+                                        cx.notify();
+                                    }
+                                }))
+                                .into_any_element(),
+                            )
+                        }
+                        CompareFileRow::File {
+                            source_index,
+                            depth,
+                        } => {
+                            let source_index = *source_index;
+                            let file = list_files.get(source_index)?;
+                            let selected = current.selected_file.as_ref() == Some(file);
+                            let click_file = file.clone();
+                            let click_target = target.clone();
+                            let click_from_oid = from_oid.clone();
+                            let click_to_oid = to_oid.clone();
+                            Some(
+                                compare_tree_file_row(
+                                    ("fullscreen-compare-file", source_index),
+                                    file,
+                                    *depth,
+                                    grouped,
+                                    has_dirs,
+                                    selected,
+                                    26.,
+                                    true,
+                                )
                                 .on_click(window.listener_for(
                                     &entity,
                                     move |view, _, window, cx| {
@@ -3616,22 +3855,32 @@ impl DesktopView {
                                     },
                                 ))
                                 .into_any_element(),
-                        )
+                            )
+                        }
                     })
                     .collect()
             },
         )
         .track_scroll(&sidebar.files_scroll)
-        .size_full();
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .h_full()
+        .pl(px(4.))
+        .py(px(4.));
         let list_panel = div()
             .w(width)
             .h_full()
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_hidden()
             .flex_shrink_0()
             .rounded(px(6.))
             .bg(rgb(theme().panel))
             .border_1()
             .border_color(rgb(theme().border))
-            .p(px(5.))
+            .child(header_bar)
             .child(if files.is_empty() {
                 empty(if to_working_tree {
                     tr!(SETTINGS_NO_DIFFERENCES_WORKING_TREE)
@@ -3640,7 +3889,16 @@ impl DesktopView {
                 })
                 .into_any_element()
             } else {
-                list.into_any_element()
+                with_vertical_scrollbar(
+                    list,
+                    &sidebar.files_scroll,
+                    &sidebar.files_scrollbar,
+                    ("fullscreen-compare-files-scrollbar", tab_id),
+                )
+                .id(("fullscreen-compare-files-container", tab_id))
+                .role(if grouped { Role::Tree } else { Role::List })
+                .aria_label(tr!(COMMON_CHANGED_FILES))
+                .into_any_element()
             });
         let sash = vertical_splitter(
             "fullscreen-compare-files-sash",
@@ -7575,9 +7833,23 @@ mod comparison_tests {
             status: "M".into(),
             previous_path: None,
         };
-        let mut row = comparison_file_row(("file", 0), &file, true);
+        let mut row =
+            compare_tree_file_row(("file", 0usize), &file, 0, false, true, true, 26., true);
         let style = row.style();
         assert_eq!(style.overflow.x, Some(gpui::Overflow::Hidden));
         assert_eq!(style.size.width, Some(gpui::relative(1.).into()));
+        let mut dir_row = compare_dir_row(
+            ("dir", 0usize),
+            "src/Windows 目录",
+            "src/Windows 目录",
+            0,
+            true,
+            1,
+            26.,
+            true,
+        );
+        let dir_style = dir_row.style();
+        assert_eq!(dir_style.overflow.x, Some(gpui::Overflow::Hidden));
+        assert_eq!(dir_style.size.width, Some(gpui::relative(1.).into()));
     }
 }

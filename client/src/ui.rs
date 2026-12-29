@@ -125,7 +125,9 @@ pub(super) struct ComparisonSidebar {
     pub(super) to_label: String,
     pub(super) to_working_tree: bool,
     pub(super) files: Arc<[ChangedFile]>,
+    tree: branch_compare::CompareFileTree,
     pub(super) files_scroll: UniformListScrollHandle,
+    files_scrollbar: scrollbar::ListScrollbar,
     pub(super) selected_file: Option<ChangedFile>,
     pub(super) tab_id: u64,
 }

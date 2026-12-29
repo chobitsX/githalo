@@ -424,6 +424,10 @@ pub struct RepoOpsState {
 }
 
 impl RepoOpsState {
+    pub fn compare_list_request(&self) -> u64 {
+        self.compare_request
+    }
+
     pub fn comparison_request(&self) -> u64 {
         self.compare_diff_request
     }
