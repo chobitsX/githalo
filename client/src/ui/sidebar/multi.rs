@@ -299,10 +299,15 @@ impl DesktopView {
             .to_owned();
         let tip = repo.target.root.display().to_string();
         let metrics = self.repo_tree_metrics(window);
-        let stacked = stacked_repo_rows(
-            self.sidebar_width_for(window.viewport_size().width),
-            window.rem_size(),
-        );
+        let width = self.sidebar_width_for(window.viewport_size().width);
+        let tree = match self.sidebar_board_cache.rows[ix] {
+            SidebarRow::Repo { line, .. } => line,
+            _ => None,
+        };
+        let stacked = stacked_repo_rows(width, window.rem_size())
+            || tree.is_some_and(|l| {
+                l.content_width(width, window.rem_size()) < window.rem_size() * 15.
+            });
         let two_lines = nested_total > 0 || stacked || repo.historical;
         let height = if two_lines {
             rems(2.8125)
@@ -311,101 +316,103 @@ impl DesktopView {
         } else {
             rems(1.75)
         };
-        let row = div()
-            .id(("batch-repo", key))
-            .role(Role::CheckBox)
-            .aria_label(label.clone())
-            .aria_description(tip.clone())
-            .aria_toggled(if checked {
-                Toggled::True
-            } else {
-                Toggled::False
-            })
-            .tooltip(tooltip(tip))
-            .flex()
-            .items_center()
-            .gap(px(7.))
-            .px(px(7.))
-            .h(height)
-            .min_w_0()
-            .w_full()
-            .rounded(px(5.))
-            .when(checked, |b| b.bg(rgb(t.brand_bg)))
-            .when(cursor, |b| b.bg(rgb(t.active)))
-            .map(|b| Control::row(b, cursor || checked, matched))
-            .when(matched, |b| {
-                b.cursor_pointer()
-                    .tab_index(0)
-                    .on_click(
-                        window.listener_for(entity, move |v, e: &gpui::ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            if e.click_count() <= 1 {
-                                v.pick_repo(id, ix, e.modifiers().shift, cx);
-                            }
-                        }),
-                    )
-            })
-            .when(parent.is_none(), |b| {
-                if nested_total > 0 {
-                    b.child(
-                        icon_button(
-                            ("batch-disclosure", key),
-                            if expanded {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            },
-                            tr!(SIDEBAR_TOGGLE_NESTED_REPOSITORIES),
-                        )
-                        .size(px(16.))
-                        .cursor_pointer()
+        let row =
+            div()
+                .id(("batch-repo", key))
+                .role(Role::CheckBox)
+                .aria_label(label.clone())
+                .aria_description(tip.clone())
+                .aria_toggled(if checked {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
+                .tooltip(tooltip(tip))
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .px(px(7.))
+                .h(height)
+                .min_w_0()
+                .w_full()
+                .rounded(px(5.))
+                .when(checked, |b| b.bg(rgb(t.brand_bg)))
+                .when(cursor, |b| b.bg(rgb(t.active)))
+                .map(|b| Control::row(b, cursor || checked, matched))
+                .when(matched, |b| {
+                    b.cursor_pointer()
+                        .tab_index(0)
                         .on_click(window.listener_for(
                             entity,
-                            move |v, _, _, cx| {
+                            move |v, e: &gpui::ClickEvent, _, cx| {
                                 cx.stop_propagation();
-                                v.dispatch(Action::ToggleNested(id), cx);
+                                if e.click_count() <= 1 {
+                                    v.pick_repo(id, ix, e.modifiers().shift, cx);
+                                }
                             },
-                        )),
-                    )
-                } else {
-                    b.child(div().size(px(16.)).flex_shrink_0())
-                }
-            })
-            .child(check_indicator(checked).when(!matched, |c| c.opacity(0.3)))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .when(two_lines, |b| b.flex_col())
-                    .when(!two_lines, |b| b.items_center().gap(px(7.)))
-                    .child(
-                        elide(label)
-                            .text_ellipsis_middle()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_size(rems(0.79)),
-                    )
-                    .when(!branch.is_empty(), |b| {
-                        b.child(
-                            elide(branch)
-                                .text_ellipsis_middle()
-                                .when(!two_lines, |e| e.flex_1())
-                                .text_color(rgb(t.subtle))
-                                .text_size(rems(0.71)),
-                        )
-                    }),
-            )
-            .when(repo_is_dirty(repo), |b| {
-                b.child(icon_sized(Icon::File, t.warning, 13.))
-            })
-            .when_some(repo.counts.filter(|c| c.behind > 0), |b, c| {
-                b.child(
-                    elide(format!("↓{}", c.behind))
-                        .text_color(rgb(t.link))
-                        .text_size(rems(0.73)),
+                        ))
+                })
+                .when(
+                    parent.is_none() && (tree.is_none() || nested_total > 0),
+                    |b| {
+                        if nested_total > 0 {
+                            b.child(
+                                icon_button(
+                                    ("batch-disclosure", key),
+                                    if expanded {
+                                        Icon::ChevronDown
+                                    } else {
+                                        Icon::ChevronRight
+                                    },
+                                    tr!(SIDEBAR_TOGGLE_NESTED_REPOSITORIES),
+                                )
+                                .size(px(16.))
+                                .cursor_pointer()
+                                .on_click(window.listener_for(entity, move |v, _, w, cx| {
+                                    cx.stop_propagation();
+                                    v.toggle_nested_view(id, group, w, cx);
+                                })),
+                            )
+                        } else {
+                            b.child(div().size(px(16.)).flex_shrink_0())
+                        }
+                    },
                 )
-            });
-        if parent.is_some() {
+                .child(check_indicator(checked).when(!matched, |c| c.opacity(0.3)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .when(two_lines, |b| b.flex_col())
+                        .when(!two_lines, |b| b.items_center().gap(px(7.)))
+                        .child(
+                            elide(label)
+                                .text_ellipsis_middle()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(rems(0.79)),
+                        )
+                        .when(!branch.is_empty(), |b| {
+                            b.child(
+                                elide(branch)
+                                    .text_ellipsis_middle()
+                                    .when(!two_lines, |e| e.flex_1())
+                                    .text_color(rgb(t.subtle))
+                                    .text_size(rems(0.71)),
+                            )
+                        }),
+                )
+                .when(repo_is_dirty(repo), |b| {
+                    b.child(icon_sized(Icon::File, t.warning, 13.))
+                })
+                .when_some(repo.counts.filter(|c| c.behind > 0), |b, c| {
+                    b.child(
+                        elide(format!("↓{}", c.behind))
+                            .text_color(rgb(t.link))
+                            .text_size(rems(0.73)),
+                    )
+                });
+        if parent.is_some() && tree.is_none() {
             nested_tree_row_shell(metrics, px(0.), row).into_any_element()
         } else {
             row.into_any_element()

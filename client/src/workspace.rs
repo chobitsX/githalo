@@ -523,6 +523,10 @@ enum Event {
         serial: u64,
         result: Result<Box<ContainerDiscovery>, String>,
     },
+    DirectoryReady {
+        catalog: u64,
+        views: Vec<(DirectoryScope, DirectoryView)>,
+    },
     DirectorySaved {
         edit: DirectoryPreference,
         serial: u64,
@@ -1217,12 +1221,12 @@ impl Workspace {
     pub fn group_directory_selection(&self, group: &GroupView) -> Option<bool> {
         let scope = DirectoryScope::Group(group.id);
         let top = self.directory_view(scope);
-        let mut choice = top.filter(|v| !v.nodes.is_empty()).map(|v| v.enabled);
+        let mut choice = top.filter(|v| v.has_folders()).map(|v| v.enabled);
         for &parent in &group.members {
             let children = DirectoryScope::Parent(parent);
             if self
                 .directory_view(children)
-                .is_none_or(|v| v.nodes.is_empty())
+                .is_none_or(|v| !v.has_folders())
             {
                 continue;
             }
@@ -1746,39 +1750,16 @@ impl Workspace {
             Action::RenameProjectEntry { from, to } => self.rename_project_entry(from, to),
             Action::DeleteProjectEntry(path) => self.delete_project_entry(path),
             Action::ToggleNested(parent) => {
-                let mut next_expanded = None;
-                let mut children_to_refresh = Vec::new();
-                if let Some(entry) = self.nested.get_mut(&parent) {
-                    entry.expanded = !entry.expanded;
-                    next_expanded = Some(entry.expanded);
-                    if entry.expanded {
-                        children_to_refresh = entry.children.clone();
-                    }
-                }
-                if let Some(expanded) = next_expanded {
-                    self.bump_board_version();
-                    self.runtime.store(move |db| {
-                        db.set_nested_expanded(parent, expanded)
-                            .map_err(|e| e.to_string())?;
-                        Ok(Event::Noop)
-                    });
-                    for child in children_to_refresh {
-                        if !self.item_visible(DirectoryScope::Parent(parent), child) {
-                            continue;
-                        }
-                        if self.repo(child).is_some_and(|r| r.stale || !r.has_status()) {
-                            self.start_status_if_changed(child);
-                        }
-                        if Some(child) != self.selected
-                            && self
-                                .repo(child)
-                                .is_some_and(|r| r.dirty_stale || r.local_changes.is_none())
-                        {
-                            self.start_dirty_check(child);
-                        }
-                    }
-                } else {
-                    self.edit_catalog(move |db| db.toggle_nested_expanded(parent));
+                if self.toggle_nested_outline(parent)
+                    && let Some(entry) = self.nested.get(&parent)
+                {
+                    let ids = entry
+                        .children
+                        .iter()
+                        .copied()
+                        .filter(|id| self.item_visible(DirectoryScope::Parent(parent), *id))
+                        .collect::<Vec<_>>();
+                    self.check_visible_directories(&ids);
                 }
             }
             Action::ScanNested(parent) => {
@@ -1962,7 +1943,8 @@ impl Workspace {
     pub fn apply_to_view(&mut self, update: Update) -> bool {
         if matches!(
             &update.0,
-            Event::Fetched { silent: true, .. }
+            Event::DirtyCount { result: Err(_), .. }
+                | Event::Fetched { silent: true, .. }
                 | Event::FetchedAll { silent: true, .. }
                 | Event::FetchTime { .. }
                 | Event::BranchCounts { .. }
@@ -2150,6 +2132,11 @@ impl Workspace {
                 outcome,
                 manual,
             } => self.apply_nested_scan(target, outcome, manual),
+            Event::DirectoryReady { catalog, views } => {
+                if self.catalog_version == catalog {
+                    self.finish_directories(views);
+                }
+            }
             Event::DirectorySaved {
                 edit: key,
                 serial,
@@ -2330,6 +2317,10 @@ impl Workspace {
                 expanded: board.ungrouped_expanded,
                 members,
             });
+        }
+        // A newer click may have overtaken the registry snapshot.
+        if !self.pending_directories.is_empty() {
+            self.prepare_directories(None);
         }
         self.rebuild_auto_fetch_scope();
         let startup = self.preferred_start.take();

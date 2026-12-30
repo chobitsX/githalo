@@ -1,5 +1,4 @@
-//! Presentation only. Derive a bounded directory outline from the registered
-//! paths on the registry worker, without walking the filesystem.
+//! Presentation only. Derive an on-demand tree from registered paths, without disk scans.
 use super::{GroupContainer, GroupId, Registry, RegistryGroup, RegistryNested, Result};
 use crate::worktree::{WorktreeId, WorktreeTarget};
 use rusqlite::{Connection, params};
@@ -171,28 +170,58 @@ pub struct DirectoryNode {
     pub key: Arc<str>,
     pub name: Arc<str>,
     pub parent: Option<usize>,
+    pub depth: usize,
+    /// Only true between two unbranched, repository-free transit folders.
+    /// Computed before filtering so a hidden sibling cannot change the path.
+    pub join_next: bool,
+    /// A repository that occupies this directory's own row.
+    pub repo: Option<WorktreeId>,
+    /// Exclusive end of this subtree in preorder.
+    pub end: usize,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 struct Entry {
-    folder: Option<usize>,
     flat_label: Option<Arc<str>>,
-    tree_label: Option<Arc<str>>,
+    outside: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DirectoryView {
     pub enabled: bool,
-    // A stored flat choice must override an existing parent's directory view.
+    pub shared: bool,
     pub(crate) explicit: bool,
     pub collapsed: BTreeSet<String>,
     pub nodes: Vec<DirectoryNode>,
+    owners: BTreeMap<WorktreeId, usize>,
+    folders: BTreeMap<WorktreeId, usize>,
+    aliases: BTreeMap<Arc<str>, usize>,
+    by_key: BTreeMap<Arc<str>, usize>,
     entries: BTreeMap<WorktreeId, Entry>,
+    // Shared only while a worker is materializing the tree.
+    pub(crate) pending: Option<Arc<DirectoryPlan>>,
+    pub(crate) building: bool,
 }
 
 impl DirectoryView {
+    pub fn has_folders(&self) -> bool {
+        self.pending.is_some() || !self.nodes.is_empty()
+    }
+
+    pub fn branch(&self, id: WorktreeId) -> Option<usize> {
+        self.owners.get(&id).copied()
+    }
+
     pub fn folder(&self, id: WorktreeId) -> Option<usize> {
-        self.entries.get(&id)?.folder
+        self.folders.get(&id).copied()
+    }
+
+    pub fn index(&self, key: &str) -> Option<usize> {
+        self.by_key.get(key).copied()
+    }
+
+    pub fn ancestors(&self, id: WorktreeId) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.folder(id), |&i| self.nodes[i].parent)
     }
 
     pub fn label(&self, id: WorktreeId) -> Option<&str> {
@@ -200,33 +229,26 @@ impl DirectoryView {
     }
 
     pub fn label_for(&self, id: WorktreeId, by_folder: bool) -> Option<&str> {
-        let e = self.entries.get(&id)?;
-        if by_folder {
-            e.tree_label.as_deref()
+        let entry = self.entries.get(&id)?;
+        if by_folder && !entry.outside {
+            None
         } else {
-            e.flat_label.as_deref()
+            entry.flat_label.as_deref()
         }
     }
 
     pub fn contains(&self, folder: usize, id: WorktreeId) -> bool {
-        self.folder(id)
-            .is_some_and(|i| i == folder || self.nodes[i].parent == Some(folder))
-    }
-
-    pub(crate) fn members_in(&self, folder: usize) -> Vec<WorktreeId> {
-        self.entries
-            .keys()
-            .copied()
-            .filter(|&id| self.contains(folder, id))
-            .collect()
+        self.nodes.get(folder).is_some_and(|n| {
+            self.folder(id)
+                .is_some_and(|i| (folder..n.end).contains(&i))
+        })
     }
 
     pub fn path_visible(&self, id: WorktreeId) -> bool {
         !self.enabled
-            || self.folder(id).is_none_or(|i| {
-                let visible = |at: usize| !self.collapsed.contains(self.nodes[at].key.as_ref());
-                visible(i) && self.nodes[i].parent.is_none_or(visible)
-            })
+            || self
+                .ancestors(id)
+                .all(|i| !self.collapsed.contains(self.nodes[i].key.as_ref()))
     }
 }
 
@@ -236,6 +258,9 @@ type Nested = BTreeMap<WorktreeId, RegistryNested>;
 pub struct DirectoryIndex {
     pub views: BTreeMap<DirectoryScope, DirectoryView>,
     members: MemberModes,
+    // Members explicitly listed alongside their own nested parent. Keep
+    // both memberships in storage and give the tree one navigation target.
+    pub(crate) overlaps: BTreeMap<(Option<GroupId>, WorktreeId), WorktreeId>,
     // The original associations stay intact for detach and removal.
     pub(crate) projected: Option<Nested>,
     pub(crate) source: BTreeMap<(WorktreeId, WorktreeId), WorktreeId>,
@@ -314,7 +339,7 @@ impl DirectoryIndex {
                 view.explicit = state.modes.contains_key(&scope.key());
                 view.enabled = state.modes.get(&scope.key()).copied().unwrap_or(bound);
                 view.collapsed = state.folds.remove(&scope.key()).unwrap_or_default();
-                if !view.nodes.is_empty()
+                if view.has_folders()
                     || !view.entries.is_empty()
                     || view.explicit
                     || view.enabled
@@ -345,6 +370,53 @@ impl DirectoryIndex {
                 paths.get(&parent).copied(),
                 false,
             );
+        }
+        // A group may opt in to the tree while its parent repositories still
+        // have a flat default. Resolve exceptions before preparing any paths.
+        let mut required = BTreeSet::new();
+        let mut assigned_parents = BTreeSet::new();
+        for (group, members) in groups
+            .iter()
+            .map(|(id, g)| (Some(*id), g.members.as_slice()))
+            .chain(std::iter::once((None, loose.as_slice())))
+        {
+            let scope = DirectoryScope::Group(group);
+            if index.mode_in(group, scope) {
+                required.insert(scope);
+            }
+            let mut direct = None;
+            for &id in members {
+                let scope = DirectoryScope::Parent(id);
+                if !nested.contains_key(&id) {
+                    continue;
+                }
+                if members.len() > 1
+                    && let Some(entry) = index.projected.as_ref().unwrap_or(nested).get(&id)
+                {
+                    let set = direct
+                        .get_or_insert_with(|| members.iter().copied().collect::<BTreeSet<_>>());
+                    for &child in &entry.children {
+                        if set.contains(&child) && !nested.contains_key(&child) {
+                            index.overlaps.insert((group, child), id);
+                        }
+                    }
+                }
+                if !assigned_parents.insert(id)
+                    && let Some(v) = index.views.get_mut(&scope)
+                {
+                    v.shared = true;
+                }
+                if index.mode_in(group, scope) {
+                    required.insert(scope);
+                }
+            }
+        }
+        for scope in required {
+            if let Some(view) = index.views.get_mut(&scope)
+                && let Some(plan) = view.pending.take()
+            {
+                view.install(plan.materialize());
+            }
         }
         index
     }
@@ -405,145 +477,233 @@ fn common_parent<'a>(members: &[(WorktreeId, &'a Path)]) -> Option<&'a Path> {
     Some(root)
 }
 
+/// Source paths are already normalized by the registry. A flat view keeps
+/// only the input for a possible future request and the duplicate labels.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct DirectoryPlan {
+    paths: Vec<(WorktreeId, PathBuf)>,
+    legacy_root: Option<PathBuf>,
+}
+
 fn layout(members: &[(WorktreeId, &Path)], base: Option<&Path>, bound: bool) -> DirectoryView {
     let mut view = DirectoryView::default();
     let common = common_parent(members);
-    // Never trim the explicitly bound root of a refreshable group. In a parent
-    // repo, omit a shared wrapper (e.g. originSource) only if there is a split.
-    let root = if bound {
-        base
-    } else {
-        common
-            .filter(|path| {
-                base.is_none_or(|b| path.starts_with(b))
-                    && members.iter().any(|(_, p)| p.parent() != Some(*path))
-            })
-            .or(base)
-            .or(common)
-    };
-    let mut names = BTreeMap::new();
-    let mut suffixes = BTreeMap::new();
-    let mut buckets = BTreeMap::<PathBuf, Vec<(WorktreeId, &Path)>>::new();
+    let root = base.or(common);
+    let mut paths = Vec::new();
+    let mut names = BTreeMap::<String, Vec<(WorktreeId, &Path)>>::new();
+    let mut has_folders = false;
     for &(id, path) in members {
         let Some(name) = path.file_name() else {
             continue;
         };
-        *names
+        let relative = root
+            .and_then(|r| path.strip_prefix(r).ok())
+            .filter(|p| !p.as_os_str().is_empty());
+        names
             .entry(name.to_string_lossy().to_lowercase())
-            .or_insert(0usize) += 1;
-        let short = path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(|b| path.strip_prefix(b).ok())
-            .unwrap_or(path);
-        *suffixes
-            .entry(display(short).to_lowercase())
-            .or_insert(0usize) += 1;
-        if let Some(relative) = root.and_then(|r| path.strip_prefix(r).ok())
-            && let Some(parent) = relative.parent()
-            && let Some(first) = parent.iter().next()
-        {
-            buckets
-                .entry(first.into())
-                .or_default()
-                .push((id, relative));
+            .or_default()
+            .push((id, path));
+        if let Some(p) = relative {
+            has_folders |= p.parent().is_some_and(|p| !p.as_os_str().is_empty());
+            paths.push((id, p.to_owned()));
+        } else {
+            view.entries.entry(id).or_default().outside = true;
         }
     }
-    for &(id, path) in members {
-        let Some(name) = path.file_name() else {
-            continue;
-        };
-        // If a repository is itself the top folder of other checkouts, keep
-        // its actionable row inside that heading, not as a separate sibling.
-        if let Some(relative) = root.and_then(|r| path.strip_prefix(r).ok())
-            && let Some(items) = buckets.get_mut(relative)
-        {
-            items.push((id, relative));
+    // Adjacent names in reversed component order bound the shortest
+    // distinguishing suffix. Avoid constructing every suffix of a long path.
+    for duplicates in names.values().filter(|v| v.len() > 1) {
+        let mut labels: Vec<_> = duplicates
+            .iter()
+            .map(|&(id, path)| {
+                let parts = path
+                    .iter()
+                    .rev()
+                    .map(|p| p.to_string_lossy().to_lowercase())
+                    .collect::<Vec<_>>();
+                (parts, id, path)
+            })
+            .collect();
+        labels.sort_unstable();
+        for (i, (parts, id, path)) in labels.iter().enumerate() {
+            let shared = [i.wrapping_sub(1), i + 1]
+                .into_iter()
+                .filter_map(|j| labels.get(j))
+                .map(|(other, _, _)| parts.iter().zip(other).take_while(|(a, b)| a == b).count())
+                .max()
+                .unwrap_or(0);
+            let keep = parts.len().saturating_sub(shared + 1);
+            let suffix = path.iter().skip(keep).collect::<PathBuf>();
+            view.entries.entry(*id).or_default().flat_label = Some(Arc::from(display(&suffix)));
         }
-        if names[&name.to_string_lossy().to_lowercase()] < 2 {
-            continue;
-        }
-        let short = path
-            .parent()
-            .and_then(Path::parent)
-            .and_then(|b| path.strip_prefix(b).ok())
-            .unwrap_or(path);
-        let label = if suffixes[&display(short).to_lowercase()] > 1 {
-            display(
-                base.or(common)
-                    .and_then(|r| path.strip_prefix(r).ok())
-                    .unwrap_or(path),
-            )
-        } else {
-            display(short)
-        };
-        let label: Arc<str> = Arc::from(label);
-        view.entries.insert(
-            id,
-            Entry {
-                flat_label: Some(label.clone()),
-                tree_label: Some(label),
-                folder: None,
-            },
-        );
     }
-    for (first, items) in buckets {
-        // Compress chains with no choices, but keep a stable first-level heading
-        // for a single repository. One additional branching level is enough.
-        let folder = if items.len() > 1 {
-            common_parent(&items)
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or(&first)
-        } else {
-            &first
-        };
-        let first_index = view.nodes.len();
-        let name: Arc<str> = Arc::from(display(folder));
-        view.nodes.push(DirectoryNode {
-            key: if bound {
-                Arc::from(display(&first))
-            } else {
-                name.clone()
-            },
-            name,
-            parent: None,
-        });
-        let mut sub = BTreeMap::<PathBuf, Vec<(WorktreeId, &Path)>>::new();
-        for &(id, path) in &items {
-            let Ok(tail) = path.strip_prefix(folder) else {
-                continue;
-            };
-            if let Some(next) = tail.parent().and_then(|p| p.iter().next()) {
-                sub.entry(next.into()).or_default().push((id, tail));
-            } else {
-                view.place(id, first_index, tail);
-            }
-        }
-        for (_, leaves) in sub {
-            if leaves.len() == 1 {
-                view.place(leaves[0].0, first_index, leaves[0].1);
-                continue;
-            }
-            let prefix = common_parent(&leaves).unwrap();
-            let second = view.nodes.len();
-            view.nodes.push(DirectoryNode {
-                key: Arc::from(display(&folder.join(prefix))),
-                name: Arc::from(display(prefix)),
-                parent: Some(first_index),
-            });
-            for (id, path) in leaves {
-                view.place(id, second, path.strip_prefix(prefix).unwrap());
-            }
-        }
+    if has_folders {
+        let legacy_root = common
+            .filter(|_| !bound)
+            .and_then(|c| c.strip_prefix(root?).ok())
+            .filter(|r| !r.as_os_str().is_empty())
+            .map(Path::to_owned);
+        view.pending = Some(Arc::new(DirectoryPlan { paths, legacy_root }));
     }
     view
 }
 
+// Retain readable keys for existing workspaces. Incrementally digest the
+// encoded components for unrepresentable or very long prefixes. Even a
+// single deep path must not allocate or hash every full prefix repeatedly.
+struct Prefix {
+    text: PathBuf,
+    long: Option<sha2::Sha256>,
+}
+impl Prefix {
+    fn new(path: &Path) -> Self {
+        Self {
+            text: PathBuf::new(),
+            long: (path.as_os_str().len() > 512 || path.to_str().is_none())
+                .then(sha2::Sha256::default),
+        }
+    }
+
+    fn push(&mut self, part: &std::ffi::OsStr) {
+        let from = self.text.as_os_str().len();
+        self.text.push(part);
+        if let Some(hash) = &mut self.long {
+            use sha2::Digest;
+            hash.update(&self.text.as_os_str().as_encoded_bytes()[from..]);
+        }
+    }
+
+    fn key(&self) -> Arc<str> {
+        if self.text.as_os_str().len() <= 512
+            && let Some(text) = self.text.to_str()
+        {
+            return Arc::from(text.replace(std::path::MAIN_SEPARATOR, "/"));
+        }
+        use sha2::Digest;
+        let digest = self
+            .long
+            .as_ref()
+            .expect("encoded directory path")
+            .clone()
+            .finalize();
+        Arc::from(format!("/@{digest:x}"))
+    }
+}
+
+impl DirectoryPlan {
+    pub(crate) fn materialize(&self) -> DirectoryView {
+        let mut tree = DirectoryView::default();
+        let mut ordered: Vec<_> = self
+            .paths
+            .iter()
+            .map(|(id, p)| (p.as_path(), *id))
+            .collect();
+        ordered.sort_unstable();
+        // Only interior nodes need storage. Sorted path components keep every
+        // subtree contiguous. Iteration also handles very deep registered paths.
+        let mut stack: Vec<usize> = Vec::new();
+        let mut previous = Path::new("");
+        let legacy_depth = self.legacy_root.as_ref().map(|p| p.iter().count());
+        let mut owner = None;
+        for (i, &(path, id)) in ordered.iter().enumerate() {
+            let parent = path.parent().unwrap_or(Path::new(""));
+            let shared = previous
+                .iter()
+                .zip(parent.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            previous = parent;
+            for ix in stack.drain(shared..) {
+                tree.nodes[ix].end = tree.nodes.len();
+            }
+            let mut prefix = Prefix::new(parent);
+            let mut legacy = legacy_depth.map(|n| (n, Prefix::new(parent)));
+            for (depth, part) in parent.iter().enumerate() {
+                prefix.push(part);
+                if let Some((skip, short)) = &mut legacy
+                    && depth >= *skip
+                {
+                    short.push(part);
+                }
+                if depth < shared {
+                    continue;
+                }
+                let idx = tree.nodes.len();
+                let key = prefix.key();
+                // If a path is both checkout and folder, its registration
+                // immediately precedes the first descendant in sorted order.
+                let repo = owner.filter(|(n, _)| *n == depth + 1).map(|(_, id)| id);
+                if let Some(owner) = repo {
+                    tree.owners.insert(owner, idx);
+                }
+                tree.nodes.push(DirectoryNode {
+                    key: key.clone(),
+                    name: Arc::from(part.to_string_lossy().as_ref()),
+                    parent: stack.last().copied(),
+                    depth: stack.len(),
+                    join_next: false,
+                    repo,
+                    end: 0,
+                });
+                tree.by_key.insert(key, idx);
+                if let Some((skip, short)) = &legacy
+                    && depth >= *skip
+                {
+                    tree.aliases.insert(short.key(), idx);
+                }
+                stack.push(idx);
+            }
+            if let Some(idx) = stack.last() {
+                tree.folders.insert(id, *idx);
+            }
+            owner = ordered
+                .get(i + 1)
+                .filter(|(next, _)| next.starts_with(path))
+                .map(|_| (path.iter().count(), id));
+        }
+        for ix in stack {
+            tree.nodes[ix].end = tree.nodes.len();
+        }
+
+        // Preorder makes the only child adjacent and gives it the same
+        // subtree end. Leaves are not nodes, so check direct checkouts too.
+        let mut transit = vec![false; tree.nodes.len()];
+        for (i, pair) in tree.nodes.windows(2).enumerate() {
+            transit[i] = pair[0].repo.is_none()
+                && pair[1].parent == Some(i)
+                && pair[1].repo.is_none()
+                && pair[0].end == pair[1].end;
+        }
+        for &i in tree.folders.values() {
+            transit[i] = false;
+        }
+        for (node, pair) in tree.nodes.iter_mut().zip(transit.windows(2)) {
+            node.join_next = pair[0] && pair[1];
+        }
+        tree
+    }
+}
+
 impl DirectoryView {
-    fn place(&mut self, id: WorktreeId, index: usize, tail: &Path) {
-        let entry = self.entries.entry(id).or_default();
-        entry.folder = Some(index);
-        entry.tree_label = tail.iter().nth(1).map(|_| Arc::from(display(tail)));
+    pub(crate) fn install(&mut self, mut tree: DirectoryView) {
+        // Only reuse keys actually present in the old preference store. A
+        // real path at the new root always wins over a legacy shorthand.
+        for old in &self.collapsed {
+            if !tree.by_key.contains_key(old.as_str())
+                && let Some(&idx) = tree.aliases.get(old.as_str())
+                && !self.collapsed.contains(tree.nodes[idx].key.as_ref())
+            {
+                let key: Arc<str> = Arc::from(old.as_str());
+                tree.nodes[idx].key = key.clone();
+                tree.by_key.insert(key, idx);
+            }
+        }
+        self.by_key = tree.by_key;
+        self.folders = tree.folders;
+        self.owners = tree.owners;
+        self.nodes = tree.nodes;
+        self.pending = None;
+        self.building = false;
     }
 }
 
@@ -563,11 +723,84 @@ mod tests {
             .enumerate()
             .map(|(i, p)| (id(i as i64 + 1), p.as_path()))
             .collect();
-        layout(&members, Some(Path::new("owner")), false)
+        let mut v = layout(&members, Some(Path::new("owner")), false);
+        let pending = v.pending.take().unwrap();
+        assert!(v.nodes.is_empty());
+        v.install(pending.materialize());
+        v
     }
 
     #[test]
-    fn skips_only_the_shared_wrapper_and_keeps_singleton_categories() {
+    fn flat_groups_do_not_build_paths_and_legacy_folds_keep_their_saved_key() {
+        let input = [
+            (id(1), Path::new("root/source/common/client")),
+            (id(2), Path::new("root/source/other/client")),
+        ];
+        let mut v = layout(&input, Some(Path::new("root")), false);
+        assert!(v.has_folders());
+        assert!(v.nodes.is_empty() && v.folders.is_empty());
+        assert_eq!(v.label(id(1)), Some("common/client"));
+        v.enabled = true;
+        v.collapsed.insert("common".into());
+        v.install(v.pending.clone().unwrap().materialize());
+        assert_eq!(v.nodes.len(), 3);
+        assert!(!v.path_visible(id(1)));
+        assert!(v.path_visible(id(2)));
+        assert_eq!(v.index("source/common"), v.index("common"));
+        assert_eq!(&*v.nodes[v.folder(id(1)).unwrap()].key, "common");
+    }
+
+    #[test]
+    fn compact_runs_stop_before_a_repository_a_direct_child_or_a_split() {
+        let view = plan(&[
+            "platform",
+            "platform/api",
+            "platform/api/modules/payments/regions/region-api",
+            "platform/api/modules/payments/regions/asia/checkout/production/client",
+            "platform/api/modules/payments/regions/asia/checkout/staging/client",
+            "platform/api/modules/payments/regions/europe/checkout/production/client",
+            "tools/cli",
+        ]);
+        let merged: Vec<_> = view
+            .nodes
+            .iter()
+            .filter(|node| node.join_next)
+            .map(|node| node.key.as_ref())
+            .collect();
+        assert_eq!(
+            merged,
+            [
+                "platform/api/modules",
+                "platform/api/modules/payments/regions/europe",
+            ]
+        );
+        // A single path with both a direct checkout and one subfolder must
+        // also survive. Counting only subfolders would erroneously hide it.
+        let mixed = plan(&["a/b/c/cli", "a/b/c/d/e/lib"]);
+        assert!(!mixed.nodes[mixed.index("a/b").unwrap()].join_next);
+        assert!(!mixed.nodes[mixed.index("a/b/c").unwrap()].join_next);
+    }
+
+    #[test]
+    fn very_deep_paths_keep_distinct_bounded_keys_and_independent_folds() {
+        let a = "long-parent/".repeat(256);
+        let mut v = plan(&[&format!("{a}one/service"), &format!("{a}two/service")]);
+        v.enabled = true;
+        assert_eq!(v.nodes.len(), 258);
+        assert_eq!(v.by_key.len(), 258);
+        assert!(v.nodes.iter().all(|n| n.key.len() <= 512));
+        assert_eq!(v.ancestors(id(1)).count(), 257);
+        let key = |i: usize| v.nodes[i].key.to_string();
+        v.collapsed.insert(key(256));
+        assert!(!v.path_visible(id(1)) && v.path_visible(id(2)));
+        v.collapsed.insert(key(96));
+        assert!(!v.path_visible(id(2)));
+        v.collapsed.remove(key(96).as_str());
+        assert!(!v.path_visible(id(1)) && v.path_visible(id(2)));
+    }
+
+    #[test]
+    fn preserves_shared_wrapper_and_singleton_categories() {
         let v = plan(&[
             "source/common/one",
             "source/common/two",
@@ -576,7 +809,7 @@ mod tests {
         ]);
         assert_eq!(
             v.nodes.iter().map(|n| &*n.name).collect::<Vec<_>>(),
-            ["app", "common", "services"]
+            ["source", "app", "common", "services"]
         );
         assert_eq!(v.folder(id(1)), v.folder(id(2)));
         assert_ne!(v.folder(id(1)), v.folder(id(3)));
@@ -584,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn two_headings_bound_indentation_without_losing_deeper_context() {
+    fn logical_depth_and_flat_duplicate_suffixes_are_independent() {
         let mut v = plan(&[
             "app/account/web",
             "app/cart/web",
@@ -594,17 +827,22 @@ mod tests {
             "service/order/two/a/b/c/d/lib/sdk",
         ]);
         assert_eq!(v.label(id(1)), Some("account/web"));
-        assert_eq!(v.label(id(5)), Some("service/order/one/a/b/c/d/lib/sdk"));
-        v.enabled = true;
-        assert_eq!(v.label(id(1)), Some("account/web"));
-        assert_eq!(v.label(id(2)), Some("cart/web"));
         assert_eq!(v.label(id(5)), Some("one/a/b/c/d/lib/sdk"));
-        assert_eq!(v.label(id(6)), Some("two/a/b/c/d/lib/sdk"));
-        let second = v.folder(id(6)).unwrap();
-        let first = v.nodes[second].parent.unwrap();
-        assert_eq!(&*v.nodes[first].key, "service");
-        assert_eq!(&*v.nodes[second].key, "service/order");
-        assert!(v.nodes[first].parent.is_none());
+        v.enabled = true;
+        for k in [1, 2, 5, 6] {
+            assert_eq!(v.label(id(k)), None);
+        }
+        let ancestors = v
+            .ancestors(id(6))
+            .map(|i| &*v.nodes[i].name)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ancestors,
+            ["lib", "d", "c", "b", "a", "two", "order", "service"]
+        );
+        v.collapsed.insert("service/order/two/a/b/c".into());
+        assert!(!v.path_visible(id(6)));
+        assert!(v.path_visible(id(5)));
         v.collapsed.insert("service".into());
         assert!(!v.path_visible(id(6)));
         assert!(v.path_visible(id(2)));
@@ -621,21 +859,25 @@ mod tests {
             "tools",
             "tools/cli",
         ]);
-        let platform = v.folder(id(1)).unwrap();
-        let tools = v.folder(id(4)).unwrap();
-        assert_eq!(&*v.nodes[platform].name, "platform");
-        assert_eq!(v.members_in(platform), [id(1), id(2), id(3)]);
-        assert_eq!(v.members_in(tools), [id(4), id(5)]);
+        let platform = v.index("platform").unwrap();
+        let tools = v.index("tools").unwrap();
+        assert_eq!(v.nodes[platform].repo, Some(id(1)));
+        assert_eq!(v.nodes[tools].repo, Some(id(4)));
+        assert!(v.contains(platform, id(3)));
+        assert!(!v.contains(platform, id(4)));
+        assert!(v.folder(id(1)).is_none());
+        assert_eq!(v.folder(id(2)), Some(platform));
+        assert_eq!(v.nodes[v.folder(id(3)).unwrap()].repo, Some(id(2)));
     }
 
     #[test]
-    fn compresses_shared_chains_and_keeps_bound_paths_stable() {
+    fn expands_shared_chains_and_keeps_bound_paths_stable() {
         let v = plan(&[
             "app/internal/modules/one",
             "app/internal/modules/two",
             "docs/site",
         ]);
-        assert_eq!(&*v.nodes[0].name, "app/internal/modules");
+        assert_eq!(&*v.nodes[2].key, "app/internal/modules");
         let mut v = layout(
             &[
                 (id(1), Path::new("bound/task/web")),
@@ -645,6 +887,7 @@ mod tests {
             true,
         );
         v.enabled = true;
+        v.install(v.pending.clone().unwrap().materialize());
         assert_eq!(v.folder(id(1)), Some(0));
         assert_eq!(v.folder(id(2)), None);
         assert_eq!(v.label(id(2)), Some("outside/task/web"));

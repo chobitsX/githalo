@@ -447,6 +447,7 @@ mod tests {
 
     fn member(id: WorktreeId, group: GroupId) -> SidebarRow {
         SidebarRow::Repo {
+            line: None,
             id,
             group: Some(group),
             detail: None,

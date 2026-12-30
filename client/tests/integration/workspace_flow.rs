@@ -5139,6 +5139,39 @@ mod working_edit {
 }
 
 #[test]
+fn unavailable_roots_skip_branch_counts_and_recover_on_refresh() {
+    let tmp = tempdir().unwrap();
+    let db = tmp.path().join("missing.db");
+    let root = tmp.path().canonicalize().unwrap();
+    let mut registry = Registry::open(&db).unwrap();
+    registry
+        .register(&init_plain_repo(&root, "current"), None)
+        .unwrap();
+    let missing = registry.register(&root.join("missing"), None).unwrap();
+    let mut h = Harness::open(&db);
+    h.wait("get missing status", |ws| {
+        ws.repo(missing)
+            .is_some_and(|r| !r.loading && r.has_status())
+    });
+    let row = h.workspace.repo(missing).unwrap();
+    assert_eq!(
+        row.comparison_issue(),
+        Some(githalo::workspace::ComparisonIssue::Unavailable)
+    );
+    assert!(!row.summary_pending() && row.branch_counts_stale());
+    init_plain_repo(&root, "missing");
+    h.workspace.dispatch(Action::RefreshRepo(missing));
+    h.wait("verify restored paths", |ws| {
+        ws.repo(missing).is_some_and(|r| {
+            !r.loading
+                && !r.summary_pending()
+                && !r.branch_counts_stale()
+                && r.branch_summary.is_some()
+        })
+    });
+}
+
+#[test]
 fn directory_views_switch_without_reloading_and_persist_independently() {
     use githalo::workspace::DirectoryScope;
     let tmp = tempdir().unwrap();
@@ -5169,8 +5202,14 @@ fn directory_views_switch_without_reloading_and_persist_independently() {
         assert_eq!(h.workspace.catalog_version, version);
         assert_eq!(h.workspace.selected, selected);
     }
-    h.workspace
-        .dispatch(Action::SetDirectoryExpanded(p, "common".into(), false));
+    h.wait("materialize nested paths", |ws| {
+        ws.directory_ready_in(None, p)
+    });
+    h.workspace.dispatch(Action::SetDirectoryExpanded(
+        p,
+        "source/common".into(),
+        false,
+    ));
     h.workspace.dispatch(Action::SetDirectoryMode(g, true));
     h.workspace
         .dispatch(Action::SetDirectoryExpanded(g, "mobile".into(), false));
@@ -5195,7 +5234,7 @@ fn directory_views_switch_without_reloading_and_persist_independently() {
             .directory_view(p)
             .unwrap()
             .collapsed
-            .contains("common")
+            .contains("source/common")
     );
     assert_eq!(h.workspace.nested_label(parent, ids[0]), None);
     let after = reg.board().unwrap();

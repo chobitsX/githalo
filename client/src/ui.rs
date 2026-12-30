@@ -4100,7 +4100,32 @@ impl DesktopView {
                     .w(rems(4.875))
                     .child(elide(label)),
             )
-            .child(self.hovered_hint_bar.clone())
+            .child(
+                div()
+                    .id("status-path-target")
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.hovered_hint_bar.clone())
+                    .when_some(self.workspace.selected, |r, id| {
+                        r.role(Role::Button)
+                            .aria_label(tr!(SIDEBAR_NAVIGATE_PATH))
+                            .tab_index(0)
+                            .cursor_pointer()
+                            .hover(|s| s.text_color(rgb(theme().link)))
+                            .on_click(cx.listener(move |view, ev: &gpui::ClickEvent, w, cx| {
+                                if view.workspace.selected == Some(id) {
+                                    view.open_menu(
+                                        overlay::MenuKind::RepositoryPath(id),
+                                        ev.position(),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            }))
+                    }),
+            )
             .children(message.map(|(message, color, dismissible, is_error)| {
                 // Keep full Git diagnostics off the status bar and hover layout.
                 let first_line: String = message

@@ -805,6 +805,20 @@ impl Workspace {
     pub(super) fn load_branch_counts(&mut self, id: WorktreeId) {
         let request = self.next_id();
         let Some(row) = self.repo_mut(id) else { return };
+        // The root check has already failed on the status worker. Running
+        // another Git command here would enqueue one failure per missing
+        // checkout, delay live repositories and leave a stale summary usable
+        // until that command returns. Invalidate any in-flight summary now.
+        if matches!(
+            row.snapshot.as_ref().map(|s| &s.status),
+            Some(SyncStatus::WorktreeUnavailable { .. })
+        ) {
+            row.summary_request = request;
+            row.summary_owner = None;
+            row.summary_failed = true;
+            row.summary_checked = None;
+            return;
+        }
         if row.fetching {
             return;
         }

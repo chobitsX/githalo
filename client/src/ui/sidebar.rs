@@ -1,4 +1,6 @@
 mod directories;
+mod tree;
+use tree::TreeLine;
 mod drag;
 mod group_status;
 use directories::Item;
@@ -148,6 +150,7 @@ enum SidebarRow {
     },
     FolderHeader(directories::FolderRow),
     Repo {
+        line: Option<TreeLine>,
         detail: Option<Detail>,
         id: WorktreeId,
         group: Option<GroupId>,
@@ -207,9 +210,16 @@ struct ProjectTreeCache {
 pub(super) struct SidebarBoardCache {
     key: Option<SidebarCacheKey>,
     rows: Vec<SidebarRow>,
+    filter_origin: Option<(SidebarRow, gpui::ListOffset, Option<WorktreeId>)>,
+    hidden_rows: directories::HiddenRows,
+    selected_in: Option<WorktreeId>,
     pending_drop: Option<DropAnchor>,
     landing: Option<Landing>,
     // Header and menu share the same filtered targets without growing every list row.
+    branches: std::collections::HashMap<
+        (Option<GroupId>, Option<WorktreeId>, WorktreeId),
+        directories::FolderRow,
+    >,
     summaries: std::collections::HashMap<Option<GroupId>, GroupSummary>,
     mode_revision: Option<(u64, u64)>,
     pub(super) group_modes: std::collections::HashMap<Option<GroupId>, Option<bool>>,
@@ -691,6 +701,9 @@ impl DesktopView {
 
         let mut rows = Vec::with_capacity(self.workspace.groups.len() * 4 + 16);
         self.sidebar_board_cache.summaries.clear();
+        self.sidebar_board_cache.branches.clear();
+        self.sidebar_board_cache.hidden_rows.clear();
+        self.sidebar_board_cache.selected_in = None;
 
         for (group_index, group) in groups {
             if group.id.is_none() && group.members.is_empty() {
@@ -782,6 +795,7 @@ impl DesktopView {
             }
 
             let target = inspection.map(|d| d.inspection.target);
+            visible_members.retain(|&id| self.workspace.projected_parent(group.id, id).is_none());
             for item in directories::outline(
                 &self.workspace,
                 group.id,
@@ -791,12 +805,19 @@ impl DesktopView {
                 target,
                 repo_matches,
             ) {
-                let member_id = match item {
+                let (member_id, member_line) = match item {
                     Item::Folder(folder) => {
                         rows.push(SidebarRow::FolderHeader(folder));
                         continue;
                     }
-                    Item::Repo(id) => id,
+                    Item::Branch(id, branch) => {
+                        let line = branch.line;
+                        self.sidebar_board_cache
+                            .branches
+                            .insert((group.id, None, id), branch);
+                        (id, Some(line))
+                    }
+                    Item::Repo(id, line) => (id, line),
                 };
                 let Some(repo) = self.workspace.repo(member_id) else {
                     continue;
@@ -849,6 +870,11 @@ impl DesktopView {
                     .filter(|target| nested.is_some_and(|n| n.children.contains(target)));
                 let should_show_children = nested.is_some()
                     && (show_filtered_children || nested_expanded_raw || inspected_child.is_some());
+                if !should_show_children
+                    && selected.is_some_and(|id| nested.is_some_and(|n| n.children.contains(&id)))
+                {
+                    self.sidebar_board_cache.selected_in = Some(member_id);
+                }
                 let matched_self = repo_matches(member_id);
                 let filtered_child_matches = matched_children.len();
 
@@ -859,6 +885,7 @@ impl DesktopView {
                     inspected_row = Some(rows.len());
                 }
                 rows.push(SidebarRow::Repo {
+                    line: member_line,
                     detail,
                     id: repo.target.id,
                     group: group.id,
@@ -916,7 +943,7 @@ impl DesktopView {
                     };
                     let tree_mode = self
                         .workspace
-                        .directory_mode_in(group.id, DirectoryScope::Parent(member_id));
+                        .directory_ready_in(group.id, DirectoryScope::Parent(member_id));
                     let current_limit = self
                         .nested_visible_limits
                         .get(&member_id)
@@ -946,12 +973,21 @@ impl DesktopView {
                         inspected_child,
                         repo_matches,
                     ) {
-                        let child_id = match item {
-                            Item::Folder(folder) => {
+                        let (child_id, child_line) = match item {
+                            Item::Folder(mut folder) => {
+                                folder.line = folder.line.under(member_line);
                                 rows.push(SidebarRow::FolderHeader(folder));
                                 continue;
                             }
-                            Item::Repo(id) => id,
+                            Item::Branch(id, mut branch) => {
+                                branch.line = branch.line.under(member_line);
+                                let line = branch.line;
+                                self.sidebar_board_cache
+                                    .branches
+                                    .insert((group.id, Some(member_id), id), branch);
+                                (id, Some(line))
+                            }
+                            Item::Repo(id, line) => (id, line.map(|l| l.under(member_line))),
                         };
                         let child_selected = self.workspace.selected == Some(child_id)
                             && visible_group == Some(group.id);
@@ -960,6 +996,7 @@ impl DesktopView {
                             inspected_row = Some(rows.len());
                         }
                         rows.push(SidebarRow::Repo {
+                            line: child_line,
                             detail,
                             id: child_id,
                             group: group.id,
@@ -1007,13 +1044,38 @@ impl DesktopView {
             None
         };
         let old_rows = &self.sidebar_board_cache.rows;
-        let stable_top = drop.and_then(|_| {
-            drag::stable_top(
-                old_rows,
-                &rows,
-                self.sidebar_list_state.logical_scroll_top(),
-            )
-        });
+        let was_filtering =
+            self.sidebar_board_cache.key.as_ref().is_some_and(|k| {
+                k.filter_mode != RepoFilterMode::All || !k.query.trim().is_empty()
+            });
+        if filtering && !was_filtering {
+            let top = self.sidebar_list_state.logical_scroll_top();
+            self.sidebar_board_cache.filter_origin = old_rows
+                .get(top.item_ix)
+                .map(|r| (r.clone(), top, selected));
+        }
+        let restored_top = if was_filtering && !filtering {
+            self.sidebar_board_cache
+                .filter_origin
+                .take()
+                .filter(|(_, _, old)| *old == selected)
+                .and_then(|(anchor, top, _)| {
+                    rows.iter()
+                        .position(|r| sidebar_row_same_slot(&anchor, r))
+                        .map(|item_ix| gpui::ListOffset { item_ix, ..top })
+                })
+        } else {
+            None
+        };
+        let stable_top = (drop.is_some() || catalog_changed)
+            .then_some(())
+            .and_then(|_| {
+                drag::stable_top(
+                    old_rows,
+                    &rows,
+                    self.sidebar_list_state.logical_scroll_top(),
+                )
+            });
         let landing = drop.and_then(|anchor| anchor.resolve(self, &rows, stable_top));
         // Check the previous measurements before splicing. Keep the header
         // and pointer stationary when the row and its explanation already fit.
@@ -1095,7 +1157,9 @@ impl DesktopView {
                 last.directory_revision != next_key.directory_revision
                     || (last.selected != next_key.selected && next_key.selected.is_some())
             });
-            if (self.sidebar_board_cache.has_query || show_active)
+            if let Some(top) = restored_top {
+                self.sidebar_list_state.scroll_to(top);
+            } else if (was_filtering && !filtering || show_active)
                 && let Some(ix) = rows
                     .iter()
                     .position(|row| matches!(row, SidebarRow::Repo { selected: true, .. }))
@@ -2170,7 +2234,7 @@ impl DesktopView {
             .children(
                 selected
                     .and_then(|id| self.workspace.repo(id))
-                    .map(|repo| self.repo_metadata(repo, cx)),
+                    .map(|repo| self.repo_metadata(repo, width, cx)),
             )
     }
 
@@ -2192,19 +2256,18 @@ impl DesktopView {
         let Some(row) = self.sidebar_board_cache.rows.get(ix) else {
             return div().into_any_element();
         };
+        let tree_depth = match row {
+            SidebarRow::Repo { line, .. } => *line,
+            SidebarRow::FolderHeader(f) => Some(f.line),
+            _ => None,
+        };
         let depth = match *row {
             SidebarRow::Repo {
-                id,
                 group,
-                nested_parent,
+                nested_parent: Some(parent_id),
                 ..
-            } => {
-                let outer =
-                    directories::depth(&self.workspace, group, None, nested_parent.unwrap_or(id));
-                let inner = nested_parent.map_or(0, |parent| {
-                    directories::depth(&self.workspace, group, Some(parent), id)
-                });
-                (outer + inner).min(2)
+            } if tree_depth.is_none() => {
+                directories::depth(&self.workspace, group, None, parent_id)
             }
             SidebarRow::ScanningNested { parent_id, group }
             | SidebarRow::DiscoveredNested {
@@ -2215,12 +2278,15 @@ impl DesktopView {
             } => directories::depth(&self.workspace, group, None, parent_id),
             _ => 0,
         };
-        let content = self.render_sidebar_row_content(ix, row, cursor, entity, window);
-        let row = if depth > 0 {
+        let content =
+            self.render_sidebar_row_content(ix, row, cursor, tree_depth.is_some(), entity, window);
+        let row = if let Some(d) = tree_depth {
+            self.tree_row(ix, d, content, entity, window)
+        } else if depth > 0 {
             div()
                 .w_full()
                 .min_w_0()
-                .pl(px(SIDEBAR_FOLDER_INDENT * f32::from(depth)))
+                .pl(px(SIDEBAR_FOLDER_INDENT * depth.min(4) as f32))
                 .child(content)
                 .into_any_element()
         } else {
@@ -2242,11 +2308,14 @@ impl DesktopView {
         ix: usize,
         row: &SidebarRow,
         cursor: bool,
+        directory_row: bool,
         entity: &gpui::Entity<Self>,
         window: &mut Window,
     ) -> AnyElement {
         match *row {
-            SidebarRow::FolderHeader(ref folder) => self.directory_header(folder, entity, window),
+            SidebarRow::FolderHeader(ref folder) => {
+                self.directory_header(ix, folder, entity, window)
+            }
             SidebarRow::GroupHeader {
                 group_id,
                 group_index,
@@ -2290,6 +2359,7 @@ impl DesktopView {
                 filtered_child_matches,
                 filter_mode,
                 filtering,
+                ..
             } => {
                 let Some(repo) = self.workspace.repo(id) else {
                     return div().into_any_element();
@@ -2308,8 +2378,39 @@ impl DesktopView {
                         window,
                     );
                 }
+                // Search-only ancestors explain the path. Never present the
+                // ancestor's Git controls as actions on a matching child.
+                if filtering
+                    && !matched_self
+                    && directory_row
+                    && nested_total == 0
+                    && self
+                        .sidebar_board_cache
+                        .branches
+                        .contains_key(&(group, nested_parent, id))
+                {
+                    return div()
+                        .w_full()
+                        .h(rems(1.625))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_color(rgb(theme().muted))
+                        .text_size(rems(0.77))
+                        .child(icon(Icon::Stack, theme().subtle))
+                        .child(elide(repo.name.clone()).text_ellipsis_middle())
+                        .child(div().flex_1())
+                        .child(
+                            div()
+                                .mr(px(6.))
+                                .text_size(rems(0.65))
+                                .child(tr!(SIDEBAR_TREE_CONTEXT)),
+                        )
+                        .into_any_element();
+                }
                 let row = self.render_repo_row_virtual(
                     ix,
+                    directory_row,
                     detail.is_some(),
                     repo,
                     group,
@@ -3188,6 +3289,7 @@ impl DesktopView {
     fn render_repo_row_virtual(
         &self,
         ix: usize,
+        directory_row: bool,
         inspected: bool,
         repo: &RepoRow,
         group: Option<GroupId>,
@@ -3208,8 +3310,20 @@ impl DesktopView {
         let id = repo.target.id;
         let row_key = scoped_repo_element_key(group, id, nested_parent.is_some());
         let sidebar_width = self.sidebar_width_for(window.viewport_size().width);
-        let stacked = stacked_repo_rows(sidebar_width, window.rem_size());
+        let rem = window.rem_size();
+        let tree_line = match &self.sidebar_board_cache.rows[ix] {
+            SidebarRow::Repo { line, .. } => *line,
+            _ => None,
+        };
+        let available =
+            tree_line.map_or(sidebar_width, |line| line.content_width(sidebar_width, rem));
+        let stacked = stacked_repo_rows(sidebar_width, rem) || available < rem * 15.;
         let metrics = sidebar_tree_metrics(f32::from(window.rem_size()), stacked);
+        let directory_branch = directory_row
+            && self
+                .sidebar_board_cache
+                .branches
+                .contains_key(&(group, nested_parent, id));
         let active_write = self.workspace.active_write(id);
         // Activity must not compete with repository or branch text for width.
         // Reuse the selection rail, including for an operation in another row.
@@ -3509,8 +3623,29 @@ impl DesktopView {
             move |dragged: &DraggedRepo| dragged.folder == folder
         };
         let can_reorder = same_folder.clone();
-        let nested_label = self.workspace.directory_label(group, scope, id);
+        let view = self.workspace.directory_view(scope);
+        let overflow = tree_line.filter(|l| l.needs_parent()).and_then(|_| {
+            let v = view?;
+            let parent = &v.nodes[v.folder(id)?];
+            Some(format!("{}/{}", parent.name, repo.name))
+        });
+        let nested_label = overflow
+            .as_deref()
+            .or_else(|| view.and_then(|v| v.label_for(id, directory_row)));
         let label = gpui::SharedString::from(nested_label.unwrap_or(&repo.name).to_owned());
+        let repo_label = || {
+            let Some((prefix, _)) = nested_label.and_then(|s| s.rsplit_once('/')) else {
+                return elide(label.clone());
+            };
+            let shade = gpui::HighlightStyle {
+                color: Some(rgb(theme().subtle).into()),
+                ..Default::default()
+            };
+            div().min_w_0().truncate().child(
+                gpui::StyledText::new(label.clone())
+                    .with_highlights([(0..prefix.len() + 1, shade)]),
+            )
+        };
         let note = self.workspace.repository_note(id);
         let inline_note =
             note.filter(|_| self.show_repository_notes && sidebar_width >= window.rem_size() * 17.);
@@ -3533,6 +3668,7 @@ impl DesktopView {
                 )
             })
             .role(Role::TreeItem)
+            .when_some(tree_line, |row, line| row.aria_level(line.depth() + 1))
             .aria_label(label.clone())
             .aria_description(match (active_write, &repo.issue) {
                 (Some(write), _) => format!("{} · {branch_label} · {}", repo.name, write.label),
@@ -3735,7 +3871,9 @@ impl DesktopView {
         };
 
         if single_line {
-            let pl = px(if nested_parent.is_some() {
+            let pl = px(if directory_row {
+                2.
+            } else if nested_parent.is_some() {
                 metrics.nested_row_pl
             } else {
                 metrics.top_icon_x
@@ -3748,7 +3886,11 @@ impl DesktopView {
                 .items_center()
                 .gap(px(SIDEBAR_ICON_GAP))
                 .child(icon(
-                    Icon::RepoBook,
+                    if directory_branch {
+                        Icon::Stack
+                    } else {
+                        Icon::RepoBook
+                    },
                     if selected {
                         theme().brand_text
                     } else if nested_parent.is_some() {
@@ -3758,7 +3900,7 @@ impl DesktopView {
                     },
                 ))
                 .child(
-                    elide(label)
+                    repo_label()
                         .text_ellipsis_middle()
                         .text_size(rems(if nested_parent.is_some() {
                             0.78
@@ -3796,7 +3938,7 @@ impl DesktopView {
                 .children(sync_badges)
                 .child(more_btn);
 
-            if nested_parent.is_some() {
+            if nested_parent.is_some() && !directory_row {
                 row_el = row_el.my(px(0.5));
                 return nested_tree_row_shell(metrics, px(0.), row_el).into_any_element();
             }
@@ -3834,18 +3976,20 @@ impl DesktopView {
                     .justify_center()
                     .map(Control::tool)
                     .child(icon(arrow, theme().brand))
-                    .on_click(window.listener_for(entity, move |view, _, _, cx| {
+                    .on_click(window.listener_for(entity, move |view, _, w, cx| {
                         cx.stop_propagation();
-                        view.dispatch(Action::ToggleNested(id), cx);
+                        view.toggle_nested_view(id, group, w, cx);
                     })),
             );
         }
         let header = header
             .when(
-                !stacked || (nested_summary.is_none() && nested_parent.is_none()),
+                !stacked
+                    || (nested_summary.is_none()
+                        && (nested_parent.is_none() || (directory_row && available >= rem * 9.))),
                 |row| {
                     row.child(icon(
-                        if nested_summary.is_some() {
+                        if nested_summary.is_some() || directory_branch {
                             Icon::Stack
                         } else {
                             Icon::RepoBook
@@ -3862,7 +4006,7 @@ impl DesktopView {
             )
             .child(
                 super::repository_note::with_inline_note(
-                    elide(label)
+                    repo_label()
                         .text_ellipsis_middle()
                         .text_size(rems(if nested_parent.is_some() && stacked {
                             0.78
@@ -3885,6 +4029,15 @@ impl DesktopView {
                 .flex_1(),
             );
 
+        let header = header.when(
+            self.sidebar_board_cache.selected_in == Some(id)
+                && !nested_expanded
+                && nested_summary.is_some()
+                && self
+                    .workspace
+                    .directory_ready_in(group, DirectoryScope::Parent(id)),
+            |r| r.child(self.active_directory_mark(entity, window)),
+        );
         let nested_pill = nested_summary
             .as_ref()
             .map(|(_, has_alert, dirty_only, badge_text)| {
@@ -3932,18 +4085,25 @@ impl DesktopView {
                     )
                     .hover(|s| s.border_color(rgb(theme().brand)))
                     .child(badge_text.clone())
-                    .on_click(window.listener_for(entity, move |view, _, _, cx| {
+                    .on_click(window.listener_for(entity, move |view, _, w, cx| {
                         cx.stop_propagation();
-                        view.dispatch(Action::ToggleNested(id), cx);
+                        view.toggle_nested_view(id, group, w, cx);
                     }))
             });
 
-        let branch_indent = if nested_summary.is_some() {
+        let branch_indent = if directory_row && stacked && nested_summary.is_none() {
+            px(0.)
+        } else if nested_summary.is_some() {
             px(metrics.parent_branch_indent)
         } else if stacked && nested_parent.is_some() {
             px(0.)
         } else {
             px(metrics.leaf_branch_indent)
+        };
+        let (title_wt, wt_badge) = if stacked && directory_row && available < rem * 12. {
+            (wt_badge, None)
+        } else {
+            (None, wt_badge)
         };
         let badges = |row: Div| {
             row.when(committing, |row| row.child(commit_pill()))
@@ -3971,6 +4131,7 @@ impl DesktopView {
             // The title owns its line. Reuse the same interactive badges and
             // keep their right edge aligned, including for indented children.
             let first = header
+                .children(title_wt)
                 .h(rems(1.25))
                 .when(nested_summary.is_none() && status_label.is_some(), |row| {
                     row.child(status_dot())
@@ -4114,7 +4275,9 @@ impl DesktopView {
                 }))
         });
 
-        let row_pl = if nested_summary.is_some() {
+        let row_pl = if directory_row {
+            px(if nested_summary.is_some() { 0. } else { 5. })
+        } else if nested_summary.is_some() {
             px(SIDEBAR_PARENT_PL)
         } else if nested_parent.is_some() {
             px(metrics.nested_row_pl)
@@ -4147,7 +4310,7 @@ impl DesktopView {
                 .text_size(rems(0.66))
                 .text_color(rgb(theme().warning))
             }));
-        if nested_parent.is_some() {
+        if nested_parent.is_some() && !directory_row {
             return nested_tree_row_shell(metrics, px(0.), row_el.my(px(1.))).into_any_element();
         }
         div()
@@ -4163,7 +4326,7 @@ impl DesktopView {
             .into_any_element()
     }
 
-    fn repo_metadata(&self, repo: &RepoRow, cx: &mut Context<Self>) -> AnyElement {
+    fn repo_metadata(&self, repo: &RepoRow, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let time = repo.last_fetch.map(format_fetch_time).unwrap_or_else(|| {
             if repo.upstream_is_local {
                 tr!(COMMON_LOCAL).into()
@@ -4186,6 +4349,9 @@ impl DesktopView {
         } else if can_bind_upstream {
             div()
                 .id("footer-bind-upstream")
+                .min_w_0()
+                .truncate()
+                .tooltip(tooltip(tr!(SIDEBAR_UNSET_BIND).into()))
                 .role(Role::Button)
                 .tab_index(0)
                 .text_color(rgb(theme().warning))
@@ -4234,7 +4400,9 @@ impl DesktopView {
                     .gap(px(4.))
                     .min_w_0()
                     .flex_1()
-                    .child(div().flex_shrink_0().child(tr!(COMMON_UPSTREAM)))
+                    .when(width >= px(270. * self.ui_scale as f32 / 100.), |r| {
+                        r.child(div().flex_shrink_0().child(tr!(COMMON_UPSTREAM)))
+                    })
                     .child(upstream_view),
             )
             .child(
@@ -4688,6 +4856,7 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
         (
             SidebarRow::Repo {
                 id: ia,
+                line: line_a,
                 detail: da,
                 group: ga,
                 nested_parent: pa,
@@ -4700,6 +4869,7 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
             },
             SidebarRow::Repo {
                 id: ib,
+                line: line_b,
                 detail: db,
                 group: gb,
                 nested_parent: pb,
@@ -4712,6 +4882,7 @@ fn sidebar_row_same_slot(a: &SidebarRow, b: &SidebarRow) -> bool {
             },
         ) => {
             ia == ib
+                && line_a.map(TreeLine::depth)==line_b.map(TreeLine::depth)
                 && da.map(|d| d.inspection.extra_height())
                     == db.map(|d| d.inspection.extra_height())
                 && ga == gb
@@ -5007,6 +5178,7 @@ mod tests {
 
     fn search_row(id: i64, matched_self: bool) -> SidebarRow {
         SidebarRow::Repo {
+            line: None,
             detail: None,
             id: WorktreeId::new(id).unwrap(),
             group: None,
@@ -5225,6 +5397,7 @@ mod tests {
         let parent_id = WorktreeId::new(1).unwrap();
 
         let top_all = SidebarRow::Repo {
+            line: None,
             detail: None,
             id,
             group: None,
@@ -5240,6 +5413,7 @@ mod tests {
             filtering: false,
         };
         let top_dirty = SidebarRow::Repo {
+            line: None,
             detail: None,
             id,
             group: None,
@@ -5273,6 +5447,7 @@ mod tests {
         assert!(sidebar_row_same_slot(&parent, &updated));
 
         let child_all = SidebarRow::Repo {
+            line: None,
             detail: None,
             id,
             group: None,
@@ -5288,6 +5463,7 @@ mod tests {
             filtering: false,
         };
         let child_dirty = SidebarRow::Repo {
+            line: None,
             detail: None,
             id,
             group: None,

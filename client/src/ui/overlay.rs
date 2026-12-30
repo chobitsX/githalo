@@ -62,6 +62,7 @@ use super::{Confirm, DesktopView, Dismiss, TextField};
 #[derive(Clone)]
 pub(super) enum MenuKind {
     RepoTab(githalo::worktree::WorktreeId),
+    RepositoryPath(WorktreeId),
     BranchPlacement,
     EditorTools,
     HistoryScope,
@@ -363,6 +364,7 @@ fn with_menu_layout<T>(scale: u16, build: impl FnOnce() -> T) -> (T, Pixels) {
 pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
     match kind {
         MenuKind::Group(_) | MenuKind::Repository { .. } => 258.,
+        MenuKind::RepositoryPath(_) => 285.,
         MenuKind::HistoryScope => 222.,
         MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(target) => branch_tree_menu_width_px(target),
@@ -1104,7 +1106,7 @@ impl DesktopView {
 
         // This toolbar dropdown belongs to its button, not the pointer. Its
         // in-window anchor is clamped by the overlay even at narrow widths.
-        if matches!(kind, MenuKind::HistoryScope) {
+        if matches!(kind, MenuKind::HistoryScope | MenuKind::RepositoryPath(_)) {
             if self.popup_menu_kind.is_some() {
                 self.close_popup_menu(cx);
             }
@@ -2085,6 +2087,7 @@ impl DesktopView {
     fn menu_items(&self, kind: &MenuKind, cx: &mut Context<Self>) -> Vec<AnyElement> {
         match kind {
             MenuKind::RepoTab(id) => self.repo_tab_menu(*id, cx),
+            MenuKind::RepositoryPath(id) => self.repository_path_items(*id, cx),
             MenuKind::BranchPlacement => self.placement_menu(cx),
             MenuKind::EditorTools => self.editor_tools(cx),
             MenuKind::HistoryScope => self.history_scope_items(cx),
@@ -2343,7 +2346,7 @@ impl DesktopView {
                     && self
                         .workspace
                         .directory_view(DirectoryScope::Parent(id))
-                        .is_some_and(|v| !v.nodes.is_empty())
+                        .is_some_and(|v| v.has_folders())
                 {
                     items.push(self.directory_mode_item(group, Some(id), cx));
                 }

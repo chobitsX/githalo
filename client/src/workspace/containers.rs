@@ -186,8 +186,97 @@ impl Workspace {
                     .is_some_and(|selected| v.contains(idx, selected)),
             )
         };
-        v.folder(id)
-            .is_none_or(|i| open(i) && v.nodes[i].parent.is_none_or(open))
+        v.ancestors(id).all(open)
+    }
+
+    /// Reveal the current path without replacing the user's saved folds.
+    pub fn reveal_directory_path(&mut self, scope: DirectoryScope, id: WorktreeId) {
+        if let Some(hidden) = self.hidden_folders.get_mut(&scope)
+            && let Some(view) = self.directories.views.get(&scope)
+        {
+            for i in view.ancestors(id) {
+                hidden.remove(view.nodes[i].key.as_ref());
+            }
+            self.bump_board_version();
+        }
+    }
+
+    pub fn projected_parent(&self, group: Option<GroupId>, id: WorktreeId) -> Option<WorktreeId> {
+        let &owner = self.directories.overlaps.get(&(group, id))?;
+        self.directory_ready_in(group, DirectoryScope::Parent(owner))
+            .then_some(owner)
+    }
+
+    /// The preference takes effect immediately. Until the first tree arrives,
+    /// the sidebar keeps the previous flat rows (including pagination).
+    pub fn directory_ready_in(&self, group: Option<GroupId>, scope: DirectoryScope) -> bool {
+        self.directory_mode_in(group, scope)
+            && self
+                .directory_view(scope)
+                .is_some_and(|v| v.pending.is_none())
+    }
+
+    pub(super) fn prepare_directories(&mut self, only: Option<DirectoryScope>) {
+        let mut requested = Vec::new();
+        match only {
+            Some(scope @ DirectoryScope::Parent(_)) => requested.push(scope),
+            _ => {
+                for group in &self.groups {
+                    let scope = DirectoryScope::Group(group.id);
+                    if only.is_some_and(|s| s != scope) {
+                        continue;
+                    }
+                    if self.directory_mode(scope) {
+                        requested.push(scope);
+                    }
+                    for &id in &group.members {
+                        let scope = DirectoryScope::Parent(id);
+                        if self.nested.contains_key(&id) && self.directory_mode_in(group.id, scope)
+                        {
+                            requested.push(scope);
+                        }
+                    }
+                }
+            }
+        }
+        let mut jobs = Vec::new();
+        for scope in requested {
+            if let Some(view) = self.directories.views.get_mut(&scope)
+                && !view.building
+                && let Some(plan) = &view.pending
+            {
+                view.building = true;
+                jobs.push((scope, Arc::downgrade(plan)));
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let catalog = self.catalog_version;
+        self.runtime.prefetch.run(move || {
+            let views = jobs
+                .into_iter()
+                .filter_map(|(scope, plan)| Some((scope, plan.upgrade()?.materialize())))
+                .collect();
+            Event::DirectoryReady { catalog, views }
+        });
+    }
+
+    pub(super) fn finish_directories(&mut self, views: Vec<(DirectoryScope, DirectoryView)>) {
+        let mut changed = false;
+        for (scope, tree) in views {
+            if let Some(view) = self.directories.views.get_mut(&scope)
+                && view.building
+            {
+                view.install(tree);
+                changed = true;
+            }
+        }
+        if changed {
+            self.directory_revision = self.directory_revision.wrapping_add(1);
+            self.rebuild_auto_fetch_scope();
+            self.bump_board_version();
+        }
     }
 
     fn persist_directory(&mut self, edit: DirectoryPreference, enabled: bool) {
@@ -224,6 +313,9 @@ impl Workspace {
             return;
         }
         self.persist_directory(DirectoryPreference::Member(group, parent), enabled);
+        if enabled {
+            self.prepare_directories(Some(scope));
+        }
         self.hidden_folders.remove(&scope);
         self.directory_revision = self.directory_revision.wrapping_add(1);
         self.bump_board_version();
@@ -242,6 +334,9 @@ impl Workspace {
             return;
         }
         self.persist_directory(DirectoryPreference::Mode(scope), enabled);
+        if enabled {
+            self.prepare_directories(Some(scope));
+        }
         self.hidden_folders.remove(&scope);
         self.directory_revision = self.directory_revision.wrapping_add(1);
         self.bump_board_version();
@@ -261,7 +356,7 @@ impl Workspace {
         let Some(v) = self.directories.views.get(&scope) else {
             return;
         };
-        let Some(i) = v.nodes.iter().position(|n| n.key.as_ref() == key) else {
+        if v.index(&key).is_none() && !v.building {
             return;
         };
         if expand {
@@ -274,27 +369,46 @@ impl Workspace {
                 .or_default()
                 .insert(key.clone());
         }
-        let refresh = if expand { v.members_in(i) } else { Vec::new() };
         self.persist_directory(DirectoryPreference::Folder(scope, key), expand);
-        if matches!(scope, DirectoryScope::Group(_)) {
+        if matches!(scope, DirectoryScope::Group(_))
+            && self.auto_fetch.scope == crate::i18n::AutoFetchScope::ActiveAndVisibleTopLevel
+        {
             self.rebuild_auto_fetch_scope();
         }
-        for id in refresh {
-            if !self.path_is_open(scope, id) {
-                continue;
-            }
-            if self.repo(id).is_some_and(|r| r.stale || !r.has_status()) {
+        self.bump_board_version();
+    }
+
+    /// Change only disclosure state. The virtual list supplies a bounded set
+    /// of stale rows once its new viewport has been laid out.
+    pub fn toggle_nested_outline(&mut self, parent: WorktreeId) -> bool {
+        let Some(entry) = self.nested.get_mut(&parent) else {
+            self.edit_catalog(move |db| db.toggle_nested_expanded(parent));
+            return false;
+        };
+        entry.expanded = !entry.expanded;
+        let expanded = entry.expanded;
+        self.bump_board_version();
+        self.runtime.store(move |db| {
+            db.set_nested_expanded(parent, expanded)
+                .map_err(|e| e.to_string())?;
+            Ok(Event::Noop)
+        });
+        expanded
+    }
+
+    /// Called after layout with bounded viewport IDs, never an entire subtree.
+    pub fn check_visible_directories(&mut self, visible: &[WorktreeId]) {
+        for &id in visible {
+            if self
+                .repo(id)
+                .is_some_and(|r| !r.loading && (r.stale || !r.has_status()))
+            {
                 self.start_status_if_changed(id);
             }
-            if self.selected != Some(id)
-                && self
-                    .repo(id)
-                    .is_some_and(|r| r.dirty_stale || r.local_changes.is_none())
-            {
+            if self.selected != Some(id) && self.repo(id).is_some_and(|r| r.is_dirty_unscanned()) {
                 self.start_dirty_check(id);
             }
         }
-        self.bump_board_version();
     }
 
     pub(super) fn scan_folder(&mut self, group: GroupId) {
