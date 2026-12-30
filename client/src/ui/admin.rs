@@ -1,4 +1,6 @@
 mod preferences;
+pub(super) mod storage;
+pub(super) use storage::DataForm;
 mod typography;
 
 pub(super) use typography::{FontCatalog, TypographyMenu};
@@ -5062,6 +5064,18 @@ impl DesktopView {
                     ),
             );
 
+        if let Some(form) = &self.data_form
+            && let Some(profile) = githalo::profile::active()
+        {
+            return div()
+                .size_full()
+                .flex()
+                .min_h_0()
+                .child(left_rail)
+                .relative()
+                .child(self.data_settings(form, profile, cx))
+                .when(self.data_switching(), |d| d.child(self.data_progress(cx)));
+        }
         let body_content: AnyElement = match active_section {
             SettingsSection::Appearance => self.settings_appearance_pane(cx).into_any_element(),
             SettingsSection::CodeAndDiff => {
@@ -6552,6 +6566,9 @@ impl DesktopView {
             .flex()
             .flex_col()
             .gap(px(20.))
+            .when_some(githalo::profile::active(), |pane, p| {
+                pane.child(self.data_entry(p, cx))
+            })
             .child(self.terminal_settings(width, cx))
             .child(
                 div()

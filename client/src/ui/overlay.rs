@@ -1376,6 +1376,12 @@ impl DesktopView {
     }
 
     pub(super) fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.data_form.is_some()
+            && matches!(self.overlay, Some(Overlay::Dialog(Dialog::Settings)))
+        {
+            self.dismiss_data_form(cx);
+            return;
+        }
         if self.restore_archive_origin(window, cx)
             || self.dismiss_typography_menu(window, cx)
             || self.return_to_terminal_settings(window, cx)

@@ -1469,6 +1469,20 @@ impl DesktopView {
         (include_full, include_staged_only)
     }
 
+    pub(super) fn has_unsaved_commit(&self, cx: &gpui::App) -> bool {
+        self.daily_ui.edit.is_some()
+            || self
+                .daily_ui
+                .drafts
+                .values()
+                .any(|draft| !draft.read(cx).text().is_empty())
+            || self
+                .daily_ui
+                .merge_drafts
+                .values()
+                .any(|draft| draft.edited(cx))
+    }
+
     pub(super) fn has_repo_draft(&self, target: &WorktreeTarget, cx: &gpui::App) -> bool {
         self.daily_ui
             .drafts

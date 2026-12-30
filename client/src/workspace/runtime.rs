@@ -165,7 +165,9 @@ impl Runtime {
             .name("githalo-registry".into())
             .spawn(move || {
                 let open = || -> Result<Registry, String> {
-                    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if !crate::profile::must_exist(&path)
+                        && let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+                    {
                         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                     }
                     Registry::open(&path).map_err(|e| e.to_string())

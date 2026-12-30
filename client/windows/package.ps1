@@ -49,10 +49,33 @@ $tempZip = Join-Path $out ([Guid]::NewGuid().ToString() + '.zip')
 try {
     $zip = [IO.Compression.ZipFile]::Open($tempZip, [IO.Compression.ZipArchiveMode]::Create)
     try {
+        # Distribution marker only. The installer uses an explicit file list.
+        # Never ship GitHalo.data.ini or replace an existing workspace.
+        $marker = $zip.CreateEntry('GitHalo.zip-info').Open()
+        try {
+            $bytes = [Text.Encoding]::ASCII.GetBytes("GitHalo ZIP v1")
+            $marker.Write($bytes, 0, $bytes.Length)
+        } finally { $marker.Dispose() }
         foreach ($entry in $files.GetEnumerator()) {
             [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $entry.Value, $entry.Key)
         }
     } finally { $zip.Dispose() }
+
+    # Verify the published archive, including when CI reuses it for a release.
+    $check = [IO.Compression.ZipFile]::OpenRead($tempZip)
+    try {
+        $entry = $check.GetEntry('GitHalo.zip-info')
+        if (-not $entry) { throw 'The portable ZIP has no distribution marker.' }
+        $reader = [IO.StreamReader]::new($entry.Open(), [Text.Encoding]::ASCII)
+        try {
+            if ($reader.ReadToEnd() -cne 'GitHalo ZIP v1') { throw 'Unexpected ZIP marker.' }
+        } finally { $reader.Dispose() }
+        foreach ($file in $check.Entries) {
+            if ($file.FullName -cne 'GitHalo.zip-info' -and -not $files.Contains($file.FullName)) {
+                throw "Unexpected portable ZIP entry: $($file.FullName)"
+            }
+        }
+    } finally { $check.Dispose() }
     $hash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
     Move-Item -LiteralPath $tempZip -Destination $archive -Force
     [IO.File]::WriteAllText("$archive.sha256", "$hash  $filename`n", [Text.Encoding]::ASCII)

@@ -18,7 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 
 use crate::worktree::{SyncCounts, UpstreamConfig, WorktreeId, WorktreeTarget};
 
-const SCHEMA_VERSION: i64 = 3;
+pub(crate) const SCHEMA_VERSION: i64 = 3;
 
 pub const REPOSITORY_NOTE_LIMIT: usize = 512;
 
@@ -243,13 +243,19 @@ type Result<T> = std::result::Result<T, RegistryError>;
 
 /// Synchronous access to one SQLite registry. Callers can move it to a background thread.
 pub struct Registry {
-    connection: Connection,
+    pub(crate) connection: Connection,
 }
 
 impl Registry {
     /// Opens the database at `path`, creating it in an existing directory if necessary.
     pub fn open(path: &Path) -> Result<Self> {
-        let mut connection = Connection::open(path)?;
+        // A previously selected portable drive can disappear after bootstrap.
+        // Never let SQLite silently initialize a new catalog at that path.
+        let mut connection = if crate::profile::must_exist(path) {
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?
+        } else {
+            Connection::open(path)?
+        };
         connection.busy_timeout(Duration::from_secs(5))?;
         connection.pragma_update(None, "foreign_keys", true)?;
         // WAL + NORMAL significantly reduces fsync overhead on frequent status/preference writes.

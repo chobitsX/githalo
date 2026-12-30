@@ -22,6 +22,7 @@ pub mod markdown;
 pub mod merge_ops;
 pub mod nested;
 pub mod platform;
+pub mod profile;
 pub mod project_files;
 pub mod proxy;
 pub mod rebase_ops;

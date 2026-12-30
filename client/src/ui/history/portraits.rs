@@ -193,6 +193,10 @@ pub(in crate::ui) struct Portraits {
 }
 
 impl Portraits {
+    pub(in crate::ui) fn changing_local_pictures(&self) -> bool {
+        !self.editing.is_empty()
+    }
+
     pub(in crate::ui) fn new(cx: &mut Context<DesktopView>) -> Self {
         let (wake, rx) = async_channel::bounded::<()>(WORKERS);
         for _ in 0..WORKERS {

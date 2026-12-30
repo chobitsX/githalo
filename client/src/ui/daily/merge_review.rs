@@ -9,6 +9,10 @@ pub(super) struct Draft {
 }
 
 impl Draft {
+    pub(super) fn edited(&self, cx: &gpui::App) -> bool {
+        self.field.read(cx).text() != self.status.commit_message()
+    }
+
     fn matches(&self, status: &MergeStatus) -> bool {
         self.status.worktree() == status.worktree()
             && self.status.branch_ref() == status.branch_ref()

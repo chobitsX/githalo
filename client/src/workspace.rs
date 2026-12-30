@@ -680,6 +680,9 @@ pub struct Workspace {
 }
 
 pub fn database_path() -> PathBuf {
+    if let Some(path) = crate::profile::database() {
+        return path.to_path_buf();
+    }
     std::env::var_os("GITHALO_DB")
         .or_else(|| std::env::var_os("GIT_CLIENT_DB"))
         .map(PathBuf::from)
@@ -698,6 +701,37 @@ pub fn format_fetch_time(time: SystemTime) -> String {
 }
 
 impl Workspace {
+    pub fn profile_busy(&self) -> bool {
+        !self.ready
+            || self.repo_ops.admin_busy
+            || self.repo_ops.preparing
+            || !self.pending_directories.is_empty()
+            || self.folder_scan.is_some()
+            || self.writes.values().any(daily::WriteRecord::running)
+            || self.repo_batch().is_some_and(|b| b.can_stop())
+            || self.batch_fetch.is_some()
+            || self.pending_nested_imports > 0
+            || !self.auto_fetch_in_flight.is_empty()
+            || self.repos.iter().any(|repo| repo.fetching)
+    }
+
+    pub fn switch_profile(
+        &self,
+        target: crate::profile::Target,
+        transfer: crate::profile::Transfer,
+    ) -> async_channel::Receiver<Result<(), crate::profile::Problem>> {
+        let (tx, rx) = async_channel::bounded(1);
+        self.runtime.store(move |registry| {
+            let _ = tx.try_send(crate::profile::activate(
+                &target,
+                &registry.connection,
+                &transfer,
+            ));
+            Ok(Event::Noop)
+        });
+        rx
+    }
+
     pub fn new(db_path: PathBuf) -> (Self, Receiver<Update>) {
         let (runtime, events) = Runtime::new(db_path);
         (

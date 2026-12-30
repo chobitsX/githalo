@@ -142,6 +142,14 @@ impl SettingsSection {
         if query.is_empty() || label.to_lowercase().contains(query) {
             return true;
         }
+        if self == Self::Workspace
+            && githalo::profile::is_zip()
+            && [tr!(DATA_SECTION), tr!(DATA_LOCATION), tr!(DATA_KEYWORDS)]
+                .iter()
+                .any(|t| t.to_lowercase().contains(query))
+        {
+            return true;
+        }
         let fields: &[&str] = match self {
             Self::Appearance => &[
                 tr!(SETTINGS_THEME),
@@ -245,6 +253,10 @@ impl DesktopView {
         if section != SettingsSection::Updates {
             self.mirror_probe = None;
         }
+        if self.data_switching() {
+            return;
+        }
+        self.data_form = None;
         self.settings_section = section;
         self.settings_filter.update(cx, |s, cx| s.clear(w, cx));
         if section == SettingsSection::General

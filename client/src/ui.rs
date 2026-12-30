@@ -55,6 +55,7 @@ mod scrollbar;
 mod shelf;
 mod sidebar;
 mod spreadsheet;
+pub(crate) mod startup;
 mod stash;
 mod sync_review;
 mod tag_locations;
@@ -584,6 +585,7 @@ pub struct DesktopView {
     worktrees_ui: WorktreesUi,
     pub(super) stash_sub_tab: StashSubTab,
     pub(super) compare_base: Option<(WorktreeId, String)>,
+    data_form: Option<admin::DataForm>,
     settings_section: admin::SettingsSection,
     settings_filter: Entity<TextField>,
     shortcut_filter: Entity<TextField>,
@@ -1113,6 +1115,7 @@ impl DesktopView {
             worktrees_ui,
             stash_sub_tab: StashSubTab::Stash,
             compare_base: None,
+            data_form: None,
             settings_section: admin::SettingsSection::Appearance,
             settings_filter,
             shortcut_filter,
@@ -1244,6 +1247,10 @@ impl DesktopView {
         view.refresh_app_menus(cx);
         view.restart_auto_update_loop(true, cx);
         view.restart_auto_fetch_loop(cx);
+        if githalo::profile::is_zip() && std::env::args_os().any(|arg| arg == "--profile-switched")
+        {
+            view.notice = Some(tr!(DATA_RESTART_NOTE).to_owned());
+        }
         view.sync_relative_time_ticker(cx);
         let motion = cx.background_spawn(async { githalo::platform::reduced_motion() });
         cx.spawn(async move |weak, cx| {
@@ -1379,7 +1386,9 @@ impl DesktopView {
     }
 
     pub(super) fn save_preferences(&self) {
-        self.save_preferences_with_completion(None);
+        if !self.data_switching() {
+            self.save_preferences_with_completion(None);
+        }
     }
 
     fn save_preferences_with_completion(&self, completion: Option<PreferencesSaveCompletion>) {
@@ -1496,6 +1505,9 @@ impl DesktopView {
             .focus_return
             .changed(self.window_active, active, internal);
         self.window_active = active;
+        if self.data_switching() {
+            return;
+        }
         self.workspace
             .set_auto_fetch_activity(active, self.auto_fetch_background);
         if !active {
@@ -2162,6 +2174,9 @@ impl DesktopView {
     }
 
     fn should_close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.data_switching() && !self.allow_window_close {
+            return false;
+        }
         match window_close_action(
             self.allow_window_close,
             self.fullscreen_diff.is_some(),
@@ -2681,6 +2696,9 @@ impl DesktopView {
     }
 
     fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.data_switching() {
+            return;
+        }
         if action.cancels_commit_location() {
             self.snapshot.cancel_reveal();
             self.history_details.cancel_file_location();
@@ -2956,6 +2974,9 @@ impl DesktopView {
     }
 
     pub(super) fn request_quit_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.data_switching() {
+            return;
+        }
         if self.file_viewer_ui.has_dirty_editors(cx) {
             self.open_confirmation(
                 Dialog::UnsavedChanges(PendingDirtyAction::QuitApp),
@@ -3874,6 +3895,15 @@ impl DesktopView {
                         .on_click(cx.listener(|v, _, w, cx| v.open_clone_dialog(None, w, cx))),
                     ),
             )
+            .when(
+                githalo::profile::active().is_some_and(|p| p.managed.is_none()),
+                |d| {
+                    d.child(
+                        text_button("welcome-data", tr!(DATA_RESTORE), false)
+                            .on_click(cx.listener(|v, _, w, cx| v.recover_from_welcome(w, cx))),
+                    )
+                },
+            )
             .child(
                 div()
                     .id("welcome-init")
@@ -4230,7 +4260,8 @@ impl Render for DesktopView {
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);
-        if self.settings_section == admin::SettingsSection::Workspace
+        if self.data_form.is_none()
+            && self.settings_section == admin::SettingsSection::Workspace
             && matches!(self.overlay, Some(Overlay::Dialog(Dialog::Settings)))
         {
             self.sync_terminal_program(cx);

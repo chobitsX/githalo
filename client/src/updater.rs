@@ -2063,6 +2063,15 @@ pub fn parse_github_release_json(json: &str) -> Result<ReleaseInfo, String> {
 }
 
 fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, String> {
+    parse_release_for_distribution(json, os, arch, crate::profile::is_zip())
+}
+
+fn parse_release_for_distribution(
+    json: &str,
+    os: &str,
+    arch: &str,
+    zip_only: bool,
+) -> Result<ReleaseInfo, String> {
     let mut parser = JsonParser::new(json);
     let root = parser.parse_value(0)?;
 
@@ -2127,7 +2136,7 @@ fn parse_release_for(json: &str, os: &str, arch: &str) -> Result<ReleaseInfo, St
             let lower = aname.to_ascii_lowercase();
             if os == "windows"
                 && matches!(arch, "x86_64" | "aarch64")
-                && (lower == windows_archive || lower == windows_installer)
+                && (lower == windows_archive || (!zip_only && lower == windows_installer))
             {
                 windows_packages.push((aname.to_owned(), url.to_owned(), size));
             } else if os == "macos" && lower.ends_with(".dmg") {
@@ -2356,7 +2365,20 @@ mod tests {
             let chosen = parse_release_for(&json_with(&names), "windows", "x86_64").unwrap();
             assert_eq!(chosen.asset_name.as_deref(), Some(setup));
             assert!(chosen.sha256_url.unwrap().ends_with(&setup_sha));
+            let portable =
+                parse_release_for_distribution(&json_with(&names), "windows", "x86_64", true)
+                    .unwrap();
+            assert_eq!(portable.asset_name.as_deref(), Some(zip));
+            assert!(portable.sha256_url.unwrap().ends_with(&zip_sha));
         }
+        let no_zip = parse_release_for_distribution(
+            &json_with(&[setup, &setup_sha, zip]),
+            "windows",
+            "x86_64",
+            true,
+        )
+        .unwrap();
+        assert!(no_zip.asset_url.is_none());
         let incomplete = json_with(&[setup, zip, &zip_sha]);
         assert_eq!(
             parse_release_for(&incomplete, "windows", "x86_64")

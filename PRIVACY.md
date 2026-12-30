@@ -12,6 +12,8 @@ GitHalo is an open-source desktop Git client and does not require a GitHalo acco
 
 GitHalo stores repository registrations, groups, recent repository references, preferences, and synchronization state locally. To restore your session, local preferences include open repository IDs, the active and preview tabs, window size and position, and a display identifier when available. On Windows, the default application data directory is `%LOCALAPPDATA%\githalo`. Repositories, commits, and Shelf patches remain in their respective local repository locations. Downloaded updates are stored in a local cache. The Windows installer also creates local installation logs.
 
+In the Windows ZIP build you can store app data beside the executable or in a local folder you choose. GitHalo records the selected folder and a profile identifier in `GitHalo.data.ini` beside the program and may retain the previous location record there. Copying creates a separate workspace and leaves the original intact. A new copy excludes proxy settings, external tool paths and arguments, update mirror addresses, downloaded avatars and update packages. Opening an existing folder uses that folder’s preferences, which may contain private information. Select only trusted folders and protect both copies.
+
 GitHalo checks known local locations for terminal applications on demand. On macOS, it also reads their icons locally. Choosing a default saves the system terminal choice or the application path in local preferences. Opening a terminal once leaves the default unchanged. GitHalo passes the requested directory to the terminal. The test button opens the active worktree.
 
 If you configure a custom proxy, its address, bypass rules, and repository-specific settings are saved in the local preferences file. Any username or password included in a proxy URL is saved with that URL; the preferences file is not encrypted. These settings are not uploaded to the project maintainers.
@@ -57,6 +59,8 @@ GitHalo 是开源桌面 Git 客户端，无需注册 GitHalo 账号。为提供�
 ### 2. 本地存储
 
 GitHalo 在本地保存仓库登记、分组、最近访问记录、界面偏好和同步状态等数据。为恢复上次会话，本地偏好文件会记录已打开的仓库编号、当前标签和预览标签、窗口大小与位置，以及系统可提供的显示器标识。Windows 默认数据目录为 `%LOCALAPPDATA%\githalo`。Git 仓库、提交记录及 Shelf 补丁保存在相应的本地仓库位置；下载的更新包保存在本地缓存目录。Windows 安装器还会在本地生成安装日志。
+
+Windows ZIP 版可将应用数据保存在程序旁或指定的本地目录。GitHalo 将选择的位置和数据标识保存在程序旁的 `GitHalo.data.ini`，并可能在同一目录保留前一次位置记录。复制会创建独立工作区并保留原件。新副本不包含代理配置、外部工具路径和参数、更新镜像地址、下载的头像和更新包。打开已有数据目录时会沿用该目录的偏好，其中可能包含私人信息。请只打开可信目录，并妥善保管两份数据。
 
 GitHalo 按需在本机常用位置查找终端程序，在 macOS 上还会读取应用图标。设置默认终端时，系统终端选项或所选程序路径保存在本地偏好文件中。仅本次打开不更改默认值。打开终端时，GitHalo 会将目标目录传给终端程序。设置中的测试按钮会打开当前工作树。
 

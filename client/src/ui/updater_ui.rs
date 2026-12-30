@@ -755,7 +755,11 @@ impl DesktopView {
                                         row.child(
                                             text_button(
                                                 "update-start-download",
-                                                tr!(UPDATE_DOWNLOAD_UPDATE),
+                                                if cfg!(windows) && githalo::profile::is_zip() {
+                                                    tr!(DATA_ZIP_DOWNLOAD)
+                                                } else {
+                                                    tr!(UPDATE_DOWNLOAD_UPDATE)
+                                                },
                                                 true,
                                             )
                                             .on_click(
@@ -915,7 +919,9 @@ impl DesktopView {
             AppUpdateState::ReadyToRestart { prepared } => {
                 let in_place = prepared.can_in_place_restart();
                 let ver = &prepared.release.version;
-                let desc = if in_place {
+                let desc = if cfg!(windows) && githalo::profile::is_zip() {
+                    tr_format!(DataZipUpgrade, ver)
+                } else if in_place {
                     tr_format!(UpdateGithaloVDownloadedVerifiedClickBelowFinish, ver)
                 } else {
                     tr_format!(UpdateGithaloVDownloadedVerifiedOpenPackageBelow, ver)

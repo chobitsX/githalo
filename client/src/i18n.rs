@@ -1261,7 +1261,9 @@ impl AppPreferences {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        if !crate::profile::must_exist(&path.with_file_name("workspace.sqlite3")) {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
         let pull_key = match self.pull_strategy {
             PullStrategy::FastForwardOnly => "ff",
             PullStrategy::Merge => "merge",

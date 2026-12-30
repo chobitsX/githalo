@@ -328,7 +328,14 @@ Install Git for Windows and ensure `git` is on PATH. Choose either package:
 - **Installer** `GitHalo-<version>-windows-x86_64-setup.exe`: supports English and Simplified Chinese, installs for the current user without administrator rights, and offers custom destination and optional desktop shortcut. Uninstalling preserves repositories and preferences.
 - **Portable ZIP** `GitHalo-<version>-windows-x86_64.zip`: extract to its own directory, keep all included DLLs together, and run **GitHalo.exe**.
 
-Use **Check for Updates → Download Update** to fetch verified updates (SHA-256 checked before opening the installer or extracting a portable ZIP). The workspace lives in `%LOCALAPPDATA%\githalo`. Windows packages currently have no Authenticode signature, so Windows may show an unknown-publisher warning.
+Both packages start with `%LOCALAPPDATA%\githalo`. Windows packages currently have no Authenticode signature, so Windows may show an unknown-publisher warning.
+
+**Keeping your workspace across Windows reinstalls**
+
+1. In the ZIP build, go to **Preferences → Workspace & Tools → App data → Manage…**. Choose **Alongside GitHalo** for `GitHaloData` next to the program, or **Custom folder** on a local drive that will survive the reinstall. Keep the program folder writable.
+2. **Copy & restart** copies the repository list, groups, notes, common preferences and local avatars. The original stays in place and the copies do not sync. Check your proxy, Git and terminal settings afterwards. Automatic fetch, online avatars and automatic update checks start disabled in the new copy. Back up the actual Git repositories separately.
+3. After reinstalling, run the program from the preserved folder. If you extracted a fresh copy, select **Restore from folder…** on the welcome screen or **Use existing data…** in the location settings. Check the counts and select only a trusted folder. A missing drive prompts you to reconnect or locate the folder. If repository paths changed, relink the affected repositories.
+4. **Check for Updates** selects a verified ZIP for this distribution. Quit before extracting over the old program directory. Keep `GitHalo.zip-info`, your `GitHalo.data.ini` location record and your data folder. The installer continues to use the Windows user folder. Explicit `GITHALO_DB` or legacy `GIT_CLIENT_DB` paths take precedence over the location selector.
 
 **Native WSL2 Repositories:** Add or drop repositories under `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...`. GitHalo automatically routes Git commands to Linux `git` inside that distribution via windowless `wsl.exe --exec`, opens WSL terminals in the Linux directory, and supports per-repo Linux Git binary overrides. If Windows Git reports a path-length limit during clone or init, choose a shorter root such as `D:\repos`.
 

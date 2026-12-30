@@ -80,7 +80,20 @@ fn main() {
     if githalo::spreadsheet::run_worker() {
         return;
     }
-    let prefs = AppPreferences::load(&AppPreferences::default_path());
+    let load_profile = cfg!(windows);
+    let prefs = (!load_profile).then(|| AppPreferences::load(&AppPreferences::default_path()));
+    gpui_platform::application()
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx| {
+            if let Some(prefs) = prefs {
+                open_workspace(prefs, cx);
+            } else {
+                ui::startup::begin(cx);
+            }
+        });
+}
+
+fn open_workspace(prefs: AppPreferences, cx: &mut gpui::App) {
     i18n::apply_preference(prefs.language);
     theme::apply_preference(prefs.theme);
     githalo::git_env::apply_settings(&githalo::git_env::GitBinarySettings::from_preferences(
@@ -106,40 +119,35 @@ fn main() {
         ThemePreference::Light => Some(WindowAppearance::Light),
     };
 
-    gpui_platform::application()
-        .with_quit_mode(QuitMode::LastWindowClosed)
-        .run(move |cx| {
-            cx.set_window_appearance(initial_appearance);
-            ui::bind_keys(cx);
-            let (bounds, minimum, display_id) = initial_window(prefs.window_placement, cx);
-            let options = WindowOptions {
-                display_id,
-                window_bounds: Some(bounds),
-                window_min_size: Some(minimum),
-                #[cfg(target_os = "linux")]
-                app_id: Some("dev.githalo.app".into()),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("GitHalo".into()),
-                    appears_transparent: cfg!(target_os = "macos"),
-                    traffic_light_position: cfg!(target_os = "macos")
-                        .then(|| point(px(12.), px(13.))),
-                }),
-                app_owns_titlebar_drag: cfg!(target_os = "macos"),
-                ..Default::default()
-            };
+    cx.set_window_appearance(initial_appearance);
+    ui::bind_keys(cx);
+    let (bounds, minimum, display_id) = initial_window(prefs.window_placement, cx);
+    let options = WindowOptions {
+        display_id,
+        window_bounds: Some(bounds),
+        window_min_size: Some(minimum),
+        #[cfg(target_os = "linux")]
+        app_id: Some("dev.githalo.app".into()),
+        titlebar: Some(TitlebarOptions {
+            title: Some("GitHalo".into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.), px(13.))),
+        }),
+        app_owns_titlebar_drag: cfg!(target_os = "macos"),
+        ..Default::default()
+    };
 
-            if let Err(error) = cx.open_window(options, |window, cx| {
-                cx.new(|cx| DesktopView::new(window, prefs, startup_proxy, cx))
-            }) {
-                let message = format!("{}: {error:#}", tr!(MAIN_FAILED_OPEN_GITHALO_WINDOW));
-                #[cfg(windows)]
-                githalo::platform::show_startup_error(&message);
-                eprintln!("{message}");
-                std::process::exit(1);
-            }
+    if let Err(error) = cx.open_window(options, |window, cx| {
+        cx.new(|cx| DesktopView::new(window, prefs, startup_proxy, cx))
+    }) {
+        let message = format!("{}: {error:#}", tr!(MAIN_FAILED_OPEN_GITHALO_WINDOW));
+        #[cfg(windows)]
+        githalo::platform::show_startup_error(&message);
+        eprintln!("{message}");
+        std::process::exit(1);
+    }
 
-            cx.activate(true);
-        });
+    cx.activate(true);
 }
 
 #[cfg(test)]
