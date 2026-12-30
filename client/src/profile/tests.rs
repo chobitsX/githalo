@@ -331,3 +331,30 @@ fn reject_unc_and_identify_verbatim_drive_without_network_access() {
     );
     assert_eq!(drive_letter(Path::new(r"\\?\C:\Apps\GitHalo")), Some(b'C'));
 }
+
+#[cfg(unix)]
+#[test]
+fn a_duplicated_descriptor_does_not_keep_an_old_profile_lease_alive() {
+    let (_tmp, paths, session, db) = setup();
+    // A subprocess can briefly hold the same open file description while
+    // another thread is spawning Git. Model that without timing a real fork.
+    let _duplicate = session
+        .lease
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .0
+        .try_clone()
+        .unwrap();
+    let target = session
+        .profile
+        .as_ref()
+        .unwrap()
+        .inspect(Location::Beside, false)
+        .unwrap();
+    session
+        .switch(&target, &db.connection, &Transfer::default(), || Ok(()))
+        .unwrap();
+    assert_eq!(testing_session(&paths).db, target.root.join(DATABASE));
+}

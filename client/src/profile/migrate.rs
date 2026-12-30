@@ -51,7 +51,7 @@ impl Transfer {
     // boundary "Cancel" must never mean "the copy may already be active".
     fn advance(&self, next: Stage) -> Result<()> {
         self.0
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |s| {
                 (s < Stage::Switching as u8).then_some(next as u8)
             })
             .map(|_| ())

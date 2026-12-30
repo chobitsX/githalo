@@ -234,7 +234,7 @@ pub struct Session {
     pub profile: Option<Profile>,
     db: PathBuf,
     // Other processes may read a profile, but a transfer requires sole use.
-    lease: Mutex<Option<File>>,
+    lease: Mutex<Option<Lease>>,
 }
 
 impl Session {
@@ -348,7 +348,7 @@ fn discover_with(
         .as_ref()
         .map_or(Location::System, |v| v.location.clone());
     let root = paths.root(&location);
-    let open = || -> Result<File> {
+    let open = || -> Result<Lease> {
         if let Some(saved) = &binding {
             check_local(&root)?;
             if !present(&root)? {
@@ -411,12 +411,12 @@ fn redirected(meta: &fs::Metadata) -> bool {
 #[cfg(windows)]
 fn drive_letter(path: &Path) -> Option<u8> {
     use std::path::{Component, Prefix};
-    if let Some(Component::Prefix(p)) = path.components().next()
-        && let (Prefix::Disk(d) | Prefix::VerbatimDisk(d)) = p.kind()
-    {
-        Some(d.to_ascii_uppercase())
-    } else {
-        None
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    match prefix.kind() {
+        Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d.to_ascii_uppercase()),
+        _ => None,
     }
 }
 
@@ -461,15 +461,27 @@ fn lock_file(path: &Path) -> Result<File> {
         .write(true)
         .open(path)?)
 }
-fn shared(root: &Path) -> Result<File> {
+
+struct Lease(File);
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        // Closing this handle alone may leave the lock held by a duplicate
+        // until a concurrently spawned process has finished exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn shared(root: &Path) -> Result<Lease> {
     let f = lock_file(&root.join(USE_LOCK))?;
     f.try_lock_shared().map_err(|_| Problem::Busy)?;
-    Ok(f)
+    Ok(Lease(f))
 }
-fn exclusive(path: &Path) -> Result<File> {
+
+fn exclusive(path: &Path) -> Result<Lease> {
     let file = lock_file(path)?;
     file.try_lock().map_err(|_| Problem::Busy)?;
-    Ok(file)
+    Ok(Lease(file))
 }
 
 fn read_db(root: &Path) -> Result<Connection> {
