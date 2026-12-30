@@ -112,7 +112,7 @@ impl Workers {
     fn submit(&self, job: Job) -> bool {
         if self
             .occupied
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < self.capacity).then_some(n + 1)
             })
             .is_err()
@@ -260,7 +260,7 @@ impl Pool {
         // with the request's own terminal event, never a stranded loading flag.
         if reads
             .pending
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_PENDING).then_some(n + 1)
             })
             .is_err()
