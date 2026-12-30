@@ -626,7 +626,7 @@ pub fn read_worktree_metrics(
     let pairs: Vec<(PathBuf, WorktreeMetrics)> = std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(worker_count);
         for _ in 0..worker_count {
-            handles.push(scope.spawn(|| {
+            handles.push(scope.spawn(git::read_process::inherit_scope(|| {
                 let mut local = Vec::new();
                 loop {
                     if should_cancel() {
@@ -665,7 +665,7 @@ pub fn read_worktree_metrics(
                     ));
                 }
                 local
-            }));
+            })));
         }
         handles
             .into_iter()

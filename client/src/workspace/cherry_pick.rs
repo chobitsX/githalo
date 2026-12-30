@@ -1,3 +1,4 @@
+use super::runtime::ReadKey;
 use crate::tr;
 use crate::tr_format;
 use std::{
@@ -79,12 +80,18 @@ impl Workspace {
             .store(request, Ordering::Relaxed);
         self.cherry_pick.loading = true;
         let latest = self.latest_cherry_pick_state_request.clone();
-        self.runtime.prefetch.read_latest(latest, request, move || {
-            event(CherryPickEvent::State(
-                request,
-                cherry_pick::read_state(&target),
-            ))
-        });
+        self.runtime.prefetch.read_latest(
+            ReadKey::CherryPick,
+            latest,
+            request,
+            move |error| event(CherryPickEvent::State(request, Err(error))),
+            move || {
+                event(CherryPickEvent::State(
+                    request,
+                    cherry_pick::read_state(&target),
+                ))
+            },
+        );
     }
 
     pub(super) fn cancel_cherry_pick_preview(&mut self) {
@@ -120,12 +127,16 @@ impl Workspace {
                 self.cherry_pick.preparing = true;
                 self.cherry_pick.error = None;
                 let request = self.cherry_pick.preview_request;
-                self.runtime.detail.run(move || {
-                    event(CherryPickEvent::Preview(
-                        request,
-                        cherry_pick::preview(&target, &oid),
-                    ))
-                });
+                self.runtime.detail.read_guarded(
+                    super::runtime::LOCAL_LIMIT,
+                    move |err| event(CherryPickEvent::Preview(request, Err(err))),
+                    move || {
+                        event(CherryPickEvent::Preview(
+                            request,
+                            cherry_pick::preview(&target, &oid),
+                        ))
+                    },
+                );
             }
             CherryPickAction::Execute {
                 preview_id,

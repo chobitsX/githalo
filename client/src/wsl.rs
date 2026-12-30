@@ -54,12 +54,17 @@ pub(crate) fn prepare_command_env(cmd: &mut Command) {
 pub(crate) trait GitCommandExt {
     fn git_output(&mut self) -> std::io::Result<Output>;
     fn git_spawn(&mut self) -> std::io::Result<Child>;
+    fn git_read_spawn(&mut self) -> std::io::Result<crate::git::read_process::ReadProcess>;
 }
 
 impl GitCommandExt for Command {
     fn git_output(&mut self) -> std::io::Result<Output> {
         prepare_command_env(self);
-        self.output()
+        crate::git::read_process::ReadProcess::output(self)
+    }
+
+    fn git_read_spawn(&mut self) -> std::io::Result<crate::git::read_process::ReadProcess> {
+        crate::git::read_process::ReadProcess::scoped(self)
     }
 
     fn git_spawn(&mut self) -> std::io::Result<Child> {

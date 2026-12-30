@@ -2444,7 +2444,11 @@ impl DesktopView {
                         None,
                         cx,
                         move |view, _, window, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(path.clone()));
+                            view.copy_with_feedback(
+                                path.clone(),
+                                tr!(COMMON_COPIED_REPOSITORY_PATH).into(),
+                                cx,
+                            );
                             view.close_overlay(window, cx);
                         },
                     ),

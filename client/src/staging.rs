@@ -103,6 +103,10 @@ pub struct ChangesSnapshot {
 }
 
 impl ChangesSnapshot {
+    pub(crate) fn verify_checkout(&self) -> Result<(), String> {
+        Repo::open(&self.worktree)?.verify_identity(&self.identity)
+    }
+
     fn files(&self, side: DiffSide) -> &[FileChange] {
         match side {
             DiffSide::Staged => &self.staged,
@@ -205,10 +209,10 @@ pub(crate) fn preview_if_current(
         && is_worktree_path(&file.path)
     {
         std::thread::scope(|scope| {
-            let patch = scope.spawn(|| {
+            let patch = scope.spawn(crate::git::read_process::inherit_scope(|| {
                 check()?;
                 repo.diff_with_options(None, snapshot, side, file, options)
-            });
+            }));
             let state = repo.changes_for_file(None, file)?;
             check_head(&snapshot.head, &state.head)?;
             if !state.files(side).contains(file) {

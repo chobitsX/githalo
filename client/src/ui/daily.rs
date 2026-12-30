@@ -866,14 +866,16 @@ impl DesktopView {
     }
 
     pub(super) fn daily_can_write(&self) -> bool {
-        self.workspace
-            .selected
-            .and_then(|id| self.workspace.repo(id))
-            .is_some_and(|repo| {
-                !repo.fetching
-                    && !self.workspace.writing(repo.target.id)
-                    && !self.workspace.daily.preparing
-            })
+        !self.workspace.active_repo_unavailable()
+            && self
+                .workspace
+                .selected
+                .and_then(|id| self.workspace.repo(id))
+                .is_some_and(|repo| {
+                    !repo.fetching
+                        && !self.workspace.writing(repo.target.id)
+                        && !self.workspace.daily.preparing
+                })
     }
 
     pub(super) fn dispatch_daily(&mut self, action: DailyAction, cx: &mut Context<Self>) {

@@ -2890,6 +2890,107 @@ fn prepare_git_wrapper(path: &Path) {
 
 #[cfg(unix)]
 #[test]
+fn stalled_recovery_summary_cannot_hide_an_available_worktree() {
+    use githalo::git_env::set_test_repo_override;
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_test_repo_override(&self.0, None);
+        }
+    }
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let db = root.join("board.sqlite3");
+    let first = clone_worktree(&root, Path::new(BUNDLE), "active", "base");
+    let second = root.join("rebuilt");
+    let mut registry = Registry::open(&db).unwrap();
+    let active = registry.register(&first, None).unwrap();
+    let other = registry.register(&second, None).unwrap();
+    drop(registry);
+    let mut h = Harness::open(&db);
+    h.wait("report a missing secondary worktree", |ws| {
+        settled(ws) && ws.repo(other).unwrap().unavailable()
+    });
+    assert_eq!(h.workspace.selected, Some(active));
+    clone_worktree(&root, Path::new(BUNDLE), "rebuilt", "local");
+    let script = root.join("slow-summary");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+case " $* " in
+  *" --get-regexp "*) if mkdir "$0.seen" 2>/dev/null; then sleep 30; fi ;;
+esac
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    prepare_git_wrapper(&script);
+    let _guard = Restore(second.clone());
+    set_test_repo_override(&second, Some(&script));
+    h.workspace.dispatch(Action::RefreshActive);
+    h.wait("recover despite a stalled branch summary", |ws| {
+        let row = ws.repo(other).unwrap();
+        !row.loading && !row.unavailable() && !row.summary_pending()
+    });
+    let row = h.workspace.repo(other).unwrap();
+    assert!(root.join("slow-summary.seen").is_dir());
+    assert_eq!(row.branch, "local");
+    assert!(row.branch_summary.is_some() && !row.summary_failed);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+}
+
+#[cfg(unix)]
+#[test]
+fn stalled_local_git_releases_its_row_and_keeps_other_tabs_usable() {
+    use githalo::git_env::set_test_repo_override;
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_test_repo_override(&self.0, None);
+        }
+    }
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let a = clone_worktree(&root, Path::new(BUNDLE), "offline", "local");
+    let b = clone_worktree(&root, Path::new(BUNDLE), "online", "base");
+    let db = root.join("registry.sqlite3");
+    let mut registry = Registry::open(&db).unwrap();
+    let blocked = registry.register(&a, None).unwrap();
+    let healthy = registry.register(&b, None).unwrap();
+    drop(registry);
+    let wrapper = root.join("slow-git");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 0\nsleep 30\n",
+    )
+    .unwrap();
+    prepare_git_wrapper(&wrapper);
+    let guard = Restore(a.clone());
+    set_test_repo_override(&a, Some(&wrapper));
+    let mut h = Harness::open(&db);
+    assert_eq!(h.workspace.selected, Some(blocked));
+    h.workspace.dispatch(Action::Select(healthy));
+    h.wait("read the other tab without waiting for the stall", |ws| {
+        ws.selected_commit.as_deref() == Some(BASE) && ws.daily.branches.is_some()
+    });
+    assert!(h.workspace.repo(blocked).unwrap().loading);
+    h.wait("finish the stalled status with an error", |ws| {
+        ws.repo(blocked).unwrap().unavailable()
+    });
+    let row = h.workspace.repo(blocked).unwrap();
+    assert!(!row.loading && !row.summary_pending());
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+    drop(guard);
+    h.workspace.dispatch(Action::Select(blocked));
+    h.wait("retry the restored command", |ws| {
+        settled(ws) && ws.selected_commit.as_deref() == Some(LOCAL)
+    });
+    assert!(!h.workspace.active_repo_unavailable());
+    assert!(h.workspace.daily.error.is_none());
+}
+
+#[cfg(unix)]
+#[test]
 fn auto_fetch_pauses_queue_and_yields_to_manual_fetch_during_slow_network() {
     use githalo::git_env::{probe_git_executable, set_test_repo_override};
 
@@ -5136,6 +5237,316 @@ mod working_edit {
             b"original\r\n"
         );
     }
+}
+
+#[test]
+fn missing_worktrees_settle_after_a_burst_of_refreshes() {
+    let tmp = tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let db = base.join("board.sqlite3");
+    let root = base.join("offline");
+    let mut reg = Registry::open(&db).unwrap();
+    let owner = reg.register(&root, None).unwrap();
+    let children: Vec<_> = (0..103).map(|i| root.join(format!("module-{i}"))).collect();
+    reg.attach_nested_repos(owner, &children).unwrap();
+    let mut h = Harness::open(&db);
+    h.wait("finish initial offline reads", |ws| {
+        settled(ws)
+            && ws
+                .repos
+                .iter()
+                .all(|r| r.unavailable() && !r.is_dirty_loading())
+    });
+    let ws = &mut h.workspace;
+    assert_eq!(ws.selected, Some(owner));
+    assert_eq!(ws.repos.len(), 104);
+    for _ in 0..50 {
+        ws.dispatch(Action::RefreshActive);
+    }
+    let deadline = Instant::now() + WAIT;
+    let mut replies = 0;
+    let mut count = std::collections::BTreeMap::new();
+    while h.workspace.repos.iter().any(|r| r.loading) {
+        let update = h.receive("coalesce overlapping offline checks", deadline);
+        let id = h.workspace.status_update_target(&update);
+        let repaint = h.workspace.apply_to_view(update);
+        replies += 1;
+        assert!(replies < 512, "background replies did not settle");
+        if let Some(id) = id {
+            let n = count.entry(id).or_insert(0);
+            *n += 1;
+            assert!(*n <= 2, "multiple follow-up checks for {id:?}");
+            if id != owner {
+                assert!(!repaint, "unchanged background error woke the window");
+            }
+        }
+        // Simulate the branch drawer checking for work after every update.
+        assert!(!h.workspace.ensure_initial_branch_read());
+    }
+    assert_eq!(count.len(), 104);
+    assert!(settled(&h.workspace));
+    init_plain_repo(&base, "offline");
+    h.workspace.dispatch(Action::Select(owner));
+    h.wait("recheck the active path", |ws| {
+        settled(ws) && !ws.active_repo_unavailable()
+    });
+    assert!(!h.workspace.history_failed && h.workspace.commits.is_empty());
+}
+
+#[test]
+fn head_history_distinguishes_a_missing_checkout_from_an_unborn_branch() {
+    let tmp = tempdir().unwrap();
+    let parent = clone_worktree(tmp.path(), Path::new(BUNDLE), "parent", "base");
+    let child = parent.join("child");
+    let read = || githalo::history::recent_for_branch(&child, 5, Some("HEAD"));
+    assert!(read().is_err());
+    fs::create_dir(&child).unwrap();
+    // Git discovery must not silently show the parent's log mid-rebuild.
+    assert!(read().is_err());
+    git(&child, &["init", "-q"]);
+    assert!(read().unwrap().is_empty());
+}
+
+#[test]
+fn identical_files_in_a_replacement_checkout_do_not_authorize_stale_writes() {
+    use githalo::project_files::ProjectFileSave;
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let repo = clone_worktree(&root, Path::new(BUNDLE), "child", "base");
+    let next = clone_worktree(&root, Path::new(BUNDLE), "next", "base");
+    let path = PathBuf::from(MAIN_FILE);
+    let original = fs::read(repo.join(&path)).unwrap();
+    let mut h = Harness::open(&root.join("board.sqlite3"));
+    h.add_repo(&repo, None);
+    h.workspace.dispatch(Action::ShowPanel(Panel::ProjectFiles));
+    h.workspace.dispatch(Action::OpenProjectFile(path.clone()));
+    h.wait("open editor in original checkout", |ws| {
+        settled(ws) && ws.daily.changes.is_some() && ws.open_project_files[0].version.is_some()
+    });
+    let draft = ProjectFileSave {
+        path: path.clone(),
+        expected: h.workspace.open_project_files[0].version.unwrap(),
+        content: "draft".into(),
+    };
+    fs::rename(&repo, root.join("old")).unwrap();
+    fs::rename(next, &repo).unwrap();
+    assert_eq!(fs::read(repo.join(&path)).unwrap(), original);
+    let reply = h.workspace.save_project_files(vec![draft]);
+    h.wait("reject stale save", |_| !reply.is_empty());
+    assert!(reply.try_recv().unwrap().is_err());
+    for action in [
+        Action::CreateProjectFile("new.txt".into()),
+        Action::CreateProjectDir("new-dir".into()),
+        Action::RenameProjectEntry {
+            from: path.clone(),
+            to: "renamed".into(),
+        },
+        Action::DeleteProjectEntry(path.clone()),
+    ] {
+        h.workspace.message = None;
+        h.workspace.dispatch(action);
+        h.wait("reject stale entry mutation", |ws| ws.message.is_some());
+    }
+    assert_eq!(fs::read(repo.join(&path)).unwrap(), original);
+    for name in ["new.txt", "new-dir", "renamed"] {
+        assert!(!repo.join(name).exists());
+    }
+
+    fs::rename(&repo, root.join("holding")).unwrap();
+    h.workspace.dispatch(Action::RefreshActive);
+    h.wait("suspend the open editor", |ws| {
+        settled(ws) && ws.active_repo_unavailable()
+    });
+    assert_eq!(h.workspace.active_project_file.as_ref(), Some(&path));
+    let revision = h.workspace.open_project_files[0].revision;
+    fs::rename(root.join("holding"), &repo).unwrap();
+    fs::write(repo.join(&path), "rebuilt").unwrap();
+    h.workspace.dispatch(Action::RefreshActive);
+    h.wait("refresh open files after recovery", |ws| {
+        settled(ws) && !ws.active_repo_unavailable() && ws.open_project_files[0].revision > revision
+    });
+    assert_eq!(h.workspace.active_project_file.as_ref(), Some(&path));
+    assert!(matches!(&h.workspace.open_project_files[0].content,
+        Some(githalo::workspace::ProjectFileContent::Text { content, .. }) if content == "rebuilt"));
+}
+
+#[test]
+fn rebuilding_nested_checkouts_suspends_reads_and_recovers_without_a_fetch() {
+    use githalo::workspace::{ComparisonIssue, DailyAction, RecoveryPhase};
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let db = root.join("registry.sqlite3");
+    let parent = clone_worktree(&root, Path::new(BUNDLE), "parent", "base");
+    let tree = parent.join("generated");
+    fs::create_dir(&tree).unwrap();
+    let a = clone_worktree(&tree, Path::new(BUNDLE), "a", "local");
+    let b = clone_worktree(&tree, Path::new(BUNDLE), "b", "local");
+    let mut reg = Registry::open(&db).unwrap();
+    let owner = reg.register(&parent, None).unwrap();
+    let children = reg.attach_nested_repos(owner, &[a.clone(), b]).unwrap();
+    let other = reg.register(&root.join("unrelated"), None).unwrap();
+    let (first, second) = (children[0], children[1]);
+    fs::write(a.join("dirty"), "before").unwrap();
+    let mut h = Harness::open(&db);
+    h.workspace.dispatch(Action::Select(first));
+    h.wait("show a healthy child", |ws| {
+        settled(ws) && ws.daily.changes.is_some()
+    });
+    let target = h.workspace.active_target().unwrap().clone();
+    assert_eq!(target.root, a);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(LOCAL));
+    assert!(h.workspace.daily.branches.is_some());
+    assert_eq!(h.workspace.tab_indicators().changes.unwrap().files, 1);
+
+    fs::rename(&tree, root.join("old")).unwrap();
+    h.workspace.dispatch(Action::RefreshActive);
+    // The visible frame is still the old, internally consistent snapshot.
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(LOCAL));
+    h.wait("report the whole unavailable subtree", |ws| {
+        settled(ws)
+            && children
+                .iter()
+                .all(|id| ws.repo(*id).unwrap().unavailable())
+    });
+    assert_eq!(h.workspace.active_target(), Some(&target));
+    assert_eq!(h.workspace.nested[&owner].children, children);
+    assert!(h.workspace.history_failed && h.workspace.commits.is_empty());
+    assert!(h.workspace.daily.changes.is_none() && h.workspace.daily.branches.is_none());
+    assert!(h.workspace.tab_indicators().changes.is_none());
+    assert!(h.workspace.repo(first).unwrap().branch_summary.is_none());
+    assert!(h.workspace.repo(first).unwrap().local_changes.is_none());
+    for _ in 0..100 {
+        assert!(!h.workspace.ensure_initial_branch_read());
+    }
+    h.workspace
+        .dispatch(Action::Daily(DailyAction::LoadBranches));
+    assert!(!h.workspace.daily.branches_loading);
+
+    // Recreating a directory alone is not enough, even inside another checkout.
+    fs::create_dir_all(&a).unwrap();
+    h.workspace.dispatch(Action::FetchRepo(first));
+    h.wait("failed fetch reports the local problem", settled);
+    assert_eq!(
+        h.workspace.repo(first).unwrap().comparison_issue(),
+        Some(ComparisonIssue::Unavailable)
+    );
+    h.workspace.dispatch(Action::Select(owner));
+    h.wait("parent still works", settled);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+    h.workspace.dispatch(Action::Select(first));
+    assert!(h.workspace.commits.is_empty());
+    h.wait("missing child remains idle", settled);
+    assert!(h.workspace.active_repo_unavailable());
+    clone_worktree(&tree, Path::new(BUNDLE), "a", "upstream");
+    h.workspace.dispatch(Action::RetryHistory);
+    assert!(h.workspace.repo(first).unwrap().loading);
+    assert!(!h.workspace.repo(first).unwrap().fetching);
+    assert!(!h.workspace.repo(other).unwrap().loading);
+    assert!(h.workspace.active_repo_unavailable());
+    h.wait(
+        "open the active tab before the last checkout is ready",
+        settled,
+    );
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(UPSTREAM));
+    assert!(h.workspace.repo(second).unwrap().unavailable());
+    assert_eq!(h.workspace.recovery_phase(), Some(RecoveryPhase::FollowUp));
+    let page = h.workspace.commits.clone();
+    clone_worktree(&tree, Path::new(BUNDLE), "b", "base");
+    h.workspace.recheck_recovery();
+    assert!(h.workspace.repo(second).unwrap().loading);
+    assert!(!h.workspace.repo(first).unwrap().loading);
+    assert!(!h.workspace.repo(other).unwrap().loading);
+    h.wait("finish the remaining checkout only", |ws| {
+        settled(ws) && !ws.repo(second).unwrap().unavailable()
+    });
+    let ws = &h.workspace;
+    assert_eq!(ws.recovery_phase(), None);
+    assert!(std::sync::Arc::ptr_eq(&page, &ws.commits));
+    assert_eq!(ws.active_target(), Some(&target));
+    assert_eq!(ws.selected_commit.as_deref(), Some(UPSTREAM));
+    assert_eq!(ws.active_branch(), Some("upstream"));
+    assert_eq!(ws.repo(second).unwrap().branch, "base");
+    assert_eq!(
+        ws.daily.branches.as_ref().unwrap().head_oid(),
+        Some(UPSTREAM)
+    );
+    assert_eq!(ws.tab_indicators().changes.unwrap().files, 0);
+    assert!(!ws.history_failed && ws.daily.error.is_none() && ws.message.is_none());
+    assert!(ws.repo(other).unwrap().unavailable());
+    assert!(ws.repos.iter().all(|r| r.last_fetch.is_none()));
+    assert_eq!(reg.board().unwrap().nested[&owner].children, children);
+}
+
+#[test]
+fn a_reappearing_empty_checkout_stays_readable_while_its_first_branch_arrives() {
+    use githalo::workspace::RecoveryPhase;
+
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let db = root.join("board.sqlite3");
+    let path = root.join("checkout");
+    let id = Registry::open(&db).unwrap().register(&path, None).unwrap();
+    let mut h = Harness::open(&db);
+    h.wait("offline status", settled);
+    assert_eq!(h.workspace.recovery_phase(), Some(RecoveryPhase::Missing));
+    init_plain_repo(&root, "checkout");
+    h.workspace.recheck_recovery();
+    h.wait("open an actual empty repository", settled);
+    assert_eq!(h.workspace.recovery_phase(), Some(RecoveryPhase::FollowUp));
+    assert!(!h.workspace.active_repo_unavailable());
+    assert!(!h.workspace.history_failed && h.workspace.commits.is_empty());
+
+    // A clone can have a symbolic HEAD before any of its refs are present.
+    let reference = git(&path, &["symbolic-ref", "HEAD"]);
+    successful_git(
+        git_command(&path)
+            .args(["fetch", "--no-tags"])
+            .arg(githalo::platform::git_path(Path::new(BUNDLE)))
+            .arg("refs/heads/base"),
+    );
+    git(&path, &["update-ref", reference.trim(), "FETCH_HEAD"]);
+    h.workspace.recheck_recovery();
+    h.wait("refresh the now populated branch", |ws| {
+        settled(ws) && ws.selected_commit.as_deref() == Some(BASE)
+    });
+    assert_eq!(h.workspace.recovery_phase(), None);
+    h.workspace.recheck_recovery();
+    assert!(!h.workspace.repo(id).unwrap().loading);
+}
+
+#[test]
+fn selecting_an_unavailable_tab_rechecks_it_and_ignores_late_reads_after_switching() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let db = root.join("tabs.sqlite3");
+    let mut reg = Registry::open(&db).unwrap();
+    let active = reg
+        .register(
+            &clone_worktree(&root, Path::new(BUNDLE), "active", "base"),
+            None,
+        )
+        .unwrap();
+    let other = reg.register(&root.join("other"), None).unwrap();
+    let mut h = Harness::open(&db);
+    h.wait("read offline tab status", settled);
+    let target = h.workspace.repo(other).unwrap().target.clone();
+    let select = |ws: &mut Workspace| {
+        assert!(ws.activate_bookmark(Some(&target), Panel::Repositories, Default::default(), None));
+    };
+    select(&mut h.workspace);
+    h.wait("let the first local retry fail", settled);
+    assert!(h.workspace.active_repo_unavailable());
+    clone_worktree(&root, Path::new(BUNDLE), "other", "local");
+    h.workspace.dispatch(Action::Select(other));
+    assert!(h.workspace.repo(other).unwrap().loading);
+    h.workspace.dispatch(Action::Select(active));
+    h.wait("finish the hidden tab's recovery", settled);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(BASE));
+    assert_eq!(h.workspace.repo(other).unwrap().branch, "local");
+    select(&mut h.workspace);
+    h.wait("show recovered tab", settled);
+    assert_eq!(h.workspace.selected_commit.as_deref(), Some(LOCAL));
+    assert_eq!(h.workspace.active_branch(), Some("local"));
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use super::runtime::ReadKey;
 use crate::tr;
 use crate::tr_format;
 use std::{
@@ -100,9 +101,13 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
-        pool.read_latest(latest, request, move || {
-            event(ShelfEvent::List(request, shelf::list_shelves(&target)))
-        });
+        pool.read_latest(
+            ReadKey::Shelves,
+            latest,
+            request,
+            move |error| event(ShelfEvent::List(request, Err(error))),
+            move || event(ShelfEvent::List(request, shelf::list_shelves(&target))),
+        );
     }
 
     fn current_shelf_snapshot(&self, snapshot: &Arc<ShelfSnapshot>) -> bool {
@@ -146,15 +151,17 @@ impl Workspace {
         self.shelves.error = None;
         let request = self.shelves.diff_request;
         let current = self.shelves.read.start();
-        self.runtime.detail.run(move || {
-            if !current() {
-                return Event::Noop;
-            }
-            event(ShelfEvent::Diff(
-                request,
-                shelf::file_diff(&target, &entry, &file),
-            ))
-        });
+        self.runtime.detail.replace_read(
+            ReadKey::ShelfDiff,
+            current,
+            move |err| event(ShelfEvent::Diff(request, Err(err))),
+            move || {
+                event(ShelfEvent::Diff(
+                    request,
+                    shelf::file_diff(&target, &entry, &file),
+                ))
+            },
+        );
     }
 
     pub(super) fn dispatch_shelf(&mut self, action: ShelfAction) {

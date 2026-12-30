@@ -3,7 +3,7 @@
 use super::{
     HEADS, IncomingRange, RemoteOperation, RemotePreview, checked, os_string, read_command, run,
 };
-use crate::worktree::{SyncCounts, WorktreeTarget};
+use crate::worktree::{SyncCounts, SyncStatus, UpstreamConfig, UpstreamStatus, WorktreeTarget};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -137,20 +137,28 @@ struct Policy {
 }
 
 impl Policy {
-    fn read(root: &Path) -> Option<Self> {
-        let out = run(read_command(root).args([
-            "config",
-            "--null",
-            "--get-regexp",
-            r"^(push\.default|remote\..*\.(push|fetch|mirror))$",
-        ]))
-        .ok()?;
-        if !out.status.success() && out.status.code() != Some(1) {
+    fn read(root: &Path, head: Option<&OsStr>) -> Option<(Self, bool)> {
+        // With no branch remote, a missing upstream is unambiguous. If a
+        // configured remote has no matching ref, let the regular status read
+        // distinguish missing mappings from a deleted upstream.
+        let pattern = if head.is_some() {
+            r"^(push\.default|remote\..*\.(push|fetch|mirror)|branch\..*\.remote)$"
+        } else {
+            r"^(push\.default|remote\..*\.(push|fetch|mirror))$"
+        };
+        let out =
+            run(read_command(root).args(["config", "--null", "--get-regexp", pattern])).ok()?;
+        if !out.status.success() && (out.status.code() != Some(1) || !out.stderr.is_empty()) {
             return None;
         }
         let mut policy = Self::default();
+        let mut configured = false;
         for entry in out.stdout.split(|&c| c == 0).filter(|r| !r.is_empty()) {
             let (key, value) = super::split_at_byte(entry, b'\n').unwrap_or((entry, b"true"));
+            if let Some(name) = key.strip_prefix(b"branch.") {
+                configured |= name.strip_suffix(b".remote") == head.map(OsStr::as_encoded_bytes);
+                continue;
+            }
             if key == b"push.default" {
                 policy.mode = value.to_ascii_lowercase();
                 continue;
@@ -174,7 +182,7 @@ impl Policy {
                 policy.mirrors.insert(os_string(remote).ok()?);
             }
         }
-        Some(policy)
+        Some((policy, configured))
     }
 
     fn simple(&self) -> bool {
@@ -253,7 +261,11 @@ fn destination(
     })
 }
 
-fn read_refs(target: &WorktreeTarget, policy: &Policy) -> Option<(Vec<BranchDelta>, bool)> {
+fn read_refs(
+    target: &WorktreeTarget,
+    policy: &Policy,
+    max_refs: usize,
+) -> Option<(Vec<BranchDelta>, bool)> {
     const FORMAT: &str = concat!(
         "--format=%(refname)%00%(objectname)%00%(HEAD)%00%(symref)%00",
         "%(upstream)%00%(upstream:remotename)%00%(upstream:remoteref)%00",
@@ -262,7 +274,7 @@ fn read_refs(target: &WorktreeTarget, policy: &Policy) -> Option<(Vec<BranchDelt
     let output = checked(
         policy
             .command(&target.root)
-            .arg(format!("--count={}", MAX_REFS + 1))
+            .arg(format!("--count={}", max_refs + 1))
             .args([FORMAT, "--", "refs/heads/", "refs/remotes/"]),
         crate::tr!(BRANCH_FAILED_READ_BRANCHES_TAGS),
     )
@@ -273,7 +285,7 @@ fn read_refs(target: &WorktreeTarget, policy: &Policy) -> Option<(Vec<BranchDelt
     let mut seen = 0;
     while !bytes.is_empty() {
         seen += 1;
-        if seen > MAX_REFS {
+        if seen > max_refs {
             return None;
         }
         let mut next = || {
@@ -444,8 +456,8 @@ pub(crate) fn read_summary(
     target: &WorktreeTarget,
     previous: Option<&BranchSummary>,
 ) -> Option<BranchSummary> {
-    let policy = Policy::read(&target.root)?;
-    let (mut branches, incomplete) = read_refs(target, &policy)?;
+    let (policy, _) = Policy::read(&target.root, None)?;
+    let (mut branches, incomplete) = read_refs(target, &policy, MAX_REFS)?;
     let old: HashMap<_, _> = previous
         .filter(|p| p.target == *target)
         .into_iter()
@@ -503,6 +515,60 @@ pub(crate) fn read_summary(
         )?;
         pending = &pending[len..];
     }
+    Some(summarize(target, branches, incomplete))
+}
+
+/// A fresh clone normally needs no graph walks. One ref enumeration then
+/// supplies both the current branch and the sidebar totals. Never infer a
+/// zero delta when a configured destination is missing or has a different tip.
+pub(crate) fn recovered_branches(
+    target: &WorktreeTarget,
+    head: &OsStr,
+    verified_oid: &str,
+) -> Option<(SyncStatus, BranchSummary)> {
+    let name = os_string(head.as_encoded_bytes().strip_prefix(HEADS)?).ok()?;
+    let (policy, configured) = Policy::read(&target.root, Some(&name))?;
+    if !policy.rules.is_empty() {
+        return None;
+    }
+    // Don't turn the status lane into a full ref scan for a large repo.
+    const RECOVERY_REF_LIMIT: usize = 512;
+    let (branches, incomplete) = read_refs(target, &policy, RECOVERY_REF_LIMIT)?;
+    let branch = branches.iter().find(|b| b.current)?;
+    if branch.reference != head
+        || branch.oid != verified_oid
+        || branches
+            .iter()
+            .any(|b| b.pull.iter().chain(&b.push).any(|d| d.oid != b.oid))
+    {
+        return None;
+    }
+    let upstream = match &branch.pull {
+        Some(dest) => UpstreamStatus::Resolved {
+            config: UpstreamConfig {
+                remote: dest.remote.clone(),
+                merge_ref: dest.reference.clone(),
+            },
+            tracking_ref: dest.tracking.clone(),
+            oid: dest.oid.clone(),
+            comparison: Ok(SyncCounts::from_left_right(0, 0)),
+        },
+        None if !configured => UpstreamStatus::NotConfigured,
+        None => return None,
+    };
+    let status = SyncStatus::Branch {
+        branch_ref: branch.reference.clone(),
+        head_oid: branch.oid.clone(),
+        upstream,
+    };
+    Some((status, summarize(target, branches, incomplete)))
+}
+
+fn summarize(
+    target: &WorktreeTarget,
+    branches: Vec<BranchDelta>,
+    incomplete: bool,
+) -> BranchSummary {
     let mut totals = SyncCounts::from_left_right(0, 0);
     let mut ranked = |op| {
         let mut entries = Vec::new();
@@ -527,7 +593,7 @@ pub(crate) fn read_summary(
     };
     let pull = ranked(RemoteOperation::Pull);
     let push = ranked(RemoteOperation::Push);
-    Some(BranchSummary {
+    BranchSummary {
         target: target.clone(),
         current: branches.iter().position(|b| b.current),
         branches,
@@ -535,5 +601,5 @@ pub(crate) fn read_summary(
         incomplete,
         pull,
         push,
-    })
+    }
 }

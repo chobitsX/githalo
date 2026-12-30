@@ -273,6 +273,8 @@ impl DesktopView {
         {
             self.nested_order_holds.remove(&id.get());
             *order_changed = true;
+            self.repo_order_version = self.repo_order_version.wrapping_add(1);
+            return true;
         }
         visible
     }

@@ -285,7 +285,7 @@ fn run_with_stdin(cmd: &mut Command, input: &[u8]) -> Result<Vec<u8>, String> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_read_spawn().map_err(|e| e.to_string())?;
     let mut stdin = child.stdin.take().expect("piped Git stdin");
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");
@@ -407,8 +407,18 @@ fn append_history_roots(
             ])
             .git_output()
             .map_err(|e| e.to_string())?;
+        // A quiet lookup of an unborn HEAD (or an absent ref) exits 1.
+        // A failed chdir or a missing .git is a read error, not an empty log.
         if !verified.status.success() {
-            return Ok(false);
+            if verified.status.code() == Some(1) && verified.stderr.is_empty() {
+                return Ok(false);
+            }
+            let diagnostic = String::from_utf8_lossy(&verified.stderr);
+            return Err(if diagnostic.trim().is_empty() {
+                tr!(GIT_CANNOT_ACCESS_GIT_WORKTREE).to_owned()
+            } else {
+                diagnostic.trim().to_owned()
+            });
         }
         let oid = std::str::from_utf8(&verified.stdout)
             .map_err(|_| tr!(REVISION_INVALID_BRANCH_COMMIT_ID))?
@@ -463,6 +473,34 @@ pub(crate) fn history_window(
     first_parent: bool,
     offset: usize,
 ) -> Result<Vec<Commit>, String> {
+    read_window(root, limit, offset, |cmd| {
+        append_history_roots(cmd, root, branch_ref, first_parent)
+    })
+}
+
+/// A speculative read may start at a loose tip while status verifies HEAD.
+/// Its caller must compare the completed page with the verified checkout.
+pub(crate) fn preview_head(root: &Path, first_parent: bool) -> Option<Vec<Commit>> {
+    let dir = root.join(".git");
+    let tip = crate::git::preview_tip(root, &dir)?;
+    let commits = read_window(root, RECENT_LIMIT, 0, |cmd| {
+        if first_parent {
+            cmd.arg("--first-parent");
+        }
+        cmd.arg(&tip.1);
+        Ok(true)
+    })
+    .ok()?;
+    (commits.first()?.oid == tip.1 && crate::git::preview_tip(root, &dir)? == tip)
+        .then_some(commits)
+}
+
+fn read_window(
+    root: &Path,
+    limit: usize,
+    offset: usize,
+    append_roots: impl FnOnce(&mut Command) -> Result<bool, String>,
+) -> Result<Vec<Commit>, String> {
     let limit = limit.max(1);
     let mut cmd = read_command(root);
     cmd.args([
@@ -477,13 +515,15 @@ pub(crate) fn history_window(
     if offset != 0 {
         cmd.arg(format!("--skip={offset}"));
     }
-    if !append_history_roots(&mut cmd, root, branch_ref, first_parent)? {
+    if !append_roots(&mut cmd)? {
         return Ok(Vec::new());
     }
     // Decoration is independent of the verified log endpoint. Neither read runs
     // on the UI thread, and an unavailable decoration must not hide the history.
     let (data, mut refs_by_oid) = std::thread::scope(|scope| {
-        let refs = scope.spawn(|| read_commit_refs(root));
+        let refs = scope.spawn(crate::git::read_process::inherit_scope(|| {
+            read_commit_refs(root)
+        }));
         (run(cmd.arg("--")), refs.join().unwrap_or_default())
     });
     let data = data?;
@@ -1038,7 +1078,7 @@ fn bounded_changes_output(cmd: &mut Command) -> Result<Vec<u8>, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .git_spawn()
+        .git_read_spawn()
         .map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let stderr = child.stderr.take().expect("piped Git stderr");
@@ -1082,7 +1122,7 @@ fn speculative_log(cmd: &mut Command, current: &dyn Fn() -> bool) -> Option<Vec<
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .stdout(Stdio::piped())
-        .git_spawn()
+        .git_read_spawn()
         .ok()?;
     let stdout = child.stdout.take()?;
     let started = Instant::now();
@@ -1377,7 +1417,7 @@ fn file_diff_from_with_stdin(
     if stdin_input.is_some() {
         cmd.stdin(Stdio::piped());
     }
-    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_read_spawn().map_err(|e| e.to_string())?;
     let stdin_pipe = child.stdin.take();
     let stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");
@@ -1539,7 +1579,7 @@ pub fn file_blame(root: &Path, revision: &str, path: &Path) -> Result<Vec<BlameL
         .arg(crate::platform::git_path(path))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_read_spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let stderr = child.stderr.take().expect("piped Git stderr");
 
@@ -1908,7 +1948,7 @@ pub fn file_content_at_revision(
         .arg(&spec)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_read_spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");
     let (read_res, err_bytes) = std::thread::scope(|scope| {
@@ -1960,7 +2000,7 @@ pub(crate) fn read_blob_bounded(
         .arg(spec)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_read_spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let stderr = child.stderr.take().expect("piped Git stderr");
     let (res, err_bytes) = std::thread::scope(|scope| {
@@ -2026,7 +2066,7 @@ fn run_no_index_diff(
     } else {
         PATCH_LIMIT
     };
-    let mut child = cmd.git_spawn().map_err(|e| e.to_string())?;
+    let mut child = cmd.git_read_spawn().map_err(|e| e.to_string())?;
     let stdout = child.stdout.take().expect("piped Git stdout");
     let mut stderr = child.stderr.take().expect("piped Git stderr");
     let (res, err) = std::thread::scope(|scope| {

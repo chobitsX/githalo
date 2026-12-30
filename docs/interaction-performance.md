@@ -12,6 +12,22 @@ The old code cleared the list and requested a repaint as soon as the selection c
 
 On one Apple M5 Mac, alternating between two commits that touched just one or two files took a median of about 66 ms to receive the file list. That spans roughly four refresh intervals at 60 Hz. Workspace timing cannot tell us how many blank frames reached the screen. We also compared GPUI frames to confirm that selection moved while the right and bottom detail panes stayed stable during a short read.
 
+## Choose the queue before adding a read
+
+Use the [local read scheduler](../client/src/workspace/runtime/reads.rs) for work the app can safely abandon. Give a replaceable request its own key and generation. Only one pending job per key waits in each pool. Use a separate key for speculative work until a selection claims it. Independent reads have a limit of 32 waiting requests per pool. On overload or timeout, return an error for the original request so the UI can leave its loading state. Check the target and generation again when applying it.
+
+The [catalog scheduler](../client/src/workspace/status/schedule.rs) keeps worktree IDs and revisions while waiting. Confirm the selected row first. Apply results immediately and coalesce redraws for background rows. A busy group must leave room for user input. When tuning concurrency, measure time to the first readable history, time for the whole group to settle and slow frames during recovery. Report idle samples separately so they do not hide slow frames under load.
+
+The local status budget is 6 seconds and the standard interactive read budget is 12 seconds. A network filesystem call may outlive that budget. Keep it off the UI thread and limit how many such calls can survive. A timeout must release the waiting view, cancel the read's Git helpers and reject late results. Use the existing [process guard](../client/src/git/read_process.rs) and propagate the scope to parallel child reads. Preserve tighter limits already defined by a feature.
+
+Keep saves, Git writes, explicit remote operations and registry changes on their reliable paths. Never cancel these operations by applying a disposable read timeout. Verify both saturation and recovery with temporary fixtures. The stalled wrapper test runs on Unix. The blocked worker and queue tests also run on Windows.
+
+## Investigate slow frames during background reads
+
+Compare elapsed time and main-thread CPU time per frame on the same temporary repositories. If elapsed time is much longer, sample the main and worker thread stacks in a separate run. Look for lock contention and process launches. Turn off the sampler for timing comparisons.
+
+On macOS, launching Git by name after extending the child's `PATH` can make Rust use `fork`. Even a background launch can leave the UI waiting for allocator locks. Use the [Git routing code](../client/src/git_env.rs) to reuse the resolved path within one background read. Compare the default configuration with an explicit path to the same Git binary. Check repository overrides, helper search order, cancellation and timeouts as well.
+
 ## Decide what to show while waiting
 
 | Situation | Expected behavior |
@@ -26,6 +42,17 @@ The [single-commit detail view](../client/src/ui/history.rs) in v0.9.20 delayed 
 - **Show useful content early.** File text can precede Git markers. File history and blame can arrive independently. Run Git, filesystem probes, large parses, and indexing off the UI thread. Virtualize long lists and batch directory updates.
 - **Give the latest selection priority.** Scope results by worktree, path revision, commit and parent, file, and view options as applicable. Bound caches and speculative reads. Skip obsolete work before starting it and check the request generation again on completion.
 - **Keep previews separate from write authorization.** External edits can leave HEAD unchanged. Verify the target, index, file, and selected hunks as appropriate before staging, reverting, or committing. Apply the same checks to mouse, menu, and keyboard actions.
+
+## Check that a failed read settles
+
+A removed checkout exposed a loop in the branch drawer. The worker returned an error, the UI repainted, and the absence of branch rows started another read. Moving the read to a worker still left the application busy while the user was idle.
+
+- **Give each read a clear trigger.** Distinguish a first visit, a pending request, an empty success and a failure. Repainting the same view or receiving unrelated data must not enqueue a failed request again. Explicit retry, a changed target or a scheduled check can start fresh work.
+- **Limit automatic recovery.** Keep one timer per affected selection, use increasing delays and stop after a finite number of attempts. If a directory appears but HEAD is unreadable, alternating between these errors must not reset the budget. Check only the remaining affected paths. Stop when the selection changes or the target recovers.
+- **Limit the work caused by a result.** Ignore obsolete reads before expensive work and again before delivery. Coalesce repeated focus checks and retain any required full refresh after a write. Apply unchanged background confirmations without repainting unrelated panels. Preserve real changes, including completed scans, selection state and ordering.
+- **Test the failure and a successful retry.** Keep the last valid view during verification. A successful retry should clear its own read error and preserve unrelated operation failures. Recheck the actual checkout before writing, even when its path and files look identical.
+
+In a disposable fixture, move a directory containing several registered checkouts out of the way. Refresh, keep the failing panel visible and trigger repeated repaints. Restore the directory in stages, including a delay before HEAD becomes valid, and switch tabs while work is pending. Record the number of reads, UI updates and retries. Check both the steady idle period and recovery under load. The [focused tests](../CONTRIBUTING.md#interaction-performance) use event counts and state transitions so that a slower CI machine can verify the same behavior.
 
 ## Repository tabs during validation
 

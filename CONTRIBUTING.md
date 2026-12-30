@@ -110,7 +110,9 @@ Run `cargo test --locked --no-default-features --test i18n --test locale` from `
 
 [Issue #19](https://github.com/chobitsX/githalo/issues/19) exposed a gap in our checks. Git ran in the background, but the UI still painted an empty list between two valid selections. For navigation, loading, refresh, or cache changes, follow the [interaction review guide](docs/interaction-performance.md) ([简体中文](docs/interaction-performance_ZH.md)). Check the frame while the read is pending and include the result in the PR.
 
-Run these focused checks from `client/` for selection, request ordering, preview isolation, and large inputs. The full suites above already include them.
+For automatic reads, include [failure and recovery](docs/interaction-performance.md#check-that-a-failed-read-settles) in the review. Verify that repeated updates after an error stop creating work and that an explicit retry still works. Prefer assertions on queued requests and observable state over machine-specific CPU thresholds.
+
+Run these focused checks from `client/` for selection, request ordering, preview isolation, large inputs and idle behavior. The full suites above already include them.
 
 ```bash
 cargo test --locked --no-default-features --test integration -- \
@@ -118,9 +120,22 @@ cargo test --locked --no-default-features --test integration -- \
   workspace_flow::pending_history_reads_cannot_replace_a_later_cached_selection \
   workspace_flow::cached_history_patch_is_scoped_by_options_and_worktree \
   workspace_flow::project_tree_keeps_rows_until_one_batch_and_respects_intervening_collapse \
+  workspace_flow::project_file_preview_rejects_late_results_and_keeps_failures_replaceable \
+  workspace_flow::missing_worktrees_settle_after_a_burst_of_refreshes \
+  workspace_flow::stalled_local_git_releases_its_row_and_keeps_other_tabs_usable \
+  workspace_flow::stalled_recovery_summary_cannot_hide_an_available_worktree \
+  workspace_flow::rebuilding_nested_checkouts_suspends_reads_and_recovers_without_a_fetch \
+  workspace_flow::identical_files_in_a_replacement_checkout_do_not_authorize_stale_writes \
   daily_workspace::cached_working_diff_is_display_only_until_revalidated \
   daily_workspace::warm_branch_menu_refreshes_after_an_external_ref_change
+cargo test --locked --no-default-features --lib -- \
+  workspace::runtime:: workspace::status::schedule::tests workspace::status::refresh_tests \
+  git::read_process::tests git::recovery_tests git_env::tests::system_git_read \
+  workspace::refresh::tests \
+  workspace::details::tests::recovery_history_ \
+  workspace::daily::tests
 cargo test --locked --bin githalo -- \
+  recovery_budget_cannot_restart_when_checkout_errors_alternate \
   detail_cache_tracks_results_for_the_selected_worktree_commit_and_file \
   large_change_tree_indexes_viewport_rows_without_rebuilding \
   dense_patches_use_background_processing_and_bounded_fallback

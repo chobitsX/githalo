@@ -1,3 +1,4 @@
+use super::runtime::ReadKey;
 use crate::tr;
 use crate::tr_format;
 use std::sync::{Arc, atomic::Ordering};
@@ -107,12 +108,18 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
-        pool.read_latest(latest, request, move || {
-            Event::Stash(Box::new(StashEvent::List(
-                request,
-                stash::read_stashes(&target),
-            )))
-        });
+        pool.read_latest(
+            ReadKey::Stashes,
+            latest,
+            request,
+            move |error| Event::Stash(Box::new(StashEvent::List(request, Err(error)))),
+            move || {
+                Event::Stash(Box::new(StashEvent::List(
+                    request,
+                    stash::read_stashes(&target),
+                )))
+            },
+        );
     }
 
     fn current_stash_snapshot(&self, snapshot: &Arc<StashSnapshot>) -> bool {
@@ -179,15 +186,17 @@ impl Workspace {
         }
         self.stashes.files_loading = true;
         let current = self.stashes.list_read.start();
-        self.runtime.detail.run(move || {
-            if !current() {
-                return Event::Noop;
-            }
-            Event::Stash(Box::new(StashEvent::Files(
-                request,
-                stash::files(&target, &entry),
-            )))
-        });
+        self.runtime.detail.replace_read(
+            ReadKey::StashFiles,
+            current,
+            move |err| Event::Stash(Box::new(StashEvent::Files(request, Err(err)))),
+            move || {
+                Event::Stash(Box::new(StashEvent::Files(
+                    request,
+                    stash::files(&target, &entry),
+                )))
+            },
+        );
     }
 
     pub(super) fn open_stash_file(&mut self, entry: StashEntry, file: StashFile) {
@@ -230,15 +239,17 @@ impl Workspace {
         }
         self.stashes.pending = Some(key);
         let current = self.stashes.patch_read.start();
-        self.runtime.detail.run(move || {
-            if !current() {
-                return Event::Noop;
-            }
-            Event::Stash(Box::new(StashEvent::Diff(
-                request,
-                stash::diff_with_options(&target, &entry, &file, options),
-            )))
-        });
+        self.runtime.detail.replace_read(
+            ReadKey::StashDiff,
+            current,
+            move |err| Event::Stash(Box::new(StashEvent::Diff(request, Err(err)))),
+            move || {
+                Event::Stash(Box::new(StashEvent::Diff(
+                    request,
+                    stash::diff_with_options(&target, &entry, &file, options),
+                )))
+            },
+        );
     }
 
     pub(super) fn dispatch_stash(&mut self, action: StashAction) {

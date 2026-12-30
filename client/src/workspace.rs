@@ -65,7 +65,7 @@ pub use repo_ops::{FileInspectData, RepoOpAction, RepoOpPreview, RepoOpsState};
 use runtime::Runtime;
 pub use shelves::{ShelfAction, ShelfState};
 pub use stashes::{StashAction, StashState};
-pub use status::{BatchFetchProgress, ComparisonIssue, RepoRow, SidebarPull};
+pub use status::{BatchFetchProgress, ComparisonIssue, RecoveryPhase, RepoRow, SidebarPull};
 
 /// 后台定时自动 Fetch 的运行参数（由桌面配置同步注入）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -364,6 +364,20 @@ impl Action {
 pub struct Update(Event);
 
 impl Update {
+    /// A non-selected status row may change counts, ordering and badges, but
+    /// must not re-run preview or editor synchronization in the active tab.
+    pub fn background_row(&self, selected: Option<WorktreeId>) -> bool {
+        let id = match &self.0 {
+            Event::Status { snapshot, .. } => snapshot.worktree.id,
+            Event::StatusUnchanged { target }
+            | Event::DirtyCount { target, .. }
+            | Event::BranchCounts { target, .. }
+            | Event::FetchTime { target, .. } => target.id,
+            _ => return false,
+        };
+        Some(id) != selected
+    }
+
     /// Let the desktop move live editors in the same order as successful disk
     /// operations, even when several replies share a single repaint.
     pub fn project_file_mutation(
@@ -426,10 +440,12 @@ enum Event {
     },
     Error(String),
     Status {
+        summary: Option<Arc<crate::branch_ops::sync::BranchSummary>>,
         snapshot: SyncSnapshot,
         common: Option<PathBuf>,
         stamp: Option<git::RepoStateStamp>,
         linked_worktree_count: usize,
+        limited: bool,
     },
     ActiveLinkedStatus {
         request: u64,
@@ -474,12 +490,14 @@ enum Event {
         comparison: Option<(OsString, crate::registry::HistoricalCounts)>,
     },
     History(u64, Result<browse_cache::Page, String>),
+    RecoveryHistory(u64, Result<Option<browse_cache::Page>, String>),
     Changes(u64, Result<browse_cache::Details, String>),
     Neighbors(u64, Vec<(browse_cache::DetailKey, browse_cache::Details)>),
     CommitRefs(u64, Result<Vec<CommitRef>, String>),
     Patch(u64, Result<String, String>),
     Directory(u64, PathBuf, Result<Vec<ProjectEntry>, String>),
     TreeBatch(u64, Box<details::TreeBatch>),
+    TreeFailed(u64, String),
     ProjectGitStatus(u64, BTreeMap<PathBuf, FileGitStatus>),
     ProjectIgnores(u64, Box<ignored::Batch>),
     ProjectFileLoaded {
@@ -607,6 +625,7 @@ pub struct Workspace {
     commit_index: Arc<browse_cache::CommitIndex>,
     browse: browse_cache::BrowseCache,
     refresh: refresh::RefreshState,
+    row_reads: status::Schedule,
     details_ready: bool,
     pub branch_filter: Option<String>,
     pub first_parent: bool,
@@ -669,6 +688,7 @@ pub struct Workspace {
     dir_requests: BTreeMap<PathBuf, u64>,
     tree_read: runtime::LatestRead,
     project_status_request: u64,
+    project_status_read: runtime::LatestRead,
     project_ignores: ignored::IgnoreCache,
     project_file_requests: BTreeMap<PathBuf, (u64, runtime::LatestRead)>,
     project_file_encodings: BTreeMap<PathBuf, TextEncoding>,
@@ -790,6 +810,7 @@ impl Workspace {
                 commit_index: Arc::default(),
                 browse: Default::default(),
                 refresh: Default::default(),
+                row_reads: Default::default(),
                 details_ready: false,
                 branch_filter: Some("HEAD".to_owned()),
                 first_parent: false,
@@ -850,6 +871,7 @@ impl Workspace {
                 dir_requests: BTreeMap::new(),
                 tree_read: Default::default(),
                 project_status_request: 0,
+                project_status_read: Default::default(),
                 project_ignores: Default::default(),
                 project_file_requests: BTreeMap::new(),
                 project_file_encodings: BTreeMap::new(),
@@ -1141,7 +1163,7 @@ impl Workspace {
     }
 
     fn refresh_active_view(&mut self) {
-        if self.selected.is_some() {
+        if self.selected.is_some() && !self.active_repo_unavailable() {
             self.probe_refresh(false);
             if self.panel == Panel::ProjectFiles {
                 self.refresh_tree_silently();
@@ -1334,6 +1356,9 @@ impl Workspace {
                 self.dispatch_repo_op(*action);
             }
             Action::Shelf(action) => self.dispatch_shelf(*action),
+            Action::Select(id) if self.selected == Some(id) && self.active_repo_unavailable() => {
+                self.recheck_unavailable(id);
+            }
             Action::Select(id) => self.select(Some(id), false),
             Action::SelectLinkedWorktree(path) => self.select_linked_worktree(path),
             Action::ShowPanel(p) => {
@@ -1356,6 +1381,12 @@ impl Workspace {
                     self.file_search = FileSearch::default();
                 }
                 self.panel = p;
+                if self.active_repo_unavailable() {
+                    if let Some(id) = self.selected {
+                        self.recheck_unavailable(id);
+                    }
+                    return;
+                }
                 match p {
                     Panel::ProjectFiles => {
                         self.resume_project_file();
@@ -1697,7 +1728,11 @@ impl Workspace {
             }
             Action::SetShowChangesToParents(show) => self.set_show_changes_to_parents(show),
             Action::RetryHistory => {
-                if self.history_failed && !self.history_loading {
+                if self.active_repo_unavailable()
+                    && let Some(id) = self.selected
+                {
+                    self.recheck_unavailable(id);
+                } else if self.history_failed && !self.history_loading {
                     self.load_history();
                 }
             }
@@ -1783,6 +1818,16 @@ impl Workspace {
             Action::LoadProjectFileBlame(path) => self.load_project_file_blame(path),
             Action::ActivateProjectFile(path) => self.activate_project_file(path),
             Action::CloseProjectFile(path) => self.close_project_file(&path),
+            Action::SaveProjectFile { .. }
+            | Action::CreateProjectFile(_)
+            | Action::CreateProjectDir(_)
+            | Action::RenameProjectEntry { .. }
+            | Action::DeleteProjectEntry(_)
+                if self.active_repo_unavailable() =>
+            {
+                self.message =
+                    Some(tr!(GROUP_STATUS_CANNOT_OPEN_WORKTREE_CHECK_ITS_PATH_PERMISSIONS).into());
+            }
             Action::SaveProjectFile { path, content } => self.save_project_file(path, content),
             Action::CreateProjectFile(path) => self.create_project_file(path),
             Action::CreateProjectDir(path) => self.create_project_dir(path),
@@ -1980,24 +2025,34 @@ impl Workspace {
 
     /// Cache-only results must not trigger a full desktop view sync or repaint.
     pub fn apply_to_view(&mut self, update: Update) -> bool {
-        if matches!(
-            &update.0,
-            Event::DirtyCount { result: Err(_), .. }
-                | Event::Fetched { silent: true, .. }
-                | Event::FetchedAll { silent: true, .. }
-                | Event::FetchTime { .. }
-                | Event::BranchCounts { .. }
-        ) {
+        // Background confirmations can complete a scan or release an ordering
+        // hold. Always apply them, but refresh panels only for visible changes.
+        if update.background_row(self.selected)
+            || matches!(
+                &update.0,
+                Event::DirtyCount { result: Err(_), .. }
+                    | Event::Fetched { silent: true, .. }
+                    | Event::FetchedAll { silent: true, .. }
+                    | Event::FetchTime { .. }
+                    | Event::BranchCounts { .. }
+            )
+        {
             let version = self.board_version;
             self.apply(update);
             return self.board_version != version;
         }
         let visible = match &update.0 {
             Event::Neighbors(..) | Event::Noop | Event::DirectorySaved { error: None, .. } => false,
+            Event::NestedScan {
+                manual: false,
+                outcome,
+                ..
+            } => !outcome.repos.is_empty(),
+            Event::RefProbe(id, initial, _) => !initial && *id == self.refresh.request,
             Event::ProjectIgnores(tag, _) => *tag == self.project_status_request,
             Event::Changes(t, _) => *t == self.changes_request,
             Event::CommitRefs(t, _) => *t == self.commit_refs_request,
-            Event::History(t, _) => *t == self.history_request,
+            Event::History(t, _) | Event::RecoveryHistory(t, _) => *t == self.history_request,
             Event::Patch(t, _) => *t == self.patch_request,
             _ => true,
         };
@@ -2006,7 +2061,25 @@ impl Workspace {
     }
 
     pub fn apply(&mut self, update: Update) {
-        match update.0 {
+        let row_update = matches!(
+            &update.0,
+            Event::Status { .. }
+                | Event::StatusUnchanged { .. }
+                | Event::DirtyCount { .. }
+                | Event::BranchCounts { .. }
+                | Event::NestedScan { manual: false, .. }
+        );
+        if row_update {
+            self.row_reads.completed(&update.0);
+        }
+        self.apply_event(update.0);
+        if row_update {
+            self.pump_row_reads();
+        }
+    }
+
+    fn apply_event(&mut self, event: Event) {
+        match event {
             Event::BatchChecked(checked) => self.apply_batch_check(*checked),
             Event::RefProbe(id, initial, stamp) => self.finish_refresh_probe(id, initial, stamp),
             Event::Daily(event) => self.apply_daily(*event),
@@ -2049,7 +2122,16 @@ impl Workspace {
                 common,
                 stamp,
                 linked_worktree_count,
-            } => self.apply_status(snapshot, common, stamp, linked_worktree_count),
+                limited,
+                summary,
+            } => self.apply_status(
+                snapshot,
+                common,
+                stamp,
+                linked_worktree_count,
+                limited,
+                summary,
+            ),
             Event::ActiveLinkedStatus {
                 request,
                 target,
@@ -2087,6 +2169,7 @@ impl Workspace {
             } => self.apply_time(target, config, tracking, at, comparison),
             Event::History(tag, data) if tag == self.history_request => self.apply_history(data),
             Event::History(tag, data) => self.browse.finish_press(tag, data),
+            Event::RecoveryHistory(tag, page) => self.finish_recovery_history(tag, page),
             Event::Changes(tag, data) if tag == self.changes_request => self.apply_changes(data),
             Event::Neighbors(tag, data) => self.apply_neighbors(tag, data),
             Event::CommitRefs(tag, data) if tag == self.commit_refs_request => {
@@ -2108,6 +2191,11 @@ impl Workspace {
             }
             Event::Directory(tag, path, data) if self.dir_requests.get(&path) == Some(&tag) => {
                 self.apply_directory(path, data)
+            }
+            Event::TreeFailed(tag, error) if self.dir_requests.get(Path::new("")) == Some(&tag) => {
+                self.dir_requests.retain(|_, id| *id != tag);
+                self.tree_loading = !self.dir_requests.is_empty();
+                self.message = Some(error);
             }
             Event::TreeBatch(tag, batch) => self.apply_tree_batch(tag, *batch),
             Event::FileSearch(update) => self.apply_file_search(update),
@@ -2240,6 +2328,7 @@ impl Workspace {
                 }
             })
             .collect();
+        self.row_reads.retain(&self.repos);
         self.writes.retain(|id, record| {
             self.repos
                 .binary_search_by_key(id, |r| r.target.id)
@@ -2383,7 +2472,7 @@ impl Workspace {
         }
         self.browse.retain_targets(&self.repos);
         self.select(id, target_changed);
-        if reload && !target_changed {
+        if reload && !target_changed && !self.active_repo_unavailable() {
             self.load_history();
             self.load_branches();
             self.load_cherry_pick_state();
@@ -2459,32 +2548,39 @@ impl Workspace {
         }
     }
 
-    fn start_nested_scan(&self, target: WorktreeTarget, manual: bool) {
-        let root = target.root.clone();
+    fn start_nested_scan(&mut self, target: WorktreeTarget, manual: bool) {
         if manual {
-            self.runtime.scan.run(move || {
-                let outcome =
-                    crate::nested::scan_nested_repos(&root, DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS);
+            self.run_nested_scan(target, true);
+        } else {
+            self.enqueue_scan(&target);
+        }
+    }
+
+    fn run_nested_scan(&self, target: WorktreeTarget, manual: bool) {
+        let expired = target.clone();
+        self.runtime.scan.read_guarded(
+            runtime::LOCAL_LIMIT,
+            move |_| Event::NestedScan {
+                target: expired,
+                manual,
+                outcome: NestedScanOutcome {
+                    incomplete: true,
+                    ..Default::default()
+                },
+            },
+            move || {
+                let outcome = crate::nested::scan_nested_repos(
+                    &target.root,
+                    DEFAULT_MAX_DEPTH,
+                    DEFAULT_MAX_DIRS,
+                );
                 Event::NestedScan {
                     target,
                     outcome,
-                    manual: true,
+                    manual,
                 }
-            });
-        } else {
-            let events = self.runtime.events_sender();
-            self.runtime.scan.execute(move || {
-                let outcome =
-                    crate::nested::scan_nested_repos(&root, DEFAULT_MAX_DEPTH, DEFAULT_MAX_DIRS);
-                if !outcome.repos.is_empty() {
-                    let _ = events.send_blocking(Update(Event::NestedScan {
-                        target,
-                        outcome,
-                        manual: false,
-                    }));
-                }
-            });
-        }
+            },
+        );
     }
 
     fn apply_nested_scan(
@@ -2493,11 +2589,20 @@ impl Workspace {
         outcome: NestedScanOutcome,
         manual: bool,
     ) {
-        self.scanning_nested.remove(&target.id);
+        if !manual && outcome.repos.is_empty() {
+            return;
+        }
+        if manual {
+            self.scanning_nested.remove(&target.id);
+        }
         let Some(current) = self.repo(target.id) else {
             return;
         };
         if current.target != target {
+            return;
+        }
+        if manual && outcome.incomplete && outcome.repos.is_empty() {
+            self.message = Some(tr!(NESTED_UNREADABLE).into());
             return;
         }
         let attached_roots: BTreeSet<PathBuf> = self

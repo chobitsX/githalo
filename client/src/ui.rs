@@ -532,6 +532,7 @@ pub struct DesktopView {
     nested_order_holds: i18n::NestedOrderHolds,
     repo_order_version: u64,
     sidebar_board_cache: sidebar::SidebarBoardCache,
+    sidebar_repaint: Option<gpui::Task<()>>,
     batch_ui: batch::BatchUi,
     sidebar_list_state: ListState,
     recent_repos: Vec<i64>,
@@ -681,6 +682,11 @@ pub struct DesktopView {
     auto_fetch_on_focus: bool,
     focus_return: FocusReturn,
     focus_fetch_delay: Option<gpui::Task<()>>,
+    recovery_check: Option<(
+        WorktreeTarget,
+        githalo::workspace::RecoveryPhase,
+        gpui::Task<()>,
+    )>,
     window_active: bool,
     auto_fetch_generation: u64,
     terminal: terminal::TerminalState,
@@ -842,17 +848,24 @@ impl DesktopView {
                         let catalog = view.workspace.catalog_version;
                         let mut order_changed = false;
                         let branches_pending = view.workspace.daily.branches_loading;
+                        let mut rows_only = first.background_row(view.workspace.selected);
                         let mut decorations_only = first.is_decoration();
                         let mut visible = view.apply_sidebar_update(first, &mut order_changed, cx);
+                        rows_only |= !visible;
+                        decorations_only |= !visible;
                         // Drain already-queued updates in one batch so bursty background status
                         // completions coalesce into a single UI sync + repaint frame.
                         let mut drained = 1usize;
                         while drained < 128 {
                             match updates.try_recv() {
                                 Ok(next) => {
-                                    decorations_only &= next.is_decoration();
-                                    visible |=
-                                        view.apply_sidebar_update(next, &mut order_changed, cx);
+                                    let row = next.background_row(view.workspace.selected);
+                                    let decoration = next.is_decoration();
+                                    if view.apply_sidebar_update(next, &mut order_changed, cx) {
+                                        visible = true;
+                                        rows_only &= row;
+                                        decorations_only &= decoration;
+                                    }
                                     drained += 1;
                                 }
                                 Err(_) => break,
@@ -861,7 +874,12 @@ impl DesktopView {
                         if !visible {
                             return;
                         }
-                        if decorations_only {
+                        if rows_only && !order_changed {
+                            view.sync_recovery_check(cx);
+                            view.schedule_sidebar_repaint(cx);
+                            return;
+                        }
+                        if decorations_only && !order_changed {
                             // A remote preview normally just repaints its dialog. A
                             // direct request must consume it even in a quiet workspace.
                             view.sync_direct_action(cx);
@@ -883,6 +901,7 @@ impl DesktopView {
                             view.save_preferences();
                         }
                         view.restore_tab_file();
+                        view.sync_recovery_check(cx);
                         view.sync_history_view(cx);
                         view.sync_branches_panel(None, cx);
                         view.ensure_branches_loaded_if_visible(cx);
@@ -1059,6 +1078,7 @@ impl DesktopView {
             nested_order_holds: prefs.nested_order_holds,
             repo_order_version: 0,
             sidebar_board_cache: sidebar::SidebarBoardCache::default(),
+            sidebar_repaint: None,
             batch_ui: batch::BatchUi::default(),
             sidebar_list_state: ListState::new(0, ListAlignment::Top, px(240.)),
             recent_repos: prefs.recent_repos,
@@ -1212,6 +1232,7 @@ impl DesktopView {
             auto_fetch_on_focus: prefs.auto_fetch_on_focus,
             focus_return: FocusReturn::default(),
             focus_fetch_delay: None,
+            recovery_check: None,
             window_active: window.is_window_active(),
             auto_fetch_generation: 0,
             terminal: terminal::TerminalState::new(prefs.terminal, prefs.terminal_profiles),
@@ -1321,13 +1342,7 @@ impl DesktopView {
     pub(super) fn ensure_branches_loaded_if_visible(&mut self, cx: &mut Context<Self>) {
         let visible =
             self.branch_column_visible() || (self.board_visible() && self.show_branches_drawer);
-        if visible
-            && self.active_worktree().is_some()
-            && self.active_branch_snapshot().is_none()
-            && !self.workspace.daily.branches_loading
-        {
-            self.workspace
-                .dispatch(Action::Daily(DailyAction::LoadBranches));
+        if visible && self.workspace.ensure_initial_branch_read() {
             cx.notify();
         }
     }
@@ -2483,6 +2498,27 @@ impl DesktopView {
         }
     }
 
+    fn copy_with_feedback(&self, text: String, feedback: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        // Use the independent hint bar. Copying must not displace Git errors,
+        // invalidate the log, or schedule a new detail read.
+        self.hovered_hint_bar.update(cx, |bar, cx| {
+            bar.feedback = Some((
+                feedback,
+                cx.spawn(async move |weak, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1400))
+                        .await;
+                    let _ = weak.update(cx, |bar, cx| {
+                        bar.feedback = None;
+                        cx.notify();
+                    });
+                }),
+            ));
+            cx.notify();
+        });
+    }
+
     pub(super) fn copy_diff_text_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         let line_count = text.split('\n').count();
@@ -2732,6 +2768,7 @@ impl DesktopView {
         self.sync_after_dispatch(cx);
     }
     fn sync_after_dispatch(&mut self, cx: &mut Context<Self>) {
+        self.sync_recovery_check(cx);
         self.sync_history_view(cx);
         self.sync_branches_panel(None, cx);
         self.ensure_branches_loaded_if_visible(cx);
@@ -3516,7 +3553,7 @@ impl DesktopView {
                 && !self.repo_tabs.reduce_motion
                 && !self.repo_tabs.system_reduce_motion
                 && !cx.reduce_motion();
-            let enabled = [!fetching, writable, writable];
+            let enabled = [!fetching && !repo.unavailable(), writable, writable];
             let (opacity, motion) = self.sync_hover.frame(
                 repo_id,
                 enabled,
@@ -4257,6 +4294,8 @@ impl Render for DesktopView {
         self.images.begin_frame(window, cx);
         self.rendered_diff.set(None);
         self.tag_locations.begin_frame();
+        // An input-driven paint has already picked up the latest row data.
+        self.sidebar_repaint = None;
         self.sync_sidebar_board_cache(cx);
         self.sync_container_discovery_dialog(window, cx);
         self.sync_pending_dialogs(window, cx);

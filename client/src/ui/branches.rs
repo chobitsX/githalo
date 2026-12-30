@@ -924,6 +924,18 @@ impl DesktopView {
                     .update(cx, |field, cx| field.clear(window, cx));
             }
         }
+        // A replacement checkout can have the same path and tab id. Don't
+        // project the previous checkout's rows while its new refs load.
+        if self.workspace.active_repo_unavailable() {
+            let cache = self.branches_ui.tree_cache.get_mut();
+            cache.pending = None;
+            if cache.snapshot.is_some() || !cache.rows.is_empty() {
+                let old = std::mem::take(cache);
+                cx.background_executor()
+                    .spawn(async move { drop(old) })
+                    .detach();
+            }
+        }
     }
 
     fn branch_tree_pending(&self) -> bool {
@@ -1678,6 +1690,28 @@ impl DesktopView {
 
         let list_content: AnyElement = if self.workspace.selected.is_none() {
             empty(tr!(BRANCH_MENU_SELECT_REPOSITORY)).into_any_element()
+        } else if self.workspace.active_repo_unavailable() {
+            let limited = self
+                .workspace
+                .selected
+                .and_then(|id| self.workspace.repo(id))
+                .is_some_and(|r| r.read_limit_issue().is_some());
+            empty(if limited {
+                tr!(GROUP_STATUS_READ_FAILED)
+            } else {
+                tr!(GROUP_STATUS_UNAVAILABLE)
+            })
+            .into_any_element()
+        } else if self.workspace.daily.branch_read_failed() {
+            empty(tr!(BRANCH_FAILED_READ_BRANCHES_TAGS))
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    text_button("retry-branches", tr!(COMMON_RETRY), false).on_click(
+                        cx.listener(|v, _, _, cx| v.dispatch_daily(DailyAction::LoadBranches, cx)),
+                    ),
+                )
+                .into_any_element()
         } else if rows.is_empty()
             && snapshot.is_none()
             && (self.workspace.daily.branches_loading || self.branch_tree_pending())

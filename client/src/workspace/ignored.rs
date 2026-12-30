@@ -205,39 +205,54 @@ impl Workspace {
         cache.busy = true;
         let mut tracked = cache.tracked.take();
         let current = cache.read.start();
-        self.runtime.prefetch.run(move || {
-            if !current() {
-                return Event::Noop;
-            }
-            let marks = query(&target.root, &paths, &mut tracked, &current).map(|ignored| {
-                paths
-                    .iter()
-                    .zip(ignored)
-                    .zip(hints)
-                    .map(|((path, ignored), hint)| {
-                        if ignored {
-                            PathMark::Ignored
-                        } else if hint.unwrap_or_else(|| can_inherit(&target.root, path, &current))
-                        {
-                            PathMark::CanInherit
-                        } else {
-                            PathMark::Plain
-                        }
-                    })
-                    .collect()
-            });
-            if !current() {
-                return Event::Noop;
-            }
-            Event::ProjectIgnores(
-                tag,
-                Box::new(Batch {
-                    paths,
-                    marks,
-                    tracked,
-                }),
-            )
-        });
+        self.runtime.prefetch.replace_read(
+            super::runtime::ReadKey::Ignore,
+            current.clone(),
+            move |_| {
+                Event::ProjectIgnores(
+                    tag,
+                    Box::new(Batch {
+                        paths: vec![],
+                        marks: None,
+                        tracked: None,
+                    }),
+                )
+            },
+            move || {
+                if !current() {
+                    return Event::Noop;
+                }
+                let marks = query(&target.root, &paths, &mut tracked, &current).map(|ignored| {
+                    paths
+                        .iter()
+                        .zip(ignored)
+                        .zip(hints)
+                        .map(|((path, ignored), hint)| {
+                            if ignored {
+                                PathMark::Ignored
+                            } else if hint
+                                .unwrap_or_else(|| can_inherit(&target.root, path, &current))
+                            {
+                                PathMark::CanInherit
+                            } else {
+                                PathMark::Plain
+                            }
+                        })
+                        .collect()
+                });
+                if !current() {
+                    return Event::Noop;
+                }
+                Event::ProjectIgnores(
+                    tag,
+                    Box::new(Batch {
+                        paths,
+                        marks,
+                        tracked,
+                    }),
+                )
+            },
+        );
     }
 
     pub(super) fn apply_project_ignores(&mut self, tag: u64, batch: Batch) {

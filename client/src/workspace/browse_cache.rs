@@ -289,6 +289,9 @@ pub(super) struct BrowseCache {
     pub indicators: super::indicators::IndicatorCache,
     pages: Recent<(WorktreeTarget, Option<String>, bool), Page, 128>,
     pub press: Option<HistoryPress>,
+    // A read started while the root is being verified. Never a display cache.
+    pub recovery: Option<HistoryPress>,
+    pub alternate_press: bool,
     pub wanted: Option<String>,
     /// Side-branch commit and the mainline row chosen in its place.
     pub walk_return: Option<(String, String)>,
@@ -403,6 +406,20 @@ impl BrowseCache {
 
     pub fn invalidate_refs(&mut self, target: &WorktreeTarget) {
         self.refs.0.retain(|((t, _), _)| t != target);
+    }
+
+    // A new checkout may reuse the registered path without a catalog edit.
+    // Commit contents are keyed by OID, but these views follow mutable refs.
+    pub fn invalidate_checkout(&mut self, target: &WorktreeTarget) {
+        self.pages.0.retain(|((t, _, _), _)| t != target);
+        self.invalidate_refs(target);
+        self.working.take(target);
+        self.indicators.recent.take(target);
+        if self.press.as_ref().is_some_and(|p| p.target == *target)
+            && let Some(press) = self.press.take()
+        {
+            press.latest.store(0, Ordering::Relaxed);
+        }
     }
 
     pub fn retain_targets(&mut self, repos: &[RepoRow]) {

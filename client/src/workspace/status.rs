@@ -1,3 +1,5 @@
+mod schedule;
+use super::runtime::ReadKey;
 use super::*;
 use crate::branch_ops::sync::{BranchSummary, read_summary};
 use crate::i18n::AutoFetchScope;
@@ -5,6 +7,8 @@ use crate::registry::HistoricalCounts;
 use crate::tr;
 use crate::tr_format;
 use crate::worktree::{SyncCounts, SyncStatus, UpstreamStatus};
+use schedule::Kind;
+pub(super) use schedule::Schedule;
 use std::ffi::OsStr;
 use std::sync::{Condvar, Mutex, atomic::AtomicBool};
 
@@ -211,16 +215,25 @@ pub struct RepoRow {
     pub last_fetch: Option<SystemTime>,
     fetch_time_loaded: bool,
     snapshot: Option<SyncSnapshot>,
+    // A clone may already have a Git directory while HEAD is still unreadable.
+    awaiting_head: bool,
+    read_limited_at: Option<Instant>,
     common: Option<PathBuf>,
     stamp: Option<git::RepoStateStamp>,
     db_lookup_key: Option<(OsString, UpstreamConfig, OsString)>,
-    read_again: bool,
+    read_again: Option<StatusRead>,
     dirty_loading: bool,
     dirty_read_again: bool,
     pub(super) dirty_stale: bool,
     failure: Option<(SyncStatus, String)>,
     confirmed: Option<HistoricalCounts>,
     receipt: Option<Receipt>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatusRead {
+    CheckStamp,
+    Full,
 }
 
 #[derive(Clone, Debug)]
@@ -376,7 +389,22 @@ pub enum ComparisonIssue {
     ReadFailed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryPhase {
+    Missing,
+    AwaitingHead,
+    FollowUp,
+}
+
 impl RepoRow {
+    pub fn unavailable(&self) -> bool {
+        self.awaiting_head
+            || matches!(
+                self.snapshot.as_ref().map(|s| &s.status),
+                Some(SyncStatus::WorktreeUnavailable { .. })
+            )
+    }
+
     pub fn repository_counts(&self) -> Option<SyncCounts> {
         self.branch_summary
             .as_ref()
@@ -392,7 +420,24 @@ impl RepoRow {
         self.summary_owner.is_some()
     }
 
+    pub fn read_limit_issue(&self) -> Option<&str> {
+        self.read_limited_at?;
+        match &self.snapshot.as_ref()?.status {
+            SyncStatus::WorktreeUnavailable { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    fn can_auto_recheck(&self) -> bool {
+        // Leave time for explicit retry and for a disconnected mount to settle.
+        self.read_limited_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+    }
+
     pub fn comparison_issue(&self) -> Option<ComparisonIssue> {
+        if self.read_limited_at.is_some() {
+            return Some(ComparisonIssue::ReadFailed);
+        }
         if self.historical || self.failure.is_some() {
             return Some(ComparisonIssue::FetchFailed);
         }
@@ -421,6 +466,31 @@ impl RepoRow {
         self.snapshot.is_some()
     }
 
+    pub(super) fn verified_head(&self) -> Option<&str> {
+        match &self.snapshot.as_ref()?.status {
+            SyncStatus::Branch { head_oid, .. } | SyncStatus::DetachedHead { head_oid } => {
+                Some(head_oid)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn matches_recovery_tip(&self, tip: &Commit) -> bool {
+        if self.verified_head() != Some(tip.oid.as_str()) {
+            return false;
+        }
+        let name = match self.snapshot.as_ref().map(|s| &s.status) {
+            Some(SyncStatus::Branch { branch_ref, .. }) => branch_ref
+                .to_str()
+                .and_then(|s| s.strip_prefix("refs/heads/")),
+            Some(SyncStatus::DetachedHead { .. }) => Some("HEAD"),
+            _ => None,
+        };
+        tip.refs
+            .first()
+            .is_some_and(|r| r.kind == CommitRefKind::Head && Some(r.name.as_str()) == name)
+    }
+
     /// 仓库是否正在后台统计本地未提交改动数。
     pub fn is_dirty_loading(&self) -> bool {
         self.dirty_loading
@@ -428,7 +498,9 @@ impl RepoRow {
 
     /// 仓库的本地改动数是否尚未扫描或已过期待按需补扫。
     pub fn is_dirty_unscanned(&self) -> bool {
-        !self.dirty_loading && (self.dirty_stale || self.local_changes.is_none())
+        !self.unavailable()
+            && !self.dirty_loading
+            && (self.dirty_stale || self.local_changes.is_none())
     }
 
     /// 仓库是否正在后台静默自动获取远端更新。
@@ -487,10 +559,12 @@ impl RepoRow {
             last_fetch: None,
             fetch_time_loaded: false,
             snapshot: None,
+            awaiting_head: false,
+            read_limited_at: None,
             common: None,
             stamp: None,
             db_lookup_key: None,
-            read_again: false,
+            read_again: None,
             dirty_loading: false,
             dirty_read_again: false,
             dirty_stale: false,
@@ -512,6 +586,14 @@ impl RepoRow {
         self.historical_at = None;
         self.branch = parsed.branch;
         self.issue = parsed.issue;
+        // A fetch attempted during a rebuild can fail before it contacts any
+        // remote. Keep the local diagnosis and do not revive previous counts.
+        if self.unavailable() {
+            self.failure = None;
+            self.branch_summary = None;
+            self.local_changes = None;
+            return;
+        }
         if let Some((previous, message)) = &self.failure {
             if *previous == snapshot.status
                 || (source(previous).is_some() && source(previous) == source(&snapshot.status))
@@ -567,7 +649,109 @@ impl Workspace {
     }
 
     pub(super) fn start_status(&mut self, id: WorktreeId) {
-        self.start_status_inner(id, false);
+        self.start_status_inner(id, StatusRead::Full);
+    }
+
+    /// A linked checkout has an independent root despite sharing its owner's id.
+    pub fn active_repo_unavailable(&self) -> bool {
+        self.active_linked.is_none()
+            && self
+                .selected
+                .and_then(|id| self.repo(id))
+                .is_some_and(RepoRow::unavailable)
+    }
+
+    pub fn recheck_unavailable(&mut self, id: WorktreeId) {
+        if self.repo(id).is_some_and(|r| r.unavailable() && !r.loading) {
+            self.start_status(id);
+        }
+    }
+
+    pub fn recovery_phase(&self) -> Option<RecoveryPhase> {
+        if self.active_linked.is_some() {
+            return None;
+        }
+        let row = self.repo(self.selected?)?;
+        if row.awaiting_head {
+            Some(RecoveryPhase::AwaitingHead)
+        } else if row.unavailable() {
+            Some(RecoveryPhase::Missing)
+        } else if !self.refresh.recovering.is_empty() {
+            Some(RecoveryPhase::FollowUp)
+        } else {
+            None
+        }
+    }
+
+    // A build may finish the active checkout before its siblings. Capture
+    // the affected registrations once, then only revisit outstanding paths.
+    fn recheck_missing_siblings(&mut self, id: WorktreeId) {
+        self.refresh.recovering = self
+            .nested
+            .values()
+            .filter(|parent| parent.children.contains(&id))
+            .flat_map(|parent| parent.children.iter().copied())
+            .filter_map(|child| {
+                self.repo(child)
+                    .filter(|r| r.unavailable())
+                    .map(|r| (child, r.target.clone()))
+            })
+            .collect();
+        self.recheck_recovery();
+    }
+
+    pub fn recheck_recovery(&mut self) {
+        if self.active_linked.is_some() {
+            return;
+        }
+        if let Some(id) = self.selected
+            && self.active_repo_unavailable()
+        {
+            if self.repo(id).is_some_and(RepoRow::can_auto_recheck) {
+                self.recheck_unavailable(id);
+            }
+            return;
+        }
+        let pending = self.refresh.recovering.keys().copied().collect::<Vec<_>>();
+        for id in pending {
+            match self.repo(id) {
+                Some(row) if self.refresh.recovering.get(&id) == Some(&row.target) => {
+                    if !row.loading && row.can_auto_recheck() {
+                        self.start_status_if_changed(id);
+                    }
+                }
+                _ => {
+                    self.refresh.recovering.remove(&id);
+                }
+            }
+        }
+    }
+
+    fn checkout_recovered(&mut self, target: &WorktreeTarget, unborn: bool) {
+        if self.active_target() == Some(target) {
+            self.resume_checkout();
+            self.recheck_missing_siblings(target.id);
+            // A real empty repository should open immediately. A clone can
+            // also look unborn just before its first branch is installed.
+            if unborn {
+                self.refresh.recovering.insert(target.id, target.clone());
+            }
+        } else {
+            self.start_dirty_check(target.id);
+        }
+    }
+
+    // The checkout may have disappeared between the last sidebar check and
+    // opening a tab. Resolve that on the status worker, never from error text.
+    pub(super) fn check_active_root_after_error(&mut self) {
+        if self.active_linked.is_none()
+            && let Some(id) = self.selected
+            && self
+                .repo(id)
+                .is_some_and(|r| !r.unavailable() && !r.loading)
+        {
+            self.start_status(id);
+        }
     }
 
     /// 在独立低并发 `dirty` 线程池异步统计仓库本地改动数，避免阻塞 UI 与核心同步池。
@@ -575,17 +759,36 @@ impl Workspace {
         let Some(row) = self.repo_mut(id) else {
             return;
         };
+        // Recovery schedules this once the status worker confirms the root.
+        if row.unavailable() {
+            return;
+        }
         row.dirty_stale = false;
         if row.dirty_loading {
             row.dirty_read_again = true;
             return;
         }
         row.dirty_loading = true;
+        let revision = row.target.path_revision;
+        self.enqueue_row(Kind::Dirty, id, revision);
+    }
+
+    fn run_dirty(&mut self, id: WorktreeId) {
+        let row = self.repo_mut(id).expect("queued worktree");
+        row.dirty_read_again = false;
         let target = row.target.clone();
-        self.runtime.dirty.run(move || {
-            let result = git::read_local_changes_count(&target.root);
-            Event::DirtyCount { target, result }
-        });
+        let expired = target.clone();
+        self.runtime.dirty.read_guarded(
+            runtime::STATUS_LIMIT,
+            move |reason| Event::DirtyCount {
+                target: expired,
+                result: Err(reason),
+            },
+            move || {
+                let result = git::read_local_changes_count(&target.root);
+                Event::DirtyCount { target, result }
+            },
+        );
     }
 
     /// 将待补扫仓库入队并以极低并发滑窗（至多同时 2 个）在后台静默检查，避免冷启动或切回时争抢线程池。
@@ -663,7 +866,7 @@ impl Workspace {
             }
             return;
         }
-        let next = result.ok();
+        let next = result.ok().filter(|_| !row.unavailable());
         let prev_visible = row.local_changes.filter(|c| c.files > 0);
         let next_visible = next.filter(|c| c.files > 0);
         row.local_changes = next;
@@ -722,17 +925,28 @@ impl Workspace {
             linked.loading = true;
         }
         let latest = self.latest_active_linked_status_request.clone();
-        self.runtime.status.run(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return Event::Noop;
-            }
-            let snapshot = git::read_sync(&target);
-            Event::ActiveLinkedStatus {
+        let expired = target.clone();
+        self.runtime.active.read_latest(
+            ReadKey::LinkedStatus,
+            latest,
+            request,
+            move |reason| Event::ActiveLinkedStatus {
                 request,
-                target,
-                snapshot,
-            }
-        });
+                target: expired.clone(),
+                snapshot: SyncSnapshot {
+                    worktree: expired,
+                    status: SyncStatus::ReadFailed { reason },
+                },
+            },
+            move || {
+                let snapshot = git::read_sync(&target);
+                Event::ActiveLinkedStatus {
+                    request,
+                    target,
+                    snapshot,
+                }
+            },
+        );
     }
 
     pub(super) fn apply_active_linked_status(
@@ -767,39 +981,94 @@ impl Workspace {
 
     /// Refreshes `id` only if its lightweight `.git` fingerprint changed since the last read.
     pub(super) fn start_status_if_changed(&mut self, id: WorktreeId) {
-        self.start_status_inner(id, true);
+        self.start_status_inner(id, StatusRead::CheckStamp);
     }
 
-    fn start_status_inner(&mut self, id: WorktreeId, skip_if_unchanged: bool) {
+    fn start_status_inner(&mut self, id: WorktreeId, mode: StatusRead) {
         let Some(row) = self.repo_mut(id) else {
             return;
         };
         row.stale = false;
         if row.loading {
-            row.read_again = true;
+            // Merge repeated focus checks without turning them into forced Git
+            // reads. A refresh requested by a write or fetch must still win.
+            if row.read_again != Some(StatusRead::Full) {
+                row.read_again = Some(mode);
+            }
             return;
         }
         row.loading = true;
+        row.read_again = Some(mode);
+        let revision = row.target.path_revision;
+        let recovering = row.unavailable() || self.refresh.recovering.contains_key(&id);
+        self.enqueue_row(
+            if recovering {
+                Kind::Recover
+            } else {
+                Kind::Status
+            },
+            id,
+            revision,
+        );
+    }
+
+    fn run_status(&mut self, id: WorktreeId, recovering: bool) {
+        let selected = self.selected == Some(id);
+        let row = self.repo_mut(id).expect("queued worktree");
+        let mode = row.read_again.take().expect("queued status mode");
         let target = row.target.clone();
-        let stamp = if skip_if_unchanged && row.has_status() {
+        let stamp = if mode == StatusRead::CheckStamp && row.has_status() {
             row.stamp.clone()
         } else {
             None
         };
-        self.runtime.status.run(move || {
-            if let Some(prev_stamp) = stamp
-                && prev_stamp.is_unchanged()
-            {
-                return Event::StatusUnchanged { target };
-            }
-            let result = git::read_sync_with_common(&target);
-            Event::Status {
-                common: result.common,
-                snapshot: result.snapshot,
-                stamp: result.stamp,
-                linked_worktree_count: result.linked_worktree_count,
-            }
-        });
+        let combine = !selected && recovering && row.unavailable() && !row.fetching;
+        if selected && recovering && row.unavailable() && row.read_limit_issue().is_none() {
+            self.prepare_recovery_history(&target);
+        }
+        let pool = if selected {
+            &self.runtime.active
+        } else if recovering {
+            &self.runtime.recovery
+        } else {
+            &self.runtime.status
+        };
+        let expired = target.clone();
+        pool.read_guarded(
+            runtime::STATUS_LIMIT,
+            move |reason| Event::Status {
+                summary: None,
+                limited: true,
+                snapshot: SyncSnapshot {
+                    worktree: expired,
+                    status: SyncStatus::WorktreeUnavailable { reason },
+                },
+                common: None,
+                stamp: None,
+                linked_worktree_count: 0,
+            },
+            move || {
+                if let Some(prev_stamp) = stamp
+                    && prev_stamp.is_unchanged()
+                {
+                    return Event::StatusUnchanged { target };
+                }
+                let (result, summary) =
+                    if combine && let Some((result, summary)) = git::read_recovered(&target) {
+                        (result, Some(Arc::new(summary)))
+                    } else {
+                        (git::read_sync_with_common(&target), None)
+                    };
+                Event::Status {
+                    summary,
+                    limited: false,
+                    common: result.common,
+                    snapshot: result.snapshot,
+                    stamp: result.stamp,
+                    linked_worktree_count: result.linked_worktree_count,
+                }
+            },
+        );
     }
 
     pub(super) fn load_branch_counts(&mut self, id: WorktreeId) {
@@ -809,10 +1078,7 @@ impl Workspace {
         // another Git command here would enqueue one failure per missing
         // checkout, delay live repositories and leave a stale summary usable
         // until that command returns. Invalidate any in-flight summary now.
-        if matches!(
-            row.snapshot.as_ref().map(|s| &s.status),
-            Some(SyncStatus::WorktreeUnavailable { .. })
-        ) {
+        if row.unavailable() {
             row.summary_request = request;
             row.summary_owner = None;
             row.summary_failed = true;
@@ -822,33 +1088,47 @@ impl Workspace {
         if row.fetching {
             return;
         }
+        row.summary_request = request;
+        row.summary_owner = Some(Arc::new(()));
+        self.enqueue_row(Kind::Counts, id, request);
+    }
+
+    fn run_branch_counts(&self, id: WorktreeId) {
+        let row = self.repo(id).expect("queued worktree");
+        let request = row.summary_request;
         let target = row.target.clone();
         let previous = row.branch_summary.clone();
-        let owner = Arc::new(());
-        let weak = Arc::downgrade(&owner);
-        row.summary_request = request;
-        row.summary_owner = Some(owner);
-        self.runtime.branch_counts.run(move || {
-            if weak.strong_count() == 0 {
-                return Event::Noop;
-            }
-            let summary =
-                git::auto_fetch::with_timeout(weak.clone(), Duration::from_secs(5), || {
-                    read_summary(&target, previous.as_deref())
-                });
-            if weak.strong_count() == 0 {
-                return Event::Noop;
-            }
-            let summary = summary.map(|next| match previous {
-                Some(old) if *old == next => old,
-                _ => Arc::new(next),
-            });
-            Event::BranchCounts {
-                target,
+        let weak = Arc::downgrade(row.summary_owner.as_ref().expect("queued summary"));
+        let expired = target.clone();
+        self.runtime.branch_counts.read_guarded(
+            runtime::STATUS_LIMIT,
+            move |_| Event::BranchCounts {
+                target: expired,
                 request,
-                summary,
-            }
-        });
+                summary: None,
+            },
+            move || {
+                // Superseded summaries still release their ticket. The request ID
+                // prevents a late result from updating the current summary.
+                let summary =
+                    git::auto_fetch::with_timeout(weak.clone(), Duration::from_secs(5), || {
+                        if weak.strong_count() == 0 {
+                            None
+                        } else {
+                            read_summary(&target, previous.as_deref())
+                        }
+                    });
+                let summary = summary.map(|next| match previous {
+                    Some(old) if *old == next => old,
+                    _ => Arc::new(next),
+                });
+                Event::BranchCounts {
+                    target,
+                    request,
+                    summary,
+                }
+            },
+        );
     }
 
     pub(super) fn apply_branch_counts(
@@ -887,8 +1167,8 @@ impl Workspace {
         };
         row.loading = false;
         row.stale = false;
-        if std::mem::take(&mut row.read_again) {
-            self.start_status(target.id);
+        if let Some(mode) = row.read_again.take() {
+            self.start_status_inner(target.id, mode);
         } else if !row.summary_pending()
             && row
                 .summary_checked
@@ -896,6 +1176,7 @@ impl Workspace {
         {
             self.load_branch_counts(target.id);
         }
+        self.resume_refresh_probe(target.id);
     }
 
     pub(super) fn apply_status(
@@ -904,6 +1185,8 @@ impl Workspace {
         common: Option<PathBuf>,
         stamp: Option<git::RepoStateStamp>,
         linked_worktree_count: usize,
+        limited: bool,
+        summary: Option<Arc<BranchSummary>>,
     ) {
         let target = snapshot.worktree.clone();
         let Some(index) = self.repo_index(target.id) else {
@@ -913,7 +1196,9 @@ impl Workspace {
         if row.target != target {
             return;
         }
-        if row.common != common {
+        let location_changed = row.common != common;
+        let linked_changed = row.linked_worktree_count != linked_worktree_count;
+        if location_changed {
             self.worktrees_by_common.take();
         }
         row.loading = false;
@@ -922,10 +1207,34 @@ impl Workspace {
         if common.is_some() {
             row.common = common.clone();
         }
-        if std::mem::take(&mut row.read_again) {
+        if row
+            .read_again
+            .take()
+            .is_some_and(|mode| !limited || mode == StatusRead::Full)
+        {
+            // The stamp did not match. Don't compare against the old stamp
+            // again after an actual change, even for a pending focus check.
             self.start_status(target.id);
             return;
         }
+        let was_unavailable = row.unavailable();
+        let limit_changed = row.read_limited_at.is_some() != limited;
+        row.read_limited_at = limited.then(Instant::now);
+        if was_unavailable
+            && !limit_changed
+            && self.selected != Some(target.id)
+            && row.snapshot.as_ref() == Some(&snapshot)
+            && !location_changed
+            && !linked_changed
+            && row.receipt.is_none()
+        {
+            // An unchanged failed sibling has no visible progress indicator.
+            // Keep its diagnostic and leave the rest of the board intact.
+            return;
+        }
+        row.awaiting_head =
+            was_unavailable && matches!(snapshot.status, SyncStatus::ReadFailed { .. });
+        let unborn = matches!(snapshot.status, SyncStatus::UnbornBranch { .. });
         let tracking_changed =
             row.snapshot.as_ref().and_then(|s| tracking(&s.status)) != tracking(&snapshot.status);
         if tracking_changed {
@@ -965,11 +1274,41 @@ impl Workspace {
         row.stamp = stamp;
         row.snapshot = Some(snapshot);
         row.publish();
+        let unavailable = row.unavailable();
+        let combined = if let Some(summary) = summary
+            .filter(|s| was_unavailable && !unavailable && !row.fetching && s.target == target)
+        {
+            row.branch_summary = Some(summary);
+            row.summary_checked = Some(Instant::now());
+            row.summary_failed = false;
+            true
+        } else {
+            false
+        };
+        if unavailable && self.selected == Some(target.id) {
+            self.cancel_recovery_history();
+        }
         if tracking_changed {
             self.auto_fetch_records.remove(&target.id);
         }
         self.bump_board_version();
-        self.load_branch_counts(target.id);
+        if !combined {
+            self.load_branch_counts(target.id);
+        }
+        let finished =
+            !unavailable && !unborn && self.refresh.recovering.remove(&target.id).is_some();
+        if unavailable && !was_unavailable {
+            self.browse.invalidate_checkout(&target);
+            if self.active_target() == Some(&target) {
+                self.suspend_checkout();
+            }
+        } else if !unavailable && was_unavailable {
+            self.checkout_recovered(&target, unborn);
+        } else if finished && self.active_target() == Some(&target) {
+            self.probe_refresh(false);
+            self.load_working_changes();
+        }
+        self.resume_refresh_probe(target.id);
         match lookup {
             Some(key) => {
                 let needs_db = verified.is_some()
@@ -2448,6 +2787,149 @@ fn format_fetch_all_summary(outcome: &FetchAllOutcome) -> String {
         message.push_str(&tr_format!(SyncPartialFailures, warning))
     }
     message
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    fn target(root: &Path, n: i64) -> WorktreeTarget {
+        WorktreeTarget {
+            id: WorktreeId::new(n).unwrap(),
+            root: root.join(n.to_string()),
+            path_revision: 1,
+        }
+    }
+
+    #[test]
+    fn repeated_focus_checks_coalesce_without_downgrading_a_forced_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(dir.path().join("board"));
+        let t = target(dir.path(), 1);
+        ws.repos.push(RepoRow::new(t.clone()));
+        ws.repos[0].loading = true;
+        for _ in 0..100 {
+            ws.start_status_if_changed(t.id);
+        }
+        assert_eq!(ws.repos[0].read_again, Some(StatusRead::CheckStamp));
+        ws.start_status(t.id);
+        ws.start_status_if_changed(t.id);
+        assert_eq!(ws.repos[0].read_again, Some(StatusRead::Full));
+        ws.apply_status_unchanged(t);
+        assert!(ws.repos[0].loading && ws.repos[0].read_again.is_none());
+    }
+
+    #[test]
+    fn timed_out_status_leaves_room_for_manual_retry_before_automatic_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(dir.path().join("board"));
+        let t = target(dir.path(), 1);
+        ws.selected = Some(t.id);
+        ws.repos.push(RepoRow::new(t.clone()));
+        ws.repos[0].loading = true;
+        ws.start_status_if_changed(t.id);
+        ws.apply_status(
+            SyncSnapshot {
+                worktree: t.clone(),
+                status: SyncStatus::WorktreeUnavailable {
+                    reason: "timeout".into(),
+                },
+            },
+            None,
+            None,
+            0,
+            true,
+            None,
+        );
+        assert_eq!(ws.repos[0].read_limit_issue(), Some("timeout"));
+        assert_eq!(
+            ws.repos[0].comparison_issue(),
+            Some(ComparisonIssue::ReadFailed)
+        );
+        ws.recheck_recovery();
+        assert!(!ws.repos[0].loading);
+        ws.recheck_unavailable(t.id);
+        assert!(ws.repos[0].loading);
+        ws.apply_status(
+            SyncSnapshot {
+                worktree: t.clone(),
+                status: SyncStatus::DetachedHead {
+                    head_oid: "a".repeat(40),
+                },
+            },
+            None,
+            None,
+            0,
+            false,
+            None,
+        );
+        assert!(!ws.active_repo_unavailable());
+        assert_eq!(ws.repos[0].read_limit_issue(), None);
+    }
+
+    #[test]
+    fn inactive_confirmations_do_not_invalidate_the_window_but_changes_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(dir.path().join("board"));
+        let active = target(dir.path(), 1);
+        ws.selected = Some(active.id);
+        ws.repos.push(RepoRow::new(active));
+        let version = ws.board_version;
+        for n in 2..=104 {
+            let t = target(dir.path(), n);
+            let mut row = RepoRow::test_with_status(
+                t.clone(),
+                SyncStatus::DetachedHead {
+                    head_oid: "a".repeat(40),
+                },
+            );
+            row.loading = true;
+            row.summary_checked = Some(Instant::now());
+            row.dirty_loading = true;
+            row.local_changes = Some(git::LocalChangesCount::default());
+            ws.repos.push(row);
+            assert!(!ws.apply_to_view(Update(Event::StatusUnchanged { target: t.clone() })));
+            assert!(!ws.apply_to_view(Update(Event::DirtyCount {
+                target: t.clone(),
+                result: Ok(git::LocalChangesCount::default()),
+            })));
+            let row = ws.repo(t.id).unwrap();
+            assert!(!row.loading && !row.dirty_loading);
+        }
+        assert_eq!(ws.board_version, version);
+        let t = ws.repos[1].target.clone();
+        assert!(ws.apply_to_view(Update(Event::DirtyCount {
+            target: t.clone(),
+            result: Ok(git::LocalChangesCount {
+                files: 1,
+                has_conflicts: false
+            }),
+        })));
+        let missing = |reason: &str| {
+            Update(Event::Status {
+                summary: None,
+                limited: false,
+                snapshot: SyncSnapshot {
+                    worktree: t.clone(),
+                    status: SyncStatus::WorktreeUnavailable {
+                        reason: reason.to_owned(),
+                    },
+                },
+                common: None,
+                stamp: None,
+                linked_worktree_count: 0,
+            })
+        };
+        assert!(ws.apply_to_view(missing("gone")));
+        ws.repos[1].loading = true;
+        assert!(!ws.apply_to_view(missing("gone")));
+        assert!(!ws.repos[1].loading && ws.repos[1].unavailable());
+        assert!(ws.apply_to_view(missing("access denied")));
+        ws.selected = Some(t.id);
+        ws.repos[1].loading = true;
+        assert!(ws.apply_to_view(missing("access denied")));
+        assert!(!ws.repos[1].loading);
+    }
 }
 
 #[cfg(test)]

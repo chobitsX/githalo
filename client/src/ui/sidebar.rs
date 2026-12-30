@@ -556,6 +556,23 @@ fn tab_badge(
 }
 
 impl DesktopView {
+    /// Apply every result immediately. While a group is filling in, share a
+    /// single paint across background completions without deferring input.
+    pub(super) fn schedule_sidebar_repaint(&mut self, cx: &mut Context<Self>) {
+        if self.sidebar_repaint.is_some() {
+            return;
+        }
+        self.sidebar_repaint = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(32))
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                view.sidebar_repaint = None;
+                cx.notify();
+            });
+        }));
+    }
+
     pub(super) fn sync_sidebar_board_cache(&mut self, cx: &Context<Self>) {
         // A landing is consumed by the first layout after the catalog reply.
         self.sidebar_board_cache.landing = None;
@@ -3562,7 +3579,11 @@ impl DesktopView {
             )
         });
 
-        let branch_label = if repo.branch.is_empty() {
+        let branch_label = if repo.read_limit_issue().is_some() {
+            tr!(GROUP_STATUS_READ_FAILED)
+        } else if repo.unavailable() {
+            tr!(GROUP_STATUS_UNAVAILABLE)
+        } else if repo.branch.is_empty() {
             "—"
         } else {
             &repo.branch

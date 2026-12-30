@@ -69,12 +69,12 @@ pub(super) fn read_preview_with_limit(
     let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .git_spawn()
+        .git_read_spawn()
         .map_err(io_error)?;
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let (preview, output) = std::thread::scope(|scope| {
         let reader = scope.spawn(move || capture(&mut stdout, limit));
-        let output = child.wait_with_output().map_err(io_error);
+        let output = child.child.wait_with_output().map_err(io_error);
         (reader.join().expect("Git diff reader"), output)
     });
     let output = output?;

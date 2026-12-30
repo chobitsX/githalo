@@ -1,15 +1,14 @@
+mod reads;
 use super::{Event, Update};
 use crate::registry::Registry;
 use crate::tr;
 use crate::tr_format;
 use async_channel::{Receiver, Sender, unbounded};
+pub(super) use reads::{LOCAL_LIMIT, ReadKey, STATUS_LIMIT};
 use std::{
     fs,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::{Arc, OnceLock},
     thread,
 };
 
@@ -19,7 +18,7 @@ use std::{
 pub(super) struct LatestRead(Option<std::sync::Arc<()>>);
 
 impl LatestRead {
-    pub fn start(&mut self) -> impl Fn() -> bool + Send + Sync + use<> {
+    pub fn start(&mut self) -> impl Fn() -> bool + Send + Sync + Clone + use<> {
         let weak = self.start_token();
         move || weak.strong_count() != 0
     }
@@ -39,54 +38,61 @@ impl LatestRead {
 type Job = Box<dyn FnOnce() + Send>;
 type StoreJob = Box<dyn FnOnce(&mut Registry) -> Result<Event, String> + Send>;
 
+// A whole checkout tree often comes back together. Reserve enough parallelism
+// to revalidate siblings without filling the selected tab's status pool.
+pub(super) const RECOVERY_CONCURRENCY: usize = 3;
+
 #[derive(Clone)]
 pub(super) struct Pool {
+    reads: Arc<reads::Reads>,
+    slots: Arc<reads::Slots>,
+    priority: Sender<Job>,
     jobs: Sender<Job>,
     events: Sender<Update>,
 }
 
 impl Pool {
     fn new(name: &str, threads: usize, events: Sender<Update>) -> Self {
+        // Lossless lane for explicit operations. Local reads have independent
+        // admission limits, and at most one priority ticket per replaceable key.
         let (jobs, queue) = unbounded::<Job>();
+        let (priority, immediate) = async_channel::bounded::<Job>(reads::SLOT_COUNT);
         for i in 0..threads {
             let queue = queue.clone();
+            let immediate = immediate.clone();
             thread::Builder::new()
                 .name(format!("githalo-{name}-{i}"))
                 .spawn(move || {
                     while let Ok(job) = queue.recv_blocking() {
+                        // One interactive job first, then service FIFO so even
+                        // continuous navigation cannot starve queued work.
+                        if let Ok(urgent) = immediate.try_recv() {
+                            urgent();
+                        }
                         job();
                     }
                 })
                 .expect("start application worker");
         }
-        Self { jobs, events }
+        Self {
+            priority,
+            jobs,
+            events,
+            reads: Arc::new(reads::Reads::new(threads)),
+            slots: Arc::new(std::array::from_fn(|_| OnceLock::new())),
+        }
     }
     pub(super) fn run(&self, f: impl FnOnce() -> Event + Send + 'static) {
         let events = self.events.clone();
         self.execute(move || {
-            let _ = events.send_blocking(Update(f()));
-        });
-    }
-    /// For replaceable reads only. Superseded jobs must neither start Git nor
-    /// wake the UI after a slow result. The UI still checks IDs on delivery.
-    pub(super) fn read_latest(
-        &self,
-        latest: Arc<AtomicU64>,
-        request: u64,
-        read: impl FnOnce() -> Event + Send + 'static,
-    ) {
-        let events = self.events.clone();
-        self.execute(move || {
-            if latest.load(Ordering::Relaxed) != request {
-                return;
-            }
-            let result = read();
-            if latest.load(Ordering::Relaxed) == request {
-                let _ = events.send_blocking(Update(result));
+            // A cancelled search, preview or scan has no UI state to apply.
+            // Discard it before waking the main thread or consuming batch slots.
+            let event = f();
+            if !matches!(event, Event::Noop) {
+                let _ = events.send_blocking(Update(event));
             }
         });
     }
-
     pub(super) fn execute(&self, job: impl FnOnce() + Send + 'static) {
         let events = self.events.clone();
         let _ = self.jobs.try_send(Box::new(move || {
@@ -99,6 +105,8 @@ impl Pool {
 
 pub(super) struct Runtime {
     pub(super) status: Pool,
+    pub(super) active: Pool,
+    pub(super) recovery: Pool,
     /// 低并发独立线程池：专用于后台轻量统计各仓库本地改动数，绝不阻塞主线程或核心状态/详情池。
     pub(super) dirty: Pool,
     /// 高优先级可视详情线程池（提交图、变更文件、Diff、项目文件读取、弹窗按需加载）。
@@ -214,6 +222,8 @@ impl Runtime {
         let fetch_threads = (cpus / 2).clamp(4, 6);
         (
             Self {
+                recovery: Pool::new("recovery", RECOVERY_CONCURRENCY, events.clone()),
+                active: Pool::new("active", 2, events.clone()),
                 status: Pool::new("status", status_threads, events.clone()),
                 dirty: Pool::new("dirty", dirty_threads, events.clone()),
                 detail: Pool::new("details", detail_threads, events.clone()),
@@ -255,24 +265,57 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn cancelled_reads_never_fill_the_ui_event_queue() {
+        let (tx, rx) = unbounded();
+        let pool = Pool::new("cancelled", 1, tx);
+        let latest = Arc::new(AtomicU64::new(7));
+        for _ in 0..256 {
+            pool.run(|| Event::Noop);
+            pool.read_latest(ReadKey::History, latest.clone(), 7, Event::Error, || {
+                Event::Noop
+            });
+        }
+        pool.run(|| Event::Error("visible".into()));
+        drop(pool);
+        assert!(matches!(rx.recv_blocking().unwrap().0, Event::Error(_)));
+        assert!(rx.recv_blocking().is_err());
+    }
 
     #[test]
     fn replaced_reads_skip_queued_work_and_drop_in_flight_results_before_ui_delivery() {
         let (tx, rx) = unbounded();
         let pool = Pool::new("replaced-reads", 1, tx);
         let current = Arc::new(AtomicU64::new(2));
-        pool.read_latest(current.clone(), 1, || panic!("obsolete read ran"));
-        let changed = current.clone();
-        pool.read_latest(current.clone(), 2, move || {
-            changed.store(3, Ordering::Relaxed);
-            Event::Noop
+        pool.read_latest(ReadKey::History, current.clone(), 1, Event::Error, || {
+            panic!("obsolete read ran")
         });
-        pool.read_latest(current, 3, || Event::StatusUnchanged {
-            target: crate::worktree::WorktreeTarget {
-                id: crate::worktree::WorktreeId::new(1).unwrap(),
-                root: "current".into(),
-                path_revision: 1,
+        let changed = current.clone();
+        let (done, ready) = std::sync::mpsc::channel();
+        pool.read_latest(
+            ReadKey::Changes,
+            current.clone(),
+            2,
+            Event::Error,
+            move || {
+                changed.store(3, Ordering::Relaxed);
+                done.send(()).unwrap();
+                Event::Error("stale".into())
             },
+        );
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        pool.read_latest(ReadKey::History, current, 3, Event::Error, || {
+            Event::StatusUnchanged {
+                target: crate::worktree::WorktreeTarget {
+                    id: crate::worktree::WorktreeId::new(1).unwrap(),
+                    root: "current".into(),
+                    path_revision: 1,
+                },
+            }
         });
         drop(pool);
         assert!(matches!(

@@ -1,4 +1,5 @@
 use super::browse_cache::{DetailKey, Details, HistoryPress, Location, Page};
+use super::runtime::ReadKey;
 use super::*;
 use crate::project_files::{EditorFile, FileVersion, ProjectFileSave};
 use crate::tr;
@@ -11,6 +12,19 @@ pub(super) enum OpenMode {
     Edit,
     Activate,
     Reload,
+}
+
+// The directory can be replaced between a sidebar refresh and a queued file
+// operation. Compare the last verified checkout as well as the file contents.
+// During a cold open, at least require an exact Git root (never its parent).
+fn verify_file_target(
+    target: &WorktreeTarget,
+    changes: Option<&crate::staging::ChangesSnapshot>,
+) -> Result<(), String> {
+    match changes.filter(|s| &s.worktree == target) {
+        Some(snapshot) => snapshot.verify_checkout(),
+        None => git::verify_root(&target.root),
+    }
 }
 
 impl OpenProjectFile {
@@ -240,7 +254,10 @@ impl Workspace {
         if let Some(old) = self.browse.press.take() {
             old.latest.store(0, Ordering::Relaxed);
         }
-        if self.selected == Some(id) || self.writing(id) {
+        if self.selected == Some(id)
+            || self.writing(id)
+            || self.repo(id).is_some_and(RepoRow::unavailable)
+        {
             return;
         }
         let Some(target) = self.repo(id).map(|r| r.target.clone()) else {
@@ -260,30 +277,142 @@ impl Workspace {
             latest: latest.clone(),
             ready: None,
         });
-        self.runtime.detail.read_latest(latest, request, move || {
-            Event::History(
-                request,
-                HistoryWindow::default().read(&target.root, first_parent),
-            )
+        self.runtime.detail.read_latest(
+            if self.browse.alternate_press {
+                ReadKey::AlternatePress
+            } else {
+                ReadKey::Press
+            },
+            latest,
+            request,
+            move |error| Event::History(request, Err(error)),
+            move || {
+                Event::History(
+                    request,
+                    HistoryWindow::default().read(&target.root, first_parent),
+                )
+            },
+        );
+    }
+
+    fn can_claim_history(&self, read: &HistoryPress) -> bool {
+        self.commits.is_empty()
+            && self.panel == Panel::Repositories
+            && self.active_target() == Some(&read.target)
+            && self.first_parent == read.first_parent
+            && self.branch_filter.as_deref() == Some("HEAD")
+            && self.browse.offset == 0
+            && self.history_limit == history::RECENT_LIMIT
+            && self.browse.locating.is_none()
+            && !self.writing(read.target.id)
+            && read.started.elapsed() < Duration::from_millis(350)
+    }
+
+    pub(super) fn cancel_recovery_history(&mut self) {
+        if let Some(old) = self.browse.recovery.take() {
+            old.latest.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Overlap the first page with root verification. The old checkout's
+    /// history is never used, even when the replacement has the same path.
+    pub(super) fn prepare_recovery_history(&mut self, target: &WorktreeTarget) {
+        self.cancel_recovery_history();
+        if !self.active_repo_unavailable()
+            || self.panel != Panel::Repositories
+            || self.branch_filter.as_deref() != Some("HEAD")
+            || self.history_limit != history::RECENT_LIMIT
+            || self.writing(target.id)
+            || (cfg!(windows) && crate::wsl::is_wsl_path(&target.root))
+        {
+            return;
+        }
+        let request = self.next_id();
+        let latest = Arc::new(AtomicU64::new(request));
+        let first_parent = self.first_parent;
+        self.browse.recovery = Some(HistoryPress {
+            target: target.clone(),
+            first_parent,
+            started: Instant::now(),
+            request,
+            latest: latest.clone(),
+            ready: None,
         });
+        let root = target.root.clone();
+        self.runtime.detail.read_latest(
+            ReadKey::RecoveryHistory,
+            latest,
+            request,
+            move |error| Event::RecoveryHistory(request, Err(error)),
+            move || {
+                // Don't launch Git for missing roots or half-created clones.
+                // All history commands use the explicit .git in this root.
+                let page = history::preview_head(&root, first_parent).map(|commits| {
+                    let mut page = Page::new(commits);
+                    page.window = Some(HistoryWindow::default());
+                    page
+                });
+                Event::RecoveryHistory(request, Ok(page))
+            },
+        );
+    }
+
+    pub(super) fn finish_recovery_history(
+        &mut self,
+        tag: u64,
+        result: Result<Option<Page>, String>,
+    ) {
+        if let Some(pending) = self.browse.recovery.as_mut().filter(|p| p.request == tag) {
+            // The page won the race. Only the successful status update may
+            // claim it. A failed speculative read falls back to a normal read.
+            if let Ok(Some(page)) = result {
+                pending.ready = Some(page);
+            } else {
+                self.browse.recovery = None;
+            }
+        } else if tag == self.history_request && !self.active_repo_unavailable() {
+            match result {
+                Err(error) => self.apply_history(Err(error)),
+                Ok(Some(page))
+                    if page.commits.first().is_some_and(|tip| {
+                        self.selected
+                            .and_then(|id| self.repo(id))
+                            .is_some_and(|row| row.matches_recovery_tip(tip))
+                    }) =>
+                {
+                    self.apply_history(Ok(page))
+                }
+                Ok(_) => self.load_history(),
+            }
+        }
     }
 
     fn start_tab_history(&mut self) {
         self.restore_history();
-        if let Some(press) = self.browse.press.take() {
-            if self.commits.is_empty()
-                && self.panel == Panel::Repositories
-                && self.active_target() == Some(&press.target)
-                && self.first_parent == press.first_parent
-                && self.branch_filter.as_deref() == Some("HEAD")
-                && self.browse.offset == 0
-                && self.history_limit == history::RECENT_LIMIT
-                && self.browse.locating.is_none()
-                && !self.writing(press.target.id)
-                && press.started.elapsed() < Duration::from_millis(350)
+        if let Some(read) = self.browse.recovery.take() {
+            if self.can_claim_history(&read)
+                && self
+                    .repo(read.target.id)
+                    .and_then(RepoRow::verified_head)
+                    .is_some()
             {
+                self.history_request = read.request;
+                self.latest_history_request = read.latest;
+                self.history_loading = true;
+                self.history_failed = false;
+                if read.ready.is_some() {
+                    self.finish_recovery_history(read.request, Ok(read.ready));
+                }
+                return;
+            }
+            read.latest.store(0, Ordering::Relaxed);
+        }
+        if let Some(press) = self.browse.press.take() {
+            if self.can_claim_history(&press) {
                 // Adopt the same worker and its cancellation token even if
                 // mouse-up came before the result. No second log is queued.
+                // A later mouse-down must not displace this now-visible read.
+                self.browse.alternate_press = !self.browse.alternate_press;
                 self.history_request = press.request;
                 self.latest_history_request = press.latest;
                 self.history_loading = true;
@@ -377,6 +506,61 @@ impl Workspace {
         selected: Option<String>,
         locate: bool,
     ) {
+        self.expanded_dirs.clear();
+        self.open_project_files.clear();
+        self.last_pinned_file = None;
+        self.suspended_project_file = None;
+        self.active_project_file = None;
+        self.branch_filter = history.filter;
+        self.browse.wanted = selected;
+        self.browse.offset = history.offset;
+        self.browse.locating = if locate {
+            self.browse.wanted.clone().map(Location::Search)
+        } else {
+            None
+        };
+        self.history_limit = history.limit.max(history::RECENT_LIMIT);
+        self.reset_checkout_reads(reset_worktrees);
+        self.pump_row_reads();
+        if let Some(id) = self.selected {
+            if self.active_repo_unavailable() {
+                self.history_failed = true;
+                self.recheck_unavailable(id);
+            } else {
+                self.start_checkout_reads(reset_worktrees);
+            }
+        }
+    }
+
+    /// Losing a directory invalidates reads and operation previews just like a
+    /// tab switch, but the tab, editor buffers and navigation still belong here.
+    pub(super) fn suspend_checkout(&mut self) {
+        self.browse.wanted = self.selected_commit.clone().or(self.browse.wanted.take());
+        self.browse.offset = 0;
+        self.reset_checkout_reads(true);
+        self.history_failed = true;
+        self.browse.indicators.current = Default::default();
+        for file in &mut self.open_project_files {
+            file.loading = false;
+            file.inline_blame_loading = false;
+        }
+    }
+
+    pub(super) fn resume_checkout(&mut self) {
+        self.start_checkout_reads(true);
+        self.reload_open_project_files_silently();
+        if self.panel == Panel::ProjectFiles {
+            self.resume_project_file();
+        }
+        if let Some(path) = self.active_project_file.clone()
+            && !self.project_file_requests.contains_key(&path)
+        {
+            self.open_project_file(path, OpenMode::Activate);
+        }
+    }
+
+    fn reset_checkout_reads(&mut self, reset_worktrees: bool) {
+        self.cancel_recovery_history();
         self.history_request = self.next_id();
         self.latest_history_request
             .store(self.history_request, Ordering::Relaxed);
@@ -421,15 +605,6 @@ impl Workspace {
         self.commit_index = Arc::default();
         self.details_ready = false;
         self.browse.restored_tip = None;
-        self.branch_filter = history.filter;
-        self.browse.wanted = selected;
-        self.browse.offset = history.offset;
-        self.browse.locating = if locate {
-            self.browse.wanted.clone().map(Location::Search)
-        } else {
-            None
-        };
-        self.history_limit = history.limit.max(history::RECENT_LIMIT);
         self.changes = Arc::default();
         self.changes_contiguous = true;
         self.parent_changes = Arc::default();
@@ -437,9 +612,9 @@ impl Workspace {
         self.history_loading = false;
         self.history_failed = false;
         self.changes_loading = false;
-        self.expanded_dirs.clear();
         self.tree_read.cancel();
         self.dir_requests.clear();
+        self.project_status_read.cancel();
         self.project_status_request = self.next_id();
         self.project_file_requests.clear();
         self.project_file_encodings.clear();
@@ -451,10 +626,6 @@ impl Workspace {
         self.project_git_status.clear();
         self.project_ignores = Default::default();
         self.file_search = Default::default();
-        self.open_project_files.clear();
-        self.last_pinned_file = None;
-        self.suspended_project_file = None;
-        self.active_project_file = None;
         self.project_file_redirect = None;
         self.tree_loading = false;
         self.message = None;
@@ -469,22 +640,22 @@ impl Workspace {
             self.repo_ops.reset_for_linked_switch();
         }
         self.shelves = ShelfState::default();
-        if self.selected.is_some() {
-            self.probe_refresh(true);
-            self.start_tab_history();
-            self.load_branches();
-            self.load_cherry_pick_state();
-            self.load_repo_op_states();
-            if self.panel == Panel::ProjectFiles {
-                self.load_dir(PathBuf::new());
-                self.load_project_git_status();
-            }
-            self.load_working_changes();
-            self.load_stashes();
-            self.load_shelves();
-            if reset_worktrees {
-                self.load_worktrees(self.panel == Panel::Worktrees);
-            }
+    }
+
+    fn start_checkout_reads(&mut self, reset_worktrees: bool) {
+        self.probe_refresh(true);
+        self.start_tab_history();
+        self.load_branches();
+        self.load_cherry_pick_state();
+        self.load_repo_op_states();
+        if self.panel == Panel::ProjectFiles {
+            self.refresh_tree_silently();
+        }
+        self.load_working_changes();
+        self.load_stashes();
+        self.load_shelves();
+        if reset_worktrees {
+            self.load_worktrees(self.panel == Panel::Worktrees);
         }
     }
 
@@ -630,6 +801,9 @@ impl Workspace {
         self.load_history_window(false);
     }
     pub(super) fn load_history_window(&mut self, newer: bool) {
+        if self.active_repo_unavailable() {
+            return;
+        }
         let Some(target) = self.current_target() else {
             return;
         };
@@ -666,41 +840,50 @@ impl Workspace {
         };
         let previous = self.commits.clone();
         let current = latest.clone();
-        self.runtime.detail.read_latest(latest, tag, move || {
-            let window = HistoryWindow {
-                filter,
-                limit,
-                offset,
-            };
-            let result = window.load(&target.root, first_parent, search.as_deref(), || {
-                current.load(Ordering::Relaxed) == tag
-            });
-            Event::History(
-                tag,
-                result.map(|mut page| {
-                    // A hidden row generally follows its merge in topological
-                    // order. Find the closest retained predecessor off-thread.
-                    if let Some(i) = anchor
-                        && let Some(hidden) = previous.get(i)
-                        && !page.index.contains_key(&hidden.oid)
-                        && let Some(visible) = previous[..i]
-                            .iter()
-                            .rev()
-                            .find(|c| page.index.contains_key(&c.oid))
-                    {
-                        page.replacement = Some((hidden.oid.clone(), visible.oid.clone()));
-                    }
-                    if same_mode && page.commits == previous {
-                        page.commits = previous;
-                    }
-                    page
-                }),
-            )
-        });
+        self.runtime.detail.read_latest(
+            ReadKey::History,
+            latest,
+            tag,
+            move |error| Event::History(tag, Err(error)),
+            move || {
+                let window = HistoryWindow {
+                    filter,
+                    limit,
+                    offset,
+                };
+                let result = window.load(&target.root, first_parent, search.as_deref(), || {
+                    current.load(Ordering::Relaxed) == tag
+                });
+                Event::History(
+                    tag,
+                    result.map(|mut page| {
+                        // A hidden row generally follows its merge in topological
+                        // order. Find the closest retained predecessor off-thread.
+                        if let Some(i) = anchor
+                            && let Some(hidden) = previous.get(i)
+                            && !page.index.contains_key(&hidden.oid)
+                            && let Some(visible) = previous[..i]
+                                .iter()
+                                .rev()
+                                .find(|c| page.index.contains_key(&c.oid))
+                        {
+                            page.replacement = Some((hidden.oid.clone(), visible.oid.clone()));
+                        }
+                        if same_mode && page.commits == previous {
+                            page.commits = previous;
+                        }
+                        page
+                    }),
+                )
+            },
+        );
     }
 
     pub(super) fn apply_history(&mut self, result: Result<Page, String>) {
         self.history_loading = false;
+        if result.is_err() {
+            self.check_active_root_after_error();
+        }
         if let Some(location) = self.browse.locating.take() {
             self.browse.wanted = None;
             let oid = location.oid().to_owned();
@@ -919,17 +1102,23 @@ impl Workspace {
         self.changes_loading = true;
         let include_parents = key.is_some_and(|k| k.parents);
         let latest = self.latest_changes_request.clone();
-        self.runtime.detail.read_latest(latest, tag, move || {
-            Event::Changes(
-                tag,
-                history::changed_files_for_commits_with_parents(
-                    &target.root,
-                    &ordered,
-                    include_parents,
+        self.runtime.detail.read_latest(
+            ReadKey::Changes,
+            latest,
+            tag,
+            move |error| Event::Changes(tag, Err(error)),
+            move || {
+                Event::Changes(
+                    tag,
+                    history::changed_files_for_commits_with_parents(
+                        &target.root,
+                        &ordered,
+                        include_parents,
+                    )
+                    .map(Details::from),
                 )
-                .map(Details::from),
-            )
-        });
+            },
+        );
     }
 
     fn detail_key(&self, target: &WorktreeTarget) -> Option<DetailKey> {
@@ -978,9 +1167,13 @@ impl Workspace {
         let root = target.root.clone();
         let oid = oid.to_owned();
         let latest = self.latest_commit_refs_request.clone();
-        self.runtime.prefetch.read_latest(latest, tag, move || {
-            Event::CommitRefs(tag, history::containing_refs(&root, &oid))
-        });
+        self.runtime.prefetch.read_latest(
+            ReadKey::CommitRefs,
+            latest,
+            tag,
+            move |error| Event::CommitRefs(tag, Err(error)),
+            move || Event::CommitRefs(tag, history::containing_refs(&root, &oid)),
+        );
     }
 
     pub(super) fn apply_commit_refs(&mut self, result: Result<Vec<CommitRef>, String>) {
@@ -1067,24 +1260,28 @@ impl Workspace {
         self.browse.prefetching = true;
         let tag = self.changes_request;
         let latest = self.latest_changes_request.clone();
-        self.runtime.prefetch.run(move || {
-            let current = || latest.load(Ordering::Relaxed) == tag;
-            let mut snapshots = Vec::new();
-            if current() {
-                std::thread::sleep(Duration::from_millis(16));
-            }
-            for key in keys {
-                if !current() {
-                    break;
+        self.runtime.prefetch.read_guarded(
+            runtime::LOCAL_LIMIT,
+            move |_| Event::Neighbors(tag, Vec::new()),
+            move || {
+                let current = || latest.load(Ordering::Relaxed) == tag;
+                let mut snapshots = Vec::new();
+                if current() {
+                    std::thread::sleep(Duration::from_millis(16));
                 }
-                if let Ok(data) =
-                    history::single_commit_changes(&key.target.root, &key.oid, Some(&current))
-                {
-                    snapshots.push((key, Details::from(data)));
+                for key in keys {
+                    if !current() {
+                        break;
+                    }
+                    if let Ok(data) =
+                        history::single_commit_changes(&key.target.root, &key.oid, Some(&current))
+                    {
+                        snapshots.push((key, Details::from(data)));
+                    }
                 }
-            }
-            Event::Neighbors(tag, snapshots)
-        });
+                Event::Neighbors(tag, snapshots)
+            },
+        );
     }
 
     pub(super) fn apply_neighbors(&mut self, tag: u64, data: Vec<(DetailKey, Details)>) {
@@ -1234,24 +1431,30 @@ impl Workspace {
         if self.restore_patch(&oids, known_parent.clone(), &file, options) {
             return;
         }
-        self.runtime.detail.run(move || {
-            if latest_patch.load(Ordering::Relaxed) != tag {
-                return Event::Patch(tag, Ok(String::new()));
-            }
-            let diff = match known_parent {
-                Some(parent) => history::file_diff_to_parent_with_options(
-                    &target.root,
-                    &parent,
-                    &oids[0],
-                    &file,
-                    options,
-                ),
-                None => {
-                    history::file_diff_for_commits_with_options(&target.root, &oids, &file, options)
-                }
-            };
-            Event::Patch(tag, diff)
-        });
+        self.runtime.detail.read_latest(
+            ReadKey::Patch,
+            latest_patch,
+            tag,
+            move |err| Event::Patch(tag, Err(err)),
+            move || {
+                let diff = match known_parent {
+                    Some(parent) => history::file_diff_to_parent_with_options(
+                        &target.root,
+                        &parent,
+                        &oids[0],
+                        &file,
+                        options,
+                    ),
+                    None => history::file_diff_for_commits_with_options(
+                        &target.root,
+                        &oids,
+                        &file,
+                        options,
+                    ),
+                };
+                Event::Patch(tag, diff)
+            },
+        );
     }
 
     pub(super) fn select_parent_file(&mut self, parent_oid: &str, path: &Path) {
@@ -1295,21 +1498,24 @@ impl Workspace {
         ) {
             return;
         }
-        self.runtime.detail.run(move || {
-            if latest_patch.load(Ordering::Relaxed) != tag {
-                return Event::Patch(tag, Ok(String::new()));
-            }
-            Event::Patch(
-                tag,
-                history::file_diff_to_parent_with_options(
-                    &target.root,
-                    &parent,
-                    &oid,
-                    &file,
-                    options,
-                ),
-            )
-        });
+        self.runtime.detail.read_latest(
+            ReadKey::Patch,
+            latest_patch,
+            tag,
+            move |err| Event::Patch(tag, Err(err)),
+            move || {
+                Event::Patch(
+                    tag,
+                    history::file_diff_to_parent_with_options(
+                        &target.root,
+                        &parent,
+                        &oid,
+                        &file,
+                        options,
+                    ),
+                )
+            },
+        );
     }
 
     pub(super) fn close_diff(&mut self) {
@@ -1337,10 +1543,15 @@ impl Workspace {
         let tag = self.next_id();
         self.dir_requests.insert(relative.clone(), tag);
         self.tree_loading = true;
-        self.runtime.detail.run(move || {
-            let result = project_files::children(&target.root, &relative);
-            Event::Directory(tag, relative, result)
-        });
+        let failed_path = relative.clone();
+        self.runtime.detail.read_guarded(
+            runtime::LOCAL_LIMIT,
+            move |error| Event::Directory(tag, failed_path, Err(error)),
+            move || {
+                let result = project_files::children(&target.root, &relative);
+                Event::Directory(tag, relative, result)
+            },
+        );
     }
 
     pub(super) fn reload_tree(&mut self) {
@@ -1367,60 +1578,65 @@ impl Workspace {
             self.dir_requests.insert(path, request);
         }
         self.tree_loading = true;
-        self.runtime.detail.run(move || {
-            let paths: Vec<_> = std::iter::once(PathBuf::new())
-                .chain(expanded.iter().cloned())
-                .collect();
-            let read = |paths: &[PathBuf]| {
-                let mut dirs = BTreeMap::new();
-                let mut failed = Vec::new();
-                for path in paths {
-                    if !current() {
-                        break;
-                    }
-                    match project_files::children(&target.root, path) {
-                        Ok(entries) => {
-                            dirs.insert(path.clone(), entries);
+        self.runtime.detail.replace_read(
+            ReadKey::Tree,
+            current.clone(),
+            move |error| Event::TreeFailed(request, error),
+            move || {
+                let paths: Vec<_> = std::iter::once(PathBuf::new())
+                    .chain(expanded.iter().cloned())
+                    .collect();
+                let read = |paths: &[PathBuf]| {
+                    let mut dirs = BTreeMap::new();
+                    let mut failed = Vec::new();
+                    for path in paths {
+                        if !current() {
+                            break;
                         }
-                        Err(e) => failed.push((path.clone(), e)),
-                    }
-                }
-                (dirs, failed)
-            };
-            // At most three readers including this worker. Do not start a
-            // thread per directory or contend with interactive Git requests.
-            let (dirs, failed) = if paths.len() < 16 {
-                read(&paths)
-            } else {
-                std::thread::scope(|scope| {
-                    let mut chunks = paths.chunks(paths.len().div_ceil(3));
-                    let first = chunks.next().expect("nonempty directory batch");
-                    let tasks: Vec<_> = chunks
-                        .map(|chunk| scope.spawn(move || read(chunk)))
-                        .collect();
-                    let (mut dirs, mut failed) = read(first);
-                    for task in tasks {
-                        let (more, issues) = task.join().expect("directory reader");
-                        dirs.extend(more);
-                        failed.extend(issues);
+                        match project_files::children(&target.root, path) {
+                            Ok(entries) => {
+                                dirs.insert(path.clone(), entries);
+                            }
+                            Err(e) => failed.push((path.clone(), e)),
+                        }
                     }
                     (dirs, failed)
-                })
-            };
-            if !current() {
-                return Event::Noop;
-            }
-            let rows = flatten_tree(&dirs, &expanded);
-            Event::TreeBatch(
-                request,
-                Box::new(TreeBatch {
-                    version,
-                    dirs,
-                    failed,
-                    rows,
-                }),
-            )
-        });
+                };
+                // At most three readers including this worker. Do not start a
+                // thread per directory or contend with interactive Git requests.
+                let (dirs, failed) = if paths.len() < 16 {
+                    read(&paths)
+                } else {
+                    std::thread::scope(|scope| {
+                        let mut chunks = paths.chunks(paths.len().div_ceil(3));
+                        let first = chunks.next().expect("nonempty directory batch");
+                        let tasks: Vec<_> = chunks
+                            .map(|chunk| scope.spawn(move || read(chunk)))
+                            .collect();
+                        let (mut dirs, mut failed) = read(first);
+                        for task in tasks {
+                            let (more, issues) = task.join().expect("directory reader");
+                            dirs.extend(more);
+                            failed.extend(issues);
+                        }
+                        (dirs, failed)
+                    })
+                };
+                if !current() {
+                    return Event::Noop;
+                }
+                let rows = flatten_tree(&dirs, &expanded);
+                Event::TreeBatch(
+                    request,
+                    Box::new(TreeBatch {
+                        version,
+                        dirs,
+                        failed,
+                        rows,
+                    }),
+                )
+            },
+        );
     }
 
     pub(super) fn apply_tree_batch(&mut self, tag: u64, batch: TreeBatch) {
@@ -1459,9 +1675,13 @@ impl Workspace {
         };
         let tag = self.next_id();
         self.project_status_request = tag;
-        self.runtime
-            .prefetch
-            .run(move || Event::ProjectGitStatus(tag, project_files::git_status_map(&target.root)));
+        let live = self.project_status_read.start();
+        self.runtime.prefetch.replace_read(
+            ReadKey::ProjectStatus,
+            live,
+            move |_| Event::ProjectGitStatus(tag, BTreeMap::new()),
+            move || Event::ProjectGitStatus(tag, project_files::git_status_map(&target.root)),
+        );
         self.refresh_project_ignores();
         self.refresh_file_search();
     }
@@ -1514,7 +1734,7 @@ impl Workspace {
     }
 
     pub(super) fn resume_project_file(&mut self) {
-        if self.active_project_file.is_some() {
+        if self.active_project_file.is_some() || self.active_repo_unavailable() {
             return;
         }
         let path = self
@@ -1539,6 +1759,7 @@ impl Workspace {
             let entry = &mut self.open_project_files[i];
             let promoted = mode == OpenMode::Edit && entry.preview;
             if promoted {
+                self.runtime.detail.pin_file_preview();
                 entry.preview = false;
             }
             if !entry.preview {
@@ -1672,8 +1893,20 @@ impl Workspace {
             &self.runtime.prefetch
         };
         let encoding = self.project_file_encodings.get(&path).copied();
-        pool.run(move || {
-            if !current() {
+        let failed_path = path.clone();
+        let preview = foreground
+            && self
+                .open_project_files
+                .iter()
+                .any(|f| f.preview && f.path == path);
+        let failed = move |error| Event::ProjectFileLoaded {
+            request,
+            path: failed_path,
+            result: Err(error),
+        };
+        let live = current.clone();
+        let read = move || {
+            if !live() {
                 return Event::Noop;
             }
             let result = project_files::read_for_editor(
@@ -1683,7 +1916,7 @@ impl Workspace {
                 &open,
                 encoding,
             );
-            if !current() {
+            if !live() {
                 return Event::Noop;
             }
             Event::ProjectFileLoaded {
@@ -1691,7 +1924,12 @@ impl Workspace {
                 path,
                 result,
             }
-        });
+        };
+        if preview {
+            pool.replace_read(ReadKey::FilePreview, current, failed, read);
+        } else {
+            pool.read_guarded(runtime::LOCAL_LIMIT, failed, read);
+        }
     }
 
     pub(super) fn reload_open_project_files_silently(&mut self) {
@@ -1718,14 +1956,23 @@ impl Workspace {
         }
         let request = self.next_id();
         self.project_blame_requests.insert(path.clone(), request);
-        self.runtime.detail.run(move || {
-            let result = history::file_blame(&target.root, "HEAD", &path);
-            Event::ProjectFileBlameLoaded {
+        let expired = path.clone();
+        self.runtime.detail.read_guarded(
+            runtime::LOCAL_LIMIT,
+            move |error| Event::ProjectFileBlameLoaded {
                 request,
-                path,
-                result,
-            }
-        });
+                path: expired,
+                result: Err(error),
+            },
+            move || {
+                let result = history::file_blame(&target.root, "HEAD", &path);
+                Event::ProjectFileBlameLoaded {
+                    request,
+                    path,
+                    result,
+                }
+            },
+        );
     }
 
     pub(super) fn refresh_project_file_gutter(&mut self, path: PathBuf) {
@@ -1737,17 +1984,27 @@ impl Workspace {
         let current = slot.start();
         self.project_gutter_requests
             .insert(path.clone(), (request, slot));
-        self.runtime.prefetch.run(move || {
-            if !current() {
-                return Event::Noop;
-            }
-            let gutter = project_files::line_diff_markers(&target.root, &path).unwrap_or_default();
-            Event::ProjectFileGutterLoaded {
+        let expired = path.clone();
+        self.runtime.prefetch.read_guarded(
+            runtime::LOCAL_LIMIT,
+            move |_| Event::ProjectFileGutterLoaded {
                 request,
-                path,
-                gutter,
-            }
-        });
+                path: expired,
+                gutter: Default::default(),
+            },
+            move || {
+                if !current() {
+                    return Event::Noop;
+                }
+                let gutter =
+                    project_files::line_diff_markers(&target.root, &path).unwrap_or_default();
+                Event::ProjectFileGutterLoaded {
+                    request,
+                    path,
+                    gutter,
+                }
+            },
+        );
     }
 
     pub(super) fn activate_project_file(&mut self, path: Option<PathBuf>) {
@@ -1829,6 +2086,13 @@ impl Workspace {
         let Some(target) = self.current_target() else {
             return receiver;
         };
+        if self.active_repo_unavailable() {
+            let _ = reply.try_send(Err(tr!(
+                GROUP_STATUS_CANNOT_OPEN_WORKTREE_CHECK_ITS_PATH_PERMISSIONS
+            )
+            .into()));
+            return receiver;
+        }
         if let Some(preview) = self.open_project_files.iter().find(|f| f.preview)
             && saves.iter().any(|s| s.path == preview.path)
         {
@@ -1841,6 +2105,7 @@ impl Workspace {
             let _ = reply.try_send(Err(err));
             return receiver;
         }
+        let changes = self.daily.changes.clone();
         self.runtime.file_io.run(move || {
             if let Some(source) = source {
                 if source.worktree != target
@@ -1865,10 +2130,12 @@ impl Workspace {
                 }
             }
             let mut saved = Vec::new();
-            let result = saves.into_iter().try_for_each(|save| {
-                let version = save.write(&target.root)?;
-                saved.push((save, version));
-                Ok(())
+            let result = verify_file_target(&target, changes.as_deref()).and_then(|()| {
+                saves.into_iter().try_for_each(|save| {
+                    let version = save.write(&target.root)?;
+                    saved.push((save, version));
+                    Ok(())
+                })
             });
             Event::ProjectFilesSaved {
                 target,
@@ -1880,79 +2147,51 @@ impl Workspace {
         receiver
     }
 
-    pub(super) fn create_project_file(&mut self, path: PathBuf) {
+    fn mutate_project_entry(
+        &mut self,
+        busy: &'static str,
+        operation: impl FnOnce(&Path) -> Result<ProjectFileMutation, String> + Send + 'static,
+    ) {
         let Some(target) = self.current_target() else {
             return;
         };
         if self.writing(target.id) {
-            self.message = Some(tr!(WORKSPACE_BUSY_NEW_FILE).to_owned());
+            self.message = Some(busy.to_owned());
             return;
         }
-        let target_clone = target.clone();
+        let changes = self.daily.changes.clone();
         self.runtime.file_io.run(move || {
-            let result = project_files::create_file(&target_clone.root, &path)
-                .map(|()| ProjectFileMutation::CreatedFile(path));
-            Event::ProjectFileMutated {
-                target: target_clone,
-                result,
-            }
+            let result = verify_file_target(&target, changes.as_deref())
+                .and_then(|()| operation(&target.root));
+            Event::ProjectFileMutated { target, result }
+        });
+    }
+
+    pub(super) fn create_project_file(&mut self, path: PathBuf) {
+        self.mutate_project_entry(tr!(WORKSPACE_BUSY_NEW_FILE), move |root| {
+            project_files::create_file(root, &path)?;
+            Ok(ProjectFileMutation::CreatedFile(path))
         });
     }
 
     pub(super) fn create_project_dir(&mut self, path: PathBuf) {
-        let Some(target) = self.current_target() else {
-            return;
-        };
-        if self.writing(target.id) {
-            self.message = Some(tr!(WORKSPACE_BUSY_NEW_FOLDER).to_owned());
-            return;
-        }
-        let target_clone = target.clone();
-        self.runtime.file_io.run(move || {
-            let result = project_files::create_dir(&target_clone.root, &path)
-                .map(|()| ProjectFileMutation::CreatedDir(path));
-            Event::ProjectFileMutated {
-                target: target_clone,
-                result,
-            }
+        self.mutate_project_entry(tr!(WORKSPACE_BUSY_NEW_FOLDER), move |root| {
+            project_files::create_dir(root, &path)?;
+            Ok(ProjectFileMutation::CreatedDir(path))
         });
     }
 
     pub(super) fn rename_project_entry(&mut self, from: PathBuf, to: PathBuf) {
-        let Some(target) = self.current_target() else {
-            return;
-        };
-        if self.writing(target.id) {
-            self.message = Some(tr!(WORKSPACE_BUSY_RENAME).to_owned());
-            return;
-        }
-        let target_clone = target.clone();
-        self.runtime.file_io.run(move || {
-            let result = project_files::rename_entry(&target_clone.root, &from, &to)
-                .map(|()| ProjectFileMutation::Renamed { from, to });
-            Event::ProjectFileMutated {
-                target: target_clone,
-                result,
-            }
+        self.mutate_project_entry(tr!(WORKSPACE_BUSY_RENAME), move |root| {
+            project_files::rename_entry(root, &from, &to)?;
+            Ok(ProjectFileMutation::Renamed { from, to })
         });
     }
 
     pub(super) fn delete_project_entry(&mut self, path: PathBuf) {
-        let Some(target) = self.current_target() else {
-            return;
-        };
-        if self.writing(target.id) {
-            self.message = Some(tr!(WORKSPACE_BUSY_DELETE).to_owned());
-            return;
-        }
-        let target_clone = target.clone();
-        self.runtime.file_io.run(move || {
-            let result = project_files::delete_entry(&target_clone.root, &path)
-                .map(|()| ProjectFileMutation::Deleted(path));
-            Event::ProjectFileMutated {
-                target: target_clone,
-                result,
-            }
+        self.mutate_project_entry(tr!(WORKSPACE_BUSY_DELETE), move |root| {
+            project_files::delete_entry(root, &path)?;
+            Ok(ProjectFileMutation::Deleted(path))
         });
     }
 
@@ -1987,7 +2226,8 @@ impl Workspace {
                 .iter_mut()
                 .find(|f| f.path == loaded.path)
             {
-                if pin {
+                if pin && existing.preview {
+                    self.runtime.detail.pin_file_preview();
                     existing.preview = false;
                 }
                 self.close_project_file(&path);
@@ -2316,6 +2556,122 @@ mod tests {
             date: String::new(),
             timestamp: None,
             refs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn recovery_history_checks_the_verified_tip_in_either_completion_order() {
+        use crate::worktree::{SyncStatus, UpstreamStatus};
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("registry.sqlite3"));
+        let target = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: temp.path().join("absent"),
+            path_revision: 1,
+        };
+        ws.selected = Some(target.id);
+        let mut tip = commit('b');
+        tip.refs.push(CommitRef {
+            name: "main".into(),
+            kind: CommitRefKind::Head,
+        });
+        let page = Page::new(vec![tip.clone()]);
+        for (index, (early, branch, oid)) in [
+            (true, "main", 'a'),
+            (false, "other", 'b'),
+            (true, "main", 'b'),
+            (false, "main", 'b'),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let t = WorktreeTarget {
+                path_revision: index as u64 + 1,
+                ..target.clone()
+            };
+            ws.repos = vec![RepoRow::test_with_status(
+                t.clone(),
+                SyncStatus::WorktreeUnavailable {
+                    reason: "rebuilding".into(),
+                },
+            )];
+            ws.suspend_checkout();
+            ws.prepare_recovery_history(&t);
+            let request = ws.browse.recovery.as_ref().unwrap().request;
+            if early {
+                assert!(!ws.apply_to_view(Update(Event::RecoveryHistory(
+                    request,
+                    Ok(Some(page.clone()))
+                ))));
+            }
+            assert!(ws.commits.is_empty());
+            ws.repos[0] = RepoRow::test_with_status(
+                t,
+                SyncStatus::Branch {
+                    branch_ref: format!("refs/heads/{branch}").into(),
+                    head_oid: commit(oid).oid,
+                    upstream: UpstreamStatus::NotConfigured,
+                },
+            );
+            ws.start_tab_history();
+            if !early {
+                assert!(ws.history_loading && ws.commits.is_empty());
+                ws.apply(Update(Event::RecoveryHistory(
+                    request,
+                    Ok(Some(page.clone())),
+                )));
+            }
+            if branch == "main" && oid == 'b' {
+                assert!(Arc::ptr_eq(&ws.commits, &page.commits));
+                assert!(!ws.history_loading);
+            } else {
+                assert!(ws.history_loading && ws.commits.is_empty());
+                assert_ne!(ws.history_request, request);
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_history_error_cannot_leave_an_adopted_request_waiting() {
+        use crate::worktree::SyncStatus;
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("registry.sqlite3"));
+        let target = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: temp.path().join("absent"),
+            path_revision: 1,
+        };
+        ws.selected = Some(target.id);
+        for early in [true, false] {
+            ws.repos = vec![RepoRow::test_with_status(
+                target.clone(),
+                SyncStatus::WorktreeUnavailable {
+                    reason: "rebuilding".into(),
+                },
+            )];
+            ws.suspend_checkout();
+            ws.prepare_recovery_history(&target);
+            let tag = ws.browse.recovery.as_ref().unwrap().request;
+            let failure = || Update(Event::RecoveryHistory(tag, Err("timeout".into())));
+            if early {
+                assert!(!ws.apply_to_view(failure()));
+                assert!(ws.browse.recovery.is_none());
+            }
+            ws.repos[0] = RepoRow::test_with_status(
+                target.clone(),
+                SyncStatus::DetachedHead {
+                    head_oid: commit('a').oid,
+                },
+            );
+            ws.start_tab_history();
+            if early {
+                assert_ne!(ws.history_request, tag);
+                assert!(ws.history_loading);
+            } else {
+                assert_eq!(ws.history_request, tag);
+                assert!(ws.apply_to_view(failure()));
+                assert!(!ws.history_loading && ws.history_failed);
+            }
         }
     }
 

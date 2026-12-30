@@ -1,9 +1,21 @@
 //! Window-level library, repository selector, and per-worktree controls.
 use super::*;
+use githalo::workspace::RecoveryPhase;
 use gpui::{Bounds, canvas, fill, point, size};
 use sidebar::SidebarBadgeCounts;
 
 const FILE_SASH_WIDTH: Pixels = px(6.);
+const RECOVERY_DELAYS_SECS: [u64; 7] = [1, 2, 4, 8, 15, 30, 60];
+
+// A partial clone can alternate between a missing directory and an unreadable
+// HEAD. Only forward progress can arm a new budget within the same outage.
+fn recovery_timer_covers(armed: RecoveryPhase, current: RecoveryPhase) -> bool {
+    use RecoveryPhase::*;
+    matches!(
+        (armed, current),
+        (Missing, Missing) | (AwaitingHead, Missing | AwaitingHead) | (FollowUp, _)
+    )
+}
 
 pub(super) fn uses_drawer(viewport: Pixels, scale: f32) -> bool {
     viewport < px(1080. * scale)
@@ -475,6 +487,123 @@ impl DesktopView {
         }
     }
 
+    // Rebuilds often finish while the user is still looking at this tab.
+    // Keep the finished task too, so redraws cannot restart an exhausted timer.
+    pub(super) fn sync_recovery_check(&mut self, cx: &mut Context<Self>) {
+        let (Some(target), Some(phase)) = (self.active_worktree(), self.workspace.recovery_phase())
+        else {
+            self.recovery_check = None;
+            return;
+        };
+        if self
+            .recovery_check
+            .as_ref()
+            .is_some_and(|(key, step, _)| key == target && recovery_timer_covers(*step, phase))
+        {
+            return;
+        }
+        let target = target.clone();
+        self.recovery_check = Some((
+            target.clone(),
+            phase,
+            cx.spawn(async move |weak, cx| {
+                for delay in RECOVERY_DELAYS_SECS {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(delay))
+                        .await;
+                    let keep = weak.update(cx, |view, _| {
+                        if view.active_worktree() != Some(&target)
+                            || !view
+                                .workspace
+                                .recovery_phase()
+                                .is_some_and(|current| recovery_timer_covers(phase, current))
+                        {
+                            return false;
+                        }
+                        if view.window_active && !view.data_switching() {
+                            view.workspace.recheck_recovery();
+                        }
+                        true
+                    });
+                    if !keep.unwrap_or(false) {
+                        break;
+                    }
+                }
+            }),
+        ));
+    }
+
+    fn unavailable_repository(
+        &self,
+        repo: &githalo::workspace::RepoRow,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = repo.target.id;
+        let path = repo.target.root.to_string_lossy().into_owned();
+        let t = theme();
+        let (title, hint) = match repo.read_limit_issue() {
+            Some(reason) => (tr!(NAV_REPOSITORY_READ_FAILED), reason.to_owned()),
+            None => (
+                tr!(NAV_REPOSITORY_UNAVAILABLE),
+                tr!(NAV_REPOSITORY_UNAVAILABLE_HINT).to_owned(),
+            ),
+        };
+        workspace_empty(Icon::Folder, title, hint)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .max_w_full()
+                    .child(
+                        elide(abbreviate_home_path(&path))
+                            .text_ellipsis_middle()
+                            .text_size(rems(0.78))
+                            .text_color(rgb(t.muted))
+                            .id("unavailable-root")
+                            .tooltip(tooltip(path.clone())),
+                    )
+                    .child(
+                        icon_button(
+                            "copy-unavailable-root",
+                            Icon::Copy,
+                            tr!(COMMON_COPY_REPOSITORY_PATH),
+                        )
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.copy_with_feedback(
+                                path.clone(),
+                                tr!(COMMON_COPIED_REPOSITORY_PATH).into(),
+                                cx,
+                            );
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap(px(8.))
+                    .child(
+                        text_button(
+                            "relocate-root",
+                            tr!(DIALOG_RELOCATE_REPOSITORY_PATH_ACTION),
+                            false,
+                        )
+                        .on_click(cx.listener(move |view, _, w, cx| {
+                            view.select_path(overlay::PathOperation::Repair(id), w, cx);
+                        })),
+                    )
+                    .child(
+                        command_button("recheck-root", tr!(PATCH_RECHECK), true, !repo.loading)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.workspace.recheck_unavailable(id);
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
     pub(super) fn navigation(
         &mut self,
         viewport: Pixels,
@@ -503,7 +632,16 @@ impl DesktopView {
             .flex_1()
             .overflow_hidden()
             .child(self.repo_tab_strip(project, cx));
-        if picked {
+        if self.workspace.active_repo_unavailable()
+            && let Some(repo) = self
+                .workspace
+                .selected
+                .and_then(|id| self.workspace.repo(id))
+        {
+            center = center
+                .child(self.local_bar(project, counts, cx))
+                .child(self.unavailable_repository(repo, cx));
+        } else if picked {
             center = center.child(self.local_bar(project, counts, cx));
             if self.can_restore_location() {
                 center = center.child(
@@ -633,6 +771,27 @@ impl DesktopView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_budget_cannot_restart_when_checkout_errors_alternate() {
+        use RecoveryPhase::*;
+        let mut armed = None;
+        let mut schedules = Vec::new();
+        for phase in [Missing, AwaitingHead].into_iter().cycle().take(100).chain(
+            [FollowUp, Missing, AwaitingHead]
+                .into_iter()
+                .cycle()
+                .take(100),
+        ) {
+            if !armed.is_some_and(|old| recovery_timer_covers(old, phase)) {
+                armed = Some(phase);
+                schedules.push(phase);
+            }
+        }
+        assert_eq!(schedules, [Missing, AwaitingHead, FollowUp]);
+        assert_eq!(RECOVERY_DELAYS_SECS.iter().sum::<u64>(), 120);
+        assert!(RECOVERY_DELAYS_SECS.windows(2).all(|d| d[0] < d[1]));
+    }
 
     #[test]
     fn repository_sidebar_keeps_automatic_width_and_reserves_the_main_pane() {

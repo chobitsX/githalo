@@ -804,6 +804,10 @@ impl DesktopView {
             self.task_workspace_active = state.task_active;
             self.sync_after_dispatch(cx);
             self.restore_tab_ui(state, returning, cx);
+        } else if let Some(id) = id
+            && self.workspace.active_linked.is_none()
+        {
+            self.workspace.recheck_unavailable(id);
         }
         if let Some(panel) = panel {
             self.show_repo_view(panel, cx);

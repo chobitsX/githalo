@@ -284,6 +284,61 @@ pub fn read_sync_with_common(target: &WorktreeTarget) -> SyncReadResult {
     };
     let status = read_status_fast(&target.root, &resolved.git_dir, &resolved.common_dir)
         .unwrap_or_else(|reason| SyncStatus::ReadFailed { reason });
+    sync_result(target, resolved, status)
+}
+
+/// Only for rediscovering plain worktrees. Verify Git's actual root, git
+/// directories and commit together. Linked, packed, unborn, mismatched and
+/// partially restored checkouts all use the normal diagnostic path.
+pub(crate) fn read_recovered(
+    target: &WorktreeTarget,
+) -> Option<(SyncReadResult, crate::branch_ops::sync::BranchSummary)> {
+    let root = &target.root;
+    let git_dir = root.join(".git");
+    let (Some(head), oid) = preview_tip(root, &git_dir)? else {
+        return None;
+    };
+    let out = checked(
+        git_command(root).args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+            "--git-dir",
+            "--verify",
+            "HEAD^{commit}",
+        ]),
+        tr!(GIT_CANNOT_ACCESS_GIT_WORKTREE),
+    )
+    .ok()?;
+    let [top, common, dir, commit] = split_exact_lines::<4>(&out, cfg!(windows))?;
+    if commit != oid.as_bytes() {
+        return None;
+    }
+    let resolved = resolve_dirs(root, [top, common, dir]).ok()?;
+    if resolved.common_dir != git_dir || resolved.git_dir != git_dir {
+        return None;
+    }
+    // Summary enumeration is optional. Keep the existing bounded summary
+    // subprocess policy and leave time for an independent status read if
+    // the Git wrapper only stalls on config or a multi-ref query.
+    let owner = std::sync::Arc::new(());
+    let (status, summary) = auto_fetch::with_timeout(
+        std::sync::Arc::downgrade(&owner),
+        std::time::Duration::from_secs(2),
+        || crate::branch_ops::sync::recovered_branches(target, &head, &oid),
+    )?;
+    if preview_tip(root, &git_dir)? != (Some(head), oid) {
+        return None;
+    }
+    Some((sync_result(target, resolved, status), summary))
+}
+
+fn sync_result(
+    target: &WorktreeTarget,
+    resolved: ResolvedRepoDirs,
+    status: SyncStatus,
+) -> SyncReadResult {
     let stamp = capture_state_stamp(
         &target.root,
         &resolved.git_dir,
@@ -327,7 +382,7 @@ pub fn read_local_changes_count(root: &Path) -> Result<LocalChangesCount, String
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command
-        .git_spawn()
+        .git_read_spawn()
         .map_err(|err| tr_format!(GitFailedRunGit, err))?;
     let mut stdout = child.stdout.take().expect("piped Git stdout");
     let stderr = child.stderr.take().expect("piped Git stderr");
@@ -450,6 +505,26 @@ struct ResolvedRepoDirs {
     common_dir: PathBuf,
 }
 
+fn resolve_dirs(root: &Path, lines: [&[u8]; 3]) -> Result<ResolvedRepoDirs, String> {
+    let resolve = |line: &[u8]| {
+        canonicalize(&crate::platform::resolve_git_output_path(
+            root,
+            &os_string(line)?,
+        ))
+    };
+    let actual_root = resolve(lines[0])?;
+    if actual_root != root {
+        return Err(tr_format!(
+            GitWorktreeRootChanged,
+            actual_root = actual_root.display()
+        ));
+    }
+    Ok(ResolvedRepoDirs {
+        common_dir: resolve(lines[1])?,
+        git_dir: resolve(lines[2])?,
+    })
+}
+
 fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
     // Keep the zero-process native fast path. For WSL, run hidden Linux Git
     // first: probing an unavailable UNC share can invoke the system installer.
@@ -476,28 +551,7 @@ fn verify_and_resolve_dirs(root: &Path) -> Result<ResolvedRepoDirs, String> {
         )?;
         let strip_cr = cfg!(windows) && !crate::wsl::is_wsl_path(root);
         if let Some(lines) = split_exact_lines::<3>(&output, strip_cr) {
-            let actual_root = canonicalize(&crate::platform::resolve_git_output_path(
-                root,
-                &os_string(lines[0])?,
-            ))?;
-            if actual_root != root {
-                return Err(tr_format!(
-                    GitWorktreeRootChanged,
-                    actual_root = actual_root.display()
-                ));
-            }
-            let common_dir = canonicalize(&crate::platform::resolve_git_output_path(
-                root,
-                &os_string(lines[1])?,
-            ))?;
-            let git_dir = canonicalize(&crate::platform::resolve_git_output_path(
-                root,
-                &os_string(lines[2])?,
-            ))?;
-            return Ok(ResolvedRepoDirs {
-                git_dir,
-                common_dir,
-            });
+            return resolve_dirs(root, lines);
         }
     }
 
@@ -1288,12 +1342,11 @@ fn upstream_config(root: &Path, branch_ref: &OsStr) -> Result<Option<UpstreamCon
     key.push(".merge");
 
     // Git uses the last remote setting and the first merge entry for @{upstream}.
-    let remote = config_values(root, &remote_key)?.pop();
+    let Some(remote) = config_values(root, &remote_key)?.pop() else {
+        return Ok(None);
+    };
     let merge_ref = config_values(root, &key)?.into_iter().next();
-    Ok(match (remote, merge_ref) {
-        (Some(remote), Some(merge_ref)) => Some(UpstreamConfig { remote, merge_ref }),
-        _ => None,
-    })
+    Ok(merge_ref.map(|merge_ref| UpstreamConfig { remote, merge_ref }))
 }
 
 pub(crate) fn config_values(root: &Path, key: &OsStr) -> Result<Vec<OsString>, String> {
@@ -1641,4 +1694,112 @@ pub(crate) fn redact_urls_in_text(text: &str) -> String {
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    use crate::worktree::WorktreeId;
+
+    fn checkout() -> (tempfile::TempDir, WorktreeTarget) {
+        let temp = tempfile::tempdir().unwrap();
+        let bundle = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/git/fixtures/sync.bundle");
+        let out = Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", temp.path().join("empty"))
+            .current_dir(temp.path())
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "clone",
+                "-q",
+                "-b",
+                "local",
+            ])
+            .arg(crate::platform::git_path(&bundle))
+            .arg("rebuilt repo")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let target = WorktreeTarget {
+            id: WorktreeId::new(1).unwrap(),
+            root: discover(&temp.path().join("rebuilt repo")).unwrap(),
+            path_revision: 4,
+        };
+        (temp, target)
+    }
+
+    fn change(target: &WorktreeTarget, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(&target.root)
+            .args(["-c", "core.hooksPath=/dev/null"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn recovered_summary_matches_separate_reads_with_and_without_upstream() {
+        let (_temp, target) = checkout();
+        for tracked in [true, false] {
+            if !tracked {
+                change(&target, &["remote", "remove", "origin"]);
+            }
+            let (read, summary) = read_recovered(&target).expect("plain checkout");
+            let separate = read_sync_with_common(&target);
+            assert_eq!(read.snapshot, separate.snapshot);
+            assert_eq!(read.common, separate.common);
+            assert_eq!(read.stamp, separate.stamp);
+            assert_eq!(read.linked_worktree_count, separate.linked_worktree_count);
+            assert_eq!(
+                summary,
+                crate::branch_ops::sync::read_summary(&target, None).unwrap()
+            );
+            for first_parent in [false, true] {
+                assert_eq!(
+                    crate::history::preview_head(&target.root, first_parent).unwrap(),
+                    crate::history::history_window(
+                        &target.root,
+                        crate::history::RECENT_LIMIT,
+                        Some("HEAD"),
+                        first_parent,
+                        0
+                    )
+                    .unwrap()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovered_summary_leaves_divergence_missing_refs_and_packed_heads_to_git() {
+        let (_temp, target) = checkout();
+        change(
+            &target,
+            &["update-ref", "refs/remotes/origin/local", "HEAD~1"],
+        );
+        assert!(read_recovered(&target).is_none());
+        assert!(read_sync(&target).status.counts().unwrap().ahead > 0);
+        change(&target, &["update-ref", "-d", "refs/remotes/origin/local"]);
+        assert!(read_recovered(&target).is_none());
+        change(&target, &["remote", "remove", "origin"]);
+        change(&target, &["pack-refs", "--all"]);
+        assert!(read_recovered(&target).is_none());
+        assert!(crate::history::preview_head(&target.root, false).is_none());
+        assert!(matches!(
+            read_sync(&target).status,
+            SyncStatus::Branch { .. }
+        ));
+    }
 }

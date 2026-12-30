@@ -8,7 +8,10 @@ use std::{
 };
 
 use super::{
-    Event, Panel, Workspace, WorktreeId, browse_cache::PatchKey, daily::Effect, runtime::LatestRead,
+    Event, Panel, Workspace, WorktreeId,
+    browse_cache::PatchKey,
+    daily::{Effect, PanelRead},
+    runtime::{LOCAL_LIMIT, LatestRead, ReadKey},
 };
 use crate::{
     branch_ops::{self, BranchSnapshot},
@@ -544,19 +547,34 @@ impl Workspace {
             .store(request, Ordering::Relaxed);
         self.repo_ops.loading = true;
         let latest = self.latest_repo_op_states_request.clone();
-        self.runtime.prefetch.read_latest(latest, request, move || {
-            let merge = merge_ops::read_state(&target);
-            let revert = history_ops::read_revert_state(&target);
-            let rebase = rebase_ops::read_state(&target);
-            event(RepoOpEvent::States(
-                request,
-                Box::new(RepoOpStates {
-                    merge,
-                    revert,
-                    rebase,
-                }),
-            ))
-        });
+        self.runtime.prefetch.read_latest(
+            ReadKey::Operations,
+            latest,
+            request,
+            move |error| {
+                event(RepoOpEvent::States(
+                    request,
+                    Box::new(RepoOpStates {
+                        merge: Err(error.clone()),
+                        revert: Err(error.clone()),
+                        rebase: Err(error),
+                    }),
+                ))
+            },
+            move || {
+                let merge = merge_ops::read_state(&target);
+                let revert = history_ops::read_revert_state(&target);
+                let rebase = rebase_ops::read_state(&target);
+                event(RepoOpEvent::States(
+                    request,
+                    Box::new(RepoOpStates {
+                        merge,
+                        revert,
+                        rebase,
+                    }),
+                ))
+            },
+        );
     }
 
     /// 异步加载当前选中仓库的关联工作树列表；当处于 Worktree 面板时顺带刷新每项本地改动与提交差。
@@ -581,10 +599,17 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
-        pool.read_latest(latest, request, move || {
-            let result = repo_admin::list_worktrees(&owner);
-            event(RepoOpEvent::Worktrees(request, owner, result))
-        });
+        let timeout_owner = owner.clone();
+        pool.read_latest(
+            ReadKey::Worktrees,
+            latest,
+            request,
+            move |error| event(RepoOpEvent::Worktrees(request, timeout_owner, Err(error))),
+            move || {
+                let result = repo_admin::list_worktrees(&owner);
+                event(RepoOpEvent::Worktrees(request, owner, result))
+            },
+        );
     }
 
     fn load_worktree_metrics(&mut self, owner_id: WorktreeId, list: Vec<LinkedWorktreeInfo>) {
@@ -599,12 +624,24 @@ impl Workspace {
         self.latest_worktrees_metrics_request
             .store(request, Ordering::Relaxed);
         let latest = self.latest_worktrees_metrics_request.clone();
-        self.runtime.dirty.run(move || {
-            let metrics = repo_admin::read_worktree_metrics(&list, 32, || {
-                latest.load(Ordering::Relaxed) != request
-            });
-            event(RepoOpEvent::WorktreeMetrics(request, owner_id, metrics))
-        });
+        self.runtime.dirty.read_latest(
+            ReadKey::Metrics,
+            latest.clone(),
+            request,
+            move |_| {
+                event(RepoOpEvent::WorktreeMetrics(
+                    request,
+                    owner_id,
+                    BTreeMap::new(),
+                ))
+            },
+            move || {
+                let metrics = repo_admin::read_worktree_metrics(&list, 32, || {
+                    latest.load(Ordering::Relaxed) != request
+                });
+                event(RepoOpEvent::WorktreeMetrics(request, owner_id, metrics))
+            },
+        );
     }
 
     pub(super) fn cancel_repo_op_preview(&mut self) {
@@ -684,41 +721,48 @@ impl Workspace {
         self.repo_ops.compare_diff_request = self.next_id();
         self.repo_ops.compare_diff_loading = false;
         self.repo_ops.compare_loading = true;
-        let previous = self.repo_ops.compare.take();
+        // A replaced job is dropped by its producer. Retire the previous
+        // tree separately so its paths are always freed off the UI thread.
+        if let Some(previous) = self.repo_ops.compare.take() {
+            self.runtime.detail.execute(move || drop(previous));
+        }
         let current = self.repo_ops.compare_list_read.start();
-        self.runtime.detail.run(move || {
-            // Dropping many owned Git paths can also be expensive.
-            drop(previous);
-            if !current() {
-                return Event::Noop;
-            }
-            let files = match &to {
-                Some(to_oid) => history::compare_revisions(&target.root, &from_oid, to_oid),
-                None => history::compare_with_working_tree(&target.root, &from_oid),
-            };
-            if !current() {
-                return Event::Noop;
-            }
-            let result = files.map(|files| {
-                Box::new(CompareRevisionsData {
-                    target,
-                    from_oid,
-                    to_working_tree: to.is_none(),
-                    to_oid: to.unwrap_or_default(),
-                    tree: Box::new(history::compare_tree::CompareFileTree::new_while(
-                        &files, true, &current,
-                    )),
-                    files: files.into(),
-                    selected_file: None,
-                    diff_failed: false,
-                    diff: None,
-                })
-            });
-            if !current() {
-                return Event::Noop;
-            }
-            event(RepoOpEvent::CompareRevisions(request, result))
-        });
+        self.runtime.detail.replace_read(
+            ReadKey::CompareList,
+            current.clone(),
+            move |err| event(RepoOpEvent::CompareRevisions(request, Err(err))),
+            move || {
+                if !current() {
+                    return Event::Noop;
+                }
+                let files = match &to {
+                    Some(to_oid) => history::compare_revisions(&target.root, &from_oid, to_oid),
+                    None => history::compare_with_working_tree(&target.root, &from_oid),
+                };
+                if !current() {
+                    return Event::Noop;
+                }
+                let result = files.map(|files| {
+                    Box::new(CompareRevisionsData {
+                        target,
+                        from_oid,
+                        to_working_tree: to.is_none(),
+                        to_oid: to.unwrap_or_default(),
+                        tree: Box::new(history::compare_tree::CompareFileTree::new_while(
+                            &files, true, &current,
+                        )),
+                        files: files.into(),
+                        selected_file: None,
+                        diff_failed: false,
+                        diff: None,
+                    })
+                });
+                if !current() {
+                    return Event::Noop;
+                }
+                event(RepoOpEvent::CompareRevisions(request, result))
+            },
+        );
     }
 
     pub(super) fn dispatch_repo_op(&mut self, action: RepoOpAction) {
@@ -1262,12 +1306,16 @@ impl Workspace {
                 self.repo_ops.conflict_loading = true;
                 self.repo_ops.conflict = None;
                 self.repo_ops.error = None;
-                self.runtime.detail.run(move || {
-                    event(RepoOpEvent::Conflict(
-                        request,
-                        conflict_ops::read_conflict(&target, &path).map(Box::new),
-                    ))
-                });
+                self.runtime.detail.read_guarded(
+                    LOCAL_LIMIT,
+                    move |err| event(RepoOpEvent::Conflict(request, Err(err))),
+                    move || {
+                        event(RepoOpEvent::Conflict(
+                            request,
+                            conflict_ops::read_conflict(&target, &path).map(Box::new),
+                        ))
+                    },
+                );
             }
             RepoOpAction::CloseConflict => {
                 self.repo_ops.conflict_request = self.next_id();
@@ -1326,10 +1374,15 @@ impl Workspace {
                 }
                 let request = self.next_id();
                 self.repo_ops.head_msg_request = request;
-                self.runtime.detail.run(move || {
-                    let result = conflict_ops::read_head_message(&target);
-                    event(RepoOpEvent::HeadMessage(request, target, result))
-                });
+                let failed_target = target.clone();
+                self.runtime.detail.read_guarded(
+                    LOCAL_LIMIT,
+                    move |err| event(RepoOpEvent::HeadMessage(request, failed_target, Err(err))),
+                    move || {
+                        let result = conflict_ops::read_head_message(&target);
+                        event(RepoOpEvent::HeadMessage(request, target, result))
+                    },
+                );
             }
             RepoOpAction::AmendCommit {
                 target,
@@ -1613,10 +1666,15 @@ impl Workspace {
                 let request = self.next_id();
                 self.repo_ops.remotes_request = request;
                 self.repo_ops.remotes_loading = true;
-                self.runtime.detail.run(move || {
-                    let result = repo_admin::list_remotes(&target);
-                    event(RepoOpEvent::Remotes(request, target, result))
-                });
+                let failed_target = target.clone();
+                self.runtime.detail.read_guarded(
+                    LOCAL_LIMIT,
+                    move |err| event(RepoOpEvent::Remotes(request, failed_target, Err(err))),
+                    move || {
+                        let result = repo_admin::list_remotes(&target);
+                        event(RepoOpEvent::Remotes(request, target, result))
+                    },
+                );
             }
             RepoOpAction::AddRemote { target, name, url } => {
                 let label = name.clone();
@@ -1885,30 +1943,30 @@ impl Workspace {
                     history_error: None,
                     blame_error: None,
                 }));
-                let sender = self.runtime.events_sender();
-                self.runtime.detail.execute(move || {
-                    if !current() {
-                        return;
-                    }
-                    std::thread::scope(|scope| {
-                        scope.spawn(|| {
-                            if current() {
-                                let result = history::file_blame(&target.root, &revision, &path);
-                                if current() {
-                                    let _ = sender.send_blocking(super::Update(event(
-                                        RepoOpEvent::FileBlame(request, result),
-                                    )));
-                                }
-                            }
-                        });
-                        let result = history::file_revisions_at(&target.root, &revision, &path);
-                        if current() {
-                            let _ = sender.send_blocking(super::Update(event(
-                                RepoOpEvent::FileHistory(request, result),
-                            )));
-                        }
-                    });
-                });
+                // Each pane can settle independently, even if blame is stuck.
+                let (root, rev, file) = (target.root.clone(), revision.clone(), path.clone());
+                self.runtime.detail.replace_read(
+                    ReadKey::FileHistory,
+                    current.clone(),
+                    move |err| event(RepoOpEvent::FileHistory(request, Err(err))),
+                    move || {
+                        event(RepoOpEvent::FileHistory(
+                            request,
+                            history::file_revisions_at(&root, &rev, &file),
+                        ))
+                    },
+                );
+                self.runtime.detail.replace_read(
+                    ReadKey::FileBlame,
+                    current,
+                    move |err| event(RepoOpEvent::FileBlame(request, Err(err))),
+                    move || {
+                        event(RepoOpEvent::FileBlame(
+                            request,
+                            history::file_blame(&target.root, &revision, &path),
+                        ))
+                    },
+                );
             }
             RepoOpAction::LoadCompareRevisions {
                 target,
@@ -1971,19 +2029,22 @@ impl Workspace {
                     }
                     self.repo_ops.compare_patch = Some(key);
                 }
-                self.runtime.detail.run(move || {
-                    if !current() {
-                        return Event::Noop;
-                    }
-                    let result = history::compare_file_diff_with_options(
-                        &target.root,
-                        &from_oid,
-                        &to_oid,
-                        &file,
-                        options,
-                    );
-                    event(RepoOpEvent::CompareDiff(request, file, result))
-                });
+                let failed_file = file.clone();
+                self.runtime.detail.replace_read(
+                    ReadKey::ComparePatch,
+                    current,
+                    move |err| event(RepoOpEvent::CompareDiff(request, failed_file, Err(err))),
+                    move || {
+                        let result = history::compare_file_diff_with_options(
+                            &target.root,
+                            &from_oid,
+                            &to_oid,
+                            &file,
+                            options,
+                        );
+                        event(RepoOpEvent::CompareDiff(request, file, result))
+                    },
+                );
             }
             RepoOpAction::LoadCompareWorkingTree { target, from_oid } => {
                 self.load_comparison(target, from_oid, None);
@@ -2025,18 +2086,21 @@ impl Workspace {
                     self.repo_ops.compare_diff_loading = false;
                     return;
                 }
-                self.runtime.detail.run(move || {
-                    if !current() {
-                        return Event::Noop;
-                    }
-                    let result = history::compare_working_tree_file_diff_with_options(
-                        &target.root,
-                        &from_oid,
-                        &file,
-                        options,
-                    );
-                    event(RepoOpEvent::CompareDiff(request, file, result))
-                });
+                let failed_file = file.clone();
+                self.runtime.detail.replace_read(
+                    ReadKey::ComparePatch,
+                    current,
+                    move |err| event(RepoOpEvent::CompareDiff(request, failed_file, Err(err))),
+                    move || {
+                        let result = history::compare_working_tree_file_diff_with_options(
+                            &target.root,
+                            &from_oid,
+                            &file,
+                            options,
+                        );
+                        event(RepoOpEvent::CompareDiff(request, file, result))
+                    },
+                );
             }
             RepoOpAction::LoadTags { target } => {
                 if self.current_target().as_ref() != Some(&target) {
@@ -2045,10 +2109,15 @@ impl Workspace {
                 let request = self.next_id();
                 self.repo_ops.tags_request = request;
                 self.repo_ops.tags_loading = true;
-                self.runtime.detail.run(move || {
-                    let result = history_ops::list_tags(&target);
-                    event(RepoOpEvent::Tags(request, target, result))
-                });
+                let failed_target = target.clone();
+                self.runtime.detail.read_guarded(
+                    LOCAL_LIMIT,
+                    move |err| event(RepoOpEvent::Tags(request, failed_target, Err(err))),
+                    move || {
+                        let result = history_ops::list_tags(&target);
+                        event(RepoOpEvent::Tags(request, target, result))
+                    },
+                );
             }
             RepoOpAction::LoadRemoteBranches { target } => {
                 if self.current_target().as_ref() != Some(&target) {
@@ -2057,10 +2126,21 @@ impl Workspace {
                 let request = self.next_id();
                 self.repo_ops.remote_branches_request = request;
                 self.repo_ops.remote_branches_loading = true;
-                self.runtime.detail.run(move || {
-                    let result = branch_ops::list_remote_branches(&target);
-                    event(RepoOpEvent::RemoteBranches(request, target, result))
-                });
+                let failed_target = target.clone();
+                self.runtime.detail.read_guarded(
+                    LOCAL_LIMIT,
+                    move |err| {
+                        event(RepoOpEvent::RemoteBranches(
+                            request,
+                            failed_target,
+                            Err(err),
+                        ))
+                    },
+                    move || {
+                        let result = branch_ops::list_remote_branches(&target);
+                        event(RepoOpEvent::RemoteBranches(request, target, result))
+                    },
+                );
             }
             RepoOpAction::SetBranchUpstream {
                 snapshot,
@@ -2380,6 +2460,7 @@ impl Workspace {
                 {
                     match result {
                         Ok(list) => {
+                            self.panel_read_succeeded(PanelRead::Worktrees);
                             let linked_count = list.iter().filter(|w| !w.is_main).count();
                             self.browse.indicators.current.worktrees =
                                 Some(super::indicators::WorktreeCounts {
@@ -2431,7 +2512,7 @@ impl Workspace {
                                 self.browse.indicators.current.worktrees = None;
                             }
                             if self.panel == Panel::Worktrees {
-                                self.daily_error(err);
+                                self.panel_read_failed(PanelRead::Worktrees, err);
                             }
                         }
                     }

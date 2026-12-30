@@ -148,16 +148,23 @@ impl Workspace {
             let tag = self.next_id();
             let current = self.file_search.listing_read.start();
             self.file_search.listing = Some((tag, ignored));
-            self.runtime.prefetch.run(move || {
-                if !current() {
-                    return Event::Noop;
-                }
-                let result = FileIndex::read(&target.root, ignored, &current).map(Arc::new);
-                if !current() {
-                    return Event::Noop;
-                }
-                Event::FileSearch(SearchUpdate::Index(tag, ignored, result))
-            });
+            self.runtime.prefetch.replace_read(
+                super::runtime::ReadKey::FileIndex,
+                current.clone(),
+                move |_| {
+                    Event::FileSearch(SearchUpdate::Index(tag, ignored, Err(SearchError::Timeout)))
+                },
+                move || {
+                    if !current() {
+                        return Event::Noop;
+                    }
+                    let result = FileIndex::read(&target.root, ignored, &current).map(Arc::new);
+                    if !current() {
+                        return Event::Noop;
+                    }
+                    Event::FileSearch(SearchUpdate::Index(tag, ignored, result))
+                },
+            );
         }
         let Some(base) = self.file_search.base.clone() else {
             return;
@@ -174,22 +181,27 @@ impl Workspace {
         let query = state.query.clone();
         let anchor = state.anchor.clone();
         state.matching = Some(tag);
-        self.runtime.detail.run(move || {
-            if !current() {
-                return Event::Noop;
-            }
-            let result = base.matches(extra, &query, &current).map(|rows| {
-                let cursor = anchor
-                    .as_deref()
-                    .and_then(|path| rows.position(path))
-                    .unwrap_or(0);
-                (Arc::new(rows), cursor)
-            });
-            if !current() {
-                return Event::Noop;
-            }
-            Event::FileSearch(SearchUpdate::Matches(tag, result))
-        });
+        self.runtime.detail.replace_read(
+            super::runtime::ReadKey::FileMatches,
+            current.clone(),
+            move |_| Event::FileSearch(SearchUpdate::Matches(tag, Err(SearchError::Timeout))),
+            move || {
+                if !current() {
+                    return Event::Noop;
+                }
+                let result = base.matches(extra, &query, &current).map(|rows| {
+                    let cursor = anchor
+                        .as_deref()
+                        .and_then(|path| rows.position(path))
+                        .unwrap_or(0);
+                    (Arc::new(rows), cursor)
+                });
+                if !current() {
+                    return Event::Noop;
+                }
+                Event::FileSearch(SearchUpdate::Matches(tag, result))
+            },
+        );
     }
 
     pub(super) fn apply_file_search(&mut self, update: SearchUpdate) {

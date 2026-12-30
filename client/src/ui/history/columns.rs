@@ -10,7 +10,6 @@ use githalo::i18n::{
     DEFAULT_REF_WIDTH, HistoryDisplay, MAX_REF_WIDTH, MIN_REF_WIDTH, RefPlacement,
 };
 use gpui::{Anchor, Entity, Toggled, anchored};
-use std::time::Duration;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub(super) struct Layout {
@@ -1059,7 +1058,7 @@ impl HashTarget {
             return;
         };
         let (value, feedback) = kind.payload(commit);
-        view.copy_history_text(value, feedback, cx);
+        view.copy_with_feedback(value, feedback, cx);
     }
 
     pub(in crate::ui) fn menu(&self, cx: &mut Context<DesktopView>) -> Vec<AnyElement> {
@@ -1161,27 +1160,6 @@ pub(super) fn hash_cell(
 }
 
 impl DesktopView {
-    fn copy_history_text(&self, text: String, feedback: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        // Use the independent hint bar. Copying must not displace Git errors,
-        // invalidate the log, or schedule a new detail read.
-        self.hovered_hint_bar.update(cx, |bar, cx| {
-            bar.feedback = Some((
-                feedback,
-                cx.spawn(async move |weak, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(1400))
-                        .await;
-                    let _ = weak.update(cx, |bar, cx| {
-                        bar.feedback = None;
-                        cx.notify();
-                    });
-                }),
-            ));
-            cx.notify();
-        });
-    }
-
     pub(super) fn copy_log_selection(&self, short: bool, cx: &mut Context<Self>) {
         if self.overlay.is_some() {
             return;
@@ -1225,7 +1203,7 @@ impl DesktopView {
                 tr_format!(CherryPickDialogCopiedCommitHashes, count),
             ),
         };
-        self.copy_history_text(text, feedback, cx);
+        self.copy_with_feedback(text, feedback, cx);
     }
 }
 

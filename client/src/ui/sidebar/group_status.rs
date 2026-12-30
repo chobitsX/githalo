@@ -165,6 +165,9 @@ pub(super) fn repo_has_blocking_issue(repo: &RepoRow) -> bool {
 }
 
 pub(super) fn warning_label(repo: &RepoRow) -> Option<String> {
+    if let Some(reason) = repo.read_limit_issue() {
+        return Some(reason.to_owned());
+    }
     match comparison(repo) {
         Err(ComparisonIssue::ReadFailed) if repo.summary_failed => {
             Some(tr!(SYNC_COUNTS_UNAVAILABLE).into())
@@ -189,6 +192,11 @@ fn issue_label(issue: Option<ComparisonIssue>) -> &'static str {
 }
 
 fn explanation(repo: &RepoRow, kind: StatusKind) -> String {
+    if kind == StatusKind::Issue
+        && let Some(reason) = repo.read_limit_issue()
+    {
+        return reason.to_owned();
+    }
     if kind == StatusKind::Sync
         && let Some(counts) = repo.repository_counts()
     {

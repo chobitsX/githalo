@@ -1,3 +1,4 @@
+use super::runtime::ReadKey;
 use crate::tr;
 use crate::tr_format;
 use std::{
@@ -154,6 +155,13 @@ pub(super) struct WorkingDisplay {
     preview: Option<Arc<ChangeDiff>>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum PanelRead {
+    Branches,
+    Changes,
+    Worktrees,
+}
+
 #[derive(Default)]
 pub struct DailyState {
     // Never returned as `changes`: cached rows cannot be used for a write.
@@ -179,6 +187,7 @@ pub struct DailyState {
     pub preparing: bool,
     pub review: Option<DailyReview>,
     pub error: Option<String>,
+    read_error: Option<PanelRead>,
     pub notice: Option<String>,
     pub(super) changes_request: u64,
     diff_request: u64,
@@ -195,6 +204,10 @@ pub struct DailyState {
 }
 
 impl DailyState {
+    pub fn branch_read_failed(&self) -> bool {
+        self.branch_request != 0 && !self.branches_loading && self.branches.is_none()
+    }
+
     pub fn display_changes(&self) -> Option<&Arc<ChangesSnapshot>> {
         self.changes.as_ref().or(self.display.as_ref())
     }
@@ -376,6 +389,9 @@ impl Workspace {
         if let Some(snapshot) = self.daily.changes.as_ref()
             && snapshot.staged.len() + snapshot.unstaged.len() <= 512
             && !self.writing(snapshot.worktree.id)
+            && !self
+                .repo(snapshot.worktree.id)
+                .is_some_and(|r| r.target == snapshot.worktree && r.unavailable())
         {
             let preview = self
                 .daily
@@ -431,6 +447,7 @@ impl Workspace {
     pub(super) fn clear_daily_message(&mut self) {
         self.message = None;
         self.daily.error = None;
+        self.daily.read_error = None;
         self.daily.notice = None;
         self.cherry_pick.error = None;
         self.repo_ops.error = None;
@@ -442,9 +459,30 @@ impl Workspace {
     }
 
     pub(super) fn daily_error(&mut self, error: impl Into<String>) {
+        self.daily.read_error = None;
         let error = error.into();
         self.message = Some(error.clone());
         self.daily.error = Some(error);
+    }
+
+    /// A background read may replace an earlier read diagnostic, never a
+    /// write failure. Only a successful read of the same kind clears it.
+    pub(super) fn panel_read_failed(&mut self, source: PanelRead, error: String) {
+        if self.daily.error.is_none() || self.daily.read_error.is_some() {
+            self.daily_error(error);
+            self.daily.read_error = Some(source);
+        }
+    }
+
+    pub(super) fn panel_read_succeeded(&mut self, source: PanelRead) {
+        if self.daily.read_error == Some(source) {
+            self.daily.read_error = None;
+            // Preserve a newer message from another operation.
+            if self.message == self.daily.error {
+                self.message = None;
+            }
+            self.daily.error = None;
+        }
     }
 
     pub(super) fn cancel_review(&mut self) {
@@ -475,16 +513,22 @@ impl Workspace {
         } else {
             &self.runtime.prefetch
         };
-        pool.read_latest(latest, serial, move || {
-            let result = staging::changes(&target).map(|snapshot| {
-                let summary = summarize_changes_snapshot(&snapshot);
-                let shared = previous
-                    .filter(|old| **old == snapshot)
-                    .unwrap_or_else(|| Arc::new(snapshot));
-                (shared, summary)
-            });
-            event(DailyEvent::Changes(serial, result))
-        });
+        pool.read_latest(
+            ReadKey::Working,
+            latest,
+            serial,
+            move |error| event(DailyEvent::Changes(serial, Err(error))),
+            move || {
+                let result = staging::changes(&target).map(|snapshot| {
+                    let summary = summarize_changes_snapshot(&snapshot);
+                    let shared = previous
+                        .filter(|old| **old == snapshot)
+                        .unwrap_or_else(|| Arc::new(snapshot));
+                    (shared, summary)
+                });
+                event(DailyEvent::Changes(serial, result))
+            },
+        );
     }
 
     fn close_change(&mut self) {
@@ -537,30 +581,42 @@ impl Workspace {
         let serial = self.next_id();
         self.daily.diff_request = serial;
         let current = self.daily.preview_read.start();
-        self.runtime.detail.run(move || {
-            if !current() {
-                return Event::Noop;
-            }
-            // Coalesce successive input before spawning the first process.
-            // Slow down validation only when a cached result is already on
-            // screen and input is outrunning the last validation.
-            for _ in 0..if coalesce { 3 } else { 1 } {
-                std::thread::sleep(std::time::Duration::from_millis(5));
+        self.runtime.detail.replace_read(
+            ReadKey::WorkingDiff,
+            current.clone(),
+            move |error| event(DailyEvent::Diff(serial, Err(error))),
+            move || {
+                // Coalesce successive input before spawning the first process.
+                // Slow down validation only when a cached result is already on
+                // screen and input is outrunning the last validation.
+                for _ in 0..if coalesce { 3 } else { 1 } {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    if !current() {
+                        return Event::Noop;
+                    }
+                }
+                let result = staging::preview_if_current(&snapshot, side, &file, options, &current)
+                    .map(|diff| {
+                        cached
+                            .filter(|old| **old == diff)
+                            .unwrap_or_else(|| Arc::new(diff))
+                    });
                 if !current() {
                     return Event::Noop;
                 }
-            }
-            let result = staging::preview_if_current(&snapshot, side, &file, options, &current)
-                .map(|diff| {
-                    cached
-                        .filter(|old| **old == diff)
-                        .unwrap_or_else(|| Arc::new(diff))
-                });
-            if !current() {
-                return Event::Noop;
-            }
-            event(DailyEvent::Diff(serial, result))
-        });
+                event(DailyEvent::Diff(serial, result))
+            },
+        );
+    }
+
+    /// A visible drawer can start the first read, but receiving a failure
+    /// must not trigger another read. Explicit refreshes can always retry.
+    pub fn ensure_initial_branch_read(&mut self) -> bool {
+        if self.daily.branch_request != 0 || self.daily.branches.is_some() {
+            return false;
+        }
+        self.load_branches();
+        self.daily.branches_loading
     }
 
     pub(super) fn load_branches(&mut self) {
@@ -568,7 +624,7 @@ impl Workspace {
     }
 
     fn read_branches(&mut self, check_stamp: bool) {
-        if check_stamp && self.daily.branches_loading {
+        if self.active_repo_unavailable() || (check_stamp && self.daily.branches_loading) {
             return;
         }
         let Some(target) = self.current_target().filter(|t| !self.writing(t.id)) else {
@@ -593,20 +649,26 @@ impl Workspace {
         } else {
             None
         };
-        self.runtime.prefetch.read_latest(latest, serial, move || {
-            let stamp = super::refresh::RefStamp::read(&target.root);
-            if let Some((prior, snapshot)) = previous
-                && stamp.as_ref() == Some(&prior)
-                && snapshot.worktree() == &target
-            {
-                return event(DailyEvent::Branches(serial, stamp, Ok(snapshot)));
-            }
-            event(DailyEvent::Branches(
-                serial,
-                stamp,
-                branch_ops::read_branches(&target).map(Arc::new),
-            ))
-        });
+        self.runtime.prefetch.read_latest(
+            ReadKey::Branches,
+            latest,
+            serial,
+            move |error| event(DailyEvent::Branches(serial, None, Err(error))),
+            move || {
+                let stamp = super::refresh::RefStamp::read(&target.root);
+                if let Some((prior, snapshot)) = previous
+                    && stamp.as_ref() == Some(&prior)
+                    && snapshot.worktree() == &target
+                {
+                    return event(DailyEvent::Branches(serial, stamp, Ok(snapshot)));
+                }
+                event(DailyEvent::Branches(
+                    serial,
+                    stamp,
+                    branch_ops::read_branches(&target).map(Arc::new),
+                ))
+            },
+        );
     }
 
     fn valid_target(&mut self, target: &WorktreeTarget) -> bool {
@@ -737,6 +799,12 @@ impl Workspace {
         + Send
         + 'static,
     ) -> Result<u64, String> {
+        if self
+            .repo(target.id)
+            .is_some_and(|r| r.target == target && r.unavailable())
+        {
+            return Err(tr!(GROUP_STATUS_CANNOT_OPEN_WORKTREE_CHECK_ITS_PATH_PERMISSIONS).into());
+        }
         let related = self.related_worktrees(&target);
         if self.writing(target.id) || related.iter().any(|id| self.writing(*id)) {
             return Err(tr!(WORKING_LINKED_WORKTREE_RUNNING_GIT_OPERATION_TRY_AGAIN_LATER).into());
@@ -1427,6 +1495,7 @@ impl Workspace {
                 self.daily.cancel_diff();
                 match result {
                     Ok((s, summary)) => {
+                        self.panel_read_succeeded(PanelRead::Changes);
                         let target = s.worktree.clone();
                         self.daily.changes = Some(s.clone());
                         self.daily.changes_summary = summary;
@@ -1440,7 +1509,7 @@ impl Workspace {
                         self.daily.changes_summary = LocalChangesCount::default();
                         self.close_change();
                         if self.panel == Panel::Commit {
-                            self.daily_error(error);
+                            self.panel_read_failed(PanelRead::Changes, error);
                         }
                     }
                 }
@@ -1472,6 +1541,7 @@ impl Workspace {
                 self.daily.branches_loading = false;
                 match result {
                     Ok(b) => {
+                        self.panel_read_succeeded(PanelRead::Branches);
                         if !same(&self.daily.branches, &b) {
                             self.daily.branch_checked = Some(std::time::Instant::now());
                         }
@@ -1479,7 +1549,8 @@ impl Workspace {
                     }
                     Err(error) => {
                         self.daily.branches = None;
-                        self.daily_error(error);
+                        self.panel_read_failed(PanelRead::Branches, error);
+                        self.check_active_root_after_error();
                     }
                 }
             }
@@ -1794,4 +1865,68 @@ fn summarize_changes_snapshot(snap: &ChangesSnapshot) -> LocalChangesCount {
 
 fn short_oid(oid: &str) -> &str {
     oid.get(..8).unwrap_or(oid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::{Action, RepoRow};
+
+    #[test]
+    fn a_successful_retry_only_clears_its_own_read_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(tmp.path().join("workspace.sqlite3"));
+        for source in [
+            PanelRead::Branches,
+            PanelRead::Changes,
+            PanelRead::Worktrees,
+        ] {
+            ws.panel_read_failed(source, "offline".into());
+            ws.panel_read_succeeded(if source == PanelRead::Branches {
+                PanelRead::Worktrees
+            } else {
+                PanelRead::Branches
+            });
+            assert_eq!(ws.daily.error.as_deref(), Some("offline"));
+            ws.panel_read_succeeded(source);
+            assert!(ws.daily.error.is_none() && ws.message.is_none());
+        }
+        ws.panel_read_failed(PanelRead::Changes, "offline".into());
+        ws.message = Some("new notice".into());
+        ws.panel_read_succeeded(PanelRead::Changes);
+        assert_eq!(ws.message.as_deref(), Some("new notice"));
+        ws.panel_read_failed(PanelRead::Branches, "offline".into());
+        ws.daily_error("write rejected");
+        ws.panel_read_failed(PanelRead::Changes, "another failure".into());
+        ws.panel_read_succeeded(PanelRead::Branches);
+        assert_eq!(ws.daily.error.as_deref(), Some("write rejected"));
+        assert_eq!(ws.message, ws.daily.error);
+    }
+
+    #[test]
+    fn a_visible_drawer_does_not_retry_a_failed_branch_read_on_every_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(tmp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        ws.repos.push(RepoRow::new(WorktreeTarget {
+            id,
+            root: tmp.path().to_owned(),
+            path_revision: 1,
+        }));
+        ws.selected = Some(id);
+        assert!(ws.ensure_initial_branch_read());
+        let request = ws.daily.branch_request;
+        assert!(!ws.ensure_initial_branch_read());
+        ws.apply_daily(DailyEvent::Branches(request, None, Err("offline".into())));
+        for _ in 0..100 {
+            assert!(!ws.ensure_initial_branch_read());
+        }
+        assert_eq!(ws.daily.branch_request, request);
+        assert!(ws.daily.branch_read_failed());
+        ws.dispatch(Action::Daily(DailyAction::LoadBranches));
+        assert!(ws.daily.branches_loading);
+        assert_ne!(ws.daily.branch_request, request);
+        ws.apply_daily(DailyEvent::Branches(request, None, Err("late".into())));
+        assert!(ws.daily.branches_loading);
+    }
 }

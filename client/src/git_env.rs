@@ -1,7 +1,7 @@
 //! 全局与按项目隔离的高性能 Git 可执行文件路由与版本探测。
 //!
 //! - 进程内使用 `OnceLock<RwLock<CompiledGitRouting>>` 缓存预编译路径与最长前缀匹配规则，
-//!   使 `git_command` / `bare_git_command` 热路径完全零磁盘 I/O。
+//!   按仓库匹配配置时不访问磁盘。macOS 后台读取按请求复用系统 Git 的路径解析结果。
 //! - 同时兼容用户填写 Git 安装根目录（如 `/opt/homebrew`、`C:\Program Files\Git`）、
 //!   `bin`/`cmd` 目录或直接指向 `git` / `git.exe` 可执行文件。
 
@@ -260,6 +260,10 @@ pub(crate) fn command_for_path(path: Option<&Path>) -> Command {
             cmd
         }
         None => {
+            #[cfg(target_os = "macos")]
+            if let Some(cmd) = crate::git::read_process::system_git_command() {
+                return cmd;
+            }
             let mut cmd = crate::platform::background_command("git");
             apply_git_path(&mut cmd, None);
             cmd
@@ -718,6 +722,67 @@ fn apply_git_path(cmd: &mut Command, prepend_dir: Option<&Path>) {
     }
 }
 
+/// On macOS, launching a bare program name with a modified PATH can make
+/// std::process fall back to fork. Its allocator locks also stall unrelated
+/// work on the UI thread. Use an absolute program for that case so the
+/// standard library can use posix_spawn, keeping the helper PATH unchanged.
+#[cfg(target_os = "macos")]
+pub(crate) struct SystemGit {
+    program: Option<PathBuf>,
+    path: Option<OsString>,
+}
+
+#[cfg(target_os = "macos")]
+impl SystemGit {
+    pub(crate) fn resolve() -> Self {
+        Self::from_path(std::env::var_os("PATH").as_deref(), fallback_path_dirs())
+    }
+
+    fn from_path(existing: Option<&OsStr>, helpers: &[PathBuf]) -> Self {
+        let path = build_git_path(existing, None, helpers);
+        let program = path.as_deref().and_then(Self::find_executable);
+        Self { program, path }
+    }
+
+    fn find_executable(path: &OsStr) -> Option<PathBuf> {
+        for dir in std::env::split_paths(path) {
+            // Relative entries depend on the command's working directory.
+            // Leave ambiguous searches to the normal OS lookup.
+            if !dir.is_absolute() {
+                return None;
+            }
+            let file = dir.join("git");
+            match fs::metadata(&file) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Ok(meta) if meta.is_file() => {}
+                _ => return None,
+            }
+            let name = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).ok()?;
+            // SAFETY: name holds a live, null-terminated Unix path during access.
+            if unsafe { libc::access(name.as_ptr(), libc::X_OK) } != 0 {
+                return None;
+            }
+            // Keep the original spelling, including symlinks and version shims.
+            return Some(file);
+        }
+        None
+    }
+
+    pub(crate) fn command(&self) -> Command {
+        use std::os::unix::process::CommandExt as _;
+        let mut cmd = crate::platform::background_command(
+            self.program.as_deref().unwrap_or(Path::new("git")),
+        );
+        if self.program.is_some() {
+            cmd.arg0("git");
+        }
+        if let Some(path) = &self.path {
+            cmd.env("PATH", path);
+        }
+        cmd
+    }
+}
+
 // Called only by the background version probe, never by normal Git commands.
 fn probe_output(cmd: &mut Command, system: bool) -> std::io::Result<(Output, Option<PathBuf>)> {
     if !system {
@@ -931,6 +996,61 @@ mod tests {
         );
         assert!(system_dirs.contains(&PathBuf::from("/bin")), "{paths:?}");
         assert!(build_git_path(None, None, &[]).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_git_read_respects_path_order_shims_and_helper_directories() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("version manager");
+        let next = temp.path().join("next");
+        let tools = temp.path().join("tools");
+        let shim = first.join("git");
+        fs::create_dir(&first).unwrap();
+        create_fake_git(&next.join("git"));
+        create_fake_git(&tools.join("git"));
+        let path = std::env::join_paths([&first, &next]).unwrap();
+        let helpers = std::slice::from_ref(&tools);
+        let launch = || SystemGit::from_path(Some(&path), helpers).command();
+        assert_eq!(launch().get_program(), next.join("git"));
+
+        // A newly installed shim wins on the next request. Do not resolve
+        // its symlink or move its directory to the front of the child's PATH.
+        symlink(tools.join("git"), &shim).unwrap();
+        let mut cmd = launch();
+        assert_eq!(cmd.get_program(), shim);
+        let expected = std::env::join_paths([&first, &next, &tools]).unwrap();
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "PATH" && v == Some(&expected))
+        );
+        let out = crate::git::read_process::ReadScope::new()
+            .enter(|| cmd.arg("--version").git_output().unwrap());
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"git version 2.99.0\n");
+
+        fs::remove_file(&shim).unwrap();
+        fs::remove_file(next.join("git")).unwrap();
+        assert_eq!(launch().get_program(), tools.join("git"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn system_git_read_leaves_ambiguous_or_unmodified_paths_to_the_os() {
+        let temp = tempfile::tempdir().unwrap();
+        let helpers = &[temp.path().join("helpers")];
+        create_fake_git(&helpers[0].join("git"));
+        fs::write(temp.path().join("git"), b"not executable").unwrap();
+        for path in [OsStr::new("./relative"), temp.path().as_os_str()] {
+            let cmd = SystemGit::from_path(Some(path), helpers).command();
+            assert_eq!(cmd.get_program(), "git");
+            assert!(cmd.get_envs().any(|(k, v)| k == "PATH" && v.is_some()));
+        }
+        let unchanged = SystemGit::from_path(Some(helpers[0].as_os_str()), helpers).command();
+        assert_eq!(unchanged.get_program(), "git");
+        assert!(!unchanged.get_envs().any(|(k, _)| k == "PATH"));
     }
 
     #[test]
