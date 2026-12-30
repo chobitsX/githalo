@@ -341,6 +341,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", PaletteUp, Some("CommitRefList")),
         KeyBinding::new("down", PaletteDown, Some("CommitRefList")),
         KeyBinding::new("enter", Confirm, Some("CommitRefList")),
+        KeyBinding::new("up", PaletteUp, Some("CommitRefList > TextField")),
+        KeyBinding::new("down", PaletteDown, Some("CommitRefList > TextField")),
+        KeyBinding::new("enter", Confirm, Some("CommitRefList > TextField")),
         KeyBinding::new("enter", Confirm, Some("CrossHistory")),
         KeyBinding::new("up", PaletteUp, Some("CrossHistory")),
         KeyBinding::new("down", PaletteDown, Some("CrossHistory")),
@@ -4233,6 +4236,7 @@ impl Render for DesktopView {
             self.sync_terminal_program(cx);
         }
         self.show_direct_issue(window, cx);
+        self.sync_containing_popup(window, cx);
         if let Some(Overlay::CommitRefs(popup)) = &self.overlay
             && !popup.is_current(&self.workspace.commits)
         {

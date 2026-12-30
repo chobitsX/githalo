@@ -354,7 +354,7 @@ impl Fold {
 
 // Keep pathological packed-ref names out of text shaping. Copy always
 // resolves the original full name from the current, immutable history page.
-fn display_name(name: &str) -> String {
+pub(super) fn display_name(name: &str) -> String {
     if name.len() <= 1024 {
         return name.to_owned();
     }
@@ -363,7 +363,7 @@ fn display_name(name: &str) -> String {
     format!("{}…{}", &name[..start], &name[end..])
 }
 
-fn label(reference: &CommitRef) -> Div {
+pub(super) fn label(reference: &CommitRef) -> Div {
     let t = theme();
     let (symbol, color, kind) = match reference.kind {
         CommitRefKind::Head => (Icon::HeadTag, t.brand_text, tr!(COMMON_CURRENT_BRANCH)),
@@ -393,7 +393,7 @@ fn label(reference: &CommitRef) -> Div {
         )
 }
 
-fn card() -> Div {
+pub(super) fn card() -> Div {
     let t = theme();
     div()
         .flex()

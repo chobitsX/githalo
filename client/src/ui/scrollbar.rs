@@ -125,7 +125,7 @@ impl ListScrollbar {
         }
     }
 
-    fn is_dragging(&self) -> bool {
+    pub(super) fn is_dragging(&self) -> bool {
         self.0.borrow().drag.is_some()
     }
 

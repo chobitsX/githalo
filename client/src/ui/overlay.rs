@@ -182,6 +182,7 @@ pub(super) enum Overlay {
         page: HistoryPanel,
     },
     CommitRefs(super::history::RefPopup),
+    ContainingRefs(Box<super::history::ContainingPopup>),
     Menu {
         kind: MenuKind,
         anchor: Point<Pixels>,
@@ -1732,6 +1733,12 @@ impl DesktopView {
                 .inset_0()
                 .child(backdrop)
                 .child(self.history_display_panel(*anchor, *page, window, cx))
+                .into_any_element(),
+            Overlay::ContainingRefs(popup) => div()
+                .absolute()
+                .inset_0()
+                .child(backdrop)
+                .child(popup.panel(self, window, cx))
                 .into_any_element(),
             Overlay::CommitRefs(popup) => div()
                 .absolute()

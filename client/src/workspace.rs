@@ -619,6 +619,9 @@ pub struct Workspace {
     pub selected_commit_bodies: Arc<BTreeMap<String, String>>,
     pub selected_commit_refs: Arc<Vec<CommitRef>>,
     pub commit_refs_loading: bool,
+    /// Includes silent revalidation of an existing result, even an empty one.
+    pub commit_refs_pending: bool,
+    pub commit_refs_error: Option<Arc<str>>,
     pub changes: Arc<Vec<ChangedFile>>,
     pub changes_contiguous: bool,
     pub show_changes_to_parents: bool,
@@ -764,6 +767,8 @@ impl Workspace {
                 selected_commit_bodies: Arc::default(),
                 selected_commit_refs: Arc::default(),
                 commit_refs_loading: false,
+                commit_refs_pending: false,
+                commit_refs_error: None,
                 changes: Arc::default(),
                 changes_contiguous: true,
                 show_changes_to_parents: false,

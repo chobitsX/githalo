@@ -413,7 +413,7 @@ impl Workspace {
         self.selection_anchor = None;
         self.selected_commit_bodies = Arc::default();
         self.selected_commit_refs = Arc::default();
-        self.commit_refs_loading = false;
+        self.finish_commit_refs();
         self.commits = Arc::default();
         self.browse.walk_return = None;
         self.browse.linear = false;
@@ -828,7 +828,7 @@ impl Workspace {
             self.commit_refs_request = self.next_id();
             self.latest_commit_refs_request
                 .store(self.commit_refs_request, Ordering::Relaxed);
-            self.commit_refs_loading = false;
+            self.finish_commit_refs();
             self.changes_request = self.next_id();
             self.latest_changes_request
                 .store(self.changes_request, Ordering::Relaxed);
@@ -913,7 +913,7 @@ impl Workspace {
             self.commit_refs_request = self.next_id();
             self.latest_commit_refs_request
                 .store(self.commit_refs_request, Ordering::Relaxed);
-            self.commit_refs_loading = false;
+            self.finish_commit_refs();
             self.selected_commit_refs = Arc::default();
         }
         self.changes_loading = true;
@@ -944,6 +944,21 @@ impl Workspace {
         })
     }
 
+    fn finish_commit_refs(&mut self) {
+        self.commit_refs_loading = false;
+        self.commit_refs_pending = false;
+        self.commit_refs_error = None;
+    }
+
+    pub fn retry_commit_refs(&mut self) {
+        if self.commit_refs_error.is_some()
+            && let Some(target) = self.browse_target()
+            && let Some(key) = self.detail_key(&target)
+        {
+            self.request_commit_refs(&target, &key.oid, false);
+        }
+    }
+
     fn request_commit_refs(&mut self, target: &WorktreeTarget, oid: &str, keep: bool) {
         let tag = self.next_id();
         self.commit_refs_request = tag;
@@ -951,12 +966,15 @@ impl Workspace {
             .store(tag, Ordering::Relaxed);
         if let Some(refs) = self.browse.refs(target, oid) {
             self.selected_commit_refs = refs;
-            self.commit_refs_loading = false;
+            self.finish_commit_refs();
             return;
         }
         // A completed lookup with no containing refs is still a result.
         // Preserve it on same-selection refresh, including detached commits.
-        self.commit_refs_loading = !keep || self.commit_refs_loading;
+        self.commit_refs_pending = true;
+        self.commit_refs_loading =
+            !keep || self.commit_refs_loading || self.commit_refs_error.is_some();
+        self.commit_refs_error = None;
         let root = target.root.clone();
         let oid = oid.to_owned();
         let latest = self.latest_commit_refs_request.clone();
@@ -966,13 +984,17 @@ impl Workspace {
     }
 
     pub(super) fn apply_commit_refs(&mut self, result: Result<Vec<CommitRef>, String>) {
-        self.commit_refs_loading = false;
-        if let Ok(refs) = result {
-            self.selected_commit_refs = Arc::new(refs);
-            if let (Some(target), Some(oid)) = (self.browse_target(), self.selected_commit.clone())
-            {
-                self.browse
-                    .store_refs(target, oid, &self.selected_commit_refs);
+        self.finish_commit_refs();
+        match result {
+            Err(error) => self.commit_refs_error = Some(error.into()),
+            Ok(refs) => {
+                self.selected_commit_refs = Arc::new(refs);
+                if let (Some(target), Some(oid)) =
+                    (self.browse_target(), self.selected_commit.clone())
+                {
+                    self.browse
+                        .store_refs(target, oid, &self.selected_commit_refs);
+                }
             }
         }
     }
@@ -2387,6 +2409,42 @@ mod tests {
             assert!(ws.commits.is_empty() && ws.history_loading && !ws.history_failed);
             ws.activate_bookmark(None, Panel::Repositories, HistoryWindow::default(), None);
         }
+    }
+
+    #[test]
+    fn containing_refs_retry_is_scoped_and_empty_is_a_successful_result() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        ws.repos.push(RepoRow::new(WorktreeTarget {
+            id,
+            root: temp.path().to_owned(),
+            path_revision: 1,
+        }));
+        ws.selected = Some(id);
+        ws.apply_history(Ok(Page::new(vec![commit('a'), commit('b')])));
+        ws.dispatch(Action::SelectCommit(commit('a').oid));
+        let first = ws.commit_refs_request;
+        ws.apply_commit_refs(Err("unavailable".into()));
+        assert_eq!(ws.commit_refs_error.as_deref(), Some("unavailable"));
+        assert!(!ws.commit_refs_pending && !ws.commit_refs_loading);
+        ws.retry_commit_refs();
+        let retry = ws.commit_refs_request;
+        assert_ne!(first, retry);
+        assert!(ws.commit_refs_pending && ws.commit_refs_loading && ws.commit_refs_error.is_none());
+        ws.retry_commit_refs();
+        assert_eq!(retry, ws.commit_refs_request);
+        assert!(!ws.apply_to_view(Update(Event::CommitRefs(first, Err("stale".into())))));
+        ws.dispatch(Action::SelectCommit(commit('b').oid));
+        assert!(!ws.apply_to_view(Update(Event::CommitRefs(retry, Err("stale".into())))));
+        ws.apply_commit_refs(Ok(vec![]));
+        assert!(ws.selected_commit_refs.is_empty());
+        assert!(
+            !ws.commit_refs_pending && !ws.commit_refs_loading && ws.commit_refs_error.is_none()
+        );
+        let current = ws.commit_refs_request;
+        ws.retry_commit_refs();
+        assert_eq!(current, ws.commit_refs_request);
     }
 
     #[test]

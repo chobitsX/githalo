@@ -43,6 +43,9 @@ use super::{
 };
 
 mod columns;
+mod containing;
+pub(super) use containing::ContainingPopup;
+use containing::ContainingRefLayout;
 pub(super) mod context;
 mod dock;
 mod file_change;
@@ -103,11 +106,9 @@ impl CommitDetailsSplitDrag {
 }
 
 pub(super) const SIDE_BY_SIDE_MIN_WIDTH: f32 = 680.;
-const MAX_WRAPPED_COMMIT_REFS: usize = 8;
 const COMMIT_SUMMARY_INSET: Pixels = px(13.);
 const COMMIT_REF_GAP: Pixels = px(4.);
 const COMMIT_REF_ROW_REMS: f32 = 1.4;
-const COMMIT_REF_VIEWPORT_REMS: f32 = 6.3;
 
 impl DesktopView {
     pub(super) fn history(
@@ -2590,6 +2591,7 @@ impl DesktopView {
             };
         let meta = |name: &'static str, value: AnyElement| {
             div()
+                .flex_shrink_0()
                 .flex()
                 .min_w_0()
                 .items_center()
@@ -2605,8 +2607,7 @@ impl DesktopView {
                 .child(value)
         };
         let pane = div()
-            .id("commit-details")
-            .overflow_y_scroll()
+            .overflow_hidden()
             .when(!fill, |d| d.border_b_1().border_color(rgb(theme().border)));
         let pane = match mode {
             // In a short window this pane shares the bottom dock with the
@@ -2623,23 +2624,30 @@ impl DesktopView {
                 .when(split.is_none(), |pane| {
                     // Keep the file tree anchored when a commit wraps to more lines
                     // or the asynchronous containing-branch badges arrive.
-                    pane.h(rems(17.)).max_h(relative(0.50))
+                    pane.h(rems(17.))
+                        .min_h(relative(0.45))
+                        .max_h(relative(0.50))
                 }),
-            SummaryMode::Preview => pane.flex_shrink_0().max_h(relative(0.38)),
+            SummaryMode::Preview => pane.flex_shrink_0().h(relative(0.38)),
             SummaryMode::Fill => pane.flex_1().min_h_0(),
         };
-        pane.bg(rgb(theme().sidebar_bg))
-            .px(COMMIT_SUMMARY_INSET)
-            .py(px(if compact { 9. } else { 12. }))
+        // Let a long message scroll independently. Never scroll the only way
+        // into the complete list out of reach in a short summary.
+        let metadata = div()
+            .id("commit-details")
+            .overflow_y_scroll()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap(px(5.))
             .child(
                 div()
+                    .flex_shrink_0()
                     .text_size(rems(0.97))
                     .line_height(rems(1.32))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(theme().text))
+                    .when(compact, |d| d.truncate())
                     .child(subject(commit).to_owned()),
             )
             .when_some(
@@ -2709,35 +2717,15 @@ impl DesktopView {
                     )
                 },
             )
-            .child(meta(
-                tr!(COMMON_AUTHOR),
-                div()
+            .map(|pane| {
+                let author = div()
                     .flex()
                     .items_center()
                     .min_w_0()
                     .gap(px(6.))
                     .child(self.portrait_button(commit, cx))
-                    .child(elide(commit.author.clone()))
-                    .into_any_element(),
-            ))
-            .when(!compact, |d| {
-                let date_display = format_commit_detail_time(
-                    commit,
-                    &chrono::Local::now(),
-                    self.commit_time_format,
-                );
-                d.child(meta(
-                    tr!(LOG_DATE),
-                    elide(date_display.clone())
-                        .id("commit-detail-time")
-                        .text_size(rems(0.71))
-                        .tooltip(tooltip(date_display))
-                        .into_any_element(),
-                ))
-            })
-            .child(meta(
-                tr!(LOG_COMMIT),
-                div()
+                    .child(elide(commit.author.clone()));
+                let copy_hash = div()
                     .id("copy-commit-id")
                     .role(Role::Button)
                     .aria_label(tr!(LOG_COPY_FULL_COMMIT_HASH))
@@ -2759,8 +2747,39 @@ impl DesktopView {
                             cx.notify();
                         }))
                     })
-                    .into_any_element(),
-            ))
+                    .flex_shrink_0();
+                if compact {
+                    // The stacked dock has room for one metadata line. Keep
+                    // the copy action visible even with a long author name.
+                    return pane.child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .min_w_0()
+                            .gap(px(8.))
+                            .text_size(rems(0.76))
+                            .child(author.flex_1())
+                            .child(copy_hash),
+                    );
+                }
+                let date_display = format_commit_detail_time(
+                    commit,
+                    &chrono::Local::now(),
+                    self.commit_time_format,
+                );
+                let date = meta(
+                    tr!(LOG_DATE),
+                    elide(date_display.clone())
+                        .id("commit-detail-time")
+                        .text_size(rems(0.71))
+                        .tooltip(tooltip(date_display))
+                        .into_any_element(),
+                );
+                pane.child(meta(tr!(COMMON_AUTHOR), author.into_any_element()))
+                    .child(date)
+                    .child(meta(tr!(LOG_COMMIT), copy_hash.into_any_element()))
+            })
             .when(!compact && !parents.is_empty(), |d| {
                 d.child(meta(
                     tr!(LOG_PARENTS),
@@ -2770,6 +2789,7 @@ impl DesktopView {
             .when(!compact, |pane| {
                 pane.child(
                     div()
+                        .flex_shrink_0()
                         .pt(px(2.))
                         .flex()
                         .items_center()
@@ -2835,10 +2855,16 @@ impl DesktopView {
                             }),
                         ),
                 )
-            })
-            .when(!compact, |pane| {
-                pane.children(self.containing_refs_row(width - COMMIT_SUMMARY_INSET * 2., cx))
-            })
+            });
+        pane.bg(rgb(theme().sidebar_bg))
+            .px(COMMIT_SUMMARY_INSET)
+            .pt(px(if compact { 7. } else { 12. }))
+            .pb(px(if compact { 7. } else { 9. }))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(metadata)
+            .child(self.containing_refs_row(width - COMMIT_SUMMARY_INSET * 2., compact, cx))
     }
 
     fn activate_history_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2866,338 +2892,6 @@ impl DesktopView {
     pub(super) fn close_diff(&mut self, cx: &mut Context<Self>) {
         self.commit_diff_expanded = false;
         self.dispatch(Action::CloseDiff, cx);
-    }
-
-    fn containing_refs_row(&self, width: Pixels, cx: &mut Context<Self>) -> Option<Div> {
-        let refs = &self.history_details.frame.refs;
-        let extra = self
-            .history_details
-            .frame
-            .primary()
-            .and_then(|c| self.tag_locations.extra.as_ref()?.direct.get(&c.oid));
-        let extra_count = extra.map_or(0, |v| v.len());
-        let loading = self.history_details.frame.refs_loading;
-        if loading && refs.is_empty() && extra_count == 0 && !self.history_details.delay.elapsed {
-            return Some(div().h(rems(COMMIT_REF_ROW_REMS)));
-        }
-        if loading && refs.is_empty() && extra_count == 0 {
-            return Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(rems(0.71))
-                    .text_color(rgb(theme().subtle))
-                    .child(icon(Icon::Branch, theme().subtle))
-                    .child(tr!(LOG_CHECKING_CONTAINING_BRANCHES_ACTION)),
-            );
-        }
-        if refs.is_empty() && extra_count == 0 {
-            return Some(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_size(rems(0.71))
-                    .text_color(rgb(theme().subtle))
-                    .child(icon(Icon::Branch, theme().subtle))
-                    .child(tr!(LOG_NOT_ANY_BRANCH_OR_TAG)),
-            );
-        }
-
-        // history::containing_refs sorts by kind, with tags after all branches.
-        let branch_count = refs.partition_point(|r| r.kind != CommitRefKind::Tag);
-        let tag_count = refs.len() - branch_count + extra_count;
-        let summary_label =
-            containing_refs_summary(branch_count, tag_count, githalo::i18n::current_locale());
-
-        let expanded = self.commit_refs_expanded;
-        if expanded && tag_count > 0 && !self.history_details.holding {
-            self.observe_visible_tags(cx);
-        }
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .id("containing-refs-toggle")
-                        .role(Role::Button)
-                        .aria_label(summary_label.clone())
-                        .aria_expanded(expanded)
-                        .tab_index(0)
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .rounded(px(4.))
-                        .text_size(rems(0.73))
-                        .text_color(rgb(theme().muted))
-                        .map(Control::tool)
-                        .child(icon(
-                            if expanded {
-                                Icon::ChevronDown
-                            } else {
-                                Icon::ChevronRight
-                            },
-                            theme().subtle,
-                        ))
-                        .child(elide(summary_label))
-                        .when(tag_count > 0, |row| {
-                            row.child(div().flex_1())
-                                .children(self.tag_controls(true, cx))
-                        })
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            if view.history_details.holding {
-                                return;
-                            }
-                            view.commit_refs_expanded = !view.commit_refs_expanded;
-                            view.save_preferences();
-                            cx.notify();
-                        })),
-                )
-                .when(expanded, |section| {
-                    section.child(self.containing_ref_badges(width, extra.cloned(), cx))
-                }),
-        )
-    }
-
-    fn containing_ref_badges(
-        &self,
-        width: Pixels,
-        extra: Option<Arc<Vec<CommitRef>>>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let refs = &self.history_details.frame.refs;
-        let many = refs.len() + extra.as_ref().map_or(0, |r| r.len()) > MAX_WRAPPED_COMMIT_REFS;
-        if many && let Some(rows) = self.containing_ref_rows(width, extra.as_ref(), cx) {
-            let refs = refs.clone();
-            let row_count = rows.len();
-            let height = rems(COMMIT_REF_VIEWPORT_REMS.min(COMMIT_REF_ROW_REMS * row_count as f32));
-            return uniform_list(
-                "containing-refs-list",
-                row_count,
-                cx.processor(move |view, range: Range<usize>, _, cx| {
-                    range
-                        .map(|row| {
-                            div()
-                                .h(rems(COMMIT_REF_ROW_REMS))
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .gap(COMMIT_REF_GAP)
-                                .overflow_hidden()
-                                .children(rows[row].clone().filter_map(|index| {
-                                    let reference = if index < refs.len() {
-                                        refs.get(index)?
-                                    } else {
-                                        extra.as_ref()?.get(index - refs.len())?
-                                    };
-                                    Some(view.containing_ref_pill(
-                                        index,
-                                        reference,
-                                        index >= refs.len(),
-                                        cx,
-                                    ))
-                                }))
-                        })
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(&self.commit_refs_scroll)
-            .h(height)
-            .flex_shrink_0()
-            .into_any_element();
-        }
-
-        // Show a bounded preview as soon as the refs arrive, while their rows are computed.
-        div()
-            .flex()
-            .flex_wrap()
-            .gap(COMMIT_REF_GAP)
-            .when(many, |preview| {
-                preview
-                    .max_h(rems(COMMIT_REF_VIEWPORT_REMS))
-                    .overflow_hidden()
-            })
-            .children(
-                refs.iter()
-                    .chain(extra.iter().flat_map(|v| v.iter()))
-                    .take(MAX_WRAPPED_COMMIT_REFS)
-                    .enumerate()
-                    .map(|(index, reference)| {
-                        self.containing_ref_pill(index, reference, index >= refs.len(), cx)
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn containing_ref_rows(
-        &self,
-        width: Pixels,
-        extra: Option<&Arc<Vec<CommitRef>>>,
-        cx: &mut Context<Self>,
-    ) -> Option<Rc<Vec<Range<usize>>>> {
-        let width = width.floor().max(px(1.));
-        let rem_size = px(16. * f32::from(self.ui_scale) / 100.);
-        let font_size = rem_size * PILL_TEXT_REMS;
-        let refs = &self.history_details.frame.refs;
-        let mut layout = self.history_details.containing_refs.borrow_mut();
-        let same_extra = match (&layout.extra, extra) {
-            (None, None) => true,
-            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-            _ => false,
-        };
-        // Reserve icon width even before the remote snapshot arrives.
-        // A cached tag must not wrap to another row on revalidation.
-        if !same_extra || layout.font_size != font_size || !Arc::ptr_eq(&layout.refs, refs) {
-            *layout = ContainingRefLayout {
-                refs: refs.clone(),
-                extra: extra.cloned(),
-                font_size,
-                ..Default::default()
-            };
-        }
-        if layout.width == width || layout.pending.is_some() {
-            return layout.rows.clone();
-        }
-
-        let pending = Arc::new(());
-        let current = Arc::downgrade(&pending);
-        let cancel = current.clone();
-        layout.pending = Some(pending);
-        let refs = refs.clone();
-        let extra = extra.cloned();
-        let text_system = cx.text_system().clone();
-        let badge_widths = layout.badge_widths.clone();
-        let background = cx.background_executor().spawn(async move {
-            let badge_widths = match badge_widths {
-                Some(widths) => widths,
-                None => Arc::new(measure_containing_refs(
-                    &refs,
-                    extra.as_ref().map_or(&[][..], |v| v.as_slice()),
-                    text_system,
-                    font_size,
-                    &cancel,
-                )?),
-            };
-            (cancel.strong_count() > 0).then(|| {
-                let rows = wrap_containing_refs(&badge_widths, width);
-                (rows, badge_widths)
-            })
-        });
-        cx.spawn(async move |view, cx| {
-            let Some((rows, badge_widths)) = background.await else {
-                return;
-            };
-            let _ = view.update(cx, |view, cx| {
-                if current.strong_count() == 0 {
-                    return;
-                }
-                let mut layout = view.history_details.containing_refs.borrow_mut();
-                layout.set_rows(
-                    rows,
-                    rem_size * COMMIT_REF_ROW_REMS,
-                    &view.commit_refs_scroll,
-                );
-                layout.width = width;
-                layout.badge_widths = Some(badge_widths);
-                layout.pending = None;
-                cx.notify();
-            });
-        })
-        .detach();
-        layout.rows.clone()
-    }
-
-    fn containing_ref_pill(
-        &self,
-        index: usize,
-        reference: &CommitRef,
-        remote_only: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let prefix = match reference.kind {
-            CommitRefKind::Head | CommitRefKind::LocalBranch => "refs/heads/",
-            CommitRefKind::RemoteBranch => "refs/remotes/",
-            CommitRefKind::Tag => "refs/tags/",
-        };
-        let name = &reference.name;
-        let full_ref = format!("{prefix}{name}");
-        let active =
-            !remote_only && self.workspace.branch_filter.as_deref() == Some(full_ref.as_str());
-        let marker = if reference.kind == CommitRefKind::Tag {
-            self.tag_locations.marker(name)
-        } else {
-            None
-        };
-        let aria = marker
-            .as_ref()
-            .map_or_else(|| name.clone(), |m| m.accessible(name));
-        let hover_label = if remote_only {
-            aria.clone()
-        } else {
-            tr_format!(LogClickFilterLog, name)
-        };
-        let remote_name = remote_only.then(|| name.clone());
-        let has_marker = marker.is_some();
-        let pill = div()
-            .id(("containing-ref-pill", index))
-            .role(Role::Button)
-            .aria_label(aria.clone())
-            .tab_index(0)
-            .max_w_full()
-            .rounded(px(4.))
-            .when(active, |d| d.border_1().border_color(rgb(theme().brand)))
-            .hover(|s| s.opacity(0.86))
-            .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                view.set_hovered_hint(hovered.then(|| hover_label.clone()), cx);
-            }))
-            .focus_visible(|s| s.bg(rgb(theme().active)))
-            .child(
-                ref_pill_full(reference)
-                    .when(
-                        reference.kind == CommitRefKind::Tag && !has_marker,
-                        |badge| {
-                            badge
-                                .flex()
-                                .items_center()
-                                .child(div().w(px(20.)).flex_shrink_0())
-                        },
-                    )
-                    .when_some(marker, |badge, marker| {
-                        badge
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .child(marker.render(index, true))
-                    }),
-            )
-            .on_click(cx.listener(move |view, _, _, cx| {
-                if view.history_details.holding {
-                    return;
-                }
-                if let Some(name) = &remote_name {
-                    view.locate_remote_tag(name, cx);
-                    return;
-                }
-                let next = if view.workspace.branch_filter.as_deref() == Some(full_ref.as_str()) {
-                    None
-                } else {
-                    Some(full_ref.clone())
-                };
-                view.dispatch(Action::SetBranchFilter(next), cx);
-            }));
-        if has_marker {
-            super::tag_locations::keyboard_hint(
-                Control::custom(pill, true, rgb(theme().selected_pressed).into()),
-                index,
-                true,
-                aria,
-            )
-        } else {
-            pill.into_any_element()
-        }
     }
 
     fn commit_diff_column_labels(&self, path: Option<&Path>) -> (String, String) {
@@ -4428,7 +4122,7 @@ fn containing_refs_summary(branches: usize, tags: usize, locale: githalo::i18n::
 }
 
 fn full_ref_label(reference: &CommitRef) -> String {
-    let name = &reference.name;
+    let name = &ref_overflow::display_name(&reference.name);
     match reference.kind {
         CommitRefKind::Head => format!("● {}", middle_truncate_branch(name, 48)),
         CommitRefKind::LocalBranch => middle_truncate_branch(name, 48),
@@ -4601,38 +4295,6 @@ struct LogViewCache {
     first_parent: bool,
 }
 
-#[derive(Default)]
-struct ContainingRefLayout {
-    extra: Option<Arc<Vec<CommitRef>>>,
-    refs: Arc<Vec<CommitRef>>,
-    font_size: Pixels,
-    width: Pixels,
-    badge_widths: Option<Arc<Vec<Pixels>>>,
-    rows: Option<Rc<Vec<Range<usize>>>>,
-    pending: Option<Arc<()>>,
-}
-
-impl ContainingRefLayout {
-    fn set_rows(
-        &mut self,
-        rows: Vec<Range<usize>>,
-        row_height: Pixels,
-        scroll: &gpui::UniformListScrollHandle,
-    ) {
-        if let Some(previous) = &self.rows {
-            let scroll_y = -f32::from(scroll.0.borrow().base_handle.offset().y);
-            let row = (scroll_y / f32::from(row_height)).max(0.) as usize;
-            if let Some(anchor) = previous.get(row) {
-                let next = rows.partition_point(|range| range.end <= anchor.start);
-                if next != row {
-                    scroll.scroll_to_item_strict(next, ScrollStrategy::Top);
-                }
-            }
-        }
-        self.rows = Some(Rc::new(rows));
-    }
-}
-
 // Neutral, fixed geometry for a first visit. Never display another worktree's
 // history, even while loading a repository with the very same file names.
 fn pending_rows(count: usize) -> Div {
@@ -4696,6 +4358,7 @@ struct DetailFrame {
     bodies: Arc<BTreeMap<String, String>>,
     refs: Arc<Vec<CommitRef>>,
     refs_loading: bool,
+    refs_error: Option<Arc<str>>,
 }
 
 impl DetailFrame {
@@ -4716,6 +4379,7 @@ impl DetailFrame {
             bodies: w.selected_commit_bodies.clone(),
             refs: w.selected_commit_refs.clone(),
             refs_loading: w.commit_refs_loading,
+            refs_error: w.commit_refs_error.clone(),
         }
     }
 }
@@ -4801,6 +4465,7 @@ pub(super) struct HistoryDetails {
     change_location: Option<ChangeLocation>,
     log_scrolls: std::collections::VecDeque<(Weak<Vec<Commit>>, gpui::UniformListScrollHandle)>,
     containing_refs: RefCell<ContainingRefLayout>,
+    refs_scrollbar: ListScrollbar,
     multi_commit_scroll: gpui::UniformListScrollHandle,
 }
 
@@ -5253,7 +4918,7 @@ impl HistoryDetails {
         if commit {
             self.body_expanded = false;
             self.changes = ChangeTree::default();
-            *self.containing_refs.get_mut() = ContainingRefLayout::default();
+            self.containing_refs.get_mut().leave_selection(worktree);
         }
 
         if let Some(prepared) = self.prepared_tree.take() {
