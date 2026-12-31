@@ -1,6 +1,7 @@
 //! Patch-based Shelf storage under `<git-common-dir>/githalo-shelf`: shelve selected files
 //! without touching `refs/stash`, preview per-file diffs, unshelve, and delete entries.
 
+use crate::diff_encoding::DiffText;
 use crate::tr;
 use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
@@ -281,20 +282,19 @@ pub fn file_diff(
     target: &WorktreeTarget,
     entry: &ShelfEntry,
     file: &ShelfFile,
-) -> Result<String, String> {
+) -> Result<DiffText, String> {
     verify_single_component(&entry.id, "Shelf ID")?;
     verify_single_component(&file.patch_file, tr!(SHELF_PATCH_FILENAME))?;
     let checkout = Checkout::read(target)?;
     let patch_path = checkout.shelf_root().join(&entry.id).join(&file.patch_file);
-    let data = fs::read(&patch_path).map_err(|e| tr_format!(ShelfFailedReadShelfPatch, e))?;
-    let limit = 512 * 1024;
-    if data.len() > limit {
-        let mut text = String::from_utf8_lossy(&data[..limit]).into_owned();
-        text.extend(crate::diff_apply::truncation_notice(false));
-        Ok(text)
-    } else {
-        Ok(String::from_utf8_lossy(&data).into_owned())
-    }
+    const LIMIT: usize = 512 * 1024;
+    let mut data = Vec::new();
+    fs::File::open(patch_path)
+        .and_then(|file| file.take(LIMIT as u64 + 1).read_to_end(&mut data))
+        .map_err(|e| tr_format!(ShelfFailedReadShelfPatch, e))?;
+    let truncated = data.len() > LIMIT;
+    data.truncate(LIMIT);
+    Ok(DiffText::new(data.into(), truncated, false))
 }
 
 /// Apply a shelved patch bundle back into `target`. Removes the entry on success unless `keep_entry` is true.

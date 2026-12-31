@@ -571,3 +571,20 @@ fn large_or_special_files_are_rejected_before_reading() {
     fs::create_dir(&folder).unwrap();
     assert!(Review::open(t, vec![folder], &cancel).is_err())
 }
+
+#[test]
+fn gbk_import_previews_readable_text_and_applies_original_payload() {
+    let (dir, target) = fixture();
+    let text = "--- /dev/null\n+++ b/legacy.txt\n@@ -0,0 +1 @@\n+中文注释\n";
+    let (bytes, _, bad) = encoding_rs::GBK.encode(text);
+    assert!(!bad);
+    let r = review(&target, &dir.path().join("legacy.patch"), &bytes);
+    let patch = r.diff(0, 0).unwrap();
+    assert_eq!(crate::diff_text::DiffEncoding::Auto.decode(patch), text);
+    assert_eq!(patch, bytes.as_ref());
+    r.apply().unwrap();
+    assert_eq!(
+        fs::read(target.root.join("legacy.txt")).unwrap(),
+        encoding_rs::GBK.encode("中文注释\n").0.as_ref()
+    );
+}

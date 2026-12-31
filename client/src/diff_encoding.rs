@@ -2,6 +2,7 @@
 use crate::{diff_apply, project_files::TextEncoding};
 use encoding_rs::GB18030;
 use std::{
+    borrow::Cow,
     ops::Deref,
     path::{Path, PathBuf},
     sync::Arc,
@@ -12,6 +13,7 @@ use std::{
 pub struct EncodingInfo {
     pub old: TextEncoding,
     pub new: TextEncoding,
+    pub mixed: bool,
     pub invalid: bool,
     pub limited: bool,
 }
@@ -21,6 +23,7 @@ impl Default for EncodingInfo {
         Self {
             old: TextEncoding::Utf8,
             new: TextEncoding::Utf8,
+            mixed: false,
             invalid: false,
             limited: false,
         }
@@ -61,27 +64,10 @@ impl DiffText {
         } else {
             None
         };
-        // Preserve the entire ASCII/UTF-8 preview, including a partial line.
-        // Only an incomplete terminal code point is outside a truncated view.
-        let utf8 = match std::str::from_utf8(&raw) {
-            Ok(s) => Some(s),
-            Err(e) if truncated && e.error_len().is_none() => {
-                std::str::from_utf8(&raw[..e.valid_up_to()]).ok()
-            }
-            Err(_) => None,
-        };
-        let (text, info, original) = if let Some(s) = utf8.filter(|s| !s.as_bytes().contains(&0)) {
-            if truncated {
-                let mut out = s.to_owned();
-                out.extend(diff_apply::truncation_notice(full));
-                (out.into(), EncodingInfo::default(), Some(raw))
-            } else {
-                (Arc::from(s), EncodingInfo::default(), None)
-            }
-        } else {
-            let (text, info) =
-                decode(&raw, truncated, full, None, &|| true).expect("not cancelled");
-            (text.into(), info, Some(raw))
+        let (view, info) = crate::diff_text::DiffEncoding::Auto.preview(&raw, truncated, full);
+        let (text, original) = match view {
+            Cow::Borrowed(s) => (Arc::from(s), None),
+            Cow::Owned(s) => (Arc::from(s), Some(raw)),
         };
         Self {
             text,
@@ -148,10 +134,12 @@ impl DiffText {
     }
 }
 
-// Git metadata and other files must have no influence on the two content streams.
+// Observe changed lines separately from unchanged context. A GBK line
+// visible only in full context must not reinterpret a UTF-8 insertion.
 #[derive(Default)]
 struct Probe {
     legacy: bool,
+    utf8: bool,
     bom: bool,
 }
 
@@ -160,21 +148,48 @@ impl Probe {
         if first && bytes.starts_with(b"\xef\xbb\xbf") {
             self.bom = true;
         }
-        if !self.legacy
-            && let Err(error) = std::str::from_utf8(bytes)
-            && (!partial || error.error_len().is_some())
-        {
-            self.legacy = true;
+        if bytes.is_ascii() {
+            return;
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(_) => self.utf8 = true,
+            Err(e) if partial && e.error_len().is_none() => {
+                self.utf8 |= !bytes[..e.valid_up_to()].is_ascii();
+            }
+            Err(_) => self.legacy = true,
         }
     }
-    fn resolve(&self, encoding: Option<TextEncoding>) -> TextEncoding {
-        encoding.unwrap_or(if self.bom {
-            TextEncoding::Utf8Bom
+    fn detected(&self) -> Option<TextEncoding> {
+        if self.bom {
+            Some(TextEncoding::Utf8Bom)
         } else if self.legacy {
-            TextEncoding::Gb18030
+            Some(TextEncoding::Gb18030)
+        } else if self.utf8 {
+            Some(TextEncoding::Utf8)
         } else {
-            TextEncoding::Utf8
-        })
+            None
+        }
+    }
+    fn mixed(&self) -> bool {
+        self.legacy && self.utf8 && !self.bom
+    }
+    fn for_line(
+        &self,
+        bytes: &[u8],
+        fallback: TextEncoding,
+        auto: bool,
+        partial: bool,
+    ) -> TextEncoding {
+        if auto && self.mixed() {
+            if partial
+                && let Err(e) = std::str::from_utf8(bytes)
+                && e.error_len().is_none()
+            {
+                return TextEncoding::Utf8;
+            }
+            return crate::project_files::detect_8bit_encoding(bytes);
+        }
+        fallback
     }
 }
 
@@ -190,6 +205,7 @@ struct Output<'a> {
     limit: usize,
     started: Instant,
     current: &'a dyn Fn() -> bool,
+    scratch: [u8; 8192],
 }
 
 impl Output<'_> {
@@ -216,14 +232,14 @@ impl Output<'_> {
             encoding_rs::UTF_8
         };
         let mut decoder = codec.new_decoder_without_bom_handling();
-        let mut buf = [0; 8192];
+        let buf = &mut self.scratch;
         let mut pos = 0;
         let mut count = 0usize;
         loop {
             // At the preview boundary let the decoder retain just an unfinished
             // character. Complete invalid sequences must still be escaped.
             let (result, n, written) =
-                decoder.decode_to_utf8_without_replacement(&body[pos..], &mut buf, !partial);
+                decoder.decode_to_utf8_without_replacement(&body[pos..], buf, !partial);
             pos += n;
             if self.text.len() + written > self.limit {
                 info.limited = true;
@@ -269,19 +285,33 @@ impl Output<'_> {
     }
 }
 
-pub(crate) fn context_line(bytes: &[u8], encoding: TextEncoding) -> Option<String> {
+/// Expanded context is read from the blob. Borrow its ordinary UTF-8 lines
+/// directly, with the same fallback as in compact diff context.
+pub(crate) fn context_line(bytes: &[u8], manual: Option<TextEncoding>) -> Option<Cow<'_, str>> {
+    if !bytes.contains(&0)
+        && (bytes.is_ascii()
+            || matches!(
+                manual,
+                None | Some(TextEncoding::Utf8 | TextEncoding::Utf8Bom)
+            ))
+        && let Ok(text) = std::str::from_utf8(bytes)
+    {
+        return Some(Cow::Borrowed(text));
+    }
+    let encoding = manual.unwrap_or(TextEncoding::Gb18030);
     let mut out = Output {
         text: String::new(),
         limit: 256 * 1024,
         started: Instant::now(),
         current: &|| true,
+        scratch: [0; 8192],
     };
     let mut info = EncodingInfo::default();
     out.append(bytes, encoding, false, &mut info)?;
-    (!info.limited).then_some(out.text)
+    (!info.limited).then_some(Cow::Owned(out.text))
 }
 
-fn decode(
+pub(crate) fn decode(
     raw: &[u8],
     truncated: bool,
     full: bool,
@@ -297,17 +327,19 @@ fn decode(
         limit,
         started: start,
         current,
+        scratch: [0; 8192],
     };
     let mut input = raw;
     let mut lines = 0;
     let mut checked = 0;
     'files: while !input.is_empty() {
-        let (mut old, mut new) = (Probe::default(), Probe::default());
+        let (mut old, mut new, mut context) =
+            (Probe::default(), Probe::default(), Probe::default());
         let mut size = 0;
         let mut in_hunk = false;
         let (mut first_old, mut first_new) = (false, false);
         for line in input.split_inclusive(|b| *b == b'\n') {
-            if size != 0 && line.starts_with(b"diff --git ") {
+            if size != 0 && line.starts_with(b"diff ") {
                 break;
             }
             size += line.len();
@@ -328,29 +360,41 @@ fn decode(
                 break 'files;
             }
             let partial = truncated && !line.ends_with(b"\n");
-            if line.starts_with(b"@@ ") {
+            if line.starts_with(b"@@ ") || line.starts_with(b"@@@") {
                 in_hunk = true;
-                // The optional function context comes from the old file. It
-                // may be the only non-ASCII text visible in a compact patch.
-                old.observe(line, false, partial);
+                context.observe(line, false, partial);
                 let mut spans = line.split(|b| *b == b' ').skip(1);
                 first_old = matches!(spans.next(), Some(b"-1")) || line.starts_with(b"@@ -1,");
                 first_new = spans
                     .next()
                     .is_some_and(|s| s == b"+1" || s.starts_with(b"+1,"));
             } else if in_hunk && let Some((kind, body)) = content(line) {
+                match kind {
+                    b'-' => old.observe(body, first_old, partial),
+                    b'+' => new.observe(body, first_new, partial),
+                    _ => context.observe(body, first_old || first_new, partial),
+                }
                 if kind != b'+' {
-                    old.observe(body, first_old, partial);
                     first_old = false;
                 }
                 if kind != b'-' {
-                    new.observe(body, first_new, partial);
                     first_new = false;
                 }
             }
         }
-        info.old = old.resolve(encoding);
-        info.new = new.resolve(encoding);
+        let auto = encoding.is_none();
+        let fallback = encoding
+            .or_else(|| context.detected())
+            .or_else(|| old.detected())
+            .or_else(|| new.detected())
+            .unwrap_or(TextEncoding::Utf8);
+        info.old = encoding.or_else(|| old.detected()).unwrap_or(fallback);
+        info.new = encoding.or_else(|| new.detected()).unwrap_or(fallback);
+        info.mixed |= auto
+            && (context.mixed()
+                || old.mixed()
+                || new.mixed()
+                || (context.detected().is_some() && info.old != fallback && info.new != fallback));
         in_hunk = false;
         for line in input[..size].split_inclusive(|b| *b == b'\n') {
             checked += line.len();
@@ -365,15 +409,20 @@ fn decode(
                 }
             }
             let partial = truncated && !line.ends_with(b"\n");
-            if line.starts_with(b"@@ ") {
+            if line.starts_with(b"@@ ") || line.starts_with(b"@@@") {
                 in_hunk = true;
-                out.append(line, info.old, partial, &mut info)?;
+                out.append(
+                    line,
+                    context.for_line(line, fallback, auto, partial),
+                    partial,
+                    &mut info,
+                )?;
             } else if in_hunk && let Some((kind, body)) = content(line) {
                 out.text.push(kind as char);
-                let side = if kind == b'+' || (kind == b' ' && info.new == TextEncoding::Gb18030) {
-                    info.new
-                } else {
-                    info.old
+                let side = match kind {
+                    b'-' => old.for_line(body, info.old, auto, partial),
+                    b'+' => new.for_line(body, info.new, auto, partial),
+                    _ => context.for_line(body, fallback, auto, partial),
                 };
                 out.append(body, side, partial, &mut info)?;
             } else {

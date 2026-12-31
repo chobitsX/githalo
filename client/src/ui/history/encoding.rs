@@ -12,6 +12,7 @@ pub(in crate::ui) enum Target {
     History,
     Tab(u64),
     Stash,
+    Shelf,
 }
 
 #[derive(Default)]
@@ -83,6 +84,13 @@ impl Target {
                 };
                 Some((raw, patch))
             }
+            Self::Shelf => {
+                let (raw, patch) = v.shelf_ui.patch.as_ref()?;
+                if !Arc::ptr_eq(raw, v.workspace.shelves.diff.as_ref()?) {
+                    return None;
+                }
+                Some((raw, patch))
+            }
             Self::Stash => {
                 let (raw, patch) = v.stash_ui.patch.as_ref()?;
                 if !Arc::ptr_eq(raw, v.workspace.stashes.diff.as_ref()?) {
@@ -108,6 +116,11 @@ impl Target {
                     && let CustomMainTabKind::Diff { patch, .. } = &mut entry.kind
                 {
                     *patch = Some(next);
+                }
+            }
+            Self::Shelf => {
+                if let Some((_, p)) = v.shelf_ui.patch.as_mut() {
+                    *p = next;
                 }
             }
             Self::Stash => {
@@ -138,12 +151,15 @@ impl DesktopView {
             && choice.is_none()
             && !error
             && !busy
+            && !info.mixed
             && info.old == TextEncoding::Utf8
             && info.new == TextEncoding::Utf8
         {
             return None;
         }
-        let sides = if info.old == info.new {
+        let sides = if info.mixed {
+            tr!(DIFF_ENCODING_MIXED).to_owned()
+        } else if info.old == info.new {
             info.old.label().to_owned()
         } else {
             format!("{} → {}", info.old.label(), info.new.label())
@@ -288,7 +304,11 @@ impl DesktopView {
         };
         let same = choice.map_or_else(
             || old.is_none(),
-            |c| effective(c) == effective(previous.old) && effective(c) == effective(previous.new),
+            |c| {
+                !previous.mixed
+                    && effective(c) == effective(previous.old)
+                    && effective(c) == effective(previous.new)
+            },
         );
         if same {
             shown.encoding.choice.set(choice.map(|c| (c, previous)));
@@ -309,7 +329,7 @@ impl DesktopView {
                     .selected_change(&self.workspace)
                     .cloned(),
             ),
-            Target::Stash => (None, None),
+            Target::Stash | Target::Shelf => (None, None),
             Target::Tab(id) => {
                 let Some(entry) = self.custom_tabs.find(id) else {
                     return;

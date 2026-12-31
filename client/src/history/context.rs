@@ -14,7 +14,7 @@ const MAX_LINE: usize = 64 * 1024;
 #[derive(Debug)]
 pub struct ContextLines {
     bytes: Vec<u8>,
-    pub encoding: crate::project_files::TextEncoding,
+    pub encoding: Option<crate::project_files::TextEncoding>,
     offsets: Vec<u32>,
 }
 
@@ -46,15 +46,10 @@ impl ContextLines {
         if offsets.len() > MAX_LINES + 1 {
             return Err(tr!(LOG_CONTEXT_LIMIT).into());
         }
-        let encoding = if std::str::from_utf8(&bytes).is_ok() {
-            crate::project_files::TextEncoding::Utf8
-        } else {
-            crate::project_files::TextEncoding::Gb18030
-        };
         Ok(Self {
             bytes,
             offsets,
-            encoding,
+            encoding: None,
         })
     }
 
@@ -73,7 +68,7 @@ impl ContextLines {
             out.push(' ');
             let decoded = crate::diff_encoding::context_line(line, self.encoding)
                 .ok_or(tr!(LOG_CONTEXT_LIMIT))?;
-            if out.len() + decoded.len() > MAX_DISPLAY {
+            if out.len() + decoded.len() + usize::from(!line.ends_with(b"\n")) > MAX_DISPLAY {
                 return Err(tr!(LOG_CONTEXT_LIMIT).into());
             }
             out.push_str(&decoded);

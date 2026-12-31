@@ -827,7 +827,7 @@ impl CodeEditor {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.read_only {
+        if self.read_only || hunk.display_only {
             return false;
         }
         let updated = rollback_hunk_in_text(&self.text, hunk);

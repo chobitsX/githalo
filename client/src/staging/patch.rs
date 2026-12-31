@@ -132,6 +132,10 @@ impl Preview {
         )
     }
 
+    pub(super) fn complete_bytes(&self) -> Option<&[u8]> {
+        (!self.truncated()).then_some(&self.bytes)
+    }
+
     fn truncated(&self) -> bool {
         self.length > self.bytes.len() as u64
     }
@@ -355,4 +359,53 @@ fn hunk_lines(bytes: &[u8]) -> Option<HunkLines<'_>> {
 
 fn without_lf(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\n").unwrap_or(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncating_multibyte_hunk_lines_preserves_the_last_complete_character() {
+        for codec in [encoding_rs::UTF_8, encoding_rs::GBK, encoding_rs::GB18030] {
+            let prefix = "@@ -0,0 +1 @@\n+修改后的中文";
+            let suffix = if codec == encoding_rs::GB18030 {
+                "𠀀"
+            } else {
+                "注"
+            };
+            let (head, _, _) = codec.encode(prefix);
+            let (tail, _, _) = codec.encode(suffix);
+            let data = [head.as_ref(), tail.as_ref(), b"\n"].concat();
+            for i in 1..tail.len() {
+                let preview = capture(&mut data.as_slice(), head.len() + i).unwrap();
+                let (text, hunks) = preview.describe(true);
+                assert_eq!(text.lines().nth(1), Some("+修改后的中文"), "{codec:?} {i}");
+                assert!(preview.complete_bytes().is_none() && hunks.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_hunk_headers_and_bodies_decode_without_changing_patch_bytes() {
+        let patch = "diff --git a/a b/a\nindex 111..222 100644\n--- a/a\n+++ b/a\n@@ -1 +1 @@ 函数名\n-中文注释\n+修改后的中文注释\n";
+        let (gbk, _, errors) = encoding_rs::GBK.encode(patch);
+        assert!(!errors);
+        let preview = capture(&mut gbk.as_ref(), PREVIEW_LIMIT).unwrap();
+        let (text, hunks) = preview.describe(true);
+        assert_eq!(&*text, patch);
+        assert_eq!(hunks[0].header, "@@ -1 +1 @@ 函数名");
+        assert_eq!(hunks[0].text, &patch[patch.find("@@").unwrap()..]);
+        assert_eq!(preview.complete_bytes().unwrap(), gbk.as_ref());
+
+        let partial = capture(&mut gbk.as_ref(), gbk.len() - 2).unwrap();
+        assert!(partial.complete_bytes().is_none());
+        assert!(partial.describe(true).1.is_empty());
+        let d = partial.text();
+        let (manual, _) = d
+            .display(Some(crate::project_files::TextEncoding::Gbk), &|| true)
+            .unwrap();
+        assert!(!crate::diff_apply::is_diff_applicable(manual.as_bytes()));
+        assert_eq!(d.block_count(), 0);
+    }
 }

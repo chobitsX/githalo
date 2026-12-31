@@ -74,7 +74,7 @@ impl Selection {
         {
             return Preview::Large;
         }
-        let text = String::from_utf8_lossy(diff);
+        let text = githalo::diff_text::DiffEncoding::Auto.decode(diff);
         let status = if text
             .lines()
             .take(3)

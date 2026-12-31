@@ -198,3 +198,45 @@ fn shelving_an_unborn_mixed_file_preserves_the_worktree_and_index() {
         "working version\n"
     );
 }
+
+#[test]
+fn shelf_preview_decodes_legacy_text_but_unshelve_keeps_the_bytes() {
+    use githalo::project_files::TextEncoding;
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "legacy");
+    let original = "中文注释\r\n四字节𠀀";
+    let (bytes, _, bad) = encoding_rs::GB18030.encode(original);
+    assert!(!bad);
+    let path = PathBuf::from("a.txt");
+    fs::write(root.join(&path), &bytes).unwrap();
+    let entry = shelf::shelve_files(&target, "legacy", std::slice::from_ref(&path), false).unwrap();
+    let display = shelf::file_diff(&target, &entry, &entry.files[0]).unwrap();
+    assert!(display.contains("+中文注释\r\n+四字节𠀀"));
+    assert!(
+        display
+            .display(Some(TextEncoding::Utf8), &|| true)
+            .unwrap()
+            .1
+            .invalid
+    );
+    assert_eq!(display.block_count(), 0);
+    assert_eq!(fs::read(root.join(&path)).unwrap(), b"base-a\n");
+    let snapshot = shelf::list_shelves(&target).unwrap();
+    shelf::unshelve(&snapshot, &snapshot.entries()[0], false).unwrap();
+    assert_eq!(fs::read(root.join(path)).unwrap(), bytes.as_ref());
+}
+
+#[test]
+fn shelf_large_preview_is_bounded_and_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let (target, root) = init_repo(&dir, "big");
+    let mut data = encoding_rs::GBK.encode("中文注释").0.into_owned();
+    data.resize(700_000, b'x');
+    fs::write(root.join("a.txt"), &data).unwrap();
+    let entry = shelf::shelve_files(&target, "big", &[PathBuf::from("a.txt")], false).unwrap();
+    let display = shelf::file_diff(&target, &entry, &entry.files[0]).unwrap();
+    assert!(display.contains("+中文注释"));
+    assert!(display.len() < 512 * 1024 + 256);
+    assert!(display.contains("512 KiB"));
+    assert_eq!(display.block_count(), 0);
+}

@@ -2337,6 +2337,17 @@ pub struct FilePatch {
     pub can_copy: bool,
 }
 
+/// Return only a complete patch for disk export or Git operations.
+pub fn build_files_patch_bytes(
+    root: &Path,
+    oids: &[String],
+    files: &[ChangedFile],
+    binary: bool,
+    explicit_parent: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    build_files_patch_ordered(root, oids, files, binary, explicit_parent, false)
+}
+
 /// Build a unified patch for one or more selected `files` from `oids` (ordered newest -> oldest).
 /// When `binary` is true, passes `--binary` so patches can be faithfully applied with `git apply`.
 pub fn build_files_patch(
@@ -2346,16 +2357,13 @@ pub fn build_files_patch(
     binary: bool,
     explicit_parent: Option<&str>,
 ) -> Result<FilePatch, String> {
-    let bytes = build_files_patch_ordered(root, oids, files, binary, explicit_parent, false)?;
+    let bytes = build_files_patch_bytes(root, oids, files, binary, explicit_parent)?;
     let lines = bytes.split_inclusive(|b| *b == b'\n').count();
     let limit = bytes.len().min(PATCH_LIMIT as usize);
-    let text = DiffText::new(
-        std::sync::Arc::from(&bytes[..limit]),
-        limit < bytes.len(),
-        false,
-    );
+    let (text, _) =
+        crate::diff_text::DiffEncoding::Auto.preview(&bytes[..limit], limit < bytes.len(), false);
     let mut preview = String::new();
-    for line in text.lines().take(300) {
+    for line in text.split_terminator('\n').take(300) {
         let end = line.floor_char_boundary(line.len().min(4096));
         preview.push_str(&line[..end]);
         if end < line.len() {

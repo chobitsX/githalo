@@ -12,6 +12,7 @@ pub mod conflict_ops;
 pub mod cross_history;
 pub mod diff_apply;
 pub mod diff_encoding;
+pub mod diff_text;
 pub mod git;
 pub mod git_env;
 pub mod history;

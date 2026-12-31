@@ -464,7 +464,7 @@ impl DesktopView {
                 None => {
                     let mut source = ContextLines::read(&root, &oid, &file.path)?;
                     if let Some((c, _)) = choice {
-                        source.encoding = c;
+                        source.encoding = Some(c);
                     }
                     Arc::new(source)
                 }

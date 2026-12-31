@@ -49,12 +49,12 @@ pub enum ShelfAction {
 
 #[derive(Default)]
 pub struct ShelfState {
-    previews: Recent<(String, ShelfFile), Arc<str>, 12>,
+    previews: Recent<(String, ShelfFile), Arc<crate::diff_encoding::DiffText>, 12>,
     read: LatestRead,
     pub snapshot: Option<Arc<ShelfSnapshot>>,
     pub selected: Option<ShelfEntry>,
     pub selected_file: Option<ShelfFile>,
-    pub diff: Option<Arc<str>>,
+    pub diff: Option<Arc<crate::diff_encoding::DiffText>>,
     pub loading: bool,
     pub diff_loading: bool,
     pub error: Option<String>,
@@ -75,7 +75,7 @@ impl ShelfState {
 
 pub(super) enum ShelfEvent {
     List(u64, Result<ShelfSnapshot, String>),
-    Diff(u64, Result<String, String>),
+    Diff(u64, Result<crate::diff_encoding::DiffText, String>),
 }
 
 fn event(e: ShelfEvent) -> Event {
@@ -290,14 +290,14 @@ impl Workspace {
                 self.shelves.diff_loading = false;
                 match result {
                     Ok(diff) => {
-                        if self.shelves.diff.as_deref() != Some(diff.as_str()) {
+                        if self.shelves.diff.as_deref() != Some(&diff) {
                             self.shelves.diff = Some(diff.into());
                         }
                         if let (Some(entry), Some(file), Some(text)) = (
                             &self.shelves.selected,
                             &self.shelves.selected_file,
                             &self.shelves.diff,
-                        ) && text.len() <= 256 * 1024
+                        ) && text.retained_bytes() <= 256 * 1024
                         {
                             self.shelves
                                 .previews

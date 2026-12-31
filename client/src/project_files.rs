@@ -404,7 +404,7 @@ fn read_resolved(
         TextEncoding::Utf8 | TextEncoding::Utf8Bom => utf8_preview(&buf),
         _ => &buf[..buf.len().min(MAX_PREVIEW_BYTES)],
     };
-    let content = decode_text(preview, encoding);
+    let content = decode_text(preview, encoding).into_owned();
     Ok((
         ProjectFileContent::Text {
             content,
@@ -468,14 +468,19 @@ fn detect_text_encoding(
     if explicit.is_some() {
         return explicit;
     }
-    if std::str::from_utf8(utf8_preview(bytes)).is_ok() {
-        return Some(TextEncoding::Utf8);
+    Some(detect_8bit_encoding(utf8_preview(bytes)))
+}
+
+/// For text known to use an ASCII-compatible encoding (including Git hunk lines).
+pub(crate) fn detect_8bit_encoding(bytes: &[u8]) -> TextEncoding {
+    if std::str::from_utf8(bytes).is_ok() {
+        return TextEncoding::Utf8;
     }
     // GB18030 is a strict superset of GBK. It decodes ordinary GBK files
     // identically while also accepting the four-byte sequences used by newer
     // Windows tools, so it is the safest automatic choice for legacy Chinese
     // source files. The manual selector still exposes both names.
-    Some(TextEncoding::Gb18030)
+    TextEncoding::Gb18030
 }
 
 fn bomless_utf16(probe: &[u8]) -> Option<TextEncoding> {
@@ -518,7 +523,7 @@ fn bomless_utf16(probe: &[u8]) -> Option<TextEncoding> {
     })
 }
 
-fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
+pub(crate) fn decode_text(bytes: &[u8], encoding: TextEncoding) -> std::borrow::Cow<'_, str> {
     let (decoded, _) = match encoding {
         TextEncoding::Utf8 => UTF_8.decode_without_bom_handling(bytes),
         TextEncoding::Utf8Bom => UTF_8.decode_with_bom_removal(bytes),
@@ -527,7 +532,7 @@ fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
         TextEncoding::Utf16Le => UTF_16LE.decode_with_bom_removal(bytes),
         TextEncoding::Utf16Be => UTF_16BE.decode_with_bom_removal(bytes),
     };
-    decoded.into_owned()
+    decoded
 }
 
 /// Fingerprint the UTF-8 text, including line endings, before editor normalization.
@@ -795,6 +800,8 @@ pub struct GutterDiffHunk {
     /// 1-based start line in `HEAD`.
     pub old_start: usize,
     pub kind: GutterDiffKind,
+    /// A decoded Git preview must never become a UTF-8 editor replacement.
+    pub display_only: bool,
     pub old_lines: Vec<String>,
     pub new_lines: Vec<String>,
 }
@@ -863,6 +870,7 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
         if let Ok(ProjectFileContent::Text {
             content,
             truncated: false,
+            encoding,
             ..
         }) = read_file(root, relative)
         {
@@ -876,6 +884,7 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
                     new_start: 0,
                     new_count: count,
                     old_start: 0,
+                    display_only: !encoding.is_editable(),
                     kind: GutterDiffKind::Added,
                     old_lines: Vec::new(),
                     new_lines: lines,
@@ -904,10 +913,11 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
         .map_err(|e| e.to_string())?;
     let mut buf = Vec::new();
     let cap = (MAX_GUTTER_DIFF_BYTES as u64).saturating_add(1);
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(cap).read_to_end(&mut buf);
-    }
-    if buf.len() > MAX_GUTTER_DIFF_BYTES {
+    let complete = child
+        .stdout
+        .take()
+        .is_some_and(|stdout| stdout.take(cap).read_to_end(&mut buf).is_ok());
+    if !complete || buf.len() > MAX_GUTTER_DIFF_BYTES {
         let _ = child.kill();
         let _ = child.wait();
         return Ok(GutterDiffMap::default());
@@ -918,11 +928,17 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
     if !status.success() {
         return Ok(GutterDiffMap::default());
     }
-    let patch = String::from_utf8_lossy(&buf);
-    Ok(parse_unified_zero_hunks(&patch))
+    Ok(parse_unified_zero_hunks(&buf))
 }
 
-fn parse_unified_zero_hunks(patch: &str) -> GutterDiffMap {
+fn parse_unified_zero_hunks(raw: &[u8]) -> GutterDiffMap {
+    let (patch, info) = crate::diff_text::DiffEncoding::Auto.preview(raw, false, false);
+    if info.limited {
+        return GutterDiffMap::default();
+    }
+    // HEAD can use a legacy encoding even when the working file is valid UTF-8.
+    let display_only =
+        info.invalid || info.mixed || !info.old.is_editable() || !info.new.is_editable();
     let mut map = GutterDiffMap::default();
     let mut current: Option<GutterDiffHunk> = None;
 
@@ -963,6 +979,7 @@ fn parse_unified_zero_hunks(patch: &str) -> GutterDiffMap {
                     new_count,
                     old_start,
                     kind,
+                    display_only,
                     old_lines: Vec::new(),
                     new_lines: Vec::new(),
                 });
@@ -999,6 +1016,9 @@ fn parse_hunk_header(after_at: &str) -> Option<(usize, usize, usize, usize)> {
 /// Apply a single-hunk rollback directly to in-memory text, preserving line endings and all other
 /// edits so the rollback is undoable inside the editor.
 pub fn rollback_hunk_in_text(text: &str, hunk: &GutterDiffHunk) -> String {
+    if hunk.display_only {
+        return text.to_owned();
+    }
     let uses_crlf = text.contains("\r\n");
     let eol = if uses_crlf { "\r\n" } else { "\n" };
     let trailing_newline = text.ends_with('\n');
@@ -1009,8 +1029,11 @@ pub fn rollback_hunk_in_text(text: &str, hunk: &GutterDiffHunk) -> String {
     if trailing_newline && lines.last().is_some_and(String::is_empty) {
         lines.pop();
     }
-    let start = hunk.new_start.min(lines.len());
-    let end = (start + hunk.new_count).min(lines.len());
+    let start = hunk.new_start;
+    let end = start.saturating_add(hunk.new_count);
+    if lines.get(start..end) != Some(hunk.new_lines.as_slice()) {
+        return text.to_owned();
+    }
     lines.splice(start..end, hunk.old_lines.iter().cloned());
     let mut out = lines.join(eol);
     if trailing_newline && !lines.is_empty() {
@@ -1562,7 +1585,7 @@ mod tests {
 @@ -6,0 +7,1 @@
 +added line
 ";
-        let map = parse_unified_zero_hunks(patch);
+        let map = parse_unified_zero_hunks(patch.as_bytes());
         assert_eq!(map.hunks.len(), 2);
         assert_eq!(map.line_kinds.get(&1), Some(&GutterDiffKind::Modified));
         assert_eq!(map.line_kinds.get(&2), Some(&GutterDiffKind::Modified));
@@ -1574,6 +1597,8 @@ mod tests {
             reverted_mod,
             "one\nold two\nold three\nfour\nfive\nsix\nadded line\n"
         );
+        let stale = current.replace("new two", "recent edit");
+        assert_eq!(rollback_hunk_in_text(&stale, &map.hunks[0]), stale);
         let reverted_add = rollback_hunk_in_text(current, &map.hunks[1]);
         assert_eq!(reverted_add, "one\nnew two\nnew three\nfour\nfive\nsix\n");
     }

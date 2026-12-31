@@ -13,7 +13,8 @@ use githalo::{
     diff_apply::{
         DiffBlockKind, apply_diff_block_to_local_file, parse_diff_blocks, restore_local_file_bytes,
     },
-    history::{ChangedFile, diff_commit_file_with_local},
+    diff_text::DiffEncoding,
+    history::{self, ChangedFile, diff_commit_file_with_local},
     staging::{self, DiffSide},
     worktree::{WorktreeId, WorktreeTarget},
 };
@@ -45,6 +46,213 @@ fn setup_repo() -> (tempfile::TempDir, PathBuf, WorktreeTarget) {
         path_revision: 1,
     };
     (dir, root, target)
+}
+
+fn gbk(text: &str) -> Vec<u8> {
+    let (encoded, _, errors) = encoding_rs::GBK.encode(text);
+    assert!(!errors);
+    encoded.into_owned()
+}
+
+fn index_bytes(root: &Path) -> Vec<u8> {
+    let out = Command::new("git")
+        .current_dir(root)
+        .args(["show", ":demo.cpp"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    out.stdout
+}
+
+fn commit_demo(root: &Path, bytes: &[u8]) {
+    git(root, &["config", "core.autocrlf", "false"]);
+    fs::write(root.join("demo.cpp"), bytes).unwrap();
+    git(root, &["add", "demo.cpp"]);
+    git(root, &["commit", "-m", "baseline"]);
+}
+
+#[test]
+fn gbk_diff_displays_both_sides_and_round_trips_selected_hunks() {
+    let (_dir, root, target) = setup_repo();
+    let gap = "int x;\n".repeat(10);
+    let old = gbk(&format!("// 中文注释\n{gap}// 原文\n"));
+    let new = gbk(&format!("// 修改后的中文注释\n{gap}// 新内容\n"));
+    assert_eq!(&old[3..11], b"\xd6\xd0\xce\xc4\xd7\xa2\xca\xcd");
+    commit_demo(&root, &old);
+    fs::write(root.join("demo.cpp"), &new).unwrap();
+
+    let snap = staging::changes(&target).unwrap();
+    let diff = staging::diff(&snap, DiffSide::Unstaged, &snap.unstaged[0]).unwrap();
+    assert_eq!(diff.hunks.len(), 2);
+    for text in [&*diff.text, diff.hunks[0].text.as_str()] {
+        assert!(
+            text.contains("-// 中文注释\n+// 修改后的中文注释\n"),
+            "{text}"
+        );
+        assert!(!text.contains('\u{fffd}'));
+    }
+    staging::update_index(&target, &diff, &[diff.hunks[0].id]).unwrap();
+    assert_eq!(
+        index_bytes(&root),
+        gbk(&format!("// 修改后的中文注释\n{gap}// 原文\n"))
+    );
+
+    let snap = staging::changes(&target).unwrap();
+    let staged = staging::diff(&snap, DiffSide::Staged, &snap.staged[0]).unwrap();
+    assert!(staged.text.contains("+// 修改后的中文注释"));
+    staging::update_index(&target, &staged, &[staged.hunks[0].id]).unwrap();
+    assert_eq!(index_bytes(&root), old);
+    assert_eq!(fs::read(root.join("demo.cpp")).unwrap(), new);
+}
+
+#[test]
+fn gbk_block_preserves_mixed_line_endings_in_the_index() {
+    let (_dir, root, target) = setup_repo();
+    let old = gbk("first\n// 旧内容\r\nlast\n");
+    let new = gbk("first\n// 新内容\r\nlast\n");
+    commit_demo(&root, &old);
+    fs::write(root.join("demo.cpp"), &new).unwrap();
+    let snap = staging::changes(&target).unwrap();
+    let diff = staging::diff(&snap, DiffSide::Unstaged, &snap.unstaged[0]).unwrap();
+    staging::apply_diff_block_to_index(&target, &diff, 0, false).unwrap();
+    assert_eq!(index_bytes(&root), new);
+    let snap = staging::changes(&target).unwrap();
+    let diff = staging::diff(&snap, DiffSide::Staged, &snap.staged[0]).unwrap();
+    staging::apply_diff_block_to_index(&target, &diff, 0, false).unwrap();
+    assert_eq!(index_bytes(&root), old);
+}
+
+#[test]
+fn gbk_partial_block_stage_and_unstage_preserve_original_bytes() {
+    let (_dir, root, target) = setup_repo();
+    let old = gbk("int x;\r\n// 原文");
+    let new = gbk("// 中文注释\r\nint x;\r\n// 修改后的中文注释");
+    commit_demo(&root, &old);
+    fs::write(root.join("demo.cpp"), &new).unwrap();
+    let snap = staging::changes(&target).unwrap();
+    let diff = staging::diff(&snap, DiffSide::Unstaged, &snap.unstaged[0]).unwrap();
+    assert_eq!(diff.hunks.len(), 1);
+    staging::apply_diff_block_to_index(&target, &diff, 0, false).unwrap();
+    assert_eq!(index_bytes(&root), gbk("// 中文注释\r\nint x;\r\n// 原文"));
+
+    let snap = staging::changes(&target).unwrap();
+    let staged = staging::diff(&snap, DiffSide::Staged, &snap.staged[0]).unwrap();
+    staging::apply_diff_block_to_index(&target, &staged, 0, false).unwrap();
+    assert_eq!(index_bytes(&root), old);
+    assert_eq!(fs::read(root.join("demo.cpp")).unwrap(), new);
+}
+
+#[test]
+fn gbk_local_compare_history_and_saved_patch_keep_display_separate_from_writes() {
+    let (_dir, root, target) = setup_repo();
+    let old = gbk("// 中文注释\r\nconst char* s = \"原值\";");
+    let new = gbk("// 修改后的中文注释\r\nconst char* s = \"新值\";");
+    let path = root.join("demo.cpp");
+    commit_demo(&root, &old);
+    let base = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+    fs::write(&path, &new).unwrap();
+    let file = ChangedFile {
+        path: "demo.cpp".into(),
+        previous_path: None,
+        status: "M".into(),
+    };
+    let cmp = diff_commit_file_with_local(&root, std::slice::from_ref(&base), &file, false, None)
+        .unwrap();
+    assert!(cmp.diff.contains("-// 中文注释\r\n"));
+    assert!(cmp.diff.contains("+// 修改后的中文注释\r\n"));
+    assert!(cmp.diff.contains("\"新值\";"));
+    let outcome = apply_diff_block_to_local_file(&root, &file.path, &cmp.diff, 0, false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), old);
+    restore_local_file_bytes(&root, &file.path, &outcome).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), new);
+
+    git(&root, &["commit", "-am", "update"]);
+    let oid = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let oids = std::slice::from_ref(&oid);
+    let files = std::slice::from_ref(&file);
+    for display in [
+        history::file_diff(&root, &oid, &file).unwrap(),
+        history::compare_file_diff(&root, &base, &oid, &file).unwrap(),
+        history::build_files_patch(&root, oids, files, false, None)
+            .unwrap()
+            .preview,
+    ] {
+        assert!(display.contains("-// 中文注释\r\n"));
+        assert!(display.contains("+// 修改后的中文注释\r\n"));
+    }
+    let patch = history::build_files_patch_bytes(&root, oids, files, false, None).unwrap();
+    fs::write(root.join("saved.patch"), patch).unwrap();
+    git(&root, &["apply", "--reverse", "saved.patch"]);
+    assert_eq!(fs::read(&path).unwrap(), old);
+    git(&root, &["apply", "saved.patch"]);
+    assert_eq!(fs::read(&path).unwrap(), new);
+    // External git apply changed the worktree timestamps without updating the index.
+    git(&root, &["update-index", "--refresh"]);
+    let result =
+        githalo::history_ops::apply_commit_file_changes(&target, oids, files, true, None).unwrap();
+    assert!(!result.had_conflicts);
+    assert_eq!(fs::read(&path).unwrap(), old);
+}
+
+#[test]
+fn gbk_override_is_display_only_even_for_ambiguous_utf8_and_deleted_files() {
+    let (_dir, root, target) = setup_repo();
+    let old = gbk("// 隆\n");
+    let new = gbk("// 隆隆\n");
+    commit_demo(&root, &old);
+    let path = root.join("demo.cpp");
+    fs::write(&path, &new).unwrap();
+    let snap = staging::changes(&target).unwrap();
+    let diff = staging::diff(&snap, DiffSide::Unstaged, &snap.unstaged[0]).unwrap();
+    let original = diff.clone();
+    assert!(diff.text.contains("+// ¡¡"));
+    for encoding in [DiffEncoding::Gbk, DiffEncoding::Gb18030] {
+        assert!(diff.display_text(encoding).contains("+// 隆隆"));
+    }
+    assert_eq!(&*diff.display_text(DiffEncoding::Utf8), &*diff.text);
+    assert_eq!(diff, original);
+    assert_eq!(index_bytes(&root), old);
+    assert_eq!(fs::read(&path).unwrap(), new);
+    staging::apply_diff_block_to_index(&target, &diff, 0, false).unwrap();
+    assert_eq!(index_bytes(&root), new);
+
+    fs::remove_file(&path).unwrap();
+    let file = ChangedFile {
+        path: "demo.cpp".into(),
+        previous_path: None,
+        status: "D".into(),
+    };
+    let oid = git(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+    let cmp = diff_commit_file_with_local(&root, &[oid], &file, false, None).unwrap();
+    assert!(cmp.diff.contains("+++ /dev/null"));
+    apply_diff_block_to_local_file(&root, &file.path, &cmp.diff, 0, false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), old);
+}
+
+#[test]
+fn gbk_and_utf8_changes_survive_full_context_and_block_revert() {
+    let (_dir, root, target) = setup_repo();
+    let path = root.join("demo.cpp");
+    let prefix = gbk("int function() { // 函数名\n    a();\n    b();\n    c();\n    d();\n");
+    let old = [prefix.as_slice(), &gbk("    // 中文注释\n}\n")].concat();
+    let new = [prefix.as_slice(), "    // 修改后的中文注释\n}\n".as_bytes()].concat();
+    commit_demo(&root, &old);
+    fs::write(&path, &new).unwrap();
+    let snap = staging::changes(&target).unwrap();
+    let diff = staging::diff(&snap, DiffSide::Unstaged, &snap.unstaged[0]).unwrap();
+    // Git may trim non-UTF-8 function names before returning the patch.
+    assert!(diff.hunks[0].header.contains("int function()"));
+    assert!(
+        diff.hunks[0]
+            .text
+            .contains("-    // 中文注释\n+    // 修改后的中文注释")
+    );
+    let full =
+        staging::diff_with_context(&snap, DiffSide::Unstaged, &snap.unstaged[0], true).unwrap();
+    assert!(full.text.contains("// 函数名"));
+    assert!(full.text.contains("+    // 修改后的中文注释"));
+    staging::revert_diff_block_to_worktree(&diff, 0, false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), old);
 }
 
 #[test]
@@ -196,14 +404,7 @@ fn working_diff_supports_single_block_stage_unstage_and_revert() {
     let snap2 = staging::changes(&target).unwrap();
     let unstaged_diff2 = staging::diff(&snap2, DiffSide::Unstaged, &snap2.unstaged[0]).unwrap();
     assert_eq!(parse_diff_blocks(unstaged_diff2.text.as_bytes()).len(), 1);
-    let revert_out = apply_diff_block_to_local_file(
-        &root,
-        Path::new("notes.txt"),
-        &unstaged_diff2.text,
-        0,
-        false,
-    )
-    .unwrap();
+    let revert_out = staging::revert_diff_block_to_worktree(&unstaged_diff2, 0, false).unwrap();
     assert_eq!(
         fs::read_to_string(root.join("notes.txt")).unwrap(),
         index_after_stage
@@ -455,4 +656,21 @@ fn export_and_reverse_apply_preserve_commit_patch_bytes() {
             .unwrap();
     assert!(!outcome.had_conflicts);
     assert_eq!(fs::read(path).unwrap(), before);
+}
+
+#[test]
+fn gbk_gutter_preview_cannot_transcode_an_old_line_during_rollback() {
+    use githalo::project_files::{line_diff_markers, rollback_hunk_in_text};
+    let (_tmp, root, _target) = setup_repo();
+    commit_demo(&root, &gbk("// 旧版中文\n"));
+    let path = Path::new("demo.cpp");
+    let now = "// UTF-8 中文\n";
+    fs::write(root.join(path), now).unwrap();
+    let markers = line_diff_markers(&root, path).unwrap();
+    let hunk = markers.hunk_for_line(0).unwrap();
+    assert_eq!(hunk.old_lines, ["// 旧版中文"]);
+    assert_eq!(hunk.new_lines, ["// UTF-8 中文"]);
+    assert!(hunk.display_only);
+    assert_eq!(rollback_hunk_in_text(now, hunk), now);
+    assert_eq!(fs::read(root.join(path)).unwrap(), now.as_bytes());
 }

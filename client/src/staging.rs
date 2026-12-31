@@ -129,6 +129,20 @@ pub struct ChangeDiff {
     patch: patch::Preview,
 }
 
+impl ChangeDiff {
+    /// An override only affects display. All mutations use the confirmed patch.
+    pub fn display_text(&self, encoding: crate::diff_text::DiffEncoding) -> std::sync::Arc<str> {
+        self.text
+            .display(encoding.choice(), &|| true)
+            .expect("unconditional display")
+            .0
+    }
+
+    pub fn patch_bytes(&self) -> Option<&[u8]> {
+        self.patch.complete_bytes()
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ChangeHunk {
     pub id: usize,
@@ -380,18 +394,16 @@ pub fn apply_diff_block_to_index(
     if block_index >= blocks_count {
         return Err(STALE_DIFF.get().into());
     }
+    let raw = confirmed
+        .patch_bytes()
+        .ok_or_else(|| STALE_DIFF.get().to_owned())?;
     let updated_bytes = match confirmed.side {
-        DiffSide::Staged => crate::diff_apply::apply_diff_block_to_bytes(
-            &base_bytes,
-            confirmed.text.raw(),
-            block_index,
-            append,
-        )?,
-        DiffSide::Unstaged => crate::diff_apply::apply_diff_block_to_left_bytes(
-            &base_bytes,
-            confirmed.text.raw(),
-            block_index,
-        )?,
+        DiffSide::Staged => {
+            crate::diff_apply::apply_diff_block_to_bytes(&base_bytes, raw, block_index, append)?
+        }
+        DiffSide::Unstaged => {
+            crate::diff_apply::apply_diff_block_to_left_bytes(&base_bytes, raw, block_index)?
+        }
     };
 
     if updated_bytes == base_bytes {

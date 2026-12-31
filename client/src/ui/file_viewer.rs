@@ -2937,7 +2937,7 @@ impl DesktopView {
                     view.preview_hunk(p_diff.clone(), hunk.clone(), window, cx);
                 },
             ));
-            if !is_read_only {
+            if !is_read_only && !hunk_rb.display_only {
                 items.push(menu_item(
                     "gutter-rollback-hunk",
                     tr!(EDITOR_ROLLBACK_CHANGE),
@@ -3035,11 +3035,12 @@ impl DesktopView {
         };
         let old_source = dialog.hunk.clone();
         let has_old = !dialog.hunk.old_lines.is_empty();
-        let is_read_only = self
-            .file_viewer_ui
-            .editors
-            .get(&dialog.path)
-            .is_some_and(|e| e.read(cx).is_read_only());
+        let is_read_only = dialog.hunk.display_only
+            || self
+                .file_viewer_ui
+                .editors
+                .get(&dialog.path)
+                .is_some_and(|e| e.read(cx).is_read_only());
         let path_rb = dialog.path.clone();
         let hunk_rb = dialog.hunk.clone();
         let old_omitted = dialog
@@ -3058,6 +3059,14 @@ impl DesktopView {
             .flex_col()
             .gap(px(10.))
             .child(dialog_heading(tr!(COMMON_LINE_CHANGE_DIFF)))
+            .when(dialog.hunk.display_only, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(theme().muted))
+                        .child(tr!(EDITOR_HUNK_ENCODING_READ_ONLY)),
+                )
+            })
             .child(review_detail(
                 tr!(EDITOR_LOCATION),
                 format!("{} · {range_label} · {kind_label}", dialog.path.display()),
@@ -3851,6 +3860,7 @@ mod gutter_preview_tests {
     fn gutter_diff_preserves_offsets_and_only_limits_display() {
         let hunk = GutterDiffHunk {
             old_start: 20,
+            display_only: false,
             new_start: 29,
             new_count: 256,
             kind: GutterDiffKind::Modified,

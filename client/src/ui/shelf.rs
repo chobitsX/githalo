@@ -28,7 +28,7 @@ pub(super) struct ShelfUi {
     entries_scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
-    patch: Option<(Arc<str>, Rc<ParsedPatch>)>,
+    pub(super) patch: Option<(Arc<githalo::diff_encoding::DiffText>, Rc<ParsedPatch>)>,
     patch_loader: super::history::PatchLoader,
     diff_block_idx: usize,
 }
@@ -682,6 +682,11 @@ impl DesktopView {
                     .border_y_1()
                     .border_color(rgb(theme().border))
                     .child(elide(title).flex_1())
+                    .children(self.encoding_button(
+                        super::history::encoding::Target::Shelf,
+                        true,
+                        cx,
+                    ))
                     .child(self.diff_whitespace_controls("shelf-diff-ws", false, cx))
                     .child(self.diff_mode_toggle("shelf-diff-mode", cx))
                     .child(
@@ -851,6 +856,7 @@ impl DesktopView {
                             .font_weight(FontWeight::MEDIUM),
                     ),
             )
+            .children(self.encoding_button(super::history::encoding::Target::Shelf, true, cx))
             .child(self.diff_whitespace_controls("fs-shelf-diff-ws", false, cx))
             .child(self.diff_mode_toggle("fs-shelf-diff-mode", cx))
             .child(

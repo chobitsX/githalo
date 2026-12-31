@@ -14,6 +14,7 @@ impl ChangeDiff {
         self.side == DiffSide::Unstaged
             && self.text.info.old.is_editable()
             && self.text.info.new.is_editable()
+            && !self.text.info.mixed
             && !self.text.info.invalid
             && !self.text.info.limited
             && matches!(

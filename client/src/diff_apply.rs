@@ -53,8 +53,8 @@ pub struct ApplyBlockOutcome {
     path: std::path::PathBuf,
 }
 
-pub fn is_diff_applicable(raw_diff: &str) -> bool {
-    !parse_diff_blocks(raw_diff.as_bytes()).is_empty()
+pub fn is_diff_applicable(raw_diff: impl AsRef<[u8]>) -> bool {
+    !parse_diff_blocks(raw_diff.as_ref()).is_empty()
 }
 
 pub fn parse_diff_blocks(raw: &[u8]) -> Vec<DiffBlockPatch<'_>> {
