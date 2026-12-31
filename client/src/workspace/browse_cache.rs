@@ -254,30 +254,30 @@ const SMALL_PATCH: usize = 256 * 1024;
 const PATCH_BYTES: usize = PATCH_SLOTS * SMALL_PATCH;
 
 #[derive(Default)]
-pub(super) struct PatchCache(Recent<PatchKey, Arc<str>, PATCH_SLOTS>);
+pub(super) struct PatchCache(Recent<PatchKey, Arc<crate::diff_encoding::DiffText>, PATCH_SLOTS>);
 
 impl PatchCache {
-    pub fn get(&mut self, key: &PatchKey) -> Option<Arc<str>> {
+    pub fn get(&mut self, key: &PatchKey) -> Option<Arc<crate::diff_encoding::DiffText>> {
         self.0.get(key).cloned()
     }
-    pub fn put(&mut self, key: PatchKey, diff: &Arc<str>) {
+    pub fn put(&mut self, key: PatchKey, diff: &Arc<crate::diff_encoding::DiffText>) {
         let limit = if key.options.full_context {
             PATCH_BYTES / 3
         } else {
             SMALL_PATCH
         };
-        if diff.len() > limit || key.revisions.len() > 32 {
+        if diff.retained_bytes() > limit || key.revisions.len() > 32 {
             return;
         }
         self.0.put(key, diff.clone());
         // At most 24 lengths. Only on insertion, never on a cache hit or paint.
         let mut remaining = PATCH_BYTES;
         for (i, (_, text)) in self.0.0.iter().enumerate() {
-            if text.len() > remaining {
+            if text.retained_bytes() > remaining {
                 self.0.0.truncate(i);
                 break;
             }
-            remaining -= text.len();
+            remaining -= text.retained_bytes();
         }
     }
 }
@@ -483,7 +483,8 @@ mod tests {
             },
         };
         let mut cache = PatchCache::default();
-        let text: Arc<str> = "x".repeat(PATCH_BYTES / 3).into();
+        let text: Arc<crate::diff_encoding::DiffText> =
+            Arc::new("x".repeat(PATCH_BYTES / 3).into());
         for n in 0..3 {
             cache.put(key(n, true), &text);
         }
@@ -493,12 +494,15 @@ mod tests {
         assert!(cache.get(&key(0, true)).is_some());
         cache.put(key(3, false), &text);
         assert!(cache.get(&key(3, false)).is_none());
-        cache.put(key(4, true), &"x".repeat(PATCH_BYTES / 3 + 1).into());
+        cache.put(
+            key(4, true),
+            &Arc::new("x".repeat(PATCH_BYTES / 3 + 1).into()),
+        );
         assert!(cache.get(&key(4, true)).is_none());
         let mut other = key(3, true);
         other.target.path_revision += 1;
         assert!(cache.get(&other).is_none());
-        let small: Arc<str> = "abc".into();
+        let small: Arc<crate::diff_encoding::DiffText> = Arc::new("abc".into());
         cache.put(key(2, true), &small);
         assert!(Arc::ptr_eq(&cache.get(&key(2, true)).unwrap(), &small));
         for n in 5..60 {

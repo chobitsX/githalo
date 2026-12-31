@@ -70,6 +70,7 @@ pub(super) enum MenuKind {
     AuthorAvatar(githalo::avatars::Author),
     WorkingDiffActions,
     WorkingDiffView,
+    DiffEncoding(super::history::encoding::Target),
     CommitDiffOptions(super::history::CommitTools),
     StashActions,
     ShelfActions,
@@ -367,6 +368,7 @@ pub(super) fn menu_width_px(kind: &MenuKind) -> f32 {
         MenuKind::Group(_) | MenuKind::Repository { .. } => 258.,
         MenuKind::RepositoryPath(_) => 285.,
         MenuKind::HistoryScope => 222.,
+        MenuKind::DiffEncoding(_) => 288.,
         MenuKind::Branches => 360.,
         MenuKind::BranchTreeItem(target) => branch_tree_menu_width_px(target),
         MenuKind::BranchTreeSettings | MenuKind::TagRemotes => 272.,
@@ -1107,7 +1109,10 @@ impl DesktopView {
 
         // This toolbar dropdown belongs to its button, not the pointer. Its
         // in-window anchor is clamped by the overlay even at narrow widths.
-        if matches!(kind, MenuKind::HistoryScope | MenuKind::RepositoryPath(_)) {
+        if matches!(
+            kind,
+            MenuKind::HistoryScope | MenuKind::RepositoryPath(_) | MenuKind::DiffEncoding(_)
+        ) {
             if self.popup_menu_kind.is_some() {
                 self.close_popup_menu(cx);
             }
@@ -2106,6 +2111,7 @@ impl DesktopView {
             MenuKind::HistoryScope => self.history_scope_items(cx),
             MenuKind::CommitDiffOptions(tools) => self.commit_diff_options(*tools, cx),
             MenuKind::WorkingDiffView => self.working_view_options(cx),
+            MenuKind::DiffEncoding(target) => self.encoding_items(*target, cx),
             MenuKind::WorkingDiffActions => self.working_diff_menu_items(cx),
             MenuKind::StashActions => self.stash_operation_items(cx),
             MenuKind::ShelfActions => self.shelf_operation_items(cx),

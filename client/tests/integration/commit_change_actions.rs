@@ -227,9 +227,9 @@ fn revert_cherry_pick_get_from_revision_and_create_patch_work_on_selected_file()
         None,
     )
     .unwrap();
-    assert!(patch.contains("a.txt"));
-    assert!(!patch.contains("b.txt"));
-    assert!(patch.contains("+a2"));
+    assert!(patch.preview.contains("a.txt"));
+    assert!(!patch.preview.contains("b.txt"));
+    assert!(patch.preview.contains("+a2"));
 
     // Revert Selected Changes on a.txt only reverses a.txt in working tree without committing
     let rev = history_ops::apply_commit_file_changes(

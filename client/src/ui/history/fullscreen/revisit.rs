@@ -19,6 +19,7 @@ impl PatchRows {
             + allocation(&self.split_meta)
             + allocation(&self.unified_block_starts)
             + allocation(&self.unified_block_rows)
+            + allocation(&self.hunk_rows)
             + allocation(&self.unified_diff_blocks)
             + allocation(&self.visible_split_rows)
             + allocation(&self.diff_blocks)
@@ -45,8 +46,12 @@ impl PatchRows {
 }
 
 struct Visit {
+    choice: Option<(
+        githalo::project_files::TextEncoding,
+        githalo::diff_encoding::EncodingInfo,
+    )>,
     index: FileIndex,
-    raw: Weak<str>,
+    raw: Weak<githalo::diff_encoding::DiffText>,
     locale: githalo::i18n::Locale,
     ignore: bool,
     rows: Arc<PatchRows>,
@@ -76,13 +81,13 @@ impl Visit {
         } else {
             None
         };
-        // A weak reference to an unsized str can still keep its allocation
-        // reserved after eviction. Include that storage in the budget.
-        let bytes = raw.upgrade()?.len()
+        // Budget the source as well as the decoded rows.
+        let bytes = raw.upgrade()?.retained_bytes()
             + patch.rows.retained_bytes()?
             + syntax.as_ref().map_or(0, |layer| layer.bytes)
             + before.as_ref().map_or(0, |layer| layer.bytes);
         (bytes <= MAX_BYTES).then(|| Self {
+            choice: patch.encoding.choice.get(),
             index: shown.index,
             raw: raw.clone(),
             locale: shown.locale,
@@ -100,6 +105,7 @@ impl Visit {
             other => (other, None),
         };
         let patch = ParsedPatch::from_rows(self.rows, matching);
+        patch.encoding.choice.set(self.choice);
         if let Some(before) = self.before
             && before.light == light
         {
@@ -195,9 +201,9 @@ impl Drop for Cache {
 mod tests {
     use super::*;
 
-    fn sample(n: usize) -> (Arc<str>, Shown) {
-        let raw: Arc<str> =
-            "@@ -1,2 +1,2 @@\n-fn before() {}\n+fn after() {}\n // context\n".into();
+    fn sample(n: usize) -> (Arc<githalo::diff_encoding::DiffText>, Shown) {
+        let raw: Arc<githalo::diff_encoding::DiffText> =
+            Arc::new("@@ -1,2 +1,2 @@\n-fn before() {}\n+fn after() {}\n // context\n".into());
         let file = PathBuf::from("diff.rs");
         let (patch, _) = PatchData::parse(&raw, Some(&file), code_style::tab_size()).finish();
         let shown = Shown {
@@ -285,7 +291,7 @@ mod tests {
                 ..shown.index
             }
         ));
-        w.diff = Some(Arc::from(raw.as_ref()));
+        w.diff = Some(Arc::new(raw.as_ref().clone()));
         assert!(!visit.matches(&w, shown.index));
         w.diff = Some(raw.clone());
         w.diff_full_context = false;

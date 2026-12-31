@@ -1,3 +1,4 @@
+use crate::diff_encoding::DiffText;
 pub mod compare_tree;
 pub mod context;
 use crate::tr;
@@ -258,7 +259,7 @@ pub struct LocalCompareDiff {
     pub left_label: String,
     pub right_label: String,
     pub local_path: PathBuf,
-    pub diff: String,
+    pub diff: DiffText,
     pub left_exists: bool,
     pub right_exists: bool,
 }
@@ -1220,6 +1221,7 @@ pub fn file_diff_for_commits_with_context(
             ignore_whitespace: false,
         },
     )
+    .map(|s| s.to_string())
 }
 
 /// 按给定 [`DiffQueryOptions`] 读取一个或多个连续/非连续提交的文件差异。
@@ -1228,9 +1230,9 @@ pub fn file_diff_for_commits_with_options(
     oids: &[String],
     file: &ChangedFile,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<DiffText, String> {
     if oids.is_empty() {
-        return Ok(String::new());
+        return Ok(String::new().into());
     }
     if oids.len() == 1 {
         return file_diff_with_options(root, &oids[0], file, options);
@@ -1273,7 +1275,7 @@ pub fn file_diff_for_commits_with_options(
     )?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Ok(String::new());
+        return Ok(String::new().into());
     }
     // When only one commit touched this file, strip the leading `commit <short>` banner so it
     // renders identically to a single-commit diff.
@@ -1284,7 +1286,7 @@ pub fn file_diff_for_commits_with_options(
     if commit_headers == 1
         && let Some(idx) = raw.find("\ndiff --git ")
     {
-        return Ok(raw[idx + 1..].to_owned());
+        return Ok(raw.without_prefix(idx + 1));
     }
     Ok(raw)
 }
@@ -1344,6 +1346,7 @@ pub fn file_diff_with_context(
             ignore_whitespace: false,
         },
     )
+    .map(|s| s.to_string())
 }
 
 pub fn file_diff_with_options(
@@ -1351,7 +1354,7 @@ pub fn file_diff_with_options(
     oid: &str,
     file: &ChangedFile,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<DiffText, String> {
     file_diff_from_with_options(&mut comparison(root, oid)?, file, options)
 }
 
@@ -1385,7 +1388,7 @@ pub(crate) fn file_diff_from_with_options(
     cmd: &mut Command,
     file: &ChangedFile,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<DiffText, String> {
     file_diff_from_with_stdin(cmd, file, None, options)
 }
 
@@ -1394,7 +1397,7 @@ fn file_diff_from_with_stdin(
     file: &ChangedFile,
     stdin_input: Option<&[u8]>,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<DiffText, String> {
     cmd.env_remove("GIT_LITERAL_PATHSPECS").arg("--patch");
     if options.full_context {
         cmd.arg("--unified=999999");
@@ -1450,13 +1453,10 @@ fn file_diff_from_with_stdin(
     let (status, truncated, mut data) = result.map_err(|e| e.to_string())?;
     if truncated {
         data.truncate(limit as usize);
-        for part in crate::diff_apply::truncation_notice(options.full_context) {
-            data.extend_from_slice(part.as_bytes());
-        }
     } else if !status.success() {
         return Err(String::from_utf8_lossy(&error).trim().to_owned());
     }
-    Ok(String::from_utf8_lossy(&data).into_owned())
+    Ok(DiffText::new(data.into(), truncated, options.full_context))
 }
 
 fn verify_worktree_path(path: &Path) -> Result<(), String> {
@@ -1725,6 +1725,7 @@ pub fn compare_file_diff_with_context(
             ignore_whitespace: false,
         },
     )
+    .map(|s| s.to_string())
 }
 
 pub fn compare_file_diff_with_options(
@@ -1733,7 +1734,7 @@ pub fn compare_file_diff_with_options(
     to_oid: &str,
     file: &ChangedFile,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<DiffText, String> {
     if !is_oid(from_oid.as_bytes()) || !is_oid(to_oid.as_bytes()) {
         return Err(tr!(REVISION_INVALID_COMMIT_ID_COMPARISON).into());
     }
@@ -1776,6 +1777,7 @@ pub fn compare_working_tree_file_diff(
     file: &ChangedFile,
 ) -> Result<String, String> {
     compare_working_tree_file_diff_with_options(root, from_oid, file, DiffQueryOptions::default())
+        .map(|s| s.to_string())
 }
 
 pub fn compare_working_tree_file_diff_with_options(
@@ -1783,7 +1785,7 @@ pub fn compare_working_tree_file_diff_with_options(
     from_oid: &str,
     file: &ChangedFile,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<DiffText, String> {
     let mut cmd = diff_working_tree_cmd(root, from_oid)?;
     file_diff_from_with_options(&mut cmd, file, options)
 }
@@ -1858,6 +1860,7 @@ pub fn file_diff_to_parent_with_context(
             ignore_whitespace: false,
         },
     )
+    .map(|s| s.to_string())
 }
 
 pub fn file_diff_to_parent_with_options(
@@ -1866,7 +1869,7 @@ pub fn file_diff_to_parent_with_options(
     oid: &str,
     file: &ChangedFile,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<DiffText, String> {
     if !is_oid(parent_oid.as_bytes()) || !is_oid(oid.as_bytes()) {
         return Err(tr!(INVALID_COMMIT_ID).into());
     }
@@ -2037,13 +2040,14 @@ fn run_no_index_diff(
     display_left: &str,
     display_right: &str,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<DiffText, String> {
     let mut cmd = read_command(root);
     cmd.args([
         "-c",
         "diff.suppressBlankEmpty=false",
         "diff",
         "--no-index",
+        "--full-index",
         "--no-color",
         "--no-ext-diff",
         "--no-textconv",
@@ -2089,45 +2093,43 @@ fn run_no_index_diff(
     // `git diff --no-index` exits 0 when identical and 1 when differences exist.
     if truncated {
         data.truncate(limit as usize);
-        for part in crate::diff_apply::truncation_notice(options.full_context) {
-            data.extend_from_slice(part.as_bytes());
-        }
     } else if !matches!(status.code(), Some(0 | 1)) {
         return Err(String::from_utf8_lossy(&err).trim().to_owned());
     }
-    let raw = String::from_utf8_lossy(&data).into_owned();
-    if raw.trim().is_empty() {
-        return Ok(String::new());
-    }
-    // 仅在 diff 文件头阶段（进入 `@@ ` Hunk 正文之前）归一化临时路径，避免误篡改 Markdown/YAML 正文里的 `--- `/`+++ ` 行。
-    let mut normalized = String::with_capacity(raw.len());
+    // Replace temporary names only in the Git headers. Preserve payload bytes.
+    let mut normalized = Vec::with_capacity(data.len());
     let mut in_header = true;
-    for line in raw.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
-            in_header = true;
-            normalized.push_str(&format!("diff --git a/{display_left} b/{display_right}\n"));
-        } else if in_header && line.starts_with("@@ ") {
-            in_header = false;
-            normalized.push_str(line);
-        } else if in_header && line.starts_with("--- ") {
-            let target = if left == Path::new("/dev/null") {
+    for line in data.split_inclusive(|b| *b == b'\n') {
+        if in_header && line.starts_with(b"diff --git ") {
+            normalized.extend_from_slice(
+                format!("diff --git a/{display_left} b/{display_right}\n").as_bytes(),
+            );
+        } else if in_header && line.starts_with(b"--- ") {
+            let name = if left == Path::new("/dev/null") {
                 "/dev/null".to_owned()
             } else {
                 format!("a/{display_left}")
             };
-            normalized.push_str(&format!("--- {target}\n"));
-        } else if in_header && line.starts_with("+++ ") {
-            let target = if right == Path::new("/dev/null") {
+            normalized.extend_from_slice(format!("--- {name}\n").as_bytes());
+        } else if in_header && line.starts_with(b"+++ ") {
+            let name = if right == Path::new("/dev/null") {
                 "/dev/null".to_owned()
             } else {
                 format!("b/{display_right}")
             };
-            normalized.push_str(&format!("+++ {target}\n"));
+            normalized.extend_from_slice(format!("+++ {name}\n").as_bytes());
         } else {
-            normalized.push_str(line);
+            if line.starts_with(b"@@ ") {
+                in_header = false;
+            }
+            normalized.extend_from_slice(line);
         }
     }
-    Ok(normalized)
+    Ok(DiffText::new(
+        normalized.into(),
+        truncated,
+        options.full_context,
+    ))
 }
 
 /// Compare a changed file from selected commit(s) (either After or Before revision) against the
@@ -2245,13 +2247,13 @@ pub fn diff_commit_file_with_local_with_options(
             left_label,
             right_label,
             local_path,
-            diff: String::new(),
+            diff: DiffText::new(std::sync::Arc::from([]), false, false),
             left_exists: false,
             right_exists: false,
         });
     }
 
-    let diff = if left_exists && left_path == local_path {
+    let mut diff = if left_exists && left_path == local_path {
         // Fast path: direct `git diff <rev> -- <path>` with zero temp files.
         let oid = left_oid.as_deref().expect("left exists");
         let mut cmd = diff_working_tree_cmd(root, oid)?;
@@ -2260,7 +2262,8 @@ pub fn diff_commit_file_with_local_with_options(
             status: "M".to_owned(),
             previous_path: None,
         };
-        file_diff_from_with_options(&mut cmd, &probe, options)?
+        cmd.arg("--full-index");
+        file_diff_from_with_stdin(&mut cmd, &probe, None, options)?
     } else if !left_exists && right_exists {
         run_no_index_diff(
             root,
@@ -2296,6 +2299,9 @@ pub fn diff_commit_file_with_local_with_options(
         )?
     };
 
+    if !options.ignore_whitespace && (!left_exists || left_path == local_path) {
+        diff.enable_blocks(Some((root, &local_path)));
+    }
     Ok(LocalCompareDiff {
         left_oid,
         left_label,
@@ -2307,6 +2313,30 @@ pub fn diff_commit_file_with_local_with_options(
     })
 }
 
+fn read_complete_patch(
+    cmd: Command,
+    stdin: Option<&[u8]>,
+    limit: usize,
+) -> Result<Vec<u8>, String> {
+    let start = std::time::Instant::now();
+    crate::git::read_process::read_bounded(cmd, stdin, limit, &|| {
+        start.elapsed() < std::time::Duration::from_secs(30)
+    })
+    // The reader returns limit + 1 on overflow so preview consumers can
+    // indicate truncation. A patch for export or git apply must be complete.
+    .filter(|raw| raw.len() <= limit)
+    .ok_or_else(|| tr!(DIFF_PATCH_READ_FAILED).to_owned())
+}
+
+/// A downloadable patch and a bounded, read-only snippet. The snippet and
+/// clipboard can never provide bytes for exporting or applying the patch.
+pub struct FilePatch {
+    pub bytes: Vec<u8>,
+    pub lines: usize,
+    pub preview: String,
+    pub can_copy: bool,
+}
+
 /// Build a unified patch for one or more selected `files` from `oids` (ordered newest -> oldest).
 /// When `binary` is true, passes `--binary` so patches can be faithfully applied with `git apply`.
 pub fn build_files_patch(
@@ -2315,8 +2345,35 @@ pub fn build_files_patch(
     files: &[ChangedFile],
     binary: bool,
     explicit_parent: Option<&str>,
-) -> Result<String, String> {
-    build_files_patch_ordered(root, oids, files, binary, explicit_parent, false)
+) -> Result<FilePatch, String> {
+    let bytes = build_files_patch_ordered(root, oids, files, binary, explicit_parent, false)?;
+    let lines = bytes.split_inclusive(|b| *b == b'\n').count();
+    let limit = bytes.len().min(PATCH_LIMIT as usize);
+    let text = DiffText::new(
+        std::sync::Arc::from(&bytes[..limit]),
+        limit < bytes.len(),
+        false,
+    );
+    let mut preview = String::new();
+    for line in text.lines().take(300) {
+        let end = line.floor_char_boundary(line.len().min(4096));
+        preview.push_str(&line[..end]);
+        if end < line.len() {
+            preview.push('…');
+        }
+        preview.push('\n');
+    }
+    if lines > 300 {
+        preview.push_str(&tr_format!(ChangeOmittedLines, value = lines - 300));
+    }
+    let can_copy =
+        bytes.len() <= FULL_FILE_PATCH_LIMIT as usize && std::str::from_utf8(&bytes).is_ok();
+    Ok(FilePatch {
+        bytes,
+        lines,
+        preview,
+        can_copy,
+    })
 }
 
 /// 与 `build_files_patch` 相同，但当选中多个非连续提交时可通过 `reverse_non_contiguous`
@@ -2328,7 +2385,7 @@ pub(crate) fn build_files_patch_ordered(
     binary: bool,
     explicit_parent: Option<&str>,
     reverse_non_contiguous: bool,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     if oids.is_empty() || files.is_empty() {
         return Err(tr!(COMMON_NO_COMMIT_OR_FILE_SELECTED).into());
     }
@@ -2345,7 +2402,8 @@ pub(crate) fn build_files_patch_ordered(
         }
     }
 
-    let run_patch = |cmd: &mut Command| -> Result<String, String> {
+    const LIMIT: usize = 32 * 1024 * 1024;
+    let run_patch = |mut cmd: Command| -> Result<Vec<u8>, String> {
         cmd.env_remove("GIT_LITERAL_PATHSPECS").arg("--patch");
         if binary {
             cmd.arg("--binary");
@@ -2354,12 +2412,11 @@ pub(crate) fn build_files_patch_ordered(
         for spec in &specs {
             cmd.arg(spec);
         }
-        let data = run(cmd)?;
-        Ok(String::from_utf8_lossy(&data).into_owned())
+        read_complete_patch(cmd, None, LIMIT)
     };
 
     if oids.len() == 1 {
-        let mut cmd = if let Some(parent) = explicit_parent {
+        let cmd = if let Some(parent) = explicit_parent {
             if !is_oid(parent.as_bytes()) {
                 return Err(tr!(REVISION_INVALID_PARENT_COMMIT_ID_REVISION).into());
             }
@@ -2369,7 +2426,7 @@ pub(crate) fn build_files_patch_ordered(
         } else {
             comparison(root, &oids[0])?
         };
-        return run_patch(&mut cmd);
+        return run_patch(cmd);
     }
 
     let meta = read_commit_meta_batch(root, oids, false)?;
@@ -2378,7 +2435,7 @@ pub(crate) fn build_files_patch_ordered(
     if let Some(base) = contiguous_range_base(root, oids, oldest_parent)? {
         let mut cmd = diff_tree(root);
         cmd.args([&base, &oids[0]]);
-        return run_patch(&mut cmd);
+        return run_patch(cmd);
     }
 
     // Non-contiguous commits: emit patches oldest -> newest (or newest -> oldest for reverse apply).
@@ -2408,14 +2465,30 @@ pub(crate) fn build_files_patch_ordered(
     for spec in &specs {
         cmd.arg(spec);
     }
-    let data = run_with_stdin(&mut cmd, &stdin_data)?;
-    Ok(String::from_utf8_lossy(&data).into_owned())
+    read_complete_patch(cmd, Some(&stdin_data), LIMIT)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn patch_exports_and_apply_reject_the_overflow_sentinel() {
+        let root = tempfile::tempdir().unwrap();
+        let version = || {
+            let mut cmd = read_command(root.path());
+            cmd.arg("--version");
+            cmd
+        };
+        let output = read_complete_patch(version(), None, 1024).unwrap();
+        assert!(output.len() > 1);
+        assert_eq!(
+            read_complete_patch(version(), None, output.len()).unwrap(),
+            output
+        );
+        assert!(read_complete_patch(version(), None, output.len() - 1).is_err());
+    }
 
     fn run_git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")

@@ -134,7 +134,9 @@ fn switch_languages_for_commit_previews_groups_and_access_errors() {
             assert_eq!(label.is_ascii(), english, "{label}");
         }
         assert!(!diff_apply::is_diff_applicable(&preview));
-        assert!(diff_apply::apply_diff_block_to_bytes(b"new\n", &preview, 0, false).is_err());
+        assert!(
+            diff_apply::apply_diff_block_to_bytes(b"new\n", preview.as_bytes(), 0, false).is_err()
+        );
         let mut evaluations = 0;
         let message = tr_format!(
             OperationCreatedTag,

@@ -33,467 +33,465 @@ pub enum DiffBlockKind {
     Removed,
 }
 
-/// One contiguous changed block extracted verbatim (without tab expansion or line truncation)
-/// from a single-file unified diff.
+/// A change block borrows Git's payload (including each line's actual ending).
+/// These slices never point into a decoded, tab-expanded or clipped UI row.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DiffBlockPatch {
-    /// Zero-based sequential index matching `ParsedPatch::diff_blocks`.
+pub struct DiffBlockPatch<'a> {
     pub index: usize,
     pub kind: DiffBlockKind,
-    /// Zero-based line index in the old (left) file where `old_lines` begin.
     pub old_offset: usize,
-    /// Zero-based line index in the new (right) file where `new_lines` begin.
     pub new_offset: usize,
-    /// Raw lines from the old (left) side without leading `-` or trailing `\n`/`\r\n`.
-    pub old_lines: Vec<String>,
-    /// Raw lines from the new (right) side without leading `+` or trailing `\n`/`\r\n`.
-    pub new_lines: Vec<String>,
-    /// Whether the old (left) side ended with `\ No newline at end of file`.
-    pub old_no_newline: bool,
-    /// Whether the new (right) side ended with `\ No newline at end of file`.
-    pub new_no_newline: bool,
+    pub old_lines: Vec<&'a [u8]>,
+    pub new_lines: Vec<&'a [u8]>,
 }
 
-/// Result of applying a single diff block directly to a local working-tree file.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct ApplyBlockOutcome {
-    /// Exact original bytes of the local file prior to modification (`None` if newly created).
     pub previous_bytes: Option<Vec<u8>>,
-    /// Byte length of the written file.
     pub new_bytes_len: usize,
+    written: crate::project_files::FileVersion,
+    path: std::path::PathBuf,
 }
 
-/// Quick check whether a raw unified diff text supports byte-safe single-block application.
 pub fn is_diff_applicable(raw_diff: &str) -> bool {
-    if raw_diff.trim().is_empty() {
-        return false;
-    }
-    let mut file_headers = 0usize;
-    let mut has_hunk = false;
-    for line in raw_diff.lines() {
-        if line.starts_with("diff --git ") {
-            file_headers += 1;
-            if file_headers > 1 {
-                return false;
-            }
-        } else if line.starts_with(TRUNCATED_LINE)
-            || line.starts_with("Binary files ")
-            || line.starts_with("GIT binary patch")
-            || line.starts_with("Subproject commit ")
-        {
-            return false;
-        } else if line.starts_with("@@ ") {
-            has_hunk = true;
-        }
-    }
-    has_hunk && !parse_diff_blocks(raw_diff).is_empty()
+    !parse_diff_blocks(raw_diff.as_bytes()).is_empty()
 }
 
-/// Parse a unified diff into contiguous diff blocks whose order and `DiffBlockKind` match
-/// `ParsedPatch::diff_blocks` 1-to-1.
-pub fn parse_diff_blocks(raw_diff: &str) -> Vec<DiffBlockPatch> {
-    let mut blocks = Vec::new();
-    let mut hunk: Option<(usize, usize, usize, usize)> = None;
-    let mut old_cursor = 0usize;
-    let mut new_cursor = 0usize;
+pub fn parse_diff_blocks(raw: &[u8]) -> Vec<DiffBlockPatch<'_>> {
+    parse_blocks(raw).unwrap_or_default()
+}
 
-    let mut pending_old: Vec<String> = Vec::new();
-    let mut pending_new: Vec<String> = Vec::new();
-    let mut block_old_offset = 0usize;
-    let mut block_new_offset = 0usize;
-    let mut old_no_newline = false;
-    let mut new_no_newline = false;
-    let mut last_change_side: Option<u8> = None;
-
-    let flush = |blocks: &mut Vec<DiffBlockPatch>,
-                 pending_old: &mut Vec<String>,
-                 pending_new: &mut Vec<String>,
-                 block_old_offset: usize,
-                 block_new_offset: usize,
-                 old_no_newline: &mut bool,
-                 new_no_newline: &mut bool| {
-        if pending_old.is_empty() && pending_new.is_empty() {
-            *old_no_newline = false;
-            *new_no_newline = false;
-            return;
+fn parse_blocks(raw: &[u8]) -> Option<Vec<DiffBlockPatch<'_>>> {
+    if raw.contains(&0) {
+        return None;
+    }
+    let mut blocks: Vec<DiffBlockPatch<'_>> = Vec::new();
+    let mut files = 0;
+    let mut active = false;
+    let (mut old, mut new) = (0usize, 0usize);
+    let (mut left, mut right) = (0usize, 0usize);
+    let mut previous = None;
+    for (n, line) in raw.split_inclusive(|b| *b == b'\n').enumerate() {
+        if n >= 120_000 {
+            return None;
         }
-        let kind = match (!pending_old.is_empty(), !pending_new.is_empty()) {
-            (true, true) => DiffBlockKind::Modified,
-            (false, true) => DiffBlockKind::Added,
+        if line.starts_with(b"@@ ") {
+            if left != 0 || right != 0 {
+                return None;
+            }
+            // Only the ASCII ranges belong to the header grammar. The suffix may be GBK.
+            let end = line.windows(3).position(|w| w == b" @@")?;
+            let (a, b, l, r) = parse_hunk_header(std::str::from_utf8(&line[..end]).ok()?)?;
+            old = a.checked_sub(usize::from(l != 0))?;
+            new = b.checked_sub(usize::from(r != 0))?;
+            (left, right) = (l, r);
+            active = true;
+            previous = None;
+            continue;
+        }
+        if !active {
+            if line.starts_with(b"diff --git ") {
+                files += 1;
+            }
+            if files > 1
+                || [
+                    b"Binary files ".as_slice(),
+                    b"GIT binary patch",
+                    b"Subproject commit ",
+                    b"diff --cc ",
+                    b"diff --combined ",
+                    b"new file mode 120000",
+                    b"deleted file mode 120000",
+                ]
+                .iter()
+                .any(|p| line.starts_with(p))
+                || line.starts_with(b"index ")
+                    && (line.ends_with(b" 160000\n") || line.ends_with(b" 120000\n"))
+            {
+                return None;
+            }
+            continue;
+        }
+        let (&kind, body) = line.split_first()?;
+        if kind == b'\\' {
+            let marker = previous.take()?;
+            if marker != b' ' {
+                let block = blocks.last_mut()?;
+                let tail = if marker == b'-' {
+                    block.old_lines.last_mut()?
+                } else {
+                    block.new_lines.last_mut()?
+                };
+                *tail = tail.strip_suffix(b"\n")?;
+            }
+            // A missing newline does not split a modified block.
+            previous = Some(marker);
+            continue;
+        }
+        if kind == b' ' || line == b"\n" {
+            left = left.checked_sub(1)?;
+            right = right.checked_sub(1)?;
+            old = old.checked_add(1)?;
+            new = new.checked_add(1)?;
+            previous = Some(b' ');
+            continue;
+        }
+        if !matches!(kind, b'-' | b'+') {
+            return None;
+        }
+        if !matches!(previous, Some(b'-' | b'+')) {
+            blocks.push(DiffBlockPatch {
+                index: blocks.len(),
+                kind: DiffBlockKind::Removed,
+                old_offset: old,
+                new_offset: new,
+                old_lines: Vec::new(),
+                new_lines: Vec::new(),
+            });
+        }
+        let block = blocks.last_mut()?;
+        if kind == b'-' {
+            left = left.checked_sub(1)?;
+            old = old.checked_add(1)?;
+            block.old_lines.push(body);
+        } else {
+            right = right.checked_sub(1)?;
+            new = new.checked_add(1)?;
+            block.new_lines.push(body);
+        }
+        block.kind = match (block.old_lines.is_empty(), block.new_lines.is_empty()) {
+            (false, false) => DiffBlockKind::Modified,
+            (true, _) => DiffBlockKind::Added,
             _ => DiffBlockKind::Removed,
         };
-        let index = blocks.len();
-        blocks.push(DiffBlockPatch {
-            index,
-            kind,
-            old_offset: block_old_offset,
-            new_offset: block_new_offset,
-            old_lines: std::mem::take(pending_old),
-            new_lines: std::mem::take(pending_new),
-            old_no_newline: *old_no_newline,
-            new_no_newline: *new_no_newline,
-        });
-        *old_no_newline = false;
-        *new_no_newline = false;
-    };
-
-    for raw_line in raw_diff.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.starts_with("@@ ") {
-            flush(
-                &mut blocks,
-                &mut pending_old,
-                &mut pending_new,
-                block_old_offset,
-                block_new_offset,
-                &mut old_no_newline,
-                &mut new_no_newline,
-            );
-            last_change_side = None;
-            hunk = parse_hunk_header(line);
-            if let Some((old_start, new_start, old_len, new_len)) = hunk {
-                old_cursor = if old_len == 0 {
-                    old_start
-                } else {
-                    old_start.saturating_sub(1)
-                };
-                new_cursor = if new_len == 0 {
-                    new_start
-                } else {
-                    new_start.saturating_sub(1)
-                };
-            }
-            continue;
-        }
-
-        if line.starts_with('\\') {
-            // `\ No newline at end of file` attaches to whichever side immediately preceded it
-            // without splitting a `-`/`+` modified block into two separate blocks.
-            match last_change_side {
-                Some(b'-') => {
-                    if !pending_old.is_empty() {
-                        old_no_newline = true;
-                    } else if let Some(last) = blocks.last_mut() {
-                        last.old_no_newline = true;
-                    }
-                }
-                Some(b'+') => {
-                    if !pending_new.is_empty() {
-                        new_no_newline = true;
-                    } else if let Some(last) = blocks.last_mut() {
-                        last.new_no_newline = true;
-                    }
-                }
-                _ => {}
-            }
-            continue;
-        }
-
-        if let Some((_, _, old_left, new_left)) = hunk.as_mut() {
-            let prefix = line.as_bytes().first().copied();
-            // Treat bare empty lines inside a hunk as context lines when `diff.suppressBlankEmpty`
-            // is enabled in the user's Git config.
-            let is_blank_context = line.is_empty() && *old_left > 0 && *new_left > 0;
-            let is_old = (*old_left > 0 && matches!(prefix, Some(b'-' | b' '))) || is_blank_context;
-            let is_new = (*new_left > 0 && matches!(prefix, Some(b'+' | b' '))) || is_blank_context;
-            match (is_old, is_new) {
-                (true, false) => {
-                    if pending_old.is_empty() && pending_new.is_empty() {
-                        block_old_offset = old_cursor;
-                        block_new_offset = new_cursor;
-                    }
-                    pending_old.push(line[1..].to_owned());
-                    old_cursor += 1;
-                    *old_left -= 1;
-                    last_change_side = Some(b'-');
-                }
-                (false, true) => {
-                    if pending_old.is_empty() && pending_new.is_empty() {
-                        block_old_offset = old_cursor;
-                        block_new_offset = new_cursor;
-                    }
-                    pending_new.push(line[1..].to_owned());
-                    new_cursor += 1;
-                    *new_left -= 1;
-                    last_change_side = Some(b'+');
-                }
-                (true, true) => {
-                    flush(
-                        &mut blocks,
-                        &mut pending_old,
-                        &mut pending_new,
-                        block_old_offset,
-                        block_new_offset,
-                        &mut old_no_newline,
-                        &mut new_no_newline,
-                    );
-                    old_cursor += 1;
-                    new_cursor += 1;
-                    *old_left -= 1;
-                    *new_left -= 1;
-                    last_change_side = Some(b' ');
-                }
-                (false, false) => {
-                    flush(
-                        &mut blocks,
-                        &mut pending_old,
-                        &mut pending_new,
-                        block_old_offset,
-                        block_new_offset,
-                        &mut old_no_newline,
-                        &mut new_no_newline,
-                    );
-                    last_change_side = None;
-                }
-            }
-            if *old_left == 0 && *new_left == 0 {
-                hunk = None;
-            }
-        } else {
-            flush(
-                &mut blocks,
-                &mut pending_old,
-                &mut pending_new,
-                block_old_offset,
-                block_new_offset,
-                &mut old_no_newline,
-                &mut new_no_newline,
-            );
-            last_change_side = None;
-        }
+        previous = Some(kind);
     }
-
-    flush(
-        &mut blocks,
-        &mut pending_old,
-        &mut pending_new,
-        block_old_offset,
-        block_new_offset,
-        &mut old_no_newline,
-        &mut new_no_newline,
-    );
-    blocks
+    (left == 0 && right == 0).then_some(blocks)
 }
 
-/// Apply the **left (old)** side of `block_index` onto the **right (new)** file bytes.
-///
-/// - When `append == false` (default): replaces `new_lines` with `old_lines`
-///   (deletes an `Added` block, inserts a `Removed` block, replaces a `Modified` block).
-/// - When `append == true` and `block.kind == DiffBlockKind::Modified`:
-///   keeps `new_lines` intact and appends `old_lines` immediately after them.
 pub fn apply_diff_block_to_bytes(
-    right_bytes: &[u8],
-    raw_diff: &str,
-    block_index: usize,
+    right: &[u8],
+    raw: &[u8],
+    index: usize,
     append: bool,
 ) -> Result<Vec<u8>, String> {
-    if !is_diff_applicable(raw_diff) {
-        return Err(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT).into());
-    }
-    if is_binary_bytes(right_bytes) {
-        return Err(tr!(DIFF_APPLY_CANNOT_APPLY_HUNK_BINARY_FILE).into());
-    }
-    let blocks = parse_diff_blocks(raw_diff);
-    let block = blocks
-        .get(block_index)
-        .ok_or_else(|| tr!(DIFF_APPLY_SELECTED_HUNK_OUT_DATE_REFRESH_TRY_AGAIN).to_owned())?;
-
-    let lines: Vec<&[u8]> = right_bytes.split_inclusive(|&b| b == b'\n').collect();
-    let start = block.new_offset;
-    let end = start
-        .checked_add(block.new_lines.len())
-        .ok_or_else(|| tr!(DIFF_APPLY_HUNK_LINE_NUMBER_OVERFLOW).to_owned())?;
-    if end > lines.len() {
-        return Err(tr!(DIFF_APPLY_TARGET_FILE_CHANGED_LINE_NUMBERS_NO_LONGER).into());
-    }
-    for (idx, expected) in block.new_lines.iter().enumerate() {
-        let actual = strip_line_ending(lines[start + idx]);
-        if actual != strip_cr(expected.as_bytes()) {
-            return Err(tr!(DIFF_APPLY_TARGET_FILE_CHANGED_REFRESH_DIFF_BEFORE_APPLYING).into());
-        }
-    }
-
-    let eol = detect_eol_with_diff_fallback(right_bytes, raw_diff);
-    let do_append = append && block.kind == DiffBlockKind::Modified;
-    let at_eof = end == lines.len();
-
-    let mut out = Vec::with_capacity(right_bytes.len().saturating_add(256));
-    let prefix_end = if do_append { end } else { start };
-    for line in &lines[..prefix_end] {
-        out.extend_from_slice(line);
-    }
-
-    if !block.old_lines.is_empty() {
-        if !out.is_empty() && !out.ends_with(b"\n") {
-            out.extend_from_slice(eol);
-        }
-        let last_idx = block.old_lines.len() - 1;
-        for (idx, text) in block.old_lines.iter().enumerate() {
-            out.extend_from_slice(strip_cr(text.as_bytes()));
-            let omit_eol = idx == last_idx && at_eof && block.old_no_newline;
-            if !omit_eol {
-                out.extend_from_slice(eol);
-            }
-        }
-    }
-
-    for line in &lines[end..] {
-        out.extend_from_slice(line);
-    }
-    Ok(out)
+    apply(right, raw, index, false, append)
 }
 
-/// Apply the **right (new)** side of `block_index` onto the **left (old)** file bytes.
-///
-/// Used for staging a single diff block from the Working Tree into the Git Index.
 pub fn apply_diff_block_to_left_bytes(
-    left_bytes: &[u8],
-    raw_diff: &str,
-    block_index: usize,
+    left: &[u8],
+    raw: &[u8],
+    index: usize,
 ) -> Result<Vec<u8>, String> {
-    if !is_diff_applicable(raw_diff) {
+    apply(left, raw, index, true, false)
+}
+
+fn apply(
+    base: &[u8],
+    raw: &[u8],
+    index: usize,
+    stage: bool,
+    append: bool,
+) -> Result<Vec<u8>, String> {
+    let stale = || {
+        if stage {
+            tr!(DIFF_APPLY_STAGED_CONTENT_CHANGED_REFRESH_DIFF_TRY_AGAIN).to_owned()
+        } else {
+            tr!(DIFF_APPLY_TARGET_FILE_CHANGED_REFRESH_DIFF_BEFORE_APPLYING).to_owned()
+        }
+    };
+    if base.contains(&0) {
         return Err(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT).into());
     }
-    if is_binary_bytes(left_bytes) {
-        return Err(tr!(DIFF_APPLY_CANNOT_STAGE_HUNK_BINARY_FILE).into());
-    }
-    let blocks = parse_diff_blocks(raw_diff);
+    let blocks = parse_diff_blocks(raw);
     let block = blocks
-        .get(block_index)
+        .get(index)
         .ok_or_else(|| tr!(DIFF_APPLY_SELECTED_HUNK_OUT_DATE_REFRESH_TRY_AGAIN).to_owned())?;
-
-    let lines: Vec<&[u8]> = left_bytes.split_inclusive(|&b| b == b'\n').collect();
-    let start = block.old_offset;
-    let end = start
-        .checked_add(block.old_lines.len())
-        .ok_or_else(|| tr!(DIFF_APPLY_HUNK_LINE_NUMBER_OVERFLOW).to_owned())?;
-    if end > lines.len() {
-        return Err(tr!(DIFF_APPLY_STAGED_FILE_CHANGED_LINE_NUMBERS_NO_LONGER).into());
+    let (start, before, after) = if stage {
+        (block.old_offset, &block.old_lines, &block.new_lines)
+    } else {
+        (block.new_offset, &block.new_lines, &block.old_lines)
+    };
+    let append = append && block.kind == DiffBlockKind::Modified;
+    // Walk once without allocating an index proportional to the size of the file.
+    let mut lines = base.split_inclusive(|b| *b == b'\n');
+    let mut offset = 0;
+    for _ in 0..start {
+        offset += lines.next().ok_or_else(stale)?.len();
     }
-    for (idx, expected) in block.old_lines.iter().enumerate() {
-        let actual = strip_line_ending(lines[start + idx]);
-        if actual != strip_cr(expected.as_bytes()) {
-            return Err(tr!(DIFF_APPLY_STAGED_CONTENT_CHANGED_REFRESH_DIFF_TRY_AGAIN).into());
+    let mut end = offset;
+    for &expected in before {
+        let actual = lines.next().ok_or_else(stale)?;
+        if actual != expected {
+            return Err(stale());
         }
+        end += actual.len();
     }
-
-    let eol = detect_eol_with_diff_fallback(left_bytes, raw_diff);
-    let at_eof = end == lines.len();
-
-    let mut out = Vec::with_capacity(left_bytes.len().saturating_add(256));
-    for line in &lines[..start] {
+    let mut out = Vec::with_capacity(base.len());
+    out.extend_from_slice(&base[..if append { end } else { offset }]);
+    if !after.is_empty() && !out.is_empty() && !out.ends_with(b"\n") {
+        if !append {
+            return Err(stale());
+        }
+        let mut endings = base
+            .split_inclusive(|b| *b == b'\n')
+            .filter(|s| s.ends_with(b"\n"))
+            .map(|s| s.ends_with(b"\r\n"));
+        let crlf = endings.next().unwrap_or(false);
+        if endings.any(|e| e != crlf) {
+            return Err(stale());
+        }
+        out.extend_from_slice(if crlf { b"\r\n" } else { b"\n" });
+    }
+    for line in after {
         out.extend_from_slice(line);
     }
-
-    if !block.new_lines.is_empty() {
-        if !out.is_empty() && !out.ends_with(b"\n") {
-            out.extend_from_slice(eol);
-        }
-        let last_idx = block.new_lines.len() - 1;
-        for (idx, text) in block.new_lines.iter().enumerate() {
-            out.extend_from_slice(strip_cr(text.as_bytes()));
-            let omit_eol = idx == last_idx && at_eof && block.new_no_newline;
-            if !omit_eol {
-                out.extend_from_slice(eol);
-            }
-        }
+    if end < base.len() && !out.is_empty() && !out.ends_with(b"\n") {
+        return Err(stale());
     }
-
-    for line in &lines[end..] {
-        out.extend_from_slice(line);
-    }
+    out.extend_from_slice(&base[end..]);
     Ok(out)
 }
 
-/// Apply the left side of `block_index` directly to the local working-tree file at `relative_path`.
+fn changed() -> String {
+    tr!(DIFF_APPLY_TARGET_FILE_CHANGED_REFRESH_DIFF_BEFORE_APPLYING).into()
+}
+
+const MAX_LOCAL_BYTES: usize = 32 * 1024 * 1024;
+fn read_target(full: &Path) -> Result<Option<Vec<u8>>, String> {
+    use std::io::Read;
+    match fs::File::open(full) {
+        Ok(f) => {
+            let meta = f.metadata().map_err(|_| changed())?;
+            if !meta.is_file() || meta.len() > MAX_LOCAL_BYTES as u64 {
+                return Err(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT).into());
+            }
+            let mut data = Vec::new();
+            f.take(MAX_LOCAL_BYTES as u64 + 1)
+                .read_to_end(&mut data)
+                .map_err(|_| changed())?;
+            if data.len() as u64 != meta.len() {
+                return Err(changed());
+            }
+            Ok(Some(data))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(tr_format!(
+            DiffApplyFailedReadLocalFile,
+            relative_path = full.display(),
+            err = e
+        )),
+    }
+}
+
+// A pure insertion has no preimage lines. Verify the entire destination blob even
+// for those blocks. Git may have compared a filtered/transcoded representation.
+fn verify_local<'a>(
+    root: &Path,
+    path: &Path,
+    raw: &[u8],
+    base: Option<&'a [u8]>,
+) -> Result<std::borrow::Cow<'a, [u8]>, String> {
+    use crate::git::{read_command, read_process::read_bounded};
+    use std::borrow::Cow;
+    let index = raw
+        .split(|b| *b == b'\n')
+        .find_map(|line| line.strip_prefix(b"index "))
+        .ok_or_else(changed)?;
+    let right = index
+        .split(|b| *b == b'.')
+        .nth(2)
+        .and_then(|s| s.split(|b| *b == b' ').next())
+        .filter(|s| crate::git::is_oid(s))
+        .ok_or_else(changed)?;
+    let start = std::time::Instant::now();
+    let live = || start.elapsed() < std::time::Duration::from_secs(5);
+    let mut attrs = read_command(root);
+    attrs
+        .args([
+            "check-attr",
+            "-z",
+            "filter",
+            "working-tree-encoding",
+            "ident",
+            "eol",
+            "--",
+        ])
+        .arg(path);
+    let values = read_bounded(attrs, None, 64 * 1024, &live).ok_or_else(changed)?;
+    let mut values = values.split(|b| *b == 0).skip(2).step_by(3);
+    if !(0..4).all(|_| matches!(values.next(), Some(b"unspecified" | b"unset"))) {
+        return Err(tr!(DIFF_APPLY_TRANSFORMED).into());
+    }
+    let Some(bytes) = base else {
+        return if right.iter().all(|b| *b == b'0') {
+            Ok(Cow::Borrowed(&[]))
+        } else {
+            Err(changed())
+        };
+    };
+    let matches = |data: &[u8]| -> Result<bool, String> {
+        let mut cmd = read_command(root);
+        cmd.args(["hash-object", "--no-filters", "--stdin"]);
+        let oid = read_bounded(cmd, Some(data), 128, &live).ok_or_else(changed)?;
+        Ok(oid.trim_ascii() == right)
+    };
+    if matches(bytes)? {
+        return Ok(Cow::Borrowed(bytes));
+    }
+
+    // With core.autocrlf Git can present LF while the entire disk file uses
+    // CRLF. Only accept that mapping if it is unambiguous AND the complete
+    // normalized blob matches Git's advertised right side. Never guess per line.
+    if !bytes.contains(&b'\r') || raw.contains(&b'\r') {
+        return Err(changed());
+    }
+    let mut lf = Vec::with_capacity(bytes.len());
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        if let Some(body) = line.strip_suffix(b"\r\n") {
+            if body.contains(&b'\r') {
+                return Err(changed());
+            }
+            lf.extend_from_slice(body);
+            lf.push(b'\n');
+        } else if line.contains(&b'\n') || line.contains(&b'\r') {
+            return Err(changed());
+        } else {
+            lf.extend_from_slice(line);
+        }
+    }
+    if !matches(&lf)? {
+        return Err(changed());
+    }
+    Ok(Cow::Owned(lf))
+}
+
+// Prepare the complete replacement beside the destination. A failed write or
+// stale preimage must never truncate a file, including when undoing a block.
+fn replace(root: &Path, path: &Path, before: Option<&[u8]>, after: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let full = resolve_safe_local_target(root, path)?;
+    let parent = full.parent().ok_or_else(changed)?;
+    if before.is_none() {
+        fs::create_dir_all(parent).map_err(|e| {
+            tr_format!(
+                DiffApplyFailedCreateDestinationDirectory,
+                parent = parent.display(),
+                err = e
+            )
+        })?;
+    }
+    let fail = |err| {
+        tr_format!(
+            DiffApplyFailedWriteLocalFile,
+            relative_path = path.display(),
+            err
+        )
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(fail)?;
+    tmp.write_all(after).map_err(fail)?;
+    if before.is_some() {
+        let meta = fs::symlink_metadata(&full).map_err(fail)?;
+        if !meta.is_file() || meta.permissions().readonly() {
+            return Err(changed());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() != 1 {
+                return Err(changed());
+            }
+        }
+        tmp.as_file()
+            .set_permissions(meta.permissions())
+            .map_err(fail)?;
+    }
+    if full != resolve_safe_local_target(root, path)? || read_target(&full)?.as_deref() != before {
+        return Err(changed());
+    }
+    if before.is_some() {
+        tmp.persist(full).map_err(|e| fail(e.error))?;
+    } else {
+        tmp.persist_noclobber(full).map_err(|e| fail(e.error))?;
+    }
+    Ok(())
+}
+
 pub fn apply_diff_block_to_local_file(
     worktree_root: &Path,
     relative_path: &Path,
-    raw_diff: &str,
+    diff: &crate::diff_encoding::DiffText,
     block_index: usize,
     append: bool,
 ) -> Result<ApplyBlockOutcome, String> {
     validate_worktree_relative_path(relative_path)?;
-    let full_path = resolve_safe_local_target(worktree_root, relative_path)?;
-
-    let previous_bytes = match fs::read(&full_path) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => {
-            return Err(tr_format!(
-                DiffApplyFailedReadLocalFile,
-                relative_path = relative_path.display(),
-                err
-            ));
-        }
-    };
-
-    let current = previous_bytes.as_deref().unwrap_or(&[]);
-    let updated = apply_diff_block_to_bytes(current, raw_diff, block_index, append)?;
-
-    if let Some(parent) = full_path.parent()
-        && !parent.exists()
-    {
-        fs::create_dir_all(parent).map_err(|err| {
-            tr_format!(
-                DiffApplyFailedCreateDestinationDirectory,
-                parent = parent.display(),
-                err
-            )
-        })?;
+    if !diff.local_matches(worktree_root, relative_path) || block_index >= diff.block_count() {
+        return Err(changed());
     }
-    fs::write(&full_path, &updated).map_err(|err| {
-        tr_format!(
-            DiffApplyFailedWriteLocalFile,
-            relative_path = relative_path.display(),
-            err
-        )
-    })?;
-
+    let full = resolve_safe_local_target(worktree_root, relative_path)?;
+    let previous_bytes = read_target(&full)?;
+    let verified = verify_local(
+        worktree_root,
+        relative_path,
+        diff.raw(),
+        previous_bytes.as_deref(),
+    )?;
+    let mut updated = apply_diff_block_to_bytes(&verified, diff.raw(), block_index, append)?;
+    if matches!(verified, std::borrow::Cow::Owned(_)) {
+        let mut disk = Vec::with_capacity(updated.len());
+        for line in updated.split_inclusive(|b| *b == b'\n') {
+            if let Some(body) = line.strip_suffix(b"\n") {
+                disk.extend_from_slice(body);
+                disk.extend_from_slice(b"\r\n");
+            } else {
+                disk.extend_from_slice(line);
+            }
+            if disk.len() > MAX_LOCAL_BYTES {
+                return Err(changed());
+            }
+        }
+        updated = disk;
+    }
+    if updated.len() > MAX_LOCAL_BYTES {
+        return Err(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT).into());
+    }
+    replace(
+        worktree_root,
+        relative_path,
+        previous_bytes.as_deref(),
+        &updated,
+    )?;
     Ok(ApplyBlockOutcome {
         previous_bytes,
         new_bytes_len: updated.len(),
+        written: crate::project_files::FileVersion::of(&updated),
+        path: full,
     })
 }
 
-/// Restore exact previous bytes of a local file (used for single-step undo after block apply).
 pub fn restore_local_file_bytes(
-    worktree_root: &Path,
-    relative_path: &Path,
-    previous_bytes: Option<&[u8]>,
+    root: &Path,
+    path: &Path,
+    undo: &ApplyBlockOutcome,
 ) -> Result<(), String> {
-    validate_worktree_relative_path(relative_path)?;
-    let full_path = resolve_safe_local_target(worktree_root, relative_path)?;
-    match previous_bytes {
-        Some(bytes) => {
-            if let Some(parent) = full_path.parent()
-                && !parent.exists()
-            {
-                fs::create_dir_all(parent).map_err(|err| {
-                    tr_format!(
-                        DiffApplyFailedCreateDestinationDirectory,
-                        parent = parent.display(),
-                        err
-                    )
-                })?;
-            }
-            fs::write(&full_path, bytes).map_err(|err| {
-                tr_format!(
-                    DiffApplyFailedRestoreLocalFileDuringUndo,
-                    relative_path = relative_path.display(),
-                    err
-                )
-            })
-        }
-        None => match fs::remove_file(&full_path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(tr_format!(
+    validate_worktree_relative_path(path)?;
+    let full = resolve_safe_local_target(root, path)?;
+    if full != undo.path {
+        return Err(changed());
+    }
+    let current = read_target(&full)?.ok_or_else(changed)?;
+    if crate::project_files::FileVersion::of(&current) != undo.written {
+        return Err(changed());
+    }
+    match &undo.previous_bytes {
+        Some(bytes) => replace(root, path, Some(&current), bytes),
+        None => fs::remove_file(&full).map_err(|err| {
+            tr_format!(
                 DiffApplyFailedDeleteNewlyCreatedLocalFile,
-                relative_path = relative_path.display(),
+                relative_path = path.display(),
                 err
-            )),
-        },
+            )
+        }),
     }
 }
 
@@ -547,46 +545,16 @@ fn resolve_safe_local_target(
             return Err(tr!(DIFF_APPLY_PATH_MUST_BE_INSIDE_CURRENT_REPOSITORY_WORKTREE).into());
         };
         cur.push(part);
-        if let Ok(meta) = fs::symlink_metadata(&cur) {
-            if meta.file_type().is_symlink() {
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(tr!(DIFF_APPLY_CANNOT_APPLY_HUNK_OR_THROUGH_SYMBOLIC_LINK).into());
             }
-        } else {
-            break;
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return Err(changed()),
         }
     }
     Ok(root_real.join(relative_path))
-}
-
-fn detect_eol_with_diff_fallback(bytes: &[u8], raw_diff: &str) -> &'static [u8] {
-    if let Some(pos) = bytes.iter().position(|&b| b == b'\n') {
-        if pos > 0 && bytes[pos - 1] == b'\r' {
-            return b"\r\n";
-        }
-        return b"\n";
-    }
-    // When restoring into an empty or deleted file, preserve CRLF if the diff patch lines use CRLF.
-    if raw_diff
-        .split('\n')
-        .any(|line| (line.starts_with('-') || line.starts_with('+')) && line.ends_with('\r'))
-    {
-        return b"\r\n";
-    }
-    b"\n"
-}
-
-fn strip_line_ending(bytes: &[u8]) -> &[u8] {
-    let without_lf = bytes.strip_suffix(b"\n").unwrap_or(bytes);
-    strip_cr(without_lf)
-}
-
-fn strip_cr(bytes: &[u8]) -> &[u8] {
-    bytes.strip_suffix(b"\r").unwrap_or(bytes)
-}
-
-fn is_binary_bytes(bytes: &[u8]) -> bool {
-    let sample = bytes.len().min(8192);
-    bytes[..sample].contains(&0)
 }
 
 #[cfg(test)]
@@ -611,12 +579,15 @@ mod tests {
             " const end = 7;\n",
         );
 
-        let blocks = parse_diff_blocks(diff);
+        let blocks = parse_diff_blocks(diff.as_bytes());
         assert_eq!(blocks.len(), 3);
         assert_eq!(blocks[0].kind, DiffBlockKind::Modified);
         assert_eq!(blocks[0].old_offset, 1);
         assert_eq!(blocks[0].new_offset, 1);
-        assert_eq!(blocks[0].old_lines, vec!["\tconst oldVal = '中文旧值';"]);
+        assert_eq!(
+            blocks[0].old_lines,
+            vec!["\tconst oldVal = '中文旧值';\n".as_bytes()]
+        );
         assert_eq!(blocks[1].kind, DiffBlockKind::Added);
         assert_eq!(blocks[1].new_offset, 3);
         assert_eq!(blocks[2].kind, DiffBlockKind::Removed);
@@ -633,8 +604,11 @@ mod tests {
             "const end = 7;\r\n",
         );
 
+        // A CRLF file produces raw CRLF payloads in a byte-preserving patch.
+        let crlf_patch = diff.replace('\n', "\r\n");
+        let crlf_patch = crlf_patch.as_bytes();
         // 1. Apply Modified block (replace)
-        let after_mod = apply_diff_block_to_bytes(right.as_bytes(), diff, 0, false).unwrap();
+        let after_mod = apply_diff_block_to_bytes(right.as_bytes(), crlf_patch, 0, false).unwrap();
         assert_eq!(
             String::from_utf8(after_mod).unwrap(),
             concat!(
@@ -649,7 +623,8 @@ mod tests {
         );
 
         // 2. Apply Modified block with append = true
-        let after_append = apply_diff_block_to_bytes(right.as_bytes(), diff, 0, true).unwrap();
+        let after_append =
+            apply_diff_block_to_bytes(right.as_bytes(), crlf_patch, 0, true).unwrap();
         assert_eq!(
             String::from_utf8(after_append).unwrap(),
             concat!(
@@ -665,7 +640,8 @@ mod tests {
         );
 
         // 3. Apply Added block (removes right-side extra lines)
-        let after_del_added = apply_diff_block_to_bytes(right.as_bytes(), diff, 1, false).unwrap();
+        let after_del_added =
+            apply_diff_block_to_bytes(right.as_bytes(), crlf_patch, 1, false).unwrap();
         assert_eq!(
             String::from_utf8(after_del_added).unwrap(),
             concat!(
@@ -679,7 +655,7 @@ mod tests {
 
         // 4. Apply Removed block (re-inserts deleted line)
         let after_restore_rem =
-            apply_diff_block_to_bytes(right.as_bytes(), diff, 2, false).unwrap();
+            apply_diff_block_to_bytes(right.as_bytes(), crlf_patch, 2, false).unwrap();
         assert_eq!(
             String::from_utf8(after_restore_rem).unwrap(),
             concat!(
@@ -703,7 +679,8 @@ mod tests {
             "const deletedLine = 6;\n",
             "const end = 7;\n",
         );
-        let after_stage_block1 = apply_diff_block_to_left_bytes(left.as_bytes(), diff, 1).unwrap();
+        let after_stage_block1 =
+            apply_diff_block_to_left_bytes(left.as_bytes(), diff.as_bytes(), 1).unwrap();
         assert_eq!(
             String::from_utf8(after_stage_block1).unwrap(),
             concat!(
@@ -731,17 +708,30 @@ mod tests {
             "+new line\n",
             "\\ No newline at end of file\n",
         );
-        let blocks = parse_diff_blocks(diff);
+        let blocks = parse_diff_blocks(diff.as_bytes());
         assert_eq!(blocks.len(), 1);
         assert_eq!(blocks[0].kind, DiffBlockKind::Modified);
-        assert!(blocks[0].old_no_newline);
-        assert!(blocks[0].new_no_newline);
+        assert!(!blocks[0].old_lines[0].ends_with(b"\n"));
+        assert!(!blocks[0].new_lines[0].ends_with(b"\n"));
 
-        let updated = apply_diff_block_to_bytes(b"new line", diff, 0, false).unwrap();
+        let updated = apply_diff_block_to_bytes(b"new line", diff.as_bytes(), 0, false).unwrap();
         assert_eq!(updated, b"old line");
 
-        let staged = apply_diff_block_to_left_bytes(b"old line", diff, 0).unwrap();
+        let staged = apply_diff_block_to_left_bytes(b"old line", diff.as_bytes(), 0).unwrap();
         assert_eq!(staged, b"new line");
+    }
+
+    #[test]
+    fn incomplete_hunks_and_duplicate_headers_never_become_writable() {
+        for raw in [
+            "@@ -1 +1,2 @@\n-old\n+new\n",
+            "@@ -1 +1 @@\n-old\n+new\n+extra\n",
+            "@@ -1 +1 @@\n-old\n@@ -5 +5 @@\n-x\n+y\n",
+            "diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/b b/b\n",
+        ] {
+            assert!(parse_diff_blocks(raw.as_bytes()).is_empty());
+            assert!(apply_diff_block_to_bytes(b"new\n", raw.as_bytes(), 0, false).is_err());
+        }
     }
 
     #[test]
@@ -755,8 +745,9 @@ mod tests {
             "-old\n",
             "+new\n",
         );
-        let err = apply_diff_block_to_bytes(b"keep\nmutated externally\n", diff, 0, false)
-            .expect_err("must reject stale content");
+        let err =
+            apply_diff_block_to_bytes(b"keep\nmutated externally\n", diff.as_bytes(), 0, false)
+                .expect_err("must reject stale content");
         assert!(err.contains("changed"));
 
         let truncated = format!("{diff}\n… 差异较大，仅预览前 512 KiB …");
@@ -796,7 +787,7 @@ mod tests {
             " line 8\n",
         );
         assert!(is_diff_applicable(diff));
-        let blocks = parse_diff_blocks(diff);
+        let blocks = parse_diff_blocks(diff.as_bytes());
         assert_eq!(blocks.len(), 2);
         assert_eq!(blocks[0].kind, DiffBlockKind::Modified);
         assert_eq!(blocks[0].old_offset, 1);
@@ -807,14 +798,16 @@ mod tests {
 
         let right =
             "line 1\nline 2 new\nline 3\nline 4\nline 5\nline 5b added\nline 6\nline 7\nline 8\n";
-        let reverted_second = apply_diff_block_to_bytes(right.as_bytes(), diff, 1, false).unwrap();
+        let reverted_second =
+            apply_diff_block_to_bytes(right.as_bytes(), diff.as_bytes(), 1, false).unwrap();
         assert_eq!(
             String::from_utf8(reverted_second).unwrap(),
             "line 1\nline 2 new\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n"
         );
 
         let left = "line 1\nline 2 old\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n";
-        let staged_second = apply_diff_block_to_left_bytes(left.as_bytes(), diff, 1).unwrap();
+        let staged_second =
+            apply_diff_block_to_left_bytes(left.as_bytes(), diff.as_bytes(), 1).unwrap();
         assert_eq!(
             String::from_utf8(staged_second).unwrap(),
             "line 1\nline 2 old\nline 3\nline 4\nline 5\nline 5b added\nline 6\nline 7\nline 8\n"

@@ -3020,7 +3020,10 @@ mod tests {
                 .collect(),
         );
         let a = ws.prepare_history_file(None, 0, Path::new("a.rs")).unwrap();
-        ws.apply(Update(Event::Patch(a.tag, Ok("x".repeat(300 * 1024)))));
+        ws.apply(Update(Event::Patch(
+            a.tag,
+            Ok("x".repeat(300 * 1024).into()),
+        )));
         let raw = ws.diff.clone().unwrap();
         let mut pending = None;
         for i in 0..60 {
@@ -3098,8 +3101,11 @@ mod tests {
         assert_eq!(ws.diff_error.as_deref(), Some("read failed"));
         ws.select_indexed_parent_file(1, &b, 0, path);
         assert!(ws.diff_error.is_none() && ws.diff_loading);
-        ws.apply(Update(Event::Patch(ws.patch_request(), Ok(String::new()))));
-        assert_eq!(ws.diff.as_deref(), Some(""));
+        ws.apply(Update(Event::Patch(
+            ws.patch_request(),
+            Ok(String::new().into()),
+        )));
+        assert_eq!(ws.diff.as_deref().map(|s| &**s), Some(""));
         assert_eq!(ws.diff_error, None);
         ws.select_indexed_file(0, path);
         assert!(ws.selected_file_parent.is_none() && ws.diff_loading);

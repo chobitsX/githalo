@@ -506,7 +506,7 @@ impl CompareDiffCache {
         let file = file.clone();
         if let Some(diff) = &data.diff {
             if data.diff_failed {
-                cache.publish(file, ComparisonPreview::Error(diff.clone()));
+                cache.publish(file, ComparisonPreview::Error(diff.to_string().into()));
                 return;
             }
             let weak = Rc::downgrade(slot);

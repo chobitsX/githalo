@@ -1,3 +1,4 @@
+use super::history::encoding::Target as EncodingTarget;
 mod edit;
 mod merge_review;
 mod selection;
@@ -686,14 +687,14 @@ pub(super) struct DailyUi {
     tree_cache: std::cell::RefCell<CommitTreeCache>,
     files_scroll: UniformListScrollHandle,
     patch_scroll: UniformListScrollHandle,
-    patch: Option<WorkingPatch>,
+    pub(super) patch: Option<WorkingPatch>,
     patch_loader: super::history::PatchLoader,
     pub(super) review_loader: super::history::PatchLoader,
     hold: Option<(u64, gpui::Task<()>)>,
     diff_block_idx: usize,
     applying_block: bool,
     local_undo_target: Option<(WorktreeTarget, PathBuf)>,
-    local_undo_stack: Vec<Option<Vec<u8>>>,
+    local_undo_stack: Vec<diff_apply::ApplyBlockOutcome>,
     pub(super) draft_height: Pixels,
     pub(super) compact_composer_open: bool,
     pub(super) draft_drag: Option<(Pixels, Pixels)>,
@@ -747,12 +748,10 @@ impl Default for DailyUi {
     }
 }
 
-struct WorkingPatch {
-    diff: Arc<ChangeDiff>,
-    patch: Rc<ParsedPatch>,
+pub(super) struct WorkingPatch {
+    pub(super) diff: Arc<ChangeDiff>,
+    pub(super) patch: Rc<ParsedPatch>,
     applicable: bool,
-    headers: BTreeMap<usize, usize>,
-    split_headers: BTreeMap<usize, usize>,
 }
 
 impl WorkingPatch {
@@ -761,34 +760,13 @@ impl WorkingPatch {
         data: super::history::PatchData,
     ) -> (Self, Option<super::history::DiffSyntaxJob>) {
         let (patch, job) = data.finish();
-        let applicable = diff_apply::is_diff_applicable(&diff.text);
-        let mut hunks = diff.hunks.iter();
-        let mut headers = BTreeMap::new();
-        for (index, line) in patch.lines.iter().enumerate() {
-            if line.text.starts_with("@@ ")
-                && let Some(hunk) = hunks.next()
-            {
-                headers.insert(index, hunk.id);
-            }
-        }
-        let mut split_headers = BTreeMap::new();
-        for (index, row) in patch.split_rows.iter().enumerate() {
-            if let SplitDiffRow::Banner {
-                hunk_order: Some(order),
-                ..
-            } = row
-                && let Some(hunk) = diff.hunks.get(*order)
-            {
-                split_headers.insert(index, hunk.id);
-            }
-        }
+        let applicable =
+            diff.text.block_count() > 0 && diff.text.block_count() == patch.diff_blocks.len();
         (
             Self {
                 diff,
                 patch: Rc::new(patch),
                 applicable,
-                headers,
-                split_headers,
             },
             job,
         )
@@ -1107,24 +1085,44 @@ impl DesktopView {
                 }
                 _ => false,
             };
+            let unchanged = same_file_and_side
+                && previous
+                    .zip(diff)
+                    .is_some_and(|(a, b)| a.head == b.head && a.text.same_versions(&b.text));
+            let keep_selection = unchanged
+                && previous.zip(diff).is_some_and(|(a, b)| {
+                    a.full_context == b.full_context
+                        && a.ignore_whitespace == b.ignore_whitespace
+                        && a.hunks.len() == b.hunks.len()
+                });
             if let Some(diff) = diff.cloned() {
+                let manual = self
+                    .daily_ui
+                    .patch
+                    .as_ref()
+                    .filter(|_| unchanged)
+                    .and_then(|p| p.patch.manual_encoding());
                 let data = self.daily_ui.patch_loader.prepare(
-                    request,
+                    super::history::PatchRequest::for_view(request, &diff.text, manual),
                     &diff,
                     |d| &d.text,
                     Some(&diff.file.path),
                     DesktopView::sync_daily_view,
                     cx,
                 );
-                self.daily_ui.patch = data.map(|data| {
+                if let Some(data) = data {
                     let (working, job) = WorkingPatch::from_prepared(diff, data);
                     self.schedule_patch_highlight(&working.patch, job, cx);
-                    working
-                });
+                    self.daily_ui.patch = Some(working);
+                } else if !same_file_and_side {
+                    self.daily_ui.patch = None;
+                }
             } else {
                 self.daily_ui.patch = None;
             }
-            self.daily_ui.selected_hunks.clear();
+            if !keep_selection {
+                self.daily_ui.selected_hunks.clear();
+            }
             if !same_file_and_side && !tab_stale {
                 self.daily_ui.diff_block_idx = 0;
                 self.daily_ui.patch_scroll = UniformListScrollHandle::new();
@@ -3966,6 +3964,7 @@ impl DesktopView {
 
     pub(super) fn working_view_options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut items = Vec::from(self.whitespace_options(cx));
+        items.extend(self.encoding_entry(EncodingTarget::Working, cx));
         items.push(menu_item(
             "working-view-context",
             super::checked_option(
@@ -3986,7 +3985,12 @@ impl DesktopView {
     }
 
     fn working_view_controls(&self, compact: bool, cx: &mut Context<Self>) -> Div {
-        let controls = div().flex().flex_shrink_0().items_center().gap(px(6.));
+        let controls = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(6.))
+            .children(self.encoding_button(EncodingTarget::Working, compact, cx));
         if compact {
             let split = self.diff_side_by_side;
             return controls
@@ -4180,6 +4184,19 @@ impl DesktopView {
                         }),
                 )
             })
+            .when(
+                patch.is_some_and(|p| p.patch.encoding_invalid(&p.diff.text)),
+                |row| {
+                    row.child(
+                        elide(tr!(DIFF_ENCODING_INCOMPLETE))
+                            .id("working-diff-encoding-explanation")
+                            .text_color(rgb(theme().warning))
+                            .text_size(px(11.))
+                            .min_w_0()
+                            .tooltip(tooltip(tr!(DIFF_ENCODING_INCOMPLETE).to_owned())),
+                    )
+                },
+            )
             .child(div().flex_1())
             .children(patch.map(|patch| self.working_patch_commands(patch, width, cx)));
         let show_ws_banner = !picture
@@ -4556,6 +4573,8 @@ impl DesktopView {
         }
         let saved = !self.file_viewer_ui.is_dirty(&patch.diff.file.path, cx);
         let writable = saved
+            && !patch.patch.encoding_blocked()
+            && same_arc(self.workspace.daily.diff.as_ref(), Some(&patch.diff))
             && self.daily_can_write()
             && !self.workspace.daily.diff_loading
             && !self.workspace.daily.changes_loading;
@@ -4617,6 +4636,12 @@ impl DesktopView {
                             if !view.preview_only()
                                 && view.daily_can_write()
                                 && !view.file_viewer_ui.is_dirty(&update_diff.file.path, cx)
+                                && view
+                                    .daily_ui
+                                    .patch
+                                    .as_ref()
+                                    .is_some_and(|p| !p.patch.encoding_blocked())
+                                && view.daily_ui.selected_hunks.len() == hunks
                                 && same_arc(view.workspace.daily.diff.as_ref(), Some(&update_diff))
                             {
                                 view.clear_inclusion_overrides(
@@ -4668,6 +4693,9 @@ impl DesktopView {
             return Vec::new();
         };
         let diff = patch.diff.clone();
+        if patch.patch.encoding_blocked() {
+            return self.encoding_items(EncodingTarget::Working, cx);
+        }
         if diff.side == DiffSide::Unstaged && self.file_viewer_ui.is_dirty(&diff.file.path, cx) {
             return vec![menu_item(
                 "working-edit-draft",
@@ -4702,6 +4730,7 @@ impl DesktopView {
                 },
             ));
         }
+        items.extend(self.encoding_entry(EncodingTarget::Working, cx));
         let shelf = diff.clone();
         items.push(menu_item(
             "shelve-working-file",
@@ -4752,6 +4781,7 @@ impl DesktopView {
             return None;
         }
         if self.preview_only()
+            || patch.patch.encoding_blocked()
             || !patch.applicable
             || diff.ignore_whitespace
             || self.workspace.daily.diff_ignore_whitespace
@@ -4905,6 +4935,11 @@ impl DesktopView {
             || self.file_viewer_ui.is_dirty(&diff.file.path, cx)
             || diff.ignore_whitespace
             || self.workspace.daily.diff_ignore_whitespace
+            || self
+                .daily_ui
+                .patch
+                .as_ref()
+                .is_none_or(|p| p.patch.encoding_blocked() || !p.applicable)
             || !same_arc(self.workspace.daily.diff.as_ref(), Some(&diff))
         {
             return;
@@ -4913,23 +4948,14 @@ impl DesktopView {
         cx.notify();
 
         let target = diff.worktree.clone();
-        let root = target.root.clone();
         let path = diff.file.path.clone();
-        let raw_diff = diff.text.clone();
         cx.spawn(async move |this, cx| {
-            let write_path = path.clone();
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    diff_apply::apply_diff_block_to_local_file(
-                        &root,
-                        &write_path,
-                        &raw_diff,
-                        block_index,
-                        append,
-                    )
-                })
-                .await;
+            let result =
+                cx.background_executor()
+                    .spawn(async move {
+                        staging::revert_diff_block_to_worktree(&diff, block_index, append)
+                    })
+                    .await;
 
             let _ = this.update(cx, |view, cx| {
                 view.daily_ui.applying_block = false;
@@ -4945,13 +4971,13 @@ impl DesktopView {
                             .as_ref()
                             .is_none_or(|b| b.len() <= MAX_WORKING_UNDO_BYTES);
                         if cacheable {
-                            view.daily_ui.local_undo_stack.push(outcome.previous_bytes);
+                            view.daily_ui.local_undo_stack.push(outcome);
                             while view.daily_ui.local_undo_stack.len() > MAX_WORKING_UNDO_STEPS
                                 || (view
                                     .daily_ui
                                     .local_undo_stack
                                     .iter()
-                                    .map(|e| e.as_ref().map_or(0, Vec::len))
+                                    .map(|e| e.previous_bytes.as_ref().map_or(0, Vec::len))
                                     .sum::<usize>()
                                     > MAX_WORKING_UNDO_TOTAL_BYTES
                                     && view.daily_ui.local_undo_stack.len() > 1)
@@ -4998,7 +5024,7 @@ impl DesktopView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    diff_apply::restore_local_file_bytes(&root, &write_path, snapshot.as_deref())
+                    diff_apply::restore_local_file_bytes(&root, &write_path, &snapshot)
                         .map_err(|err| (err, snapshot))
                 })
                 .await;
@@ -5035,6 +5061,11 @@ impl DesktopView {
             || self.file_viewer_ui.is_dirty(&diff.file.path, cx)
             || diff.ignore_whitespace
             || self.workspace.daily.diff_ignore_whitespace
+            || self
+                .daily_ui
+                .patch
+                .as_ref()
+                .is_none_or(|p| p.patch.encoding_blocked() || !p.applicable)
             || !same_arc(self.workspace.daily.diff.as_ref(), Some(&diff))
         {
             return;
@@ -5147,10 +5178,14 @@ impl DesktopView {
                                 };
                                 let row = patch.patch.split_rows.get(index)?;
                                 if !full_context
-                                    && let Some(id) = patch.split_headers.get(&index)
-                                    && let SplitDiffRow::Banner { text, .. } = row
+                                    && let SplitDiffRow::Banner {
+                                        text,
+                                        hunk_order: Some(order),
+                                        ..
+                                    } = row
+                                    && let Some(hunk) = patch.diff.hunks.get(*order)
                                 {
-                                    Some(view.hunk_row(patch, *id, text.as_ref(), cx))
+                                    Some(view.hunk_row(patch, hunk.id, text.as_ref(), cx))
                                 } else {
                                     let meta = patch.patch.split_meta.get(index);
                                     let (left_syntax, right_syntax) = syntax_guard
@@ -5236,8 +5271,11 @@ impl DesktopView {
                         .filter_map(|index| {
                             let line = patch.patch.lines.get(index)?;
                             Some(
-                                if !full_context && let Some(id) = patch.headers.get(&index) {
-                                    view.hunk_row(patch, *id, line.text.as_ref(), cx)
+                                if !full_context
+                                    && let Ok(order) = patch.patch.hunk_rows.binary_search(&index)
+                                    && let Some(hunk) = patch.diff.hunks.get(order)
+                                {
+                                    view.hunk_row(patch, hunk.id, line.text.as_ref(), cx)
                                 } else {
                                     let block_start = patch
                                         .patch
@@ -5388,9 +5426,14 @@ impl DesktopView {
                         })),
                 )
             })
-            .when(!ignore_ws, |row| {
+            .when(!ignore_ws && !patch.patch.encoding_blocked(), |row| {
                 row.on_click(cx.listener(move |view, _, _, cx| {
                     if same_arc(view.workspace.daily.diff.as_ref(), Some(&diff))
+                        && view
+                            .daily_ui
+                            .patch
+                            .as_ref()
+                            .is_some_and(|p| !p.patch.encoding_blocked())
                         && !view.daily_ui.selected_hunks.remove(&id)
                     {
                         view.retain_active_tab();
@@ -5424,7 +5467,14 @@ impl DesktopView {
             cx.notify();
             return;
         }
-        if diff.is_some() && !same_arc(self.workspace.daily.diff.as_ref(), diff.as_ref()) {
+        if diff.is_some()
+            && (self
+                .daily_ui
+                .patch
+                .as_ref()
+                .is_none_or(|p| p.patch.encoding_blocked())
+                || !same_arc(self.workspace.daily.diff.as_ref(), diff.as_ref()))
+        {
             return;
         }
         let Some(draft) = self.draft() else { return };

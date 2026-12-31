@@ -48,7 +48,7 @@ fn entry_key(entry: &StashEntry) -> EntryKey {
 pub struct StashState {
     // State is discarded on checkout switches. Reflog indices are never cache keys.
     lists: Recent<EntryKey, Arc<Vec<StashFile>>, 8>,
-    patches: Recent<FileKey, Arc<str>, 16>,
+    patches: Recent<FileKey, Arc<crate::diff_encoding::DiffText>, 16>,
     list_read: LatestRead,
     patch_read: LatestRead,
     pending: Option<FileKey>,
@@ -56,7 +56,7 @@ pub struct StashState {
     pub selected: Option<StashEntry>,
     pub files: Arc<Vec<StashFile>>,
     pub selected_file: Option<StashFile>,
-    pub diff: Option<Arc<str>>,
+    pub diff: Option<Arc<crate::diff_encoding::DiffText>>,
     pub diff_full_context: bool,
     pub diff_ignore_whitespace: bool,
     pub loading: bool,
@@ -86,7 +86,7 @@ impl StashState {
 pub(super) enum StashEvent {
     List(u64, Result<StashSnapshot, String>),
     Files(u64, Result<Vec<StashFile>, String>),
-    Diff(u64, Result<String, String>),
+    Diff(u64, Result<crate::diff_encoding::DiffText, String>),
 }
 
 impl Workspace {
@@ -423,11 +423,11 @@ impl Workspace {
                 let pending = self.stashes.pending.take();
                 match result {
                     Ok(diff) => {
-                        if self.stashes.diff.as_deref() != Some(diff.as_str()) {
+                        if self.stashes.diff.as_deref() != Some(&diff) {
                             self.stashes.diff = Some(diff.into());
                         }
                         if let (Some(key), Some(diff)) = (pending, &self.stashes.diff)
-                            && diff.len() <= 256 * 1024
+                            && diff.retained_bytes() <= 256 * 1024
                         {
                             self.stashes.patches.put(key, diff.clone());
                         }

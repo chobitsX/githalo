@@ -1,3 +1,4 @@
+use super::history::encoding::Target as EncodingTarget;
 use githalo::i18n::msg;
 use githalo::tr;
 use std::ops::Range;
@@ -34,7 +35,7 @@ pub(super) struct StashUi {
     entries_scroll: UniformListScrollHandle,
     files_scroll: UniformListScrollHandle,
     diff_scroll: UniformListScrollHandle,
-    patch: Option<(Arc<str>, Rc<ParsedPatch>)>,
+    pub(super) patch: Option<(Arc<githalo::diff_encoding::DiffText>, Rc<ParsedPatch>)>,
     patch_loader: super::history::PatchLoader,
     diff_block_idx: usize,
 }
@@ -674,7 +675,8 @@ impl DesktopView {
                         })
                     })
                     .when(!picture, |row| {
-                        row.child(self.diff_whitespace_controls("stash-diff-ws", true, cx))
+                        row.children(self.encoding_button(EncodingTarget::Stash, compact, cx))
+                            .child(self.diff_whitespace_controls("stash-diff-ws", true, cx))
                             .child(self.diff_context_toggle(
                                 "stash-diff-context",
                                 self.workspace.stashes.diff_full_context,
@@ -882,7 +884,8 @@ impl DesktopView {
                         }),
                 )
                 .when(!picture, |row| {
-                    row.child(self.diff_whitespace_controls("fs-stash-diff-ws", true, cx))
+                    row.children(self.encoding_button(EncodingTarget::Stash, true, cx))
+                        .child(self.diff_whitespace_controls("fs-stash-diff-ws", true, cx))
                         .child(self.diff_context_toggle(
                             "fs-stash-diff-context",
                             self.workspace.stashes.diff_full_context,

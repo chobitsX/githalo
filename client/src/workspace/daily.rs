@@ -398,7 +398,7 @@ impl Workspace {
                 .display_diff()
                 .filter(|d| {
                     d.worktree == snapshot.worktree
-                        && d.text.len() <= 128 * 1024
+                        && d.text.retained_bytes() <= 128 * 1024
                         && d.hunks.len() <= 512
                 })
                 .cloned();
@@ -1482,7 +1482,7 @@ impl Workspace {
                     .daily
                     .preview
                     .as_ref()
-                    .filter(|d| d.text.len() <= 128 * 1024 && d.hunks.len() <= 512)
+                    .filter(|d| d.text.retained_bytes() <= 128 * 1024 && d.hunks.len() <= 512)
                 {
                     let options = crate::history::DiffQueryOptions {
                         full_context: d.full_context,
@@ -1519,7 +1519,7 @@ impl Workspace {
                 self.daily.cancel_diff();
                 match result {
                     Ok(diff) => {
-                        if diff.text.len() <= 128 * 1024
+                        if diff.text.retained_bytes() <= 128 * 1024
                             && diff.hunks.len() <= 512
                             && let Some(key) = key
                         {

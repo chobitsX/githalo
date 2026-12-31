@@ -65,6 +65,7 @@ pub fn diff_with_context(
             ignore_whitespace: false,
         },
     )
+    .map(|s| s.to_string())
 }
 
 pub fn diff_with_options(
@@ -72,7 +73,7 @@ pub fn diff_with_options(
     entry: &StashEntry,
     file: &StashFile,
     options: history::DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<crate::diff_encoding::DiffText, String> {
     let parents = StashParents::read(target, entry)?;
     let mut command = parents.comparison(&target.root, &entry.oid, file.part)?;
     history::file_diff_from_with_options(&mut command, &file.change, options)

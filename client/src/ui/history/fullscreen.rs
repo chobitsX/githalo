@@ -55,7 +55,7 @@ struct Returning {
 
 struct Shown {
     request: u64,
-    raw: Option<Weak<str>>,
+    raw: Option<Weak<githalo::diff_encoding::DiffText>>,
     locale: githalo::i18n::Locale,
     index: FileIndex,
     path: PathBuf,

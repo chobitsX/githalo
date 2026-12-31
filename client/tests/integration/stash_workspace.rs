@@ -151,7 +151,7 @@ impl Harness {
         self.wait_stashes(selected);
     }
 
-    fn open_diff(&mut self, part: StashPart, path: &str) -> Arc<str> {
+    fn open_diff(&mut self, part: StashPart, path: &str) -> Arc<githalo::diff_encoding::DiffText> {
         let file = self
             .workspace
             .stashes

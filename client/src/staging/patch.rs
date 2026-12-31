@@ -1,5 +1,5 @@
-use crate::tr;
 use crate::wsl::GitCommandExt as _;
+use crate::{diff_encoding::DiffText, tr};
 use std::{
     collections::BTreeSet,
     hash::{DefaultHasher, Hasher},
@@ -124,42 +124,47 @@ fn capture(input: &mut impl Read, limit: usize) -> Result<Preview, String> {
 }
 
 impl Preview {
-    pub(super) fn text(&self) -> String {
-        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
-        if self.truncated() {
-            text.extend(crate::diff_apply::truncation_notice(
-                self.limit >= FULL_PREVIEW_LIMIT,
-            ));
-        }
-        text
+    pub(super) fn text(&self) -> DiffText {
+        DiffText::new(
+            self.bytes.clone(),
+            self.truncated(),
+            self.limit >= FULL_PREVIEW_LIMIT,
+        )
     }
 
     fn truncated(&self) -> bool {
         self.length > self.bytes.len() as u64
     }
 
-    pub(super) fn describe(&self, allow_hunks: bool) -> (String, Vec<ChangeHunk>) {
-        let hunks = if allow_hunks && !self.truncated() {
-            self.text_hunks()
-                .unwrap_or_default()
-                .into_iter()
-                .enumerate()
-                .map(|(id, hunk)| ChangeHunk {
+    pub(super) fn describe(&self, allow_hunks: bool) -> (DiffText, Vec<ChangeHunk>) {
+        let text = self.text();
+        let mut hunks = Vec::new();
+        if allow_hunks
+            && !self.truncated()
+            && !text.info.invalid
+            && !text.info.limited
+            && let Some(raw) = self.text_hunks()
+        {
+            // Match structural headers, never byte offsets from a different encoding.
+            let mut starts = text.match_indices("\n@@ ").map(|(i, _)| i + 1).peekable();
+            for (id, hunk) in raw.into_iter().enumerate() {
+                let Some(start) = starts.next() else {
+                    return (text, Vec::new());
+                };
+                let end = starts.peek().copied().unwrap_or(text.len());
+                let body = &text[start..end];
+                hunks.push(ChangeHunk {
                     id,
-                    header: String::from_utf8_lossy(without_lf(&self.bytes[hunk.header.clone()]))
-                        .into_owned(),
-                    text: String::from_utf8_lossy(&self.bytes[hunk.header.start..hunk.body.end])
-                        .into_owned(),
+                    header: body.lines().next().unwrap_or_default().to_owned(),
+                    text: body.to_owned(),
                     old_start: hunk.old.start,
                     old_count: hunk.old.count,
                     new_start: hunk.new.start,
                     new_count: hunk.new.count,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        (self.text(), hunks)
+                });
+            }
+        }
+        (text, hunks)
     }
 
     fn text_hunks(&self) -> Option<Vec<RawHunk>> {

@@ -58,6 +58,11 @@ impl DesktopView {
             && !self.workspace.daily.diff_loading
             && !self.workspace.daily.changes_loading
             && diff.can_edit_worktree()
+            && self
+                .daily_ui
+                .patch
+                .as_ref()
+                .is_some_and(|p| p.patch.encoding_editable())
             && same_arc(self.workspace.daily.diff.as_ref(), Some(diff))
             && self
                 .workspace
@@ -384,6 +389,7 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if !patch.diff.can_edit_worktree()
+            || !patch.patch.encoding_editable()
             || (patch.patch.diff_blocks.is_empty()
                 && !patch.diff.text.is_empty()
                 && !patch.diff.ignore_whitespace)

@@ -871,7 +871,7 @@ fn embedded_worktree_diff_identifies_the_gitlink_instead_of_its_metadata() {
             .unwrap(),
     );
     let preview = fixture.diff(DiffSide::Unstaged, "nested");
-    assert_eq!(preview.text, format!("Subproject commit {oid}"));
+    assert_eq!(&*preview.text, format!("Subproject commit {oid}"));
     assert!(preview.hunks.is_empty());
     staging::update_index(&fixture.target, &preview, &[]).unwrap();
     assert_eq!(

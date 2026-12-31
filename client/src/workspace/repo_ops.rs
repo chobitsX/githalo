@@ -361,7 +361,7 @@ pub struct CompareRevisionsData {
     pub tree: Box<history::compare_tree::CompareFileTree>,
     pub diff_failed: bool,
     pub selected_file: Option<ChangedFile>,
-    pub diff: Option<Arc<str>>,
+    pub diff: Option<Arc<crate::diff_encoding::DiffText>>,
 }
 
 #[derive(Clone, Debug)]
@@ -526,7 +526,11 @@ pub(super) enum RepoOpEvent {
     FileHistory(u64, Result<Vec<FileRevision>, String>),
     FileBlame(u64, Result<Vec<BlameLine>, String>),
     CompareRevisions(u64, Result<Box<CompareRevisionsData>, String>),
-    CompareDiff(u64, ChangedFile, Result<String, String>),
+    CompareDiff(
+        u64,
+        ChangedFile,
+        Result<crate::diff_encoding::DiffText, String>,
+    ),
 }
 
 fn event(e: RepoOpEvent) -> Event {
@@ -2609,13 +2613,13 @@ impl Workspace {
                     compare.diff_failed = result.is_err();
                     compare.diff = Some(match result {
                         Ok(text) => {
-                            let diff: Arc<str> = text.into();
+                            let diff: Arc<crate::diff_encoding::DiffText> = text.into();
                             if let Some(key) = key {
                                 self.browse.patches.put(key, &diff);
                             }
                             diff
                         }
-                        Err(e) => tr_format!(CommonFailedReadDiff, e).into(),
+                        Err(e) => Arc::new(tr_format!(CommonFailedReadDiff, e).into()),
                     });
                 }
             }

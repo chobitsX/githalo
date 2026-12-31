@@ -495,7 +495,7 @@ enum Event {
     Changes(u64, Result<browse_cache::Details, String>),
     Neighbors(u64, Vec<(browse_cache::DetailKey, browse_cache::Details)>),
     CommitRefs(u64, Result<Vec<CommitRef>, String>),
-    Patch(u64, Result<String, String>),
+    Patch(u64, Result<crate::diff_encoding::DiffText, String>),
     Directory(u64, PathBuf, Result<Vec<ProjectEntry>, String>),
     TreeBatch(u64, Box<details::TreeBatch>),
     TreeFailed(u64, String),
@@ -648,7 +648,7 @@ pub struct Workspace {
     pub parent_changes: Arc<Vec<ParentChangesGroup>>,
     pub selected_file: Option<PathBuf>,
     pub selected_file_parent: Option<String>,
-    pub diff: Option<Arc<str>>,
+    pub diff: Option<Arc<crate::diff_encoding::DiffText>>,
     #[cfg(feature = "desktop")]
     pub image_diff: Option<crate::image_diff::Request>,
     pub diff_full_context: bool,
@@ -2186,7 +2186,7 @@ impl Workspace {
                 let key = self.browse.pending_patch.take();
                 self.diff = match data {
                     Ok(text) => {
-                        let patch: Arc<str> = text.into();
+                        let patch: Arc<crate::diff_encoding::DiffText> = text.into();
                         if let Some(key) = key {
                             self.browse.patches.put(key, &patch);
                         }

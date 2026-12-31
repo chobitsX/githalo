@@ -12,6 +12,10 @@ pub struct WorkingEditSource {
 impl ChangeDiff {
     pub fn can_edit_worktree(&self) -> bool {
         self.side == DiffSide::Unstaged
+            && self.text.info.old.is_editable()
+            && self.text.info.new.is_editable()
+            && !self.text.info.invalid
+            && !self.text.info.limited
             && matches!(
                 self.file.kind,
                 ChangeKind::Modified | ChangeKind::Added | ChangeKind::Untracked

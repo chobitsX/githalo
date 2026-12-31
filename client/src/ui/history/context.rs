@@ -439,7 +439,7 @@ impl DesktopView {
         let Some(layout) = patch.context.as_ref() else {
             return;
         };
-        if patch.context_busy.get().is_some() {
+        if patch.encoding_busy() || patch.context_busy.get().is_some() {
             return;
         }
         let Some((root, oid, file)) = self.context_source(patch, target.tab) else {
@@ -450,6 +450,7 @@ impl DesktopView {
         let tab_size = patch.tab_size;
         let gaps = layout.gaps.clone();
         let cached = layout.source.get().cloned();
+        let choice = patch.encoding.choice.get();
         // Replacing a banner can move it away from a stationary pointer.
         // Retire its delayed tooltip before changing the list.
         self.tooltip_scope.invalidate();
@@ -460,7 +461,13 @@ impl DesktopView {
         let prepare = cx.background_spawn(async move {
             let source = match cached {
                 Some(source) => source,
-                None => Arc::new(ContextLines::read(&root, &oid, &file.path)?),
+                None => {
+                    let mut source = ContextLines::read(&root, &oid, &file.path)?;
+                    if let Some((c, _)) = choice {
+                        source.encoding = c;
+                    }
+                    Arc::new(source)
+                }
             };
             let expanded = gaps.expand(&source, id, direction)?;
             let parsed = expanded
@@ -523,6 +530,7 @@ impl DesktopView {
                     Some(c) => c.anchor.and_then(|a| a.restore(target.split, start_row)),
                 };
                 let mut anchor = None;
+                new.encoding.choice.set(choice);
                 new.h_scroll.0.borrow_mut().offset_x = old.h_scroll.offset();
                 let count = |p: &ParsedPatch| {
                     if target.split {

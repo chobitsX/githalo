@@ -50,6 +50,7 @@ pub(super) use containing::ContainingPopup;
 use containing::ContainingRefLayout;
 pub(super) mod context;
 mod dock;
+pub(super) mod encoding;
 mod file_change;
 mod file_tabs;
 mod fullscreen;
@@ -3540,6 +3541,8 @@ impl DesktopView {
             );
         }
         if !picture {
+            bar =
+                bar.children(self.encoding_button(encoding::Target::History, width < px(900.), cx));
             if layout.whitespace {
                 bar = bar.child(self.diff_whitespace_controls("commit-diff-ws", true, cx));
             }
@@ -3762,6 +3765,7 @@ impl DesktopView {
         if self.workspace.image_diff.is_some() {
             return items;
         }
+        items.extend(self.encoding_entry(encoding::Target::History, cx));
         items.push(menu_rule());
         items.push(menu_item(
             "diff-auto-width",
@@ -4558,6 +4562,7 @@ pub(super) struct HistoryDetails {
     prepared_tree: Option<ChangeTree>,
     patch: Option<Rc<ParsedPatch>>,
     patch_loader: PatchLoader,
+    encoding_choice: Option<githalo::project_files::TextEncoding>,
     prepared_patch: Option<PatchData>,
     pending_transfer: Option<Box<file_change::Summary>>,
     log_cache: RefCell<LogViewCache>,
@@ -4903,8 +4908,13 @@ impl HistoryDetails {
             || self.selection.commits != commits
             || self.selection.file != workspace.selected_file
             || self.selection.file_parent != workspace.selected_file_parent;
+        if changed_file {
+            self.encoding_choice = None;
+        } else if let Some(p) = &self.patch {
+            self.encoding_choice = p.manual_encoding();
+        }
         let mut diff_loading = workspace.diff_loading;
-        let mut diff = workspace.diff.as_deref();
+        let mut diff = workspace.diff.as_deref().map(|s| &**s);
         let reused = if changed_file && !diff_loading && !preparing {
             self.changes
                 .selected(workspace)
@@ -4931,7 +4941,7 @@ impl HistoryDetails {
                 let path = workspace.selected_file.clone();
                 let file = self.selected_change(workspace).cloned();
                 self.prepared_patch = self.patch_loader.prepare_with(
-                    workspace.patch_request(),
+                    PatchRequest::for_view(workspace.patch_request(), text, self.encoding_choice),
                     text,
                     |s| s,
                     move |source, tab, current| match file {
@@ -6053,6 +6063,7 @@ pub(super) struct PatchRows {
     pub(super) unified_block_starts: Vec<Option<(usize, DiffBlockKind)>>,
     /// Precomputed unified line indices of every contiguous diff block for O(1) ↑/↓ navigation.
     pub(super) unified_block_rows: Vec<usize>,
+    pub(super) hunk_rows: Vec<usize>,
     /// 统一视图下每个差异块的行范围，供右侧缩略标尺与点击跳转使用。
     pub(super) unified_diff_blocks: Arc<Vec<DiffBlockMark>>,
     pub(super) split_rows: Vec<SplitDiffRow>,
@@ -6068,6 +6079,10 @@ pub(super) struct PatchRows {
 }
 
 pub(super) struct PatchData {
+    encoding: Option<(
+        githalo::project_files::TextEncoding,
+        githalo::diff_encoding::EncodingInfo,
+    )>,
     context: Option<Box<context::Layout>>,
     summary: Option<Box<file_change::Summary>>,
     rows: PatchRows,
@@ -6083,6 +6098,7 @@ impl std::ops::Deref for PatchData {
 impl PatchData {
     pub(super) fn finish(self) -> (ParsedPatch, Option<DiffSyntaxJob>) {
         let mut patch = ParsedPatch::from_rows(Arc::new(self.rows), None);
+        patch.encoding.choice.set(self.encoding);
         patch.context = self.context;
         patch.summary = self.summary;
         let job = patch.prepare_rehighlight();
@@ -6095,10 +6111,40 @@ fn large_patch(text: &str) -> bool {
     text.len() > 96 * 1024 || (text.len() > 2048 && text.match_indices('\n').nth(2048).is_some())
 }
 
+type ManualEncoding = githalo::project_files::TextEncoding;
+
+pub(super) struct PatchRequest {
+    id: u64,
+    decode: Option<(githalo::diff_encoding::DiffText, ManualEncoding)>,
+}
+impl PatchRequest {
+    pub(super) fn for_view(
+        id: u64,
+        source: &githalo::diff_encoding::DiffText,
+        choice: Option<ManualEncoding>,
+    ) -> Self {
+        Self {
+            id,
+            decode: choice.map(|c| (source.clone(), c)),
+        }
+    }
+}
+impl From<u64> for PatchRequest {
+    fn from(id: u64) -> Self {
+        Self { id, decode: None }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct PatchLoader {
     task: Option<gpui::Task<()>>,
-    key: Option<(u64, usize, u8, githalo::i18n::Locale)>,
+    key: Option<(
+        u64,
+        usize,
+        u8,
+        githalo::i18n::Locale,
+        Option<ManualEncoding>,
+    )>,
     ready: Rc<RefCell<Option<PatchData>>>,
     owner: Option<Arc<()>>,
 }
@@ -6117,7 +6163,7 @@ impl PatchLoader {
 
     pub(super) fn prepare<T: Send + Sync + ?Sized + 'static>(
         &mut self,
-        id: u64,
+        request: impl Into<PatchRequest>,
         owner: &Arc<T>,
         text: fn(&T) -> &str,
         path: Option<&Path>,
@@ -6126,7 +6172,7 @@ impl PatchLoader {
     ) -> Option<PatchData> {
         let path = path.map(Path::to_owned);
         self.prepare_with(
-            id,
+            request.into(),
             owner,
             text,
             move |source, tab, current| {
@@ -6139,7 +6185,7 @@ impl PatchLoader {
 
     fn prepare_with<T: Send + Sync + ?Sized + 'static>(
         &mut self,
-        id: u64,
+        request: PatchRequest,
         owner: &Arc<T>,
         text: fn(&T) -> &str,
         parse: impl FnOnce(&str, u8, &dyn Fn() -> bool) -> Option<PatchData> + Send + 'static,
@@ -6148,15 +6194,16 @@ impl PatchLoader {
     ) -> Option<PatchData> {
         let tab = code_style::tab_size();
         let source = text(owner);
-        if !large_patch(source) {
+        if request.decode.is_none() && !large_patch(source) {
             self.cancel();
             return parse(source, tab, &|| true);
         }
         let key = (
-            id,
+            request.id,
             Arc::as_ptr(owner) as *const () as usize,
             tab,
             githalo::i18n::current_locale(),
+            request.decode.as_ref().map(|(_, c)| *c),
         );
         if self.key == Some(key) {
             let result = self.ready.borrow_mut().take();
@@ -6174,9 +6221,17 @@ impl PatchLoader {
         let token = Arc::new(());
         let weak = Arc::downgrade(&token);
         self.owner = Some(token);
-        let job = cx
-            .background_executor()
-            .spawn(async move { parse(text(&source), tab, &|| weak.strong_count() != 0) });
+        let job = cx.background_executor().spawn(async move {
+            let current = || weak.strong_count() != 0;
+            if let Some((input, choice)) = request.decode {
+                let (display, info) = input.display(Some(choice), &current)?;
+                let mut data = parse(&display, tab, &current)?;
+                data.encoding = Some((choice, info));
+                Some(data)
+            } else {
+                parse(text(&source), tab, &current)
+            }
+        });
         self.task = Some(cx.spawn(async move |view, cx| {
             let Some(data) = job.await else { return };
             *ready.borrow_mut() = Some(data);
@@ -6190,6 +6245,7 @@ impl PatchLoader {
 }
 
 pub(super) struct ParsedPatch {
+    encoding: encoding::Display,
     context: Option<Box<context::Layout>>,
     context_busy: Cell<Option<usize>>,
     compact: Option<context::Compact>,
@@ -6217,6 +6273,7 @@ impl ParsedPatch {
     fn from_rows(rows: Arc<PatchRows>, syntax: Option<Arc<PatchSyntax>>) -> Self {
         Self {
             context: None,
+            encoding: Default::default(),
             context_busy: Cell::new(None),
             compact: None,
             summary: None,
@@ -8730,7 +8787,7 @@ impl PatchData {
         type PendingSplitCell = (Option<usize>, String, Vec<Range<usize>>, usize);
         let mut pending_removed: Vec<PendingSplitCell> = Vec::new();
         let mut pending_added: Vec<PendingSplitCell> = Vec::new();
-        let mut hunk_order: usize = 0;
+        let mut hunk_rows = Vec::new();
         let mut current_hunk_id: usize = 0;
         let mut current_path: Option<PathBuf> = initial_path.map(Path::to_path_buf);
 
@@ -8853,8 +8910,8 @@ impl PatchData {
                             omitted_target_line = Some(new_start);
                         }
                     }
-                    let order = hunk_order;
-                    hunk_order += 1;
+                    let order = hunk_rows.len();
+                    hunk_rows.push(index);
                     current_hunk_id += 1;
                     split_rows.push(SplitDiffRow::Banner {
                         text: text.clone().into(),
@@ -9029,7 +9086,9 @@ impl PatchData {
         Some(Self {
             context: None,
             summary: None,
+            encoding: None,
             rows: PatchRows {
+                hunk_rows,
                 payload_bytes,
                 line_index: PatchLineIndex {
                     multi: multiple_files.then(|| LayoutRows::new(lines.len(), &split_syntax_meta)),
@@ -9443,7 +9502,12 @@ fn merge_diff_highlights(
         let in_changed = changed_range
             .as_ref()
             .is_some_and(|r| r.start <= a && b <= r.end);
-        let fg = span.map_or(fallback_fg, |s| s.color);
+        // Dim syntax comments can disappear against a word-change fill.
+        let fg = if in_changed || in_selected {
+            theme().text
+        } else {
+            span.map_or(fallback_fg, |s| s.color)
+        };
         let bg = if in_selected {
             Some(rgb(sel_bg).into())
         } else if in_changed {
@@ -10289,6 +10353,7 @@ mod tests {
             "-const b = 2;\n",
             "+const b = 20;\n",
             "+const c = 30;\n",
+            "+const c2 = 31;\n",
             " const d = 4;\n",
             "-const removed = true;\n",
             " const e = 5;\n",
@@ -10300,7 +10365,7 @@ mod tests {
             "\\ No newline at end of file\n",
         );
         let patch = ParsedPatch::for_path(diff, Some(Path::new("sample.js")));
-        let apply_blocks = githalo::diff_apply::parse_diff_blocks(diff);
+        let apply_blocks = githalo::diff_apply::parse_diff_blocks(diff.as_bytes());
         assert_eq!(patch.diff_blocks.len(), apply_blocks.len());
         assert_eq!(patch.diff_blocks.len(), 3);
 

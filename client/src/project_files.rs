@@ -539,7 +539,7 @@ pub struct FileVersion {
 }
 
 impl FileVersion {
-    fn of(bytes: &[u8]) -> Self {
+    pub(crate) fn of(bytes: &[u8]) -> Self {
         Self {
             len: bytes.len() as u64,
             digest: Sha256::digest(bytes).into(),

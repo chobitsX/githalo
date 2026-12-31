@@ -121,7 +121,7 @@ pub struct ChangeDiff {
     pub head: ChangesHead,
     pub side: DiffSide,
     pub file: FileChange,
-    pub text: String,
+    pub text: crate::diff_encoding::DiffText,
     pub hunks: Vec<ChangeHunk>,
     pub full_context: bool,
     pub ignore_whitespace: bool,
@@ -293,6 +293,32 @@ pub fn update_index(
     lock.install(&index)
 }
 
+/// Reverting into the worktree also depends on the left side. Detect an
+/// externally changed index even when the on-disk file is byte-identical.
+pub fn revert_diff_block_to_worktree(
+    preview: &ChangeDiff,
+    block_index: usize,
+    append: bool,
+) -> Result<crate::diff_apply::ApplyBlockOutcome, String> {
+    if preview.side != DiffSide::Unstaged
+        || preview.ignore_whitespace
+        || block_index >= preview.text.block_count()
+    {
+        return Err(STALE_DIFF.get().into());
+    }
+    let target = &preview.worktree;
+    let repo = Repo::open(target)?;
+    let snapshot = repo.changes_for_file(None, &preview.file)?;
+    let current = repo.confirm_diff(target, None, &snapshot, preview)?;
+    crate::diff_apply::apply_diff_block_to_local_file(
+        &target.root,
+        &current.file.path,
+        &current.text,
+        block_index,
+        append,
+    )
+}
+
 /// Apply a single diff block (`block_index`) into the Git index:
 /// - For `DiffSide::Unstaged` (`Index` vs `Working Tree`): stages only that block from Working Tree into Index.
 /// - For `DiffSide::Staged` (`HEAD` vs `Index`): unstages only that block by applying HEAD's block into Index.
@@ -350,16 +376,20 @@ pub fn apply_diff_block_to_index(
         }
     };
 
+    let blocks_count = confirmed.text.block_count();
+    if block_index >= blocks_count {
+        return Err(STALE_DIFF.get().into());
+    }
     let updated_bytes = match confirmed.side {
         DiffSide::Staged => crate::diff_apply::apply_diff_block_to_bytes(
             &base_bytes,
-            &confirmed.text,
+            confirmed.text.raw(),
             block_index,
             append,
         )?,
         DiffSide::Unstaged => crate::diff_apply::apply_diff_block_to_left_bytes(
             &base_bytes,
-            &confirmed.text,
+            confirmed.text.raw(),
             block_index,
         )?,
     };
@@ -368,7 +398,6 @@ pub fn apply_diff_block_to_index(
         return Err(tr!(STAGING_SELECTED_HUNKS_DID_NOT_CHANGE_INDEX).into());
     }
 
-    let blocks_count = crate::diff_apply::parse_diff_blocks(&confirmed.text).len();
     let remove_from_index = ((confirmed.side == DiffSide::Staged
         && matches!(confirmed.file.kind, ChangeKind::Added))
         || (confirmed.side == DiffSide::Unstaged
@@ -376,9 +405,10 @@ pub fn apply_diff_block_to_index(
         && updated_bytes.is_empty()
         && blocks_count <= 1;
 
-    if remove_from_index {
+    let expected_oid = if remove_from_index {
         let paths: BTreeSet<&Path> = [path.as_path()].into_iter().collect();
         repo.set_paths(&index, &Entries::new(), &paths)?;
+        None
     } else {
         let oid_out = checked_input(
             repo.command(Some(&index))
@@ -395,10 +425,16 @@ pub fn apply_diff_block_to_index(
             &entry_data,
             tr!(STAGING_FAILED_UPDATE_INDEX_ENTRY_SELECTED_HUNK),
         )?;
-    }
+        Some(new_oid)
+    };
 
     let after = repo.entries(Some(&index))?;
     check_changed_paths(&before, &after, [path.as_path()])?;
+    match (expected_oid, single_entry(&after, path)) {
+        (Some(oid), Some(entry)) if entry.oid == oid && entry.mode == mode => {}
+        (None, None) if !after.contains_key(path) => {}
+        _ => return Err(STALE_INDEX.get().into()),
+    }
     if before == after {
         return Err(tr!(STAGING_SELECTED_HUNKS_DID_NOT_CHANGE_INDEX).into());
     }
@@ -810,7 +846,18 @@ impl<'a> Repo<'a> {
                 .args(file.paths());
             patch::read_preview_with_limit(&mut command, false, limit)?
         };
-        let (text, hunks) = patch.describe(matches!(file.kind, ChangeKind::Modified));
+        let (mut text, hunks) =
+            patch.describe(!effective_ignore_ws && matches!(file.kind, ChangeKind::Modified));
+        if !effective_ignore_ws
+            && matches!(
+                file.kind,
+                ChangeKind::Modified | ChangeKind::Added | ChangeKind::Deleted
+            )
+        {
+            text.enable_blocks(
+                (side == DiffSide::Unstaged).then_some((&self.worktree.root, &file.path)),
+            );
+        }
         Ok(ChangeDiff {
             worktree: self.worktree.clone(),
             head: snapshot.head.clone(),
@@ -847,7 +894,15 @@ impl<'a> Repo<'a> {
                 ignore_whitespace: shown.ignore_whitespace,
             },
         )?;
-        if current != *shown {
+        // Display choices, locale and preview budget are not part of write authority.
+        if current.patch != shown.patch
+            || current.file != shown.file
+            || current.side != shown.side
+            || current.full_context != shown.full_context
+            || current.ignore_whitespace != shown.ignore_whitespace
+            || current.identity != shown.identity
+            || current.head != shown.head
+        {
             return Err(STALE_DIFF.get().into());
         }
         Ok(current)

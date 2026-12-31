@@ -199,6 +199,7 @@ impl DiffRange {
                 history::compare_working_tree_file_diff_with_options(root, id, file, options)
             }
         }
+        .map(|s| s.to_string())
     }
     fn image(&self, target: &WorktreeTarget, file: &ChangedFile, revision: u64) -> Option<Request> {
         let (from, to) = match self {

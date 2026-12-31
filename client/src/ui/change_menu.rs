@@ -1,6 +1,7 @@
 //! Context menu, multi-tab Diff / Repository Version viewers, and dialogs for changed files
 //! inside the Commit Log details tree (Rebased 1.1.24 parity).
 
+use super::history::encoding::Target as EncodingTarget;
 use githalo::i18n::msg;
 use githalo::tr;
 use githalo::tr_format;
@@ -108,7 +109,7 @@ pub(super) enum CustomMainTabKind {
         error: Option<String>,
         empty_notice: Option<String>,
         ignored_ws_empty: bool,
-        raw_diff: Option<std::sync::Arc<str>>,
+        raw_diff: Option<std::sync::Arc<githalo::diff_encoding::DiffText>>,
         images: Option<Box<githalo::image_diff::Request>>,
         diff_applicable: bool,
         local_file_exists: bool,
@@ -118,7 +119,7 @@ pub(super) enum CustomMainTabKind {
         diff_block_idx: usize,
         scroll: UniformListScrollHandle,
         /// Exact previous local-file byte snapshots for one-click undo after block apply.
-        undo_stack: Vec<Option<Vec<u8>>>,
+        undo_stack: Vec<diff_apply::ApplyBlockOutcome>,
         source: Box<DiffTabSource>,
     },
     RepoVersion {
@@ -398,7 +399,8 @@ pub(super) struct CreatePatchDialog {
     pub(super) files: Vec<ChangedFile>,
     pub(super) default_filename: String,
     pub(super) loading: bool,
-    pub(super) patch_text: Option<String>,
+    request: Rc<()>,
+    pub(super) patch_text: Option<std::sync::Arc<history::FilePatch>>,
     pub(super) error: Option<String>,
     pub(super) saved_notice: Option<String>,
 }
@@ -1818,8 +1820,11 @@ impl DesktopView {
                             githalo::code_style::tab_size(),
                         )
                     });
-                    let applicable =
-                        !ignore_whitespace && diff_apply::is_diff_applicable(&cmp.diff);
+                    let applicable = !ignore_whitespace
+                        && cmp.diff.block_count() > 0
+                        && data
+                            .as_ref()
+                            .is_some_and(|p| p.diff_blocks.len() == cmp.diff.block_count());
                     Ok::<_, String>((cmp, data, applicable))
                 })
                 .await;
@@ -2093,6 +2098,13 @@ impl DesktopView {
         if !self.daily_can_write() || self.diff_ignore_whitespace {
             return;
         }
+        if let Some(entry) = self.custom_tabs.find(tab_id)
+            && let CustomMainTabKind::Diff { patch, path, .. } = &entry.kind
+            && (patch.as_ref().is_none_or(|p| p.encoding_blocked())
+                || self.file_viewer_ui.is_dirty(path, cx))
+        {
+            return;
+        }
         let Some((target, oids, file, use_before, parent_oid, local_path, raw_diff)) = ({
             let Some(tab) = self.custom_tabs.find_mut(tab_id) else {
                 return;
@@ -2168,11 +2180,11 @@ impl DesktopView {
                                 .as_ref()
                                 .is_none_or(|b| b.len() <= MAX_LOCAL_DIFF_UNDO_BYTES);
                             if cacheable {
-                                undo_stack.push(outcome.previous_bytes);
+                                undo_stack.push(outcome);
                                 while undo_stack.len() > MAX_LOCAL_DIFF_UNDO_STEPS
                                     || (undo_stack
                                         .iter()
-                                        .map(|e| e.as_ref().map_or(0, Vec::len))
+                                        .map(|e| e.previous_bytes.as_ref().map_or(0, Vec::len))
                                         .sum::<usize>()
                                         > MAX_LOCAL_DIFF_UNDO_TOTAL_BYTES
                                         && undo_stack.len() > 1)
@@ -2265,7 +2277,7 @@ impl DesktopView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    diff_apply::restore_local_file_bytes(&root, &write_path, snapshot.as_deref())
+                    diff_apply::restore_local_file_bytes(&root, &write_path, &snapshot)
                         .map_err(|err| (err, snapshot))
                 })
                 .await;
@@ -2554,6 +2566,7 @@ impl DesktopView {
                 };
                 let can_apply_blocks = images.is_none()
                     && local_actions.is_some()
+                    && patch.as_ref().is_some_and(|p| !p.encoding_blocked())
                     && *diff_applicable
                     && !self.diff_ignore_whitespace;
                 let writable = self.daily_can_write();
@@ -2704,7 +2717,8 @@ impl DesktopView {
                         })
                     })
                     .when(images.is_none(), |bar| {
-                        bar.child(self.diff_whitespace_controls("custom-diff-ws", true, cx))
+                        bar.children(self.encoding_button(EncodingTarget::Tab(tab_id), true, cx))
+                            .child(self.diff_whitespace_controls("custom-diff-ws", true, cx))
                             .child(self.diff_context_toggle(
                                 "custom-diff-context",
                                 super::history::context::Mode::history(
@@ -3266,7 +3280,10 @@ impl DesktopView {
             DiffTabSource::LocalCompare { .. } => true,
             DiffTabSource::CommitFile { contiguous, .. } => *contiguous,
         };
-        let can_apply_blocks = images.is_none() && local_actions.is_some() && *diff_applicable;
+        let can_apply_blocks = images.is_none()
+            && local_actions.is_some()
+            && *diff_applicable
+            && patch.as_ref().is_some_and(|p| !p.encoding_blocked());
         let writable = self.daily_can_write();
         let refresh_enabled = !*loading && !*applying_block;
         let undo_enabled = undo_count > 0 && writable && refresh_enabled;
@@ -3413,7 +3430,8 @@ impl DesktopView {
                 })
             })
             .when(images.is_none(), |bar| {
-                bar.child(self.diff_whitespace_controls("fs-custom-diff-ws", true, cx))
+                bar.children(self.encoding_button(EncodingTarget::Tab(tab_id), true, cx))
+                    .child(self.diff_whitespace_controls("fs-custom-diff-ws", true, cx))
                     .child(self.diff_context_toggle(
                         "fs-custom-diff-context",
                         super::history::context::Mode::history(
@@ -3892,8 +3910,10 @@ impl DesktopView {
         };
         let default_filename = format!("{stem}-{short}.patch");
 
+        let request = Rc::new(());
         self.open_confirmation(
             Dialog::CreatePatch(CreatePatchDialog {
+                request: request.clone(),
                 target: target.clone(),
                 files: files.clone(),
                 default_filename,
@@ -3921,14 +3941,16 @@ impl DesktopView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                if let Some(Overlay::Dialog(Dialog::CreatePatch(dialog))) = &mut view.overlay {
+                if let Some(Overlay::Dialog(Dialog::CreatePatch(dialog))) = &mut view.overlay
+                    && Rc::ptr_eq(&request, &dialog.request)
+                {
                     dialog.loading = false;
                     match result {
-                        Ok(text) if text.trim().is_empty() => {
+                        Ok(text) if text.bytes.is_empty() => {
                             dialog.error = Some(tr!(CHANGE_NO_PATCH_DIFF_GENERATED).to_owned());
                         }
                         Ok(text) => {
-                            dialog.patch_text = Some(text);
+                            dialog.patch_text = Some(text.into());
                             dialog.error = None;
                         }
                         Err(e) => {
@@ -3950,8 +3972,8 @@ impl DesktopView {
     ) -> Div {
         let preview_h = (viewport_height * 0.45).clamp(px(180.), px(360.));
         let stats = form.patch_text.as_ref().map(|text| {
-            let lines = text.lines().count();
-            let bytes = format_bytes(text.len() as u64);
+            let lines = text.lines;
+            let bytes = format_bytes(text.bytes.len() as u64);
             tr_format!(
                 ChangePatchStatistics,
                 count = form.files.len(),
@@ -3960,6 +3982,7 @@ impl DesktopView {
             )
         });
         let has_patch = form.patch_text.is_some();
+        let can_copy = form.patch_text.as_ref().is_some_and(|text| text.can_copy);
 
         let preview: AnyElement = if form.loading {
             div()
@@ -3972,17 +3995,7 @@ impl DesktopView {
                 .child(empty(err.clone()))
                 .into_any_element()
         } else if let Some(text) = &form.patch_text {
-            const PREVIEW_LINE_CAP: usize = 300;
-            let lines: Vec<&str> = text.lines().take(PREVIEW_LINE_CAP).collect();
-            let total_lines = text.lines().count();
-            let truncated = total_lines > PREVIEW_LINE_CAP;
-            let mut snippet = lines.join("\n");
-            if truncated {
-                snippet.push_str(&tr_format!(
-                    ChangeOmittedLines,
-                    value = total_lines - PREVIEW_LINE_CAP
-                ));
-            }
+            let snippet = text.preview.clone();
             div()
                 .id("create-patch-preview")
                 .h(preview_h)
@@ -4022,6 +4035,13 @@ impl DesktopView {
                     ),
             )
             .child(preview)
+            .when(has_patch && !can_copy, |panel| {
+                panel.child(
+                    elide(tr!(DIFF_PATCH_SAVE_ORIGINAL))
+                        .text_color(rgb(theme().muted))
+                        .text_size(px(12.)),
+                )
+            })
             .children(form.saved_notice.clone().map(|msg| {
                 div()
                     .text_size(px(12.))
@@ -4044,13 +4064,15 @@ impl DesktopView {
                             "copy-create-patch",
                             tr!(CHANGE_COPY_CLIPBOARD),
                             false,
-                            has_patch,
+                            can_copy,
                         )
-                        .when(has_patch, |btn| {
+                        .when(can_copy, |btn| {
                             btn.on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(Overlay::Dialog(Dialog::CreatePatch(d))) =
                                     &mut view.overlay
-                                    && let Some(text) = d.patch_text.clone()
+                                    && let Some(data) = &d.patch_text
+                                    && data.can_copy
+                                    && let Ok(text) = String::from_utf8(data.bytes.clone())
                                 {
                                     cx.write_to_clipboard(ClipboardItem::new_string(text));
                                     d.saved_notice =
@@ -4102,7 +4124,7 @@ impl DesktopView {
             let dest_write = dest.clone();
             let write_res = cx
                 .background_executor()
-                .spawn(async move { std::fs::write(&dest_write, patch_text.as_bytes()) })
+                .spawn(async move { std::fs::write(&dest_write, &patch_text.bytes) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match write_res {
