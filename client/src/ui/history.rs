@@ -3,7 +3,7 @@ use githalo::tr;
 use githalo::tr_format;
 use std::cell::{Cell, Ref, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::ffi::OsString;
+
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -42,6 +42,8 @@ use super::{
     DesktopView, LogExtendNext, LogExtendPrev, LogSelectAll, LogSelectNext, LogSelectPrev, MainPane,
 };
 
+mod changes;
+use changes::{ChangeRow, ChangeTree, FileIndex, FileOrder, Section};
 mod columns;
 mod containing;
 pub(super) use containing::ContainingPopup;
@@ -50,6 +52,8 @@ pub(super) mod context;
 mod dock;
 mod file_change;
 mod file_tabs;
+mod fullscreen;
+pub(super) use fullscreen::Reader;
 mod hosted;
 mod portraits;
 mod preview;
@@ -2227,7 +2231,7 @@ impl DesktopView {
             )
             .into_any_element();
         }
-        let count = self.history_details.changes.rows.len();
+        let count = self.history_details.changes.len();
         div()
             .id("changes")
             .role(Role::Tree)
@@ -2254,48 +2258,43 @@ impl DesktopView {
     fn change_items(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         range
             .filter_map(|visible_index| {
-                match self.history_details.changes.rows.get(visible_index)? {
+                let details = &self.history_details;
+                let row = details.changes.row(visible_index)?;
+                match row {
                     ChangeRow::Directory {
-                        path,
+                        id,
                         depth,
                         expanded,
-                    } => Some(self.change_directory(path, *depth, *expanded, cx)),
-                    ChangeRow::File {
-                        source_index,
-                        depth,
                     } => {
-                        let file = self.history_details.frame.files.get(*source_index)?;
-                        Some(self.change_file(file, *source_index, visible_index, *depth, None, cx))
+                        let path = details.changes.directory(id, &details.frame.files)?;
+                        Some(self.change_directory(id, &path, depth, expanded, cx))
                     }
                     ChangeRow::ParentHeader {
                         group_index,
-                        parent_index,
-                        parent_oid,
-                        file_count,
                         expanded,
-                    } => Some(self.change_parent_header(
-                        *group_index,
-                        *parent_index,
-                        parent_oid,
-                        *file_count,
-                        *expanded,
-                        cx,
-                    )),
-                    ChangeRow::ParentFile {
-                        group_index,
-                        file_index,
-                        depth,
                     } => {
-                        let group = self.history_details.frame.parents.get(*group_index)?;
-                        let file = group.files.get(*file_index)?;
-                        Some(self.change_file(
-                            file,
-                            1_000_000 + group_index * 10_000 + file_index,
-                            visible_index,
-                            *depth,
-                            Some(group.parent_oid.clone()),
+                        let group = details.frame.parents.get(group_index)?;
+                        Some(self.change_parent_header(
+                            group_index,
+                            group.parent_index,
+                            &group.parent_oid,
+                            group.files.len(),
+                            expanded,
                             cx,
                         ))
+                    }
+                    _ => {
+                        let index = row.file()?;
+                        let (file, parent, depth) = if let Some(group) = index.group {
+                            let g = details.frame.parents.get(group)?;
+                            (g.files.get(index.source)?, Some(g.parent_oid.clone()), 1)
+                        } else {
+                            let ChangeRow::File { depth, .. } = row else {
+                                return None;
+                            };
+                            (details.frame.files.get(index.source)?, None, depth)
+                        };
+                        Some(self.change_file(file, index, visible_index, depth, parent, cx))
                     }
                 }
             })
@@ -2321,7 +2320,6 @@ impl DesktopView {
     ) -> AnyElement {
         let short = short_oid(parent_oid);
         let label = tr_format!(LogChangesParent, parent_index, short, file_count);
-        let key = parent_oid.to_owned();
         file_row(0)
             .id(("change-parent-group", group_index))
             .role(Role::TreeItem)
@@ -2350,7 +2348,9 @@ impl DesktopView {
             )
             .when(!self.history_details.holding, |row| {
                 row.on_click(cx.listener(move |view, _, _, cx| {
-                    view.history_details.changes.toggle_parent(&key);
+                    view.history_details
+                        .changes
+                        .toggle(Section::Parent(group_index));
                     cx.notify();
                 }))
             })
@@ -2359,6 +2359,7 @@ impl DesktopView {
 
     fn change_directory(
         &self,
+        folder: usize,
         path: &Path,
         depth: usize,
         expanded: bool,
@@ -2389,7 +2390,7 @@ impl DesktopView {
             .when(!self.history_details.holding, |row| {
                 row.on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
                     if event.click_count() == 1 {
-                        view.history_details.changes.toggle(&path);
+                        view.history_details.changes.toggle(Section::Folder(folder));
                         cx.notify();
                     }
                 }))
@@ -2427,7 +2428,7 @@ impl DesktopView {
     fn change_file(
         &self,
         file: &ChangedFile,
-        source_index: usize,
+        index: FileIndex,
         visible_index: usize,
         depth: usize,
         parent_oid: Option<String>,
@@ -2438,23 +2439,21 @@ impl DesktopView {
             && self.workspace.selected_file_parent == parent_oid;
         let name = file_change::row_name(file);
         let transfer = file_change::Transfer::from_file(file);
-        let location = file.previous_path.as_ref().map_or_else(
-            || path.display().to_string(),
-            |old| format!("{} → {}", old.display(), path.display()),
-        );
-        let location = if let Some(t) = transfer {
-            format!("{}  ·  {}  ·  {}", location, t.similarity(), file.status)
-        } else {
-            location
-        };
-        let location = SharedString::from(location);
+        let location = file_location(file);
+        let browse = self.workspace.browse_request();
         let hover_loc = location.clone();
         let click_path = path.clone();
         let click_parent = parent_oid.clone();
         let ctx_file = file.clone();
         let ctx_parent = parent_oid;
         file_row(depth)
-            .id(("change-file", source_index))
+            .id(match index.group {
+                Some(g) => gpui::ElementId::from((
+                    gpui::ElementId::from(("change-group", g)),
+                    index.source.to_string(),
+                )),
+                None => gpui::ElementId::from(("change-file", index.source)),
+            })
             .role(Role::TreeItem)
             .aria_label(name.clone())
             .aria_level(depth + 1)
@@ -2490,17 +2489,19 @@ impl DesktopView {
                             != Some(&click_path)
                             || view.workspace.selected_file_parent != click_parent;
                         if file_changed {
-                            if let Some(parent) = click_parent.clone() {
-                                view.dispatch(
-                                    Action::SelectParentFile {
-                                        parent_oid: parent,
-                                        path: click_path.clone(),
-                                    },
-                                    cx,
-                                );
-                            } else {
-                                view.dispatch(Action::SelectFile(click_path.clone()), cx);
+                            if browse != view.workspace.browse_request()
+                                || !view
+                                    .history_details
+                                    .frame
+                                    .file(index)
+                                    .is_some_and(|(f, g)| {
+                                        f.path == click_path
+                                            && g.map(|p| &p.parent_oid) == click_parent.as_ref()
+                                    })
+                            {
+                                return;
                             }
+                            view.pick_history_file(index, false, cx);
                             if view.workspace.selected_file.as_ref() != Some(&click_path)
                                 || view.workspace.selected_file_parent != click_parent
                             {
@@ -3000,6 +3001,46 @@ impl DesktopView {
         path: &Path,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if place != DiffPlace::Fullscreen
+            && let Some(old) = self.returning_patch(side_by_side, cx)
+        {
+            return old;
+        }
+        if let Some(error) = &self.workspace.diff_error {
+            let tag = self.workspace.patch_request();
+            let label = tr_format!(CommonFailedReadDiff, e = error);
+            return div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .items_center()
+                .justify_center()
+                .px(px(14.))
+                .child(
+                    elide(label.clone())
+                        .id("history-diff-error")
+                        .text_size(px(12.))
+                        .text_color(rgb(theme().muted))
+                        .max_w_full()
+                        .tooltip(tooltip(label)),
+                )
+                .child(
+                    text_button("history-diff-retry", tr!(COMMON_RETRY), false).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            if v.workspace.patch_request() == tag
+                                && let Some(index) =
+                                    v.history_details.changes.selected(&v.workspace)
+                            {
+                                v.pick_history_file(index, true, cx);
+                            }
+                        }),
+                    ),
+                )
+                .into_any_element();
+        }
         if let Some(request) = &self.workspace.image_diff {
             return self.image_preview(request, width < px(580.), cx);
         }
@@ -3052,6 +3093,9 @@ impl DesktopView {
                     if let Some(row) = patch.map_layout_row(top, split, side_by_side) {
                         scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
                     }
+                }
+                if place == DiffPlace::Fullscreen {
+                    patch.sync_layout(scroll, side_by_side, true);
                 }
                 let on_expand_omitted: Option<ExpandOmittedFn> =
                     (!self.workspace.diff_full_context).then(|| {
@@ -3138,25 +3182,27 @@ impl DesktopView {
         let Some(dest) = dest else {
             return;
         };
-        let Some(change) = order.at(files, dest) else {
+        if order.at(files, dest).is_none() {
             return;
-        };
-        let row = order.visible_row(dest);
-        let path = change.path.clone();
-        if let Some(parent_oid) = self.workspace.selected_file_parent.clone() {
-            self.dispatch(Action::SelectParentFile { parent_oid, path }, cx);
-        } else {
-            self.dispatch(Action::SelectFile(path), cx);
         }
-        if let Some(row) = row {
-            self.change_scroll
-                .scroll_to_item(row, ScrollStrategy::Nearest);
+        let index = FileIndex {
+            group: self.history_details.changes.group(&self.workspace),
+            source: order.source(dest),
+        };
+        if self.fullscreen_diff == Some(super::FullscreenDiffSource::Commit) {
+            self.reader_select(index, cx);
+        } else {
+            self.pick_history_file(index, false, cx);
+            if let Some(row) = self.history_details.changes.visible(index) {
+                self.change_scroll
+                    .scroll_to_item(row, ScrollStrategy::Nearest);
+            }
         }
     }
 
     pub(super) fn render_fullscreen_commit_diff(
         &self,
-        width: Pixels,
+        _width: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
         let Some(path) = self.workspace.selected_file.clone() else {
@@ -3173,19 +3219,7 @@ impl DesktopView {
                 )
                 .child(empty(tr!(LOG_NO_FILE_SELECTED)));
         };
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .bg(rgb(theme().panel))
-            .child(self.commit_diff_toolbar(&path, width, DiffPlace::Fullscreen, cx))
-            .child(self.render_commit_patch_body(
-                self.split_for_width(width),
-                DiffPlace::Fullscreen,
-                width,
-                &path,
-                cx,
-            ))
+        self.commit_reader_body(&path, cx)
     }
 
     fn main_commit_patch(
@@ -3212,6 +3246,9 @@ impl DesktopView {
     }
 
     fn compare_current_commit_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reader_pending() {
+            return;
+        }
         let Some(wt) = self.active_worktree().cloned() else {
             return;
         };
@@ -3248,6 +3285,9 @@ impl DesktopView {
     }
 
     fn inspect_current_commit_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reader_pending() {
+            return;
+        }
         if let Some(path) = self.workspace.selected_file.clone() {
             let rev = self
                 .workspace
@@ -3265,17 +3305,27 @@ impl DesktopView {
         place: DiffPlace,
         cx: &mut Context<Self>,
     ) -> Div {
-        let picture = self.workspace.image_diff.is_some()
+        let waiting = place == DiffPlace::Fullscreen && self.reader_pending();
+        let picture = self.reader_picture()
             || (!self.workspace.changes_contiguous && githalo::image_diff::supported(path));
         let layout = CommitTools::for_width(place, width, self.ui_scale as f32 / 100.);
         let inline = place.inline();
-        let split = self.split_for_width(width);
+        let split = if place == DiffPlace::Fullscreen {
+            self.diff_side_by_side
+        } else {
+            self.split_for_width(width)
+        };
         let narrow = inline && narrow_preview(width);
         let review = place == DiffPlace::Review;
         let compact_tools = inline && width < px(300.);
         let fullscreen = place == DiffPlace::Fullscreen;
         let (order, files) = self.commit_file_order();
-        let pos = order.positions.get(path).copied();
+        let pos = self
+            .workspace
+            .selected_file
+            .as_ref()
+            .and_then(|path| order.positions.get(path))
+            .copied();
         let count = files.len();
         let multi = self.workspace.selected_commits.len();
         let can_full = if picture {
@@ -3283,7 +3333,7 @@ impl DesktopView {
         } else {
             multi <= 1 || self.workspace.changes_contiguous
         };
-        let diff_count = self.history_details.patch.as_ref().map_or(0, |p| {
+        let diff_count = self.reader_patch().map_or(0, |p| {
             if split {
                 p.diff_blocks.len()
             } else {
@@ -3303,6 +3353,9 @@ impl DesktopView {
                 .border_b_1()
                 .border_color(rgb(theme().border))
         };
+        if fullscreen && self.history_details.changes.total > 1 {
+            bar = bar.child(self.reader_toggle(cx));
+        }
         if review {
             bar = bar.child(
                 command_button("return-to-history", tr!(LOG_BACK_HISTORY), false, true)
@@ -3320,13 +3373,13 @@ impl DesktopView {
                 ("next-commit-diff", "↓", tr!(COMMON_NEXT_DIFFERENCE), 1),
             ] {
                 bar = bar.child(
-                    command_button(id, glyph, false, diff_count > 0)
+                    command_button(id, glyph, false, !waiting && diff_count > 0)
                         .aria_label(label)
                         .tooltip(tooltip(label.to_owned()))
                         .h(px(23.))
                         .w(px(24.))
                         .px_0()
-                        .when(diff_count > 0, |btn| {
+                        .when(!waiting && diff_count > 0, |btn| {
                             btn.on_click(cx.listener(move |view, _, _, cx| {
                                 view.jump_commit_diff_block(delta, cx);
                             }))
@@ -3335,7 +3388,7 @@ impl DesktopView {
             }
             bar = bar.child(vertical_rule());
         }
-        if !inline && (!review || width >= px(450.)) {
+        if !inline && (!review || width >= px(450.)) && (!fullscreen || count > 1) {
             for (id, glyph, label, next) in [
                 (
                     "prev-commit-file",
@@ -3386,17 +3439,32 @@ impl DesktopView {
         let details = !inline && layout.metadata;
         bar = bar.child(
             path_area
+                .when(
+                    waiting && self.workspace.selected_file.as_deref() != Some(path),
+                    |area| {
+                        area.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_color(rgb(theme().muted))
+                                .text_size(px(11.))
+                                .child(tr!(LOG_READER_SHOWING)),
+                        )
+                    },
+                )
                 .when(details, |area| {
-                    area.when_some(pos.and_then(|i| order.at(files, i)), |area, file| {
-                        area.child(pill(
-                            file_change::Transfer::from_file(file)
-                                .map_or(file.status.as_str(), |t| t.label())
-                                .to_owned(),
-                            theme().accent_bg,
-                            theme().accent_border,
-                            theme().link,
-                        ))
-                    })
+                    area.when_some(
+                        order.positions.get(path).and_then(|&i| order.at(files, i)),
+                        |area, file| {
+                            area.child(pill(
+                                file_change::Transfer::from_file(file)
+                                    .map_or(file.status.as_str(), |t| t.label())
+                                    .to_owned(),
+                                theme().accent_bg,
+                                theme().accent_border,
+                                theme().link,
+                            ))
+                        },
+                    )
                     .when(multi > 1, |area| {
                         let label = match self.workspace.changes_contiguous {
                             true => tr_format!(LogCommitsNet, multi),
@@ -3416,16 +3484,16 @@ impl DesktopView {
                     } else {
                         path_label.clone()
                     })
-                    .when(review, |label| label.text_ellipsis_middle())
+                    .when(review || fullscreen, |label| label.text_ellipsis_middle())
                     .id("commit-diff-path")
                     .tooltip(tooltip(path_label))
                     .flex_1()
                     .text_size(px(11.5)),
                 )
                 .when(
-                    details && (self.workspace.diff_loading || diff_count > 0),
+                    details && ((!waiting && self.workspace.diff_loading) || diff_count > 0),
                     |area| {
-                        let label = if self.workspace.diff_loading {
+                        let label = if !waiting && self.workspace.diff_loading {
                             tr!(COMMON_LOADING_ACTION).to_owned()
                         } else {
                             tr_format!(DiffCount, diff_count)
@@ -3440,6 +3508,18 @@ impl DesktopView {
                     },
                 ),
         );
+        // Only the toolbar tail is covered while a previous frame is on screen.
+        let navigation = fullscreen.then(|| {
+            std::mem::replace(
+                &mut bar,
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .relative(),
+            )
+        });
         if inline {
             let label = tr!(LOG_EXPAND);
             let compact_label = if compact_tools {
@@ -3643,7 +3723,12 @@ impl DesktopView {
                     })),
                 );
         }
-        bar
+        let Some(navigation) = navigation else {
+            return bar;
+        };
+        navigation.child(bar.when(waiting, |b| {
+            b.opacity(0.52).child(div().absolute().inset_0().occlude())
+        }))
     }
 
     pub(super) fn commit_diff_options(
@@ -3793,7 +3878,7 @@ impl CommitTools {
             DiffPlace::Right => 183.,
             DiffPlace::Review => 371.,
             DiffPlace::Expanded => 322.,
-            DiffPlace::Fullscreen => 430.,
+            DiffPlace::Fullscreen => 500.,
         };
         let room = (f32::from(width) - reserved) / scale.max(1.);
         Self {
@@ -4243,6 +4328,21 @@ fn file_name(path: &Path) -> String {
         .into_owned()
 }
 
+fn file_location(file: &ChangedFile) -> SharedString {
+    let path = &file.path;
+    let transfer = file_change::Transfer::from_file(file);
+    let location = file.previous_path.as_ref().map_or_else(
+        || path.display().to_string(),
+        |old| format!("{} → {}", old.display(), path.display()),
+    );
+    let location = if let Some(t) = transfer {
+        format!("{}  ·  {}  ·  {}", location, t.similarity(), file.status)
+    } else {
+        location
+    };
+    SharedString::from(location)
+}
+
 fn change_badge(file: &ChangedFile) -> Div {
     let transfer = file_change::Transfer::from_file(file);
     let badge = transfer.map_or_else(|| file.status.clone(), |t| t.badge().to_owned());
@@ -4454,7 +4554,7 @@ pub(super) struct HistoryDetails {
     pub(super) rendered_split: Cell<bool>,
     last_diff_layout: Cell<Option<(DiffPlace, bool)>>,
     changes: ChangeTree,
-    tree_task: Option<(u64, gpui::Task<()>)>,
+    tree_task: Option<(u64, Arc<()>, gpui::Task<()>)>,
     prepared_tree: Option<ChangeTree>,
     patch: Option<Rc<ParsedPatch>>,
     patch_loader: PatchLoader,
@@ -4506,9 +4606,14 @@ impl DesktopView {
         let expected_gen = job.generation;
         let target = Rc::downgrade(&patch.syntax);
         let gen_cell = Rc::downgrade(&patch.syntax_gen);
-        let bg = cx.background_executor().spawn(async move { job.run() });
+        let owner = Arc::new(());
+        let weak = Arc::downgrade(&owner);
+        patch.highlight_owner.replace(Some(owner));
+        let bg = cx
+            .background_executor()
+            .spawn(async move { job.run_while(&|| weak.strong_count() != 0) });
         cx.spawn(async move |view, cx| {
-            let result = bg.await;
+            let Some(result) = bg.await else { return };
             let _ = view.update(cx, |_, cx| {
                 if let (Some(cell), Some(gen_ref)) = (target.upgrade(), gen_cell.upgrade())
                     && gen_ref.get() == expected_gen
@@ -4636,7 +4741,7 @@ impl HistoryDetails {
     // enters the presentation in one step with its row and navigation indices.
     fn prepare_change_tree(&mut self, w: &Workspace, cx: &mut Context<DesktopView>) -> bool {
         let tag = w.browse_request();
-        if let Some((active, _)) = &self.tree_task {
+        if let Some((active, _, _)) = &self.tree_task {
             if *active == tag {
                 return true;
             }
@@ -4647,38 +4752,39 @@ impl HistoryDetails {
         }
         let same = Arc::ptr_eq(&self.frame.files, &w.changes)
             && Arc::ptr_eq(&self.frame.parents, &w.parent_changes);
-        let reveal = self
-            .change_location
-            .as_ref()
-            .filter(|request| same && self.changes.hidden(&request.path));
-        if same && reveal.is_none() {
+        if same {
             return false;
         }
         const INLINE_FILES: usize = 512;
-        let size = w.changes.len()
-            + w.parent_changes
+        if w.changes.len() <= INLINE_FILES && w.parent_changes.len() <= INLINE_FILES {
+            let mut count = 0;
+            let mut bytes = 0;
+            if w.changes
                 .iter()
-                .map(|g| g.files.len())
-                .sum::<usize>();
-        if size <= INLINE_FILES {
-            return false;
+                .chain(w.parent_changes.iter().flat_map(|g| &g.files))
+                .all(|f| {
+                    count += 1;
+                    bytes += f.path.as_os_str().len();
+                    count <= INLINE_FILES
+                        && bytes <= 32 * 1024
+                        && f.path.components().take(17).count() <= 16
+                })
+            {
+                return false;
+            }
         }
         let files = w.changes.clone();
         let parents = w.parent_changes.clone();
-        let mut tree = ChangeTree::default();
-        if let Some(request) = reveal {
-            tree.collapsed = self.changes.collapsed.clone();
-            tree.collapsed_parents = self.changes.collapsed_parents.clone();
-            tree.expand_ancestors(&request.path);
-        }
-        let build = cx.background_executor().spawn(async move {
-            tree.replace_files(&files, &parents);
-            tree
-        });
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        let build = cx
+            .background_executor()
+            .spawn(async move { ChangeTree::build(&files, &parents, &|| weak.strong_count() > 0) });
         self.tree_task = Some((
             tag,
+            token,
             cx.spawn(async move |view, cx| {
-                let tree = build.await;
+                let Some(tree) = build.await else { return };
                 let _ = view.update(cx, |view, cx| {
                     if view.workspace.browse_request() != tag {
                         return;
@@ -4727,13 +4833,14 @@ impl HistoryDetails {
         let path = workspace.selected_file.as_deref()?;
         let tree = self.prepared_tree.as_ref().unwrap_or(&self.changes);
         let (order, files) = tree.file_order(workspace);
-        let index = *order.indices.get(*order.positions.get(path)?)?;
+        let index = order.source(*order.positions.get(path)?);
         files.get(index).filter(|file| file.path == path)
     }
 
     pub(super) fn update_async(
         &mut self,
         workspace: &mut Workspace,
+        reader: &Reader,
         cx: &mut Context<DesktopView>,
     ) -> (HistoryScrollReset, Option<DiffSyntaxJob>) {
         if self.change_location.as_ref().is_some_and(|r| {
@@ -4776,7 +4883,10 @@ impl HistoryDetails {
             frame.files = Arc::default();
             frame.parents = Arc::default();
         }
-        if self.changes.order.indices.len() > 512 && !Arc::ptr_eq(&self.frame.files, &frame.files) {
+        if self.changes.total > 512
+            && (!Arc::ptr_eq(&self.frame.files, &frame.files)
+                || !Arc::ptr_eq(&self.frame.parents, &frame.parents))
+        {
             let old = std::mem::take(&mut self.changes);
             let previous = std::mem::take(&mut self.frame);
             cx.background_executor()
@@ -4795,7 +4905,18 @@ impl HistoryDetails {
             || self.selection.file_parent != workspace.selected_file_parent;
         let mut diff_loading = workspace.diff_loading;
         let mut diff = workspace.diff.as_deref();
-        if let Some(text) = &workspace.diff
+        let reused = if changed_file && !diff_loading && !preparing {
+            self.changes
+                .selected(workspace)
+                .and_then(|index| reader.reusable(workspace, index))
+        } else {
+            None
+        };
+        if reused.is_some() {
+            self.patch_loader.cancel();
+            self.prepared_patch = None;
+            diff = None;
+        } else if let Some(text) = &workspace.diff
             && !diff_loading
             && !text.is_empty()
         {
@@ -4813,9 +4934,9 @@ impl HistoryDetails {
                     workspace.patch_request(),
                     text,
                     |s| s,
-                    move |source, tab| match file {
-                        Some(file) => PatchData::parse_commit(source, &file, tab),
-                        None => PatchData::parse(source, path.as_deref(), tab),
+                    move |source, tab, current| match file {
+                        Some(file) => PatchData::parse_commit_while(source, &file, tab, current),
+                        None => PatchData::parse_while(source, path.as_deref(), tab, current),
                     },
                     DesktopView::sync_history_view,
                     cx,
@@ -4862,6 +4983,13 @@ impl HistoryDetails {
             diff,
             true,
         );
+        if let Some(patch) = reused {
+            patch.selection.clear();
+            if patch.borrow_syntax().is_none() {
+                result.1 = patch.prepare_rehighlight();
+            }
+            self.patch = Some(patch);
+        }
         // Reindex only on a selection or page change, never once per painted row.
         let selected = &mut self.log_cache.get_mut().multi_rows;
         if result.0.commit || (selected.is_empty() && workspace.selected_commits.len() > 1) {
@@ -4982,251 +5110,6 @@ impl HistoryDetails {
             },
             pending_job,
         )
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ChangeRow {
-    Directory {
-        path: PathBuf,
-        depth: usize,
-        expanded: bool,
-    },
-    File {
-        source_index: usize,
-        depth: usize,
-    },
-    ParentHeader {
-        group_index: usize,
-        parent_index: usize,
-        parent_oid: String,
-        file_count: usize,
-        expanded: bool,
-    },
-    ParentFile {
-        group_index: usize,
-        file_index: usize,
-        depth: usize,
-    },
-}
-
-#[derive(Default)]
-struct ChangeTree {
-    root: ChangeDirectory,
-    collapsed: HashSet<PathBuf>,
-    parent_groups: Vec<(usize, String, usize)>,
-    collapsed_parents: HashSet<String>,
-    rows: Vec<ChangeRow>,
-    order: FileOrder,
-    parent_orders: HashMap<String, (usize, FileOrder)>,
-}
-
-// The tree lists directories first. Build both directions once per change set,
-// retaining collapsed files for previous/next navigation.
-#[derive(Default)]
-struct FileOrder {
-    indices: Vec<usize>,
-    positions: HashMap<PathBuf, usize>,
-    rows_by_source: Vec<usize>,
-}
-
-impl FileOrder {
-    fn new(files: &[ChangedFile], indices: Vec<usize>) -> Self {
-        let positions = indices
-            .iter()
-            .enumerate()
-            .map(|(pos, &i)| (files[i].path.clone(), pos))
-            .collect();
-        Self {
-            indices,
-            positions,
-            rows_by_source: vec![usize::MAX; files.len()],
-        }
-    }
-
-    fn visible_row(&self, pos: usize) -> Option<usize> {
-        let row = self.rows_by_source[*self.indices.get(pos)?];
-        (row != usize::MAX).then_some(row)
-    }
-
-    fn at<'a>(&self, files: &'a [ChangedFile], pos: usize) -> Option<&'a ChangedFile> {
-        files.get(*self.indices.get(pos)?)
-    }
-}
-
-impl ChangeTree {
-    fn file_order<'a>(&self, workspace: &'a Workspace) -> (&FileOrder, &'a [ChangedFile]) {
-        if let Some(oid) = &workspace.selected_file_parent
-            && let Some((index, order)) = self.parent_orders.get(oid)
-            && let Some(group) = workspace.parent_changes.get(*index)
-        {
-            return (order, &group.files);
-        }
-        (&self.order, &workspace.changes)
-    }
-
-    fn replace_files(&mut self, files: &[ChangedFile], parent_groups: &[ParentChangesGroup]) {
-        let mut root = ChangeDirectory::default();
-        for (index, change) in files.iter().enumerate() {
-            let mut folder = &mut root;
-            if let Some(path) = change.path.parent() {
-                // Bound recursion and repeated path construction for adversarial trees.
-                let mut components = path.components();
-                for component in components.by_ref().take(64) {
-                    folder = folder
-                        .directories
-                        .entry(component.as_os_str().to_owned())
-                        .or_default();
-                }
-                // Compress an extremely deep tail into one directory, keeping
-                // the exact path for the context menu and file navigation.
-                let tail = components.as_path().as_os_str();
-                if !tail.is_empty() {
-                    folder = folder.directories.entry(tail.to_owned()).or_default();
-                }
-            }
-            folder.files.push(index);
-        }
-        let mut indices = Vec::with_capacity(files.len());
-        root.append_file_indices(&mut indices);
-        self.order = FileOrder::new(files, indices);
-        self.parent_orders = parent_groups
-            .iter()
-            .enumerate()
-            .map(|(i, g)| {
-                (
-                    g.parent_oid.clone(),
-                    (i, FileOrder::new(&g.files, (0..g.files.len()).collect())),
-                )
-            })
-            .collect();
-        self.root = root;
-        self.parent_groups = parent_groups
-            .iter()
-            .map(|g| (g.parent_index, g.parent_oid.clone(), g.files.len()))
-            .collect();
-        self.rebuild_rows();
-    }
-
-    fn hidden(&self, path: &Path) -> bool {
-        self.order
-            .positions
-            .get(path)
-            .is_some_and(|&pos| self.order.visible_row(pos).is_none())
-    }
-
-    fn expand_ancestors(&mut self, path: &Path) {
-        for dir in path.ancestors().skip(1) {
-            self.collapsed.remove(dir);
-        }
-    }
-
-    fn reveal(&mut self, path: &Path) -> Option<(usize, usize)> {
-        let pos = *self.order.positions.get(path)?;
-        if self.order.visible_row(pos).is_none() {
-            self.expand_ancestors(path);
-            self.rebuild_rows();
-        }
-        Some((self.order.indices[pos], self.order.visible_row(pos)?))
-    }
-
-    fn toggle(&mut self, path: &Path) {
-        if !self.collapsed.remove(path) {
-            self.collapsed.insert(path.to_owned());
-        }
-        self.rebuild_rows();
-    }
-
-    fn toggle_parent(&mut self, parent_oid: &str) {
-        if !self.collapsed_parents.remove(parent_oid) {
-            self.collapsed_parents.insert(parent_oid.to_owned());
-        }
-        self.rebuild_rows();
-    }
-
-    fn rebuild_rows(&mut self) {
-        self.rows.clear();
-        self.root
-            .append_rows(Path::new(""), 0, &self.collapsed, &mut self.rows);
-        self.order.rows_by_source.fill(usize::MAX);
-        for (row, item) in self.rows.iter().enumerate() {
-            if let ChangeRow::File { source_index, .. } = item {
-                self.order.rows_by_source[*source_index] = row;
-            }
-        }
-        for (group_index, (parent_index, parent_oid, file_count)) in
-            self.parent_groups.iter().enumerate()
-        {
-            if *file_count == 0 {
-                continue;
-            }
-            let expanded = !self.collapsed_parents.contains(parent_oid);
-            self.rows.push(ChangeRow::ParentHeader {
-                group_index,
-                parent_index: *parent_index,
-                parent_oid: parent_oid.clone(),
-                file_count: *file_count,
-                expanded,
-            });
-            if let Some((_, order)) = self.parent_orders.get_mut(parent_oid) {
-                for (i, row) in order.rows_by_source.iter_mut().enumerate() {
-                    *row = if expanded {
-                        self.rows.len() + i
-                    } else {
-                        usize::MAX
-                    };
-                }
-            }
-            if expanded {
-                for file_index in 0..*file_count {
-                    self.rows.push(ChangeRow::ParentFile {
-                        group_index,
-                        file_index,
-                        depth: 1,
-                    });
-                }
-            }
-        }
-    }
-}
-
-#[derive(Default)]
-struct ChangeDirectory {
-    directories: BTreeMap<OsString, ChangeDirectory>,
-    files: Vec<usize>,
-}
-
-impl ChangeDirectory {
-    fn append_file_indices(&self, indices: &mut Vec<usize>) {
-        for child in self.directories.values() {
-            child.append_file_indices(indices);
-        }
-        indices.extend_from_slice(&self.files);
-    }
-
-    fn append_rows(
-        &self,
-        base: &Path,
-        depth: usize,
-        collapsed: &HashSet<PathBuf>,
-        rows: &mut Vec<ChangeRow>,
-    ) {
-        for (name, directory) in &self.directories {
-            let path = base.join(name);
-            let expanded = !collapsed.contains(&path);
-            rows.push(ChangeRow::Directory {
-                path: path.clone(),
-                depth,
-                expanded,
-            });
-            if expanded {
-                directory.append_rows(&path, depth + 1, collapsed, rows);
-            }
-        }
-        rows.extend(self.files.iter().map(|&source_index| ChangeRow::File {
-            source_index,
-            depth,
-        }));
     }
 }
 
@@ -6028,6 +5911,12 @@ struct DiffSyntaxBatch {
 
 impl DiffSyntaxJob {
     pub(super) fn run(self) -> PatchSyntax {
+        self.run_while(&|| true).expect("unconditional highlight")
+    }
+    fn run_while(self, current: &impl Fn() -> bool) -> Option<PatchSyntax> {
+        if !current() {
+            return None;
+        }
         let mut unified = vec![Vec::new(); self.template.unified_len];
         let mut split_left = vec![Vec::new(); self.template.split_len];
         let mut split_right = vec![Vec::new(); self.template.split_len];
@@ -6039,8 +5928,12 @@ impl DiffSyntaxJob {
                     .iter()
                     .map(|(text, reset)| (text.as_str(), *reset))
                     .collect();
-                let spans_list =
-                    syntax::highlight_code_segments_for_theme(&batch.path, &segments, self.light);
+                let spans_list = syntax::highlight_code_segments_while(
+                    &batch.path,
+                    &segments,
+                    self.light,
+                    current,
+                )?;
                 for (&(row_idx, unified_idx), spans) in batch.left_targets.iter().zip(spans_list) {
                     if let Some(u_idx) = unified_idx
                         && let Some(&(line_len, has_prefix)) =
@@ -6062,8 +5955,12 @@ impl DiffSyntaxJob {
                     .iter()
                     .map(|(text, reset)| (text.as_str(), *reset))
                     .collect();
-                let spans_list =
-                    syntax::highlight_code_segments_for_theme(&batch.path, &segments, self.light);
+                let spans_list = syntax::highlight_code_segments_while(
+                    &batch.path,
+                    &segments,
+                    self.light,
+                    current,
+                )?;
                 for (&(row_idx, unified_idx), spans) in batch.right_targets.iter().zip(spans_list) {
                     if let Some(u_idx) = unified_idx
                         && let Some(&(line_len, has_prefix)) =
@@ -6080,11 +5977,11 @@ impl DiffSyntaxJob {
             }
         }
 
-        PatchSyntax {
+        Some(PatchSyntax {
             unified,
             split_left,
             split_right,
-        }
+        })
     }
 }
 
@@ -6165,6 +6062,7 @@ impl PatchData {
                 selection: DiffSelection::default(),
                 syntax: Rc::new(RefCell::new(None)),
                 syntax_gen: Rc::new(Cell::new(0)),
+                highlight_owner: RefCell::default(),
             },
             job,
         )
@@ -6181,11 +6079,13 @@ pub(super) struct PatchLoader {
     task: Option<gpui::Task<()>>,
     key: Option<(u64, usize, u8, githalo::i18n::Locale)>,
     ready: Rc<RefCell<Option<PatchData>>>,
+    owner: Option<Arc<()>>,
 }
 
 impl PatchLoader {
     pub(super) fn cancel(&mut self) {
         self.task = None;
+        self.owner = None;
         self.key = None;
         self.ready.borrow_mut().take();
     }
@@ -6208,7 +6108,9 @@ impl PatchLoader {
             id,
             owner,
             text,
-            move |source, tab| PatchData::parse(source, path.as_deref(), tab),
+            move |source, tab, current| {
+                PatchData::parse_while(source, path.as_deref(), tab, current)
+            },
             sync,
             cx,
         )
@@ -6219,7 +6121,7 @@ impl PatchLoader {
         id: u64,
         owner: &Arc<T>,
         text: fn(&T) -> &str,
-        parse: impl FnOnce(&str, u8) -> PatchData + Send + 'static,
+        parse: impl FnOnce(&str, u8, &dyn Fn() -> bool) -> Option<PatchData> + Send + 'static,
         sync: fn(&mut DesktopView, &mut Context<DesktopView>),
         cx: &mut Context<DesktopView>,
     ) -> Option<PatchData> {
@@ -6227,7 +6129,7 @@ impl PatchLoader {
         let source = text(owner);
         if !large_patch(source) {
             self.cancel();
-            return Some(parse(source, tab));
+            return parse(source, tab, &|| true);
         }
         let key = (
             id,
@@ -6248,11 +6150,14 @@ impl PatchLoader {
         let source = owner.clone();
         let ready = Rc::new(RefCell::new(None));
         self.ready = ready.clone();
+        let token = Arc::new(());
+        let weak = Arc::downgrade(&token);
+        self.owner = Some(token);
         let job = cx
             .background_executor()
-            .spawn(async move { parse(text(&source), tab) });
+            .spawn(async move { parse(text(&source), tab, &|| weak.strong_count() != 0) });
         self.task = Some(cx.spawn(async move |view, cx| {
-            let data = job.await;
+            let Some(data) = job.await else { return };
             *ready.borrow_mut() = Some(data);
             let _ = view.update(cx, |view, cx| {
                 sync(view, cx);
@@ -6293,6 +6198,7 @@ pub(super) struct ParsedPatch {
     /// Populated asynchronously by a background `DiffSyntaxJob` (supports in-place re-highlighting on theme switch).
     pub(super) syntax: Rc<RefCell<Option<PatchSyntax>>>,
     syntax_gen: Rc<Cell<u64>>,
+    highlight_owner: RefCell<Option<Arc<()>>>,
     syntax_template: Option<Arc<DiffSyntaxTemplate>>,
 }
 
@@ -8734,6 +8640,18 @@ impl ParsedPatch {
 
 impl PatchData {
     pub(super) fn parse(diff: &str, initial_path: Option<&Path>, tab_size: u8) -> Self {
+        Self::parse_while(diff, initial_path, tab_size, &|| true).expect("unconditional parse")
+    }
+
+    fn parse_while(
+        diff: &str,
+        initial_path: Option<&Path>,
+        tab_size: u8,
+        current: &dyn Fn() -> bool,
+    ) -> Option<Self> {
+        if !current() {
+            return None;
+        }
         // Keep the number of allocated unified/split cells bounded for dense
         // full-context diffs. Never invent a partial hunk or block index.
         let diff = if diff.len() > 120_000 && diff.match_indices('\n').nth(120_000).is_some() {
@@ -8769,6 +8687,9 @@ impl PatchData {
                            hunk_id: usize| {
             let count = removed.len().max(added.len());
             for i in 0..count {
+                if i.is_multiple_of(64) && !current() {
+                    return;
+                }
                 match (removed.get(i), added.get(i)) {
                     (
                         Some((old_no, old_text, old_tabs, old_uidx)),
@@ -8845,6 +8766,7 @@ impl PatchData {
         let lines: Vec<DiffLine> = diff
             .lines()
             .enumerate()
+            .take_while(|(i, _)| !i.is_multiple_of(64) || current())
             .map(|(index, line)| {
                 let mut old = None;
                 let mut new = None;
@@ -9028,7 +8950,13 @@ impl PatchData {
             current_hunk_id,
         );
 
+        if !current() {
+            return None;
+        }
         let template = build_diff_syntax_template(&lines, &split_rows, &split_syntax_meta);
+        if !current() {
+            return None;
+        }
         let (split_meta, visible_split_rows, diff_blocks, visible_diff_blocks) =
             compute_split_diff_meta(&split_rows);
         let (unified_block_starts, unified_diff_blocks) = compute_unified_block_starts(&lines);
@@ -9040,7 +8968,7 @@ impl PatchData {
         let max_cols = max_split_visual_cols(&split_rows);
 
         let syntax_template = (!template.batches.is_empty()).then(|| Arc::new(template));
-        Self {
+        Some(Self {
             context: None,
             summary: None,
             line_index: PatchLineIndex {
@@ -9061,7 +8989,7 @@ impl PatchData {
             max_cols,
             tab_size: normalized_tab,
             syntax_template,
-        }
+        })
     }
 }
 
@@ -9658,11 +9586,25 @@ mod tests {
         }
     }
 
-    fn directory(path: &str, depth: usize, expanded: bool) -> ChangeRow {
+    fn directory(id: usize, depth: usize, expanded: bool) -> ChangeRow {
         ChangeRow::Directory {
-            path: path.into(),
+            id,
             depth,
             expanded,
+        }
+    }
+    impl ChangeTree {
+        fn test_rows(&self) -> Vec<ChangeRow> {
+            (0..self.len()).map(|i| self.row(i).unwrap()).collect()
+        }
+        fn hidden(&self, path: &Path) -> bool {
+            self.order.positions.get(path).is_some_and(|p| {
+                self.visible(FileIndex {
+                    group: None,
+                    source: self.order.source(*p),
+                })
+                .is_none()
+            })
         }
     }
 
@@ -9693,17 +9635,47 @@ mod tests {
         let order = &tree.order;
         assert_eq!(order.positions[Path::new("src/main.rs")], 0);
         assert_eq!(order.at(&files, 1), Some(&files[0]));
-        assert_eq!(order.visible_row(0), Some(1));
-        assert_eq!(order.visible_row(3), Some(4));
+        assert_eq!(
+            tree.visible(FileIndex {
+                group: None,
+                source: 3
+            }),
+            Some(1)
+        );
+        assert_eq!(
+            tree.visible(FileIndex {
+                group: None,
+                source: 2
+            }),
+            Some(4)
+        );
         assert!(order.at(&files, 4).is_none());
-        let parent = &tree.parent_orders["base"].1;
-        assert_eq!(parent.positions[Path::new("src/main.rs")], 1);
-        assert_eq!(parent.visible_row(1), Some(7));
-        tree.toggle(Path::new("src"));
-        tree.toggle_parent("base");
-        assert_eq!(tree.order.visible_row(0), None);
-        assert_eq!(tree.order.visible_row(1), Some(1));
-        assert_eq!(tree.parent_orders["base"].1.visible_row(1), None);
+        let parent = tree.row(7).unwrap().file().unwrap();
+        assert_eq!(
+            parent,
+            FileIndex {
+                group: Some(0),
+                source: 1
+            }
+        );
+        assert_eq!(tree.visible(parent), Some(7));
+        tree.toggle(Section::Folder(1));
+        tree.toggle(Section::Parent(0));
+        assert_eq!(
+            tree.visible(FileIndex {
+                group: None,
+                source: 3
+            }),
+            None
+        );
+        assert_eq!(
+            tree.visible(FileIndex {
+                group: None,
+                source: 0
+            }),
+            Some(1)
+        );
+        assert_eq!(tree.visible(parent), None);
         assert_eq!(tree.order.at(&files, 0), Some(&files[3]));
     }
 
@@ -9831,36 +9803,36 @@ mod tests {
         let mut tree = ChangeTree::default();
         tree.replace_files(&files, &[]);
         assert_eq!(
-            tree.rows,
+            tree.test_rows(),
             [
-                directory("src", 0, true),
-                directory("src/tools", 1, true),
+                directory(1, 0, true),
+                directory(3, 1, true),
                 file_row(3, 2),
                 file_row(1, 1),
                 file_row(4, 1),
-                directory("tests", 0, true),
+                directory(2, 0, true),
                 file_row(2, 1),
                 file_row(0, 0),
             ]
         );
 
-        tree.toggle(Path::new("src/tools"));
-        tree.toggle(Path::new("src"));
+        tree.toggle(Section::Folder(3));
+        tree.toggle(Section::Folder(1));
         assert_eq!(
-            tree.rows,
+            tree.test_rows(),
             [
-                directory("src", 0, false),
-                directory("tests", 0, true),
+                directory(1, 0, false),
+                directory(2, 0, true),
                 file_row(2, 1),
                 file_row(0, 0)
             ]
         );
-        tree.toggle(Path::new("src"));
+        tree.toggle(Section::Folder(1));
         assert_eq!(
-            tree.rows[0..4],
+            tree.test_rows()[0..4],
             [
-                directory("src", 0, true),
-                directory("src/tools", 1, false),
+                directory(1, 0, true),
+                directory(3, 1, false),
                 file_row(1, 1),
                 file_row(4, 1)
             ]
@@ -9876,14 +9848,15 @@ mod tests {
         ];
         let mut tree = ChangeTree::default();
         tree.replace_files(&files, &[]);
-        for dir in ["other", "src/a", "src/b", "src"] {
-            tree.toggle(Path::new(dir));
+        for (id, dir) in [(1, "other"), (3, "src/a"), (4, "src/b"), (2, "src")] {
+            assert_eq!(tree.directory(id, &files).as_deref(), Some(Path::new(dir)));
+            tree.toggle(Section::Folder(id));
         }
         assert_eq!(tree.reveal(Path::new("view.rs")), None);
         assert!(tree.hidden(Path::new("src/b/view.rs")));
         let (source, row) = tree.reveal(Path::new("src/b/view.rs")).unwrap();
         assert_eq!(source, 2);
-        assert_eq!(tree.rows[row], file_row(2, 2));
+        assert_eq!(tree.test_rows()[row], file_row(2, 2));
         assert!(tree.hidden(Path::new("src/a/view.rs")));
         assert!(tree.hidden(Path::new("other/view.rs")));
         assert_eq!(tree.reveal(Path::new("src/b/view.rs")), Some((source, row)));
@@ -9896,15 +9869,17 @@ mod tests {
             .collect();
         let mut tree = ChangeTree::default();
         tree.replace_files(&files, &[]);
-        assert_eq!(tree.rows.len(), files.len() + 1);
+        assert_eq!(tree.len(), files.len() + 1);
         assert_eq!(
-            tree.rows[9120..9123],
+            (9120..9123)
+                .map(|i| tree.row(i).unwrap())
+                .collect::<Vec<_>>(),
             [file_row(9119, 1), file_row(9120, 1), file_row(9121, 1)]
         );
-        tree.toggle(Path::new("bulk"));
-        assert_eq!(tree.rows, [directory("bulk", 0, false)]);
-        tree.toggle(Path::new("bulk"));
-        assert_eq!(tree.rows.last(), Some(&file_row(9_999, 1)));
+        tree.toggle(Section::Folder(1));
+        assert_eq!(tree.test_rows(), [directory(1, 0, false)]);
+        tree.toggle(Section::Folder(1));
+        assert_eq!(tree.row(tree.len() - 1), Some(file_row(9_999, 1)));
     }
 
     fn selection(revision: u64, commit: &str, file: Option<&str>) -> DetailSelection {
@@ -9951,19 +9926,19 @@ mod tests {
         );
         assert_eq!(details.patch.as_ref().unwrap().lines[2].new, Some(3));
 
-        details.changes.toggle(Path::new("src"));
+        details.changes.toggle(Section::Folder(1));
         let reset = details.update_details(selection(1, "first", None), &files, None);
         assert!(reset.file && !reset.commit);
         assert!(details.patch.is_none());
-        assert_eq!(details.changes.rows, [directory("src", 0, false)]);
+        assert_eq!(details.changes.test_rows(), [directory(1, 0, false)]);
 
         let reset = details.update_details(selection(1, "second", None), &files, None);
         assert!(reset.commit && !reset.worktree);
-        assert_eq!(details.changes.rows[0], directory("src", 0, true));
-        details.changes.toggle(Path::new("src"));
+        assert_eq!(details.changes.test_rows()[0], directory(1, 0, true));
+        details.changes.toggle(Section::Folder(1));
         let reset = details.update_details(selection(2, "second", None), &[file("new.rs")], None);
         assert!(reset.worktree && reset.commit && reset.file);
-        assert_eq!(details.changes.rows, [file_row(0, 0)]);
+        assert_eq!(details.changes.test_rows(), [file_row(0, 0)]);
 
         let reset = details.update_details(
             multi_selection(2, &["second", "first"], None),
@@ -9971,7 +9946,7 @@ mod tests {
             None,
         );
         assert!(reset.commit && !reset.worktree);
-        assert_eq!(details.changes.rows.len(), 2);
+        assert_eq!(details.changes.len(), 2);
         let reset = details.update_details(
             multi_selection(2, &["second", "first"], None),
             &[file("a.rs"), file("b.rs")],

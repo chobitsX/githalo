@@ -570,6 +570,7 @@ pub struct DesktopView {
     main_tabs: history::MainTabs,
     file_search_ui: file_search::SearchUi,
     history_details: HistoryDetails,
+    reader: history::Reader,
     snapshot: history::Snapshot,
     history_dock: history::HistoryDock,
     images: image_diff::Images,
@@ -1116,6 +1117,7 @@ impl DesktopView {
             main_tabs: history::MainTabs::default(),
             file_search_ui: Default::default(),
             history_details: HistoryDetails::default(),
+            reader: Default::default(),
             snapshot: history::Snapshot::default(),
             history_dock: history::HistoryDock::new(
                 prefs.commit_details_width,
@@ -2341,8 +2343,21 @@ impl DesktopView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.fullscreen_diff == Some(FullscreenDiffSource::Commit)
+            && source != FullscreenDiffSource::Commit
+        {
+            self.end_commit_reader();
+            if let Some(original) = self.fullscreen_restore_full_context.take()
+                && original != self.workspace.diff_full_context
+            {
+                self.set_fullscreen_source_full_context(FullscreenDiffSource::Commit, original, cx);
+            }
+        }
         let prev_full = self.source_current_full_context(source);
-        if self.fullscreen_diff.is_none() {
+        if self.fullscreen_diff != Some(source) && source == FullscreenDiffSource::Commit {
+            self.begin_commit_reader(window, cx);
+        }
+        if self.fullscreen_diff.is_none() || self.fullscreen_restore_full_context.is_none() {
             self.fullscreen_restore_full_context = Some(prev_full);
         }
         self.fullscreen_diff = Some(source);
@@ -2356,6 +2371,7 @@ impl DesktopView {
         if prev_full != full_context {
             self.set_fullscreen_source_full_context(source, full_context, cx);
         } else {
+            self.sync_commit_reader(cx);
             self.apply_pending_fullscreen_scroll(source);
         }
         self.focus.focus(window, cx);
@@ -2363,18 +2379,22 @@ impl DesktopView {
     }
 
     pub(super) fn exit_fullscreen_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.end_commit_reader();
         let source = self.fullscreen_diff.take();
         let restore = self.fullscreen_restore_full_context.take();
         self.fullscreen_pending_line = None;
-        if let (Some(src), Some(false)) = (source, restore) {
-            self.set_fullscreen_source_full_context(src, false, cx);
+        if let (Some(src), Some(original)) = (source, restore)
+            && (!original || src == FullscreenDiffSource::Commit)
+            && original != self.source_current_full_context(src)
+        {
+            self.set_fullscreen_source_full_context(src, original, cx);
         }
         if let Some(FullscreenDiffSource::CustomTab(id)) = source
             && self.resume_comparison(id, window, cx)
         {
             return;
         }
-        self.focus.focus(window, cx);
+        focus.as_ref().unwrap_or(&self.focus).focus(window, cx);
         cx.notify();
     }
 
@@ -2895,7 +2915,9 @@ impl DesktopView {
         self.history_details
             .sync_log(&self.workspace, &mut self.log_scroll);
         self.reveal_file_commit(cx);
-        let (selection, job) = self.history_details.update_async(&mut self.workspace, cx);
+        let (selection, job) =
+            self.history_details
+                .update_async(&mut self.workspace, &self.reader, cx);
         self.sync_snapshot(cx);
         if let Some(patch) = self.history_details.patch_ref() {
             self.schedule_patch_highlight(patch, job, cx);
@@ -2916,6 +2938,7 @@ impl DesktopView {
             self.diff_scroll = UniformListScrollHandle::new();
             self.commit_diff_block_idx = 0;
         }
+        self.sync_commit_reader(cx);
         self.apply_pending_fullscreen_scroll(FullscreenDiffSource::Commit);
     }
 
@@ -2986,6 +3009,7 @@ impl DesktopView {
     ) {
         self.commit_diff_expanded = false;
         self.discard_comparison(cx);
+        self.end_commit_reader();
         self.fullscreen_diff = None;
         self.fullscreen_restore_full_context = None;
         self.fullscreen_pending_line = None;
@@ -3999,6 +4023,9 @@ impl DesktopView {
         }
         self.finish_file_column_drag(cx);
         self.finish_comparison_file_resize(cx);
+        if self.reader.finish_drag(self.ui_scale as f32 / 100.) {
+            cx.notify();
+        }
         self.branches_ui.drag = None;
         self.branches_drawer_drag = None;
         self.daily_ui.draft_drag = None;
@@ -4291,7 +4318,13 @@ impl Render for DesktopView {
         self.linux_window.update(window, cx);
         self.sync_portrait_source(window.is_visible(), cx);
         self.ref_hint_visible.set(false);
-        self.images.begin_frame(window, cx);
+        let fullscreen_image = match self.fullscreen_diff {
+            Some(FullscreenDiffSource::Commit) => self.workspace.image_diff.as_ref(),
+            _ => None,
+        };
+        self.images.begin_frame(fullscreen_image, |texture| {
+            cx.drop_image(texture, Some(window))
+        });
         self.rendered_diff.set(None);
         self.tag_locations.begin_frame();
         // An input-driven paint has already picked up the latest row data.
@@ -4326,6 +4359,7 @@ impl Render for DesktopView {
         let viewport = window.viewport_size().width;
         let viewport_height = window.viewport_size().height;
         let diff_width = match self.fullscreen_diff {
+            Some(FullscreenDiffSource::Commit) => self.update_reader_panels(viewport, window, cx),
             Some(FullscreenDiffSource::CustomTab(id))
                 if self
                     .comparison_sidebar
@@ -4402,6 +4436,8 @@ impl Render for DesktopView {
                 } else if view.repo_tabs.drawer {
                     view.repo_tabs.drawer = false;
                     cx.notify();
+                } else if view.dismiss_reader_drawer(window, cx) {
+                    // The file drawer is local to the fullscreen reader.
                 } else if view.dismiss_working_edit(window, cx) {
                     // Escape leaves the editor before exiting the containing diff.
                 } else if view.fullscreen_diff.is_some() {
@@ -4627,7 +4663,8 @@ impl Render for DesktopView {
         };
         // A pending diff blocks pointer input to the stale preview. Keep an
         // active resize above that layer without lifting the preview's guard.
-        let resizing = self.sidebar_drag.is_some()
+        let resizing = self.reader.dragging()
+            || self.sidebar_drag.is_some()
             || self.file_column_drag.is_some()
             || self.history_dock.dragging()
             || self.comparison_file_column_drag.is_some();

@@ -231,13 +231,22 @@ impl Summary {
 
 impl PatchData {
     pub(in crate::ui) fn parse_commit(diff: &str, file: &ChangedFile, tab: u8) -> Self {
+        Self::parse_commit_while(diff, file, tab, &|| true).expect("unconditional parse")
+    }
+
+    pub(super) fn parse_commit_while(
+        diff: &str,
+        file: &ChangedFile,
+        tab: u8,
+        current: &dyn Fn() -> bool,
+    ) -> Option<Self> {
         let (summary, body) = Summary::parse(diff, file).map_or((None, diff), |(summary, body)| {
             (Some(Box::new(summary)), body)
         });
-        let mut data = Self::parse(body, Some(&file.path), tab);
+        let mut data = Self::parse_while(body, Some(&file.path), tab, current)?;
         data.summary = summary;
         data.context = super::context::Layout::from_patch(diff, &data).map(Box::new);
-        data
+        Some(data)
     }
 }
 

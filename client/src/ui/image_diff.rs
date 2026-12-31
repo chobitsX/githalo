@@ -122,7 +122,11 @@ impl Default for Images {
 impl Images {
     // Drop GPU atlas handles as well as CPU data. The visible comparison is
     // pinned. Superseded requests hold only a weak reference to their slot.
-    pub(super) fn begin_frame(&self, window: &mut Window, cx: &mut Context<DesktopView>) {
+    pub(super) fn begin_frame(
+        &self,
+        fullscreen_image: Option<&Request>,
+        mut release: impl FnMut(Arc<RenderImage>),
+    ) {
         for slot in [&self.previous, &self.previous_file] {
             let mut previous = slot.borrow_mut();
             if !previous.upgrade().is_some_and(|e| e.used.get()) {
@@ -135,7 +139,10 @@ impl Images {
             let visible = entry.used.replace(false);
             let value = entry.pair.borrow();
             let Some(pair) = value.as_ref() else {
-                return visible;
+                // The fullscreen reader paints the last complete file while its
+                // replacement decodes. Keep that exact request through redraws.
+                return visible
+                    || (entry.view == View::Diff && fullscreen_image == Some(&entry.key));
             };
             let weight = pair
                 .pictures()
@@ -149,7 +156,7 @@ impl Images {
                     || pair.after.as_ref().is_some_and(Result::is_err))
             {
                 for image in pair.pictures() {
-                    cx.drop_image(image.texture.clone(), Some(window));
+                    release(image.texture.clone());
                 }
                 return false;
             }
@@ -167,6 +174,10 @@ impl Images {
             preview.1 = preview.1.wrapping_add(1).max(1);
         }
         Request::working(diff, preview.1)
+    }
+
+    pub(super) fn diff_ready(&self, request: &Request, cx: &mut Context<DesktopView>) -> bool {
+        self.get(request, View::Diff, cx).pair.borrow().is_some()
     }
 
     fn get(&self, request: &Request, view: View, cx: &mut Context<DesktopView>) -> Rc<Entry> {
@@ -226,7 +237,12 @@ impl Images {
                 .await;
             if let Some(entry) = weak.upgrade() {
                 *entry.pair.borrow_mut() = Some(Rc::new(result));
-                let _ = view.update(cx, |_, cx| cx.notify());
+                let _ = view.update(cx, |v, cx| {
+                    if v.workspace.image_diff.as_ref() == Some(&entry.key) {
+                        v.sync_commit_reader(cx);
+                    }
+                    cx.notify();
+                });
             }
         });
         *entry.task.borrow_mut() = Some(task);
@@ -913,6 +929,61 @@ fn paint_pair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fullscreen_keeps_only_the_selected_decode_while_painting_an_older_file() {
+        use githalo::worktree::{WorktreeId, WorktreeTarget};
+
+        let images = Images::default();
+        let request = Request {
+            target: WorktreeTarget {
+                id: WorktreeId::new(1).unwrap(),
+                root: "sample".into(),
+                path_revision: 1,
+            },
+            before: None,
+            after: Some(Side {
+                version: Version::Commit("a".repeat(40)),
+                path: "docs/preview.png".into(),
+            }),
+            generation: 0,
+        };
+        let pending = |view, key| {
+            Rc::new(Entry {
+                view,
+                key,
+                used: Cell::new(true),
+                slow: Cell::new(false),
+                pair: Default::default(),
+                task: Default::default(),
+                controls: Rc::new(Controls::default()),
+            })
+        };
+        let mut other = request.clone();
+        other.target.path_revision += 1;
+        images.entries.borrow_mut().extend([
+            pending(View::Diff, request.clone()),
+            pending(View::File, request.clone()),
+            pending(View::Diff, other.clone()),
+        ]);
+        for _ in 0..100 {
+            images.begin_frame(Some(&request), |_| unreachable!());
+        }
+        let entries = images.entries.borrow();
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].view == View::Diff);
+        assert_eq!(entries[0].key, request);
+        drop(entries);
+        images.begin_frame(Some(&other), |_| unreachable!());
+        assert!(images.entries.borrow().is_empty());
+        images
+            .entries
+            .borrow_mut()
+            .push_back(pending(View::Diff, request.clone()));
+        images.begin_frame(Some(&request), |_| unreachable!());
+        images.begin_frame(None, |_| unreachable!());
+        assert!(images.entries.borrow().is_empty());
+    }
 
     #[test]
     fn image_cursor_matches_the_available_gesture() {

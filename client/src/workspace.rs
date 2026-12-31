@@ -666,6 +666,9 @@ pub struct Workspace {
     pub history_failed: bool,
     pub changes_loading: bool,
     pub diff_loading: bool,
+    pub diff_error: Option<String>,
+    // A hint only. Every lookup checks the original path and parent again.
+    file_index: Option<(Option<usize>, usize)>,
     pub tree_loading: bool,
     sequence: u64,
     history_request: u64,
@@ -849,6 +852,8 @@ impl Workspace {
                 history_failed: false,
                 changes_loading: false,
                 diff_loading: false,
+                diff_error: None,
+                file_index: None,
                 tree_loading: false,
                 sequence: 0,
                 history_request: 0,
@@ -2178,16 +2183,20 @@ impl Workspace {
             Event::Patch(tag, data) if tag == self.patch_request => {
                 self.diff_loading = false;
                 let key = self.browse.pending_patch.take();
-                self.diff = Some(match data {
+                self.diff = match data {
                     Ok(text) => {
                         let patch: Arc<str> = text.into();
                         if let Some(key) = key {
                             self.browse.patches.put(key, &patch);
                         }
-                        patch
+                        self.diff_error = None;
+                        Some(patch)
                     }
-                    Err(e) => tr_format!(CommonFailedReadDiff, e).into(),
-                });
+                    Err(e) => {
+                        self.diff_error = Some(e);
+                        None
+                    }
+                };
             }
             Event::Directory(tag, path, data) if self.dir_requests.get(&path) == Some(&tag) => {
                 self.apply_directory(path, data)

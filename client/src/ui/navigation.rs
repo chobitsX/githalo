@@ -404,6 +404,9 @@ impl DesktopView {
             self.finish_panel_resize(cx);
             return;
         }
+        if self.reader.move_drag(event.position.x, cx) {
+            return;
+        }
         if self.comparison_file_column_drag.is_some() {
             let viewport = window.viewport_size().width;
             let available = if matches!(

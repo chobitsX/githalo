@@ -129,9 +129,29 @@ impl CompareFileTree {
     /// Work that has already lost its owner uses the same cheap flat fallback
     /// as an over-budget tree. The caller discards the superseded response.
     pub fn new_while(files: &[ChangedFile], grouped: bool, current: &impl Fn() -> bool) -> Self {
-        Self::build(files, grouped, MAX_NODES, current).unwrap_or_else(|| Self {
+        Self::build(files, grouped, MAX_NODES, true, current).unwrap_or_else(|| Self {
             file_count: files.len(),
             ..Self::default()
+        })
+    }
+
+    /// History has an independent fold control and context menu for each path component.
+    pub fn for_history(files: &[ChangedFile], current: &impl Fn() -> bool) -> Self {
+        Self::build(files, true, MAX_NODES, false, current).unwrap_or_else(|| Self {
+            file_count: files.len(),
+            ..Self::default()
+        })
+    }
+
+    /// Resolve through a source path, never the escaped display label.
+    pub fn directory_path(&self, id: usize, files: &[ChangedFile]) -> Option<std::path::PathBuf> {
+        let dir = self.folders.get(id)?;
+        let first = *self.order.get(dir.files.end.checked_sub(dir.file_count)?)?;
+        let parent = files.get(first)?.path.parent()?;
+        Some(if dir.depth > MAX_DEPTH {
+            parent.to_owned()
+        } else {
+            parent.components().take(dir.depth).collect()
         })
     }
 
@@ -139,6 +159,7 @@ impl CompareFileTree {
         files: &[ChangedFile],
         grouped: bool,
         mut budget: usize,
+        compact: bool,
         current: &impl Fn() -> bool,
     ) -> Option<Self> {
         let mut root = Pending::default();
@@ -157,7 +178,7 @@ impl CompareFileTree {
             ..Self::default()
         };
         tree.folders.push(Folder::default());
-        tree.index(0, &root, &mut String::new(), current)?;
+        tree.index(0, &root, &mut String::new(), compact, current)?;
         Some(tree)
     }
 
@@ -166,6 +187,7 @@ impl CompareFileTree {
         id: usize,
         node: &Pending<'_>,
         path: &mut String,
+        compact: bool,
         is_current: &impl Fn() -> bool,
     ) -> Option<()> {
         if id.is_multiple_of(256) && !is_current() {
@@ -182,7 +204,7 @@ impl CompareFileTree {
             let prefix = path.len();
             append_part(path, name);
             let mut current = entry.as_ref();
-            while current.files.is_empty() && current.dirs.len() == 1 {
+            while compact && current.files.is_empty() && current.dirs.len() == 1 {
                 let (name, sub) = current.dirs.first_key_value()?;
                 append_part(path, name);
                 current = sub;
@@ -199,7 +221,7 @@ impl CompareFileTree {
                 label_start: offset + prefix + usize::from(prefix != 0),
                 ..Folder::default()
             };
-            self.index(child, current, path, is_current)?;
+            self.index(child, current, path, compact, is_current)?;
             path.truncate(prefix);
             let size = self.folders[child].expanded_size + 1;
             self.folders[child].expanded_weight = size;
@@ -622,7 +644,7 @@ mod tests {
             assert!(!tree.can_collapse_all());
             assert_eq!(tree.reveal(files.len()), None);
         }
-        assert!(CompareFileTree::build(&[file("src/a/b.rs")], true, 1, &|| true).is_none());
+        assert!(CompareFileTree::build(&[file("src/a/b.rs")], true, 1, true, &|| true).is_none());
     }
 
     #[test]

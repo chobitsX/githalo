@@ -1375,6 +1375,8 @@ log-branches =
        *[other] In { $branches } branches
     }
 log-cannot-display-commits-repository = Unable to display commits for this repository
+log-reader-showing = Showing
+log-reading-selected-file = Reading { $path }…
 log-changed-files = Changed Files
 log-changed-files-selected-commit = Changed files in selected commit
 log-snapshot-changes = Changes

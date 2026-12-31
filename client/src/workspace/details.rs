@@ -1382,7 +1382,11 @@ impl Workspace {
     }
 
     pub(super) fn select_file(&mut self, path: &Path) {
-        if let Some(index) = self.changes.iter().position(|f| f.path == path) {
+        if let Some((None, index)) = self.file_index
+            && self.changes.get(index).is_some_and(|f| f.path == path)
+        {
+            self.select_indexed_file(index, path);
+        } else if let Some(index) = self.changes.iter().position(|f| f.path == path) {
             self.select_indexed_file(index, path);
         }
     }
@@ -1407,6 +1411,8 @@ impl Workspace {
             self.selected_file.as_deref() == Some(path) && self.selected_file_parent.is_none();
         self.selected_file = Some(path.to_owned());
         self.selected_file_parent = None;
+        self.diff_error = None;
+        self.file_index = Some((None, index));
         if !same_target {
             self.diff = None;
         }
@@ -1458,6 +1464,32 @@ impl Workspace {
     }
 
     pub(super) fn select_parent_file(&mut self, parent_oid: &str, path: &Path) {
+        if let Some((Some(g), i)) = self.file_index
+            && self.parent_changes.get(g).is_some_and(|group| {
+                group.parent_oid == parent_oid && group.files.get(i).is_some_and(|f| f.path == path)
+            })
+        {
+            self.select_indexed_parent_file(g, parent_oid, i, path);
+        } else if let Some(g) = self
+            .parent_changes
+            .iter()
+            .position(|g| g.parent_oid == parent_oid)
+            && let Some(i) = self.parent_changes[g]
+                .files
+                .iter()
+                .position(|f| f.path == path)
+        {
+            self.select_indexed_parent_file(g, parent_oid, i, path);
+        }
+    }
+
+    pub fn select_indexed_parent_file(
+        &mut self,
+        group: usize,
+        parent_oid: &str,
+        index: usize,
+        path: &Path,
+    ) {
         let Some(target) = self.current_target() else {
             return;
         };
@@ -1466,13 +1498,16 @@ impl Workspace {
         };
         let Some(file) = self
             .parent_changes
-            .iter()
-            .find(|g| g.parent_oid == parent_oid)
-            .and_then(|g| g.files.iter().find(|f| f.path == path))
+            .get(group)
+            .filter(|g| g.parent_oid == parent_oid)
+            .and_then(|g| g.files.get(index))
+            .filter(|f| f.path == path)
             .cloned()
         else {
             return;
         };
+        self.diff_error = None;
+        self.file_index = Some((Some(group), index));
         let same_target = self.selected_file.as_deref() == Some(path)
             && self.selected_file_parent.as_deref() == Some(parent_oid);
         self.selected_file = Some(path.to_owned());
@@ -1529,6 +1564,8 @@ impl Workspace {
             .store(self.patch_request, Ordering::Relaxed);
         self.selected_file = None;
         self.selected_file_parent = None;
+        self.file_index = None;
+        self.diff_error = None;
         self.diff = None;
         self.diff_loading = false;
     }
@@ -2960,6 +2997,65 @@ mod tests {
         ))));
         assert_eq!(ws.selected_commit, Some(commit('b').oid));
         assert_eq!(ws.commits.len(), 2);
+    }
+
+    #[test]
+    fn indexed_history_selection_rejects_wrong_groups_and_late_failures() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        ws.repos.push(RepoRow::new(WorktreeTarget {
+            id,
+            root: temp.path().to_owned(),
+            path_revision: 1,
+        }));
+        ws.selected = Some(id);
+        ws.selected_commit = Some("d".repeat(40));
+        let path = Path::new("src/file.rs");
+        let change = ChangedFile {
+            path: path.into(),
+            previous_path: None,
+            status: "M".into(),
+        };
+        ws.changes = Arc::new(vec![change.clone()]);
+        ws.parent_changes = Arc::new(
+            ["a", "b"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| ParentChangesGroup {
+                    parent_oid: name.repeat(40),
+                    parent_index: i + 1,
+                    files: vec![change.clone()],
+                })
+                .collect(),
+        );
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let initial = ws.patch_request();
+        ws.select_indexed_file(0, Path::new("file.rs"));
+        ws.select_indexed_parent_file(1, &a, 0, path);
+        ws.select_indexed_parent_file(0, &a, 2, path);
+        assert_eq!(ws.patch_request(), initial);
+        ws.select_indexed_parent_file(0, &a, 0, path);
+        let old = ws.patch_request();
+        ws.select_indexed_parent_file(1, &b, 0, path);
+        let current = ws.patch_request();
+        assert_ne!(old, current);
+        assert_eq!(ws.selected_file_parent.as_ref(), Some(&b));
+        ws.apply(Update(Event::Patch(old, Err("obsolete".into()))));
+        assert!(ws.diff_loading && ws.diff_error.is_none());
+        ws.apply(Update(Event::Patch(current, Err("read failed".into()))));
+        assert!(!ws.diff_loading && ws.diff.is_none());
+        assert_eq!(ws.diff_error.as_deref(), Some("read failed"));
+        ws.select_indexed_parent_file(1, &b, 0, path);
+        assert!(ws.diff_error.is_none() && ws.diff_loading);
+        ws.apply(Update(Event::Patch(ws.patch_request(), Ok(String::new()))));
+        assert_eq!(ws.diff.as_deref(), Some(""));
+        assert_eq!(ws.diff_error, None);
+        ws.select_indexed_file(0, path);
+        assert!(ws.selected_file_parent.is_none() && ws.diff_loading);
+        ws.close_diff();
+        assert!(ws.diff_error.is_none() && ws.diff.is_none() && !ws.diff_loading);
     }
 
     #[test]

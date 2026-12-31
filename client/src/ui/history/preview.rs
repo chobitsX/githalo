@@ -27,12 +27,9 @@ impl PreviewState {
         {
             self.commit_index = workspace.commit_position(oid);
         }
-        let (order, _) = changes.file_order(workspace);
-        if let Some(row) = workspace
-            .selected_file
-            .as_ref()
-            .and_then(|path| order.positions.get(path))
-            .and_then(|pos| order.visible_row(*pos))
+        if let Some(row) = changes
+            .selected(workspace)
+            .and_then(|file| changes.location(file))
         {
             if self.scroll.0.borrow().last_item_size.is_none() {
                 self.scroll
@@ -43,6 +40,9 @@ impl PreviewState {
         }
     }
 
+    pub(super) fn follow(&self, row: usize) {
+        self.scroll.scroll_to_item(row, ScrollStrategy::Nearest)
+    }
     pub(super) fn reveal(&mut self, row: usize) {
         self.located = true;
         self.details_open = false;
@@ -187,7 +187,7 @@ impl DesktopView {
                 pane.child(
                     div()
                         .h(preview_tree_height(
-                            self.history_details.changes.rows.len(),
+                            self.history_details.changes.len(),
                             scale,
                         ))
                         .max_h(relative(0.25))

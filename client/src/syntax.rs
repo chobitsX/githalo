@@ -529,6 +529,19 @@ pub fn highlight_code_segments_for_theme(
     lines: &[(&str, bool)],
     light: bool,
 ) -> Vec<Vec<SyntaxSpan>> {
+    highlight_code_segments_while(path, lines, light, &|| true).expect("unconditional highlight")
+}
+
+/// Cancel between bounded batches when the requesting diff has been replaced.
+pub fn highlight_code_segments_while(
+    path: &Path,
+    lines: &[(&str, bool)],
+    light: bool,
+    current: &impl Fn() -> bool,
+) -> Option<Vec<Vec<SyntaxSpan>>> {
+    if !current() {
+        return None;
+    }
     let eng = engine();
     let syntax = find_syntax(&eng.syntaxes, path);
     let theme = if light {
@@ -543,6 +556,9 @@ pub fn highlight_code_segments_for_theme(
     let mut budget_exceeded = false;
     let mut processed = 0usize;
     for (idx, &(line, reset_before)) in lines.iter().enumerate() {
+        if idx.is_multiple_of(16) && !current() {
+            return None;
+        }
         if idx >= MAX_DIFF_HIGHLIGHT_LINES || budget_exceeded {
             result.push(Vec::new());
             continue;
@@ -565,7 +581,7 @@ pub fn highlight_code_segments_for_theme(
         buf.push('\n');
         result.push(highlighter.highlight_line(&eng.syntaxes, &buf, sample.len(), light));
     }
-    result
+    Some(result)
 }
 
 #[cfg(test)]
