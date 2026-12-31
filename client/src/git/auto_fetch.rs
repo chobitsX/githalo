@@ -47,7 +47,27 @@ pub(super) fn configure(command: &mut Command) {
 }
 
 pub(super) fn output(command: &mut Command) -> Option<io::Result<Output>> {
-    CURRENT.with_borrow(|current| current.as_ref().map(|budget| budget.run(command)))
+    CURRENT.with_borrow(|current| {
+        current
+            .as_ref()
+            .map(|budget| budget.run(command, OUTPUT_LIMIT))
+    })
+}
+
+/// Local metadata reads also need a limit during write preflight, outside
+/// the interactive preview's shared budget.
+pub(crate) fn bounded_output(command: &mut Command, cap: u64) -> io::Result<Output> {
+    CURRENT.with_borrow(|budget| {
+        if let Some(scope) = budget {
+            return scope.run(command, cap.min(OUTPUT_LIMIT));
+        }
+        let owner = std::sync::Arc::new(());
+        Budget {
+            deadline: Instant::now() + Duration::from_secs(10),
+            owner: std::sync::Arc::downgrade(&owner),
+        }
+        .run(command, cap.min(OUTPUT_LIMIT))
+    })
 }
 
 impl Budget {
@@ -60,7 +80,7 @@ impl Budget {
             .ok_or_else(|| ErrorKind::TimedOut.into())
     }
 
-    fn run(&self, command: &mut Command) -> io::Result<Output> {
+    fn run(&self, command: &mut Command, cap: u64) -> io::Result<Output> {
         self.remaining()?;
         // Never surface credentials or wait for an interactive child on stderr.
         let mut process = ReadProcess::spawn(
@@ -69,24 +89,21 @@ impl Budget {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null()),
         )?;
-        let result = self.collect(&mut process);
+        let result = self.collect(&mut process, cap);
         if result.is_err() {
             process.terminate();
         }
         result
     }
 
-    fn collect(&self, process: &mut ReadProcess) -> io::Result<Output> {
+    fn collect(&self, process: &mut ReadProcess, cap: u64) -> io::Result<Output> {
         let pipe = process.child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
         let (tx, rx) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("githalo-auto-stdout".into())
             .spawn(move || {
                 let mut bytes = Vec::new();
-                let result = pipe
-                    .take(OUTPUT_LIMIT + 1)
-                    .read_to_end(&mut bytes)
-                    .map(|_| bytes);
+                let result = pipe.take(cap + 1).read_to_end(&mut bytes).map(|_| bytes);
                 let _ = tx.send(result);
             })?;
         // Block on the pipe, not a busy wait. Even a wrapper holding stdout
@@ -98,7 +115,7 @@ impl Budget {
                 Err(_) => return Err(ErrorKind::BrokenPipe.into()),
             }
         };
-        if stdout.len() as u64 > OUTPUT_LIMIT {
+        if stdout.len() as u64 > cap {
             return Err(ErrorKind::InvalidData.into());
         }
         loop {
@@ -153,7 +170,7 @@ mod tests {
                 deadline: start + Duration::from_millis(150),
                 owner: Arc::downgrade(&owner),
             };
-            let result = budget.run(Command::new("sh").args(["-c", script]));
+            let result = budget.run(Command::new("sh").args(["-c", script]), OUTPUT_LIMIT);
             assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
             assert!(start.elapsed() < Duration::from_secs(3));
         }

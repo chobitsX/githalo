@@ -1,3 +1,4 @@
+mod addresses;
 mod preferences;
 pub(super) mod storage;
 pub(super) use storage::DataForm;
@@ -105,6 +106,10 @@ pub(super) struct InitRepoForm {
 }
 
 pub(super) struct RemotesDialog {
+    pub(super) resume: Option<Box<super::operations::push::PushReturn>>,
+    pub(super) preselect: Option<String>,
+    saving: Option<(u64, String)>,
+    editor: Option<Box<addresses::AddressEditor>>,
     pending_remove: Option<githalo::repo_admin::RemoteEntry>,
     pub(super) target: WorktreeTarget,
     pub(super) name_input: Entity<TextField>,
@@ -881,13 +886,17 @@ impl DesktopView {
             )
         });
         self.open_confirmation(
-            Dialog::Remotes(RemotesDialog {
+            Dialog::Remotes(Box::new(RemotesDialog {
+                resume: None,
+                preselect: None,
+                saving: None,
+                editor: None,
                 pending_remove: None,
                 target: target.clone(),
                 name_input,
                 url_input,
                 error: None,
-            }),
+            })),
             window,
             cx,
         );
@@ -1291,8 +1300,15 @@ impl DesktopView {
         viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> Div {
+        if let Some(editor) = &form.editor {
+            return self.remote_editor(form, editor, viewport_height, cx);
+        }
         let state = &self.workspace.repo_ops;
-        let writable = self.daily_can_write() && self.active_worktree() == Some(&form.target);
+        let writable = self.daily_can_write()
+            && self.active_worktree() == Some(&form.target)
+            && !state.remotes_loading
+            && state.remotes_error.is_none()
+            && form.saving.is_none();
         let remotes = state
             .remotes
             .as_ref()
@@ -1301,7 +1317,12 @@ impl DesktopView {
 
         if let Some(remote) = &form.pending_remove {
             let expected = remote.clone();
-            let enabled = writable && remotes.is_some_and(|list| list.contains(remote));
+            let enabled = writable
+                && remotes.is_some_and(|list| {
+                    list.binary_search_by(|r| r.name.cmp(&remote.name))
+                        .ok()
+                        .is_some_and(|i| list[i] == *remote)
+                });
             let target = form.target.clone();
             return div()
                 .flex()
@@ -1347,192 +1368,7 @@ impl DesktopView {
                         ),
                 );
         }
-        let list_view = match remotes {
-            Some(list) if !list.is_empty() => div()
-                .id("remotes-list")
-                .max_h((viewport_height * 0.30).clamp(px(90.), px(220.)))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(5.))
-                .children(list.iter().enumerate().map(|(idx, r)| {
-                    let remove_remote = r.clone();
-                    div()
-                        .p(px(8.))
-                        .rounded(px(6.))
-                        .bg(rgb(theme().panel))
-                        .border_1()
-                        .border_color(rgb(theme().border))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(pill(
-                                            r.name.clone(),
-                                            theme().accent_bg,
-                                            theme().accent_border,
-                                            theme().link,
-                                        ))
-                                        .child(elide(r.fetch_url.clone()).flex_1()),
-                                )
-                                .when(r.push_url != r.fetch_url, |box_div| {
-                                    box_div.child(
-                                        elide(format!("Push: {}", r.push_url))
-                                            .text_size(px(11.))
-                                            .text_color(rgb(theme().subtle)),
-                                    )
-                                }),
-                        )
-                        .child(
-                            danger_button(("remove-remote", idx), tr!(SETTINGS_REMOVE), writable)
-                                .h(px(23.))
-                                .text_size(px(11.5))
-                                .when(writable, |btn| {
-                                    btn.on_click(cx.listener(move |view, _, window, cx| {
-                                        if let Some(Overlay::Dialog(Dialog::Remotes(form))) =
-                                            &mut view.overlay
-                                        {
-                                            form.pending_remove = Some(remove_remote.clone());
-                                            view.overlay_focus.focus(window, cx);
-                                            cx.notify();
-                                        }
-                                    }))
-                                }),
-                        )
-                }))
-                .into_any_element(),
-            Some(_) => empty(tr!(SETTINGS_NO_REMOTES_CONFIGURED)).into_any_element(),
-            None if state.remotes_loading => {
-                empty(tr!(SETTINGS_LOADING_REMOTES_ACTION)).into_any_element()
-            }
-            None => empty(tr!(SETTINGS_CANNOT_LOAD_REMOTES)).into_any_element(),
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
-            .child(dialog_heading(tr!(SETTINGS_MANAGE_REMOTES)))
-            .child(review_detail(
-                tr!(COMMON_REPOSITORY),
-                githalo::platform::display_path(&form.target.root)
-                    .display()
-                    .to_string(),
-            ))
-            .child(list_view)
-            .child(
-                div()
-                    .p(px(9.))
-                    .rounded(px(6.))
-                    .bg(rgb(theme().card))
-                    .border_1()
-                    .border_color(rgb(theme().border))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(theme().muted))
-                            .child(tr!(SETTINGS_ADD_OR_UPDATE_REMOTE)),
-                    )
-                    .child(form.name_input.clone())
-                    .child(form.url_input.clone())
-                    .children(
-                        form.error
-                            .clone()
-                            .map(|err| div().text_color(rgb(theme().error)).child(err)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap(px(6.))
-                            .child(
-                                command_button(
-                                    "add-remote-btn",
-                                    tr!(SETTINGS_ADD_REMOTE),
-                                    true,
-                                    writable,
-                                )
-                                .when(writable, |btn| {
-                                    btn.on_click(cx.listener(|view, _, _, cx| {
-                                        view.submit_remote_upsert(false, cx);
-                                    }))
-                                }),
-                            )
-                            .child(
-                                command_button(
-                                    "update-remote-btn",
-                                    tr!(SETTINGS_UPDATE_URL),
-                                    false,
-                                    writable,
-                                )
-                                .when(writable, |btn| {
-                                    btn.on_click(cx.listener(|view, _, _, cx| {
-                                        view.submit_remote_upsert(true, cx);
-                                    }))
-                                }),
-                            ),
-                    ),
-            )
-            .child(
-                div().flex().justify_end().child(
-                    text_button("close-remotes", tr!(COMMON_DONE), false).on_click(
-                        cx.listener(|view, _, window, cx| view.close_overlay(window, cx)),
-                    ),
-                ),
-            )
-    }
-
-    fn submit_remote_upsert(&mut self, update_existing: bool, cx: &mut Context<Self>) {
-        if !self.daily_can_write() {
-            return;
-        }
-        let active_target = self.active_worktree().cloned();
-        let Some(Overlay::Dialog(Dialog::Remotes(form))) = &mut self.overlay else {
-            return;
-        };
-        if active_target.as_ref() != Some(&form.target) {
-            return;
-        }
-        if form.name_input.read(cx).is_composing() || form.url_input.read(cx).is_composing() {
-            return;
-        }
-        let name = form.name_input.read(cx).text().trim().to_owned();
-        let url = form.url_input.read(cx).text().trim().to_owned();
-        if name.is_empty() || url.is_empty() {
-            form.error = Some(tr!(SETTINGS_ENTER_BOTH_REMOTE_NAME_URL).into());
-            cx.notify();
-            return;
-        }
-        form.error = None;
-        let target = form.target.clone();
-        form.name_input.update(cx, TextField::reset);
-        form.url_input.update(cx, TextField::reset);
-        let action = if update_existing {
-            RepoOpAction::SetRemoteUrl {
-                target,
-                name,
-                fetch_url: url,
-                push_url: None,
-            }
-        } else {
-            RepoOpAction::AddRemote { target, name, url }
-        };
-        self.dispatch_repo_op(action, cx);
+        self.remote_list(form, viewport_height, remotes, writable, cx)
     }
 
     pub(super) fn open_file_inspect_dialog(

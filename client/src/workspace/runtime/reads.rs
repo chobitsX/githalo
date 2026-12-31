@@ -37,6 +37,8 @@ pub(in crate::workspace) enum ReadKey {
     Branches,
     Working,
     WorkingDiff,
+    RemoteReview,
+    RemoteCatalog,
     Stashes,
     Shelves,
     CherryPick,
@@ -187,11 +189,17 @@ impl Pool {
 
     /// The UI never waits for capacity. Replacing the pending job leaves its
     /// existing wakeup in the FIFO, so a hot producer cannot starve its peers.
-    fn replace(&self, key: ReadKey, job: Job) {
+    fn replace(&self, key: ReadKey, not_before: Option<Instant>, job: Job) {
         let (send, recv) = self.slots[key as usize].get_or_init(|| bounded(1));
         if let Ok(None) = send.force_send(job) {
             let recv = recv.clone();
             let run: Job = Box::new(move || {
+                // Keep the slot replaceable for the entire coalescing window.
+                // Only its single background wakeup waits. No I/O slot is taken
+                // and later selections cannot move the deadline.
+                if let Some(until) = not_before {
+                    std::thread::sleep(until.saturating_duration_since(Instant::now()));
+                }
                 if let Ok(job) = recv.try_recv() {
                     job();
                 }
@@ -226,6 +234,17 @@ impl Pool {
         failed: impl FnOnce(String) -> Event + Send + 'static,
         read: impl FnOnce() -> Event + Send + 'static,
     ) {
+        self.replace_read_after(key, None, current, failed, read);
+    }
+
+    pub(in crate::workspace) fn replace_read_after(
+        &self,
+        key: ReadKey,
+        not_before: Option<Instant>,
+        current: impl Fn() -> bool + Send + 'static,
+        failed: impl FnOnce(String) -> Event + Send + 'static,
+        read: impl FnOnce() -> Event + Send + 'static,
+    ) {
         if !current() {
             return;
         }
@@ -234,6 +253,7 @@ impl Pool {
         let queued = Instant::now();
         self.replace(
             key,
+            not_before,
             Box::new(move || {
                 let result = reads.supervise(
                     LOCAL_LIMIT.saturating_sub(queued.elapsed()),
@@ -311,6 +331,30 @@ mod tests {
         });
         ready.recv_timeout(Duration::from_secs(5)).unwrap();
         (pool, rx, release)
+    }
+
+    #[test]
+    fn coalesced_review_uses_one_wakeup_and_only_the_final_selection() {
+        let (pool, rx, release) = blocked_pool();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let reads = Arc::new(AtomicUsize::new(0));
+        for i in 0..30 {
+            let reads = reads.clone();
+            pool.replace_read_after(
+                ReadKey::RemoteReview,
+                Some(deadline),
+                || true,
+                Event::Error,
+                move || {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                    Event::Error(i.to_string())
+                },
+            );
+        }
+        assert_eq!(pool.priority.len(), 1);
+        release.send(()).unwrap();
+        assert_eq!(receive(&rx), "29");
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
     }
 
     #[test]

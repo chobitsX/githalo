@@ -866,3 +866,183 @@ fn pull_rechecks_the_worktree_after_a_slow_fetch() {
             .is_empty()
     );
 }
+
+#[test]
+fn explicit_push_selects_one_remote_and_revalidates_its_exact_destination() {
+    use githalo::branch_ops::preview_push_to;
+    let f = Fixture::new();
+    let other = bare_clone(&f.root, "backup.git");
+    f.add_remote("backup", &other);
+    f.command(&["commit", "-q", "--allow-empty", "-m", "pending"]);
+    let tip = f.command(&["rev-parse", "HEAD"]);
+    let target = f.target();
+    let config = f.command(&["config", "--local", "--list"]);
+    assert_eq!(preview_push(&target).unwrap().remote(), "origin");
+    let chosen = || preview_push_to(&target, None, OsStr::new("backup")).unwrap();
+    let first = chosen();
+    assert_eq!(first.remote_ref(), "refs/heads/base");
+    assert!(first.outgoing().is_none());
+    assert!(!first.can_lease());
+    f.command(&[
+        "config",
+        "remote.backup.push",
+        "refs/heads/base:refs/heads/review",
+    ]);
+    assert!(run_remote(&first).is_err());
+    let mapped = chosen();
+    assert_eq!(mapped.remote_ref(), "refs/heads/review");
+    f.command(&[
+        "remote",
+        "set-url",
+        "--push",
+        "backup",
+        f.remote.to_str().unwrap(),
+    ]);
+    assert!(run_remote(&mapped).is_err());
+    f.command(&["config", "--unset", "remote.backup.pushurl"]);
+    assert_eq!(run_remote(&chosen()).unwrap(), RemoteOutcome::Pushed);
+    assert_eq!(git(command(&other).args(["rev-parse", "review"])), tip);
+    assert_eq!(
+        git(command(&other).args(["rev-parse", "base"])).trim_end(),
+        BASE
+    );
+    assert_eq!(
+        git(command(&f.remote).args(["rev-parse", "base"])).trim_end(),
+        BASE
+    );
+    assert!(git(command(&f.remote).args(["for-each-ref", "refs/heads/review"])).is_empty());
+    f.command(&["config", "--unset", "remote.backup.push"]);
+    assert_eq!(f.command(&["config", "--local", "--list"]), config);
+    assert_eq!(preview_push(&target).unwrap().remote(), "origin");
+}
+
+#[test]
+fn push_defaults_do_not_fall_back_from_invalid_configuration_or_pick_an_arbitrary_remote() {
+    use githalo::branch_ops::preview_push_to;
+    let f = Fixture::new();
+    let target = f.target();
+    let other = bare_clone(&f.root, "backup.git");
+    f.add_remote("backup", &other);
+    f.command(&["config", "remote.pushDefault", "backup"]);
+    assert_eq!(preview_push(&target).unwrap().remote(), "backup");
+    f.command(&["config", "branch.base.pushRemote", "origin"]);
+    assert_eq!(preview_push(&target).unwrap().remote(), "origin");
+    f.command(&["config", "branch.base.pushRemote", "gone"]);
+    assert!(preview_push(&target).is_err());
+    assert!(preview_push_to(&target, None, OsStr::new("backup")).is_ok());
+    assert!(preview_push_to(&target, None, OsStr::new("--all")).is_err());
+    assert!(preview_push_to(&target, None, other.as_os_str()).is_err());
+    f.command(&["config", "--unset", "branch.base.pushRemote"]);
+    f.command(&["config", "--unset", "remote.pushDefault"]);
+    f.command(&["config", "--unset", "branch.base.remote"]);
+    assert_eq!(preview_push(&target).unwrap().remote(), "origin");
+    f.command(&["remote", "rename", "origin", "team"]);
+    assert!(preview_push(&target).is_err());
+    f.command(&["remote", "remove", "team"]);
+    assert_eq!(preview_push(&target).unwrap().remote(), "backup");
+    f.command(&["remote", "remove", "backup"]);
+    assert!(preview_push(&target).is_err());
+}
+
+#[test]
+fn remote_editor_preserves_masked_values_and_rejects_stale_or_inherited_config() {
+    use githalo::repo_admin::{PushUrlEdit, edit_remote, list_remotes};
+    let f = Fixture::new();
+    let target = f.target();
+    let read = || list_remotes(&target).unwrap().remove(0);
+    let original = read();
+    let raw = "https://user:private-value@example.invalid/team/project?access=hidden-value";
+    f.command(&["remote", "set-url", "origin", raw]);
+    let masked = read();
+    assert_eq!(masked.fetch_url, "https://example.invalid/team/project");
+    assert!(masked.edit.as_ref().unwrap().fetch.is_none());
+    assert!(!format!("{masked:?}").contains("private-value"));
+    assert!(!format!("{masked:?}").contains("hidden-value"));
+    assert!(edit_remote(&target, &original, Some("wrong"), &PushUrlEdit::Keep).is_err());
+    assert!(
+        edit_remote(
+            &target,
+            &masked,
+            Some("wrong"),
+            &PushUrlEdit::Replace("-bad".into())
+        )
+        .is_err()
+    );
+    edit_remote(
+        &target,
+        &masked,
+        None,
+        &PushUrlEdit::Replace("second.git".into()),
+    )
+    .unwrap();
+    assert_eq!(f.command(&["config", "remote.origin.url"]).trim_end(), raw);
+    assert_eq!(read().push_url, "second.git");
+    edit_remote(&target, &read(), Some("third.git"), &PushUrlEdit::Keep).unwrap();
+    assert_eq!(read().push_url, "second.git");
+    edit_remote(&target, &read(), None, &PushUrlEdit::FollowFetch).unwrap();
+    assert_eq!(read().push_url, "third.git");
+    assert!(!read().edit.unwrap().separate);
+    f.command(&["config", "--add", "remote.origin.pushurl", "one.git"]);
+    f.command(&["config", "--add", "remote.origin.pushurl", "two.git"]);
+    let many = read();
+    assert!(many.multiple && many.edit.is_none());
+    assert!(preview_push(&target).is_err());
+    f.command(&["config", "--unset-all", "remote.origin.pushurl"]);
+    let include = f.root.join("extra-config");
+    fs::write(&include, b"[remote \"origin\"]\n pushurl = elsewhere.git\n").unwrap();
+    f.command(&["config", "include.path", include.to_str().unwrap()]);
+    assert!(read().edit.is_none());
+}
+
+#[test]
+fn multi_address_labels_are_redacted_and_ambiguous_or_oversized_plans_are_blocked() {
+    use githalo::branch_ops::preview_push_to;
+    let f = Fixture::new();
+    let target = f.target();
+    let read = || preview_push_to(&target, None, OsStr::new("origin"));
+    let secret = "https://user:hidden-token@example.invalid/a.git?key=secret-param";
+    for url in [secret, "https://example.invalid/b.git"] {
+        f.command(&["config", "--add", "remote.origin.pushurl", url]);
+    }
+    let p = read().unwrap();
+    assert_eq!(
+        p.push_addresses()[0].display(),
+        "https://example.invalid/a.git"
+    );
+    let debug = format!("{p:?}");
+    assert!(!debug.contains("hidden-token") && !debug.contains("secret-param"));
+    assert!(run_remote(&p).is_err());
+    f.command(&["config", "--add", "remote.origin.pushurl", secret]);
+    assert!(read().is_err());
+    f.command(&["config", "--unset-all", "remote.origin.pushurl"]);
+    let config = f.repo.join(".git/config");
+    use std::io::Write;
+    let mut stream = fs::OpenOptions::new().append(true).open(config).unwrap();
+    writeln!(stream, "[remote \"origin\"]").unwrap();
+    for n in 0..33 {
+        writeln!(stream, "  pushurl = ../target-{n}.git").unwrap();
+    }
+    drop(stream);
+    assert!(read().is_err());
+}
+
+#[test]
+fn remote_writes_cannot_make_the_catalog_unreadable() {
+    use githalo::repo_admin::{PushUrlEdit, add_remote, edit_remote, list_remotes};
+
+    let fixture = Fixture::new();
+    let target = fixture.target();
+    let original = list_remotes(&target).unwrap();
+    let config = fixture.repo.join(".git/config");
+    let before = fs::read(&config).unwrap();
+    let long = "x".repeat(16 * 1024);
+    for url in ["../one\ntwo.git", "../one\ttwo.git", long.as_str()] {
+        assert!(add_remote(&target, "extra", url).is_err());
+        assert!(edit_remote(&target, &original[0], Some(url), &PushUrlEdit::Keep).is_err());
+        let push = PushUrlEdit::Replace(url.into());
+        assert!(edit_remote(&target, &original[0], Some("valid.git"), &push).is_err());
+    }
+    assert!(add_remote(&target, &"a".repeat(1025), "../valid.git").is_err());
+    assert_eq!(fs::read(config).unwrap(), before);
+    assert_eq!(list_remotes(&target).unwrap(), original);
+}

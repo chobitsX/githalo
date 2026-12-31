@@ -57,8 +57,8 @@ use crate::worktree::{SyncSnapshot, UpstreamConfig, WorktreeTarget};
 use async_channel::Receiver;
 pub use cherry_pick::{CherryPickAction, CherryPickState};
 pub use daily::{
-    ActiveWrite, CommitReceipt, DailyAction, DailyReview, DailyState, Incoming, ReviewKind,
-    WriteKind,
+    ActiveWrite, AddressReport, AddressResult, CommitReceipt, DailyAction, DailyReview, DailyState,
+    Incoming, ReviewKind, WriteKind,
 };
 pub use file_search::FileSearch;
 pub use indicators::TabIndicators;
@@ -402,6 +402,8 @@ impl Update {
             return matches!(
                 event.as_ref(),
                 daily::DailyEvent::Prepared(_, Ok(ReviewKind::Remote(_)))
+                    | daily::DailyEvent::AddressProgress { .. }
+                    | daily::DailyEvent::PushTargets(..)
                     | daily::DailyEvent::Incoming(..)
             );
         }
@@ -1347,6 +1349,7 @@ impl Workspace {
             Action::CherryPick(action) => self.dispatch_cherry_pick(*action),
             Action::RepoOp(action) => {
                 if let RepoOpAction::AddRemote { target, .. }
+                | RepoOpAction::EditRemote { target, .. }
                 | RepoOpAction::SetRemoteUrl { target, .. }
                 | RepoOpAction::RemoveRemote { target, .. } = action.as_ref()
                 {

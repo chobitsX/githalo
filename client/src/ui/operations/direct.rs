@@ -126,6 +126,7 @@ enum Phase {
     Checking(u64),
     Writing(u64),
     Review(String),
+    Choose(u64),
 }
 
 impl DesktopView {
@@ -140,6 +141,12 @@ impl DesktopView {
             .and_then(|id| self.workspace.repo(id))
             .and_then(|row| row.branch_summary.as_ref())
             .filter(|s| self.workspace.can_review_summary(s))
+            .filter(|_| {
+                kind != RemoteOperation::Push
+                    || self
+                        .active_branch_snapshot()
+                        .is_none_or(|s| s.tag_remotes().len() == 1 && !s.has_push_choices())
+            })
             .filter(|s| {
                 let Some(b) = s.for_action(branch_ref.as_deref()) else {
                     return false;
@@ -199,6 +206,18 @@ impl DesktopView {
                     self.notice = Some(tr!(COMMON_PREVIEW_CHANGED_SELECT_BRANCH_AGAIN).to_owned());
                     return;
                 }
+                if button.kind == RemoteOperation::Push
+                    && self
+                        .workspace
+                        .daily
+                        .push_targets
+                        .as_ref()
+                        .is_some_and(|t| t.requires_choice())
+                {
+                    pending.phase = Phase::Choose(id);
+                    self.direct_sync = Some(pending);
+                    return;
+                }
                 if self.workspace.daily.preparing {
                     self.direct_sync = Some(pending);
                     return;
@@ -255,12 +274,43 @@ impl DesktopView {
                     pending.phase = Phase::Review(reason);
                 }
             }
-            Phase::Review(_) => {}
+            Phase::Review(_) | Phase::Choose(_) => {}
         }
         self.direct_sync = Some(pending);
     }
 
     pub(in crate::ui) fn show_direct_issue(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .direct_sync
+            .as_ref()
+            .is_some_and(|d| matches!(d.phase, Phase::Choose(_)))
+        {
+            if let Some(DirectSync {
+                button,
+                phase: Phase::Choose(id),
+            }) = self.direct_sync.take()
+                && self.overlay.is_none()
+                && let Some(target) = button.summary.as_ref().map(|s| s.target.clone())
+                && self.workspace.review_direct_push(id)
+            {
+                let remote = Some(RemoteReviewState::new(cx));
+                self.open_confirmation(
+                    Dialog::GitReview {
+                        kind: ReviewDialog::Push {
+                            branch_ref: button.branch_ref,
+                            force_with_lease: false,
+                            up_to: None,
+                        },
+                        target,
+                        remote,
+                        picker: None,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            return;
+        }
         if !matches!(
             &self.direct_sync,
             Some(DirectSync {

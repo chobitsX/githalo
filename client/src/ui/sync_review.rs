@@ -743,6 +743,29 @@ impl DesktopView {
             .gap(px(6.))
             .min_h(px(31.))
             .when(strategy, |bar| bar.child(sync_strategies(kind, cx)))
+            .when_some(
+                entry.filter(|e| !pull && !e.occupied && current),
+                |bar, e| {
+                    let branch = (!e.current).then(|| e.reference.clone());
+                    let summary = p.summary.clone();
+                    bar.child(
+                        text_button("change-sync-remote", tr!(PUSH_TARGET_CHANGE), false).on_click(
+                            cx.listener(move |v, _, w, cx| {
+                                if v.workspace.can_review_summary(&summary) {
+                                    v.workspace
+                                        .dispatch(Action::Daily(DailyAction::CancelReview));
+                                    v.prepare_remote_for_branch(
+                                        RemoteOperation::Push,
+                                        branch.clone(),
+                                        w,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        ),
+                    )
+                },
+            )
             .when_some(entry.filter(|_| !strategy), |bar, e| {
                 bar.child(
                     elide(tr_format!(

@@ -3476,6 +3476,9 @@ impl DesktopView {
         }
         let pull_action = self.sync_button(RemoteOperation::Pull, None);
         let push_action = self.sync_button(RemoteOperation::Push, None);
+        let multiple_remotes = self
+            .active_branch_snapshot()
+            .is_some_and(|s| s.has_push_choices());
         let checking_pull = self.checking_remote(RemoteOperation::Pull);
         let checking_push = self.checking_remote(RemoteOperation::Push);
         let action_group: Option<AnyElement> = selected.map(|repo| {
@@ -3558,10 +3561,21 @@ impl DesktopView {
             } else {
                 pull_tip
             };
-            let push_tip = if checking_push {
+            let push_report = active_linked
+                .map(|w| &w.target)
+                .or(Some(&repo.target))
+                .filter(|t| pushing && self.workspace.address_report(t).is_some())
+                .and_then(|t| self.workspace.write_serial(t).map(|id| (t.clone(), id)));
+            let push_tip = if push_report.is_some() {
+                tr!(PUSH_URL_OPEN).to_owned()
+            } else if checking_push {
                 tr!(DIRECT_SYNC_CHECKING).to_owned()
             } else if writable {
-                push_action.toolbar_tip().unwrap_or(push_tip)
+                if multiple_remotes {
+                    tr!(PUSH_SELECT_ACTION).to_owned()
+                } else {
+                    push_action.toolbar_tip().unwrap_or(push_tip)
+                }
             } else {
                 push_tip
             };
@@ -3592,7 +3606,11 @@ impl DesktopView {
                 && !self.repo_tabs.reduce_motion
                 && !self.repo_tabs.system_reduce_motion
                 && !cx.reduce_motion();
-            let enabled = [!fetching && !repo.unavailable(), writable, writable];
+            let enabled = [
+                !fetching && !repo.unavailable(),
+                writable,
+                writable || push_report.is_some(),
+            ];
             let (opacity, motion) = self.sync_hover.frame(
                 repo_id,
                 enabled,
@@ -3741,6 +3759,22 @@ impl DesktopView {
                         push_icon_tint,
                         push_badge,
                     )
+                    .when_some(push_report, |b, (target, serial)| {
+                        b.on_click(cx.listener(move |v, _, w, cx| {
+                            if v.active_worktree() == Some(&target)
+                                && v.workspace.write_serial(&target) == Some(serial)
+                            {
+                                v.open_confirmation(
+                                    Dialog::AddressPush {
+                                        target: target.clone(),
+                                        serial,
+                                    },
+                                    w,
+                                    cx,
+                                );
+                            }
+                        }))
+                    })
                     .when(writable, |b| {
                         b.on_click(cx.listener(move |view, e: &gpui::ClickEvent, window, cx| {
                             push_action.invoke(view, e.modifiers().shift, window, cx);
@@ -4417,7 +4451,10 @@ impl Render for DesktopView {
             .text_size(rems(0.8125))
             .line_height(rems(1.22))
             .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
-                if view.escape_archive(window, cx) || view.dismiss_compare_menu(cx) {
+                if view.close_push_menu(cx)
+                    || view.escape_archive(window, cx)
+                    || view.dismiss_compare_menu(cx)
+                {
                     return;
                 }
                 if view.ref_hint_visible.replace(false) {
@@ -4437,7 +4474,10 @@ impl Render for DesktopView {
                     view.close_popup_menu(cx);
                     view.focus.focus(window, cx);
                 } else if view.overlay.is_some() {
-                    if !view.return_to_pull(window, cx) && !view.cancel_admin_removal(cx) {
+                    if !view.return_to_pull(window, cx)
+                        && !view.cancel_admin_removal(cx)
+                        && !view.cancel_address_edit(window, cx)
+                    {
                         view.close_overlay(window, cx);
                     }
                 } else if view

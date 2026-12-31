@@ -22,12 +22,10 @@ use crate::{
     worktree::WorktreeTarget,
 };
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct RemoteEntry {
-    pub name: String,
-    pub fetch_url: String,
-    pub push_url: String,
-}
+mod addresses;
+pub use addresses::{
+    EditableUrls, PushUrlEdit, RemoteEntry, edit_remote, list_remotes, set_remote_url,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LinkedWorktreeInfo {
@@ -153,7 +151,7 @@ pub fn clone_repository_with_proxy(
     proxy_override: Option<&EffectiveProxyPolicy>,
 ) -> Result<PathBuf, String> {
     let url = url.trim();
-    if url.is_empty() || url.starts_with('-') {
+    if !addresses::valid_url(url) {
         return Err(tr!(REPO_ENTER_VALID_REMOTE_REPOSITORY_URL).into());
     }
     let destination = crate::platform::filesystem_path(destination);
@@ -323,47 +321,14 @@ pub fn init_repository(directory: &Path, initial_branch: Option<&str>) -> Result
     git::discover(directory)
 }
 
-/// List configured remotes and their fetch/push URLs for `target`.
-pub fn list_remotes(target: &WorktreeTarget) -> Result<Vec<RemoteEntry>, String> {
-    let checkout = Checkout::read(target)?;
-    let out = checked(
-        checkout.command().arg("remote"),
-        tr!(COMMON_FAILED_LIST_REMOTES),
-    )?;
-    let text = String::from_utf8_lossy(&out);
-    let mut remotes = Vec::new();
-    for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let fetch_url = checked(
-            checkout.command().args(["remote", "get-url", "--", line]),
-            tr!(REPO_FAILED_READ_REMOTE_FETCH_URL),
-        )
-        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-        .unwrap_or_default();
-        let push_url = checked(
-            checkout
-                .command()
-                .args(["remote", "get-url", "--push", "--", line]),
-            tr!(REPO_FAILED_READ_REMOTE_PUSH_URL),
-        )
-        .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
-        .unwrap_or_else(|_| fetch_url.clone());
-        remotes.push(RemoteEntry {
-            name: line.to_owned(),
-            fetch_url,
-            push_url,
-        });
-    }
-    Ok(remotes)
-}
-
 /// Add a new named remote to `target`.
 pub fn add_remote(target: &WorktreeTarget, name: &str, url: &str) -> Result<(), String> {
     let name = name.trim();
     let url = url.trim();
-    if name.is_empty() || name.starts_with('-') || name.contains(char::is_whitespace) {
+    if !crate::branch_ops::PushTargets::valid_name(name) {
         return Err(tr!(REPO_ENTER_VALID_REMOTE_NAME).into());
     }
-    if url.is_empty() || url.starts_with('-') {
+    if !addresses::valid_remote_url(name, url) {
         return Err(tr!(REPO_ENTER_VALID_REMOTE_URL).into());
     }
     let checkout = Checkout::read(target)?;
@@ -372,48 +337,7 @@ pub fn add_remote(target: &WorktreeTarget, name: &str, url: &str) -> Result<(), 
         .args(["remote", "add", "--", name])
         .arg(crate::platform::git_location_for(&target.root, url)))?;
     if !output.status.success() {
-        return Err(operation_failure(tr!(REPO_FAILED_ADD_REMOTE), &output));
-    }
-    Ok(())
-}
-
-/// Update fetch (and optionally push) URL for an existing remote.
-pub fn set_remote_url(
-    target: &WorktreeTarget,
-    name: &str,
-    fetch_url: &str,
-    push_url: Option<&str>,
-) -> Result<(), String> {
-    let name = name.trim();
-    let fetch_url = fetch_url.trim();
-    if name.is_empty() || fetch_url.is_empty() || fetch_url.starts_with('-') {
-        return Err(tr!(REPO_ENTER_VALID_REMOTE_NAME_URL).into());
-    }
-    let checkout = Checkout::read(target)?;
-    let output = run(checkout
-        .command()
-        .args(["remote", "set-url", "--", name])
-        .arg(crate::platform::git_location_for(&target.root, fetch_url)))?;
-    if !output.status.success() {
-        return Err(operation_failure(
-            tr!(REPO_FAILED_UPDATE_REMOTE_URL),
-            &output,
-        ));
-    }
-    if let Some(push) = push_url.map(str::trim).filter(|p| !p.is_empty()) {
-        if push.starts_with('-') {
-            return Err(tr!(REPO_ENTER_VALID_PUSH_URL).into());
-        }
-        let output = run(checkout
-            .command()
-            .args(["remote", "set-url", "--push", "--", name])
-            .arg(crate::platform::git_location_for(&target.root, push)))?;
-        if !output.status.success() {
-            return Err(operation_failure(
-                tr!(REPO_FAILED_UPDATE_REMOTE_PUSH_URL),
-                &output,
-            ));
-        }
+        return Err(tr!(REPO_FAILED_ADD_REMOTE).into());
     }
     Ok(())
 }

@@ -1348,3 +1348,390 @@ fn returning_to_commit_keeps_the_last_preview_until_fresh_validation() {
     assert!(current.text.contains("+saved by another app"));
     assert!(git(&root, &["diff", "--cached", "--name-only"]).is_empty());
 }
+
+#[test]
+fn push_selection_bursts_revoke_old_permissions_and_never_change_upstream() {
+    let mut c = Case::new();
+    let (id, root) = c.add("pick-push");
+    let target = c.ws.repo(id).unwrap().target.clone();
+    let old = git(&c.remote, &["rev-parse", "base"]);
+    git(&c.root, &["clone", "--bare", BUNDLE, "other.git"]);
+    let other = c.root.join("other.git");
+    git(&root, &["remote", "add", "backup", other.to_str().unwrap()]);
+    git(&root, &["merge", "--ff-only", "origin/local"]);
+    let tip = git(&root, &["rev-parse", "HEAD"]);
+    let first = c.remote_review(id, RemoteOperation::Push);
+    let select = |name: &str| DailyAction::PreparePush {
+        target: target.clone(),
+        branch_ref: None,
+        remote: Some(name.into()),
+        up_to_oid: None,
+    };
+    for i in 0..30 {
+        c.action(select(if i % 2 == 0 { "origin" } else { "backup" }));
+        assert!(c.ws.daily.review.is_none());
+    }
+    c.action(DailyAction::Confirm(first));
+    assert!(!c.ws.writing(id));
+    c.wait(|w| !w.daily.preparing);
+    let preview = c.ws.daily.review.as_ref().unwrap();
+    assert!(matches!(&preview.kind,ReviewKind::Remote(p) if p.remote()=="backup"));
+    let last = preview.id;
+    c.action(select("gone"));
+    c.wait(|w| !w.daily.preparing);
+    assert!(c.ws.daily.error.is_some() && c.ws.daily.review.is_none());
+    assert_eq!(c.ws.daily.push_targets.as_ref().unwrap().entries.len(), 2);
+    c.action(DailyAction::Confirm(last));
+    assert!(!c.ws.writing(id));
+    c.action(select("backup"));
+    c.wait(|w| !w.daily.preparing);
+    c.action(DailyAction::Confirm(c.ws.daily.review.as_ref().unwrap().id));
+    c.wait(|w| !w.writing(id));
+    assert_eq!(git(&other, &["rev-parse", "base"]), tip);
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), old);
+    assert_eq!(git(&root, &["config", "branch.base.remote"]), "origin");
+}
+
+#[test]
+fn direct_push_cannot_skip_a_new_remote_or_reuse_an_old_confirmation() {
+    let mut c = Case::new();
+    let (id, root) = c.add("direct-selection");
+    let old = git(&c.remote, &["rev-parse", "base"]);
+    git(&root, &["merge", "--ff-only", "origin/local"]);
+    c.ws.dispatch(Action::RefreshActive);
+    c.wait(|w| {
+        w.repo(id)
+            .and_then(|r| r.branch_summary.as_ref())
+            .and_then(|s| s.current())
+            .is_some_and(|e| e.counts.ahead > 0)
+    });
+    let single = prepare_direct(&mut c, id, RemoteOperation::Push);
+    git(&root, &["remote", "add", "new-target", "../alternate.git"]);
+    c.action(DailyAction::Confirm(single));
+    c.wait(|w| !w.writing(id));
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), old);
+    let multi = prepare_direct(&mut c, id, RemoteOperation::Push);
+    c.action(DailyAction::Confirm(multi));
+    assert!(!c.ws.writing(id));
+    let review = prepare_direct(&mut c, id, RemoteOperation::Push);
+    assert!(!c.ws.review_direct_push(multi));
+    assert!(c.ws.review_direct_push(review));
+    assert_eq!(c.ws.daily.review.as_ref().unwrap().id, review);
+    c.action(DailyAction::CancelReview);
+    assert!(c.ws.daily.push_targets.is_none());
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), old);
+}
+
+#[test]
+fn selected_push_limit_applies_to_both_the_review_and_the_actual_updates() {
+    use githalo::branch_ops::{PullStrategy, PushOptions};
+    let mut c = Case::new();
+    let (id, root) = c.add("limit-push");
+    let target = c.ws.repo(id).unwrap().target.clone();
+    git(&c.root, &["clone", "-q", "--bare", BUNDLE, "backup.git"]);
+    let backup = c.root.join("backup.git");
+    git(
+        &root,
+        &["remote", "add", "backup", backup.to_str().unwrap()],
+    );
+    git(&root, &["fetch", "backup"]);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["commit", "--allow-empty", "-m", "limit here"]);
+    let limit = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["commit", "--allow-empty", "-m", "never send"]);
+    c.action(DailyAction::PreparePush {
+        target,
+        branch_ref: None,
+        remote: Some("backup".into()),
+        up_to_oid: Some(limit.clone()),
+    });
+    c.wait(|w| !w.daily.preparing);
+    let review = c.ws.daily.review.as_ref().unwrap();
+    let ReviewKind::Remote(p) = &review.kind else {
+        panic!()
+    };
+    assert_eq!(
+        p.outgoing().unwrap(),
+        &[(limit.clone(), "limit here".to_owned())]
+    );
+    c.action(DailyAction::ConfirmRemote {
+        id: review.id,
+        pull: PullStrategy::FastForwardOnly,
+        push: PushOptions {
+            force_with_lease: false,
+            up_to_oid: Some(limit.clone()),
+        },
+    });
+    c.wait(|w| !w.writing(id));
+    assert_eq!(git(&backup, &["rev-parse", "base"]), limit);
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), base);
+}
+
+fn two_addresses(c: &mut Case) -> (WorktreeId, PathBuf, PathBuf, String, String) {
+    let (id, root) = c.add("multi-address");
+    let second = c.root.join("second.git");
+    git(&c.root, &["clone", "-q", "--bare", BUNDLE, "second.git"]);
+    let base = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["merge", "--ff-only", "origin/local"]);
+    let tip = git(&root, &["rev-parse", "HEAD"]);
+    for destination in [&c.remote, &second] {
+        git(
+            &root,
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                destination.to_str().unwrap(),
+            ],
+        );
+    }
+    (id, root, second, base, tip)
+}
+
+#[test]
+fn multi_address_selection_is_explicit_and_does_not_fan_out_or_advance_shared_tracking() {
+    use githalo::branch_ops::{AddressStatus, PullStrategy, PushOptions};
+    let mut c = Case::new();
+    let (id, root, second, base, tip) = two_addresses(&mut c);
+    let config = git(&root, &["config", "--local", "--list"]);
+    let target = c.ws.repo(id).unwrap().target.clone();
+    let preview = c.remote_review(id, RemoteOperation::Push);
+    let ReviewKind::Remote(p) = &c.ws.daily.review.as_ref().unwrap().kind else {
+        panic!()
+    };
+    assert_eq!(p.push_addresses().len(), 2);
+    assert!(!p.can_lease() && p.outgoing().is_none());
+    for indices in [vec![], vec![2], vec![0, 0], vec![1, 0]] {
+        c.action(DailyAction::ConfirmAddresses {
+            id: preview,
+            indices,
+        });
+        assert!(!c.ws.writing(id));
+    }
+    c.action(DailyAction::ConfirmRemote {
+        id: preview,
+        pull: PullStrategy::FastForwardOnly,
+        push: PushOptions {
+            force_with_lease: true,
+            up_to_oid: None,
+        },
+    });
+    assert!(!c.ws.writing(id));
+    c.action(DailyAction::ConfirmAddresses {
+        id: preview,
+        indices: vec![1],
+    });
+    assert!(c.ws.writing(id));
+    c.wait(|w| !w.writing(id));
+    let report = c.ws.address_report(&target).unwrap();
+    assert_eq!(report.rows.len(), 1);
+    assert_eq!(report.rows[0].index, 1);
+    assert_eq!(report.rows[0].status, AddressStatus::Pushed);
+    assert_eq!(git(&second, &["rev-parse", "base"]), tip);
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), base);
+    assert_eq!(git(&root, &["rev-parse", "origin/base"]), base);
+    assert_eq!(git(&root, &["config", "--local", "--list"]), config);
+}
+
+#[test]
+fn multi_address_all_reports_each_result_and_retries_only_the_failed_address() {
+    use githalo::branch_ops::AddressStatus;
+    let mut c = Case::new();
+    let (id, root, second, base, tip) = two_addresses(&mut c);
+    let target = c.ws.repo(id).unwrap().target.clone();
+    let advanced = git(&second, &["rev-parse", "upstream"]);
+    git(&second, &["update-ref", "refs/heads/base", &advanced]);
+    let preview = c.remote_review(id, RemoteOperation::Push);
+    c.action(DailyAction::ConfirmAddresses {
+        id: preview,
+        indices: vec![0, 1],
+    });
+    c.wait(|w| !w.writing(id));
+    let receipt = c.ws.address_report(&target).unwrap().clone();
+    assert_eq!(receipt.rows[0].status, AddressStatus::Pushed);
+    assert_eq!(receipt.rows[1].status, AddressStatus::Rejected);
+    assert_eq!(receipt.retry_indices(), [1]);
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), tip);
+    assert_eq!(git(&second, &["rev-parse", "base"]), advanced);
+    git(&second, &["update-ref", "refs/heads/base", &base]);
+    git(&c.remote, &["update-ref", "refs/heads/base", &base]);
+    let fresh = c.remote_review(id, RemoteOperation::Push);
+    let ReviewKind::Remote(p) = &c.ws.daily.review.as_ref().unwrap().kind else {
+        panic!()
+    };
+    assert!(receipt.matches(p));
+    c.action(DailyAction::ConfirmAddresses {
+        id: preview,
+        indices: vec![0],
+    });
+    assert!(!c.ws.writing(id));
+    c.action(DailyAction::ConfirmAddresses {
+        id: fresh,
+        indices: receipt.retry_indices(),
+    });
+    c.wait(|w| !w.writing(id));
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), base);
+    assert_eq!(git(&second, &["rev-parse", "base"]), tip);
+    assert_eq!(git(&root, &["config", "branch.base.remote"]), "origin");
+}
+
+#[test]
+fn multi_address_fast_path_never_submits_and_reordering_invalidates_the_whole_review() {
+    use githalo::branch_ops::AddressStatus;
+    let mut c = Case::new();
+    let (id, root, second, base, _) = two_addresses(&mut c);
+    let target = c.ws.repo(id).unwrap().target.clone();
+    let preview = prepare_direct(&mut c, id, RemoteOperation::Push);
+    c.action(DailyAction::ConfirmAddresses {
+        id: preview,
+        indices: vec![1],
+    });
+    assert!(!c.ws.writing(id));
+    assert!(c.ws.review_direct_push(preview));
+    git(&root, &["config", "--unset-all", "remote.origin.pushurl"]);
+    for destination in [&second, &c.remote] {
+        git(
+            &root,
+            &[
+                "config",
+                "--add",
+                "remote.origin.pushurl",
+                destination.to_str().unwrap(),
+            ],
+        );
+    }
+    c.action(DailyAction::ConfirmAddresses {
+        id: preview,
+        indices: vec![0, 1],
+    });
+    c.wait(|w| !w.writing(id));
+    let receipt = c.ws.address_report(&target).unwrap().clone();
+    assert!(
+        receipt
+            .rows
+            .iter()
+            .all(|r| r.status == AddressStatus::Stopped)
+    );
+    assert_eq!(git(&second, &["rev-parse", "base"]), base);
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), base);
+    c.remote_review(id, RemoteOperation::Push);
+    let ReviewKind::Remote(p) = &c.ws.daily.review.as_ref().unwrap().kind else {
+        panic!()
+    };
+    assert!(!receipt.matches(p));
+}
+
+#[test]
+fn multi_address_all_survives_a_failed_first_address_and_preserves_a_limited_tip() {
+    use githalo::branch_ops::AddressStatus;
+    let mut c = Case::new();
+    let (id, root, second, base, tip) = two_addresses(&mut c);
+    let target = c.ws.repo(id).unwrap().target.clone();
+    git(&root, &["commit", "--allow-empty", "-m", "keep this local"]);
+    git(&root, &["config", "--unset-all", "remote.origin.pushurl"]);
+    for url in ["../absent.git", "../second.git"] {
+        git(&root, &["config", "--add", "remote.origin.pushurl", url]);
+    }
+    c.action(DailyAction::PreparePush {
+        target: target.clone(),
+        branch_ref: None,
+        remote: Some("origin".into()),
+        up_to_oid: Some(tip.clone()),
+    });
+    c.wait(|w| !w.daily.preparing);
+    let preview = c.ws.daily.review.as_ref().unwrap().id;
+    c.action(DailyAction::ConfirmAddresses {
+        id: preview,
+        indices: vec![0, 1],
+    });
+    c.wait(|w| !w.writing(id));
+    let report = c.ws.address_report(&target).unwrap();
+    assert_eq!(report.rows[0].status, AddressStatus::Failed);
+    assert_eq!(report.rows[1].status, AddressStatus::Pushed);
+    assert_eq!(git(&second, &["rev-parse", "base"]), tip);
+    assert_ne!(git(&root, &["rev-parse", "HEAD"]), tip);
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), base);
+}
+
+#[test]
+fn multi_address_both_receive_the_reviewed_tip_with_url_rewriting() {
+    use githalo::branch_ops::AddressStatus;
+    let mut c = Case::new();
+    let (id, root, second, _, tip) = two_addresses(&mut c);
+    let target = c.ws.repo(id).unwrap().target.clone();
+    git(&root, &["config", "--unset-all", "remote.origin.pushurl"]);
+    git(&root, &["config", "url.../.insteadOf", "local-test:"]);
+    for url in ["local-test:upstream.git", "local-test:second.git"] {
+        git(&root, &["config", "--add", "remote.origin.pushurl", url]);
+    }
+    let preview = c.remote_review(id, RemoteOperation::Push);
+    c.action(DailyAction::ConfirmAddresses {
+        id: preview,
+        indices: vec![0, 1],
+    });
+    c.wait(|w| !w.writing(id));
+    let result = c.ws.address_report(&target).unwrap();
+    assert_eq!(result.rows.len(), 2);
+    assert!(
+        result
+            .rows
+            .iter()
+            .all(|r| r.status == AddressStatus::Pushed)
+    );
+    assert!(result.retry_indices().is_empty());
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), tip);
+    assert_eq!(git(&second, &["rev-parse", "base"]), tip);
+}
+
+#[cfg(unix)]
+#[test]
+fn multi_address_stops_before_the_next_write_if_a_hook_changes_the_plan() {
+    use githalo::branch_ops::AddressStatus;
+    use std::os::unix::fs::PermissionsExt;
+    let mut c = Case::new();
+    let (id, root, second, base, tip) = two_addresses(&mut c);
+    let target = c.ws.repo(id).unwrap().target.clone();
+    let hook = root.join(".git/hooks/pre-push");
+    fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    fs::write(
+        &hook,
+        b"#!/bin/sh\ncat >/dev/null\ngit config --add remote.origin.pushurl ../third.git\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let preview = c.remote_review(id, RemoteOperation::Push);
+    c.action(DailyAction::ConfirmAddresses {
+        id: preview,
+        indices: vec![0, 1],
+    });
+    c.wait(|w| !w.writing(id));
+    let report = c.ws.address_report(&target).unwrap();
+    assert_eq!(report.rows[0].status, AddressStatus::Pushed);
+    assert_eq!(report.rows[1].status, AddressStatus::Stopped);
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), tip);
+    assert_eq!(git(&second, &["rev-parse", "base"]), base);
+}
+
+#[test]
+fn multi_address_falls_back_to_all_urls_when_there_are_no_pushurls() {
+    let mut c = Case::new();
+    let (id, root, second, base, tip) = two_addresses(&mut c);
+    git(&root, &["config", "--unset-all", "remote.origin.pushurl"]);
+    git(
+        &root,
+        &[
+            "config",
+            "--add",
+            "remote.origin.url",
+            second.to_str().unwrap(),
+        ],
+    );
+    let preview = c.remote_review(id, RemoteOperation::Push);
+    c.action(DailyAction::ConfirmAddresses {
+        id: preview,
+        indices: vec![1],
+    });
+    c.wait(|w| !w.writing(id));
+    assert_eq!(git(&c.remote, &["rev-parse", "base"]), base);
+    assert_eq!(git(&second, &["rev-parse", "base"]), tip);
+}

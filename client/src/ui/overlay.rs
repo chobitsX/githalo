@@ -215,6 +215,10 @@ pub(super) enum Dialog {
     BatchReview,
     NewBranch(BranchForm),
     SetUpstream(SetUpstreamForm),
+    AddressPush {
+        target: WorktreeTarget,
+        serial: u64,
+    },
     GitReview {
         picker: Option<Box<super::sync_review::BranchPicker>>,
         remote: Option<Box<super::operations::RemoteReviewState>>,
@@ -261,7 +265,7 @@ pub(super) enum Dialog {
     CloneRepo(CloneRepoForm),
     RepositoryNote(super::repository_note::NoteDialog),
     InitRepo(InitRepoForm),
-    Remotes(RemotesDialog),
+    Remotes(Box<RemotesDialog>),
     GitPathConfig(GitPathConfigDialog),
     ProxyConfig(ProxyConfigDialog),
     CreateWorktree(CreateWorktreeForm),
@@ -1395,6 +1399,9 @@ impl DesktopView {
         }
         self.close_popup_menu(cx);
         let previous = self.overlay.take();
+        if matches!(previous, Some(Overlay::Dialog(Dialog::Remotes(_)))) {
+            self.workspace.repo_ops.cancel_remote_list();
+        }
         if matches!(previous, Some(Overlay::Dialog(Dialog::Settings))) {
             self.terminal.clear_test();
         }
@@ -1871,6 +1878,18 @@ impl DesktopView {
             }
             Overlay::Dialog(Dialog::Terminal(form)) if !form.show => {
                 backdrop.track_focus(&self.overlay_focus).into_any_element()
+            }
+            Overlay::Dialog(
+                dialog @ Dialog::GitReview {
+                    remote: Some(state),
+                    ..
+                },
+            ) if let Some(menu) = self.push_menu_layer(state, window.viewport_size(), cx) => {
+                centered()
+                    .child(backdrop.bg(rgba(theme().backdrop_rgba)))
+                    .child(self.dialog(dialog, window.viewport_size(), false, cx))
+                    .child(menu)
+                    .into_any_element()
             }
             Overlay::Dialog(dialog) => centered()
                 .child(backdrop.bg(rgba(theme().backdrop_rgba)))
@@ -3166,6 +3185,12 @@ impl DesktopView {
                     .w(px(480.))
                     .child(self.set_upstream_dialog(form, viewport_height, cx));
             }
+            Dialog::AddressPush { target, serial } => {
+                container = container
+                    .aria_label(tr!(PUSH_URL_REPORT))
+                    .w((viewport_width - px(44.)).min(px(605.)))
+                    .child(self.address_report_dialog(target, *serial, viewport_height, cx));
+            }
             Dialog::GitReview {
                 kind,
                 target,
@@ -3434,7 +3459,7 @@ impl DesktopView {
             Dialog::Remotes(form) => {
                 container = container
                     .aria_label(tr!(DIALOG_MANAGE_REMOTES))
-                    .w(px(560.))
+                    .w((viewport_width - px(40.)).min(px(560.)))
                     .child(self.remotes_dialog(form, viewport_height, cx));
             }
             Dialog::GitPathConfig(dialog) => {

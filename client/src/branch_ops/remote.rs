@@ -18,11 +18,18 @@ use crate::git::{
 };
 use crate::worktree::{UpstreamConfig, WorktreeTarget};
 
+mod addresses;
 mod incoming;
 mod recovery;
+mod targets;
+pub(crate) use addresses::run_address_push;
+pub use addresses::{AddressStatus, PushAddress};
 pub(crate) use incoming::read_progressive;
 pub use incoming::{INCOMING_LIMIT, IncomingCommits, IncomingRange, read_incoming};
 use recovery::fast_forward;
+use std::sync::Arc;
+use targets::PushSelection;
+pub use targets::{PushDestination, PushTargets};
 
 /// Throttled real-time progress snapshot emitted while a remote Pull or Push is running.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,6 +81,7 @@ pub struct PushOptions {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RemotePreview {
     kind: RemoteOperation,
+    selection: Option<PushSelection>,
     state: WorktreeState,
     branch_ref: OsString,
     branch_oid: String,
@@ -242,6 +250,7 @@ fn preview_pull_for_branch(
     };
     Ok(RemotePreview {
         kind: RemoteOperation::Pull,
+        selection: None,
         state,
         branch_ref,
         branch_oid,
@@ -257,33 +266,81 @@ fn preview_pull_for_branch(
 }
 
 pub fn preview_push(target: &WorktreeTarget) -> Result<RemotePreview, String> {
-    preview_push_for_branch(target, None)
+    preview_push_review(target, None, None, None, |_| {})?.single_destination()
 }
 
 pub fn preview_push_branch(
     target: &WorktreeTarget,
     branch_ref: &OsStr,
 ) -> Result<RemotePreview, String> {
-    preview_push_for_branch(target, Some(branch_ref))
+    preview_push_review(target, Some(branch_ref), None, None, |_| {})?.single_destination()
 }
 
-fn preview_push_for_branch(
+/// Review a single configured remote for this invocation only.
+pub fn preview_push_to(
+    target: &WorktreeTarget,
+    branch: Option<&OsStr>,
+    remote: &OsStr,
+) -> Result<RemotePreview, String> {
+    preview_push_review(target, branch, Some(remote), None, |_| {})
+}
+
+pub(crate) fn preview_push_review(
     target: &WorktreeTarget,
     requested_branch: Option<&OsStr>,
+    requested_remote: Option<&OsStr>,
+    limit: Option<&str>,
+    publish: impl FnOnce(Arc<PushTargets>),
 ) -> Result<RemotePreview, String> {
     let state = WorktreeState::read(target)?;
-    let (branch_ref, branch_oid, is_current_branch) =
-        resolve_target_branch(&state, requested_branch, false)?;
+    let mut targets = PushTargets::read(target, state.command())?;
     let root = &target.root;
+    let source = resolve_target_branch(&state, requested_branch, false);
+    let configured = source
+        .as_ref()
+        .map_err(Clone::clone)
+        .and_then(|(reference, _, _)| {
+            let name = branch_name(reference)?;
+            let fallback = match targets.entries.as_slice() {
+                [one] => OsString::from(&one.name),
+                _ => OsString::from("origin"),
+            };
+            let fetch = preferred_config(root, &branch_key(&name, ".remote"))?;
+            let default = preferred_config(root, &branch_key(&name, ".pushremote"))?
+                .or(preferred_config(root, OsStr::new("remote.pushdefault"))?)
+                .or_else(|| fetch.clone())
+                .or_else(|| {
+                    (targets.entries.len() == 1 || targets.find("origin").is_some())
+                        .then(|| fallback.clone())
+                });
+            Ok((fetch.unwrap_or(fallback), default))
+        });
+    if let Ok((_, Some(default))) = &configured {
+        targets.default = default
+            .to_str()
+            .filter(|name| targets.find(name).is_some())
+            .map(str::to_owned);
+    }
+    let targets = Arc::new(targets);
+    publish(targets.clone());
+    if targets.entries.is_empty() {
+        return Err(tr!(SETTINGS_NO_REMOTES_CONFIGURED).into());
+    }
+    let (branch_ref, branch_oid, is_current_branch) = source?;
+    let (fetch_remote, default) = configured?;
     let name = branch_name(&branch_ref)?;
     let non_current_label = (!is_current_branch).then(|| name.to_string_lossy().into_owned());
-    let fetch_remote = fetch_remote(root, &name)?;
-    let remote = preferred_config(root, &branch_key(&name, ".pushremote"))?
-        .or(preferred_config(root, OsStr::new("remote.pushdefault"))?)
-        .unwrap_or_else(|| fetch_remote.clone());
+    let remote = requested_remote
+        .or(default.as_deref())
+        .ok_or(tr!(PUSH_CHOOSE_TARGET))?
+        .to_os_string();
     if remote == "." {
         return Err(tr!(REMOTE_PUSH_TARGET_LOCAL_BRANCH_REPOSITORY_CONFIGURE_PUSH_REMOTE).into());
     }
+    let candidate = remote
+        .to_str()
+        .and_then(|name| targets.find(name))
+        .ok_or(tr!(PUSH_TARGET_MISSING))?;
     if config_bool(root, &remote_key(&remote, ".mirror"))? {
         return Err(tr!(REMOTE_MIRRORS_PUSHES_CANNOT_DETERMINE_SINGLE_BRANCH_PUSH).into());
     }
@@ -303,40 +360,68 @@ fn preview_push_for_branch(
         return Err(tr!(REMOTE_NORMAL_PUSH_REQUIRES_REMOTE_BRANCH_ITS_TARGET).into());
     }
     check_ref(root, &remote_ref)?;
-    let endpoint = remote_endpoint(&state, &remote, RemoteOperation::Push)?;
+    let (endpoint, addresses) = if candidate.multiple {
+        (
+            None,
+            addresses::resolve(&state, &remote, candidate.address_count)?,
+        )
+    } else {
+        (
+            Some(remote_endpoint(&state, &remote, RemoteOperation::Push)?),
+            Vec::new(),
+        )
+    };
     // A named push also updates its local tracking ref. Check it before Git
     // can follow a symbolic ref or write into the local branch/tag namespaces.
-    let tracking_ref = tracking_ref(&state, &remote, &remote_ref, RemoteOperation::Push)?;
+    // One fetch ref is not evidence about the history of several servers.
+    let tracking_ref = if addresses.is_empty() {
+        tracking_ref(&state, &remote, &remote_ref, RemoteOperation::Push)?
+    } else {
+        None
+    };
     let expected_tracking_oid = tracking_ref
         .as_deref()
         .map(|reference| optional_tracking_oid(&state, reference))
         .transpose()?
         .flatten();
-    let outgoing = expected_tracking_oid.as_ref().and_then(|base| {
-        let range = format!("{base}..{branch_oid}");
-        let output = checked(
-            state.command().args([
-                "log",
-                "-7",
-                "--no-show-signature",
-                "--no-notes",
-                "--format=%H%x09%s",
-                &range,
-                "--",
-            ]),
-            tr!(REMOTE_FAILED_READ_COMMITS_PUSH),
-        )
-        .ok()?;
-        Some(
-            String::from_utf8_lossy(&output)
-                .lines()
-                .filter_map(|l| l.split_once('\t'))
-                .map(|(oid, subject)| (oid.to_owned(), subject.to_owned()))
-                .collect(),
-        )
-    });
+    let tip = match limit {
+        Some(oid) => checked_push_limit(&state, &branch_oid, oid)?,
+        None => branch_oid.clone(),
+    };
+    let outgoing = expected_tracking_oid
+        .as_ref()
+        .filter(|_| candidate.same_endpoint)
+        .and_then(|base| {
+            let range = format!("{base}..{tip}");
+            let output = checked(
+                state.command().args([
+                    "log",
+                    "-7",
+                    "--no-show-signature",
+                    "--no-notes",
+                    "--format=%H%x09%s",
+                    &range,
+                    "--",
+                ]),
+                tr!(REMOTE_FAILED_READ_COMMITS_PUSH),
+            )
+            .ok()?;
+            Some(
+                String::from_utf8_lossy(&output)
+                    .lines()
+                    .filter_map(|l| l.split_once('\t'))
+                    .map(|(oid, subject)| (oid.to_owned(), subject.to_owned()))
+                    .collect(),
+            )
+        });
     Ok(RemotePreview {
         kind: RemoteOperation::Push,
+        selection: Some(PushSelection {
+            targets,
+            explicit: requested_remote.is_some(),
+            limit: limit.map(str::to_owned),
+            addresses,
+        }),
         state,
         branch_ref,
         branch_oid,
@@ -344,7 +429,7 @@ fn preview_push_for_branch(
         known_diverged: false,
         remote,
         remote_ref,
-        endpoint: Some(endpoint),
+        endpoint,
         tracking_ref,
         expected_tracking_oid,
         outgoing,
@@ -656,8 +741,19 @@ fn remote_endpoint(
     })
 }
 
-fn display_url(url: &[u8]) -> Result<OsString, String> {
+pub(crate) fn display_url(url: &[u8]) -> Result<OsString, String> {
     let Some(scheme) = url.windows(3).position(|window| window == b"://") else {
+        let url = url
+            .split(|b| matches!(b, b'?' | b'#'))
+            .next()
+            .unwrap_or_default();
+        // Remove user information from scp-style destinations too.
+        let authority = url.split(|b| *b == b'/').next().unwrap_or_default();
+        if let Some(i) = authority.iter().rposition(|b| *b == b'@')
+            && authority[i + 1..].contains(&b':')
+        {
+            return os_string(&url[i + 1..]);
+        }
         return os_string(url);
     };
     let (prefix, address) = url.split_at(scheme + 3);
@@ -821,6 +917,9 @@ pub(crate) fn check_direct(
     preview: &RemotePreview,
     branch: &super::sync::BranchDelta,
 ) -> Result<(), String> {
+    if preview.push_targets().is_some_and(|t| t.requires_choice()) {
+        return Err(tr!(PUSH_CHOOSE_TARGET).into());
+    }
     if !branch.matches(preview) || branch.occupied {
         return Err(tr!(COMMON_PREVIEW_CHANGED_SELECT_BRANCH_AGAIN).into());
     }
@@ -948,10 +1047,13 @@ fn verify_preview(preview: &RemotePreview) -> Result<(), String> {
         (RemoteOperation::Pull, false) => {
             preview_pull_branch(preview.worktree(), preview.branch_ref())
         }
-        (RemoteOperation::Push, true) => preview_push(preview.worktree()),
-        (RemoteOperation::Push, false) => {
-            preview_push_branch(preview.worktree(), preview.branch_ref())
-        }
+        (RemoteOperation::Push, _) => preview_push_review(
+            preview.worktree(),
+            (!preview.is_current_branch).then(|| preview.branch_ref()),
+            preview.selected_remote(),
+            preview.push_limit(),
+            |_| {},
+        ),
     }
     .map_err(|reason| tr_format!(RemoteValueReason, value = STALE.get(), reason))?;
     if current != *preview {
@@ -1329,35 +1431,77 @@ fn update_tracking_ref(
     Ok(current.as_deref() == Some(oid))
 }
 
+fn checked_push_limit(state: &WorktreeState, head: &str, raw: &str) -> Result<String, String> {
+    if !is_oid(raw.as_bytes()) {
+        return Err(tr!(REMOTE_INVALID_COMMIT_ID_PUSH_LIMIT).into());
+    }
+    let resolved = commit_oid(&state.target.root, OsStr::new(raw))?;
+    let mut ancestor = state.command();
+    use_stored_history(&mut ancestor);
+    if !run(ancestor.args(["merge-base", "--is-ancestor", &resolved, head]))?
+        .status
+        .success()
+    {
+        return Err(tr!(REMOTE_SELECTED_COMMIT_NOT_ANCESTOR_CURRENT_BRANCH_CANNOT).into());
+    }
+    Ok(resolved)
+}
+
 fn run_push(
     preview: &RemotePreview,
     options: &PushOptions,
     on_progress: &mut dyn FnMut(RemoteProgress),
 ) -> Result<RemoteOutcome, String> {
-    let endpoint = preview.endpoint.as_ref().expect("Push endpoint");
+    let endpoint = preview.endpoint.as_ref().ok_or(tr!(PUSH_URL_PICK))?;
+    push_one(preview, endpoint, options, on_progress).map_err(|err| match err {
+        PushFailure::Rejected(message) | PushFailure::Other(message) => message,
+    })
+}
+
+enum PushFailure {
+    Rejected(String),
+    Other(String),
+}
+impl From<String> for PushFailure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+impl From<&str> for PushFailure {
+    fn from(message: &str) -> Self {
+        Self::Other(message.to_owned())
+    }
+}
+
+fn push_one(
+    preview: &RemotePreview,
+    endpoint: &RemoteEndpoint,
+    options: &PushOptions,
+    on_progress: &mut dyn FnMut(RemoteProgress),
+) -> Result<RemoteOutcome, PushFailure> {
+    if let Some(limit) = preview.push_limit()
+        && options.up_to_oid.as_deref() != Some(limit)
+    {
+        return Err(STALE.get().into());
+    }
     let push_oid = match options.up_to_oid.as_deref() {
-        Some(raw) => {
-            if !is_oid(raw.as_bytes()) {
-                return Err(tr!(REMOTE_INVALID_COMMIT_ID_PUSH_LIMIT).into());
-            }
-            let resolved = commit_oid(&preview.state.target.root, OsStr::new(raw))?;
-            let mut ancestor = preview.state.command();
-            use_stored_history(&mut ancestor);
-            let check =
-                run(ancestor.args(["merge-base", "--is-ancestor", &resolved, preview.head_oid()]))?;
-            if !check.status.success() {
-                return Err(tr!(REMOTE_SELECTED_COMMIT_NOT_ANCESTOR_CURRENT_BRANCH_CANNOT).into());
-            }
-            resolved
-        }
+        Some(raw) => checked_push_limit(&preview.state, preview.head_oid(), raw)?,
         None => preview.head_oid().to_owned(),
     };
     on_progress(RemoteProgress {
         percent: None,
         detail: tr!(COMMON_CONNECTING_REMOTE_ACTION_REMOTE).to_owned(),
     });
-    let mut command = preview.state.remote_command(&preview.remote)?;
-    pin_endpoint(&mut command, preview, endpoint)?;
+    let (mut command, destination) = if preview.push_addresses().is_empty() {
+        let mut cmd = preview.state.remote_command(&preview.remote)?;
+        pin_endpoint(&mut cmd, preview, endpoint)?;
+        (cmd, preview.remote.clone())
+    } else {
+        if options.force_with_lease {
+            return Err(tr!(PUSH_URL_INVALID).into());
+        }
+        addresses::isolated_command(preview, endpoint)?
+    };
     use_stored_history(&mut command);
     let mut refspec = OsString::from(&push_oid);
     refspec.push(":");
@@ -1404,7 +1548,7 @@ fn run_push(
                 .unwrap_or_else(|| OsStr::new("git-receive-pack")),
         )
         .arg("--")
-        .arg(&preview.remote)
+        .arg(&destination)
         .arg(refspec);
     let output = run_streaming_progress(&mut command, on_progress)?;
     if !output.status.success() {
@@ -1425,7 +1569,7 @@ fn run_push(
             );
             // Use Git's C-locale porcelain rejection code for presentation
             // only. Keep the original diagnostic and never trigger a retry.
-            return Err(
+            return Err(PushFailure::Rejected(
                 if matches!(
                     detail,
                     b"[rejected] (non-fast-forward)" | b"[rejected] (fetch first)"
@@ -1434,9 +1578,9 @@ fn run_push(
                 } else {
                     error
                 },
-            );
+            ));
         }
-        return Err(redact_error(&reason, endpoint));
+        return Err(redact_error(&reason, endpoint).into());
     }
     Ok(RemoteOutcome::Pushed)
 }
@@ -1459,7 +1603,10 @@ fn run_streaming_progress(
     std::thread::scope(|scope| {
         let stdout_thread = scope.spawn(move || {
             let mut buf = Vec::new();
-            let _ = stdout_pipe.read_to_end(&mut buf);
+            // Only a short porcelain rejection is needed. Keep draining so a
+            // verbose remote cannot grow memory or block a push on a full pipe.
+            let _ = stdout_pipe.by_ref().take(256 * 1024).read_to_end(&mut buf);
+            let _ = std::io::copy(&mut stdout_pipe, &mut std::io::sink());
             buf
         });
 

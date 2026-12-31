@@ -20,6 +20,7 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct TagRemotes {
     pub(super) names: Vec<String>,
+    multiple_push_urls: bool,
     fingerprint: [u8; 32],
 }
 
@@ -33,9 +34,15 @@ impl TagRemotes {
         if !out.status.success() {
             return None;
         }
+        let mut push_count = 0;
         let mut names: Vec<_> = out
             .stdout
             .split(|&c| c == b'\n')
+            .inspect(|line| {
+                if line.ends_with(b" (push)") || line.ends_with(b" (push)\r") {
+                    push_count += 1;
+                }
+            })
             .filter_map(|line| line.iter().position(|&b| b == b'\t').map(|i| &line[..i]))
             .filter_map(|name| std::str::from_utf8(name).ok())
             .filter(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
@@ -44,6 +51,7 @@ impl TagRemotes {
         names.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         names.dedup();
         Some(Self {
+            multiple_push_urls: push_count > 1,
             names,
             fingerprint: Sha256::digest(&out.stdout).into(),
         })
@@ -63,6 +71,11 @@ impl TagSource {
 }
 
 impl BranchSnapshot {
+    // Presentation hint only. The write path never trusts the snapshot.
+    pub fn has_push_choices(&self) -> bool {
+        self.tag_remotes.multiple_push_urls || self.tag_remotes.names.len() > 1
+    }
+
     pub fn tag_source(&self) -> TagSource {
         TagSource(
             self.state.target.clone(),

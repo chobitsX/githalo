@@ -15,15 +15,19 @@ use crate::git::{
 use crate::worktree::WorktreeTarget;
 
 mod remote;
-pub(crate) use remote::{check_batch_pull, check_direct, read_progressive, run_direct};
+pub(crate) use remote::{
+    check_batch_pull, check_direct, display_url, preview_push_review, read_progressive,
+    run_address_push, run_direct,
+};
 pub mod sync;
 pub mod tag_locations;
 
 pub use remote::{
-    INCOMING_LIMIT, IncomingCommits, IncomingRange, PullStrategy, PushOptions, RemoteFailure,
-    RemoteOperation, RemoteOutcome, RemotePreview, RemoteProgress, preview_pull,
-    preview_pull_branch, preview_push, preview_push_branch, read_incoming, run_remote,
-    run_remote_with_options, run_remote_with_progress,
+    AddressStatus, INCOMING_LIMIT, IncomingCommits, IncomingRange, PullStrategy, PushAddress,
+    PushDestination, PushOptions, PushTargets, RemoteFailure, RemoteOperation, RemoteOutcome,
+    RemotePreview, RemoteProgress, preview_pull, preview_pull_branch, preview_push,
+    preview_push_branch, preview_push_to, read_incoming, run_remote, run_remote_with_options,
+    run_remote_with_progress,
 };
 
 const HEADS: &[u8] = b"refs/heads/";

@@ -1,6 +1,8 @@
+mod address_push;
 use super::runtime::ReadKey;
 use crate::tr;
 use crate::tr_format;
+pub use address_push::{AddressReport, AddressResult};
 use std::{
     ffi::OsString,
     path::PathBuf,
@@ -103,7 +105,17 @@ pub enum DailyAction {
         kind: RemoteOperation,
         branch_ref: Option<OsString>,
     },
+    PreparePush {
+        target: WorktreeTarget,
+        branch_ref: Option<OsString>,
+        remote: Option<String>,
+        up_to_oid: Option<String>,
+    },
     Confirm(u64),
+    ConfirmAddresses {
+        id: u64,
+        indices: Vec<usize>,
+    },
     ConfirmRemote {
         id: u64,
         pull: PullStrategy,
@@ -196,6 +208,7 @@ pub struct DailyState {
     branch_request: u64,
     branch_stamp: Option<super::refresh::RefStamp>,
     branch_checked: Option<std::time::Instant>,
+    pub push_targets: Option<Arc<branch_ops::PushTargets>>,
     review_request: u64,
     direct_summary: Option<Arc<branch_ops::sync::BranchSummary>>,
     review_read: LatestRead,
@@ -229,7 +242,10 @@ impl DailyState {
 
     /// Whether closing a review has work or a result to discard.
     pub fn has_review(&self) -> bool {
-        self.preparing || self.review.is_some() || self.incoming_request.is_some()
+        self.preparing
+            || self.review.is_some()
+            || self.incoming_request.is_some()
+            || self.push_targets.is_some()
     }
 
     /// The list for one Pull preview. `None` means that it was never requested.
@@ -292,6 +308,7 @@ pub(super) struct WriteRecord {
     pub(super) target: WorktreeTarget,
     serial: u64,
     active: ActiveWrite,
+    addresses: Option<Arc<AddressReport>>,
     // A pending operation has no result. Keep its final feedback with the originating worktree.
     result: Option<Result<String, String>>,
 }
@@ -303,6 +320,7 @@ impl WriteRecord {
 }
 
 pub(super) enum Effect {
+    AddressResults(Vec<branch_ops::AddressStatus>),
     IndexChanged(String),
     MergeReview {
         status: Box<crate::merge_ops::MergeStatus>,
@@ -344,8 +362,15 @@ pub(super) enum DailyEvent {
         Option<super::refresh::RefStamp>,
         Result<Arc<BranchSnapshot>, String>,
     ),
+    PushTargets(u64, Arc<branch_ops::PushTargets>),
     Prepared(u64, Result<ReviewKind, String>),
     Incoming(u64, IncomingRange, Result<Arc<IncomingCommits>, String>),
+    AddressProgress {
+        id: u64,
+        worktree_id: WorktreeId,
+        index: usize,
+        status: branch_ops::AddressStatus,
+    },
     Progress {
         serial: u64,
         worktree_id: WorktreeId,
@@ -506,6 +531,7 @@ impl Workspace {
         self.daily.incoming_request = None;
         self.daily.incoming_error = None;
         self.daily.direct_summary = None;
+        self.daily.push_targets = None;
         self.daily.review_request = self.next_id();
         self.daily.preparing = false;
         self.daily.review = None;
@@ -702,15 +728,63 @@ impl Workspace {
         true
     }
 
-    // A remote preview is local and read-only. Replacing its token stops
-    // obsolete Git processes as well as queued work. Writes use a separate path.
+    /// A shortcut discovered more than one remote. Keep the current read and
+    /// its request ID, but require an explicit confirmation in the review.
+    pub fn review_direct_push(&mut self, id: u64) -> bool {
+        if self.daily.direct_request() != Some(id)
+            || !self
+                .daily
+                .push_targets
+                .as_ref()
+                .is_some_and(|t| t.requires_choice() && Some(&t.worktree) == self.active_target())
+        {
+            return false;
+        }
+        self.daily.direct_summary = None;
+        true
+    }
+
+    // A preview is local and disposable. The write queue is deliberately separate.
     fn prepare_remote_review(
         &mut self,
-        f: impl FnOnce() -> Result<ReviewKind, String> + Send + 'static,
+        f: impl FnOnce(&dyn Fn(Arc<branch_ops::PushTargets>)) -> Result<ReviewKind, String>
+        + Send
+        + 'static,
     ) {
-        self.prepare_review(move |owner| {
-            crate::git::auto_fetch::with_timeout(owner, std::time::Duration::from_secs(10), f)
-        });
+        // First opens and normal clicks are immediate. Only a superseded read
+        // needs a short window for in-flight Git processes to wind down.
+        let not_before = self
+            .daily
+            .preparing
+            .then(|| std::time::Instant::now() + std::time::Duration::from_millis(24));
+        self.cancel_review();
+        self.daily.preparing = true;
+        self.daily.error = None;
+        self.message = None;
+        let serial = self.daily.review_request;
+        let owner = self.daily.review_read.start_token();
+        let live = owner.clone();
+        let events = self.runtime.events_sender();
+        self.runtime.detail.replace_read_after(
+            ReadKey::RemoteReview,
+            not_before,
+            move || live.strong_count() > 0,
+            move |err| event(DailyEvent::Prepared(serial, Err(err))),
+            move || {
+                let publish = |list| {
+                    if owner.strong_count() > 0 {
+                        let _ = events
+                            .try_send(super::Update(event(DailyEvent::PushTargets(serial, list))));
+                    }
+                };
+                let result = crate::git::auto_fetch::with_timeout(
+                    owner.clone(),
+                    std::time::Duration::from_secs(10),
+                    || f(&publish),
+                );
+                event(DailyEvent::Prepared(serial, result))
+            },
+        );
     }
 
     fn prepare_review(
@@ -855,6 +929,7 @@ impl Workspace {
             WriteRecord {
                 target: target.clone(),
                 serial,
+                addresses: None,
                 active: ActiveWrite {
                     kind,
                     label,
@@ -1171,9 +1246,21 @@ impl Workspace {
                 }
                 let branch = branch.clone();
                 let target = summary.target.clone();
-                self.prepare_remote_review(move || {
-                    let preview = preview_branch(&target, kind, branch_ref.as_deref())?;
-                    branch_ops::check_direct(&preview, &branch)?;
+                self.prepare_remote_review(move |publish| {
+                    let preview = if kind == RemoteOperation::Push {
+                        branch_ops::preview_push_review(
+                            &target,
+                            branch_ref.as_deref(),
+                            None,
+                            None,
+                            publish,
+                        )?
+                    } else {
+                        preview_branch(&target, kind, branch_ref.as_deref())?
+                    };
+                    if !preview.push_targets().is_some_and(|t| t.requires_choice()) {
+                        branch_ops::check_direct(&preview, &branch)?;
+                    }
                     Ok(ReviewKind::Remote(Arc::new(preview)))
                 });
                 self.daily.direct_summary = Some(summary);
@@ -1217,7 +1304,7 @@ impl Workspace {
                     self.daily_error(tr!(COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE));
                     return;
                 }
-                self.prepare_remote_review(move || {
+                self.prepare_remote_review(move |_| {
                     let branch = &summary.branches[index];
                     let target = &summary.target;
                     let preview = preview_branch(
@@ -1238,7 +1325,7 @@ impl Workspace {
                     self.daily_error(tr!(COMMON_TARGET_CHANGED_SELECT_AGAIN_CURRENT_WORKTREE));
                     return;
                 }
-                self.prepare_remote_review(move || {
+                self.prepare_remote_review(move |_| {
                     // Read HEAD and its upstream on the worker. Never fall back to
                     // another branch if either changed during the tab switch.
                     let preview = branch_ops::preview_pull(request.target())?;
@@ -1258,11 +1345,42 @@ impl Workspace {
                 if !self.valid_target(&target) {
                     return;
                 }
-                self.prepare_remote_review(move || {
-                    let preview = preview_branch(&target, kind, branch_ref.as_deref())?;
+                self.prepare_remote_review(move |publish| {
+                    let preview = if kind == RemoteOperation::Push {
+                        branch_ops::preview_push_review(
+                            &target,
+                            branch_ref.as_deref(),
+                            None,
+                            None,
+                            publish,
+                        )?
+                    } else {
+                        preview_branch(&target, kind, branch_ref.as_deref())?
+                    };
                     Ok(ReviewKind::Remote(Arc::new(preview)))
                 });
             }
+            DailyAction::PreparePush {
+                target,
+                branch_ref,
+                remote,
+                up_to_oid,
+            } => {
+                if !self.valid_target(&target) {
+                    return;
+                }
+                self.prepare_remote_review(move |publish| {
+                    let preview = branch_ops::preview_push_review(
+                        &target,
+                        branch_ref.as_deref(),
+                        remote.as_deref().map(std::ffi::OsStr::new),
+                        up_to_oid.as_deref(),
+                        publish,
+                    )?;
+                    Ok(ReviewKind::Remote(Arc::new(preview)))
+                });
+            }
+            DailyAction::ConfirmAddresses { id, indices } => self.confirm_addresses(id, indices),
             DailyAction::Confirm(id) => {
                 self.confirm_review_with_options(
                     id,
@@ -1354,10 +1472,15 @@ impl Workspace {
                 );
             }
             ReviewKind::Remote(preview) => {
+                if !preview.push_addresses().is_empty() {
+                    self.daily_error(tr!(PUSH_URL_PICK));
+                    return;
+                }
                 let direct = self.daily.direct_summary.is_some();
                 if let Some(summary) = &self.daily.direct_summary
                     && (!self.can_review_summary(summary)
                         || pull != PullStrategy::FastForwardOnly
+                        || preview.push_targets().is_some_and(|t| t.requires_choice())
                         || push != PushOptions::default())
                 {
                     self.cancel_review();
@@ -1581,10 +1704,20 @@ impl Workspace {
                     }
                 }
             }
+            DailyEvent::PushTargets(tag, targets)
+                if tag == self.daily.review_request
+                    && self.daily.preparing
+                    && self.active_target() == Some(&targets.worktree) =>
+            {
+                self.daily.push_targets = Some(targets);
+            }
             DailyEvent::Prepared(tag, result) if tag == self.daily.review_request => {
                 self.daily.preparing = false;
                 match result {
                     Ok(kind) => {
+                        if let ReviewKind::Remote(p) = &kind {
+                            self.daily.push_targets = p.push_targets().cloned();
+                        }
                         // A direct Pull has no review to show.
                         if self.daily.direct_summary.is_none()
                             && let ReviewKind::Remote(preview) = &kind
@@ -1610,6 +1743,12 @@ impl Workspace {
                     }
                 }
             }
+            DailyEvent::AddressProgress {
+                id,
+                worktree_id,
+                index,
+                status,
+            } => self.address_progress(id, worktree_id, index, status),
             DailyEvent::Progress {
                 serial,
                 worktree_id,
@@ -1672,7 +1811,15 @@ impl Workspace {
         let mut restored = None;
         let mut conflicted = false;
         let mut pulled = None;
+        if result.is_err()
+            && let Some(report) = record.addresses.as_mut()
+        {
+            for row in &mut Arc::make_mut(report).rows {
+                row.status = branch_ops::AddressStatus::Stopped;
+            }
+        }
         let feedback = result.and_then(|effect| match effect {
+            Effect::AddressResults(states) => record.finish_addresses(states),
             Effect::Pulled {
                 branch_name,
                 is_current_branch,

@@ -882,6 +882,7 @@ impl DesktopView {
 
     pub(super) fn sync_daily_view(&mut self, cx: &mut Context<Self>) {
         self.sync_direct_action(cx);
+        self.sync_remote_editor(cx);
         self.sync_merge_draft(cx);
         if self.workspace.daily.display_changes().is_none() {
             *self.daily_ui.tree_cache.get_mut() = CommitTreeCache::default();

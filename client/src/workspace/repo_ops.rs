@@ -224,6 +224,12 @@ pub enum RepoOpAction {
         name: String,
         url: String,
     },
+    EditRemote {
+        target: WorktreeTarget,
+        expected: Box<RemoteEntry>,
+        fetch: Option<String>,
+        push: repo_admin::PushUrlEdit,
+    },
     SetRemoteUrl {
         target: WorktreeTarget,
         name: String,
@@ -386,6 +392,8 @@ pub struct RepoOpsState {
     pub head_message: Option<(WorktreeTarget, String)>,
     pub remotes: Option<(WorktreeTarget, Vec<RemoteEntry>)>,
     pub remotes_loading: bool,
+    pub remotes_error: Option<String>,
+    remotes_read: LatestRead,
     pub tags: Option<(WorktreeTarget, Vec<TagInfo>)>,
     pub tags_loading: bool,
     pub remote_branches: Option<(WorktreeTarget, Vec<String>)>,
@@ -431,6 +439,11 @@ pub struct RepoOpsState {
 }
 
 impl RepoOpsState {
+    pub fn cancel_remote_list(&mut self) {
+        self.remotes_read.cancel();
+        self.remotes_loading = false;
+    }
+
     pub fn compare_list_request(&self) -> u64 {
         self.compare_request
     }
@@ -1670,9 +1683,12 @@ impl Workspace {
                 let request = self.next_id();
                 self.repo_ops.remotes_request = request;
                 self.repo_ops.remotes_loading = true;
+                self.repo_ops.remotes_error = None;
+                let live = self.repo_ops.remotes_read.start();
                 let failed_target = target.clone();
-                self.runtime.detail.read_guarded(
-                    LOCAL_LIMIT,
+                self.runtime.detail.replace_read(
+                    ReadKey::RemoteCatalog,
+                    live,
                     move |err| event(RepoOpEvent::Remotes(request, failed_target, Err(err))),
                     move || {
                         let result = repo_admin::list_remotes(&target);
@@ -1685,6 +1701,24 @@ impl Workspace {
                 self.write(target.clone(), move || {
                     repo_admin::add_remote(&target, &name, &url)?;
                     Ok(Effect::Changed(tr_format!(OperationAddedRemote, label)))
+                });
+            }
+            RepoOpAction::EditRemote {
+                target,
+                expected,
+                fetch,
+                push,
+            } => {
+                if self.current_target().as_ref() != Some(&target) {
+                    return;
+                }
+                self.write(target.clone(), move || {
+                    repo_admin::edit_remote(&target, &expected, fetch.as_deref(), &push)?;
+                    let label = &expected.name;
+                    Ok(Effect::Changed(tr_format!(
+                        OperationUpdatedUrlRemote,
+                        label
+                    )))
                 });
             }
             RepoOpAction::SetRemoteUrl {
@@ -2423,13 +2457,16 @@ impl Workspace {
                 }
             }
             RepoOpEvent::Remotes(serial, target, result)
-                if serial == self.repo_ops.remotes_request =>
+                if serial == self.repo_ops.remotes_request && self.repo_ops.remotes_loading =>
             {
                 self.repo_ops.remotes_loading = false;
                 if self.current_target().as_ref() == Some(&target) {
                     match result {
                         Ok(list) => self.repo_ops.remotes = Some((target, list)),
-                        Err(err) => self.daily_error(err),
+                        Err(err) => {
+                            self.repo_ops.remotes_error = Some(err.clone());
+                            self.daily_error(err);
+                        }
                     }
                 }
             }
