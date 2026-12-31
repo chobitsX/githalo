@@ -2917,7 +2917,7 @@ impl DesktopView {
         self.reveal_file_commit(cx);
         let (selection, job) =
             self.history_details
-                .update_async(&mut self.workspace, &self.reader, cx);
+                .update_async(&mut self.workspace, &mut self.reader, cx);
         self.sync_snapshot(cx);
         if let Some(patch) = self.history_details.patch_ref() {
             self.schedule_patch_highlight(patch, job, cx);

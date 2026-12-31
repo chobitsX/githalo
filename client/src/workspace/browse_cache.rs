@@ -247,16 +247,37 @@ pub(super) struct PatchKey {
     pub options: crate::history::DiffQueryOptions,
 }
 
+// Keep the original worst-case payload budget. A few larger immutable
+// full-file comparisons can share the space of many small patches.
+const PATCH_SLOTS: usize = 24;
+const SMALL_PATCH: usize = 256 * 1024;
+const PATCH_BYTES: usize = PATCH_SLOTS * SMALL_PATCH;
+
 #[derive(Default)]
-pub(super) struct PatchCache(Recent<PatchKey, Arc<str>, 24>);
+pub(super) struct PatchCache(Recent<PatchKey, Arc<str>, PATCH_SLOTS>);
 
 impl PatchCache {
     pub fn get(&mut self, key: &PatchKey) -> Option<Arc<str>> {
         self.0.get(key).cloned()
     }
     pub fn put(&mut self, key: PatchKey, diff: &Arc<str>) {
-        if diff.len() <= 256 * 1024 && key.revisions.len() <= 32 {
-            self.0.put(key, diff.clone());
+        let limit = if key.options.full_context {
+            PATCH_BYTES / 3
+        } else {
+            SMALL_PATCH
+        };
+        if diff.len() > limit || key.revisions.len() > 32 {
+            return;
+        }
+        self.0.put(key, diff.clone());
+        // At most 24 lengths. Only on insertion, never on a cache hit or paint.
+        let mut remaining = PATCH_BYTES;
+        for (i, (_, text)) in self.0.0.iter().enumerate() {
+            if text.len() > remaining {
+                self.0.0.truncate(i);
+                break;
+            }
+            remaining -= text.len();
         }
     }
 }
@@ -440,6 +461,51 @@ impl BrowseCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_history_patches_share_the_original_budget_and_preserve_recent_hits() {
+        let key = |n: u8, full_context| PatchKey {
+            target: WorktreeTarget {
+                id: WorktreeId::new(1).unwrap(),
+                root: "checkout".into(),
+                path_revision: 1,
+            },
+            revisions: vec![format!("{n:040x}")],
+            parent: None,
+            file: ChangedFile {
+                path: "src/main.rs".into(),
+                status: "M".into(),
+                previous_path: None,
+            },
+            options: crate::history::DiffQueryOptions {
+                full_context,
+                ignore_whitespace: false,
+            },
+        };
+        let mut cache = PatchCache::default();
+        let text: Arc<str> = "x".repeat(PATCH_BYTES / 3).into();
+        for n in 0..3 {
+            cache.put(key(n, true), &text);
+        }
+        assert!(Arc::ptr_eq(&cache.get(&key(0, true)).unwrap(), &text));
+        cache.put(key(3, true), &text);
+        assert!(cache.get(&key(1, true)).is_none());
+        assert!(cache.get(&key(0, true)).is_some());
+        cache.put(key(3, false), &text);
+        assert!(cache.get(&key(3, false)).is_none());
+        cache.put(key(4, true), &"x".repeat(PATCH_BYTES / 3 + 1).into());
+        assert!(cache.get(&key(4, true)).is_none());
+        let mut other = key(3, true);
+        other.target.path_revision += 1;
+        assert!(cache.get(&other).is_none());
+        let small: Arc<str> = "abc".into();
+        cache.put(key(2, true), &small);
+        assert!(Arc::ptr_eq(&cache.get(&key(2, true)).unwrap(), &small));
+        for n in 5..60 {
+            cache.put(key(n, true), &small);
+        }
+        assert_eq!(cache.0.0.len(), PATCH_SLOTS);
+    }
 
     #[test]
     fn deep_location_has_bounded_context_on_both_sides() {

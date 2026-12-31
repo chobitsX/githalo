@@ -7,6 +7,7 @@ mod cherry_pick;
 mod containers;
 mod daily;
 mod details;
+pub use details::HistoryPatchRead;
 mod discovery;
 pub use containers::FolderChanges;
 mod file_search;

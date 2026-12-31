@@ -651,7 +651,7 @@ mod tests {
         };
         let data =
             PatchData::parse_commit("@@ -1 +1 @@\n-a\n+b\n@@ -59 +59 @@\n-d\n+e\n", &file, 4);
-        let layout = data.context.unwrap();
+        let layout = data.context.as_ref().unwrap();
         assert_eq!(layout.gaps.gap(1, None), Some(57));
         assert_eq!(layout.unified.len(), 1);
         assert_eq!(layout.unified.get(&3), Some(&1));

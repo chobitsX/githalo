@@ -7,6 +7,8 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 mod files;
+mod revisit;
+pub(super) mod text;
 use files::Panels;
 
 #[derive(Default)]
@@ -17,6 +19,8 @@ pub(in crate::ui) struct Reader {
     width: Option<f32>,
     drag: Option<ColumnDrag>,
     panels: Panels,
+    dispatching: bool,
+    queued: Option<githalo::workspace::HistoryPatchRead>,
 }
 
 struct Session {
@@ -34,6 +38,8 @@ struct Session {
     auto_opened: Vec<Section>,
     anchors: VecDeque<(FileIndex, Anchor)>,
     shown: Option<Shown>,
+    visits: revisit::Cache,
+    layouts: text::LayoutCache,
     pending: Option<u64>,
     delay: Option<gpui::Task<()>>,
     slow: bool,
@@ -65,6 +71,11 @@ struct Shown {
 struct Anchor {
     row: usize,
     line: Option<usize>,
+    offset: Point<Pixels>,
+    row_height: f32,
+    horizontal: f32,
+    tab_size: u8,
+    block: usize,
     split: bool,
     full: bool,
     ignore: bool,
@@ -88,8 +99,15 @@ impl Shown {
         }))
     }
 
-    fn anchor(&self, split: bool) -> Option<Anchor> {
+    fn anchor(&self, split: bool, block: usize) -> Option<Anchor> {
         let patch = self.patch.as_ref()?;
+        // Multiple selections can happen before the next layout. A new handle
+        // at (0, 0) has not displayed a row yet and cannot replace a saved anchor.
+        let state = self.scroll.0.borrow();
+        state.last_item_size?;
+        if state.deferred_scroll_to_item.is_some() {
+            return None;
+        }
         let row = first_visible_diff_row(&self.scroll);
         let line = if split {
             patch
@@ -103,6 +121,11 @@ impl Shown {
         Some(Anchor {
             row,
             line,
+            offset: state.base_handle.offset(),
+            row_height: code_style::row_height_px(),
+            horizontal: patch.h_scroll.offset(),
+            tab_size: patch.tab_size,
+            block,
             split,
             full: self.full,
             ignore: self.ignore,
@@ -111,11 +134,36 @@ impl Shown {
 }
 
 impl Anchor {
-    fn row(self, patch: &ParsedPatch, split: bool, w: &Workspace) -> Option<usize> {
-        if self.full == w.diff_full_context && self.ignore == w.diff_ignore_whitespace {
-            return patch.map_layout_row(self.row, self.split, split);
+    fn restore(
+        self,
+        patch: &ParsedPatch,
+        split: bool,
+        w: &Workspace,
+        scroll: &UniformListScrollHandle,
+    ) -> Option<usize> {
+        let same = self.full == w.diff_full_context && self.ignore == w.diff_ignore_whitespace;
+        if same
+            && self.split == split
+            && self.row_height == code_style::row_height_px()
+            && self.tab_size == patch.tab_size
+        {
+            // Preserve partially visible lines. GPUI clamps to the new viewport
+            // at layout time, including when the pane width has changed.
+            let mut state = scroll.0.borrow_mut();
+            state.deferred_scroll_to_item = None;
+            state.base_handle.set_offset(self.offset);
+            if split {
+                patch.h_scroll.0.borrow_mut().offset_x = self.horizontal;
+            }
+        } else {
+            let row = if same {
+                patch.map_layout_row(self.row, self.split, split)?
+            } else {
+                patch.row_for_new_line(self.line?, split, true)?
+            };
+            scroll.scroll_to_item_strict(row, ScrollStrategy::Top);
         }
-        patch.row_for_new_line(self.line?, split, true)
+        Some(if same { self.block } else { 0 })
     }
 }
 
@@ -124,9 +172,9 @@ impl Session {
         self.browse == w.browse_request() && w.active_target() == Some(&self.target)
     }
 
-    fn remember(&mut self, split: bool) {
+    fn remember(&mut self, split: bool, block: usize) {
         if let Some(shown) = &self.shown
-            && let Some(anchor) = shown.anchor(split)
+            && let Some(anchor) = shown.anchor(split, block)
         {
             self.anchors.retain(|(f, _)| *f != shown.index);
             self.anchors.push_front((shown.index, anchor));
@@ -136,15 +184,20 @@ impl Session {
 }
 
 impl Reader {
-    /// A → B → A while B is still loading. Only restore the parsed frame when
-    /// the workspace has independently resolved A to the exact cached Git bytes.
-    pub(super) fn reusable(&self, w: &Workspace, index: FileIndex) -> Option<Rc<ParsedPatch>> {
-        let session = self.session.as_deref()?;
+    /// Revisit a completed file or return to the frame held during a read.
+    /// The workspace must have resolved the exact immutable Git bytes first.
+    pub(super) fn reusable(&mut self, w: &Workspace, index: FileIndex) -> Option<Rc<ParsedPatch>> {
+        let session = self.session.as_deref_mut()?;
+        if !session.matches(w) || w.diff_error.is_some() || w.diff.is_none() {
+            return None;
+        }
+        if let Some(patch) = session.visits.take(w, index) {
+            return Some(patch);
+        }
         let pending = session.pending?;
         let old = session.shown.as_ref()?;
         let patch = old.patch.as_ref()?;
         if pending == w.patch_request()
-            || !session.matches(w)
             || old.index != index
             || old.full != w.diff_full_context
             || old.ignore != w.diff_ignore_whitespace
@@ -217,6 +270,8 @@ impl DesktopView {
             auto_opened: Vec::new(),
             anchors: VecDeque::new(),
             shown,
+            visits: revisit::Cache::new(cx),
+            layouts: text::LayoutCache::default(),
             pending: None,
             delay: None,
             slow: false,
@@ -231,7 +286,10 @@ impl DesktopView {
                 .scroll
                 .scroll_to_item_strict(row, ScrollStrategy::Center);
         }
-        session.remember(self.history_details.rendered_split.get());
+        session.remember(
+            self.history_details.rendered_split.get(),
+            self.commit_diff_block_idx,
+        );
         self.reader.session = Some(Box::new(session));
         self.reader.panels = Panels::default();
         self.update_reader_panels(w.viewport_size().width, w, cx);
@@ -409,7 +467,10 @@ impl DesktopView {
                     || v.ignore != self.workspace.diff_ignore_whitespace)
         });
         if options_changed {
-            s.remember(self.history_details.rendered_split.get());
+            s.remember(
+                self.history_details.rendered_split.get(),
+                self.commit_diff_block_idx,
+            );
         }
         s.delay = None;
         s.pending = None;
@@ -424,16 +485,23 @@ impl DesktopView {
                 .anchors
                 .iter()
                 .find(|(f, _)| *f == index)
-                .and_then(|(_, a)| a.row(patch, split, &self.workspace));
+                .and_then(|(_, a)| a.restore(patch, split, &self.workspace, &self.diff_scroll));
             let first = if split {
                 patch.visible_diff_blocks.first().map(|b| b.start_row)
             } else {
                 patch.unified_block_rows.first().copied()
             };
-            if let Some(row) = saved.or_else(|| first.map(|r| r.saturating_sub(3))) {
+            if let Some(block) = saved {
+                self.commit_diff_block_idx = block;
+            } else if let Some(row) = first {
                 self.diff_scroll
-                    .scroll_to_item_strict(row, ScrollStrategy::Top);
+                    .scroll_to_item_strict(row.saturating_sub(3), ScrollStrategy::Top);
             }
+        }
+        if let Some(previous) = &s.shown
+            && previous.index != index
+        {
+            s.visits.park(previous);
         }
         s.shown = latest;
     }
@@ -467,7 +535,7 @@ impl DesktopView {
         let path = file.path.clone();
         let oid = parent.map(|g| g.parent_oid.clone());
         if let Some(s) = &mut self.reader.session {
-            s.remember(d.rendered_split.get());
+            s.remember(d.rendered_split.get(), self.commit_diff_block_idx);
             if let Some(patch) = d.patch_ref() {
                 patch.highlight_owner.take();
             }
@@ -477,11 +545,30 @@ impl DesktopView {
         self.snapshot.cancel_reveal();
         self.history_details.cancel_file_location();
         self.cancel_tab_file();
-        if let (Some(g), Some(oid)) = (index.group, oid) {
-            self.workspace
-                .select_indexed_parent_file(g, &oid, index.source, &path);
-        } else {
-            self.workspace.select_indexed_file(index.source, &path);
+        let parent = index.group.zip(oid.as_deref());
+        if let Some(read) = self
+            .workspace
+            .prepare_history_file(parent, index.source, &path)
+        {
+            if self.reader.session.is_none() {
+                self.workspace.read_history_patch(read);
+            } else if self.reader.dispatching {
+                self.reader.queued = Some(read);
+            } else {
+                // Start the first cold selection now. Within one GPUI event
+                // cycle only the final subsequent miss may enter the Git pool.
+                self.workspace.read_history_patch(read);
+                self.reader.dispatching = true;
+                let weak = cx.weak_entity();
+                cx.defer(move |cx| {
+                    let _ = weak.update(cx, |v, _| {
+                        v.reader.dispatching = false;
+                        if let Some(read) = v.reader.queued.take() {
+                            v.workspace.read_history_patch(read);
+                        }
+                    });
+                });
+            }
         }
         self.rendered_diff.set(None);
         self.sync_history_view(cx);
@@ -520,6 +607,16 @@ impl DesktopView {
         let panels = self.reader.panels;
         let width = panels.body;
         let split = self.split_for_width(width);
+        if let (Some(session), Some(patch)) = (&self.reader.session, self.reader_patch()) {
+            session.layouts.bind(patch);
+        }
+        // The scrollbar is built before the column header is measured. Seed
+        // its geometry from the same body width so the first thumb is correct.
+        if split && let Some(patch) = self.reader_patch() {
+            patch
+                .h_scroll
+                .set_view_width(width, SplitActionColumns::NONE.center_width());
+        }
         let pending = self.reader_pending();
         let held = self.held_commit_view();
         let content = if let Some(old) = held {

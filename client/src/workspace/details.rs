@@ -6,6 +6,18 @@ use crate::tr;
 use crate::tr_format;
 use crate::{history, project_files};
 
+/// An immutable commit patch miss. A new selection invalidates this ticket
+/// even when that selection is satisfied entirely from the in-memory cache.
+#[must_use]
+pub struct HistoryPatchRead {
+    tag: u64,
+    target: WorktreeTarget,
+    file: ChangedFile,
+    oids: Vec<String>,
+    known_parent: Option<String>,
+    options: history::DiffQueryOptions,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum OpenMode {
     Preview,
@@ -1394,25 +1406,43 @@ impl Workspace {
     /// The virtualized change tree already knows the source index. Verify its
     /// exact path against the live changes before starting the usual patch read.
     pub fn select_indexed_file(&mut self, index: usize, path: &Path) {
-        let (Some(target), Some(file)) = (
-            self.current_target(),
-            self.changes.get(index).filter(|f| f.path == path).cloned(),
-        ) else {
-            return;
+        if let Some(read) = self.prepare_history_file(None, index, path) {
+            self.read_history_patch(read);
+        }
+    }
+
+    /// Apply selection, cancel the previous read and resolve cache hits immediately.
+    /// Submit any remaining work with read_history_patch, unless superseded.
+    #[must_use]
+    pub fn prepare_history_file(
+        &mut self,
+        parent: Option<(usize, &str)>,
+        index: usize,
+        path: &Path,
+    ) -> Option<HistoryPatchRead> {
+        let target = self.current_target()?;
+        let files = match parent {
+            Some((group, oid)) => {
+                &self
+                    .parent_changes
+                    .get(group)
+                    .filter(|g| g.parent_oid == oid)?
+                    .files
+            }
+            None => &self.changes,
         };
-        let oids = if !self.selected_commits.is_empty() {
+        let file = files.get(index).filter(|f| f.path == path)?.clone();
+        let oids = if parent.is_none() && !self.selected_commits.is_empty() {
             self.selected_commits.clone()
-        } else if let Some(oid) = self.selected_commit.clone() {
-            vec![oid]
         } else {
-            return;
+            vec![self.selected_commit.clone()?]
         };
-        let same_target =
-            self.selected_file.as_deref() == Some(path) && self.selected_file_parent.is_none();
+        let same_target = self.selected_file.as_deref() == Some(path)
+            && self.selected_file_parent.as_deref() == parent.map(|(_, oid)| oid);
         self.selected_file = Some(path.to_owned());
-        self.selected_file_parent = None;
+        self.selected_file_parent = parent.map(|(_, oid)| oid.to_owned());
         self.diff_error = None;
-        self.file_index = Some((None, index));
+        self.file_index = Some((parent.map(|(group, _)| group), index));
         if !same_target {
             self.diff = None;
         }
@@ -1424,22 +1454,47 @@ impl Workspace {
         let tag = self.next_id();
         self.patch_request = tag;
         self.latest_patch_request.store(tag, Ordering::Relaxed);
-        let latest_patch = self.latest_patch_request.clone();
         // The log already supplies the first parent for a non-boundary commit.
         // Preserve the stored-header verification for roots and shallow history.
-        let known_parent = match oids.as_slice() {
-            [oid] => self
+        let known_parent = match (parent, oids.as_slice()) {
+            (Some((_, oid)), _) => Some(oid.to_owned()),
+            (None, [oid]) => self
                 .commit_position(oid)
                 .and_then(|i| self.commits[i].parents.first())
                 .cloned(),
             _ => None,
         };
         if self.restore_patch(&oids, known_parent.clone(), &file, options) {
+            return None;
+        }
+        Some(HistoryPatchRead {
+            tag,
+            target,
+            file,
+            oids,
+            known_parent,
+            options,
+        })
+    }
+
+    pub fn read_history_patch(&self, read: HistoryPatchRead) {
+        let HistoryPatchRead {
+            tag,
+            target,
+            file,
+            oids,
+            known_parent,
+            options,
+        } = read;
+        if self.patch_request != tag
+            || !self.diff_loading
+            || self.current_target().as_ref() != Some(&target)
+        {
             return;
         }
         self.runtime.detail.read_latest(
             ReadKey::Patch,
-            latest_patch,
+            self.latest_patch_request.clone(),
             tag,
             move |err| Event::Patch(tag, Err(err)),
             move || {
@@ -1490,67 +1545,9 @@ impl Workspace {
         index: usize,
         path: &Path,
     ) {
-        let Some(target) = self.current_target() else {
-            return;
-        };
-        let Some(oid) = self.selected_commit.clone() else {
-            return;
-        };
-        let Some(file) = self
-            .parent_changes
-            .get(group)
-            .filter(|g| g.parent_oid == parent_oid)
-            .and_then(|g| g.files.get(index))
-            .filter(|f| f.path == path)
-            .cloned()
-        else {
-            return;
-        };
-        self.diff_error = None;
-        self.file_index = Some((Some(group), index));
-        let same_target = self.selected_file.as_deref() == Some(path)
-            && self.selected_file_parent.as_deref() == Some(parent_oid);
-        self.selected_file = Some(path.to_owned());
-        self.selected_file_parent = Some(parent_oid.to_owned());
-        if !same_target {
-            self.diff = None;
+        if let Some(read) = self.prepare_history_file(Some((group, parent_oid)), index, path) {
+            self.read_history_patch(read);
         }
-        self.diff_loading = true;
-        let options = history::DiffQueryOptions {
-            full_context: self.diff_full_context,
-            ignore_whitespace: self.diff_ignore_whitespace,
-        };
-        let tag = self.next_id();
-        self.patch_request = tag;
-        self.latest_patch_request.store(tag, Ordering::Relaxed);
-        let latest_patch = self.latest_patch_request.clone();
-        let parent = parent_oid.to_owned();
-        if self.restore_patch(
-            std::slice::from_ref(&oid),
-            Some(parent.clone()),
-            &file,
-            options,
-        ) {
-            return;
-        }
-        self.runtime.detail.read_latest(
-            ReadKey::Patch,
-            latest_patch,
-            tag,
-            move |err| Event::Patch(tag, Err(err)),
-            move || {
-                Event::Patch(
-                    tag,
-                    history::file_diff_to_parent_with_options(
-                        &target.root,
-                        &parent,
-                        &oid,
-                        &file,
-                        options,
-                    ),
-                )
-            },
-        );
     }
 
     pub(super) fn close_diff(&mut self) {
@@ -2997,6 +2994,58 @@ mod tests {
         ))));
         assert_eq!(ws.selected_commit, Some(commit('b').oid));
         assert_eq!(ws.commits.len(), 2);
+    }
+
+    #[test]
+    fn a_warm_history_selection_supersedes_an_unsubmitted_cold_patch() {
+        let temp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(temp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        ws.repos.push(RepoRow::new(WorktreeTarget {
+            id,
+            root: temp.path().to_owned(),
+            path_revision: 1,
+        }));
+        ws.selected = Some(id);
+        ws.selected_commit = Some("a".repeat(40));
+        ws.diff_full_context = true;
+        ws.changes = Arc::new(
+            ["a.rs", "b.rs", "c.rs"]
+                .into_iter()
+                .map(|name| ChangedFile {
+                    path: name.into(),
+                    status: "M".into(),
+                    previous_path: None,
+                })
+                .collect(),
+        );
+        let a = ws.prepare_history_file(None, 0, Path::new("a.rs")).unwrap();
+        ws.apply(Update(Event::Patch(a.tag, Ok("x".repeat(300 * 1024)))));
+        let raw = ws.diff.clone().unwrap();
+        let mut pending = None;
+        for i in 0..60 {
+            let index = i % 2 + 1;
+            let path = ws.changes[index].path.clone();
+            pending = ws.prepare_history_file(None, index, &path);
+            assert_eq!(pending.as_ref().unwrap().tag, ws.patch_request());
+            assert!(ws.diff_loading);
+        }
+        assert!(
+            ws.prepare_history_file(None, 0, Path::new("a.rs"))
+                .is_none()
+        );
+        let stale = pending.unwrap();
+        let tag = stale.tag;
+        ws.read_history_patch(stale);
+        assert!(!ws.apply_to_view(Update(Event::Patch(tag, Err("stale".into())))));
+        assert!(!ws.diff_loading && ws.diff_error.is_none());
+        assert!(Arc::ptr_eq(ws.diff.as_ref().unwrap(), &raw));
+        ws.diff_ignore_whitespace = true;
+        assert!(
+            ws.prepare_history_file(None, 0, Path::new("a.rs"))
+                .is_some()
+        );
+        ws.close_diff();
     }
 
     #[test]

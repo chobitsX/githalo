@@ -4840,7 +4840,7 @@ impl HistoryDetails {
     pub(super) fn update_async(
         &mut self,
         workspace: &mut Workspace,
-        reader: &Reader,
+        reader: &mut Reader,
         cx: &mut Context<DesktopView>,
     ) -> (HistoryScrollReset, Option<DiffSyntaxJob>) {
         if self.change_location.as_ref().is_some_and(|r| {
@@ -4985,7 +4985,12 @@ impl HistoryDetails {
         );
         if let Some(patch) = reused {
             patch.selection.clear();
-            if patch.borrow_syntax().is_none() {
+            if patch
+                .borrow_syntax()
+                .as_ref()
+                .is_none_or(|s| s.light != githalo::theme::is_light())
+            {
+                patch.syntax.borrow_mut().take();
                 result.1 = patch.prepare_rehighlight();
             }
             self.patch = Some(patch);
@@ -5319,6 +5324,10 @@ impl SplitHScroll {
         max_cols as f32 * code_style::mono_char_width_px() + 36.0
     }
 
+    fn set_view_width(&self, width: Pixels, center: f32) {
+        self.set_pane_width(((f32::from(width) - center - DIFF_VSCROLL_WIDTH) * 0.5).max(80.));
+    }
+
     pub(super) fn set_pane_width(&self, width: f32) {
         let mut s = self.0.borrow_mut();
         let next = width.max(40.0);
@@ -5541,6 +5550,7 @@ fn diff_word_bounds_at(text: &str, byte_offset: usize) -> (usize, usize) {
 
 #[derive(Default)]
 struct DiffSelectionState {
+    layouts: std::rc::Weak<fullscreen::text::Lines>,
     side: Option<DiffSelectionSide>,
     anchor: Option<DiffTextPos>,
     head: Option<DiffTextPos>,
@@ -5861,10 +5871,22 @@ impl DiffSelection {
     }
 }
 
+// A completed stream contains plain, immutable spans. No parser or mutable
+// syntax state is carried between the two sides or retained across files.
+#[derive(Default)]
+struct BeforeColors {
+    light: bool,
+    bytes: usize,
+    spans: Vec<Vec<SyntaxSpan>>,
+}
+type BeforeSlot = Arc<std::sync::OnceLock<Arc<BeforeColors>>>;
+
 #[derive(Default)]
 pub(super) struct PatchSyntax {
+    light: bool,
+    bytes: usize,
     unified: Vec<Vec<SyntaxSpan>>,
-    split_left: Vec<Vec<SyntaxSpan>>,
+    split_left: Arc<BeforeColors>,
     split_right: Vec<Vec<SyntaxSpan>>,
 }
 
@@ -5876,6 +5898,7 @@ impl PatchSyntax {
     pub(super) fn split_at(&self, row_idx: usize) -> (&[SyntaxSpan], &[SyntaxSpan]) {
         (
             self.split_left
+                .spans
                 .get(row_idx)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
@@ -5896,6 +5919,7 @@ struct DiffSyntaxTemplate {
 
 /// Self-contained `Send + 'static` job for computing `syntect` diff highlights off the UI thread.
 pub(super) struct DiffSyntaxJob {
+    before: BeforeSlot,
     light: bool,
     generation: u64,
     template: Arc<DiffSyntaxTemplate>,
@@ -5909,85 +5933,118 @@ struct DiffSyntaxBatch {
     right_entries: Vec<(String, bool)>,
 }
 
-impl DiffSyntaxJob {
-    pub(super) fn run(self) -> PatchSyntax {
-        self.run_while(&|| true).expect("unconditional highlight")
-    }
-    fn run_while(self, current: &impl Fn() -> bool) -> Option<PatchSyntax> {
-        if !current() {
-            return None;
-        }
-        let mut unified = vec![Vec::new(); self.template.unified_len];
-        let mut split_left = vec![Vec::new(); self.template.split_len];
-        let mut split_right = vec![Vec::new(); self.template.split_len];
+fn syntax_bytes(rows: &Vec<Vec<SyntaxSpan>>) -> usize {
+    allocation(rows) + rows.iter().map(allocation).sum::<usize>()
+}
 
-        for batch in &self.template.batches {
-            if !batch.left_entries.is_empty() {
-                let segments: Vec<(&str, bool)> = batch
-                    .left_entries
-                    .iter()
-                    .map(|(text, reset)| (text.as_str(), *reset))
-                    .collect();
-                let spans_list = syntax::highlight_code_segments_while(
-                    &batch.path,
-                    &segments,
-                    self.light,
-                    current,
-                )?;
-                for (&(row_idx, unified_idx), spans) in batch.left_targets.iter().zip(spans_list) {
-                    if let Some(u_idx) = unified_idx
-                        && let Some(&(line_len, has_prefix)) =
-                            self.template.unified_line_info.get(u_idx)
-                        && let Some(slot) = unified.get_mut(u_idx)
-                        && slot.is_empty()
-                    {
-                        *slot = shift_spans_for_unified_meta(line_len, has_prefix, &spans);
-                    }
-                    if let Some(slot) = split_left.get_mut(row_idx) {
-                        *slot = spans;
-                    }
-                }
-            }
-
-            if !batch.right_entries.is_empty() {
-                let segments: Vec<(&str, bool)> = batch
-                    .right_entries
-                    .iter()
-                    .map(|(text, reset)| (text.as_str(), *reset))
-                    .collect();
-                let spans_list = syntax::highlight_code_segments_while(
-                    &batch.path,
-                    &segments,
-                    self.light,
-                    current,
-                )?;
-                for (&(row_idx, unified_idx), spans) in batch.right_targets.iter().zip(spans_list) {
-                    if let Some(u_idx) = unified_idx
-                        && let Some(&(line_len, has_prefix)) =
-                            self.template.unified_line_info.get(u_idx)
-                        && let Some(slot) = unified.get_mut(u_idx)
-                        && slot.is_empty()
-                    {
-                        *slot = shift_spans_for_unified_meta(line_len, has_prefix, &spans);
-                    }
-                    if let Some(slot) = split_right.get_mut(row_idx) {
-                        *slot = spans;
-                    }
-                }
-            }
-        }
-
-        Some(PatchSyntax {
-            unified,
-            split_left,
-            split_right,
+impl BeforeColors {
+    fn new(light: bool, spans: Vec<Vec<SyntaxSpan>>) -> Arc<Self> {
+        Arc::new(Self {
+            light,
+            bytes: syntax_bytes(&spans),
+            spans,
         })
     }
 }
 
-pub(super) struct PatchData {
-    context: Option<Box<context::Layout>>,
-    summary: Option<Box<file_change::Summary>>,
+impl DiffSyntaxJob {
+    fn highlight_stream(
+        &self,
+        path: &Path,
+        entries: &[(String, bool)],
+        targets: &[(usize, Option<usize>)],
+        output: &mut [Vec<SyntaxSpan>],
+        current: &impl Fn() -> bool,
+    ) -> Option<()> {
+        if entries.is_empty() {
+            return Some(());
+        }
+        let segments: Vec<_> = entries
+            .iter()
+            .map(|(text, reset)| (text.as_str(), *reset))
+            .collect();
+        let spans = syntax::highlight_code_segments_while(path, &segments, self.light, current)?;
+        for (&(row, _), spans) in targets.iter().zip(spans) {
+            if let Some(slot) = output.get_mut(row) {
+                *slot = spans;
+            }
+        }
+        Some(())
+    }
+
+    pub(super) fn run(self) -> Arc<PatchSyntax> {
+        self.run_while(&|| true).expect("unconditional highlight")
+    }
+    fn run_while(self, current: &impl Fn() -> bool) -> Option<Arc<PatchSyntax>> {
+        if !current() {
+            return None;
+        }
+        let mut unified = vec![Vec::new(); self.template.unified_len];
+        let split_left = if let Some(saved) = self.before.get().filter(|v| v.light == self.light) {
+            saved.clone()
+        } else {
+            let mut left = vec![Vec::new(); self.template.split_len];
+            for batch in &self.template.batches {
+                self.highlight_stream(
+                    &batch.path,
+                    &batch.left_entries,
+                    &batch.left_targets,
+                    &mut left,
+                    current,
+                )?;
+            }
+            // Only cache completed spans. The new side has its own parser,
+            // time budget and per-hunk resets even when its context is identical.
+            let layer = BeforeColors::new(self.light, left);
+            let _ = self.before.set(layer.clone());
+            layer
+        };
+        if !current() {
+            return None;
+        }
+        let mut split_right = vec![Vec::new(); self.template.split_len];
+        for batch in &self.template.batches {
+            self.highlight_stream(
+                &batch.path,
+                &batch.right_entries,
+                &batch.right_targets,
+                &mut split_right,
+                current,
+            )?;
+            if !current() {
+                return None;
+            }
+            for (targets, rows) in [
+                (&batch.left_targets, &split_left.spans),
+                (&batch.right_targets, &split_right),
+            ] {
+                for &(row_idx, unified_idx) in targets {
+                    if let Some(i) = unified_idx
+                        && let Some(slot) = unified.get_mut(i)
+                        && slot.is_empty()
+                        && let Some(&(line_len, prefix)) = self.template.unified_line_info.get(i)
+                        && let Some(spans) = rows.get(row_idx)
+                    {
+                        *slot = shift_spans_for_unified_meta(line_len, prefix, spans);
+                    }
+                }
+            }
+        }
+        let bytes = split_left.bytes + syntax_bytes(&unified) + syntax_bytes(&split_right);
+        Some(Arc::new(PatchSyntax {
+            light: self.light,
+            bytes,
+            unified,
+            split_left,
+            split_right,
+        }))
+    }
+}
+
+// Only immutable rows and layout indexes can outlive a visit. Selection,
+// context expansion, scrolling and in-flight jobs always belong to a new view.
+pub(super) struct PatchRows {
+    payload_bytes: usize,
     line_index: PatchLineIndex,
     pub(super) lines: Vec<DiffLine>,
     pub(super) longest: Option<usize>,
@@ -5997,75 +6054,39 @@ pub(super) struct PatchData {
     /// Precomputed unified line indices of every contiguous diff block for O(1) ↑/↓ navigation.
     pub(super) unified_block_rows: Vec<usize>,
     /// 统一视图下每个差异块的行范围，供右侧缩略标尺与点击跳转使用。
-    pub(super) unified_diff_blocks: Vec<DiffBlockMark>,
+    pub(super) unified_diff_blocks: Arc<Vec<DiffBlockMark>>,
     pub(super) split_rows: Vec<SplitDiffRow>,
     pub(super) split_meta: Vec<SplitRowMeta>,
     /// Indices into `split_rows` for read-only split view (omits redundant `@@ -1,... @@` top banner).
     pub(super) visible_split_rows: Vec<usize>,
-    pub(super) diff_blocks: Vec<DiffBlockMark>,
+    pub(super) diff_blocks: Arc<Vec<DiffBlockMark>>,
     /// Precomputed block ranges mapped into `visible_split_rows` indices.
-    pub(super) visible_diff_blocks: Vec<DiffBlockMark>,
+    pub(super) visible_diff_blocks: Arc<Vec<DiffBlockMark>>,
     max_cols: usize,
-    tab_size: u8,
+    pub(super) tab_size: u8,
     syntax_template: Option<Arc<DiffSyntaxTemplate>>,
 }
 
-// Parsing and indexing are Send. Only scroll handles, selection and the
-// asynchronously updated syntax layer belong to the window thread.
+pub(super) struct PatchData {
+    context: Option<Box<context::Layout>>,
+    summary: Option<Box<file_change::Summary>>,
+    rows: PatchRows,
+}
+
+impl std::ops::Deref for PatchData {
+    type Target = PatchRows;
+    fn deref(&self) -> &PatchRows {
+        &self.rows
+    }
+}
+
 impl PatchData {
     pub(super) fn finish(self) -> (ParsedPatch, Option<DiffSyntaxJob>) {
-        let Self {
-            context,
-            summary,
-            line_index,
-            lines,
-            longest,
-            unified_block_starts,
-            unified_block_rows,
-            unified_diff_blocks,
-            split_rows,
-            split_meta,
-            visible_split_rows,
-            diff_blocks,
-            visible_diff_blocks,
-            max_cols,
-            tab_size,
-            syntax_template,
-        } = self;
-        let job = syntax_template.as_ref().map(|template| DiffSyntaxJob {
-            light: githalo::theme::is_light(),
-            generation: 0,
-            template: template.clone(),
-        });
-        (
-            ParsedPatch {
-                context,
-                context_busy: Cell::new(None),
-                compact: None,
-                summary,
-                line_index,
-                lines,
-                longest,
-                unified_block_starts,
-                unified_block_rows,
-                unified_diff_blocks: Rc::new(unified_diff_blocks),
-                split_rows,
-                split_meta,
-                visible_split_rows,
-                diff_blocks: Rc::new(diff_blocks),
-                visible_diff_blocks: Rc::new(visible_diff_blocks),
-                tab_size,
-                syntax_template,
-                last_split: Cell::new(None),
-                h_scroll: SplitHScroll::new(max_cols),
-                v_scroll: ListScrollbar::default(),
-                selection: DiffSelection::default(),
-                syntax: Rc::new(RefCell::new(None)),
-                syntax_gen: Rc::new(Cell::new(0)),
-                highlight_owner: RefCell::default(),
-            },
-            job,
-        )
+        let mut patch = ParsedPatch::from_rows(Arc::new(self.rows), None);
+        patch.context = self.context;
+        patch.summary = self.summary;
+        let job = patch.prepare_rehighlight();
+        (patch, job)
     }
 }
 
@@ -6173,33 +6194,47 @@ pub(super) struct ParsedPatch {
     context_busy: Cell<Option<usize>>,
     compact: Option<context::Compact>,
     summary: Option<Box<file_change::Summary>>,
-    line_index: PatchLineIndex,
-    pub(super) lines: Vec<DiffLine>,
-    pub(super) longest: Option<usize>,
-    /// For Unified view: maps unified line index -> `Some((block_index, kind))` on the first line
-    /// of each contiguous diff block (`O(1)` lookup during virtualized rendering).
-    pub(super) unified_block_starts: Vec<Option<(usize, DiffBlockKind)>>,
-    /// Precomputed unified line indices of every contiguous diff block for O(1) ↑/↓ navigation.
-    pub(super) unified_block_rows: Vec<usize>,
-    /// 统一视图下每个差异块的行范围，供右侧缩略标尺与点击跳转使用。
-    pub(super) unified_diff_blocks: Rc<Vec<DiffBlockMark>>,
-    pub(super) split_rows: Vec<SplitDiffRow>,
-    pub(super) split_meta: Vec<SplitRowMeta>,
-    /// Indices into `split_rows` for read-only split view (omits redundant `@@ -1,... @@` top banner).
-    pub(super) visible_split_rows: Vec<usize>,
-    pub(super) diff_blocks: Rc<Vec<DiffBlockMark>>,
-    /// Precomputed block ranges mapped into `visible_split_rows` indices.
-    pub(super) visible_diff_blocks: Rc<Vec<DiffBlockMark>>,
+    rows: Arc<PatchRows>,
     last_split: Cell<Option<bool>>,
     pub(super) h_scroll: SplitHScroll,
     pub(super) v_scroll: ListScrollbar,
     pub(super) selection: DiffSelection,
-    pub(super) tab_size: u8,
     /// Populated asynchronously by a background `DiffSyntaxJob` (supports in-place re-highlighting on theme switch).
-    pub(super) syntax: Rc<RefCell<Option<PatchSyntax>>>,
+    pub(super) syntax: Rc<RefCell<Option<Arc<PatchSyntax>>>>,
     syntax_gen: Rc<Cell<u64>>,
     highlight_owner: RefCell<Option<Arc<()>>>,
-    syntax_template: Option<Arc<DiffSyntaxTemplate>>,
+    before_colors: RefCell<BeforeSlot>,
+}
+
+impl std::ops::Deref for ParsedPatch {
+    type Target = PatchRows;
+    fn deref(&self) -> &PatchRows {
+        &self.rows
+    }
+}
+
+impl ParsedPatch {
+    fn from_rows(rows: Arc<PatchRows>, syntax: Option<Arc<PatchSyntax>>) -> Self {
+        Self {
+            context: None,
+            context_busy: Cell::new(None),
+            compact: None,
+            summary: None,
+            last_split: Cell::new(None),
+            h_scroll: SplitHScroll::new(rows.max_cols),
+            v_scroll: ListScrollbar::default(),
+            selection: DiffSelection::default(),
+            syntax: Rc::new(RefCell::new(syntax)),
+            syntax_gen: Rc::new(Cell::new(0)),
+            highlight_owner: RefCell::default(),
+            before_colors: RefCell::default(),
+            rows,
+        }
+    }
+}
+
+fn allocation<T>(items: &Vec<T>) -> usize {
+    items.capacity() * size_of::<T>()
 }
 
 // An old-only row can have a higher number than the following new row.
@@ -6597,7 +6632,7 @@ impl ParsedPatch {
         true
     }
 
-    pub(super) fn borrow_syntax(&self) -> Ref<'_, Option<PatchSyntax>> {
+    pub(super) fn borrow_syntax(&self) -> Ref<'_, Option<Arc<PatchSyntax>>> {
         self.syntax.borrow()
     }
 
@@ -6607,8 +6642,14 @@ impl ParsedPatch {
         let template = self.syntax_template.clone()?;
         let next_gen = self.syntax_gen.get().wrapping_add(1);
         self.syntax_gen.set(next_gen);
+        let light = githalo::theme::is_light();
+        let mut before = self.before_colors.borrow_mut();
+        if before.get().is_some_and(|b| b.light != light) {
+            *before = BeforeSlot::default();
+        }
         Some(DiffSyntaxJob {
-            light: githalo::theme::is_light(),
+            before: before.clone(),
+            light,
             generation: next_gen,
             template,
         })
@@ -6803,8 +6844,9 @@ impl SplitCell {
         let show_ws = code_style::show_whitespace();
         let ws_text = (show_ws && self.kind != SplitCellKind::Empty && !full.is_empty())
             .then(|| SharedString::from(full.clone()));
-        let mut tracked_layout: Option<TextLayout> = None;
+        let mut tracked_layout: Option<fullscreen::text::Tracked> = None;
         if self.kind != SplitCellKind::Empty && !full.is_empty() {
+            let cacheable = fullscreen::text::eligible(text_len, sel_range.is_some());
             let changed_range = (!self.changed.is_empty())
                 .then_some(self.prefix.len()..self.prefix.len() + self.changed.len());
             let styled = if !syntax.is_empty() || changed_range.is_some() || sel_range.is_some() {
@@ -6820,8 +6862,10 @@ impl SplitCell {
             } else {
                 StyledText::new(full)
             };
-            tracked_layout = Some(styled.layout().clone());
-            code = code.child(styled);
+            let (tracked, element) =
+                fullscreen::text::Tracked::line(styled, selection, side, row_idx, cacheable);
+            tracked_layout = Some(tracked);
+            code = code.child(element);
         } else if in_empty_line_sel {
             code = code.child(
                 div()
@@ -6870,6 +6914,9 @@ impl SplitCell {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
+                        let tracked_layout = tracked_layout
+                            .as_ref()
+                            .map(fullscreen::text::Tracked::layout);
                         if let Some(ref sel) = reg_selection {
                             sel.push_visible_row(VisibleDiffTextRow {
                                 row: row_idx,
@@ -7459,11 +7506,8 @@ pub(super) fn split_column_header_with_center(
             bar.child(
                 canvas(
                     move |bounds, window, _| {
-                        let pane_w =
-                            ((f32::from(bounds.size.width) - center_w - DIFF_VSCROLL_WIDTH) * 0.5)
-                                .max(80.0);
                         let prev_max = hs.max_scroll();
-                        hs.set_pane_width(pane_w);
+                        hs.set_view_width(bounds.size.width, center_w);
                         if (prev_max > 0.5) != (hs.max_scroll() > 0.5) {
                             window.refresh();
                         }
@@ -8413,7 +8457,7 @@ impl DiffLine {
                 } else {
                     (None, false)
                 };
-                let mut tracked_layout: Option<TextLayout> = None;
+                let mut tracked_layout: Option<fullscreen::text::Tracked> = None;
                 let content_el: AnyElement = if !is_code {
                     if syntax.is_empty() {
                         self.text.clone().into_any_element()
@@ -8426,6 +8470,7 @@ impl DiffLine {
                             .into_any_element()
                     }
                 } else if !self.text.is_empty() {
+                    let cacheable = fullscreen::text::eligible(text_len, sel_range.is_some());
                     let styled = if !syntax.is_empty() || sel_range.is_some() {
                         let highlights = merge_diff_highlights(
                             &self.text, syntax, None, sel_range, background, color,
@@ -8434,8 +8479,15 @@ impl DiffLine {
                     } else {
                         StyledText::new(self.text.clone())
                     };
-                    tracked_layout = Some(styled.layout().clone());
-                    styled.into_any_element()
+                    let (tracked, element) = fullscreen::text::Tracked::line(
+                        styled,
+                        selection,
+                        DiffSelectionSide::Unified,
+                        row_index,
+                        cacheable,
+                    );
+                    tracked_layout = Some(tracked);
+                    element
                 } else if in_empty_line_sel {
                     div()
                         .w(px(6.))
@@ -8469,6 +8521,9 @@ impl DiffLine {
                             canvas(
                                 |_, _, _| (),
                                 move |bounds, _, window, _| {
+                                    let tracked_layout = tracked_layout
+                                        .as_ref()
+                                        .map(fullscreen::text::Tracked::layout);
                                     if let Some(ref sel) = reg_selection {
                                         sel.push_visible_row(VisibleDiffTextRow {
                                             row: row_index,
@@ -8762,6 +8817,7 @@ impl PatchData {
             added.clear();
         };
 
+        let mut payload_bytes = 0;
         let mut prev_unified_new: Option<usize> = None;
         let lines: Vec<DiffLine> = diff
             .lines()
@@ -8926,6 +8982,8 @@ impl PatchData {
                 if let Some(n) = new {
                     prev_unified_new = Some(n);
                 }
+                // Weigh expanded text and tabs here, not on a click or repaint.
+                payload_bytes += text.len() + allocation(&tab_ranges);
                 let columns = text.chars().count();
                 if columns >= max_columns {
                     max_columns = columns;
@@ -8971,24 +9029,27 @@ impl PatchData {
         Some(Self {
             context: None,
             summary: None,
-            line_index: PatchLineIndex {
-                multi: multiple_files.then(|| LayoutRows::new(lines.len(), &split_syntax_meta)),
-                split: LineIndex::build(&split_rows, split_number),
-                unified: LineIndex::build(&lines, unified_number),
+            rows: PatchRows {
+                payload_bytes,
+                line_index: PatchLineIndex {
+                    multi: multiple_files.then(|| LayoutRows::new(lines.len(), &split_syntax_meta)),
+                    split: LineIndex::build(&split_rows, split_number),
+                    unified: LineIndex::build(&lines, unified_number),
+                },
+                lines,
+                longest,
+                unified_block_starts,
+                unified_block_rows,
+                unified_diff_blocks: Arc::new(unified_diff_blocks),
+                split_rows,
+                split_meta,
+                visible_split_rows,
+                diff_blocks: Arc::new(diff_blocks),
+                visible_diff_blocks: Arc::new(visible_diff_blocks),
+                max_cols,
+                tab_size: normalized_tab,
+                syntax_template,
             },
-            lines,
-            longest,
-            unified_block_starts,
-            unified_block_rows,
-            unified_diff_blocks,
-            split_rows,
-            split_meta,
-            visible_split_rows,
-            diff_blocks,
-            visible_diff_blocks,
-            max_cols,
-            tab_size: normalized_tab,
-            syntax_template,
         })
     }
 }
