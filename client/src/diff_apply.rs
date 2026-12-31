@@ -36,7 +36,7 @@ pub enum DiffBlockKind {
 /// One contiguous changed block extracted verbatim (without tab expansion or line truncation)
 /// from a single-file unified diff.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DiffBlockPatch {
+pub struct DiffBlockPatch<L = String> {
     /// Zero-based sequential index matching `ParsedPatch::diff_blocks`.
     pub index: usize,
     pub kind: DiffBlockKind,
@@ -44,10 +44,10 @@ pub struct DiffBlockPatch {
     pub old_offset: usize,
     /// Zero-based line index in the new (right) file where `new_lines` begin.
     pub new_offset: usize,
-    /// Raw lines from the old (left) side without leading `-` or trailing `\n`/`\r\n`.
-    pub old_lines: Vec<String>,
-    /// Raw lines from the new (right) side without leading `+` or trailing `\n`/`\r\n`.
-    pub new_lines: Vec<String>,
+    /// Lines from the old (left) side without leading `-` or trailing `\n`/`\r\n`.
+    pub old_lines: Vec<L>,
+    /// Lines from the new (right) side without leading `+` or trailing `\n`/`\r\n`.
+    pub new_lines: Vec<L>,
     /// Whether the old (left) side ended with `\ No newline at end of file`.
     pub old_no_newline: bool,
     /// Whether the new (right) side ended with `\ No newline at end of file`.
@@ -64,50 +64,70 @@ pub struct ApplyBlockOutcome {
 }
 
 /// Quick check whether a raw unified diff text supports byte-safe single-block application.
-pub fn is_diff_applicable(raw_diff: &str) -> bool {
-    if raw_diff.trim().is_empty() {
-        return false;
-    }
+pub fn is_diff_applicable(raw_diff: impl AsRef<[u8]>) -> bool {
+    applicable_blocks(raw_diff.as_ref()).is_some()
+}
+
+fn applicable_blocks(raw_diff: &[u8]) -> Option<Vec<DiffBlockPatch<&[u8]>>> {
     let mut file_headers = 0usize;
     let mut has_hunk = false;
-    for line in raw_diff.lines() {
-        if line.starts_with("diff --git ") {
+    for line in raw_diff.split(|&b| b == b'\n') {
+        if line.starts_with(b"diff --git ") {
             file_headers += 1;
             if file_headers > 1 {
-                return false;
+                return None;
             }
-        } else if line.starts_with(TRUNCATED_LINE)
-            || line.starts_with("Binary files ")
-            || line.starts_with("GIT binary patch")
-            || line.starts_with("Subproject commit ")
+        } else if line.starts_with(TRUNCATED_LINE.as_bytes())
+            || line.starts_with(b"Binary files ")
+            || line.starts_with(b"GIT binary patch")
+            || line.starts_with(b"Subproject commit ")
         {
-            return false;
-        } else if line.starts_with("@@ ") {
+            return None;
+        } else if line.starts_with(b"@@ ") {
             has_hunk = true;
         }
     }
-    has_hunk && !parse_diff_blocks(raw_diff).is_empty()
+    has_hunk
+        .then(|| raw_blocks(raw_diff))
+        .filter(|blocks| !blocks.is_empty())
 }
 
 /// Parse a unified diff into contiguous diff blocks whose order and `DiffBlockKind` match
 /// `ParsedPatch::diff_blocks` 1-to-1.
 pub fn parse_diff_blocks(raw_diff: &str) -> Vec<DiffBlockPatch> {
+    parse_blocks(raw_diff.as_bytes(), |line| {
+        // Only ASCII prefixes and line endings have been removed.
+        std::str::from_utf8(strip_cr(line)).unwrap().to_owned()
+    })
+}
+
+/// Use exactly the same cursor and block boundaries as the display parser,
+/// borrowing the original payload instead of round-tripping through Unicode.
+/// Retain the CR in CRLF so mixed line endings can be reproduced exactly.
+pub(crate) fn raw_blocks(raw_diff: &[u8]) -> Vec<DiffBlockPatch<&[u8]>> {
+    parse_blocks(raw_diff, |line| line)
+}
+
+fn parse_blocks<'a, L>(
+    raw_diff: &'a [u8],
+    payload: impl Fn(&'a [u8]) -> L,
+) -> Vec<DiffBlockPatch<L>> {
     let mut blocks = Vec::new();
     let mut hunk: Option<(usize, usize, usize, usize)> = None;
     let mut old_cursor = 0usize;
     let mut new_cursor = 0usize;
 
-    let mut pending_old: Vec<String> = Vec::new();
-    let mut pending_new: Vec<String> = Vec::new();
+    let mut pending_old: Vec<L> = Vec::new();
+    let mut pending_new: Vec<L> = Vec::new();
     let mut block_old_offset = 0usize;
     let mut block_new_offset = 0usize;
     let mut old_no_newline = false;
     let mut new_no_newline = false;
     let mut last_change_side: Option<u8> = None;
 
-    let flush = |blocks: &mut Vec<DiffBlockPatch>,
-                 pending_old: &mut Vec<String>,
-                 pending_new: &mut Vec<String>,
+    let flush = |blocks: &mut Vec<DiffBlockPatch<L>>,
+                 pending_old: &mut Vec<L>,
+                 pending_new: &mut Vec<L>,
                  block_old_offset: usize,
                  block_new_offset: usize,
                  old_no_newline: &mut bool,
@@ -137,9 +157,8 @@ pub fn parse_diff_blocks(raw_diff: &str) -> Vec<DiffBlockPatch> {
         *new_no_newline = false;
     };
 
-    for raw_line in raw_diff.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.starts_with("@@ ") {
+    for line in raw_diff.split(|&b| b == b'\n') {
+        if line.starts_with(b"@@ ") {
             flush(
                 &mut blocks,
                 &mut pending_old,
@@ -166,7 +185,7 @@ pub fn parse_diff_blocks(raw_diff: &str) -> Vec<DiffBlockPatch> {
             continue;
         }
 
-        if line.starts_with('\\') {
+        if line.starts_with(b"\\") {
             // `\ No newline at end of file` attaches to whichever side immediately preceded it
             // without splitting a `-`/`+` modified block into two separate blocks.
             match last_change_side {
@@ -190,10 +209,10 @@ pub fn parse_diff_blocks(raw_diff: &str) -> Vec<DiffBlockPatch> {
         }
 
         if let Some((_, _, old_left, new_left)) = hunk.as_mut() {
-            let prefix = line.as_bytes().first().copied();
+            let prefix = line.first().copied();
             // Treat bare empty lines inside a hunk as context lines when `diff.suppressBlankEmpty`
             // is enabled in the user's Git config.
-            let is_blank_context = line.is_empty() && *old_left > 0 && *new_left > 0;
+            let is_blank_context = strip_cr(line).is_empty() && *old_left > 0 && *new_left > 0;
             let is_old = (*old_left > 0 && matches!(prefix, Some(b'-' | b' '))) || is_blank_context;
             let is_new = (*new_left > 0 && matches!(prefix, Some(b'+' | b' '))) || is_blank_context;
             match (is_old, is_new) {
@@ -202,7 +221,7 @@ pub fn parse_diff_blocks(raw_diff: &str) -> Vec<DiffBlockPatch> {
                         block_old_offset = old_cursor;
                         block_new_offset = new_cursor;
                     }
-                    pending_old.push(line[1..].to_owned());
+                    pending_old.push(payload(&line[1..]));
                     old_cursor += 1;
                     *old_left -= 1;
                     last_change_side = Some(b'-');
@@ -212,7 +231,7 @@ pub fn parse_diff_blocks(raw_diff: &str) -> Vec<DiffBlockPatch> {
                         block_old_offset = old_cursor;
                         block_new_offset = new_cursor;
                     }
-                    pending_new.push(line[1..].to_owned());
+                    pending_new.push(payload(&line[1..]));
                     new_cursor += 1;
                     *new_left -= 1;
                     last_change_side = Some(b'+');
@@ -283,17 +302,27 @@ pub fn parse_diff_blocks(raw_diff: &str) -> Vec<DiffBlockPatch> {
 ///   keeps `new_lines` intact and appends `old_lines` immediately after them.
 pub fn apply_diff_block_to_bytes(
     right_bytes: &[u8],
-    raw_diff: &str,
+    raw_diff: impl AsRef<[u8]>,
     block_index: usize,
     append: bool,
 ) -> Result<Vec<u8>, String> {
-    if !is_diff_applicable(raw_diff) {
-        return Err(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT).into());
-    }
+    apply_old_block(right_bytes, raw_diff.as_ref(), block_index, append, true)
+}
+
+/// The index already has Git's line endings. Expanding LF is only appropriate
+/// when writing to a CRLF checkout, never when unstaging into the index.
+pub(crate) fn apply_old_block(
+    right_bytes: &[u8],
+    raw_diff: &[u8],
+    block_index: usize,
+    append: bool,
+    worktree: bool,
+) -> Result<Vec<u8>, String> {
+    let blocks =
+        applicable_blocks(raw_diff).ok_or(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT))?;
     if is_binary_bytes(right_bytes) {
         return Err(tr!(DIFF_APPLY_CANNOT_APPLY_HUNK_BINARY_FILE).into());
     }
-    let blocks = parse_diff_blocks(raw_diff);
     let block = blocks
         .get(block_index)
         .ok_or_else(|| tr!(DIFF_APPLY_SELECTED_HUNK_OUT_DATE_REFRESH_TRY_AGAIN).to_owned())?;
@@ -308,12 +337,23 @@ pub fn apply_diff_block_to_bytes(
     }
     for (idx, expected) in block.new_lines.iter().enumerate() {
         let actual = strip_line_ending(lines[start + idx]);
-        if actual != strip_cr(expected.as_bytes()) {
+        if actual != strip_cr(expected) {
             return Err(tr!(DIFF_APPLY_TARGET_FILE_CHANGED_REFRESH_DIFF_BEFORE_APPLYING).into());
         }
     }
 
-    let eol = detect_eol_with_diff_fallback(right_bytes, raw_diff);
+    // Git can normalize all CRLF to LF for an autocrlf checkout. Only
+    // restore that convention if the patch has no CRLF of its own. For a
+    // mixed-EOL patch preserve the original CR on each individual line.
+    let checkout_crlf = worktree
+        && lines.first().is_some_and(|line| line.ends_with(b"\r\n"))
+        && !raw_diff
+            .split(|&b| b == b'\n')
+            .any(|line| line.ends_with(b"\r"))
+        && lines
+            .iter()
+            .all(|line| !line.ends_with(b"\n") || line.ends_with(b"\r\n"));
+    let eol: &[u8] = if checkout_crlf { b"\r\n" } else { b"\n" };
     let do_append = append && block.kind == DiffBlockKind::Modified;
     let at_eof = end == lines.len();
 
@@ -329,7 +369,7 @@ pub fn apply_diff_block_to_bytes(
         }
         let last_idx = block.old_lines.len() - 1;
         for (idx, text) in block.old_lines.iter().enumerate() {
-            out.extend_from_slice(strip_cr(text.as_bytes()));
+            out.extend_from_slice(text);
             let omit_eol = idx == last_idx && at_eof && block.old_no_newline;
             if !omit_eol {
                 out.extend_from_slice(eol);
@@ -348,16 +388,15 @@ pub fn apply_diff_block_to_bytes(
 /// Used for staging a single diff block from the Working Tree into the Git Index.
 pub fn apply_diff_block_to_left_bytes(
     left_bytes: &[u8],
-    raw_diff: &str,
+    raw_diff: impl AsRef<[u8]>,
     block_index: usize,
 ) -> Result<Vec<u8>, String> {
-    if !is_diff_applicable(raw_diff) {
-        return Err(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT).into());
-    }
+    let raw_diff = raw_diff.as_ref();
+    let blocks =
+        applicable_blocks(raw_diff).ok_or(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT))?;
     if is_binary_bytes(left_bytes) {
         return Err(tr!(DIFF_APPLY_CANNOT_STAGE_HUNK_BINARY_FILE).into());
     }
-    let blocks = parse_diff_blocks(raw_diff);
     let block = blocks
         .get(block_index)
         .ok_or_else(|| tr!(DIFF_APPLY_SELECTED_HUNK_OUT_DATE_REFRESH_TRY_AGAIN).to_owned())?;
@@ -372,12 +411,11 @@ pub fn apply_diff_block_to_left_bytes(
     }
     for (idx, expected) in block.old_lines.iter().enumerate() {
         let actual = strip_line_ending(lines[start + idx]);
-        if actual != strip_cr(expected.as_bytes()) {
+        if actual != strip_cr(expected) {
             return Err(tr!(DIFF_APPLY_STAGED_CONTENT_CHANGED_REFRESH_DIFF_TRY_AGAIN).into());
         }
     }
 
-    let eol = detect_eol_with_diff_fallback(left_bytes, raw_diff);
     let at_eof = end == lines.len();
 
     let mut out = Vec::with_capacity(left_bytes.len().saturating_add(256));
@@ -387,14 +425,14 @@ pub fn apply_diff_block_to_left_bytes(
 
     if !block.new_lines.is_empty() {
         if !out.is_empty() && !out.ends_with(b"\n") {
-            out.extend_from_slice(eol);
+            out.push(b'\n');
         }
         let last_idx = block.new_lines.len() - 1;
         for (idx, text) in block.new_lines.iter().enumerate() {
-            out.extend_from_slice(strip_cr(text.as_bytes()));
+            out.extend_from_slice(text);
             let omit_eol = idx == last_idx && at_eof && block.new_no_newline;
             if !omit_eol {
-                out.extend_from_slice(eol);
+                out.push(b'\n');
             }
         }
     }
@@ -409,7 +447,7 @@ pub fn apply_diff_block_to_left_bytes(
 pub fn apply_diff_block_to_local_file(
     worktree_root: &Path,
     relative_path: &Path,
-    raw_diff: &str,
+    raw_diff: impl AsRef<[u8]>,
     block_index: usize,
     append: bool,
 ) -> Result<ApplyBlockOutcome, String> {
@@ -518,13 +556,18 @@ fn validate_worktree_relative_path(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
-    let mut parts = line.split_whitespace();
-    if parts.next()? != "@@" {
+fn parse_hunk_header(line: &[u8]) -> Option<(usize, usize, usize, usize)> {
+    // The optional function name following the ranges need not be UTF-8.
+    let mut parts = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|part| !part.is_empty());
+    if parts.next()? != b"@@" {
         return None;
     }
-    let (old_start, old_len) = parse_hunk_span(parts.next()?.strip_prefix('-')?)?;
-    let (new_start, new_len) = parse_hunk_span(parts.next()?.strip_prefix('+')?)?;
+    let (old_start, old_len) =
+        parse_hunk_span(std::str::from_utf8(parts.next()?).ok()?.strip_prefix('-')?)?;
+    let (new_start, new_len) =
+        parse_hunk_span(std::str::from_utf8(parts.next()?).ok()?.strip_prefix('+')?)?;
     Some((old_start, new_start, old_len, new_len))
 }
 
@@ -556,23 +599,6 @@ fn resolve_safe_local_target(
         }
     }
     Ok(root_real.join(relative_path))
-}
-
-fn detect_eol_with_diff_fallback(bytes: &[u8], raw_diff: &str) -> &'static [u8] {
-    if let Some(pos) = bytes.iter().position(|&b| b == b'\n') {
-        if pos > 0 && bytes[pos - 1] == b'\r' {
-            return b"\r\n";
-        }
-        return b"\n";
-    }
-    // When restoring into an empty or deleted file, preserve CRLF if the diff patch lines use CRLF.
-    if raw_diff
-        .split('\n')
-        .any(|line| (line.starts_with('-') || line.starts_with('+')) && line.ends_with('\r'))
-    {
-        return b"\r\n";
-    }
-    b"\n"
 }
 
 fn strip_line_ending(bytes: &[u8]) -> &[u8] {

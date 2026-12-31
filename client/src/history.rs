@@ -1,5 +1,6 @@
 pub mod compare_tree;
 pub mod context;
+use crate::diff_text::DiffEncoding;
 use crate::tr;
 use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
@@ -258,7 +259,9 @@ pub struct LocalCompareDiff {
     pub left_label: String,
     pub right_label: String,
     pub local_path: PathBuf,
+    /// Display text. Only the original patch can be applied to a file.
     pub diff: String,
+    pub patch_bytes: std::sync::Arc<[u8]>,
     pub left_exists: bool,
     pub right_exists: bool,
 }
@@ -1262,7 +1265,7 @@ pub fn file_diff_for_commits_with_options(
         "--format=commit %h",
         "--stdin",
     ]);
-    let raw = file_diff_from_with_stdin(
+    let bytes = file_diff_bytes(
         &mut cmd,
         file,
         Some(&stdin_data),
@@ -1271,8 +1274,8 @@ pub fn file_diff_for_commits_with_options(
             ignore_whitespace: options.ignore_whitespace,
         },
     )?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let raw = DiffEncoding::Auto.decode(&bytes);
+    if raw.trim().is_empty() {
         return Ok(String::new());
     }
     // When only one commit touched this file, strip the leading `commit <short>` banner so it
@@ -1286,7 +1289,7 @@ pub fn file_diff_for_commits_with_options(
     {
         return Ok(raw[idx + 1..].to_owned());
     }
-    Ok(raw)
+    Ok(raw.into_owned())
 }
 
 pub(crate) fn changed_files_from(cmd: &mut Command) -> Result<Vec<ChangedFile>, String> {
@@ -1386,15 +1389,16 @@ pub(crate) fn file_diff_from_with_options(
     file: &ChangedFile,
     options: DiffQueryOptions,
 ) -> Result<String, String> {
-    file_diff_from_with_stdin(cmd, file, None, options)
+    let bytes = file_diff_bytes(cmd, file, None, options)?;
+    Ok(DiffEncoding::Auto.decode(&bytes).into_owned())
 }
 
-fn file_diff_from_with_stdin(
+fn file_diff_bytes(
     cmd: &mut Command,
     file: &ChangedFile,
     stdin_input: Option<&[u8]>,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     cmd.env_remove("GIT_LITERAL_PATHSPECS").arg("--patch");
     if options.full_context {
         cmd.arg("--unified=999999");
@@ -1449,14 +1453,18 @@ fn file_diff_from_with_stdin(
     });
     let (status, truncated, mut data) = result.map_err(|e| e.to_string())?;
     if truncated {
-        data.truncate(limit as usize);
+        data.truncate(
+            DiffEncoding::Auto
+                .complete_prefix(&data[..limit as usize])
+                .len(),
+        );
         for part in crate::diff_apply::truncation_notice(options.full_context) {
             data.extend_from_slice(part.as_bytes());
         }
     } else if !status.success() {
         return Err(String::from_utf8_lossy(&error).trim().to_owned());
     }
-    Ok(String::from_utf8_lossy(&data).into_owned())
+    Ok(data)
 }
 
 fn verify_worktree_path(path: &Path) -> Result<(), String> {
@@ -2037,7 +2045,7 @@ fn run_no_index_diff(
     display_left: &str,
     display_right: &str,
     options: DiffQueryOptions,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let mut cmd = read_command(root);
     cmd.args([
         "-c",
@@ -2088,43 +2096,45 @@ fn run_no_index_diff(
     let (status, truncated, mut data) = res.map_err(|e| e.to_string())?;
     // `git diff --no-index` exits 0 when identical and 1 when differences exist.
     if truncated {
-        data.truncate(limit as usize);
+        data.truncate(
+            DiffEncoding::Auto
+                .complete_prefix(&data[..limit as usize])
+                .len(),
+        );
         for part in crate::diff_apply::truncation_notice(options.full_context) {
             data.extend_from_slice(part.as_bytes());
         }
     } else if !matches!(status.code(), Some(0 | 1)) {
         return Err(String::from_utf8_lossy(&err).trim().to_owned());
     }
-    let raw = String::from_utf8_lossy(&data).into_owned();
-    if raw.trim().is_empty() {
-        return Ok(String::new());
-    }
     // 仅在 diff 文件头阶段（进入 `@@ ` Hunk 正文之前）归一化临时路径，避免误篡改 Markdown/YAML 正文里的 `--- `/`+++ ` 行。
-    let mut normalized = String::with_capacity(raw.len());
+    let mut normalized = Vec::with_capacity(data.len());
     let mut in_header = true;
-    for line in raw.split_inclusive('\n') {
-        if line.starts_with("diff --git ") {
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        if line.starts_with(b"diff --git ") {
             in_header = true;
-            normalized.push_str(&format!("diff --git a/{display_left} b/{display_right}\n"));
-        } else if in_header && line.starts_with("@@ ") {
+            normalized.extend_from_slice(
+                format!("diff --git a/{display_left} b/{display_right}\n").as_bytes(),
+            );
+        } else if in_header && line.starts_with(b"@@ ") {
             in_header = false;
-            normalized.push_str(line);
-        } else if in_header && line.starts_with("--- ") {
+            normalized.extend_from_slice(line);
+        } else if in_header && line.starts_with(b"--- ") {
             let target = if left == Path::new("/dev/null") {
                 "/dev/null".to_owned()
             } else {
                 format!("a/{display_left}")
             };
-            normalized.push_str(&format!("--- {target}\n"));
-        } else if in_header && line.starts_with("+++ ") {
+            normalized.extend_from_slice(format!("--- {target}\n").as_bytes());
+        } else if in_header && line.starts_with(b"+++ ") {
             let target = if right == Path::new("/dev/null") {
                 "/dev/null".to_owned()
             } else {
                 format!("b/{display_right}")
             };
-            normalized.push_str(&format!("+++ {target}\n"));
+            normalized.extend_from_slice(format!("+++ {target}\n").as_bytes());
         } else {
-            normalized.push_str(line);
+            normalized.extend_from_slice(line);
         }
     }
     Ok(normalized)
@@ -2246,12 +2256,13 @@ pub fn diff_commit_file_with_local_with_options(
             right_label,
             local_path,
             diff: String::new(),
+            patch_bytes: Default::default(),
             left_exists: false,
             right_exists: false,
         });
     }
 
-    let diff = if left_exists && left_path == local_path {
+    let bytes = if left_exists && left_path == local_path {
         // Fast path: direct `git diff <rev> -- <path>` with zero temp files.
         let oid = left_oid.as_deref().expect("left exists");
         let mut cmd = diff_working_tree_cmd(root, oid)?;
@@ -2260,7 +2271,7 @@ pub fn diff_commit_file_with_local_with_options(
             status: "M".to_owned(),
             previous_path: None,
         };
-        file_diff_from_with_options(&mut cmd, &probe, options)?
+        file_diff_bytes(&mut cmd, &probe, None, options)?
     } else if !left_exists && right_exists {
         run_no_index_diff(
             root,
@@ -2301,13 +2312,14 @@ pub fn diff_commit_file_with_local_with_options(
         left_label,
         right_label,
         local_path,
-        diff,
+        diff: DiffEncoding::Auto.decode(&bytes).into_owned(),
+        patch_bytes: bytes.into(),
         left_exists,
         right_exists,
     })
 }
 
-/// Build a unified patch for one or more selected `files` from `oids` (ordered newest -> oldest).
+/// Display text for a unified patch. Use build_files_patch_bytes to save or apply it.
 /// When `binary` is true, passes `--binary` so patches can be faithfully applied with `git apply`.
 pub fn build_files_patch(
     root: &Path,
@@ -2316,6 +2328,18 @@ pub fn build_files_patch(
     binary: bool,
     explicit_parent: Option<&str>,
 ) -> Result<String, String> {
+    let bytes = build_files_patch_bytes(root, oids, files, binary, explicit_parent)?;
+    Ok(DiffEncoding::Auto.decode(&bytes).into_owned())
+}
+
+/// Original bytes for patch export and Git operations.
+pub fn build_files_patch_bytes(
+    root: &Path,
+    oids: &[String],
+    files: &[ChangedFile],
+    binary: bool,
+    explicit_parent: Option<&str>,
+) -> Result<Vec<u8>, String> {
     build_files_patch_ordered(root, oids, files, binary, explicit_parent, false)
 }
 
@@ -2328,7 +2352,7 @@ pub(crate) fn build_files_patch_ordered(
     binary: bool,
     explicit_parent: Option<&str>,
     reverse_non_contiguous: bool,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     if oids.is_empty() || files.is_empty() {
         return Err(tr!(COMMON_NO_COMMIT_OR_FILE_SELECTED).into());
     }
@@ -2345,7 +2369,7 @@ pub(crate) fn build_files_patch_ordered(
         }
     }
 
-    let run_patch = |cmd: &mut Command| -> Result<String, String> {
+    let run_patch = |cmd: &mut Command| -> Result<Vec<u8>, String> {
         cmd.env_remove("GIT_LITERAL_PATHSPECS").arg("--patch");
         if binary {
             cmd.arg("--binary");
@@ -2354,8 +2378,7 @@ pub(crate) fn build_files_patch_ordered(
         for spec in &specs {
             cmd.arg(spec);
         }
-        let data = run(cmd)?;
-        Ok(String::from_utf8_lossy(&data).into_owned())
+        run(cmd)
     };
 
     if oids.len() == 1 {
@@ -2408,8 +2431,7 @@ pub(crate) fn build_files_patch_ordered(
     for spec in &specs {
         cmd.arg(spec);
     }
-    let data = run_with_stdin(&mut cmd, &stdin_data)?;
-    Ok(String::from_utf8_lossy(&data).into_owned())
+    run_with_stdin(&mut cmd, &stdin_data)
 }
 
 #[cfg(test)]

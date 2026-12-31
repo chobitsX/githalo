@@ -1067,7 +1067,7 @@ pub fn apply_commit_file_changes(
         explicit_parent,
         reverse,
     )?;
-    if patch.trim().is_empty() {
+    if patch.trim_ascii().is_empty() {
         return Err(tr!(HISTORY_COMMIT_HAS_NO_APPLICABLE_PATCH_SELECTED_FILES).into());
     }
 
@@ -1076,7 +1076,7 @@ pub fn apply_commit_file_changes(
     if reverse {
         cmd.arg("--reverse");
     }
-    let output = run_piped(&mut cmd, patch.as_bytes())?;
+    let output = run_piped(&mut cmd, &patch)?;
     if output.status.success() {
         let verb = if reverse {
             tr!(HISTORY_REVERTED)

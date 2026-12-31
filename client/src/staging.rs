@@ -123,10 +123,29 @@ pub struct ChangeDiff {
     pub file: FileChange,
     pub text: String,
     pub hunks: Vec<ChangeHunk>,
+    pub block_applicable: bool,
     pub full_context: bool,
     pub ignore_whitespace: bool,
     identity: RepoIdentity,
     patch: patch::Preview,
+}
+
+impl ChangeDiff {
+    /// Re-decode for display without changing the snapshot used for stale checks.
+    pub fn display_text(
+        &self,
+        encoding: crate::diff_text::DiffEncoding,
+    ) -> std::borrow::Cow<'_, str> {
+        match encoding {
+            crate::diff_text::DiffEncoding::Auto => std::borrow::Cow::Borrowed(&self.text),
+            _ => std::borrow::Cow::Owned(self.patch.display(encoding)),
+        }
+    }
+
+    /// Truncated previews are never safe to use for block operations.
+    pub fn patch_bytes(&self) -> Option<&[u8]> {
+        self.patch.complete_bytes()
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -350,31 +369,28 @@ pub fn apply_diff_block_to_index(
         }
     };
 
+    let raw = confirmed
+        .patch_bytes()
+        .ok_or(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT))?;
     let updated_bytes = match confirmed.side {
-        DiffSide::Staged => crate::diff_apply::apply_diff_block_to_bytes(
-            &base_bytes,
-            &confirmed.text,
-            block_index,
-            append,
-        )?,
-        DiffSide::Unstaged => crate::diff_apply::apply_diff_block_to_left_bytes(
-            &base_bytes,
-            &confirmed.text,
-            block_index,
-        )?,
+        DiffSide::Staged => {
+            crate::diff_apply::apply_old_block(&base_bytes, raw, block_index, append, false)?
+        }
+        DiffSide::Unstaged => {
+            crate::diff_apply::apply_diff_block_to_left_bytes(&base_bytes, raw, block_index)?
+        }
     };
 
     if updated_bytes == base_bytes {
         return Err(tr!(STAGING_SELECTED_HUNKS_DID_NOT_CHANGE_INDEX).into());
     }
 
-    let blocks_count = crate::diff_apply::parse_diff_blocks(&confirmed.text).len();
     let remove_from_index = ((confirmed.side == DiffSide::Staged
         && matches!(confirmed.file.kind, ChangeKind::Added))
         || (confirmed.side == DiffSide::Unstaged
             && matches!(confirmed.file.kind, ChangeKind::Deleted)))
         && updated_bytes.is_empty()
-        && blocks_count <= 1;
+        && crate::diff_apply::raw_blocks(raw).len() <= 1;
 
     if remove_from_index {
         let paths: BTreeSet<&Path> = [path.as_path()].into_iter().collect();
@@ -818,6 +834,9 @@ impl<'a> Repo<'a> {
             file: file.clone(),
             text,
             hunks,
+            block_applicable: patch
+                .complete_bytes()
+                .is_some_and(crate::diff_apply::is_diff_applicable),
             full_context: effective_opts.full_context,
             ignore_whitespace: effective_ignore_ws,
             identity: self.identity.clone(),

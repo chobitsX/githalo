@@ -61,7 +61,11 @@ impl ContextLines {
             }
             let line = &self.bytes[from..to];
             out.push(' ');
-            out.push_str(&String::from_utf8_lossy(line));
+            let decoded = crate::diff_text::DiffEncoding::Auto.decode_line(line);
+            if out.len() + decoded.len() + 1 > MAX_DISPLAY {
+                return Err(tr!(LOG_CONTEXT_LIMIT).into());
+            }
+            out.push_str(&decoded);
             if !line.ends_with(b"\n") {
                 out.push('\n');
             }

@@ -1,6 +1,7 @@
 //! Patch-based Shelf storage under `<git-common-dir>/githalo-shelf`: shelve selected files
 //! without touching `refs/stash`, preview per-file diffs, unshelve, and delete entries.
 
+use crate::diff_text::DiffEncoding;
 use crate::tr;
 use crate::tr_format;
 use crate::wsl::GitCommandExt as _;
@@ -289,11 +290,12 @@ pub fn file_diff(
     let data = fs::read(&patch_path).map_err(|e| tr_format!(ShelfFailedReadShelfPatch, e))?;
     let limit = 512 * 1024;
     if data.len() > limit {
-        let mut text = String::from_utf8_lossy(&data[..limit]).into_owned();
+        let bytes = DiffEncoding::Auto.complete_prefix(&data[..limit]);
+        let mut text = DiffEncoding::Auto.decode(bytes).into_owned();
         text.extend(crate::diff_apply::truncation_notice(false));
         Ok(text)
     } else {
-        Ok(String::from_utf8_lossy(&data).into_owned())
+        Ok(DiffEncoding::Auto.decode(&data).into_owned())
     }
 }
 

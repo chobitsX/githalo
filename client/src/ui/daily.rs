@@ -13,6 +13,7 @@ use std::sync::{Arc, Weak};
 
 use githalo::branch_ops::RemoteOperation;
 use githalo::diff_apply;
+use githalo::diff_text::DiffEncoding;
 use githalo::staging::{
     self, ChangeDiff, ChangeKind, ChangesSnapshot, CommitOptions, CommitScope, DiffSide, FileChange,
 };
@@ -687,6 +688,7 @@ pub(super) struct DailyUi {
     files_scroll: UniformListScrollHandle,
     patch_scroll: UniformListScrollHandle,
     patch: Option<WorkingPatch>,
+    encoding_override: Option<(PathBuf, DiffEncoding)>,
     patch_loader: super::history::PatchLoader,
     pub(super) review_loader: super::history::PatchLoader,
     hold: Option<(u64, gpui::Task<()>)>,
@@ -732,6 +734,7 @@ impl Default for DailyUi {
             edit: None,
             opening: None,
             patch: None,
+            encoding_override: None,
             patch_loader: Default::default(),
             review_loader: Default::default(),
             hold: None,
@@ -747,10 +750,19 @@ impl Default for DailyUi {
     }
 }
 
+fn working_encoding_label(encoding: DiffEncoding) -> &'static str {
+    match encoding {
+        DiffEncoding::Auto => tr!(DIFF_DISPLAY_ENCODING_AUTO),
+        DiffEncoding::Utf8 => tr!(EDITOR_ENCODING_UTF8),
+        DiffEncoding::Gbk => tr!(EDITOR_ENCODING_GBK),
+        DiffEncoding::Gb18030 => tr!(EDITOR_ENCODING_GB18030),
+    }
+}
+
 struct WorkingPatch {
     diff: Arc<ChangeDiff>,
+    encoding: DiffEncoding,
     patch: Rc<ParsedPatch>,
-    applicable: bool,
     headers: BTreeMap<usize, usize>,
     split_headers: BTreeMap<usize, usize>,
 }
@@ -758,10 +770,10 @@ struct WorkingPatch {
 impl WorkingPatch {
     fn from_prepared(
         diff: Arc<ChangeDiff>,
+        encoding: DiffEncoding,
         data: super::history::PatchData,
     ) -> (Self, Option<super::history::DiffSyntaxJob>) {
         let (patch, job) = data.finish();
-        let applicable = diff_apply::is_diff_applicable(&diff.text);
         let mut hunks = diff.hunks.iter();
         let mut headers = BTreeMap::new();
         for (index, line) in patch.lines.iter().enumerate() {
@@ -785,8 +797,8 @@ impl WorkingPatch {
         (
             Self {
                 diff,
+                encoding,
                 patch: Rc::new(patch),
-                applicable,
                 headers,
                 split_headers,
             },
@@ -909,6 +921,7 @@ impl DesktopView {
         if self.daily_ui.worktree != worktree {
             *self.daily_ui.tree_cache.get_mut() = CommitTreeCache::default();
             self.daily_ui.worktree = worktree;
+            self.daily_ui.encoding_override = None;
             self.daily_ui.amend = false;
             self.pending_push_commit = None;
             self.daily_ui.collapsed.clear();
@@ -1091,14 +1104,32 @@ impl DesktopView {
         if diff.is_none() {
             self.daily_ui.patch_loader.cancel();
         }
+        if let Some((path, _)) = &self.daily_ui.encoding_override
+            && self
+                .workspace
+                .daily
+                .selection
+                .as_ref()
+                .is_none_or(|(_, selected)| selected != path)
+        {
+            self.daily_ui.encoding_override = None;
+            self.daily_ui.patch_loader.cancel();
+        }
+        let encoding = self.working_diff_encoding();
         let previous = self.daily_ui.patch.as_ref().map(|patch| &patch.diff);
+        let encoding_stale = self
+            .daily_ui
+            .patch
+            .as_ref()
+            .is_some_and(|patch| patch.encoding != encoding);
         let current_tab = githalo::code_style::tab_size();
         let tab_stale = self
             .daily_ui
             .patch
             .as_ref()
             .is_some_and(|patch| patch.patch.tab_size != current_tab);
-        if !holding && (!same_arc(previous, diff) || tab_stale) {
+        let changed = !same_arc(previous, diff);
+        if !holding && (changed || tab_stale || encoding_stale) {
             let same_file_and_side = match (previous, diff) {
                 (Some(prev), Some(next)) => {
                     prev.worktree == next.worktree
@@ -1108,23 +1139,33 @@ impl DesktopView {
                 _ => false,
             };
             if let Some(diff) = diff.cloned() {
-                let data = self.daily_ui.patch_loader.prepare(
+                let data = self.daily_ui.patch_loader.prepare_with(
                     request,
                     &diff,
-                    |d| &d.text,
-                    Some(&diff.file.path),
+                    |d| encoding != DiffEncoding::Auto || super::history::large_patch(&d.text),
+                    move |d, tab| {
+                        super::history::PatchData::parse(
+                            &d.display_text(encoding),
+                            Some(&d.file.path),
+                            tab,
+                        )
+                    },
                     DesktopView::sync_daily_view,
                     cx,
                 );
-                self.daily_ui.patch = data.map(|data| {
-                    let (working, job) = WorkingPatch::from_prepared(diff, data);
+                if let Some(data) = data {
+                    let (working, job) = WorkingPatch::from_prepared(diff, encoding, data);
                     self.schedule_patch_highlight(&working.patch, job, cx);
-                    working
-                });
+                    self.daily_ui.patch = Some(working);
+                } else if changed {
+                    self.daily_ui.patch = None;
+                }
             } else {
                 self.daily_ui.patch = None;
             }
-            self.daily_ui.selected_hunks.clear();
+            if changed {
+                self.daily_ui.selected_hunks.clear();
+            }
             if !same_file_and_side && !tab_stale {
                 self.daily_ui.diff_block_idx = 0;
                 self.daily_ui.patch_scroll = UniformListScrollHandle::new();
@@ -3964,6 +4005,52 @@ impl DesktopView {
         cx.notify();
     }
 
+    fn working_diff_encoding(&self) -> DiffEncoding {
+        self.daily_ui
+            .encoding_override
+            .as_ref()
+            .map_or(DiffEncoding::Auto, |(_, encoding)| *encoding)
+    }
+
+    pub(super) fn working_encoding_options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut items = vec![super::overlay::menu_label(
+            tr!(DIFF_DISPLAY_ENCODING),
+            Some(tr!(DIFF_DISPLAY_ENCODING_HINT).to_owned()),
+        )];
+        let current = self.working_diff_encoding();
+        let Some(diff) = self.workspace.daily.display_diff() else {
+            return items;
+        };
+        for (id, encoding) in [
+            ("working-encoding-auto", DiffEncoding::Auto),
+            ("working-encoding-utf8", DiffEncoding::Utf8),
+            ("working-encoding-gbk", DiffEncoding::Gbk),
+            ("working-encoding-gb18030", DiffEncoding::Gb18030),
+        ] {
+            let source = diff.clone();
+            items.push(menu_item(
+                id,
+                super::checked_option(current == encoding, working_encoding_label(encoding)),
+                None,
+                cx,
+                move |view, _, window, cx| {
+                    view.close_overlay(window, cx);
+                    if !same_arc(Some(&source), view.workspace.daily.display_diff())
+                        || view.working_diff_encoding() == encoding
+                    {
+                        return;
+                    }
+                    view.daily_ui.encoding_override = (encoding != DiffEncoding::Auto)
+                        .then(|| (source.file.path.clone(), encoding));
+                    view.daily_ui.patch_loader.cancel();
+                    view.sync_daily_view(cx);
+                    cx.notify();
+                },
+            ));
+        }
+        items
+    }
+
     pub(super) fn working_view_options(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut items = Vec::from(self.whitespace_options(cx));
         items.push(menu_item(
@@ -3982,6 +4069,10 @@ impl DesktopView {
                 );
             },
         ));
+        if self.workspace.daily.display_diff().is_some() {
+            items.push(menu_rule());
+            items.extend(self.working_encoding_options(cx));
+        }
         items
     }
 
@@ -4026,7 +4117,8 @@ impl DesktopView {
                     .when(
                         self.diff_ignore_whitespace
                             || self.diff_show_whitespace
-                            || self.workspace.daily.diff_full_context,
+                            || self.workspace.daily.diff_full_context
+                            || self.working_diff_encoding() != DiffEncoding::Auto,
                         |b| b.bg(rgb(theme().brand_bg)),
                     )
                     .menu_trigger(self.menu_open(&MenuKind::WorkingDiffView))
@@ -4037,7 +4129,28 @@ impl DesktopView {
                     )),
                 );
         }
+        let encoding = self.working_diff_encoding();
         controls
+            .when(self.workspace.daily.display_diff().is_some(), |bar| {
+                bar.child(
+                    command_button(
+                        "working-diff-encoding",
+                        working_encoding_label(encoding),
+                        false,
+                        true,
+                    )
+                    .h(px(23.))
+                    .px(px(6.))
+                    .text_size(px(11.))
+                    .tooltip(tooltip(tr!(DIFF_DISPLAY_ENCODING).to_owned()))
+                    .menu_trigger(self.menu_open(&MenuKind::WorkingDiffEncoding))
+                    .on_click(cx.listener(
+                        |view, e: &gpui::ClickEvent, window, cx| {
+                            view.open_menu(MenuKind::WorkingDiffEncoding, e.position(), window, cx)
+                        },
+                    )),
+                )
+            })
             .child(self.diff_whitespace_controls("working-diff-ws", true, cx))
             .child(self.diff_context_toggle(
                 "working-diff-context",
@@ -4236,7 +4349,7 @@ impl DesktopView {
                     )
                     .when(!picture, |d| {
                         d.child(self.working_view_controls(
-                            width < px(770. * self.ui_scale as f32 / 100.),
+                            width < px(850. * self.ui_scale as f32 / 100.),
                             cx,
                         ))
                     })
@@ -4502,7 +4615,7 @@ impl DesktopView {
             })
             .when(!picture, |d| {
                 d.child(
-                    self.working_view_controls(width < px(1100. * self.ui_scale as f32 / 100.), cx),
+                    self.working_view_controls(width < px(1180. * self.ui_scale as f32 / 100.), cx),
                 )
             })
             .children(patch.map(|p| self.working_patch_commands(p, width, cx)));
@@ -4752,7 +4865,7 @@ impl DesktopView {
             return None;
         }
         if self.preview_only()
-            || !patch.applicable
+            || !diff.block_applicable
             || diff.ignore_whitespace
             || self.workspace.daily.diff_ignore_whitespace
         {
@@ -4915,7 +5028,6 @@ impl DesktopView {
         let target = diff.worktree.clone();
         let root = target.root.clone();
         let path = diff.file.path.clone();
-        let raw_diff = diff.text.clone();
         cx.spawn(async move |this, cx| {
             let write_path = path.clone();
             let result = cx
@@ -4924,7 +5036,8 @@ impl DesktopView {
                     diff_apply::apply_diff_block_to_local_file(
                         &root,
                         &write_path,
-                        &raw_diff,
+                        diff.patch_bytes()
+                            .ok_or(tr!(DIFF_APPLY_DIFF_TOO_LARGE_BINARY_OR_DOES_NOT))?,
                         block_index,
                         append,
                     )

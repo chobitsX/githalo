@@ -1,3 +1,4 @@
+use crate::diff_text::DiffEncoding;
 use crate::tr;
 use crate::wsl::GitCommandExt as _;
 use std::{
@@ -125,13 +126,26 @@ fn capture(input: &mut impl Read, limit: usize) -> Result<Preview, String> {
 
 impl Preview {
     pub(super) fn text(&self) -> String {
-        let mut text = String::from_utf8_lossy(&self.bytes).into_owned();
+        self.display(DiffEncoding::Auto)
+    }
+
+    pub(super) fn display(&self, encoding: DiffEncoding) -> String {
+        let bytes = if self.truncated() {
+            encoding.complete_prefix(&self.bytes)
+        } else {
+            &self.bytes
+        };
+        let mut text = encoding.decode(bytes).into_owned();
         if self.truncated() {
             text.extend(crate::diff_apply::truncation_notice(
                 self.limit >= FULL_PREVIEW_LIMIT,
             ));
         }
         text
+    }
+
+    pub(super) fn complete_bytes(&self) -> Option<&[u8]> {
+        (!self.truncated()).then_some(&self.bytes)
     }
 
     fn truncated(&self) -> bool {
@@ -146,9 +160,11 @@ impl Preview {
                 .enumerate()
                 .map(|(id, hunk)| ChangeHunk {
                     id,
-                    header: String::from_utf8_lossy(without_lf(&self.bytes[hunk.header.clone()]))
+                    header: DiffEncoding::Auto
+                        .decode_line(without_lf(&self.bytes[hunk.header.clone()]))
                         .into_owned(),
-                    text: String::from_utf8_lossy(&self.bytes[hunk.header.start..hunk.body.end])
+                    text: DiffEncoding::Auto
+                        .decode(&self.bytes[hunk.header.start..hunk.body.end])
                         .into_owned(),
                     old_start: hunk.old.start,
                     old_count: hunk.old.count,
@@ -350,4 +366,50 @@ fn hunk_lines(bytes: &[u8]) -> Option<HunkLines<'_>> {
 
 fn without_lf(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\n").unwrap_or(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncating_multibyte_hunk_lines_preserves_the_last_complete_character() {
+        for codec in [encoding_rs::UTF_8, encoding_rs::GBK, encoding_rs::GB18030] {
+            let prefix = "@@ -0,0 +1 @@\n+修改后的中文";
+            let suffix = if codec == encoding_rs::GB18030 {
+                "𠀀"
+            } else {
+                "注"
+            };
+            let (head, _, _) = codec.encode(prefix);
+            let (tail, _, _) = codec.encode(suffix);
+            let data = [head.as_ref(), tail.as_ref(), b"\n"].concat();
+            for i in 1..tail.len() {
+                let preview = capture(&mut data.as_slice(), head.len() + i).unwrap();
+                let (text, hunks) = preview.describe(true);
+                assert_eq!(text.lines().nth(1), Some("+修改后的中文"), "{codec:?} {i}");
+                assert!(preview.complete_bytes().is_none() && hunks.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_hunk_headers_and_bodies_decode_without_changing_patch_bytes() {
+        let patch = "diff --git a/a b/a\nindex 111..222 100644\n--- a/a\n+++ b/a\n@@ -1 +1 @@ 函数名\n-中文注释\n+修改后的中文注释\n";
+        let (gbk, _, errors) = encoding_rs::GBK.encode(patch);
+        assert!(!errors);
+        let preview = capture(&mut gbk.as_ref(), PREVIEW_LIMIT).unwrap();
+        let (text, hunks) = preview.describe(true);
+        assert_eq!(text, patch);
+        assert_eq!(hunks[0].header, "@@ -1 +1 @@ 函数名");
+        assert_eq!(hunks[0].text, &patch[patch.find("@@").unwrap()..]);
+        assert_eq!(preview.complete_bytes().unwrap(), gbk.as_ref());
+
+        let partial = capture(&mut gbk.as_ref(), gbk.len() - 2).unwrap();
+        assert!(partial.complete_bytes().is_none());
+        assert!(partial.describe(true).1.is_empty());
+        assert!(!crate::diff_apply::is_diff_applicable(
+            partial.display(DiffEncoding::Gbk)
+        ));
+    }
 }

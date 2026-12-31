@@ -4812,7 +4812,7 @@ impl HistoryDetails {
                 self.prepared_patch = self.patch_loader.prepare_with(
                     workspace.patch_request(),
                     text,
-                    |s| s,
+                    large_patch,
                     move |source, tab| match file {
                         Some(file) => PatchData::parse_commit(source, &file, tab),
                         None => PatchData::parse(source, path.as_deref(), tab),
@@ -6172,7 +6172,7 @@ impl PatchData {
 }
 
 // Even a small byte buffer can expand into tens of thousands of split cells.
-fn large_patch(text: &str) -> bool {
+pub(super) fn large_patch(text: &str) -> bool {
     text.len() > 96 * 1024 || (text.len() > 2048 && text.match_indices('\n').nth(2048).is_some())
 }
 
@@ -6207,27 +6207,26 @@ impl PatchLoader {
         self.prepare_with(
             id,
             owner,
-            text,
-            move |source, tab| PatchData::parse(source, path.as_deref(), tab),
+            |source| large_patch(text(source)),
+            move |source, tab| PatchData::parse(text(source), path.as_deref(), tab),
             sync,
             cx,
         )
     }
 
-    fn prepare_with<T: Send + Sync + ?Sized + 'static>(
+    pub(super) fn prepare_with<T: Send + Sync + ?Sized + 'static>(
         &mut self,
         id: u64,
         owner: &Arc<T>,
-        text: fn(&T) -> &str,
-        parse: impl FnOnce(&str, u8) -> PatchData + Send + 'static,
+        background: impl FnOnce(&T) -> bool,
+        parse: impl FnOnce(&T, u8) -> PatchData + Send + 'static,
         sync: fn(&mut DesktopView, &mut Context<DesktopView>),
         cx: &mut Context<DesktopView>,
     ) -> Option<PatchData> {
         let tab = code_style::tab_size();
-        let source = text(owner);
-        if !large_patch(source) {
+        if !background(owner) {
             self.cancel();
-            return Some(parse(source, tab));
+            return Some(parse(owner, tab));
         }
         let key = (
             id,
@@ -6250,7 +6249,7 @@ impl PatchLoader {
         self.ready = ready.clone();
         let job = cx
             .background_executor()
-            .spawn(async move { parse(text(&source), tab) });
+            .spawn(async move { parse(&source, tab) });
         self.task = Some(cx.spawn(async move |view, cx| {
             let data = job.await;
             *ready.borrow_mut() = Some(data);

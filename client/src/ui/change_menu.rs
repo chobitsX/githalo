@@ -108,7 +108,7 @@ pub(super) enum CustomMainTabKind {
         error: Option<String>,
         empty_notice: Option<String>,
         ignored_ws_empty: bool,
-        raw_diff: Option<std::sync::Arc<str>>,
+        raw_diff: Option<std::sync::Arc<[u8]>>,
         images: Option<Box<githalo::image_diff::Request>>,
         diff_applicable: bool,
         local_file_exists: bool,
@@ -393,12 +393,32 @@ pub(super) struct GetFromRevisionDialog {
     pub(super) local_dirty: bool,
 }
 
+struct ExportPatch {
+    bytes: std::sync::Arc<[u8]>,
+    text: String,
+    lines: usize,
+}
+
+impl ExportPatch {
+    fn new(bytes: Vec<u8>) -> Self {
+        let text = githalo::diff_text::DiffEncoding::Auto
+            .decode(&bytes)
+            .into_owned();
+        let lines = text.lines().count();
+        Self {
+            bytes: bytes.into(),
+            text,
+            lines,
+        }
+    }
+}
+
 pub(super) struct CreatePatchDialog {
     pub(super) target: WorktreeTarget,
     pub(super) files: Vec<ChangedFile>,
     pub(super) default_filename: String,
     pub(super) loading: bool,
-    pub(super) patch_text: Option<String>,
+    patch: Option<ExportPatch>,
     pub(super) error: Option<String>,
     pub(super) saved_notice: Option<String>,
 }
@@ -1655,7 +1675,7 @@ impl DesktopView {
                             *error = None;
                             *empty_notice = None;
                             *ignored_ws_empty = false;
-                            *raw_diff = Some(diff_text.into());
+                            *raw_diff = Some(diff_text.into_bytes().into());
                             *patch = Some(rc.clone());
                             highlight_job = Some((rc, job));
                         }
@@ -1819,7 +1839,7 @@ impl DesktopView {
                         )
                     });
                     let applicable =
-                        !ignore_whitespace && diff_apply::is_diff_applicable(&cmp.diff);
+                        !ignore_whitespace && diff_apply::is_diff_applicable(&cmp.patch_bytes);
                     Ok::<_, String>((cmp, data, applicable))
                 })
                 .await;
@@ -1935,7 +1955,7 @@ impl DesktopView {
                                 *empty_notice = None;
                                 *ignored_ws_empty = false;
                                 *diff_applicable = applicable;
-                                *raw_diff = Some(cmp.diff.into());
+                                *raw_diff = Some(cmp.patch_bytes);
                                 *patch = Some(rc.clone());
                                 highlight_job = Some((rc, job));
                             }
@@ -2046,6 +2066,7 @@ impl DesktopView {
             };
             let original = std::sync::Arc::downgrade(&text);
             let job = cx.background_executor().spawn(async move {
+                let text = githalo::diff_text::DiffEncoding::Auto.decode(&text);
                 match file {
                     Some(file) => super::history::PatchData::parse_commit(&text, &file, tab_size),
                     None => super::history::PatchData::parse(&text, Some(&path), tab_size),
@@ -3898,7 +3919,7 @@ impl DesktopView {
                 files: files.clone(),
                 default_filename,
                 loading: true,
-                patch_text: None,
+                patch: None,
                 error: None,
                 saved_notice: None,
             }),
@@ -3911,24 +3932,25 @@ impl DesktopView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    history::build_files_patch(
+                    history::build_files_patch_bytes(
                         &root,
                         &oids,
                         &files,
                         false,
                         explicit_parent.as_deref(),
                     )
+                    .map(ExportPatch::new)
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 if let Some(Overlay::Dialog(Dialog::CreatePatch(dialog))) = &mut view.overlay {
                     dialog.loading = false;
                     match result {
-                        Ok(text) if text.trim().is_empty() => {
+                        Ok(patch) if patch.lines == 0 => {
                             dialog.error = Some(tr!(CHANGE_NO_PATCH_DIFF_GENERATED).to_owned());
                         }
-                        Ok(text) => {
-                            dialog.patch_text = Some(text);
+                        Ok(patch) => {
+                            dialog.patch = Some(patch);
                             dialog.error = None;
                         }
                         Err(e) => {
@@ -3949,9 +3971,9 @@ impl DesktopView {
         cx: &mut Context<Self>,
     ) -> Div {
         let preview_h = (viewport_height * 0.45).clamp(px(180.), px(360.));
-        let stats = form.patch_text.as_ref().map(|text| {
-            let lines = text.lines().count();
-            let bytes = format_bytes(text.len() as u64);
+        let stats = form.patch.as_ref().map(|patch| {
+            let lines = patch.lines;
+            let bytes = format_bytes(patch.bytes.len() as u64);
             tr_format!(
                 ChangePatchStatistics,
                 count = form.files.len(),
@@ -3959,7 +3981,7 @@ impl DesktopView {
                 bytes
             )
         });
-        let has_patch = form.patch_text.is_some();
+        let has_patch = form.patch.is_some();
 
         let preview: AnyElement = if form.loading {
             div()
@@ -3971,10 +3993,10 @@ impl DesktopView {
                 .h(preview_h)
                 .child(empty(err.clone()))
                 .into_any_element()
-        } else if let Some(text) = &form.patch_text {
+        } else if let Some(patch) = &form.patch {
             const PREVIEW_LINE_CAP: usize = 300;
-            let lines: Vec<&str> = text.lines().take(PREVIEW_LINE_CAP).collect();
-            let total_lines = text.lines().count();
+            let lines: Vec<&str> = patch.text.lines().take(PREVIEW_LINE_CAP).collect();
+            let total_lines = patch.lines;
             let truncated = total_lines > PREVIEW_LINE_CAP;
             let mut snippet = lines.join("\n");
             if truncated {
@@ -4050,9 +4072,11 @@ impl DesktopView {
                             btn.on_click(cx.listener(|view, _, _, cx| {
                                 if let Some(Overlay::Dialog(Dialog::CreatePatch(d))) =
                                     &mut view.overlay
-                                    && let Some(text) = d.patch_text.clone()
+                                    && let Some(patch) = &d.patch
                                 {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        patch.text.clone(),
+                                    ));
                                     d.saved_notice =
                                         Some(tr!(CHANGE_COPIED_PATCH_CLIPBOARD).to_owned());
                                     cx.notify();
@@ -4080,7 +4104,7 @@ impl DesktopView {
         let Some(Overlay::Dialog(Dialog::CreatePatch(dialog))) = &self.overlay else {
             return;
         };
-        let Some(patch_text) = dialog.patch_text.clone() else {
+        let Some(patch_bytes) = dialog.patch.as_ref().map(|patch| patch.bytes.clone()) else {
             return;
         };
         let dir = dialog.target.root.clone();
@@ -4102,7 +4126,7 @@ impl DesktopView {
             let dest_write = dest.clone();
             let write_res = cx
                 .background_executor()
-                .spawn(async move { std::fs::write(&dest_write, patch_text.as_bytes()) })
+                .spawn(async move { std::fs::write(&dest_write, &patch_bytes) })
                 .await;
             let _ = this.update(cx, |view, cx| {
                 match write_res {

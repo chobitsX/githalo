@@ -404,7 +404,7 @@ fn read_resolved(
         TextEncoding::Utf8 | TextEncoding::Utf8Bom => utf8_preview(&buf),
         _ => &buf[..buf.len().min(MAX_PREVIEW_BYTES)],
     };
-    let content = decode_text(preview, encoding);
+    let content = decode_text(preview, encoding).into_owned();
     Ok((
         ProjectFileContent::Text {
             content,
@@ -468,14 +468,19 @@ fn detect_text_encoding(
     if explicit.is_some() {
         return explicit;
     }
-    if std::str::from_utf8(utf8_preview(bytes)).is_ok() {
-        return Some(TextEncoding::Utf8);
+    Some(detect_8bit_encoding(utf8_preview(bytes)))
+}
+
+/// For text known to use an ASCII-compatible encoding (including Git hunk lines).
+pub(crate) fn detect_8bit_encoding(bytes: &[u8]) -> TextEncoding {
+    if std::str::from_utf8(bytes).is_ok() {
+        return TextEncoding::Utf8;
     }
     // GB18030 is a strict superset of GBK. It decodes ordinary GBK files
     // identically while also accepting the four-byte sequences used by newer
     // Windows tools, so it is the safest automatic choice for legacy Chinese
     // source files. The manual selector still exposes both names.
-    Some(TextEncoding::Gb18030)
+    TextEncoding::Gb18030
 }
 
 fn bomless_utf16(probe: &[u8]) -> Option<TextEncoding> {
@@ -518,7 +523,7 @@ fn bomless_utf16(probe: &[u8]) -> Option<TextEncoding> {
     })
 }
 
-fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
+pub(crate) fn decode_text(bytes: &[u8], encoding: TextEncoding) -> std::borrow::Cow<'_, str> {
     let (decoded, _) = match encoding {
         TextEncoding::Utf8 => UTF_8.decode_without_bom_handling(bytes),
         TextEncoding::Utf8Bom => UTF_8.decode_with_bom_removal(bytes),
@@ -527,7 +532,7 @@ fn decode_text(bytes: &[u8], encoding: TextEncoding) -> String {
         TextEncoding::Utf16Le => UTF_16LE.decode_with_bom_removal(bytes),
         TextEncoding::Utf16Be => UTF_16BE.decode_with_bom_removal(bytes),
     };
-    decoded.into_owned()
+    decoded
 }
 
 /// Fingerprint the UTF-8 text, including line endings, before editor normalization.
@@ -918,7 +923,7 @@ pub fn line_diff_markers(root: &Path, relative: &Path) -> Result<GutterDiffMap, 
     if !status.success() {
         return Ok(GutterDiffMap::default());
     }
-    let patch = String::from_utf8_lossy(&buf);
+    let patch = crate::diff_text::DiffEncoding::Auto.decode(&buf);
     Ok(parse_unified_zero_hunks(&patch))
 }
 
