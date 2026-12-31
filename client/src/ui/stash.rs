@@ -230,6 +230,7 @@ impl DesktopView {
     }
 
     pub(super) fn show_stash_patch(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.expect_navigation_paint(cx);
         self.task_workspace_active = active && self.stash_patch_available();
         cx.notify();
     }

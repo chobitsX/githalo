@@ -760,6 +760,7 @@ impl DesktopView {
             );
         }
         self.repo_tabs.drawer = false;
+        self.expect_navigation_paint(cx);
         if group.is_some() || !same {
             self.preferred_group = group;
         }
@@ -909,6 +910,7 @@ impl DesktopView {
         let scale = self.ui_scale as f32 / 100.;
         let collapsed = !self.sidebar_visible || self.repo_tabs.narrow;
         let room = f32::from(width) / scale - if collapsed { 92. } else { 56. };
+        let animate = self.tab_motion_allowed();
         let tabs = &mut self.repo_tabs;
         let mut layout = Layout::new(room, tabs.rail.ids.len(), tabs.scroll);
         let selected = self
@@ -931,7 +933,8 @@ impl DesktopView {
         }
         tabs.scroll = layout.offset;
         let motion = tabs.slide.filter(|s| {
-            s.sample(Instant::now()).3
+            animate
+                && s.sample(Instant::now()).3
                 && !tabs.reduce_motion
                 && !tabs.system_reduce_motion
                 && !cx.reduce_motion()

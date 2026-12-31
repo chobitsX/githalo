@@ -2870,6 +2870,7 @@ impl DesktopView {
     }
 
     fn activate_history_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.expect_navigation_paint(cx);
         self.deactivate_other_main_panes(cx);
         self.custom_tabs.active_id = None;
         self.compact_history_details = false;

@@ -43,6 +43,7 @@ mod incoming_commits;
 mod linux_window;
 mod markdown_preview;
 mod navigation;
+mod navigation_paint;
 mod nested;
 mod operations;
 mod overlay;
@@ -546,6 +547,9 @@ pub struct DesktopView {
     tooltip_scope: TooltipScope,
     main_window: Option<gpui::AnyWindowHandle>,
     installed_menu: std::cell::Cell<Option<app_menu::AppMenuState>>,
+    panel_menu_pending: std::cell::Cell<bool>,
+    #[cfg(target_os = "macos")]
+    navigation_paint: navigation_paint::NavigationPaint,
     popup_menu: Option<gpui::WindowHandle<overlay::PopupMenuWindow>>,
     popup_menu_kind: Option<std::mem::Discriminant<MenuKind>>,
     popup_menu_seq: u64,
@@ -957,11 +961,16 @@ impl DesktopView {
         cx.observe_window_visibility(window, |view, visibility, _, cx| {
             // Occluded and minimized windows may not get another draw.
             if !visibility.is_visible() {
+                #[cfg(target_os = "macos")]
+                {
+                    view.navigation_paint = Default::default();
+                }
                 view.sync_hover.pause();
                 view.portraits.pause();
             } else if view.workspace.ready || view.sync_hover.busy() {
                 // Data can arrive while the compositor has suspended frames.
                 // Present the current snapshot on reveal, even without focus.
+                view.expect_navigation_paint(cx);
                 cx.notify();
             }
         })
@@ -980,6 +989,8 @@ impl DesktopView {
                         .is_some_and(|w| w != window.window_handle()));
             view.update_fetch_activity(active, internal, cx);
             if active {
+                view.expect_navigation_paint(cx);
+                cx.notify();
                 let now = Instant::now();
                 let should_reload = should_reload_on_window_activation(
                     now,
@@ -1093,6 +1104,9 @@ impl DesktopView {
             tooltip_scope: TooltipScope::default(),
             main_window: Some(window.window_handle()),
             installed_menu: Default::default(),
+            panel_menu_pending: Default::default(),
+            #[cfg(target_os = "macos")]
+            navigation_paint: Default::default(),
             popup_menu: None,
             popup_menu_kind: None,
             popup_menu_seq: 0,
@@ -2769,6 +2783,7 @@ impl DesktopView {
                 | Action::CloseProjectFile(_)
         ) {
             self.main_tabs.reveal();
+            self.expect_navigation_paint(cx);
         }
         if matches!(action, Action::PreviewProjectFile(_)) {
             // A file preview does not change history, the index or task panels.
@@ -4316,6 +4331,9 @@ impl Render for DesktopView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(target_os = "linux")]
         self.linux_window.update(window, cx);
+        #[cfg(target_os = "macos")]
+        self.navigation_paint.begin_frame();
+        self.queue_panel_menu_after_paint(cx);
         self.sync_portrait_source(window.is_visible(), cx);
         self.ref_hint_visible.set(false);
         let fullscreen_image = match self.fullscreen_diff {

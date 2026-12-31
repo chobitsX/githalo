@@ -1307,3 +1307,44 @@ fn a_failed_incoming_list_does_not_block_the_confirmed_pull() {
     c.wait(|w| !w.writing(id));
     assert_eq!(git(&path, &["rev-parse", "HEAD"]), tip);
 }
+
+#[test]
+fn returning_to_commit_keeps_the_last_preview_until_fresh_validation() {
+    let mut case = Case::new();
+    let (id, root) = case.add("returning");
+    let file = "src/main.rs";
+    fs::write(root.join(file), "first visible text\n").unwrap();
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    case.wait(|w| w.daily.changes.is_some() && !w.daily.changes_loading);
+    case.open_file(DiffSide::Unstaged, file);
+    let shown = case.ws.daily.diff.clone().unwrap();
+    fs::write(root.join(file), "saved by another app\n").unwrap();
+
+    case.ws.dispatch(Action::ShowPanel(Panel::Repositories));
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    case.wait(|w| w.daily.diff_loading);
+    let first_request = case.ws.daily.preview_request();
+    assert!(Arc::ptr_eq(case.ws.daily.display_diff().unwrap(), &shown));
+
+    // Leave before the just-started validation has been applied. The old
+    // request may already have completed on a worker.
+    case.ws.dispatch(Action::ShowPanel(Panel::Repositories));
+    assert!(!case.ws.daily.diff_loading);
+    assert!(case.ws.daily.diff.is_none());
+    case.ws.dispatch(Action::ShowPanel(Panel::Commit));
+    assert!(Arc::ptr_eq(case.ws.daily.display_diff().unwrap(), &shown));
+    assert!(case.ws.daily.diff.is_none());
+    case.wait(|w| w.daily.diff_loading);
+    assert_ne!(case.ws.daily.preview_request(), first_request);
+    assert!(Arc::ptr_eq(case.ws.daily.display_diff().unwrap(), &shown));
+    case.action(DailyAction::UpdateIndex {
+        diff: shown,
+        hunks: vec![],
+    });
+    assert!(!case.ws.writing(id));
+    case.wait(|w| !w.daily.diff_loading);
+    let current = case.ws.daily.diff.as_ref().unwrap();
+    assert_eq!(current.file.path, Path::new(file));
+    assert!(current.text.contains("+saved by another app"));
+    assert!(git(&root, &["diff", "--cached", "--name-only"]).is_empty());
+}

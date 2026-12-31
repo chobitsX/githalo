@@ -1373,7 +1373,7 @@ impl Workspace {
                     self.cancel_cherry_pick_preview();
                     self.cancel_repo_op_preview();
                     if self.panel == Panel::Commit {
-                        self.daily.cancel_diff();
+                        self.daily.suspend_diff();
                     }
                     if self.panel == Panel::Stash {
                         self.stashes.suspend_reads();
@@ -1398,16 +1398,21 @@ impl Workspace {
                         self.resume_project_file();
                         self.refresh_tree_silently();
                     }
-                    // The merge completion event already started a current read.
+                    // A rapid return can join the same checkout's foreground
+                    // read. Explicit reloads and writes still start fresh reads.
                     Panel::Commit
-                        if self.repo_ops.merge_status.is_some() && self.daily.changes_loading => {}
+                        if self.daily.refreshing_commit_panel()
+                            || (self.repo_ops.merge_status.is_some()
+                                && self.daily.changes_loading) => {}
                     Panel::Commit => self.load_working_changes(),
+                    Panel::Repositories => {}
+                    // A list prefetched before selecting a linked checkout can
+                    // predate its creation. Always promote these reads on entry.
                     Panel::Worktrees => self.load_worktrees(true),
                     Panel::Stash => {
                         self.load_stashes();
                         self.load_shelves();
                     }
-                    Panel::Repositories => {}
                 }
             }
             Action::ToggleGroup(id) => {

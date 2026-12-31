@@ -2447,6 +2447,7 @@ impl DesktopView {
         self.focus.focus(window, cx);
         if active {
             self.main_tabs.reveal();
+            self.expect_navigation_paint(cx);
             self.restore_snapshot_tab(cx);
         }
         cx.notify();
@@ -2494,6 +2495,7 @@ impl DesktopView {
                     view.deactivate_other_main_panes(cx);
                     view.focus.focus(window, cx);
                     view.custom_tabs.activate_document(tab_id);
+                    view.expect_navigation_paint(cx);
                     view.restore_snapshot_tab(cx);
                     cx.notify();
                 }));

@@ -191,6 +191,7 @@ impl DesktopView {
     }
 
     pub(super) fn show_shelf_patch(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.expect_navigation_paint(cx);
         if self.shelf_patch_available() {
             self.task_workspace_active = active;
             cx.notify();

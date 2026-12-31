@@ -131,6 +131,16 @@ pub(super) struct AppMenuState {
     pub(super) panel: Panel,
 }
 
+impl AppMenuState {
+    fn only_panel_changed(self, next: Self) -> bool {
+        self.panel != next.panel
+            && Self {
+                panel: next.panel,
+                ..self
+            } == next
+    }
+}
+
 impl Default for AppMenuState {
     fn default() -> Self {
         Self {
@@ -460,10 +470,32 @@ impl DesktopView {
         // Rebuilding the native application menu on every tab click is costly.
         // Its commands resolve the active target at invocation, not at construction.
         let state = self.menu_state();
-        if self.installed_menu.get() != Some(state) {
+        let installed = self.installed_menu.get();
+        let defer = installed.is_some_and(|previous| previous.only_panel_changed(state));
+        self.panel_menu_pending.set(defer);
+        if !defer && installed != Some(state) {
             set_menus(cx, state);
             self.installed_menu.set(Some(state));
         }
+    }
+
+    /// The checkmark is cosmetic. Queue it from the first actual render and
+    /// let GPUI return this frame to the platform before rebuilding the menu.
+    /// A burst shares one checkmark update, resolved against the live view.
+    pub(super) fn queue_panel_menu_after_paint(&self, cx: &Context<Self>) {
+        if !self.panel_menu_pending.take() {
+            return;
+        }
+        cx.spawn(async move |view, cx| {
+            let _ = view.update(cx, |view, cx| {
+                let latest = view.menu_state();
+                if view.installed_menu.get() != Some(latest) {
+                    set_menus(cx, latest);
+                    view.installed_menu.set(Some(latest));
+                }
+            });
+        })
+        .detach();
     }
 
     /// Attach native menu actions to the root, routing editing commands to the focused view.
@@ -1146,6 +1178,29 @@ impl DesktopView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_panel_checkmark_can_wait_for_paint() {
+        let start = AppMenuState::default();
+        let work = AppMenuState {
+            panel: Panel::Commit,
+            ..start
+        };
+        assert!(start.only_panel_changed(work));
+        assert!(!start.only_panel_changed(start));
+        assert!(!start.only_panel_changed(AppMenuState {
+            sidebar_visible: false,
+            ..work
+        }));
+        assert!(!start.only_panel_changed(AppMenuState {
+            language_pref: LanguagePreference::EnUs,
+            ..work
+        }));
+        assert!(!start.only_panel_changed(AppMenuState {
+            ui_scale: 125,
+            ..work
+        }));
+    }
 
     #[test]
     fn default_menu_state_tracks_expected_defaults() {

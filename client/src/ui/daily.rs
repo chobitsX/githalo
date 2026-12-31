@@ -857,6 +857,9 @@ impl DesktopView {
     }
 
     pub(super) fn dispatch_daily(&mut self, action: DailyAction, cx: &mut Context<Self>) {
+        if matches!(action, DailyAction::OpenChange { .. }) {
+            self.expect_navigation_paint(cx);
+        }
         // A preview opened outside the tree (context menu, fullscreen
         // navigation) must not leave an unrelated selection behind.
         let cache = self.daily_ui.tree_cache.get_mut();
@@ -3958,6 +3961,7 @@ impl DesktopView {
     }
 
     pub(super) fn show_working_patch(&mut self, active: bool, cx: &mut Context<Self>) {
+        self.expect_navigation_paint(cx);
         self.task_workspace_active = active && self.working_patch_available();
         cx.notify();
     }

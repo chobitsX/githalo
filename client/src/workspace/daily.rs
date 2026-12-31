@@ -190,6 +190,8 @@ pub struct DailyState {
     read_error: Option<PanelRead>,
     pub notice: Option<String>,
     pub(super) changes_request: u64,
+    // A background prefetch must still yield to the first foreground request.
+    panel_read_in_flight: bool,
     diff_request: u64,
     branch_request: u64,
     branch_stamp: Option<super::refresh::RefStamp>,
@@ -246,6 +248,19 @@ impl DailyState {
             Some((failed, reason)) if failed == range => Some(Incoming::Failed(reason)),
             _ => (self.incoming_request.as_ref() == Some(range)).then_some(Incoming::Loading),
         }
+    }
+
+    /// Keep the single displayed snapshot while leaving Commit, including
+    /// when a previous return is still validating it. Neither a late worker
+    /// nor a cached Arc may authorize an operation after the switch.
+    pub(super) fn suspend_diff(&mut self) {
+        let shown = self.diff.take().or_else(|| self.preview.take());
+        self.cancel_diff();
+        self.preview = shown;
+    }
+
+    pub(super) fn refreshing_commit_panel(&self) -> bool {
+        self.changes_loading && self.panel_read_in_flight
     }
 
     pub(super) fn cancel_diff(&mut self) {
@@ -503,6 +518,7 @@ impl Workspace {
         self.daily.previews = Default::default();
         let serial = self.next_id();
         self.daily.changes_request = serial;
+        self.daily.panel_read_in_flight = self.panel == Panel::Commit;
         self.latest_working_changes_request
             .store(serial, Ordering::Relaxed);
         self.daily.changes_loading = true;
@@ -566,7 +582,8 @@ impl Workspace {
             .daily
             .diff
             .take()
-            .filter(|d| d.side == side && d.file.path == path);
+            .or_else(|| self.daily.preview.take())
+            .filter(|d| d.worktree == snapshot.worktree && d.side == side && d.file == file);
         let cached = self.daily.previews.get(&key).cloned().or_else(|| {
             prior.filter(|d| {
                 d.full_context == options.full_context
@@ -1477,6 +1494,7 @@ impl Workspace {
                     .ok()
                     .map(|(s, c)| (*c, s.staged.len(), s.unstaged.len()));
                 self.daily.display = None;
+                self.daily.suspend_diff();
                 self.daily.previews = Default::default();
                 if let Some(d) = self
                     .daily
@@ -1492,7 +1510,6 @@ impl Workspace {
                         .previews
                         .put((d.side, d.file.path.clone(), options), d.clone());
                 }
-                self.daily.cancel_diff();
                 match result {
                     Ok((s, summary)) => {
                         self.panel_read_succeeded(PanelRead::Changes);
@@ -1501,7 +1518,17 @@ impl Workspace {
                         self.daily.changes_summary = summary;
                         self.sync_row_local_changes(&target, summary);
                         if let Some((side, path)) = self.daily.selection.clone() {
-                            self.open_change(s, side, path);
+                            if self.panel == Panel::Commit {
+                                self.open_change(s, side, path);
+                            } else {
+                                let files = match side {
+                                    DiffSide::Unstaged => &s.unstaged,
+                                    DiffSide::Staged => &s.staged,
+                                };
+                                if !files.iter().any(|f| f.path == path) {
+                                    self.close_change();
+                                }
+                            }
                         }
                     }
                     Err(error) => {
@@ -1901,6 +1928,40 @@ mod tests {
         ws.panel_read_succeeded(PanelRead::Branches);
         assert_eq!(ws.daily.error.as_deref(), Some("write rejected"));
         assert_eq!(ws.message, ws.daily.error);
+    }
+
+    #[test]
+    fn tab_bursts_join_foreground_work_but_do_not_swallow_refresh_or_retry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (mut ws, _updates) = Workspace::new(tmp.path().join("workspace.sqlite3"));
+        let id = WorktreeId::new(1).unwrap();
+        ws.repos.push(RepoRow::new(WorktreeTarget {
+            id,
+            root: tmp.path().to_owned(),
+            path_revision: 1,
+        }));
+        ws.selected = Some(id);
+        ws.panel = Panel::Repositories;
+        ws.load_working_changes();
+        let prefetch = ws.daily.changes_request;
+        ws.dispatch(Action::ShowPanel(Panel::Commit));
+        let first = ws.daily.changes_request;
+        assert_ne!(prefetch, first);
+        for _ in 0..30 {
+            ws.dispatch(Action::ShowPanel(Panel::Repositories));
+            ws.dispatch(Action::ShowPanel(Panel::Commit));
+        }
+        assert_eq!(first, ws.daily.changes_request);
+        ws.dispatch(Action::Daily(DailyAction::ReloadChanges));
+        let reload = ws.daily.changes_request;
+        assert_ne!(first, reload);
+        ws.apply_daily(DailyEvent::Changes(first, Err("late".into())));
+        assert!(ws.daily.refreshing_commit_panel());
+        ws.apply_daily(DailyEvent::Changes(reload, Err("offline".into())));
+        assert!(!ws.daily.refreshing_commit_panel());
+        assert_eq!(ws.daily.error.as_deref(), Some("offline"));
+        ws.dispatch(Action::ShowPanel(Panel::Commit));
+        assert_ne!(reload, ws.daily.changes_request);
     }
 
     #[test]

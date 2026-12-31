@@ -287,7 +287,47 @@ impl DesktopView {
         self.refresh_app_menus(cx);
         cx.notify();
     }
+    // Clicking a selected tab should not restart its Git reads. A hidden
+    // pane, an unavailable repository or a previous failure still needs the
+    // full activation path. Explicit refresh commands never come through here.
+    fn showing_panel(&self, panel: Panel) -> bool {
+        let ws = &self.workspace;
+        if ws.panel != panel
+            || self.repo_tabs.drawer
+            || self.commit_diff_expanded
+            || self.custom_tabs.active_id.is_some()
+            || ws.active_repo_unavailable()
+            || ws.active_project_file.is_some() && panel != Panel::ProjectFiles
+        {
+            return false;
+        }
+        match panel {
+            Panel::Commit => {
+                self.task_workspace_active
+                    && !self.daily_ui.compact_composer_open
+                    && ws.daily.error.is_none()
+                    && (ws.daily.changes_loading || ws.daily.changes.is_some())
+            }
+            Panel::Stash => {
+                self.task_workspace_active
+                    && ws.shelves.error.is_none()
+                    && ws.stashes.error.is_none()
+                    && (ws.stashes.loading || ws.stashes.snapshot.is_some())
+                    && (ws.shelves.loading || ws.shelves.snapshot.is_some())
+            }
+            Panel::Worktrees => {
+                ws.repo_ops.error.is_none()
+                    && (ws.repo_ops.worktrees_loading || ws.repo_ops.worktrees.is_some())
+            }
+            Panel::ProjectFiles => ws.tree_loading,
+            Panel::Repositories => false,
+        }
+    }
+
     pub(super) fn show_repo_view(&mut self, panel: Panel, cx: &mut Context<Self>) {
+        if self.showing_panel(panel) {
+            return;
+        }
         self.repo_tabs.drawer = false;
         self.commit_diff_expanded = false;
         self.custom_tabs.active_id = None;

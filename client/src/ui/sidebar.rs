@@ -1501,7 +1501,8 @@ impl DesktopView {
             tabs,
             panel,
             self.panel_highlight.clone(),
-            !self.repo_tabs.reduce_motion
+            self.tab_motion_allowed()
+                && !self.repo_tabs.reduce_motion
                 && !self.repo_tabs.system_reduce_motion
                 && !cx.reduce_motion(),
         );
