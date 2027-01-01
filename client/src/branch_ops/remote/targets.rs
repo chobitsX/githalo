@@ -8,6 +8,18 @@ const MAX_TARGETS: usize = 4096;
 const MAX_BYTES: u64 = 1024 * 1024;
 const MAX_LINE_BYTES: usize = 16 * 1024;
 
+// A partial clone adds its filter after the fetch marker. Match from the
+// right because the address itself can contain spaces and "(fetch)".
+fn fetch_url(value: &[u8]) -> Option<&[u8]> {
+    if let Some(url) = value.strip_suffix(b" (fetch)") {
+        return Some(url);
+    }
+    const FILTER: &[u8] = b" (fetch) [";
+    let value = value.strip_suffix(b"]")?;
+    let pos = value.windows(FILTER.len()).rposition(|w| w == FILTER)?;
+    (pos + FILTER.len() < value.len()).then_some(&value[..pos])
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PushDestination {
     pub name: String,
@@ -83,13 +95,9 @@ impl PushTargets {
             if let Some(url) = value.strip_suffix(b" (push)") {
                 pair.count += 1;
                 pair.push.get_or_insert(url);
-            } else if let Some(url) = value.strip_suffix(b" (fetch)") {
-                if pair.fetch.replace(url).is_some() {
-                    return Err(invalid.into());
-                }
             } else if !value.is_empty() {
-                // Partial clones can append a filter description to the fetch line.
-                if !value.windows(9).any(|w| w == b" (fetch) ") {
+                let url = fetch_url(value).ok_or(invalid)?;
+                if pair.fetch.replace(url).is_some() {
                     return Err(invalid.into());
                 }
             }
@@ -182,6 +190,40 @@ mod tests {
         assert!(parse(b"origin\tlocal.git (push)\nother").is_err());
         assert!(parse(b"origin\tlocal.git (push)\n\xff\tother.git (push)\n").is_err());
     }
+    #[test]
+    fn partial_clone_filters_belong_to_the_fetch_record_not_the_address() {
+        for filter in [
+            "blob:none",
+            "blob:limit=1024",
+            "tree:0",
+            "combine:blob:none+tree:1",
+        ] {
+            let path = "../project (fetch) [archive] #2.git";
+            let raw = format!("origin\t{path} (fetch) [{filter}]\r\norigin\t{path} (push)\r\n");
+            let row = parse(raw.as_bytes()).unwrap().entries.remove(0);
+            assert_eq!(row.fetch, path);
+            assert!(row.same_endpoint);
+            assert!(!row.multiple);
+        }
+        let redacted = parse(
+            b"origin\thttps://user:a@host/repo (fetch) [blob:none]\norigin\thttps://user:b@host/repo (push)\n",
+        )
+        .unwrap();
+        let row = &redacted.entries[0];
+        assert_eq!(row.fetch, "https://host/repo");
+        assert_eq!(row.fetch, row.url);
+        assert!(!row.same_endpoint);
+        for invalid in [
+            "r\tone (fetch) [blob:none]\nr\ttwo (fetch)\n",
+            "r\tone (fetch)\nr\ttwo (fetch) [tree:0]\n",
+            "r\tone (fetch) [blob:none\n",
+            "r\tone (fetch) []\n",
+            "r\tone (fetch) unknown\n",
+        ] {
+            assert!(parse(invalid.as_bytes()).is_err());
+        }
+    }
+
     #[test]
     fn catalog_detects_credential_changes_without_exposing_the_values() {
         let first =

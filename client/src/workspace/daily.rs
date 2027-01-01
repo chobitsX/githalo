@@ -171,6 +171,7 @@ pub(super) struct WorkingDisplay {
 pub(super) enum PanelRead {
     Branches,
     Changes,
+    WorkingDiff,
     Worktrees,
 }
 
@@ -616,7 +617,14 @@ impl Workspace {
                     && d.ignore_whitespace == options.ignore_whitespace
             })
         });
-        let coalesce = self.daily.diff_loading && cached.is_some();
+        // Keep the last selection replaceable during the debounce window.
+        // Sleeping inside a read would occupy an I/O slot even after cancel.
+        let delay_ms = if self.daily.diff_loading && cached.is_some() {
+            15
+        } else {
+            5
+        };
+        let not_before = std::time::Instant::now() + std::time::Duration::from_millis(delay_ms);
         self.daily.preview = cached.clone();
         self.daily.pending_key = Some(key);
         self.daily.selection = Some((side, path));
@@ -624,19 +632,14 @@ impl Workspace {
         let serial = self.next_id();
         self.daily.diff_request = serial;
         let current = self.daily.preview_read.start();
-        self.runtime.detail.replace_read(
+        self.runtime.detail.replace_read_after(
             ReadKey::WorkingDiff,
+            Some(not_before),
             current.clone(),
             move |error| event(DailyEvent::Diff(serial, Err(error))),
             move || {
-                // Coalesce successive input before spawning the first process.
-                // Slow down validation only when a cached result is already on
-                // screen and input is outrunning the last validation.
-                for _ in 0..if coalesce { 3 } else { 1 } {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                    if !current() {
-                        return Event::Noop;
-                    }
+                if !current() {
+                    return Event::Noop;
                 }
                 let result = staging::preview_if_current(&snapshot, side, &file, options, &current)
                     .map(|diff| {
@@ -1669,6 +1672,7 @@ impl Workspace {
                 self.daily.cancel_diff();
                 match result {
                     Ok(diff) => {
+                        self.panel_read_succeeded(PanelRead::WorkingDiff);
                         if diff.text.retained_bytes() <= 128 * 1024
                             && diff.hunks.len() <= 512
                             && let Some(key) = key
@@ -1682,7 +1686,7 @@ impl Workspace {
                             self.daily.previews.take(&key);
                         }
                         self.daily.diff = None;
-                        self.daily_error(error);
+                        self.panel_read_failed(PanelRead::WorkingDiff, error);
                     }
                 }
             }
@@ -2053,6 +2057,7 @@ mod tests {
         for source in [
             PanelRead::Branches,
             PanelRead::Changes,
+            PanelRead::WorkingDiff,
             PanelRead::Worktrees,
         ] {
             ws.panel_read_failed(source, "offline".into());

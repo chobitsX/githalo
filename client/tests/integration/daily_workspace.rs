@@ -650,24 +650,31 @@ fn cached_working_diff_is_display_only_until_revalidated() {
             .contains("+externally changed")
     );
     assert!(git(&path, &["diff", "--cached", "--name-only"]).is_empty());
-    for i in 0..13 {
-        case.action(DailyAction::OpenChange {
-            snapshot: snapshot.clone(),
-            side: DiffSide::Unstaged,
-            path: if i % 2 == 0 { b.into() } else { a.into() },
+    // Alternate the final path too, so a previous burst's result cannot pass.
+    for (count, first, second, expected) in [
+        (13, b, a, "+other file"),
+        (51, a, b, "+externally changed"),
+        (127, b, a, "+other file"),
+    ] {
+        for i in 0..count {
+            case.action(DailyAction::OpenChange {
+                snapshot: snapshot.clone(),
+                side: DiffSide::Unstaged,
+                path: PathBuf::from(if i % 2 == 0 { first } else { second }),
+            });
+        }
+        assert!(case.ws.daily.diff.is_none());
+        case.wait(|w| !w.daily.diff_loading);
+        let diff = case.ws.daily.diff.as_ref().unwrap_or_else(|| {
+            panic!(
+                "no preview after {count} selections: {:?}",
+                case.ws.daily.error
+            )
         });
+        assert_eq!(diff.file.path, Path::new(first));
+        assert!(diff.text.contains(expected));
     }
-    case.wait(|w| !w.daily.diff_loading);
-    assert_eq!(case.ws.daily.diff.as_ref().unwrap().file.path, Path::new(b));
-    assert!(
-        case.ws
-            .daily
-            .diff
-            .as_ref()
-            .unwrap()
-            .text
-            .contains("+other file")
-    );
+    assert!(git(&path, &["diff", "--cached", "--name-only"]).is_empty());
 }
 
 #[test]

@@ -478,13 +478,40 @@ pub(crate) fn normalize_failure_output(output: &mut Output) {
     if output.status.success() {
         return;
     }
-    let stderr = decode_diagnostic(&output.stderr);
+    let stderr = decode_diagnostic(without_proxy_notice(&output.stderr));
     let detail = if stderr.trim().is_empty() {
         decode_diagnostic(&output.stdout)
     } else {
         stderr
     };
     output.stderr = detail.into_bytes();
+}
+
+// WSL can prefix even a missing Git config key (exit 1, no output) with a
+// UTF-16LE localhost proxy notice. Split off just that launcher line before
+// decoding any Linux Git diagnostics, which are independently encoded in UTF-8.
+fn without_proxy_notice(stderr: &[u8]) -> &[u8] {
+    let bytes = stderr.strip_prefix(&[0xff, 0xfe]).unwrap_or(stderr);
+    if !bytes.starts_with(b"w\0s\0l\0:\0") {
+        return stderr;
+    }
+    let (units, _) = bytes.as_chunks::<2>();
+    let Some(end) = units.iter().take(512).position(|c| c == b"\n\0") else {
+        return stderr;
+    };
+    let (line, rest) = bytes.split_at((end + 1) * 2);
+    let text = decode_diagnostic(line);
+    // The localized notice mentions localhost twice, with the WSL NAT
+    // limitation between them. Do not drop unrelated launcher errors.
+    if let Some((_, tail)) = text.split_once("localhost")
+        && let Some((reason, _)) = tail.split_once("localhost")
+        && reason.contains("WSL")
+        && reason.contains("NAT")
+    {
+        rest
+    } else {
+        stderr
+    }
 }
 
 fn decode_diagnostic(bytes: &[u8]) -> String {
@@ -752,6 +779,45 @@ mod tests {
                 assert_eq!(String::from_utf8(output.stderr).unwrap(), message);
                 assert_eq!(output.stdout, original_stdout);
             }
+        }
+    }
+
+    #[test]
+    fn wsl_proxy_notice_does_not_mask_an_unset_push_config_or_real_git_error() {
+        for notice in [
+            "wsl: 检测到 localhost 代理配置，但未镜像到 WSL。NAT 模式下的 WSL 不支持 localhost 代理。\r\n",
+            "wsl: A localhost proxy configuration was detected but not mirrored into WSL. WSL in NAT mode does not support localhost proxies.\r\n",
+        ] {
+            let encoded: Vec<_> = notice.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut with_bom = vec![0xff, 0xfe];
+            with_bom.extend_from_slice(&encoded);
+            let mut output = output_with_status(false, b"fatal: fallback".to_vec(), with_bom);
+            normalize_failure_output(&mut output);
+            assert_eq!(output.stderr, b"fatal: fallback");
+            for git_error in ["", "fatal: bad boolean config value\n", "fatal: 错误\n"] {
+                let mut stderr = encoded.clone();
+                stderr.extend_from_slice(git_error.as_bytes());
+                let mut output = output_with_status(false, Vec::new(), stderr);
+                let status = output.status;
+                normalize_failure_output(&mut output);
+                assert_eq!(output.status, status);
+                assert_eq!(output.stderr, git_error.as_bytes());
+                assert!(output.stdout.is_empty());
+            }
+            let mut output = output_with_status(true, b"repo\0".to_vec(), encoded.clone());
+            normalize_failure_output(&mut output);
+            assert_eq!(output.stderr, encoded);
+            assert_eq!(output.stdout, b"repo\0");
+        }
+        for other in [
+            "wsl: Failed to start the distribution.\r\n",
+            "wsl: WSL failed to configure NAT for localhost.\r\n",
+            "wsl: NAT failed to bind localhost in WSL, localhost is unavailable.\r\n",
+        ] {
+            let encoded = other.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mut output = output_with_status(false, Vec::new(), encoded);
+            normalize_failure_output(&mut output);
+            assert_eq!(output.stderr, other.as_bytes());
         }
     }
 

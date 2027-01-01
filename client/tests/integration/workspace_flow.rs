@@ -5328,7 +5328,25 @@ fn identical_files_in_a_replacement_checkout_do_not_authorize_stale_writes() {
         expected: h.workspace.open_project_files[0].version.unwrap(),
         content: "draft".into(),
     };
-    fs::rename(&repo, root.join("old")).unwrap();
+    let move_checkout = |name: &str| {
+        let dest = root.join(name);
+        // Background Git reads can briefly hold the directory open after
+        // the editor is ready. Retry only the fixture move on Windows.
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+            for delay in [10, 20, 40, 80, 160, 320] {
+                match fs::rename(&repo, &dest) {
+                    Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) => {
+                        thread::sleep(Duration::from_millis(delay));
+                    }
+                    result => return result.unwrap(),
+                }
+            }
+        }
+        fs::rename(&repo, dest).unwrap();
+    };
+    move_checkout("old");
     fs::rename(next, &repo).unwrap();
     assert_eq!(fs::read(repo.join(&path)).unwrap(), original);
     let reply = h.workspace.save_project_files(vec![draft]);
@@ -5352,7 +5370,7 @@ fn identical_files_in_a_replacement_checkout_do_not_authorize_stale_writes() {
         assert!(!repo.join(name).exists());
     }
 
-    fs::rename(&repo, root.join("holding")).unwrap();
+    move_checkout("holding");
     h.workspace.dispatch(Action::RefreshActive);
     h.wait("suspend the open editor", |ws| {
         settled(ws) && ws.active_repo_unavailable()

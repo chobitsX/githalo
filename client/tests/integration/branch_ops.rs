@@ -995,6 +995,58 @@ fn remote_editor_preserves_masked_values_and_rejects_stale_or_inherited_config()
 }
 
 #[test]
+fn local_hash_paths_survive_remote_editing_and_multi_address_review() {
+    use githalo::branch_ops::preview_push_to;
+    use githalo::repo_admin::{PushUrlEdit, edit_remote, list_remotes};
+    let f = Fixture::new();
+    let target = f.target();
+    let read = || list_remotes(&target).unwrap().remove(0);
+    let a = "../中文 副本#A.git";
+    let b = "../中文 副本#B.git";
+    edit_remote(&target, &read(), Some(a), &PushUrlEdit::FollowFetch).unwrap();
+    let row = read();
+    assert_eq!(row.fetch_url, a);
+    assert_eq!(row.edit.unwrap().fetch.as_deref(), Some(a));
+    assert_eq!(
+        preview_push(&target).unwrap().remote_url(),
+        Some(OsStr::new(a))
+    );
+    for url in [a, b] {
+        f.command(&["config", "--add", "remote.origin.pushurl", url]);
+    }
+    let plan = preview_push_to(&target, None, OsStr::new("origin")).unwrap();
+    let addresses = plan.push_addresses();
+    assert_eq!(addresses.len(), 2);
+    assert_eq!(addresses[0].display(), a);
+    assert_eq!(addresses[1].display(), b);
+}
+
+#[test]
+fn filtered_fetch_still_identifies_matching_and_distinct_push_endpoints() {
+    let f = Fixture::new();
+    let target = f.target();
+    f.command(&["commit", "-q", "--allow-empty", "-m", "outgoing"]);
+    let tip = f.command(&["rev-parse", "HEAD"]);
+    f.command(&["config", "remote.origin.promisor", "true"]);
+    f.command(&["config", "remote.origin.partialclonefilter", "blob:none"]);
+    let url = f.command(&["remote", "get-url", "origin"]);
+    let row = githalo::repo_admin::list_remotes(&target)
+        .unwrap()
+        .remove(0);
+    assert_eq!(row.fetch_url, url.trim_end());
+    let same = preview_push(&target).unwrap();
+    assert!(same.can_lease());
+    assert_eq!(
+        same.outgoing().unwrap(),
+        &[(tip.trim().to_owned(), "outgoing".to_owned())]
+    );
+    f.command(&["config", "remote.origin.pushurl", "../another.git"]);
+    let other = preview_push(&target).unwrap();
+    assert!(!other.can_lease());
+    assert!(other.outgoing().is_none());
+}
+
+#[test]
 fn multi_address_labels_are_redacted_and_ambiguous_or_oversized_plans_are_blocked() {
     use githalo::branch_ops::preview_push_to;
     let f = Fixture::new();

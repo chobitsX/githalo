@@ -743,6 +743,15 @@ fn remote_endpoint(
 
 pub(crate) fn display_url(url: &[u8]) -> Result<OsString, String> {
     let Some(scheme) = url.windows(3).position(|window| window == b"://") else {
+        // Only a colon before the first slash can introduce an scp-style
+        // remote. Preserve local names, including '#' and Windows prefixes.
+        let first = url.split(|b| *b == b'/').next().unwrap_or_default();
+        if !first.contains(&b':')
+            || url.starts_with(br"\\")
+            || matches!(url, [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+        {
+            return os_string(url);
+        }
         let url = url
             .split(|b| matches!(b, b'?' | b'#'))
             .next()
@@ -1835,6 +1844,34 @@ fn operation_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_remote_names_keep_hashes_but_network_secrets_stay_hidden() {
+        for path in [
+            r"D:\中文 副本#A.git",
+            "D:/中文 副本#B.git",
+            r"\\server\share\mirror#1.git",
+            r"\\?\D:\mirror#2.git",
+            "/tmp/team#1/mirror.git",
+            "../team#2.git",
+            "mirror#3.git",
+        ] {
+            assert_eq!(display_url(path.as_bytes()).unwrap(), path);
+        }
+        for (raw, safe) in [
+            ("git@host:org/repo#private", "host:org/repo"),
+            (r"domain\user@host:org/repo#private", "host:org/repo"),
+            ("x://name:key@host/repo#private", "x://host/repo"),
+            ("host:org/repo?token=private", "host:org/repo"),
+            ("ssh://git@host/team.git#private", "ssh://host/team.git"),
+            (
+                "https://u:key@host/repo?token=private#x",
+                "https://host/repo",
+            ),
+        ] {
+            assert_eq!(display_url(raw.as_bytes()).unwrap(), safe);
+        }
+    }
 
     #[test]
     fn push_url_probe_accepts_only_one_confirmed_destination_on_both_git_behaviors() {
